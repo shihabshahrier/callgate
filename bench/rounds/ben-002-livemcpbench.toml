@@ -1,0 +1,31 @@
+# BEN-002's LiveMCPBench round (#233; estimates on #12): code mode (C2) and
+# code mode with the gate (C3), with the frontier model. It has no C1 (ruling
+# 2 on #259), and is a round of its own because the loader asks for an
+# estimate of every suite in every condition of a round, a C1 that is never
+# run included (reported on #12). The open model's cells are in
+# ben-002-livemcpbench-open.toml, with the same judge, so the two rounds'
+# numbers compare.
+name = "ben-002-livemcpbench"
+seed = 7
+repetitions = 3
+# Twice the dry-run estimate, rounded up to 10 USD (the rule of #142);
+# the owner confirms it on #12.
+budget_usd = 1010.0
+suites = ["livemcpbench"]
+conditions = ["C2", "C3"]
+approver = "approve_all"
+prices = "prices.toml"
+estimates = "estimates.toml"
+
+[[models]]
+provider = "anthropic"
+id = "claude-sonnet-5-5"
+
+# The judge (ruling 3 on #259): the frontier model, through the Anthropic key,
+# in both LiveMCPBench rounds.
+[judge]
+provider = "anthropic"
+id = "claude-sonnet-5-5"
+
+[run]
+max_tokens = 16000

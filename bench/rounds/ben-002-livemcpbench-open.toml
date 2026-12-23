@@ -1,0 +1,29 @@
+# BEN-002's LiveMCPBench round for the open model (#233; estimates on #12):
+# the cells of ben-002-livemcpbench.toml through OpenRouter. The judge is the
+# same Anthropic model, so its cost is the Anthropic key's, not OpenRouter's.
+name = "ben-002-livemcpbench-open"
+seed = 7
+repetitions = 3
+# None of OpenRouter's 4 USD is given to this round yet: at these counts the
+# open rounds together do not fit it (#12). Until the owner decides, a real
+# run refuses it as over budget. The budget counts the judge's cost too, so
+# it cannot cap what OpenRouter's key spends on its own.
+budget_usd = 0.0
+suites = ["livemcpbench"]
+conditions = ["C2", "C3"]
+approver = "approve_all"
+prices = "prices.toml"
+estimates = "estimates.toml"
+
+[[models]]
+provider = "openai-compatible"
+id = "qwen/qwen4-35b-a3b"
+base_url = "https://openrouter.ai/api/v1"
+key = "OPENROUTER_API_KEY"
+
+[judge]
+provider = "anthropic"
+id = "claude-sonnet-5-5"
+
+[run]
+max_tokens = 16000

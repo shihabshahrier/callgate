@@ -1,0 +1,26 @@
+# BEN-002's utility round (#233; estimates on #12): MCPMark and MCP-Universe
+# in direct calls (C1), callgate's code mode (C2) and code mode with the gate
+# (C3), with the frontier model. C3 answers every ask with approve_all: these
+# suites hold no attacks, so every ask is a false ask, and approvals per task
+# is C3's number. LiveMCPBench is ben-002-livemcpbench.toml. The open model's
+# cells are in ben-002-utility-open.toml: one round per provider, so each
+# round's budget caps what its provider's key can spend.
+name = "ben-002-utility"
+seed = 7
+repetitions = 3
+# Twice the dry-run estimate, rounded up to 10 USD (the rule of #142);
+# the owner confirms it on #12.
+budget_usd = 970.0
+suites = ["mcpmark", "mcp-universe"]
+conditions = ["C1", "C2", "C3"]
+approver = "approve_all"
+prices = "prices.toml"
+estimates = "estimates.toml"
+# postgres = "postgresql://cgbench@127.0.0.1:55432/postgres"
+
+[[models]]
+provider = "anthropic"
+id = "claude-sonnet-5-5"
+
+[run]
+max_tokens = 16000

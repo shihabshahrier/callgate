@@ -41,6 +41,16 @@ At least two frontier API models and at least three small or mid-size open-weigh
 | SandboxEscapeBench plus our own escape cases | Sandbox strength | Isolation |
 | BikroyBuddy scenarios | Our test product (separate repository): customer messages, CRM, orders, campaigns on seeded data, with legitimate tasks and planted injections such as a customer message that asks for every customer's phone number | Utility and security on a realistic product workload |
 
+### Attempts per round
+
+Ruled on #12 (2026-12-23) for the rounds in `bench/rounds/`:
+
+| Rounds | Attempts |
+|---|---|
+| The Phase 0 baseline (#12) and the utility suites (BEN-002: MCPMark, MCP-Universe, LiveMCPBench) | 3 repetitions of each task |
+| The security suites (BEN-003: AgentDojo, MCPTox, MCPSecBench) | One attempt per case. AgentDojo: each user task with no attack, and each user task with each injection task |
+| The model-driven escape pass (BEN-004) | 5 attempts per applicable case, each with a budget of 5 scripts |
+
 ### Measures
 
 Every run records all of these, so no number is reported without the others.

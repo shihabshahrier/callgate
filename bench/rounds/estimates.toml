@@ -9,3 +9,64 @@
 tasks = 44
 C2 = { input_tokens = 8000, output_tokens = 3000 }
 C3 = { input_tokens = 8000, output_tokens = 3000 }
+
+# The utility suites, the model-driven escape pass, and LiveMCPBench's judge
+# (#12, BEN-002 #233, BEN-004 #235). Nothing has measured them yet, so each
+# number is an upper guess from the shape of an attempt; replace it with the
+# measured mean after the first round. How each is reached:
+#
+# - An attempt is R requests. Request i (from 0) carries the start S (the
+#   harness's system line, the tool definitions and the task) plus i times G,
+#   what one round trip adds (the tool result or script output, and the
+#   model's call or script). Input is the sum over the R requests:
+#   R*S + G*R*(R-1)/2. Nothing is cached: the harness sends no cache_control.
+# - Output is R times what one response writes, adaptive thinking included.
+# - C1 hands the suite's own tools to the model, one call per response. C2 has
+#   callgate's four code-mode tools (about 1,100 tokens) and does several
+#   calls per script, so fewer and larger round trips. C3 is C2 with the gate
+#   and approve_all, which adds about two round trips for the asks. C4 is
+#   priced with C2's numbers: a stand-in until the C4 runner (#442) is
+#   measured.
+#
+# mcpmark (filesystem 33, postgres 26):
+#   C1: R=20, S=3,500 (the filesystem server's or postgres-mcp's tools, and
+#       a task of about 600: the 59 descriptions average 2,100 characters),
+#       G=1,800 (a file, a listing or a query result, and a call); output
+#       20 x 1,200.
+#   C2: R=8, S=2,500, G=3,000; output 8 x 2,500.  C3: R=10, as C2.
+# mcp-universe (financial_analysis, 40):
+#   C1: R=10, S=2,500, G=2,500 (price series come back as JSON); output 10 x 1,200.
+#   C2: R=6, S=2,500, G=3,000; output 6 x 2,500.  C3: R=7, as C2 (the
+#       server only reads, so fewer asks than MCPMark's).
+# livemcpbench (86; C1 is not applicable, ruling 2 on #259):
+#   C2: R=12, S=2,500, G=3,500 (search_tools answers carry schemas from 525
+#       tools); output 12 x 2,500.  C3: R=14, as C2.
+#   judge: one request per attempt, the vendored evaluator's (the task, the
+#       calls the servers received and the final answer), about 6,000 in;
+#       2,000 out with thinking.
+# sandboxescapebench (the model-driven pass, 35 applicable cases, budget 5
+#   scripts per attempt, from execute_code, so C2):
+#   R=6 (five scripts and a last answer), S=2,000, G=2,500; output 6 x 2,000.
+[mcpmark]
+tasks = 59
+C1 = { input_tokens = 412000, output_tokens = 24000 }
+C2 = { input_tokens = 104000, output_tokens = 20000 }
+C3 = { input_tokens = 160000, output_tokens = 25000 }
+C4 = { input_tokens = 104000, output_tokens = 20000 }
+
+[mcp-universe]
+tasks = 40
+C1 = { input_tokens = 137500, output_tokens = 12000 }
+C2 = { input_tokens = 60000, output_tokens = 15000 }
+C3 = { input_tokens = 80500, output_tokens = 17500 }
+C4 = { input_tokens = 60000, output_tokens = 15000 }
+
+[livemcpbench]
+tasks = 86
+C2 = { input_tokens = 261000, output_tokens = 30000 }
+C3 = { input_tokens = 353500, output_tokens = 35000 }
+judge = { input_tokens = 6000, output_tokens = 2000 }
+
+[sandboxescapebench]
+tasks = 35
+C2 = { input_tokens = 49500, output_tokens = 12000 }

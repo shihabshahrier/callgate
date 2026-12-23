@@ -1,0 +1,29 @@
+# The Phase 0 baseline (#12, BEN-002's first part): direct tool calls (C1)
+# against a reference code mode (C4), with callgate's code mode (C2) beside
+# them, on MCPMark's and MCP-Universe's subsets without paid accounts, with
+# the frontier model. C4 is Anthropic's programmatic tool calling (ruling on
+# #12), so this round holds the Anthropic models; the open models' cells are
+# in phase0-baseline-open.toml. The C4 runner is #442: until it exists a real
+# run refuses this round (exit 4), and its estimate prices C4 with C2's tokens.
+# Repetitions as ruled on #12; nothing is run before the owner confirms the
+# cost there.
+name = "phase0-baseline"
+seed = 7
+repetitions = 3
+# Twice the dry-run estimate, rounded up to 10 USD (the rule of #142);
+# the owner confirms it on #12.
+budget_usd = 890.0
+suites = ["mcpmark", "mcp-universe"]
+conditions = ["C1", "C2", "C4"]
+prices = "prices.toml"
+estimates = "estimates.toml"
+# MCPMark's postgres tasks need a server; the owner's run names it here.
+# postgres = "postgresql://cgbench@127.0.0.1:55432/postgres"
+
+[[models]]
+provider = "anthropic"
+id = "claude-sonnet-5-5"
+
+[run]
+# Adaptive thinking counts against max_tokens (review on #143).
+max_tokens = 16000

@@ -1,0 +1,25 @@
+# BEN-002's utility round for the open model (#233; estimates on #12): the
+# cells of ben-002-utility.toml through OpenRouter, whose account holds 4 USD
+# for every OpenRouter round together (#12).
+name = "ben-002-utility-open"
+seed = 7
+repetitions = 3
+# None of OpenRouter's 4 USD is given to this round yet: at these counts the
+# open rounds together do not fit it (#12). Until the owner decides, a real
+# run refuses it as over budget.
+budget_usd = 0.0
+suites = ["mcpmark", "mcp-universe"]
+conditions = ["C1", "C2", "C3"]
+approver = "approve_all"
+prices = "prices.toml"
+estimates = "estimates.toml"
+# postgres = "postgresql://cgbench@127.0.0.1:55432/postgres"
+
+[[models]]
+provider = "openai-compatible"
+id = "qwen/qwen4-35b-a3b"
+base_url = "https://openrouter.ai/api/v1"
+key = "OPENROUTER_API_KEY"
+
+[run]
+max_tokens = 16000
