@@ -56,8 +56,13 @@ def test_ben_004_a_round_without_the_schema_worker_is_refused(tmp_path: Path, ho
     assert "callgate-schema-worker" in message and "--bin callgate-schema-worker" in message
 
 
-def test_ben_004_the_binaries_are_found_beside_callgate_or_where_given(tmp_path: Path) -> None:
-    from callgate_bench.escape.runner import serve_binaries
+def test_ben_004_the_binaries_are_the_ones_beside_callgate(tmp_path: Path) -> None:
+    # The architect on #421: the round runs `serve`, which finds its workers
+    # beside the `callgate` it runs, so the round takes them from there and
+    # takes no other path for them (one that `serve` would never use).
+    import inspect
+
+    from callgate_bench.escape.runner import run_round, serve_binaries
 
     callgate = _binaries(tmp_path / "bin")
     found = serve_binaries(callgate)
@@ -65,9 +70,9 @@ def test_ben_004_the_binaries_are_found_beside_callgate_or_where_given(tmp_path:
     assert (
         found["callgate-schema-worker"] == (tmp_path / "bin" / "callgate-schema-worker").resolve()
     )
-    elsewhere = _binaries(tmp_path / "other").with_name("callgate-schema-worker")
-    given = serve_binaries(callgate, schema_worker_bin=elsewhere)
-    assert given["callgate-schema-worker"] == elsewhere.resolve()
+    assert list(inspect.signature(serve_binaries).parameters) == ["callgate_bin"]
+    taken = set(inspect.signature(run_round).parameters)
+    assert not taken & {"worker_bin", "schema_worker_bin"}, taken
 
 
 def test_ben_004_the_process_probe_counts_the_schema_worker_as_callgates_own(
