@@ -2458,8 +2458,10 @@ async fn jrn_001_with_the_task_ended_a_writer_keeps_b_at_once_and_says_the_task_
 /// frames, so the task goes to close once a quiet interval and each close
 /// falls short. Over five such closes `-wal` does not grow, and
 /// `wal_restart` does not change: the short closes' counts are kept. Once
-/// the reader ends, the next close restarts the WAL, and its write carries
-/// every close: as many as went to close, all but the last short.
+/// the reader ends, the WAL restarts, by the next cycle's restart write
+/// (its `PASSIVE` copies everything) or by a close whose `FULL` was
+/// waiting when the reader let go. That write carries every close: as
+/// many as went to close, all short but that one close if it finished.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn jrn_001_an_idle_serve_past_r_with_a_reader_holding_writes_nothing_until_it_restarts() {
     let setup = Setup::new();
@@ -2505,15 +2507,21 @@ async fn jrn_001_an_idle_serve_past_r_with_a_reader_holding_writes_nothing_until
         "a close that fell short wrote its count"
     );
 
+    let held = i64::try_from(closes_seen.hits()).expect("a count");
     snapshot.rollback().await.expect("the reader lets go");
     pool.close().await;
     restarted(&setup, Some(first), None, "the reader ended").await;
     let closes = i64::try_from(closes_seen.hits()).expect("a count");
     let after = counts(&setup.journal()).await;
     assert_eq!(
-        (after.closes, after.short_closes),
-        (closes, closes - 1),
-        "the restart write carries every close, all but the last short: {after:?}"
+        after.closes, closes,
+        "the restart write carries every close: {after:?}"
+    );
+    assert!(
+        after.short_closes == closes
+            || (after.short_closes == closes - 1 && after.short_closes >= held - 1),
+        "every close short but one that finished as the reader let go ({held} closes while \
+         it held): {after:?}"
     );
     assert!(
         wal_in_use(&setup.wal()) < WAL_CLOSE,
