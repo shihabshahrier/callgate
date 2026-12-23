@@ -4356,6 +4356,87 @@ async fn app_008_a_retry_whose_claim_lost_the_take_to_the_sweep_gets_the_runs_re
     assert_eq!(setup.received("refund"), 0, "the refund was sent");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_a_retry_whose_take_lost_to_an_end_under_way_waits_and_gets_the_runs_refusal() {
+    // Point 1 of the ruling on #291's merge of #417, `lost_claim`'s second
+    // arm. As in `a_retry_whose_claim_lost_the_take_to_the_sweep_gets_the_
+    // runs_refusal`, a retry that approves is held before its take
+    // (`hold:claim_take`), and the approval expires unused. But the retry
+    // is released while the sweep's end is still under way (held by
+    // `hold:end_refused`, after its claim and before anything of the end).
+    // The retry's take loses and finds the row claimed with no answer: it
+    // waits for that end, is not answered meanwhile, and once the end keeps
+    // the refusal it is answered with it and takes it, never
+    // `approval_pending` or `run_resuming`.
+    use crate::approval_mcp::{approve, code, complete, retry, texts};
+    let setup = Setup::new("", "60s", "");
+    with_mcp(&setup, "short_wait = \"0s\"");
+    let clock = setup.path().join("clock");
+    set_clock(&clock, 0);
+    let clock_env = clock.display().to_string();
+    let hold = setup.path().join("hold");
+    std::fs::create_dir(&hold).expect("the hold's dir");
+    let hook = format!("hold:claim_take,end_refused:{}", hold.display());
+    let (mut child, client) = serve_answering(
+        &setup,
+        &[
+            ("CALLGATE_TEST_CLOCK", clock_env.as_str()),
+            ("CALLGATE_TEST_STORE", hook.as_str()),
+        ],
+    )
+    .await;
+    let (run_id, state) =
+        asked_in_protocol(&client, &setup, RUNTIME_REFUND, Some((&hold, "claim_take"))).await;
+    let id = waits_on(&setup, &run_id).await;
+
+    let peer = client.peer().clone();
+    let approving = tokio::spawn(async move {
+        let approval = retry(execute(RUNTIME_REFUND), &state, approve());
+        tokio::time::timeout(LIMIT, peer.call_tool_once(approval))
+            .await
+            .expect("an answer in time")
+            .expect("a tools/call answer")
+    });
+    reached(&hold.join("claim_take-held"), "the retry's take of the run").await;
+    assert_eq!(
+        claimed(&setup, &run_id).await,
+        Some(false),
+        "the run was claimed before the retry's take"
+    );
+    // Past the approval's expiry: the timed sweep claims the run to end
+    // it, unused, and is held there.
+    set_clock(&clock, 3 * 60);
+    reached(&hold.join("held"), "the sweep's end of the run").await;
+    assert_eq!(claimed(&setup, &run_id).await, Some(true), "not claimed");
+    std::fs::write(hold.join("claim_take-release"), b"").expect("release the retry");
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let early = approving.is_finished();
+    std::fs::write(hold.join("release"), b"").expect("release the sweep");
+    let answer = complete(approving.await.expect("task"));
+    drop(client);
+    if tokio::time::timeout(LIMIT, child.wait()).await.is_err() {
+        let _ = child.start_kill();
+    }
+    assert!(
+        !early,
+        "the retry was answered while this process was ending the run: {answer:?}"
+    );
+    assert_runs_refusal(
+        code(&answer).as_deref(),
+        &texts(&answer),
+        (&run_id, &id),
+        "approval_expired",
+        "the retry that waited for the end",
+    );
+    ended_once(&setup, &run_id, &[("code", "approval_expired")], "the run").await;
+    assert_eq!(
+        kept(&setup, &run_id).await,
+        None,
+        "the row is still stored: the retry answered with its kept refusal did not take it"
+    );
+    assert_eq!(setup.received("refund"), 0, "the refund was sent");
+}
+
 // --- ruling 3 of 22 Dec on #291: a refused plan counts once ----------------------------------
 
 /// A script with two literal asking sites: its plan (APP-001) is one request
