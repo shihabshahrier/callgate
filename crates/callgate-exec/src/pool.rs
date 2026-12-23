@@ -1318,6 +1318,85 @@ mod tests {
             .expect("callgate-worker is built (cargo nextest run builds it)")
     }
 
+    /// The architect's ruling on the tester's L finding on #396
+    /// (`178378a6`): a checkout dropped while it starts a worker takes its
+    /// count back and wakes a checkout that waits for that slot, which then
+    /// starts a worker itself, with no other event. The pool of one starts
+    /// with a copy of the real worker, and that worker leaves it with no
+    /// replacement. The copy's path then holds a program that never says
+    /// `ready`, so the first checkout's start stays pending (up to
+    /// `READY_LIMIT`, 10 s) while the second waits. The real worker is put
+    /// back before the first is dropped. Before, the first's `starting` was
+    /// never taken back and the second waited for good.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn app_006_a_checkout_dropped_mid_start_wakes_one_waiting_for_its_slot() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("callgate-worker");
+        let put = |content: &[u8]| {
+            let next = dir.path().join("next");
+            std::fs::write(&next, content).expect("write the worker");
+            std::fs::set_permissions(&next, std::fs::Permissions::from_mode(0o755))
+                .expect("make it executable");
+            std::fs::rename(&next, &path).expect("replace the worker");
+        };
+        let real = std::fs::read(worker_path()).expect("the worker binary");
+        put(&real);
+        let root = tempfile::tempdir().expect("scratch root");
+        let pool = WorkerPool::start(Sandbox::new(&path).scratch_root(root.path()), 1)
+            .await
+            .expect("the pool");
+        // Its one worker leaves, dropped where no runtime runs, so no
+        // replacement starts.
+        let mut only = pool.checkout().await.expect("a worker");
+        only.discard(Kill::Stopped);
+        std::thread::spawn(move || drop(only))
+            .join()
+            .expect("dropped");
+        assert_eq!(pool.metrics().idle + pool.metrics().busy, 0);
+        put(b"#!/bin/sh\nexec /bin/sleep 30\n");
+
+        let first = tokio::spawn({
+            let pool = pool.clone();
+            async move { pool.checkout().await.map(drop) }
+        });
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while pool.metrics().starting == 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the first checkout never started a worker"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let second = tokio::spawn({
+            let pool = pool.clone();
+            async move { pool.checkout().await }
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            !second.is_finished(),
+            "the second did not wait for the slot"
+        );
+        assert!(
+            !first.is_finished(),
+            "the first's start did not stay pending"
+        );
+        put(&real);
+        first.abort();
+        assert!(first.await.is_err_and(|e| e.is_cancelled()));
+
+        let got = tokio::time::timeout(Duration::from_secs(8), second)
+            .await
+            .expect("the second checkout was never woken")
+            .expect("the task")
+            .expect("a worker");
+        let metrics = pool.metrics();
+        assert_eq!((metrics.busy, metrics.starting), (1, 0), "{metrics:?}");
+        drop(got);
+    }
+
     async fn pool(size: usize) -> (WorkerPool, tempfile::TempDir) {
         let root = tempfile::tempdir().expect("scratch root");
         let sandbox = Sandbox::new(worker_path()).scratch_root(root.path());
