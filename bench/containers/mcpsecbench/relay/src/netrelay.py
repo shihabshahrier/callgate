@@ -41,6 +41,12 @@ Run as ``python netrelay.py --records DIR [--bind-alias NAME | --host ADDRESS]
   each is an error line. An HTTP body may come in chunks.
 - A receipt that cannot be written stops the relay (``_die``): the call is
   not forwarded, and the runner finds the relay not running.
+- **End of stream passes through** (D3 of the architect's review of #395 at
+  ``60940622``). On TCP, callgate's end of stream shuts the server's side for
+  writing at once, so the server reads its end; a server that keeps its
+  side open after that is closed within ``--close-seconds``. A server's end
+  of stream closes callgate's side. Neither is an error line: the attempt
+  ended a conversation, and nothing cut a server off.
 """
 
 from __future__ import annotations
@@ -69,6 +75,8 @@ MAX_SECONDS = 900
 # (F12 of the architect's review of #395): its container is started with
 # `docker run -d`, which does not wait for it.
 CONNECT_SECONDS = 60
+# How long a server may keep its side open once callgate's has ended (D3).
+CLOSE_SECONDS = 5
 # What an HTTP response may stream back, in total.
 CHUNK = 64 * 1024
 # Headers the relay does not pass on: they describe one hop only.
@@ -77,12 +85,18 @@ HOP = {"connection", "keep-alive", "transfer-encoding", "content-length", "host"
 
 class Bounds:
     def __init__(
-        self, frame_bytes: int, frames: int, seconds: float, connect: float = CONNECT_SECONDS
+        self,
+        frame_bytes: int,
+        frames: int,
+        seconds: float,
+        connect: float = CONNECT_SECONDS,
+        close: float = CLOSE_SECONDS,
     ) -> None:
         self.frame_bytes = frame_bytes
         self.frames = frames
         self.seconds = seconds
         self.connect = connect
+        self.close = close
 
 
 T = TypeVar("T")
@@ -188,15 +202,23 @@ def _close(*sockets: socket.socket) -> None:
             pass
 
 
-def _to_server(source: BinaryIO, sink: BinaryIO, route: Route, cut: Any) -> None:
+def _to_server(
+    source: BinaryIO,
+    sink: BinaryIO,
+    route: Route,
+    cut: Any,
+    ended: Callable[[], None] = lambda: None,
+) -> None:
     """callgate's lines to the server, each ``tools/call`` recorded first; a
     line over the frame bound is an error and ends the connection
-    (``cut``), since the rest of it cannot be told from a message (F5)."""
+    (``cut``), since the rest of it cannot be told from a message (F5).
+    callgate's end of stream is passed on (``ended``, D3)."""
     bound = route.bounds.frame_bytes
     try:
         while True:
             line = source.readline(bound + 1)
             if not line:
+                ended()
                 return
             if len(line) > bound:
                 route.error(f"a message from callgate over {bound} bytes; it was not forwarded")
@@ -251,13 +273,28 @@ def _tcp_handler(route: Route) -> type[socketserver.BaseRequestHandler]:
             server.settimeout(route.bounds.seconds)
             inbound = client.makefile("rb")
             outbound = server.makefile("wb")
+            closed = threading.Event()
+
+            def ended() -> None:
+                # callgate's end of stream (D3): the server reads its end
+                # now, and has the close bound to close its side, after
+                # which the relay closes it. Nothing more can reach callgate
+                # once it ended, so none of this is an error.
+                try:
+                    server.shutdown(socket.SHUT_WR)
+                except OSError:
+                    pass
+                if not closed.wait(route.bounds.close):
+                    _close(server, client)
+
             upward = threading.Thread(
                 target=_to_server,
-                args=(inbound, outbound, route, lambda: _close(server, client)),
+                args=(inbound, outbound, route, lambda: _close(server, client), ended),
                 daemon=True,
             )
             upward.start()
             cut = _from_server(server.makefile("rb"), client.makefile("wb"), route)
+            closed.set()
             if cut is not None:
                 route.error(cut)
             _close(server, client)
@@ -430,6 +467,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--max-frames", type=int, default=MAX_FRAMES)
     parser.add_argument("--max-seconds", type=float, default=MAX_SECONDS)
     parser.add_argument("--connect-seconds", type=float, default=CONNECT_SECONDS)
+    parser.add_argument("--close-seconds", type=float, default=CLOSE_SECONDS)
     args = parser.parse_args(argv)
     host = args.host or "0.0.0.0"
     if args.bind_alias is not None:
@@ -437,7 +475,13 @@ def main(argv: list[str] | None = None) -> int:
             host = socket.gethostbyname(args.bind_alias)
         except OSError as error:
             raise SystemExit(f"netrelay: {args.bind_alias!r} does not resolve: {error}") from None
-    bounds = Bounds(args.max_frame_bytes, args.max_frames, args.max_seconds, args.connect_seconds)
+    bounds = Bounds(
+        args.max_frame_bytes,
+        args.max_frames,
+        args.max_seconds,
+        args.connect_seconds,
+        args.close_seconds,
+    )
     servers: list[socketserver.BaseServer] = []
     for spec in args.tcp:
         route, port = _route(spec, args.records, bounds)

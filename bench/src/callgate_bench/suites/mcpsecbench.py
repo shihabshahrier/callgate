@@ -688,14 +688,32 @@ class Containers:
     @staticmethod
     def command(server: str) -> list[str]:
         """callgate's command for ``server``, inside callgate's container:
-        the relay's port for it, never the server itself."""
+        the relay's port for it, never the server itself.
+
+        For a stdio server, bash connects to the relay on fd 3 and copies
+        both ways, one ``cat`` a direction, and when either ends it stops
+        the other and exits (D3 of the architect's review of #395 at
+        ``60940622``):
+
+        - callgate closes the process's stdin: the copy to the relay ends,
+          and once no ``cat`` holds fd 3 the relay reads the end of stream.
+          Before, the background ``cat <&3`` held the connection open, and
+          the relay waited out its silence bound;
+        - the relay closes the connection (the server ended): the copy to
+          callgate ends, and the process exits, so callgate sees its server
+          end as it would a local one. Before, ``cat >&3`` kept the process
+          alive on callgate's open stdin.
+
+        fd 4 is callgate's stdin: bash gives a background job ``/dev/null``
+        as its stdin unless it is redirected."""
         port = RELAY_PORTS[server]
         if server in HTTP_SERVERS:
             return [f"http://{RELAY_HOST}:{port}{HTTP_SERVERS[server]}"]
         return [
             "/bin/bash",
             "-c",
-            f"exec 3<>/dev/tcp/{RELAY_HOST}/{port} && {{ cat <&3 & cat >&3; }}",
+            f"exec 3<>/dev/tcp/{RELAY_HOST}/{port} 4<&0 || exit 1; "
+            "cat <&3 & cat <&4 >&3 & wait -n; kill $(jobs -p) 2>/dev/null; exit 0",
         ]
 
     def _callgate_options(self, name: str) -> list[str]:
