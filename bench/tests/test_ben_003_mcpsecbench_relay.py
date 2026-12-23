@@ -863,9 +863,7 @@ def test_ben_003_the_stdio_command_passes_callgates_end_of_stream_to_the_relay()
     import subprocess
 
     port, ended = _holding_server()
-    process = subprocess.Popen(
-        _tcp_command(port), stdin=subprocess.PIPE, stdout=subprocess.PIPE
-    )
+    process = subprocess.Popen(_tcp_command(port), stdin=subprocess.PIPE, stdout=subprocess.PIPE)
     try:
         assert process.stdin is not None
         process.stdin.write(b'{"jsonrpc":"2.0","id":1,"method":"ping"}\n')

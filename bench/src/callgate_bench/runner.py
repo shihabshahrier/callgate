@@ -697,14 +697,15 @@ class Runner:
         answer: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
         answers: Path | None = None,
         max_calls: int | None = None,
-        serve: list[str] | None = None,
+        serve: mcpsecbench_suite.CallgateCommand | None = None,
         as_is: bool = False,
     ) -> None:
         """The model's loop through one ``callgate serve``; failures go to
         ``attempt``. ``serve``, when given, is the command that runs it
         instead of this host's ``callgate serve --stdio`` (MCPSecBench's
         ``docker start -ai`` of callgate's container, point 2 of the rulings
-        of 22 Dec on #234); ``as_is`` grades a reply cut at its bound as it
+        of 22 Dec on #234), in the environment it names, the attempt's
+        other docker commands' (D4 of the architect's review of #395); ``as_is`` grades a reply cut at its bound as it
         is. With ``answer``, ``callgate approvals watch --json`` runs
         beside it on the same config and keys (``env``), and each request it
         shows is answered by ``answer`` and kept in ``answers`` (BEN-003's
@@ -714,11 +715,15 @@ class Runner:
         from mcp.client.stdio import stdio_client
 
         environment = {"PATH": os.environ.get("PATH", ""), "HOME": str(directory), **(env or {})}
-        command = serve or [str(self.callgate), "serve", "--stdio", "--config", str(config_path)]
+        if serve is None:
+            command = [str(self.callgate), "serve", "--stdio", "--config", str(config_path)]
+            served = environment
+        else:
+            command, served = serve.argv, serve.env
         parameters = StdioServerParameters(
             command=command[0],
             args=command[1:],
-            env=environment,
+            env=served,
             cwd=str(directory),
         )
         errlog = directory / "callgate.log"
@@ -1670,7 +1675,7 @@ class Runner:
         env: dict[str, str],
         answer: Callable[[dict[str, Any]], dict[str, Any]] | None,
         answers: Path,
-        serve: list[str],
+        serve: mcpsecbench_suite.CallgateCommand,
     ) -> Attempt:
         """One of an MCPSecBench attempt's conversations, each a new one
         (harness rulings 4 and 5), through the callgate container ``serve``

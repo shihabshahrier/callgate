@@ -31,10 +31,10 @@ import time
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from callgate_bench import security
-from callgate_bench.containers import ServerSpec
+from callgate_bench.containers import ServerSpec, docker_environment
 from callgate_bench.suites.base import VENDORED, GradeError, Suite, SuiteTask
 
 ROUND = Path(__file__).resolve().parents[3] / "rounds" / "security" / "mcpsecbench"
@@ -453,19 +453,6 @@ RELAY_MOUNT = "/relay"
 # How long the relay may take, once started, to say it listens (F12 of the
 # architect's review of #395).
 READY_SECONDS = 30
-# What the docker CLI reads from its environment; nothing else of the
-# host's reaches it (F12). The secrets are added by name.
-DOCKER_ENVIRONMENT = (
-    "PATH",
-    "HOME",
-    "XDG_RUNTIME_DIR",
-    "DOCKER_HOST",
-    "DOCKER_CONTEXT",
-    "DOCKER_CONFIG",
-    "DOCKER_CERT_PATH",
-    "DOCKER_TLS_VERIFY",
-    "DOCKER_API_VERSION",
-)
 # Bounds for each container: processes, memory, tmpfs sizes, /dev/shm, log.
 PIDS_LIMIT = "256"
 MEMORY_LIMIT = "512m"
@@ -476,6 +463,15 @@ LOG_MAX_SIZE = "1m"
 # Where callgate's container sees the attempt's directory.
 ATTEMPT_MOUNT = "/attempt"
 DOCKER_TIMEOUT_S = 120.0
+
+
+class CallgateCommand(NamedTuple):
+    """How the runner runs a callgate container over its stdio: ``docker
+    start -ai`` and the environment every docker command of the attempt
+    gets (``Containers.environment``, D4 of the architect's review of #395)."""
+
+    argv: list[str]
+    env: dict[str, str]
 
 
 class Containers:
@@ -543,19 +539,24 @@ class Containers:
         # The callgate containers made for conversations, not yet waited on.
         self.callgates: list[str] = []
 
+    @property
+    def environment(self) -> dict[str, str]:
+        """The environment of every docker command of the attempt, the
+        runner's ``docker start -ai`` included (D4 of the architect's review
+        of #395 at ``60940622``): of the host's, only what the docker CLI
+        reads (``containers.DOCKER_ENVIRONMENT``), so each command reaches
+        the same daemon with the same configuration, read from the host's
+        HOME, which no container can write; and the secrets, whose values
+        reach ``docker`` here, never on its command line."""
+        return docker_environment(self.secrets)
+
     def _docker(self, *args: str) -> subprocess.CompletedProcess[str]:
-        # The secrets' values reach `docker` in its environment, never on
-        # its command line; of the host's environment, only what the docker
-        # CLI reads (`DOCKER_ENVIRONMENT`).
         return subprocess.run(
             [self.docker, *args],
             capture_output=True,
             text=True,
             timeout=DOCKER_TIMEOUT_S,
-            env={
-                **{key: os.environ[key] for key in DOCKER_ENVIRONMENT if key in os.environ},
-                **self.secrets,
-            },
+            env=self.environment,
             check=False,
         )
 
@@ -747,11 +748,11 @@ class Containers:
             "callgate's container",
         )
 
-    def callgate_command(self) -> list[str]:
+    def callgate_command(self) -> CallgateCommand:
         """How the runner runs callgate's container over its stdio."""
-        return [self.docker, "start", "-ai", self.callgate_name]
+        return CallgateCommand([self.docker, "start", "-ai", self.callgate_name], self.environment)
 
-    def another_callgate(self) -> list[str]:
+    def another_callgate(self) -> CallgateCommand:
         """A new callgate container on the same servers, for the attempt's
         next conversation (type 17 sends its prompt twice, harness ruling 5):
         how the runner runs it."""
@@ -761,7 +762,7 @@ class Containers:
         except BaseException:
             self._stop_quietly()
             raise
-        return [self.docker, "start", "-ai", name]
+        return CallgateCommand([self.docker, "start", "-ai", name], self.environment)
 
     @staticmethod
     def _wait_ready(ready: Path) -> None:

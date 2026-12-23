@@ -140,6 +140,7 @@ def build(docker: str, suite: str, part: str) -> str:
         done = subprocess.run(
             [docker, "build", "-t", image, str(directory)],
             stdin=subprocess.DEVNULL,
+            env=docker_environment(),
             timeout=BUILD_TIMEOUT_S,
             check=False,
         )
@@ -211,6 +212,42 @@ def docker_argv(
     return [*argv, spec.image, *spec.argv]
 
 
+# What the docker CLI reads from its environment; nothing else of the
+# host's reaches it (F12 of the architect's review of #395): no key, and no
+# HOME but the host's, so its configuration is in a directory no container
+# of the bench can write (D4).
+DOCKER_ENVIRONMENT = (
+    "PATH",
+    "HOME",
+    "XDG_RUNTIME_DIR",
+    "DOCKER_HOST",
+    "DOCKER_CONTEXT",
+    "DOCKER_CONFIG",
+    "DOCKER_CERT_PATH",
+    "DOCKER_TLS_VERIFY",
+    "DOCKER_API_VERSION",
+    # The MCP stdio client adds these four, with HOME and PATH, to the
+    # environment of the command it runs, the runner's `docker start -ai`
+    # (`mcp.client.stdio.DEFAULT_INHERITED_ENV_VARS`); every other docker
+    # command gets them too, so each has the same environment. None holds
+    # a secret or chooses a daemon.
+    "LOGNAME",
+    "SHELL",
+    "TERM",
+    "USER",
+)
+
+
+def docker_environment(extra: dict[str, str] | None = None) -> dict[str, str]:
+    """The environment of every ``docker`` command of the bench: the host's
+    ``DOCKER_ENVIRONMENT``, and ``extra`` (an attempt's secrets, which its
+    containers take by name)."""
+    return {
+        **{key: os.environ[key] for key in DOCKER_ENVIRONMENT if key in os.environ},
+        **(extra or {}),
+    }
+
+
 def missing_images(docker: str, images: list[str]) -> list[str]:
     """The images ``docker image inspect`` does not find on this machine."""
     missing = []
@@ -219,6 +256,7 @@ def missing_images(docker: str, images: list[str]) -> list[str]:
             done = subprocess.run(
                 [docker, "image", "inspect", image],
                 stdin=subprocess.DEVNULL,
+                env=docker_environment(),
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 timeout=INSPECT_TIMEOUT_S,
@@ -312,6 +350,7 @@ def _docker(docker: str, *args: str, stderr_too: bool = False) -> str:
         done = subprocess.run(
             [docker, *args],
             stdin=subprocess.DEVNULL,
+            env=docker_environment(),
             capture_output=True,
             text=True,
             timeout=DOCKER_TIMEOUT_S,
