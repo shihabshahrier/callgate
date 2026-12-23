@@ -830,21 +830,20 @@ impl<'a> Suspend<'a> {
         }
     }
 
-    /// Claims the stored run for `approval_id`: `true` once, for the live
-    /// run whose answer came within the short wait; `false` when a resume
-    /// on any replica claimed it first.
-    pub(crate) async fn claim(&self, approval_id: &str) -> bool {
-        match self
-            .suspensions
+    /// Claims the stored run for `approval_id`: `Ok(true)` once, for the
+    /// live run whose answer came within the short wait; `Ok(false)` when
+    /// a resume on any replica claimed it first. `Err` when the store
+    /// cannot tell: the run was not claimed here, and is not known to be
+    /// claimed elsewhere, so it stays stored for its next continuation (D
+    /// of the review of #419).
+    pub(crate) async fn claim(&self, approval_id: &str) -> Result<bool, StoreError> {
+        self.suspensions
             .take(&self.snapshot.run_id, approval_id)
             .await
-        {
-            Ok(taken) => taken.is_some(),
-            Err(error) => {
+            .map(|taken| taken.is_some())
+            .inspect_err(|error| {
                 tracing::warn!(run_id = %self.snapshot.run_id, error = %error, "a stored run could not be claimed");
-                false
-            }
-        }
+            })
     }
 
     /// How long the run keeps its worker while it waits.

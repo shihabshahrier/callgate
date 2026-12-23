@@ -45,6 +45,8 @@ A script with a call site whose known arguments name one is not run (APP-001; th
 
 The policy asks for a person's approval, and no approval channel can take the request (`[approvals] channels` names none, the default), or the request could not be made, so the call is refused at once (APP-005).
 
+A script whose plan wait was stored (APP-001, #397) gets it too when the plan it continues under can no longer be read: an item's seal is broken (journaled as `approval_invalid`), the plan's request is still pending or names another run, or the script's MAC does not name this script, run and request. The store was changed. The run ends there with nothing run, its answer kept on its row, and the next `resume_run` gets it.
+
 ```text
 approval_unavailable: `shop__orders_refund` needs a person's approval (rule `refunds-need-approval`). Refunds over 100 need a person. Do not retry this call; ask the user to make it, or to change the policy.
 ```
@@ -172,7 +174,7 @@ The answer codes (APP-005; the architect's ruling of 2026-11-11 on #217): what h
 
 ### invalid_answer
 
-An answer to an approval request was refused: through the MCP channel, a `requestState` that does not verify, or an answer that is not in the request's form (APP-005; interface.md, "Approval callback"). Nothing was decided, and the request stays pending: another answer can still decide it, through any channel. A plan's `requestState` retried with a call that is not the plan's script, or the state of another run's plan, is refused the same way, before its answer is taken (#397). A script whose plan was approved, but which analyzed again no longer gives that plan (the policy or the tools changed since), also gets `invalid_answer`: the plan changed since it was approved, nothing ran, and the script must be run again for a new plan; a stored run that found it ends there (#397). A `requestState` whose request has expired is not refused this way: the retry gets the call's result, or `approval_decided`. The local callback's listener and `callgate approvals` refuse such answers with the same code.
+An answer to an approval request was refused: through the MCP channel, a `requestState` that does not verify, or an answer that is not in the request's form (APP-005; interface.md, "Approval callback"). Nothing was decided, and the request stays pending: another answer can still decide it, through any channel. A plan's `requestState` retried with a call that is not the plan's script, or the state of another run's plan, is refused the same way, before its answer is taken (#397). A script whose plan was approved, but which analyzed again no longer gives that plan (the policy, the tools, or the labels of what the conversation has read changed since), also gets `invalid_answer`: the plan changed since it was approved, nothing ran, and the script must be run again for a new plan; a stored run that found it ends there (#397). A `requestState` whose request has expired is not refused this way: the retry gets the call's result, or `approval_decided`. The local callback's listener and `callgate approvals` refuse such answers with the same code.
 
 ```text
 invalid_answer: The approval answer was refused. The requestState does not verify; the request stays pending. Answer again with the same requestState, or answer through another channel.
@@ -181,6 +183,8 @@ invalid_answer: The approval answer was refused. The requestState does not verif
 ### approval_decided
 
 An answer came for an approval request that is decided already: approved, denied or expired, through any channel (APP-005). The first answer decides, so this one was not taken, and nothing was sent again. The message says how and through which channel it was decided.
+
+A plan's `requestState` retry gets it too once the plan's run went on or ended in another call (APP-001): the plan is claimed once, by whoever runs its script or ends its run, so a retry after its end ends nothing again (#397).
 
 ```text
 approval_decided: The approval request was decided already, so this answer was not taken. It was approved through the mcp channel. Do not answer it again; the call went on with its decision.

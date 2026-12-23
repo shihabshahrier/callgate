@@ -350,9 +350,10 @@ pub(crate) trait Resume: Send + Sync {
     /// Whether run `run_id` of the caller is stored: waiting, going on, or
     /// ended with its answer kept. A plan's `requestState` retry of a run
     /// stored while it waited for its plan continues it as a stored run's
-    /// retry does (#397).
-    async fn stores(&self, _run_id: &str) -> bool {
-        false
+    /// retry does (#397). `Err`, with the retry's answer, when the store
+    /// cannot tell (C of the review of #419).
+    async fn stores(&self, _run_id: &str) -> Result<bool, CallToolResult> {
+        Ok(false)
     }
 }
 
@@ -362,10 +363,13 @@ impl Approver {
     /// joins to the retry's conversations first, or resumes its stored run
     /// through `resume`; a 2026-07-28 client that can be asked runs the
     /// call as a task, which returns `input_required` when it asks; any
-    /// other call is made as it is.
+    /// other call is made as it is. `script` is the call's script, for an
+    /// `execute_code`: a plan's retry is the plan's only if it is (criterion
+    /// 8b of #397).
     pub(crate) async fn respond<F, Fut>(
         self: &Arc<Self>,
         from: &CallContext,
+        script: Option<&str>,
         resume: Option<&dyn Resume>,
         joins: &dyn Joins,
         call: F,
@@ -378,7 +382,9 @@ impl Approver {
             return call(from.clone()).await.map(Into::into);
         };
         if let Some(retry) = from.retry() {
-            return self.retry(mcp, retry, from, resume, joins, call).await;
+            return self
+                .retry(mcp, retry, from, script, resume, joins, call)
+                .await;
         }
         if !matches!(from.ask(), Some(ClientAsk::InputRequired)) {
             return call(from.clone()).await.map(Into::into);
@@ -423,11 +429,13 @@ impl Approver {
     /// conversations (`joins`; L1 of the re-check of #281): before the
     /// answer is taken, so a run that goes on decides its later calls with
     /// their taint too.
+    #[allow(clippy::too_many_arguments)]
     async fn retry<F, Fut>(
         self: &Arc<Self>,
         mcp: &McpChannel,
         retry: &Retry,
         from: &CallContext,
+        script: Option<&str>,
         resume: Option<&dyn Resume>,
         joins: &dyn Joins,
         call: F,
@@ -439,13 +447,29 @@ impl Approver {
         let Some(state) = self.verified(&retry.state) else {
             return Ok(refusal("the requestState does not verify").into());
         };
+        // A plan's state on a call that is not the plan's script changes
+        // nothing, in every mode (criterion 8b of #397).
+        if let Some(refused) = self.not_the_plans_script(&state, script).await {
+            return Ok(refused.into());
+        }
         let id = state.approval_id.clone();
         let now = self.engine().now_ms();
         let waiting = lock(&mcp.waiting).remove(&id);
         // A plan's request whose script's run is stored (#397): a stored
-        // run's retry, below.
+        // run's retry, below. A store that cannot tell refuses the retry,
+        // and nothing is taken: on the path of a run not stored, the
+        // script would run beside its stored row (C of the review of
+        // #419).
         let stored_plan = match (state.plan, state.run_id.as_deref(), resume) {
-            (true, Some(run_id), Some(resume)) => resume.stores(run_id).await,
+            (true, Some(run_id), Some(resume)) => match resume.stores(run_id).await {
+                Ok(stored) => stored,
+                Err(refused) => {
+                    if let Some(waiting) = waiting {
+                        lock(&mcp.waiting).insert(id, waiting);
+                    }
+                    return Ok(refused.into());
+                }
+            },
             _ => false,
         };
         // A plan's request, with no call of this process waiting for it (it
@@ -941,6 +965,46 @@ impl Approver {
         )
     }
 
+    /// The refusal of a plan's `requestState` retry, with `state`, whose
+    /// call is not the plan's script (criterion 8b of #397): `script` is
+    /// the call's, and a call other than `execute_code` has none, so it is
+    /// never the plan's, in any mode (B of the review of #419).
+    /// `invalid_answer`, before its answer is taken: the request stays as
+    /// it was, nothing is journaled and a stored run stays stored. The
+    /// script's MAC is checked first, and reads none of the plan's items
+    /// (N3 of the re-check of #288). A request that cannot be read refuses
+    /// the retry with `journal_error`, nothing taken. `None` when the state
+    /// is not a plan's, is past its request's expiry or names a request
+    /// that is gone, or when the call is the plan's script: the retry goes
+    /// on, and is answered where its request is read.
+    async fn not_the_plans_script(
+        &self,
+        state: &RequestState,
+        script: Option<&str>,
+    ) -> Option<CallToolResult> {
+        if !state.plan {
+            return None;
+        }
+        let run_id = state.run_id.as_deref()?;
+        let approval_id = state.approval_id.as_str();
+        let engine = self.engine();
+        let now = engine.now_ms();
+        let row = match engine.row(approval_id).await {
+            Ok(row) => row?,
+            Err(error) => {
+                tracing::warn!(approval_id, error = %error, "a plan's request cannot be read");
+                return Some(error_result(&crate::suspend::store_unavailable(run_id)));
+            }
+        };
+        if row.expires_at_ms <= now {
+            return None;
+        }
+        let ours = row.run_id == run_id
+            && row.user == crate::calls::LOCAL_USER
+            && script.is_some_and(|code| engine.plan_script_is(&row, code, now));
+        (!ours).then(|| error_result(&crate::script::not_the_plan(run_id, approval_id)))
+    }
+
     /// The run and the plan request a `requestState` retry of `from` names,
     /// when it is a plan's, verified (APP-001): `execute_code` then runs the
     /// retried script under that plan instead of asking again.
@@ -1345,7 +1409,7 @@ mod tests {
         let (release, released) = tokio::sync::oneshot::channel::<()>();
         let from = CallContext::new().with_ask(ClientAsk::InputRequired);
         let response = approver
-            .respond(&from, None, &NoRun, move |context| async move {
+            .respond(&from, None, None, &NoRun, move |context| async move {
                 let input = context.input().expect("a channel for input").clone();
                 input.send_replace(Some(asked));
                 let _ = released.await;
@@ -1452,7 +1516,9 @@ mod tests {
                 .with_ask(ClientAsk::InputRequired)
                 .with_retry(retry);
             let response = approver
-                .respond(&from, None, &NoRun, |_| async { panic!("no call is made") })
+                .respond(&from, None, None, &NoRun, |_| async {
+                    panic!("no call is made")
+                })
                 .await
                 .expect("a response");
             let CallToolResponse::Complete(result) = response else {
