@@ -316,15 +316,18 @@ impl AnswerForm {
 /// string, a number or a boolean, with the call's value. An argument the
 /// host's redaction touched (`detail.redacted`) is offered to no one,
 /// whatever its shown value looks like: nobody can see it (finding 6 of
-/// the review of #273).
+/// the review of #273). Nor is a plan site's dynamic argument
+/// (`detail.dynamic`, APP-001), whose shown value is its expression's text.
 pub fn offer(detail: &Value) -> Map<String, Value> {
     let Some(arguments) = detail["arguments"].as_object() else {
         return Map::new();
     };
-    let redacted: BTreeSet<&str> = detail["redacted"]
-        .as_array()
-        .map(|keys| keys.iter().filter_map(Value::as_str).collect())
-        .unwrap_or_default();
+    let redacted: BTreeSet<&str> = ["redacted", "dynamic"]
+        .iter()
+        .filter_map(|key| detail[*key].as_array())
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
     arguments
         .iter()
         .filter(|(key, value)| {
@@ -336,8 +339,10 @@ pub fn offer(detail: &Value) -> Map<String, Value> {
 }
 
 /// A JSON value read only to find a key repeated in an object, at any
-/// depth: deserializing it fails there (finding 7 of the review of #273).
-struct NoRepeatedKey;
+/// depth: deserializing it fails there (finding 7 of the review of #273),
+/// with an error that names the key. `policy explain`'s call file is read
+/// with it too (GAT-008).
+pub(crate) struct NoRepeatedKey;
 
 impl<'de> Deserialize<'de> for NoRepeatedKey {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -384,9 +389,10 @@ impl<'de> Visitor<'de> for NoRepeatedKey {
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self, A::Error> {
         let mut keys = HashSet::new();
         while let Some(key) = map.next_key::<String>()? {
-            if !keys.insert(key) {
-                return Err(serde::de::Error::custom("a repeated key"));
+            if keys.contains(&key) {
+                return Err(serde::de::Error::custom(format!("repeated key `{key}`")));
             }
+            keys.insert(key);
             map.next_value::<NoRepeatedKey>()?;
         }
         Ok(self)

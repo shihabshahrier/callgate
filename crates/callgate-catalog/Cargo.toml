@@ -9,7 +9,7 @@ rust-version.workspace = true
 # Published with the facade that depends on it (decisions.md: each release
 # publishes the dependency closure of `callgate` and `callgate-cli`).
 readme = "README.md"
-include = ["src/**/*", "README.md"]
+include = ["src/**/*", "README.md", "LICENSE", "NOTICE"]
 
 [dependencies]
 base64.workspace = true
@@ -18,23 +18,32 @@ base64.workspace = true
 callgate-gate.workspace = true
 # Python identifiers, the rule the worker binds names by.
 callgate-proto.workspace = true
-jsonschema.workspace = true
 rmcp.workspace = true
 # `callgate.lock`, parsed strictly (CON-004).
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 
+# APP-001's plan extractor parses scripts with the parser Monty runs them
+# with (ADR-013).
+ruff_python_ast.workspace = true
+ruff_python_parser.workspace = true
+ruff_text_size.workspace = true
+
 [dev-dependencies]
+# The schema work in this process, for the tests (#347): the catalog itself
+# never links `jsonschema` (`cargo xtask schema-deps`).
+callgate-schema.workspace = true
 insta.workspace = true
 proptest.workspace = true
 rmcp.workspace = true
 rstest.workspace = true
-ruff_python_ast.workspace = true
-ruff_python_parser.workspace = true
-ruff_text_size.workspace = true
 tiktoken-rs.workspace = true
 serde_json.workspace = true
+
+# DIS-001's budget test times each search on the thread's CPU clock (#415).
+[target.'cfg(unix)'.dev-dependencies]
+rustix = { workspace = true, features = ["time"] }
 
 [lints]
 workspace = true

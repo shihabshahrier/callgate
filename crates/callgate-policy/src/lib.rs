@@ -26,6 +26,7 @@ use serde_json::Value as Json;
 
 pub mod budgets;
 pub mod labels;
+pub mod presets;
 
 /// A rule's or a decision's verdict.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -145,6 +146,9 @@ pub struct CallFacts {
     run_calls: u64,
     /// The labels the run has seen (GAT-004), as `run.seen` reads them.
     run_taint: Vec<String>,
+    /// The labels the conversation has seen (GAT-005), as `conv.seen`
+    /// reads them.
+    conversation_taint: Vec<String>,
 }
 
 impl CallFacts {
@@ -159,6 +163,7 @@ impl CallFacts {
             labels_known: false,
             run_calls: 0,
             run_taint: Vec::new(),
+            conversation_taint: Vec::new(),
         }
     }
 
@@ -194,6 +199,18 @@ impl CallFacts {
     /// has read so far, which `run.seen` tests in every form.
     pub fn run_taint(mut self, labels: impl IntoIterator<Item = impl Into<String>>) -> Self {
         self.run_taint = labels.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// The conversation's taint (GAT-005): the source labels of everything
+    /// that reached the model in this conversation before the call, which
+    /// `conv.seen` tests in every form. The host reads it from the store,
+    /// expired or not, with its own clock; the policy reads no clock.
+    pub fn conversation_taint(
+        mut self,
+        labels: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        self.conversation_taint = labels.into_iter().map(Into::into).collect();
         self
     }
 }
@@ -265,6 +282,9 @@ struct Compiled {
     shortcut: Shortcut,
     /// What the condition reads that may not be known yet.
     needs: Needs,
+    /// What the condition reads of a call that a plan preview may not know
+    /// yet (APP-001).
+    reads: Reads,
     /// The condition's `matches()` patterns that set the `i` flag.
     case_insensitive: Vec<String>,
     reason: Option<String>,
@@ -272,15 +292,15 @@ struct Compiled {
     source: Rule,
 }
 
-/// What a condition reads beyond the call itself. Conversation taint is not
-/// tracked yet (GAT-005): until it is, a condition that reads it evaluates
-/// fail-closed, like a condition that fails at run time (false for an allow
-/// rule, true for an ask or deny rule). Run taint is tracked (GAT-004), so
-/// `run.seen` evaluates.
+/// What a condition reads beyond the call itself. Run taint (GAT-004) and
+/// conversation taint (GAT-005) are tracked, so `run.seen` and `conv.seen`
+/// evaluate. A `seen()` on anything else reads no taint: a condition with
+/// it evaluates fail-closed, like a condition that fails at run time (false
+/// for an allow rule, true for an ask or deny rule).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Needs {
-    /// Conversation taint: `conv`, `conv.seen()` (GAT-005), or `seen()` on
-    /// anything but `run`.
+    /// Taint that is not tracked: `seen()` on anything but `run` and `conv`
+    /// (`args.seen("x")`, whose list the model writes).
     pub taint: bool,
     /// Tool labels: `tool.sources`, `tool.sinks` (GAT-003). A label's own
     /// condition cannot read them.
@@ -341,6 +361,10 @@ impl Policy {
                 }
                 None => (None, Needs::default(), Vec::new(), Vec::new(), Vec::new()),
             };
+            let reads = when
+                .as_ref()
+                .map(|condition| condition_reads(condition.expression()))
+                .unwrap_or_default();
             let shortcut = when
                 .as_ref()
                 .map(|condition| Shortcut::of(condition.expression()))
@@ -354,6 +378,7 @@ impl Policy {
                 tested,
                 shortcut,
                 needs,
+                reads,
                 case_insensitive,
                 reason: rule.reason.clone(),
                 source: rule,
@@ -414,6 +439,11 @@ impl Policy {
         }
         self.budgets = budgets;
         Ok(self)
+    }
+
+    /// Every budget, sorted by id.
+    pub fn budgets(&self) -> &[budgets::Budget] {
+        &self.budgets
     }
 
     /// The budgets that count calls to `tool`, sorted by id.
@@ -479,9 +509,44 @@ impl Policy {
         self.rules.iter().any(|rule| rule.verdict == Verdict::Ask)
     }
 
+    /// Of the rule ids `matched`, those whose verdict is `ask`, in order:
+    /// the rules that ask in an evaluation that matched them (APP-001,
+    /// ruling 7 on #288). An id that is no rule of this policy is left out.
+    pub fn asking(&self, matched: &[String]) -> Vec<String> {
+        matched
+            .iter()
+            .filter(|id| {
+                self.rules
+                    .iter()
+                    .any(|rule| &rule.id == *id && rule.verdict == Verdict::Ask)
+            })
+            .cloned()
+            .collect()
+    }
+
     /// Decides on one call. Deterministic: the same policy and call always give
     /// the same evaluation.
     pub fn evaluate(&self, call: &CallFacts) -> Evaluation {
+        self.evaluate_in(call, None).0
+    }
+
+    /// A plan preview's evaluation of `call` (APP-001): what
+    /// [`evaluate`](Self::evaluate) gives, in the same code, deciding only
+    /// with the rules whose conditions read nothing in `unknowns`; and
+    /// whether a rule that does could make the call's verdict another
+    /// ("depends on runtime value"). Such a rule never counts towards the
+    /// verdict, so a deny this gives with `depends` false is certain.
+    pub fn preview(&self, call: &CallFacts, unknowns: &Unknowns) -> Preview {
+        let (evaluation, depends) = self.evaluate_in(call, Some(unknowns));
+        Preview {
+            evaluation,
+            depends,
+        }
+    }
+
+    /// [`evaluate`](Self::evaluate), and, for a preview, whether a rule it
+    /// could not decide (`unknowns`) could change the verdict.
+    fn evaluate_in(&self, call: &CallFacts, unknowns: Option<&Unknowns>) -> (Evaluation, bool) {
         let context = call_context(call, &self.base);
         let pessimistic;
         let (sources, sinks) = if call.labels_known {
@@ -494,25 +559,44 @@ impl Policy {
             sources,
             sinks,
             run_taint: &call.run_taint,
+            conversation_taint: &call.conversation_taint,
         };
+        let mut undecided: Vec<Verdict> = Vec::new();
         let matching: Vec<&Compiled> = self
             .rules
             .iter()
-            .filter(|rule| rule.matches_tool(&call.tool) && rule.holds(context.as_ref(), known))
+            .filter(|rule| rule.matches_tool(&call.tool))
+            .filter(|rule| match unknowns {
+                Some(unknowns) if rule.reads_unknown(unknowns) => {
+                    undecided.push(rule.verdict);
+                    false
+                }
+                _ => rule.holds(context.as_ref(), known),
+            })
             .collect();
+        // A rule that was not decided could change the verdict when it
+        // would raise it, or, with no rule decided, make it anything but
+        // the default deny.
+        let depends = match matching.iter().map(|rule| rule.verdict.rank()).max() {
+            Some(certain) => undecided.iter().any(|verdict| verdict.rank() > certain),
+            None => undecided.iter().any(|verdict| *verdict != Verdict::Deny),
+        };
 
         let Some(verdict) = matching
             .iter()
             .map(|rule| rule.verdict)
             .max_by_key(|verdict| verdict.rank())
         else {
-            return Evaluation {
-                verdict: Verdict::Deny,
-                matched: Vec::new(),
-                code: Some(DenyCode::NoMatchingRule),
-                reason: None,
-                rule: None,
-            };
+            return (
+                Evaluation {
+                    verdict: Verdict::Deny,
+                    matched: Vec::new(),
+                    code: Some(DenyCode::NoMatchingRule),
+                    reason: None,
+                    rule: None,
+                },
+                depends,
+            );
         };
         // Rules are sorted by id, so the first one found has the smallest.
         let deciding = match verdict {
@@ -523,17 +607,52 @@ impl Policy {
                 giving.find(|rule| rule.reason.is_some()).or(first)
             }
         };
-        Evaluation {
-            verdict,
-            matched: matching.iter().map(|rule| rule.id.clone()).collect(),
-            code: (verdict == Verdict::Deny).then_some(DenyCode::Rule),
-            reason: deciding.and_then(|rule| rule.reason.clone()),
-            rule: deciding.map(|rule| rule.id.clone()),
-        }
+        (
+            Evaluation {
+                verdict,
+                matched: matching.iter().map(|rule| rule.id.clone()).collect(),
+                code: (verdict == Verdict::Deny).then_some(DenyCode::Rule),
+                reason: deciding.and_then(|rule| rule.reason.clone()),
+                rule: deciding.map(|rule| rule.id.clone()),
+            },
+            depends,
+        )
     }
 }
 
 impl Compiled {
+    /// Whether the condition reads something a plan preview does not know:
+    /// an argument whose value is dynamic (or `args` as a whole while any
+    /// is), the run's call count, or a label a `when` entry adds only on a
+    /// dynamic argument.
+    fn reads_unknown(&self, unknowns: &Unknowns) -> bool {
+        if self.when.is_none() {
+            return false;
+        }
+        let reads = &self.reads;
+        // An opaque key (`**`, `#1`) leaves every argument unknown.
+        let arguments = !unknowns.arguments.is_empty()
+            && (reads.all_args
+                || (unknowns.every_argument() && !reads.args.is_empty())
+                || reads
+                    .args
+                    .iter()
+                    .any(|key| unknowns.arguments.contains(key)));
+        let run_taint = !unknowns.run_taint.is_empty()
+            && (reads.run_taint_whole
+                || reads
+                    .run_labels
+                    .iter()
+                    .any(|label| unknowns.run_taint.contains(label)));
+        let labels = !unknowns.labels.is_empty()
+            && (self
+                .tested
+                .iter()
+                .any(|tested| unknowns.labels.contains(&tested.label))
+                || (self.needs.labels && self.tested.is_empty()));
+        arguments || (reads.run_calls && unknowns.run_calls) || labels || run_taint
+    }
+
     fn matches_tool(&self, tool: &str) -> bool {
         self.tools.is_empty() || self.tools.iter().any(|pattern| pattern.matches(tool))
     }
@@ -673,8 +792,8 @@ fn glob(pattern: &[u8], text: &[u8]) -> bool {
 // --- conditions ------------------------------------------------------------------
 
 /// The variables a condition may use (gate.md, "Expression context";
-/// `run.seen` is the run's taint since GAT-004, and `conv.seen` arrives with
-/// GAT-005).
+/// `run.seen` is the run's taint since GAT-004, and `conv.seen` the
+/// conversation's since GAT-005).
 const VARIABLES: &[&str] = &["args", "caller", "tool", "run", "conv"];
 
 /// Functions a condition may call, besides operators. Nothing here reads a
@@ -682,8 +801,9 @@ const VARIABLES: &[&str] = &["args", "caller", "tool", "run", "conv"];
 /// map order is not stable, and decisions must be.
 const FUNCTIONS: &[&str] = &[
     "matches",
-    // `run.seen()` tests the run's taint (GAT-004). `conv.seen()` compiles,
-    // and evaluates fail-closed until GAT-005 ([`Needs::taint`]).
+    // `run.seen()` tests the run's taint (GAT-004) and `conv.seen()` the
+    // conversation's (GAT-005). On anything else it reads no taint, and
+    // evaluates fail-closed ([`Needs::taint`]).
     "seen",
     "size",
     "contains",
@@ -750,13 +870,13 @@ fn nodes(root: &cel::IdedExpr) -> Vec<&cel::IdedExpr> {
     all
 }
 
-/// What the condition reads that may not be known yet: conversation taint
-/// (`conv`, or a `seen()` call on anything but `run`) and labels
+/// What the condition reads that may not be known yet: taint that is not
+/// tracked (a `seen()` call on anything but `run` and `conv`) and labels
 /// (`tool.sources`, `tool.sinks`, or `tool` used other than as `tool.name`
 /// and `tool.server`). An index by a string literal is its field
 /// (`tool["name"]` is `tool.name`); an index by anything else counts as
-/// another use. `run` is known in every form: its calls and its taint
-/// (GAT-004). `callgate check` warns from this same analysis, so it warns
+/// another use. `run` and `conv` are known in every form: the run's calls
+/// and taint (GAT-004), and the conversation's taint (GAT-005). `callgate check` warns from this same analysis, so it warns
 /// for exactly the conditions the gate evaluates fail-closed.
 fn condition_needs(root: &cel::IdedExpr) -> Needs {
     use cel::common::ast::{Expr, LiteralValue, operators};
@@ -767,15 +887,11 @@ fn condition_needs(root: &cel::IdedExpr) -> Needs {
         // literal, reads.
         let (operand, field) = match &node.expr {
             Expr::Call(call) if call.func_name == "seen" => {
-                let on_run = matches!(
-                    call.target.as_deref().map(|target| &target.expr),
-                    Some(Expr::Ident(name)) if name == "run"
-                );
-                needs.taint |= !on_run;
-                continue;
-            }
-            Expr::Ident(name) if name == "conv" => {
-                needs.taint = true;
+                let on_taint = call
+                    .target
+                    .as_deref()
+                    .is_some_and(|target| taint_variable(target).is_some());
+                needs.taint |= !on_taint;
                 continue;
             }
             Expr::Ident(name) if name == "tool" => {
@@ -803,6 +919,198 @@ fn condition_needs(root: &cel::IdedExpr) -> Needs {
     }
     needs.labels = tool_uses > name_uses;
     needs
+}
+
+/// What a plan preview (APP-001) does not know about a call before its
+/// script runs.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Unknowns {
+    /// The arguments whose values are dynamic, by key. A key that stands
+    /// for arguments known under no key, `**` (a `**mapping`) or a
+    /// position (`#1`), makes every argument unknown ([`opaque_key`];
+    /// finding 2 of the review of #288).
+    pub arguments: Vec<String>,
+    /// The labels a `when` entry adds only on a dynamic argument: counted
+    /// as added, but not known to be.
+    pub labels: Vec<String>,
+    /// Whether the run's call count (`run.calls`) is unknown: before a
+    /// script runs, it is.
+    pub run_calls: bool,
+    /// The labels of the run's taint that the script's own calls may add
+    /// before this one: counted as held, but not known to be, since the
+    /// analysis does not know the order calls run in (finding 4 of the
+    /// review of #288). A rule that tests one, or reads the run's taint as
+    /// a whole, is not decided.
+    pub run_taint: Vec<String>,
+}
+
+impl Unknowns {
+    /// Whether no argument is known under its key: one of
+    /// [`arguments`](Self::arguments) is an [`opaque_key`].
+    pub fn every_argument(&self) -> bool {
+        every_argument_unknown(&self.arguments)
+    }
+}
+
+/// Whether `key`, a plan site's argument key, stands for arguments known
+/// under no key: `**` for a `**mapping`, or a position such as `#1`.
+pub fn opaque_key(key: &str) -> bool {
+    key == "**"
+        || key.strip_prefix('#').is_some_and(|position| {
+            !position.is_empty() && position.bytes().all(|b| b.is_ascii_digit())
+        })
+}
+
+/// Whether `dynamic`, a preview's unknown argument keys, holds an
+/// [`opaque_key`]: then every argument is unknown.
+pub(crate) fn every_argument_unknown(dynamic: &[String]) -> bool {
+    dynamic.iter().any(|key| opaque_key(key))
+}
+
+/// A plan preview's evaluation of a call (APP-001).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Preview {
+    /// The verdict from the rules the preview could decide.
+    pub evaluation: Evaluation,
+    /// Whether a rule it could not decide could change that verdict:
+    /// "depends on runtime value". A deny is certain only without it.
+    pub depends: bool,
+}
+
+/// What a condition reads of a call that a plan preview may not know yet.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Reads {
+    /// The argument keys it reads, by `args.k` or `args["k"]`.
+    args: Vec<String>,
+    /// Whether it reads `args` other than by a literal key.
+    all_args: bool,
+    /// Whether it reads `run.calls`, or `run` as a whole.
+    run_calls: bool,
+    /// The labels it tests in the run's taint, by `run.seen("x")` or
+    /// `"x" in run.seen` (also `run["seen"]`).
+    run_labels: Vec<String>,
+    /// Whether it reads the run's taint other than by such a test, or
+    /// `run` as a whole.
+    run_taint_whole: bool,
+}
+
+/// What `root` reads of a call that a plan preview may not know: argument
+/// keys read as fields, `args` read any other way, and `run.calls`.
+fn condition_reads(root: &cel::IdedExpr) -> Reads {
+    use cel::common::ast::{Expr, LiteralValue, operators};
+    let mut reads = Reads::default();
+    let (mut args_uses, mut args_fields, mut run_uses, mut run_fields) = (0, 0, 0, 0);
+    for node in nodes(root) {
+        let (operand, field) = match &node.expr {
+            Expr::Ident(name) if name == "args" => {
+                args_uses += 1;
+                continue;
+            }
+            Expr::Ident(name) if name == "run" => {
+                run_uses += 1;
+                continue;
+            }
+            // `run.seen("x")` reads the run's taint, which the preview
+            // simulates.
+            Expr::Call(call)
+                if call.func_name == "seen"
+                    && matches!(
+                        call.target.as_deref().map(|target| &target.expr),
+                        Some(Expr::Ident(name)) if name == "run"
+                    ) =>
+            {
+                run_fields += 1;
+                continue;
+            }
+            Expr::Select(select) => (&select.operand.expr, select.field.as_str()),
+            Expr::Call(call) if call.func_name == operators::INDEX && call.target.is_none() => {
+                let [operand, key] = call.args.as_slice() else {
+                    continue;
+                };
+                let Expr::Literal(LiteralValue::String(key)) = &key.expr else {
+                    continue;
+                };
+                (&operand.expr, key.inner())
+            }
+            _ => continue,
+        };
+        match operand {
+            Expr::Ident(name) if name == "args" => {
+                args_fields += 1;
+                reads.args.push(field.to_owned());
+            }
+            Expr::Ident(name) if name == "run" => {
+                run_fields += 1;
+                reads.run_calls |= field == "calls";
+            }
+            _ => {}
+        }
+    }
+    reads.all_args = args_uses > args_fields;
+    reads.run_calls |= run_uses > run_fields;
+    reads.args.sort();
+    reads.args.dedup();
+    let (run_labels, run_taint_whole) = run_taint_reads(root);
+    reads.run_labels = run_labels;
+    reads.run_taint_whole = run_taint_whole || run_uses > run_fields;
+    reads
+}
+
+/// The labels `root` tests in the run's taint, by `run.seen("x")` or
+/// `"x" in run.seen` (also `run["seen"]`), and whether it reads the run's
+/// taint any other way (APP-001, finding 4 of the review of #288).
+fn run_taint_reads(root: &cel::IdedExpr) -> (Vec<String>, bool) {
+    use cel::common::ast::{Expr, LiteralValue, operators};
+    let is_run = |expr: &cel::IdedExpr| matches!(&expr.expr, Expr::Ident(name) if name == "run");
+    let literal = |expr: &cel::IdedExpr| match &expr.expr {
+        Expr::Literal(LiteralValue::String(label)) => Some(label.inner().to_owned()),
+        _ => None,
+    };
+    let (mut labels, mut accesses, mut tests) = (Vec::new(), 0usize, 0usize);
+    for node in nodes(root) {
+        match &node.expr {
+            // `run.seen("x")`: one access, a test when "x" is a literal.
+            Expr::Call(call)
+                if call.func_name == "seen" && call.target.as_deref().is_some_and(is_run) =>
+            {
+                accesses += 1;
+                if let [label] = call.args.as_slice()
+                    && let Some(label) = literal(label)
+                {
+                    labels.push(label);
+                    tests += 1;
+                }
+            }
+            // `"x" in run.seen`: the list is counted as an access below.
+            Expr::Call(call)
+                if call.func_name == operators::IN
+                    && call.args.len() == 2
+                    && taint_list(&call.args[1]) == Some(Within::RunTaint) =>
+            {
+                if let Some(label) = literal(&call.args[0]) {
+                    labels.push(label);
+                    tests += 1;
+                }
+            }
+            Expr::Select(select)
+                if !select.test && select.field == "seen" && is_run(&select.operand) =>
+            {
+                accesses += 1;
+            }
+            Expr::Call(call)
+                if call.func_name == operators::INDEX
+                    && call.args.len() == 2
+                    && is_run(&call.args[0])
+                    && literal(&call.args[1]).as_deref() == Some("seen") =>
+            {
+                accesses += 1;
+            }
+            _ => {}
+        }
+    }
+    labels.sort();
+    labels.dedup();
+    (labels, accesses > tests)
 }
 
 /// The patterns of every `matches()` call in the expression, compiled: each
@@ -1220,12 +1528,16 @@ fn call_context<'b>(call: &CallFacts, base: &'b Base) -> Option<Context<'b, 'sta
     // The run's taint, a list of labels: `"pii" in run.seen`,
     // `run.seen.size()`, and `run.seen("pii")` through [`Base`]'s `seen`.
     run.insert("seen", list(&call.run_taint));
+    // The conversation's taint (GAT-005), read the same ways as the run's.
+    let mut conv: HashMap<&str, cel::Value> = HashMap::new();
+    conv.insert("seen", list(&call.conversation_taint));
 
     let mut context = base.0.new_inner_scope();
     context.add_variable_from_value("args", args);
     context.add_variable_from_value("caller", call.caller.as_str());
     context.add_variable_from_value("tool", tool);
     context.add_variable_from_value("run", run);
+    context.add_variable_from_value("conv", conv);
     Some(context)
 }
 
@@ -1367,15 +1679,17 @@ enum Within {
     Sources,
     Sinks,
     RunTaint,
+    ConversationTaint,
 }
 
-/// What label tests read: the call's sources and sinks, and its run's
-/// taint.
+/// What label tests read: the call's sources and sinks, its run's taint and
+/// its conversation's.
 #[derive(Debug, Clone, Copy)]
 struct Known<'a> {
     sources: &'a [String],
     sinks: &'a [String],
     run_taint: &'a [String],
+    conversation_taint: &'a [String],
 }
 
 impl Shortcut {
@@ -1436,6 +1750,7 @@ impl Shortcut {
                 Within::Sources => known.sources,
                 Within::Sinks => known.sinks,
                 Within::RunTaint => known.run_taint,
+                Within::ConversationTaint => known.conversation_taint,
             };
             let value = labels.contains(&test.label) != test.negated;
             if value == self.any {
@@ -1451,9 +1766,10 @@ impl Shortcut {
 }
 
 /// `expr` as a label test, under any number of `!`: `"x" in tool.sources`
-/// or `tool.sinks` (also `tool["…"]`), or a test of the run's taint,
-/// `run.seen("x")` or `"x" in run.seen` (also `run["seen"]`). Neither can
-/// error: `run` is always the run's map, and its `seen` a list of strings.
+/// or `tool.sinks` (also `tool["…"]`), or a test of the run's or the
+/// conversation's taint, `run.seen("x")` or `"x" in run.seen` (also
+/// `run["seen"]`, and the same on `conv`). None can error: `run` and `conv`
+/// are always their maps, and each `seen` a list of strings.
 fn label_test(expr: &cel::IdedExpr) -> Option<LabelTest> {
     use cel::common::ast::{Expr, LiteralValue, operators};
     let Expr::Call(call) = &expr.expr else {
@@ -1469,21 +1785,15 @@ fn label_test(expr: &cel::IdedExpr) -> Option<LabelTest> {
         Expr::Literal(LiteralValue::String(label)) => Some(label.inner().to_owned()),
         _ => None,
     };
-    // `run.seen("x")`, the function Base registers.
+    // `run.seen("x")` or `conv.seen("x")`, the function Base registers.
     if call.func_name == "seen" {
-        let on_run = matches!(
-            call.target.as_deref().map(|target| &target.expr),
-            Some(Expr::Ident(name)) if name == "run"
-        );
+        let within = taint_variable(call.target.as_deref()?)?;
         let [label] = call.args.as_slice() else {
             return None;
         };
-        if !on_run {
-            return None;
-        }
         return Some(LabelTest {
             label: literal(label)?,
-            within: Within::RunTaint,
+            within,
             negated: false,
         });
     }
@@ -1491,8 +1801,8 @@ fn label_test(expr: &cel::IdedExpr) -> Option<LabelTest> {
         return None;
     }
     let label = literal(&call.args[0])?;
-    let within = if is_run_seen(&call.args[1]) {
-        Within::RunTaint
+    let within = if let Some(within) = taint_list(&call.args[1]) {
+        within
     } else if label_list(&call.args[1])? {
         Within::Sinks
     } else {
@@ -1505,17 +1815,32 @@ fn label_test(expr: &cel::IdedExpr) -> Option<LabelTest> {
     })
 }
 
-/// Whether `expr` is `run.seen`, selected or indexed by a string literal.
-fn is_run_seen(expr: &cel::IdedExpr) -> bool {
-    use cel::common::ast::{Expr, LiteralValue, operators};
-    let is_run = |expr: &cel::IdedExpr| matches!(&expr.expr, Expr::Ident(name) if name == "run");
+/// The taint `expr` names when it is the variable `run` (the run's) or
+/// `conv` (the conversation's).
+fn taint_variable(expr: &cel::IdedExpr) -> Option<Within> {
     match &expr.expr {
-        Expr::Select(select) => !select.test && is_run(&select.operand) && select.field == "seen",
-        Expr::Call(call) if call.func_name == operators::INDEX && call.args.len() == 2 => {
-            is_run(&call.args[0])
-                && matches!(&call.args[1].expr, Expr::Literal(LiteralValue::String(field)) if field.inner() == "seen")
+        cel::common::ast::Expr::Ident(name) if name == "run" => Some(Within::RunTaint),
+        cel::common::ast::Expr::Ident(name) if name == "conv" => Some(Within::ConversationTaint),
+        _ => None,
+    }
+}
+
+/// The taint `expr` is when it is `run.seen` or `conv.seen`, selected or
+/// indexed by a string literal.
+fn taint_list(expr: &cel::IdedExpr) -> Option<Within> {
+    use cel::common::ast::{Expr, LiteralValue, operators};
+    match &expr.expr {
+        Expr::Select(select) if !select.test && select.field == "seen" => {
+            taint_variable(&select.operand)
         }
-        _ => false,
+        Expr::Call(call)
+            if call.func_name == operators::INDEX
+                && call.args.len() == 2
+                && matches!(&call.args[1].expr, Expr::Literal(LiteralValue::String(field)) if field.inner() == "seen") =>
+        {
+            taint_variable(&call.args[0])
+        }
+        _ => None,
     }
 }
 
@@ -2095,23 +2420,141 @@ mod tests {
     }
 
     /// The verdict of a policy whose only rule is `verdict` with `when`.
+    /// APP-001 (note 2 on #288): the preview is the evaluation itself. With
+    /// nothing unknown it gives exactly what `evaluate` gives, and depends
+    /// on nothing.
+    #[test]
+    fn app_001_a_preview_with_nothing_unknown_is_the_evaluation() {
+        let policy = Policy::new(vec![
+            Rule::new("reads", Verdict::Allow).tools(["shop.get_*"]),
+            Rule::new("refunds", Verdict::Ask).tools(["shop.refund"]),
+            Rule::new("big", Verdict::Deny)
+                .tools(["shop.refund"])
+                .when("args.amount > 1000")
+                .reason("Never."),
+            Rule::new("public", Verdict::Deny).when(r#""public" in tool.sinks"#),
+            Rule::new("many", Verdict::Ask).when("run.calls > 3"),
+        ])
+        .expect("valid");
+        for (tool, args, sinks, calls) in [
+            ("shop.get_order", serde_json::json!({}), vec![], 0),
+            ("shop.refund", serde_json::json!({"amount": 5}), vec![], 0),
+            (
+                "shop.refund",
+                serde_json::json!({"amount": 5000}),
+                vec![],
+                0,
+            ),
+            ("shop.reply", serde_json::json!({}), vec!["public"], 9),
+            ("shop.other", serde_json::json!({}), vec![], 0),
+        ] {
+            let call = CallFacts::new(tool, args)
+                .sources(Vec::<String>::new())
+                .sinks(sinks)
+                .run_calls(calls);
+            let preview = policy.preview(&call, &Unknowns::default());
+            assert_eq!(preview.evaluation, policy.evaluate(&call), "{tool}");
+            assert!(!preview.depends, "{tool}");
+        }
+    }
+
+    /// Criterion 5 of #213 and ruling 4 of its testability review: a rule
+    /// whose condition reads what the preview does not know is not
+    /// decided; it never counts as a certain deny, and it makes the call
+    /// "depend on runtime value" when it could change the verdict.
+    #[test]
+    fn app_001_a_rule_on_an_unknown_depends_on_runtime() {
+        let policy = Policy::new(vec![
+            Rule::new("reads", Verdict::Allow).tools(["shop.reply"]),
+            Rule::new("refunds", Verdict::Ask).tools(["shop.refund"]),
+            Rule::new("big", Verdict::Deny)
+                .tools(["shop.refund"])
+                .when("args.amount > 1000"),
+            Rule::new("broadcast", Verdict::Deny)
+                .tools(["shop.reply"])
+                .when(r#""public" in tool.sinks"#),
+            Rule::new("busy", Verdict::Deny)
+                .tools(["shop.busy"])
+                .when("run.calls > 3"),
+            Rule::new("any", Verdict::Allow)
+                .tools(["shop.maybe"])
+                .when("size(args) > 1"),
+        ])
+        .expect("valid");
+        let facts = |tool: &str, args: serde_json::Value, sinks: &[&str]| {
+            CallFacts::new(tool, args)
+                .sources(Vec::<String>::new())
+                .sinks(sinks.iter().copied())
+        };
+        let dynamic = |keys: &[&str]| Unknowns {
+            arguments: keys.iter().map(|k| (*k).to_owned()).collect(),
+            ..Unknowns::default()
+        };
+        // A dynamic `amount`: the refund asks, and the deny may apply.
+        let refund = policy.preview(
+            &facts("shop.refund", serde_json::json!({}), &[]),
+            &dynamic(&["amount"]),
+        );
+        assert_eq!(refund.evaluation.verdict, Verdict::Ask);
+        assert!(refund.depends);
+        // A label only a dynamic argument may add: the reply is allowed,
+        // and the deny may apply.
+        let reply = policy.preview(
+            &facts("shop.reply", serde_json::json!({}), &["public"]),
+            &Unknowns {
+                arguments: vec!["to".into()],
+                labels: vec!["public".into()],
+                run_calls: false,
+                ..Unknowns::default()
+            },
+        );
+        assert_eq!(reply.evaluation.verdict, Verdict::Allow);
+        assert!(reply.depends);
+        // The same label for certain is a certain deny.
+        let certain = policy.preview(
+            &facts("shop.reply", serde_json::json!({}), &["public"]),
+            &dynamic(&["to"]),
+        );
+        assert_eq!(certain.evaluation.verdict, Verdict::Deny);
+        assert!(!certain.depends);
+        // `run.calls` is unknown before the run: no rule decided, and the
+        // only undecided one denies, so the deny is certain either way.
+        let busy = policy.preview(
+            &facts("shop.busy", serde_json::json!({}), &[]),
+            &Unknowns {
+                run_calls: true,
+                ..Unknowns::default()
+            },
+        );
+        assert_eq!(busy.evaluation.code, Some(DenyCode::NoMatchingRule));
+        assert!(!busy.depends);
+        // An undecided allow could lift the default deny.
+        let maybe = policy.preview(
+            &facts("shop.maybe", serde_json::json!({}), &[]),
+            &dynamic(&["x"]),
+        );
+        assert_eq!(maybe.evaluation.code, Some(DenyCode::NoMatchingRule));
+        assert!(maybe.depends);
+    }
+
     fn verdict_of(verdict: Verdict, when: &str, call: &CallFacts) -> Verdict {
         let policy = Policy::new(vec![Rule::new("r", verdict).when(when)]).expect("valid");
         policy.evaluate(call).verdict
     }
 
-    /// #31: taint (`run.seen`, `conv.seen`) compiles, and until it is tracked
-    /// a condition on it is fail-closed: an allow never matches, an ask or a
-    /// deny always applies. GAT-004 tracks run taint, so only conversation
-    /// taint is fail-closed until GAT-005 (#208 criterion 8).
+    /// #31: a taint read that is not tracked compiles, and a condition on
+    /// it is fail-closed: an allow never matches, an ask or a deny always
+    /// applies. Run taint is tracked since GAT-004 (#208 criterion 8) and
+    /// conversation taint since GAT-005 (#209 criterion 13), so what is left
+    /// is `seen()` on anything else, here the model's arguments.
     #[test]
     fn gat_002_taint_conditions_evaluate_fail_closed() {
         let call = CallFacts::new("mail.send", serde_json::json!({})).sinks(["public"]);
         for when in [
-            r#"conv.seen("untrusted")"#,
-            r#"!conv.seen("private")"#,
-            r#"conv.seen("untrusted") || true"#,
-            r#""public" in tool.sinks && conv.seen("untrusted")"#,
+            r#"args.seen("untrusted")"#,
+            r#"!args.seen("private")"#,
+            r#"args.seen("untrusted") || true"#,
+            r#""public" in tool.sinks && args.seen("untrusted")"#,
         ] {
             assert_eq!(
                 verdict_of(Verdict::Allow, when, &call),
@@ -2129,7 +2572,7 @@ mod tests {
                 "{when}"
             );
         }
-        let policy = Policy::new(vec![Rule::new("t", Verdict::Ask).when(r#"conv.seen("x")"#)])
+        let policy = Policy::new(vec![Rule::new("t", Verdict::Ask).when(r#"args.seen("x")"#)])
             .expect("taint compiles");
         assert_eq!(
             policy.needs("t"),
@@ -2208,9 +2651,9 @@ mod tests {
 
     /// GAT-004, review of #274: only `seen()` on `run` reads the run taint
     /// (gate.md, "Expression context"). Called on anything else (`args`,
-    /// `tool`, a literal map) or in its global form, it counts as
-    /// conversation taint, not tracked until GAT-005, so it stays
-    /// fail-closed and `check` warns, whatever the call holds. The arguments
+    /// `tool`, a literal map) or in its global form, it reads neither the
+    /// run's taint nor the conversation's, so it stays fail-closed and
+    /// `check` warns, whatever the call holds. The arguments
     /// are the model's: `args.seen("x")` must never read a list the model
     /// put there.
     /// Tester's re-check of #274 (`baf0616`): the label shortcut takes only
@@ -2273,6 +2716,113 @@ mod tests {
             verdict_of(Verdict::Ask, r#"args.seen("pii")"#, &empty),
             Verdict::Ask
         );
+        assert_eq!(
+            verdict_of(Verdict::Allow, r#"!args.seen("pii")"#, &empty),
+            Verdict::Deny
+        );
+    }
+
+    /// GAT-005 criterion 13 (#209): `conv.seen(label)` evaluates over the
+    /// conversation taint the call is decided with, in every form, as any
+    /// other condition does. Its Phase 1 fail-closed rule is gone, so a rule
+    /// on conversation taint needs nothing `check` warns about.
+    #[test]
+    fn gat_005_conv_seen_evaluates_over_the_conversation_taint() {
+        let clean = CallFacts::new("mail.send", serde_json::json!({})).sinks(["egress"]);
+        let tainted = clean.clone().conversation_taint(["untrusted", "finance"]);
+        let seen = r#"conv.seen("untrusted") && "egress" in tool.sinks"#;
+        assert_eq!(verdict_of(Verdict::Allow, seen, &tainted), Verdict::Allow);
+        assert_eq!(verdict_of(Verdict::Allow, seen, &clean), Verdict::Deny);
+        assert_eq!(verdict_of(Verdict::Ask, seen, &tainted), Verdict::Ask);
+        assert_eq!(verdict_of(Verdict::Ask, seen, &clean), Verdict::Deny);
+        let unseen = r#"!conv.seen("untrusted")"#;
+        assert_eq!(verdict_of(Verdict::Allow, unseen, &clean), Verdict::Allow);
+        assert_eq!(verdict_of(Verdict::Allow, unseen, &tainted), Verdict::Deny);
+        // A declared custom source is a label like any other.
+        assert_eq!(
+            verdict_of(Verdict::Ask, r#"conv.seen("finance")"#, &tainted),
+            Verdict::Ask
+        );
+        // A label the conversation has not seen.
+        assert_eq!(
+            verdict_of(Verdict::Ask, r#"conv.seen("private")"#, &tainted),
+            Verdict::Deny
+        );
+        for when in [
+            r#"conv.seen("finance")"#,
+            r#""finance" in conv.seen"#,
+            "conv.seen.size() == 2",
+            "size(conv.seen) == 2",
+            r#""finance" in conv["seen"]"#,
+            "has(conv.seen)",
+        ] {
+            assert_eq!(
+                verdict_of(Verdict::Allow, when, &tainted),
+                Verdict::Allow,
+                "{when}, tainted"
+            );
+            assert_eq!(
+                verdict_of(
+                    Verdict::Allow,
+                    when,
+                    &clean.clone().conversation_taint(["x"])
+                ),
+                if when == "has(conv.seen)" {
+                    Verdict::Allow
+                } else {
+                    Verdict::Deny
+                },
+                "{when}, another label"
+            );
+            let policy = Policy::new(vec![Rule::new("r", Verdict::Deny).when(when)])
+                .unwrap_or_else(|error| panic!("{when}: {error}"));
+            assert!(
+                !policy.needs("r").expect("the rule").taint,
+                "{when}: conversation taint is tracked, so nothing is fail-closed"
+            );
+        }
+        // The run's taint is not the conversation's: a label only the
+        // conversation has leaves `run.seen` false once run taint is
+        // tracked (GAT-004), and the reverse.
+        let conv_only = CallFacts::new("a.b", serde_json::json!({})).conversation_taint(["pii"]);
+        assert_eq!(
+            verdict_of(
+                Verdict::Allow,
+                r#"!("pii" in run.seen) && conv.seen("pii")"#,
+                &conv_only
+            ),
+            Verdict::Allow
+        );
+    }
+
+    /// GAT-005: `seen()` reads taint only on `run` and `conv`. Called on
+    /// anything else (`args`, `tool`, a literal map) it reads no taint, so a
+    /// condition with it stays fail-closed whatever the call holds: the
+    /// arguments are the model's, and `args.seen("x")` must never read a
+    /// list the model put there.
+    #[test]
+    fn gat_005_seen_on_anything_but_run_or_conv_stays_fail_closed() {
+        let empty = CallFacts::new("a.b", serde_json::json!({"seen": []}));
+        let full =
+            CallFacts::new("a.b", serde_json::json!({"seen": ["pii"]})).conversation_taint(["pii"]);
+        for when in [
+            r#"args.seen("pii")"#,
+            r#"tool.seen("pii")"#,
+            r#"{"seen": ["pii"]}.seen("pii")"#,
+        ] {
+            for call in [&empty, &full] {
+                assert_eq!(
+                    verdict_of(Verdict::Allow, when, call),
+                    Verdict::Deny,
+                    "{when}: an allow rule never matches"
+                );
+                assert_eq!(
+                    verdict_of(Verdict::Ask, when, call),
+                    Verdict::Ask,
+                    "{when}: an ask rule always applies"
+                );
+            }
+        }
         assert_eq!(
             verdict_of(Verdict::Allow, r#"!args.seen("pii")"#, &empty),
             Verdict::Deny
@@ -2567,6 +3117,13 @@ mod tests {
             r#"args.missing.x && !("finance" in run["seen"])"#,
             r#"args.n || run.seen("untrusted")"#,
             r#"size(run.seen) > 1 && args.n > 1"#,
+            // The conversation's taint (GAT-005 criterion 13), in each form,
+            // beside the run's.
+            r#"conv.seen("untrusted") && "egress" in tool.sinks"#,
+            r#"!conv.seen("private") && run.seen("untrusted") && args.flag"#,
+            r#""pii" in conv.seen || args.flag"#,
+            r#"args.missing.x && !("finance" in conv["seen"])"#,
+            r#"size(conv.seen) > 1 && args.n > 1"#,
         ];
         let taints: [&[&str]; 3] = [&[], &["untrusted", "finance"], &["private", "pii"]];
         let labels: [(&[&str], &[&str]); 4] = [
@@ -2607,25 +3164,34 @@ mod tests {
                 };
                 (verdict, Policy::new(rules).expect("valid"))
             });
-            let cases = labels
-                .iter()
-                .flat_map(|labels| taints.iter().map(move |taint| (labels, taint)));
-            for ((sources, sinks), taint) in cases {
+            let mut cases = Vec::new();
+            for labels in &labels {
+                for taint in &taints {
+                    for conv in &taints {
+                        cases.push((labels, taint, conv));
+                    }
+                }
+            }
+            for ((sources, sinks), taint, conv) in cases {
                 let sources: Vec<String> = sources.iter().map(|l| (*l).to_owned()).collect();
                 let sinks: Vec<String> = sinks.iter().map(|l| (*l).to_owned()).collect();
                 let taint: Vec<String> = taint.iter().map(|l| (*l).to_owned()).collect();
+                let conv: Vec<String> = conv.iter().map(|l| (*l).to_owned()).collect();
                 for args in &args {
                     let call = CallFacts::new("svc.t", args.clone())
                         .sources(sources.clone())
                         .sinks(sinks.clone())
-                        .run_taint(taint.clone());
+                        .run_taint(taint.clone())
+                        .conversation_taint(conv.clone());
                     let context = call_context(&call, &base).expect("a context");
                     let whole = condition.execute(&context);
-                    let case = format!("{when} with {sources:?} {sinks:?} {taint:?} {args}");
+                    let case =
+                        format!("{when} with {sources:?} {sinks:?} {taint:?} {conv:?} {args}");
                     let known = Known {
                         sources: &sources,
                         sinks: &sinks,
                         run_taint: &taint,
+                        conversation_taint: &conv,
                     };
                     match shortcut.decide(known) {
                         Decision::Value(value) => {
@@ -2824,9 +3390,10 @@ mod tests {
                 .needs("r")
                 .expect("the rule")
         };
-        // Conversation taint, until GAT-005 tracks it. Run taint is tracked
-        // since GAT-004 (#208 criterion 8): its forms are in
-        // `gat_004_every_form_of_run_seen_reads_the_run_taint`.
+        // Run taint is tracked since GAT-004 (#208 criterion 8): its forms
+        // are in `gat_004_every_form_of_run_seen_reads_the_run_taint`.
+        // Conversation taint is tracked since GAT-005 (#209, criterion 13):
+        // no form of it is needed any more.
         for condition in [
             r#""pii" in conv.seen"#,
             "conv.seen.size() > 0",
@@ -2835,7 +3402,7 @@ mod tests {
             r#"run.calls > 3 && "pii" in conv.seen"#,
         ] {
             let needs = needs(condition);
-            assert!(needs.taint, "{condition}: {needs:?}");
+            assert!(!needs.any(), "{condition}: {needs:?}");
         }
         for condition in [
             r#""write" in tool.sinks"#,
@@ -2879,16 +3446,15 @@ mod tests {
                 .needs("r")
                 .expect("the rule")
         };
-        // Conversation taint only, since GAT-004 tracks run taint (#208
-        // criterion 8).
+        // Run taint is tracked since GAT-004 (#208 criterion 8), and
+        // conversation taint since GAT-005 (#209, criterion 13).
         for condition in [
             r#""pii" in conv["seen"]"#,
             "size(conv.seen) > 0",
             r#"size(conv["seen"]) > 0"#,
-            "conv != null",
         ] {
             let needs = needs(condition);
-            assert!(needs.taint, "{condition}: {needs:?}");
+            assert!(!needs.any(), "{condition}: {needs:?}");
         }
         for condition in [
             r#""write" in tool["sinks"]"#,
@@ -2900,22 +3466,28 @@ mod tests {
         }
     }
 
-    /// #163: a deny rule on `conv.seen` read as a field applies (fail-closed),
-    /// as the gate always did; an allow rule on it does not. Since GAT-004,
-    /// `run.seen` read as a field evaluates over the run taint (#208
-    /// criterion 8), so this holds for conversation taint until GAT-005.
+    /// #163: a deny rule on `conv.seen` read as a field applied fail-closed
+    /// while conversation taint was not tracked. Since GAT-005 (#209
+    /// criterion 13) the field read evaluates over the conversation taint,
+    /// as `run.seen` does over the run taint since GAT-004: each rule
+    /// applies exactly when the label is, or is not, in it.
     #[test]
-    fn gat_002_a_field_read_of_conv_seen_is_fail_closed() {
-        let call = CallFacts::new("a.b", serde_json::json!({}));
-        assert_eq!(
-            verdict_of(Verdict::Deny, r#""pii" in conv.seen"#, &call),
-            Verdict::Deny
-        );
+    fn gat_002_a_field_read_of_conv_seen_evaluates_over_the_conversation_taint() {
+        let clean = CallFacts::new("a.b", serde_json::json!({}));
+        let tainted = clean.clone().conversation_taint(["pii"]);
+        let deny = Policy::new(vec![
+            Rule::new("all", Verdict::Allow),
+            Rule::new("r", Verdict::Deny).when(r#""pii" in conv.seen"#),
+        ])
+        .expect("valid");
+        assert_eq!(deny.evaluate(&clean).verdict, Verdict::Allow);
+        assert_eq!(deny.evaluate(&tainted).verdict, Verdict::Deny);
         let allow = Policy::new(vec![
             Rule::new("r", Verdict::Allow).when(r#"!("pii" in conv.seen)"#),
         ])
         .expect("valid");
-        assert_eq!(allow.evaluate(&call).verdict, Verdict::Deny);
+        assert_eq!(allow.evaluate(&clean).verdict, Verdict::Allow);
+        assert_eq!(allow.evaluate(&tainted).verdict, Verdict::Deny);
     }
 
     /// #165 review: an index by a string literal reads what the field form
@@ -3122,5 +3694,45 @@ mod tests {
         assert_eq!(allowed.rule, None);
         let unmatched = Policy::empty().evaluate(&CallFacts::new("a.b", serde_json::json!({})));
         assert_eq!(unmatched.rule, None);
+    }
+
+    /// APP-001, finding 2 of the review of #288: a site with `**mapping` or
+    /// positional arguments has arguments the preview does not know under
+    /// any key. A rule that reads `args.amount` then depends on a runtime
+    /// value; it is never a certain deny because the preview's arguments
+    /// lack the key.
+    #[test]
+    fn app_001_a_spread_or_positional_argument_makes_every_key_unknown() {
+        let policy = Policy::new(vec![
+            Rule::new("refunds", Verdict::Ask).tools(["shop.refund"]),
+            Rule::new("big", Verdict::Deny)
+                .tools(["shop.refund"])
+                .when("args.amount > 1000"),
+        ])
+        .expect("valid");
+        for (args, unknown) in [
+            (serde_json::json!({"**": "dynamic(params)"}), "**"),
+            (serde_json::json!({"#1": "o-1", "#2": 5}), "#1"),
+            (
+                serde_json::json!({"#1": "dynamic(order)", "#2": "dynamic(amount)"}),
+                "#2",
+            ),
+        ] {
+            let call = CallFacts::new("shop.refund", args.clone())
+                .sources(Vec::<String>::new())
+                .sinks(Vec::<String>::new());
+            let unknowns = Unknowns {
+                arguments: vec![unknown.to_owned()],
+                labels: Vec::new(),
+                run_calls: true,
+                ..Unknowns::default()
+            };
+            let preview = policy.preview(&call, &unknowns);
+            assert!(
+                preview.evaluation.verdict != Verdict::Deny || preview.depends,
+                "{args}: a certain deny by {:?}",
+                preview.evaluation.rule
+            );
+        }
     }
 }

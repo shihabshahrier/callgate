@@ -8,11 +8,13 @@
 //! 4. Otherwise text, with images and other binary content as references,
 //!    never inline bytes.
 
-use callgate_catalog::{Normalized, normalize};
+use callgate_catalog::Normalized;
 use proptest::prelude::*;
 use rmcp::model::CallToolResult;
 use rstest::rstest;
 use serde_json::{Value, json};
+
+use crate::in_process::normalize;
 
 /// A `tools/call` result as it arrives on the wire.
 fn result(wire: Value) -> CallToolResult {
@@ -403,4 +405,53 @@ proptest! {
             prop_assert!(!v.to_string().contains("\"data\""), "bytes leaked: {}", v);
         }
     }
+}
+
+#[test]
+fn typ_003_an_output_schema_with_a_file_ref_is_not_read() {
+    // ADR-012, the file case (#333 moved `jsonschema` to 0.65): a `$ref` to
+    // a file that exists, whose schema the structured value meets, is never
+    // read. The schema does not compile, so it does not vouch for the
+    // structured value, and the text stands.
+    let dir =
+        std::env::temp_dir().join(format!("callgate-typ-003-file-ref-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("dir");
+    let file = dir.join("schema.json");
+    std::fs::write(&file, r#"{"type": "object", "required": ["a"]}"#).expect("write");
+    let schema = json!({"$ref": format!("file://{}", file.display())});
+    let normalized = normalize(
+        &result(json!({"content": [text("plain")], "structuredContent": {"a": 1}})),
+        Some(&schema),
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert_eq!(value(normalized), json!("plain"));
+}
+
+#[test]
+fn typ_003_an_output_schema_with_a_long_ref_chain_is_not_compiled() {
+    // The output-schema path of the same shape: a server's `outputSchema`
+    // whose `$ref`s chain 10,000 deep under `unevaluatedProperties: false`.
+    // Compiled, it overflows the stack, which aborts `serve`. callgate does
+    // not compile it, so it vouches for nothing, and the text stands.
+    let mut defs = serde_json::Map::new();
+    for i in 0..10_000 {
+        defs.insert(
+            format!("d{i}"),
+            json!({"$ref": format!("#/$defs/d{}", i + 1)}),
+        );
+    }
+    defs.insert("d10000".to_owned(), json!({"type": "object"}));
+    let schema = json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "$defs": defs,
+        "$ref": "#/$defs/d0",
+        "unevaluatedProperties": false
+    });
+    let normalized = normalize(
+        &result(json!({"content": [text("plain")], "structuredContent": {"a": 1}})),
+        Some(&schema),
+    );
+
+    assert_eq!(value(normalized), json!("plain"));
 }

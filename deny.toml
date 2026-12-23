@@ -61,10 +61,25 @@ allow = [
     # Unicode-DFS-2016"; the Unicode data license is permissive and OSI approved.
     # Approved by the architect on #27.
     "Unicode-DFS-2016",
+    # O21, allowed by the owner on 2026-12-24 (#1; ADR-020). monty 1.7 is
+    # "MIT AND Python-2.0.1": it embeds three CPython standard modules, and it
+    # ships in callgate-worker only. The PSF License asks that its terms and
+    # notice travel with copies: NOTICE and licenses/Python-2.0.1.txt.
+    "Python-2.0.1",
+    # O21: zstd-sys, through EXE-005's type checker, at build time only, so
+    # nothing callgate ships contains it.
+    "BSD-2-Clause",
 ]
 confidence-threshold = 0.93
 # The list covers the planned crate stack; not every license is in use yet.
 unused-allowed-license = "allow"
+
+# O21 (#1; ADR-020): MPL-2.0 for `colored` only, which EXE-005's type checker
+# links through ty_site_packages and no feature drops. Any other MPL-2.0 crate
+# still fails. Used unmodified, it asks that NOTICE say where its source is.
+[[licenses.exceptions]]
+crate = "colored"
+allow = ["MPL-2.0"]
 
 [bans]
 # Two versions of one crate must be a visible decision (decisions.md, crate stack):
@@ -95,7 +110,6 @@ skip = [
     # #228) and the ruff 0.0.21 crates it parses with pin other releases than
     # the rest of the tree (approved on #27). Each entry says when to remove it.
     { crate = "itertools@0.14", reason = "prost-derive 0.14 (opentelemetry-proto, JRN-006) uses itertools 0.14, ruff_python_* 0.0.21 (monty's parser) use 0.15; remove when prost-derive moves to 0.15" },
-    { crate = "fancy-regex@0.19", reason = "jsonschema 0.60 uses fancy-regex 0.19, monty 1.7 uses 0.20; remove when jsonschema moves to 0.20" },
     { crate = "phf@0.11", reason = "unicode_names2 4.0 (monty 1.7) uses phf 0.11, strum 0.28 0.13 and ruff_unicode_names2 0.0.21 0.14; remove when unicode_names2 moves on" },
     { crate = "phf_generator@0.11", reason = "via phf 0.11 in unicode_names2 4.0; remove with phf@0.11" },
     { crate = "phf_shared@0.11", reason = "via phf 0.11 in unicode_names2 4.0; remove with phf@0.11" },

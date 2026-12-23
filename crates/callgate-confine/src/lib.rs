@@ -1,7 +1,8 @@
-//! The start-up confinement of callgate's sandboxed processes (runtime.md,
-//! "Start-up sequence"; ADR-007): the worker's, and the type checker's
-//! (EXE-005; the rulings on #228: "the checker runs under the worker's own
-//! confinement, unchanged"). Each applies it before it reads any input:
+//! A sandboxed process's start-up confinement (runtime.md, "Start-up
+//! sequence"; ADR-007), before it reads any input. Shared by the script
+//! worker, the schema worker (#347, ADR-019) and the type checker (EXE-005;
+//! the rulings on #228: "the checker runs under the worker's own
+//! confinement, unchanged"), each with its own [`Limits`]:
 //!
 //! 1. every descriptor above stderr is closed, whatever the host passed;
 //! 2. resource limits: no new processes (not on macOS, where Seatbelt
@@ -16,20 +17,24 @@
 //! On macOS the host starts the worker under a `(deny default)` Seatbelt
 //! profile (callgate-exec), and the worker applies steps 1 and 2.
 //!
-//! Any step that fails stops the process: it never runs a script, a check
-//! or a probe less confined than it should be. Only the two resource limits
-//! differ between the processes ([`Limits`]).
-#![warn(missing_docs)]
+//! Any step that fails stops the process: it never runs a script, a schema,
+//! a type check or a probe less confined than it should be.
 
 use std::fmt;
 
-/// The resource limits of one kind of sandboxed process.
+/// `<worker> probe <name> [port]`: the sandbox's own check (decision on
+/// #27), shared by both workers.
+#[cfg(unix)]
+pub mod probe;
+
+/// A worker's resource limits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
-    /// The address space it may use, in bytes (not on macOS).
+    /// The address space it may use, in bytes (`RLIMIT_AS`; not on macOS,
+    /// where the kernel does not enforce it).
     pub address_space_bytes: u64,
-    /// The CPU seconds it may use over its life: a backstop beside the
-    /// host's own wall-clock limits.
+    /// The CPU seconds over its life (`RLIMIT_CPU`): a backstop, since the
+    /// host bounds each request on its own.
     pub cpu_seconds: u64,
 }
 

@@ -10,9 +10,10 @@ use serde_json::{Value, json};
 /// The workspace version, which every package carries.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// The crates published to crates.io: `callgate`, `callgate-cli` and the
-/// workspace crates they depend on (decisions.md). Every other workspace
-/// crate has `publish = false`.
+/// The crates published to crates.io: `callgate`, `callgate-cli`,
+/// `callgate-schema` (the schema worker's, #347) and the workspace crates
+/// they depend on (decisions.md), each after what it depends on. Every other
+/// workspace crate has `publish = false`.
 pub const PUBLISHED_CRATES: &[&str] = &[
     "callgate-proto",
     "callgate-confine",
@@ -24,15 +25,22 @@ pub const PUBLISHED_CRATES: &[&str] = &[
     "callgate-mcp",
     "callgate-secrets",
     "callgate-worker",
+    "callgate-schema",
     "callgate-typecheck",
     "callgate",
     "callgate-cli",
 ];
 
-/// The binaries `callgate-cli` ships, side by side (decision on #112; the
-/// rulings on #228): every package holds all three, and `callgate serve`
-/// finds the worker and the type checker next to itself.
-pub const BINARIES: &[&str] = &["callgate", "callgate-worker", "callgate-typecheck"];
+/// The binaries every package holds, side by side (decision on #112; #347;
+/// the rulings on #228): `callgate-cli`'s `callgate`, `callgate-worker` and
+/// `callgate-typecheck`, and `callgate-schema`'s `callgate-schema-worker`.
+/// `callgate serve` finds both workers and the type checker next to itself.
+pub const BINARIES: &[&str] = &[
+    "callgate",
+    "callgate-worker",
+    "callgate-schema-worker",
+    "callgate-typecheck",
+];
 
 const REPOSITORY: &str = "https://github.com/shihabshahrier/callgate";
 
@@ -51,6 +59,8 @@ pub struct NpmPlatform {
     pub exe: &'static str,
     /// The worker binary's file name, beside `exe`.
     pub worker: &'static str,
+    /// The schema worker binary's file name, beside `exe` (#347).
+    pub schema_worker: &'static str,
     /// The type checker binary's file name, beside `exe` (EXE-005).
     pub typecheck: &'static str,
     pub label: &'static str,
@@ -66,6 +76,7 @@ pub const NPM_PLATFORMS: &[NpmPlatform] = &[
         cpu: "arm64",
         exe: "callgate",
         worker: "callgate-worker",
+        schema_worker: "callgate-schema-worker",
         typecheck: "callgate-typecheck",
         label: "macOS arm64",
     },
@@ -76,6 +87,7 @@ pub const NPM_PLATFORMS: &[NpmPlatform] = &[
         cpu: "x64",
         exe: "callgate",
         worker: "callgate-worker",
+        schema_worker: "callgate-schema-worker",
         typecheck: "callgate-typecheck",
         label: "macOS x64",
     },
@@ -86,6 +98,7 @@ pub const NPM_PLATFORMS: &[NpmPlatform] = &[
         cpu: "arm64",
         exe: "callgate",
         worker: "callgate-worker",
+        schema_worker: "callgate-schema-worker",
         typecheck: "callgate-typecheck",
         label: "Linux arm64, static",
     },
@@ -96,6 +109,7 @@ pub const NPM_PLATFORMS: &[NpmPlatform] = &[
         cpu: "x64",
         exe: "callgate",
         worker: "callgate-worker",
+        schema_worker: "callgate-schema-worker",
         typecheck: "callgate-typecheck",
         label: "Linux x64, static",
     },
@@ -106,6 +120,7 @@ pub const NPM_PLATFORMS: &[NpmPlatform] = &[
         cpu: "x64",
         exe: "callgate.exe",
         worker: "callgate-worker.exe",
+        schema_worker: "callgate-schema-worker.exe",
         typecheck: "callgate-typecheck.exe",
         label: "Windows x64",
     },
@@ -122,9 +137,8 @@ impl NpmPlatform {
             "name": self.package(),
             "version": VERSION,
             "description": format!(
-                "The callgate binaries (callgate, callgate-worker and callgate-typecheck) for {}. \
-                 Installed by the \
-                 `callgate` package.",
+                "The callgate binaries (callgate, callgate-worker, callgate-schema-worker \
+                 and callgate-typecheck) for {}. Installed by the `callgate` package.",
                 self.label
             ),
             "license": "Apache-2.0",
@@ -219,21 +233,26 @@ pub fn npm_platform(name: &str, binary: &Path, out: &Path) -> ExitCode {
 }
 
 /// Writes `platform`'s package into `out`: `binary` as its `callgate`, and
-/// the `callgate-worker` and `callgate-typecheck` beside `binary`, all in
-/// `bin/`.
+/// the `callgate-worker` and `callgate-schema-worker` beside `binary` as its
+/// workers, and the `callgate-typecheck` beside it, all in `bin/`.
 fn write_platform_package(
     platform: &NpmPlatform,
     binary: &Path,
     out: &Path,
 ) -> std::io::Result<()> {
     let worker = binary.with_file_name(platform.worker);
+    let schema_worker = binary.with_file_name(platform.schema_worker);
     let typecheck = binary.with_file_name(platform.typecheck);
-    for (beside, name) in [(&worker, platform.worker), (&typecheck, platform.typecheck)] {
-        if !beside.is_file() {
+    for (path, name, build) in [
+        (&worker, platform.worker, "callgate-cli"),
+        (&schema_worker, platform.schema_worker, "callgate-schema"),
+        (&typecheck, platform.typecheck, "callgate-cli"),
+    ] {
+        if !path.is_file() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
                 format!(
-                    "{name} is not beside {}: build callgate-cli, which builds all three",
+                    "{name} is not beside {}: build {build} for the same target",
                     binary.display()
                 ),
             ));
@@ -244,6 +263,7 @@ fn write_platform_package(
     for (source, name) in [
         (binary, platform.exe),
         (worker.as_path(), platform.worker),
+        (schema_worker.as_path(), platform.schema_worker),
         (typecheck.as_path(), platform.typecheck),
     ] {
         let target = bin.join(name);
@@ -288,6 +308,17 @@ pub fn check(root: &Path) -> ExitCode {
              added before publishing (owner item O1)"
         );
     }
+    // #315, criterion 4: every artifact holds NOTICE, and LICENSE once the
+    // root has it (the architect's ruling (b) on #315).
+    let held = required_license_files(root).join(" and ");
+    let copies = crate_license_copy_problems(root);
+    for problem in &copies {
+        eprintln!("  {problem}");
+    }
+    step(
+        &format!("each published crate holds a copy of {held}"),
+        copies.is_empty(),
+    );
 
     let scratch = root.join("target/package-check");
     let _ = fs::remove_dir_all(&scratch);
@@ -301,12 +332,32 @@ pub fn check(root: &Path) -> ExitCode {
     // crates, which Cargo never rebuilds at the same version, so a shared
     // target/ would verify against an old build of them.
     package.arg("--target-dir").arg(scratch.join("cargo"));
+    let packaged = run(package.args(["--locked", "--allow-dirty"]));
+    step("cargo package (the published crates)", packaged);
+    let crates = scratch.join("cargo/package");
+    let crates_hold = PUBLISHED_CRATES
+        .iter()
+        .filter(|name| {
+            !artifact_holds_license_files(
+                root,
+                Artifact::Crate,
+                &crates.join(format!("{name}-{VERSION}.crate")),
+            )
+        })
+        .count()
+        == 0;
     step(
-        "cargo package (the published crates)",
-        run(package.args(["--locked", "--allow-dirty"])),
+        &format!("the crate packages hold {held}"),
+        packaged && crates_hold,
     );
     let manifest = root.join("crates/callgate-cli/Cargo.toml");
     let wheels = scratch.join("wheels");
+    // The schema worker goes into the wheel through maturin's `data`
+    // directory (#347): built here, staged in `wheel-data/scripts/`.
+    step(
+        "schema worker staged for the wheel",
+        stage_schema_worker(root),
+    );
     let wheel_built = run(maturin(root)
         .args(["build", "--release", "--locked", "-m"])
         .arg(&manifest)
@@ -314,16 +365,26 @@ pub fn check(root: &Path) -> ExitCode {
         .arg(&wheels));
     step("maturin build (wheel)", wheel_built);
     step(
-        "the wheel holds callgate, callgate-worker and callgate-typecheck",
+        "the wheel holds callgate, callgate-worker, callgate-schema-worker and callgate-typecheck",
         wheel_built && wheel_holds_binaries(&wheels),
     );
     step(
-        "maturin sdist",
-        run(maturin(root)
-            .args(["sdist", "-m"])
-            .arg(&manifest)
-            .arg("-o")
-            .arg(&wheels)),
+        &format!("the wheel holds {held}"),
+        wheel_built
+            && find_artifact(&wheels, ".whl")
+                .is_some_and(|wheel| artifact_holds_license_files(root, Artifact::Wheel, &wheel)),
+    );
+    let sdist_built = run(maturin(root)
+        .args(["sdist", "-m"])
+        .arg(&manifest)
+        .arg("-o")
+        .arg(&wheels));
+    step("maturin sdist", sdist_built);
+    step(
+        &format!("the sdist holds {held}"),
+        sdist_built
+            && find_artifact(&wheels, ".tar.gz")
+                .is_some_and(|sdist| artifact_holds_license_files(root, Artifact::Sdist, &sdist)),
     );
     step(
         "npm pack --dry-run (callgate)",
@@ -339,12 +400,19 @@ pub fn check(root: &Path) -> ExitCode {
                 "--locked",
                 "-p",
                 "callgate-cli",
+                "-p",
+                "callgate-schema",
             ]));
             let binary = root.join("target/release").join(platform.exe);
             // Test hooks (`CALLGATE_TEST_KEYCHAIN` and the like, #32) exist only
             // in builds with the `test-hooks` feature, which a release never has.
             let mut clean = built;
-            for name in [platform.exe, platform.worker, platform.typecheck] {
+            for name in [
+                platform.exe,
+                platform.worker,
+                platform.schema_worker,
+                platform.typecheck,
+            ] {
                 let path = root.join("target/release").join(name);
                 match fs::read(&path).map(|bytes| has_test_hooks(&bytes)) {
                     Ok(true) => {
@@ -392,32 +460,37 @@ pub fn check(root: &Path) -> ExitCode {
     }
 }
 
+/// Builds `callgate-schema-worker` in release and copies it into
+/// `crates/callgate-cli/wheel-data/scripts/`, where maturin's `data`
+/// directory puts it in the wheel (#347), as
+/// `.github/scripts/stage-schema-worker.sh` does on the release runners.
+fn stage_schema_worker(root: &Path) -> bool {
+    let built = run(Command::new("cargo").current_dir(root).args([
+        "build",
+        "--release",
+        "--locked",
+        "-p",
+        "callgate-schema",
+        "--bin",
+        "callgate-schema-worker",
+    ]));
+    let name = format!("callgate-schema-worker{}", std::env::consts::EXE_SUFFIX);
+    let scripts = root.join("crates/callgate-cli/wheel-data/scripts");
+    built
+        && fs::create_dir_all(&scripts).is_ok()
+        && fs::copy(root.join("target/release").join(&name), scripts.join(&name)).is_ok()
+}
+
 /// Whether the wheel maturin wrote into `wheels` holds every binary of
 /// [`BINARIES`] among its scripts.
 fn wheel_holds_binaries(wheels: &Path) -> bool {
-    let Some(wheel) = fs::read_dir(wheels).ok().and_then(|entries| {
-        entries
-            .flatten()
-            .map(|entry| entry.path())
-            .find(|path| path.extension().is_some_and(|e| e == "whl"))
-    }) else {
+    let Some(wheel) = find_artifact(wheels, ".whl") else {
         eprintln!("  no wheel in {}", wheels.display());
         return false;
     };
-    // A wheel is a zip; Python reads it without another dependency here.
-    let listing = Command::new("python3")
-        .args([
-            "-I",
-            "-c",
-            "import sys, zipfile; print(\"\\n\".join(zipfile.ZipFile(sys.argv[1]).namelist()))",
-        ])
-        .arg(&wheel)
-        .output();
-    let Some(listing) = listing.ok().filter(|output| output.status.success()) else {
-        eprintln!("  cannot list {}", wheel.display());
+    let Some(names) = list_archive(&wheel) else {
         return false;
     };
-    let names = String::from_utf8_lossy(&listing.stdout);
     let missing: Vec<&&str> = BINARIES
         .iter()
         .filter(|binary| !scripts_hold(&names, binary))
@@ -532,6 +605,151 @@ fn run(command: &mut Command) -> bool {
     }
 }
 
+/// A shipped artifact, as [`missing_license_files`] reads its file listing
+/// (#315, criterion 4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Artifact {
+    /// A `.crate` from `cargo package`: its files under its one top
+    /// directory, `<name>-<version>/`.
+    Crate,
+    /// A wheel: its license files in `<name>-<version>.dist-info/licenses/`
+    /// (PEP 639).
+    Wheel,
+    /// An sdist from `maturin sdist`: under its one top directory, either
+    /// there or beside the sdist's `pyproject.toml`.
+    Sdist,
+}
+
+/// Which of `LICENSE` and `NOTICE`, in that order, an artifact of `kind`
+/// lacks where its format keeps license files, from its file listing
+/// `names` (one path per line, as `tar tzf` or a wheel's `namelist` gives
+/// it). A file of either name anywhere else in the artifact does not count
+/// (#315, criterion 4: every artifact we ship holds both).
+fn missing_license_files(kind: Artifact, names: &str) -> Vec<&'static str> {
+    let paths: Vec<&str> = names
+        .lines()
+        .map(str::trim_end)
+        .filter(|path| !path.is_empty())
+        .collect();
+    // The artifact's one top directory: `<name>-<version>/` or the like.
+    let top = |dir: &str| !dir.is_empty() && !dir.contains('/');
+    let keeps = |dir: &str| match kind {
+        Artifact::Crate => top(dir),
+        Artifact::Wheel => dir.split_once('/').is_some_and(|(info, rest)| {
+            top(info) && info.ends_with(".dist-info") && rest == "licenses"
+        }),
+        Artifact::Sdist => {
+            top(dir)
+                || paths
+                    .iter()
+                    .any(|path| path.strip_suffix("/pyproject.toml") == Some(dir))
+        }
+    };
+    ["LICENSE", "NOTICE"]
+        .into_iter()
+        .filter(|file| {
+            !paths.iter().any(|path| {
+                path.rsplit_once('/')
+                    .is_some_and(|(dir, name)| name == *file && keeps(dir))
+            })
+        })
+        .collect()
+}
+
+/// The license files `check` requires in every artifact: `NOTICE` always,
+/// and `LICENSE` once the repository root has that file (O1). Until then a
+/// missing `LICENSE` is the warning `check` prints, so the check hardens in
+/// the commit that adds the file (the architect's ruling (b) on #315).
+fn required_license_files(root: &Path) -> &'static [&'static str] {
+    if root.join("LICENSE").is_file() {
+        &["LICENSE", "NOTICE"]
+    } else {
+        &["NOTICE"]
+    }
+}
+
+/// The files of [`required_license_files`] that an artifact of `kind` lacks
+/// where its format keeps license files, from its file listing `names`.
+fn license_file_failures(root: &Path, kind: Artifact, names: &str) -> Vec<&'static str> {
+    let required = required_license_files(root);
+    missing_license_files(kind, names)
+        .into_iter()
+        .filter(|file| required.contains(file))
+        .collect()
+}
+
+/// Each published crate's directory must hold a copy of every file of
+/// [`required_license_files`], byte for byte, because `cargo package` takes
+/// only the crate's own directory and a Windows checkout does not keep a
+/// symlink. One line per copy that is missing or differs from the root's.
+fn crate_license_copy_problems(root: &Path) -> Vec<String> {
+    let mut problems = Vec::new();
+    for file in required_license_files(root) {
+        let Ok(original) = fs::read(root.join(file)) else {
+            problems.push(format!("cannot read {file} at the repository root"));
+            continue;
+        };
+        for name in PUBLISHED_CRATES {
+            let copy = format!("crates/{name}/{file}");
+            match fs::read(root.join(&copy)) {
+                Ok(bytes) if bytes == original => {}
+                Ok(_) => problems.push(format!(
+                    "{copy} differs from {file}: copy {file} there again"
+                )),
+                Err(_) => problems.push(format!("{copy} is missing: copy {file} there")),
+            }
+        }
+    }
+    problems
+}
+
+/// Whether the artifact at `path` holds every file of
+/// [`required_license_files`] where its format keeps license files; names
+/// each one it lacks.
+fn artifact_holds_license_files(root: &Path, kind: Artifact, path: &Path) -> bool {
+    let Some(names) = list_archive(path) else {
+        return false;
+    };
+    let failures = license_file_failures(root, kind, &names);
+    for file in &failures {
+        eprintln!("  {} has no {file}", path.display());
+    }
+    failures.is_empty()
+}
+
+/// The file listing of a zip (a wheel) or a tar.gz (a `.crate`, an sdist),
+/// one path per line. Python reads both without another dependency here.
+fn list_archive(path: &Path) -> Option<String> {
+    let listing = Command::new("python3")
+        .args([
+            "-I",
+            "-c",
+            "import sys, tarfile, zipfile\n\
+             p = sys.argv[1]\n\
+             names = zipfile.ZipFile(p).namelist() if zipfile.is_zipfile(p) else tarfile.open(p).getnames()\n\
+             print(\"\\n\".join(names))",
+        ])
+        .arg(path)
+        .output();
+    let Some(listing) = listing.ok().filter(|output| output.status.success()) else {
+        eprintln!("  cannot list {}", path.display());
+        return None;
+    };
+    Some(String::from_utf8_lossy(&listing.stdout).into_owned())
+}
+
+/// The first file in `dir` whose name ends with `suffix`.
+fn find_artifact(dir: &Path, suffix: &str) -> Option<PathBuf> {
+    fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path())
+        .find(|path| {
+            path.file_name()
+                .is_some_and(|name| name.to_string_lossy().ends_with(suffix))
+        })
+}
+
 /// The prefix of every test hook's variable name (#32).
 const TEST_HOOK_MARKER: &[u8] = b"CALLGATE_TEST_";
 
@@ -623,10 +841,14 @@ mod tests {
 
     #[test]
     fn exe_002_a_wheel_holds_both_binaries_as_scripts() {
-        let both = "callgate-0.0.1.dist-info/METADATA\ncallgate-0.0.1.data/scripts/callgate\ncallgate-0.0.1.data/scripts/callgate-worker\ncallgate-0.0.1.data/scripts/callgate-typecheck\n";
+        let both = "callgate-0.0.1.dist-info/METADATA\ncallgate-0.0.1.data/scripts/callgate\ncallgate-0.0.1.data/scripts/callgate-worker\ncallgate-0.0.1.data/scripts/callgate-schema-worker\ncallgate-0.0.1.data/scripts/callgate-typecheck\n";
         assert!(BINARIES.iter().all(|b| scripts_hold(both, b)));
-        let windows = "callgate-0.0.1.data/scripts/callgate.exe\ncallgate-0.0.1.data/scripts/callgate-worker.exe\ncallgate-0.0.1.data/scripts/callgate-typecheck.exe\n";
+        let windows = "callgate-0.0.1.data/scripts/callgate.exe\ncallgate-0.0.1.data/scripts/callgate-worker.exe\ncallgate-0.0.1.data/scripts/callgate-schema-worker.exe\ncallgate-0.0.1.data/scripts/callgate-typecheck.exe\n";
         assert!(BINARIES.iter().all(|b| scripts_hold(windows, b)));
+        // #347: a wheel without the schema worker is missing a binary.
+        let two =
+            "callgate-0.0.1.data/scripts/callgate\ncallgate-0.0.1.data/scripts/callgate-worker\n";
+        assert!(!BINARIES.iter().all(|b| scripts_hold(two, b)));
         let one = "callgate-0.0.1.data/scripts/callgate\n";
         assert!(!scripts_hold(one, "callgate-worker"));
         assert!(
@@ -637,6 +859,10 @@ mod tests {
             assert_eq!(
                 platform.worker,
                 platform.exe.replace("callgate", "callgate-worker")
+            );
+            assert_eq!(
+                platform.schema_worker,
+                platform.exe.replace("callgate", "callgate-schema-worker")
             );
             assert_eq!(
                 platform.typecheck,
@@ -653,16 +879,21 @@ mod tests {
         let binary = dir.join("callgate-binary");
         fs::write(&binary, b"binary").expect("write");
         let platform = &NPM_PLATFORMS[0];
-        // Without the worker, or without the type checker, beside it, there
-        // is no package.
+        // Without both workers and the type checker beside it, there is no
+        // package (#347; the rulings on #228).
         assert!(write_platform_package(platform, &binary, &dir.join("none")).is_err());
         fs::write(dir.join(platform.worker), b"worker").expect("write");
+        assert!(write_platform_package(platform, &binary, &dir.join("none")).is_err());
+        fs::write(dir.join(platform.schema_worker), b"schema worker").expect("write");
         assert!(write_platform_package(platform, &binary, &dir.join("none")).is_err());
         fs::write(dir.join(platform.typecheck), b"typecheck").expect("write");
 
         write_platform_package(platform, &binary, &dir.join("out")).expect("write the package");
         let worker = fs::read(dir.join("out/bin").join(platform.worker)).expect("the worker");
         assert_eq!(worker, b"worker");
+        let schema_worker =
+            fs::read(dir.join("out/bin").join(platform.schema_worker)).expect("the schema worker");
+        assert_eq!(schema_worker, b"schema worker");
         let typecheck =
             fs::read(dir.join("out/bin").join(platform.typecheck)).expect("the type checker");
         assert_eq!(typecheck, b"typecheck");
@@ -675,5 +906,433 @@ mod tests {
         fs::remove_dir_all(&dir).expect("clean up");
         assert_eq!(manifest, platform.manifest());
         assert_eq!(copied, b"binary");
+    }
+
+    // --- #315, criterion 3: NOTICE stays true ----------------------------------------------
+
+    /// The crates whose license asks for an entry in `NOTICE` (O21; #228,
+    /// issuecomment-8006799977): `monty` embeds CPython standard modules
+    /// (`MIT AND Python-2.0.1`), and `colored` is MPL-2.0 (the checker,
+    /// #251). Each that `Cargo.lock` has must be named there at its locked
+    /// version.
+    const NOTICED: [&str; 2] = ["monty", "colored"];
+
+    /// What makes `notice` untrue against `lock` (#315, criterion 3): a
+    /// crate it names at a version `lock` does not have, or a [`NOTICED`]
+    /// crate it names that `lock` does not have at all; and a [`NOTICED`]
+    /// crate `lock` has that it does not name at its locked version.
+    fn notice_problems(notice: &str, lock: &str) -> Vec<String> {
+        use std::collections::{BTreeMap, BTreeSet};
+        use toml::de::{DeTable, DeValue};
+        let lock = DeTable::parse(lock).expect("Cargo.lock parses");
+        let Some(DeValue::Array(packages)) = lock.get_ref().get("package").map(|v| v.get_ref())
+        else {
+            panic!("Cargo.lock has no packages");
+        };
+        let mut locked: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for package in packages {
+            let DeValue::Table(package) = package.get_ref() else {
+                panic!("a package that is not a table");
+            };
+            let field = |key: &str| match package.get(key).map(|v| v.get_ref()) {
+                Some(DeValue::String(value)) => value.to_string(),
+                _ => panic!("a package with no {key}"),
+            };
+            locked
+                .entry(field("name"))
+                .or_default()
+                .insert(field("version"));
+        }
+        let names: BTreeSet<&str> = locked.keys().map(String::as_str).chain(NOTICED).collect();
+        let mut problems = Vec::new();
+        let mut named = BTreeSet::new();
+        for (name, version) in mentions(notice, &names) {
+            match locked.get(&name) {
+                None => problems.push(format!(
+                    "NOTICE names {name} {version}, which Cargo.lock does not have"
+                )),
+                Some(versions) if !versions.contains(&version) => problems.push(format!(
+                    "NOTICE names {name} {version}; Cargo.lock has {}",
+                    versions.iter().cloned().collect::<Vec<_>>().join(", ")
+                )),
+                Some(_) => {
+                    named.insert(name);
+                }
+            }
+        }
+        for name in NOTICED {
+            if locked.contains_key(name) && !named.contains(name) {
+                problems.push(format!(
+                    "NOTICE does not name {name} at its locked version ({})",
+                    locked[name].iter().cloned().collect::<Vec<_>>().join(", ")
+                ));
+            }
+        }
+        problems
+    }
+
+    /// Each crate of `names` that `text` names with a version: as
+    /// `<crate> <version>`, `<crate> crate <version>`, `<crate> v<version>`,
+    /// `<crate>@<version>`, or `<crate>/<version>` as in a crates.io link. A version is
+    /// `major.minor.patch`, with any pre-release or build part.
+    fn mentions(text: &str, names: &std::collections::BTreeSet<&str>) -> Vec<(String, String)> {
+        // Words: runs of what a crate name or a version can hold. A name
+        // such as `monty-types` stays one word, so it never reads as `monty`.
+        let words: Vec<&str> = text
+            .split(|c: char| !(c.is_ascii_alphanumeric() || "-_.+@".contains(c)))
+            .map(|word| word.trim_end_matches('.'))
+            .filter(|word| !word.is_empty())
+            .collect();
+        let version = |word: &str| {
+            let word = word.strip_prefix('v').unwrap_or(word);
+            let core = word.split(['-', '+']).next().unwrap_or_default();
+            let parts: Vec<&str> = core.split('.').collect();
+            (parts.len() == 3
+                && parts
+                    .iter()
+                    .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit())))
+            .then(|| word.to_owned())
+        };
+        let mut found = Vec::new();
+        for (at, word) in words.iter().enumerate() {
+            if let Some((name, after)) = word.split_once('@') {
+                if names.contains(name)
+                    && let Some(after) = version(after)
+                {
+                    found.push((name.to_owned(), after));
+                }
+            } else if names.contains(word) {
+                // `<crate> <version>`, or `<crate> crate <version>`.
+                let next = match words.get(at + 1) {
+                    Some(&"crate") => words.get(at + 2),
+                    next => next,
+                };
+                if let Some(next) = next.and_then(|next| version(next)) {
+                    found.push(((*word).to_owned(), next));
+                }
+            }
+        }
+        found
+    }
+
+    /// #315, criterion 3: `NOTICE` at the repository root is true of
+    /// `Cargo.lock`. Every crate and version it names is locked at that
+    /// version, and each [`NOTICED`] crate the lock has is named at its
+    /// locked version, so an upgrade that leaves `NOTICE` stale fails.
+    #[test]
+    fn exe_005_notice_names_each_crate_at_its_locked_version() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let notice = fs::read_to_string(root.join("NOTICE"))
+            .expect("a NOTICE file at the repository root (#315, criterion 2)");
+        let lock = fs::read_to_string(root.join("Cargo.lock")).expect("Cargo.lock");
+        assert_eq!(notice_problems(&notice, &lock), Vec::<String>::new());
+    }
+
+    /// The check of criterion 3 itself: a stale version, a crate the lock
+    /// does not have, and a [`NOTICED`] crate left out are each caught, in
+    /// each form a version may be written in.
+    #[test]
+    fn exe_005_a_stale_or_missing_notice_entry_is_caught() {
+        let lock = |colored: bool| {
+            let mut lock = String::from(
+                "version = 4\n\n[[package]]\nname = \"monty\"\nversion = \"1.7.0\"\n\n\
+                 [[package]]\nname = \"monty-types\"\nversion = \"1.7.0\"\n",
+            );
+            if colored {
+                lock.push_str("\n[[package]]\nname = \"colored\"\nversion = \"3.1.1\"\n");
+            }
+            lock
+        };
+        let both = lock(true);
+        let true_notice = "callgate\nCopyright 2026 Shahriar Labs\n\n\
+                           The CPython standard modules that monty 1.7.0 embeds: ...\n\n\
+                           colored 3.1.1 (MPL-2.0), source at \
+                           https://crates.io/crates/colored/3.1.1\n";
+        assert_eq!(notice_problems(true_notice, &both), Vec::<String>::new());
+        for form in [
+            "monty v1.7.0",
+            "(monty 1.7.0),",
+            "monty@1.7.0",
+            "embedded by monty 1.7.0.",
+            "in the `monty` crate 1.7.0",
+            "https://crates.io/crates/monty/1.7.0",
+        ] {
+            let notice = format!("{form}\ncolored 3.1.1\n");
+            assert_eq!(
+                notice_problems(&notice, &both),
+                Vec::<String>::new(),
+                "{form}"
+            );
+        }
+        // Stale: monty upgraded, NOTICE not.
+        let stale = notice_problems("the `monty` crate 1.6.0\ncolored 3.1.1\n", &both);
+        assert!(stale.iter().any(|p| p.contains("monty 1.6.0")), "{stale:?}");
+        assert!(
+            stale.iter().any(|p| p.contains("does not name monty")),
+            "{stale:?}"
+        );
+        // Another crate's stale version is its own, not monty's.
+        let other = notice_problems("monty 1.7.0, monty-types 1.6.0\ncolored 3.1.1\n", &both);
+        assert_eq!(other.len(), 1, "{other:?}");
+        assert!(other[0].contains("monty-types 1.6.0"), "{other:?}");
+        // A NOTICED crate the lock has, left out.
+        let left_out = notice_problems("monty 1.7.0\n", &both);
+        assert_eq!(left_out.len(), 1, "{left_out:?}");
+        assert!(
+            left_out[0].contains("does not name colored"),
+            "{left_out:?}"
+        );
+        // Named, but not shipped: colored before the checker (#251) locks it.
+        let unshipped = notice_problems("monty 1.7.0\ncolored 3.1.1\n", &lock(false));
+        assert_eq!(unshipped.len(), 1, "{unshipped:?}");
+        assert!(
+            unshipped[0].contains("colored 3.1.1, which Cargo.lock does not have"),
+            "{unshipped:?}"
+        );
+        assert_eq!(
+            notice_problems("monty 1.7.0\n", &lock(false)),
+            Vec::<String>::new()
+        );
+    }
+
+    // --- #315, criterion 4: every artifact holds LICENSE and NOTICE ----------------------
+
+    /// #315, criterion 4: a crate package, the wheel and the sdist each
+    /// hold `LICENSE` and `NOTICE` where their format keeps license files,
+    /// and one that lacks either is caught, naming what it lacks.
+    #[test]
+    fn exe_005_an_artifact_without_license_or_notice_is_caught() {
+        let cases = [
+            (
+                Artifact::Crate,
+                "callgate-mcp-0.0.1/Cargo.toml\ncallgate-mcp-0.0.1/Cargo.toml.orig\n\
+                 callgate-mcp-0.0.1/src/lib.rs\ncallgate-mcp-0.0.1/README.md\n",
+                "callgate-mcp-0.0.1/",
+            ),
+            (
+                Artifact::Wheel,
+                "callgate-0.0.1.dist-info/METADATA\ncallgate-0.0.1.dist-info/RECORD\n\
+                 callgate-0.0.1.data/scripts/callgate\n",
+                "callgate-0.0.1.dist-info/licenses/",
+            ),
+            (
+                Artifact::Sdist,
+                "callgate-0.0.1/PKG-INFO\ncallgate-0.0.1/pyproject.toml\n\
+                 callgate-0.0.1/Cargo.toml\ncallgate-0.0.1/crates/callgate-cli/src/main.rs\n",
+                "callgate-0.0.1/",
+            ),
+        ];
+        for (kind, base, at) in cases {
+            let both = format!("{base}{at}LICENSE\n{at}NOTICE\n");
+            assert_eq!(
+                missing_license_files(kind, &both),
+                Vec::<&str>::new(),
+                "{kind:?}: {both}"
+            );
+            let no_notice = format!("{base}{at}LICENSE\n");
+            assert_eq!(
+                missing_license_files(kind, &no_notice),
+                ["NOTICE"],
+                "{kind:?}"
+            );
+            let no_license = format!("{base}{at}NOTICE\n");
+            assert_eq!(
+                missing_license_files(kind, &no_license),
+                ["LICENSE"],
+                "{kind:?}"
+            );
+            assert_eq!(
+                missing_license_files(kind, base),
+                ["LICENSE", "NOTICE"],
+                "{kind:?}"
+            );
+        }
+    }
+
+    /// A file named `LICENSE` or `NOTICE` elsewhere in an artifact is not
+    /// its license file: under a crate's `src/`, in a wheel's package or
+    /// straight in its `.dist-info/`, or in an sdist directory that holds
+    /// no `pyproject.toml`. An sdist's `pyproject.toml` in a member crate's
+    /// directory makes that directory's files count.
+    #[test]
+    fn exe_005_a_license_file_elsewhere_in_the_artifact_does_not_count() {
+        assert_eq!(
+            missing_license_files(
+                Artifact::Crate,
+                "callgate-0.0.1/LICENSE\ncallgate-0.0.1/src/NOTICE\n"
+            ),
+            ["NOTICE"]
+        );
+        assert_eq!(
+            missing_license_files(
+                Artifact::Crate,
+                "LICENSE\nNOTICE\ncallgate-0.0.1/Cargo.toml\n"
+            ),
+            ["LICENSE", "NOTICE"],
+            "outside the crate's directory"
+        );
+        assert_eq!(
+            missing_license_files(
+                Artifact::Wheel,
+                "callgate-0.0.1.dist-info/licenses/LICENSE\ncallgate/NOTICE\n"
+            ),
+            ["NOTICE"]
+        );
+        assert_eq!(
+            missing_license_files(
+                Artifact::Wheel,
+                "callgate-0.0.1.dist-info/LICENSE\ncallgate-0.0.1.dist-info/licenses/NOTICE\n"
+            ),
+            ["LICENSE"],
+            "a wheel's license files are in .dist-info/licenses/ (PEP 639)"
+        );
+        assert_eq!(
+            missing_license_files(
+                Artifact::Sdist,
+                "callgate-0.0.1/pyproject.toml\ncallgate-0.0.1/LICENSE\n\
+                 callgate-0.0.1/docs/NOTICE\n"
+            ),
+            ["NOTICE"]
+        );
+        assert_eq!(
+            missing_license_files(
+                Artifact::Sdist,
+                "callgate-0.0.1/PKG-INFO\ncallgate-0.0.1/crates/callgate-cli/pyproject.toml\n\
+                 callgate-0.0.1/crates/callgate-cli/LICENSE\n\
+                 callgate-0.0.1/crates/callgate-cli/NOTICE\n"
+            ),
+            Vec::<&str>::new(),
+            "beside the sdist's pyproject.toml"
+        );
+    }
+
+    // --- #315, criterion 4: what `check` fails on, by the root's LICENSE ---------------------
+
+    /// Where each kind of artifact keeps its license files, for the tests below.
+    const KEPT_AT: [(Artifact, &str, &str); 3] = [
+        (
+            Artifact::Crate,
+            "callgate-mcp-0.0.1/Cargo.toml\n",
+            "callgate-mcp-0.0.1/",
+        ),
+        (
+            Artifact::Wheel,
+            "callgate-0.0.1.dist-info/METADATA\n",
+            "callgate-0.0.1.dist-info/licenses/",
+        ),
+        (
+            Artifact::Sdist,
+            "callgate-0.0.1/pyproject.toml\n",
+            "callgate-0.0.1/",
+        ),
+    ];
+
+    /// A listing of `base` and, where the kind keeps them, `files`.
+    fn listing(base: &str, at: &str, files: &[&str]) -> String {
+        files.iter().fold(base.to_owned(), |listing, file| {
+            format!("{listing}{at}{file}\n")
+        })
+    }
+
+    /// #315, criterion 4, ruling (b): while the repository root has no
+    /// `LICENSE` (O1), `check` fails on an artifact that lacks `NOTICE`, and
+    /// one that lacks only `LICENSE` passes (`check` warns about it).
+    #[test]
+    fn exe_005_without_a_root_license_check_fails_on_notice_only() {
+        let root = tempfile::tempdir().expect("a temporary root");
+        fs::write(root.path().join("NOTICE"), "callgate\n").expect("NOTICE");
+        assert_eq!(required_license_files(root.path()), ["NOTICE"]);
+        for (kind, base, at) in KEPT_AT {
+            let failures = |files: &[&str]| {
+                license_file_failures(root.path(), kind, &listing(base, at, files))
+            };
+            assert_eq!(failures(&[]), ["NOTICE"], "{kind:?}, neither file");
+            assert_eq!(failures(&["LICENSE"]), ["NOTICE"], "{kind:?}, no NOTICE");
+            assert_eq!(
+                failures(&["NOTICE"]),
+                Vec::<&str>::new(),
+                "{kind:?}: no LICENSE is a warning while the root has none"
+            );
+        }
+    }
+
+    /// #315, criterion 4, ruling (b): once the root has `LICENSE`, `check`
+    /// fails on an artifact that lacks either file, with no flag to set.
+    #[test]
+    fn exe_005_with_a_root_license_check_fails_on_either() {
+        let root = tempfile::tempdir().expect("a temporary root");
+        fs::write(root.path().join("NOTICE"), "callgate\n").expect("NOTICE");
+        fs::write(root.path().join("LICENSE"), "Apache License\n").expect("LICENSE");
+        assert_eq!(required_license_files(root.path()), ["LICENSE", "NOTICE"]);
+        for (kind, base, at) in KEPT_AT {
+            let failures = |files: &[&str]| {
+                license_file_failures(root.path(), kind, &listing(base, at, files))
+            };
+            assert_eq!(
+                failures(&[]),
+                ["LICENSE", "NOTICE"],
+                "{kind:?}, neither file"
+            );
+            assert_eq!(failures(&["NOTICE"]), ["LICENSE"], "{kind:?}, no LICENSE");
+            assert_eq!(failures(&["LICENSE"]), ["NOTICE"], "{kind:?}, no NOTICE");
+            assert_eq!(
+                failures(&["LICENSE", "NOTICE"]),
+                Vec::<&str>::new(),
+                "{kind:?}, both"
+            );
+        }
+    }
+
+    /// #315, criterion 4: every published crate holds the root's `NOTICE`
+    /// (and `LICENSE`, once the root has it), so its `.crate` does.
+    #[test]
+    fn exe_005_each_published_crate_holds_the_root_license_files() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        assert_eq!(crate_license_copy_problems(&root), Vec::<String>::new());
+    }
+
+    /// The copy check itself, on a temporary root: a missing copy and a
+    /// stale one are each caught, and copies of `LICENSE` are asked for once
+    /// the root has it.
+    #[test]
+    fn exe_005_a_missing_or_stale_crate_copy_is_caught() {
+        let root = tempfile::tempdir().expect("a temporary root");
+        let at = |path: &str| root.path().join(path);
+        fs::write(at("NOTICE"), "callgate 2\n").expect("NOTICE");
+        for name in PUBLISHED_CRATES {
+            fs::create_dir_all(at(&format!("crates/{name}"))).expect("a crate directory");
+            fs::write(at(&format!("crates/{name}/NOTICE")), "callgate 2\n").expect("a copy");
+        }
+        assert_eq!(
+            crate_license_copy_problems(root.path()),
+            Vec::<String>::new()
+        );
+
+        fs::write(at("crates/callgate-mcp/NOTICE"), "callgate 1\n").expect("a stale copy");
+        fs::remove_file(at("crates/callgate/NOTICE")).expect("a copy removed");
+        let problems = crate_license_copy_problems(root.path());
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.contains("crates/callgate-mcp/NOTICE")),
+            "{problems:?}"
+        );
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.contains("crates/callgate/NOTICE")),
+            "{problems:?}"
+        );
+
+        fs::write(at("crates/callgate-mcp/NOTICE"), "callgate 2\n").expect("a copy");
+        fs::write(at("crates/callgate/NOTICE"), "callgate 2\n").expect("a copy");
+        fs::write(at("LICENSE"), "Apache License\n").expect("LICENSE");
+        let problems = crate_license_copy_problems(root.path());
+        assert_eq!(problems.len(), PUBLISHED_CRATES.len(), "{problems:?}");
+        assert!(
+            problems.iter().all(|p| p.contains("/LICENSE")),
+            "{problems:?}"
+        );
     }
 }

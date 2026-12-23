@@ -1,0 +1,45 @@
+[package]
+name = "callgate-schema"
+description = "The schema worker: compiles a server's JSON Schema and checks values against it, in a confined child process."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+readme = "README.md"
+include = ["src/**/*", "README.md", "LICENSE", "NOTICE"]
+
+# The schema worker (#347, ADR-019). The only crate that links `jsonschema`:
+# `callgate` and `callgate-cli` never do (`cargo xtask schema-deps`), so this
+# binary ships from here, beside `callgate` and `callgate-worker`.
+[[bin]]
+name = "callgate-schema-worker"
+path = "src/main.rs"
+doc = false
+
+[dependencies]
+# Start-up confinement, shared with the script worker (ADR-007).
+callgate-confine.workspace = true
+# The schema worker's protocol (`callgate_proto::schema`).
+callgate-proto.workspace = true
+# JSON Schema compiling and checking, only ever in this process.
+jsonschema.workspace = true
+# `unbounded_depth`: a schema and a value are parsed as deep as the host's
+# bounds allow (a value up to 65,536 levels, by the validation budget), on
+# the worker's 256 MiB stack, not to serde_json's default of 128.
+serde_json = { workspace = true, features = ["unbounded_depth"] }
+serde.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+# `_exit` from the counting allocator, which may not allocate or unwind.
+libc.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# The main thread's stack limit, raised before the worker re-execs itself.
+nix = { workspace = true, features = ["resource"] }
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true

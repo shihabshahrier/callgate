@@ -29,7 +29,7 @@ use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
-use callgate_journal::{ApprovalRow, ApprovalState, DeliveryFailed, Journal};
+use callgate_journal::{ApprovalRow, ApprovalState};
 use callgate_secrets::{ExposeSecret, SecretString};
 use hmac::{Hmac, KeyInit, Mac};
 use serde_json::{Value, json};
@@ -42,6 +42,10 @@ use crate::clock::Clock;
 
 /// Who answers through the callback, until team mode (ruling 5 on #217):
 /// the operator's own screen.
+/// The callback channel's failures are not capped: its retries are bounded
+/// by their backoff and the request's expiry (#350).
+const UNCAPPED: u32 = u32::MAX;
+
 const APPROVER: &str = "callback";
 
 /// The channel, as the journal names it.
@@ -58,7 +62,7 @@ const MAX_RETRY: Duration = Duration::from_secs(60);
 const DELIVERY_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The longest a request body, and so a delivery, may be (interface.md).
-const MAX_REQUEST_BYTES: usize = 1024 * 1024;
+pub const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 
 /// The header both directions are signed in.
 const SIGNATURE: &str = "callgate-signature";
@@ -146,24 +150,26 @@ impl Callback {
     }
 
     /// Delivers request `approval_id`'s `body` until a 2xx, while the
-    /// request is pending, journaling each failure in run `run_id`.
+    /// request is pending, journaling each failure in run `run_id`
+    /// (`Approvals::delivery_failed`).
     pub(crate) async fn deliver(
         self: Arc<Self>,
         approver: Arc<Approver>,
-        journal: Arc<Journal>,
         run_id: String,
         approval_id: String,
         body: Value,
     ) {
         let bytes = body.to_string().into_bytes();
         if bytes.len() > MAX_REQUEST_BYTES {
-            journal
-                .approval_delivery_failed(DeliveryFailed {
-                    run_id,
-                    approval_id,
-                    channel: CHANNEL.to_owned(),
-                    error: "the request is over 1 MiB".to_owned(),
-                })
+            approver
+                .engine()
+                .delivery_failed(
+                    &run_id,
+                    &approval_id,
+                    CHANNEL,
+                    "the request is over 1 MiB",
+                    UNCAPPED,
+                )
                 .await;
             return;
         }
@@ -193,13 +199,9 @@ impl Callback {
                 Err(_) => "the delivery failed".into(),
             };
             tracing::warn!(approval_id = %approval_id, error = %error, "an approval request was not delivered; it is sent again");
-            journal
-                .approval_delivery_failed(DeliveryFailed {
-                    run_id: run_id.clone(),
-                    approval_id: approval_id.clone(),
-                    channel: CHANNEL.to_owned(),
-                    error,
-                })
+            approver
+                .engine()
+                .delivery_failed(&run_id, &approval_id, CHANNEL, &error, UNCAPPED)
                 .await;
             tokio::time::sleep(wait).await;
             wait = (wait * 2).min(MAX_RETRY);

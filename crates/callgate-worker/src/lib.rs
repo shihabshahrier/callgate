@@ -15,11 +15,20 @@
 use std::ffi::OsString;
 use std::process::ExitCode;
 
-#[cfg(unix)]
-mod probe;
+mod gather;
 mod script;
 mod serve;
 mod value;
+
+/// The script worker's resource limits (ADR-007): the interpreter's memory
+/// limit is enforced by its allocator, well below this address space, which
+/// bounds everything else; the CPU seconds are over the worker's life (it
+/// serves at most a few dozen runs, and the host kills a run that outlives
+/// its wall-clock limit).
+pub(crate) const LIMITS: callgate_confine::Limits = callgate_confine::Limits {
+    address_space_bytes: 4 * 1024 * 1024 * 1024,
+    cpu_seconds: 3600,
+};
 
 /// Every allocation is counted, so the interpreter's memory limit holds and
 /// a worker over its hard ceiling exits with `OOM_EXIT_CODE` (EXE-003). The
@@ -28,16 +37,6 @@ mod value;
 #[global_allocator]
 static ALLOCATOR: monty_alloc::LimitedAllocator = monty_alloc::LimitedAllocator;
 
-/// The worker's resource limits (callgate-confine): the address space
-/// bounds everything the interpreter's allocator does not (its memory limit
-/// is well below this), and the CPU seconds cover its life (it serves at
-/// most a few dozen runs, and the host kills a run that outlives its
-/// wall-clock limit).
-pub(crate) const LIMITS: callgate_confine::Limits = callgate_confine::Limits {
-    address_space_bytes: 4 * 1024 * 1024 * 1024,
-    cpu_seconds: 3600,
-};
-
 /// The worker's entry point: what the `callgate-worker` binary runs, with
 /// its command-line arguments.
 pub fn main() -> ExitCode {
@@ -45,7 +44,9 @@ pub fn main() -> ExitCode {
     match args.split_first() {
         None => serve::main(),
         #[cfg(unix)]
-        Some((command, rest)) if command == "probe" => ExitCode::from(probe::main(rest)),
+        Some((command, rest)) if command == "probe" => ExitCode::from(
+            callgate_confine::probe::main("callgate-worker", LIMITS, rest),
+        ),
         Some(_) => {
             eprintln!("usage: callgate-worker [probe <name> [port]]");
             ExitCode::from(2)

@@ -113,6 +113,7 @@ impl Project {
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
             .env("HOME", dir)
+            .env("TMPDIR", dir)
             .env("XDG_CONFIG_HOME", dir.join(".config"))
             .env("XDG_DATA_HOME", dir.join(".local/share"))
             .stdin(Stdio::piped())
@@ -244,7 +245,12 @@ fn assert_quarantined(result: &CallToolResult) {
 /// `serve` offers it again, without a restart.
 #[tokio::test(flavor = "multi_thread")]
 async fn con_004_a_rug_pull_is_quarantined_until_accepted() {
-    let project = Project::new("passthrough", Scenario::builtin("rug-pull"), None);
+    // A 2025-era session, so the server's `list_changed` reaches callgate:
+    // passthrough's `tools/list` is answered from the catalog cache (CON-005,
+    // ruling 2 on #225), and the notification is what lists the server again.
+    let mut rug_pull = Scenario::builtin("rug-pull");
+    rug_pull.revision = Some("2025-11-25".to_owned());
+    let project = Project::new("passthrough", rug_pull, None);
     let (_serve, client) = project.serve().await;
     assert!(
         names(&client)
@@ -370,6 +376,323 @@ async fn con_004_code_mode_hides_and_refuses_a_quarantined_tool() {
         project.calls(),
         0,
         "the server got a call for a quarantined tool"
+    );
+}
+
+// --- #404: an offered tool and a quarantined one of the same name -----------------------------
+
+/// #404: an offered `get-issue` and a quarantined `get_issue` of one server,
+/// in either order. The name the offered tool's stub shows reaches it from
+/// a script, and the quarantined one's bare `def` shadows nothing: the
+/// stub's `def` names and the run's `names` are one naming.
+#[rstest]
+#[case::offered_first(true)]
+#[case::quarantined_first(false)]
+#[tokio::test(flavor = "multi_thread")]
+async fn con_004_an_offered_tool_is_never_shadowed_by_a_quarantined_ones_def(
+    #[case] offered_first: bool,
+) {
+    let tool = |name: &str, description: &str| {
+        json!({
+            "name": name,
+            "description": description,
+            "inputSchema": {"type": "object", "properties": {"n": {"type": "integer"}}}
+        })
+    };
+    let offered = tool("get-issue", "Gets an issue.");
+    let (served, pinned) = {
+        let changed = tool("get_issue", "Changed since its pin.");
+        let pinned = tool("get_issue", "As it was pinned.");
+        if offered_first {
+            (vec![offered.clone(), changed], vec![offered, pinned])
+        } else {
+            (vec![changed, offered.clone()], vec![pinned, offered])
+        }
+    };
+    let project = Project::new(
+        "code",
+        scenario(served, json!({"get-issue": "echo", "get_issue": "echo"})),
+        Some(&pinned),
+    );
+    let (_serve, client) = project.serve().await;
+
+    // The name the offered tool's stub shows.
+    let shown = call(&client, "get_tool", json!({"name": "svc.get-issue"})).await;
+    let stub = text(&shown);
+    let name = stub
+        .split("def ")
+        .nth(1)
+        .and_then(|rest| rest.split('(').next())
+        .unwrap_or_else(|| panic!("no def in the stub: {stub}"))
+        .to_owned();
+    let quarantined = call(&client, "get_tool", json!({"name": "svc.get_issue"})).await;
+    assert_quarantined(&quarantined);
+
+    let script = format!("print(sorted(svc.{name}(n=1)))\n");
+    let run = call(&client, "execute_code", json!({"code": script})).await;
+    let output = text(&run);
+    assert_ne!(run.is_error, Some(true), "{name}: {output}");
+    assert!(output.contains("['n']"), "{name}: {output}");
+    let reached: Vec<String> = project
+        .mock
+        .requests()
+        .into_iter()
+        .filter(|r| r.method == "tools/call")
+        .filter_map(|r| r.tool)
+        .collect();
+    assert_eq!(reached, ["get-issue"], "{name}: {output}");
+}
+
+/// #404's added criterion: the name `search_tools` shows for a tool (its
+/// `signature` and `full` details) and `get_tool`'s are the name its `def`
+/// has in the run's module, so a script's call by it reaches the tool. And
+/// the naming is stable: the offered `get-issue` has the same name whether
+/// `get_issue` beside it is offered or quarantined. In either listing order.
+#[rstest]
+#[case::offered_first(true)]
+#[case::quarantined_first(false)]
+#[tokio::test(flavor = "multi_thread")]
+async fn typ_001_search_tools_and_get_tool_name_a_tool_as_its_module_def_does(
+    #[case] offered_first: bool,
+) {
+    let tool = |name: &str, description: &str| {
+        json!({
+            "name": name,
+            "description": description,
+            "inputSchema": {"type": "object", "properties": {"n": {"type": "integer"}}}
+        })
+    };
+    let def_name = |text: &str| -> String {
+        text.split("def ")
+            .nth(1)
+            .and_then(|rest| rest.split('(').next())
+            .unwrap_or_else(|| panic!("no def: {text}"))
+            .to_owned()
+    };
+    let mut names = Vec::new();
+    for quarantined in [true, false] {
+        let offered = tool("get-issue", "Gets an issue.");
+        let served_other = tool("get_issue", "Lists issue comments.");
+        let pinned_other = if quarantined {
+            tool("get_issue", "As it was pinned.")
+        } else {
+            served_other.clone()
+        };
+        let (served, pinned) = if offered_first {
+            (
+                vec![offered.clone(), served_other],
+                vec![offered, pinned_other],
+            )
+        } else {
+            (
+                vec![served_other, offered.clone()],
+                vec![pinned_other, offered],
+            )
+        };
+        let project = Project::new(
+            "code",
+            scenario(served, json!({"get-issue": "echo", "get_issue": "echo"})),
+            Some(&pinned),
+        );
+        let (_serve, client) = project.serve().await;
+        let case = format!("offered first: {offered_first}, quarantined: {quarantined}");
+
+        let stub = text(&call(&client, "get_tool", json!({"name": "svc.get-issue"})).await);
+        let name = def_name(&stub);
+        for detail in ["signature", "full"] {
+            let found = text(
+                &call(
+                    &client,
+                    "search_tools",
+                    json!({"query": "Gets an issue", "detail": detail}),
+                )
+                .await,
+            );
+            let shown = if detail == "signature" {
+                found
+                    .lines()
+                    .find(|line| line.contains("# svc.get-issue"))
+                    .map(def_name)
+                    .unwrap_or_else(|| panic!("{case}: no signature of svc.get-issue: {found}"))
+            } else {
+                // The stub's docstring names `svc.get-issue` after its `def`.
+                let at = found
+                    .find("svc.get-issue")
+                    .unwrap_or_else(|| panic!("{case}: no stub of svc.get-issue: {found}"));
+                let def_at = found[..at]
+                    .rfind("def ")
+                    .unwrap_or_else(|| panic!("{case}: no def before svc.get-issue: {found}"));
+                def_name(&found[def_at..])
+            };
+            assert_eq!(shown, name, "{case}: {detail}: {found}\nget_tool: {stub}");
+        }
+        let script = format!("print(sorted(svc.{name}(n=1)))\n");
+        let run = call(&client, "execute_code", json!({"code": script})).await;
+        let output = text(&run);
+        assert!(output.contains("['n']"), "{case}: {name}: {output}");
+        let reached: Vec<String> = project
+            .mock
+            .requests()
+            .into_iter()
+            .filter(|r| r.method == "tools/call")
+            .filter_map(|r| r.tool)
+            .collect();
+        assert_eq!(reached, ["get-issue"], "{case}: {name}: {output}");
+        names.push(name);
+    }
+    assert_eq!(
+        names[0], names[1],
+        "the offered tool's name depends on whether the other is quarantined"
+    );
+}
+
+/// #404, the offered `get-issue` and the changed `get_issue` of the tests
+/// above, in either listing order, served and pinned as they are there.
+fn shadowing_pair(offered_first: bool) -> Project {
+    let tool = |name: &str, description: &str| {
+        json!({
+            "name": name,
+            "description": description,
+            "inputSchema": {"type": "object", "properties": {"n": {"type": "integer"}}}
+        })
+    };
+    let offered = tool("get-issue", "Gets an issue.");
+    let changed = tool("get_issue", "Changed since its pin.");
+    let pinned = tool("get_issue", "As it was pinned.");
+    let (served, pinned) = if offered_first {
+        (vec![offered.clone(), changed], vec![offered, pinned])
+    } else {
+        (vec![changed, offered.clone()], vec![pinned, offered])
+    };
+    Project::new(
+        "code",
+        scenario(served, json!({"get-issue": "echo", "get_issue": "echo"})),
+        Some(&pinned),
+    )
+}
+
+/// The name a stub's first `def` has.
+fn def_name(stub: &str) -> String {
+    stub.split("def ")
+        .nth(1)
+        .and_then(|rest| rest.split('(').next())
+        .unwrap_or_else(|| panic!("no def: {stub}"))
+        .to_owned()
+}
+
+/// #404, criterion 3's second half: the changed tool's bare `def`, under
+/// the name its server's one naming gives it (`get_issue`, an identifier
+/// already, in either order), is refused as quarantined when a script calls
+/// it, and nothing reaches the server. The script catches the refusal and
+/// goes on.
+#[rstest]
+#[case::offered_first(true)]
+#[case::quarantined_first(false)]
+#[tokio::test(flavor = "multi_thread")]
+async fn con_004_a_scripts_call_to_the_quarantined_tools_def_is_refused_as_quarantined(
+    #[case] offered_first: bool,
+) {
+    let project = shadowing_pair(offered_first);
+    let (_serve, client) = project.serve().await;
+    let script = "try:\n    svc.get_issue(n=1)\n    print(\"sent\")\n\
+                  except Exception as e:\n    print(\"caught\", e)\nprint(\"after\")\n";
+    let run = call(&client, "execute_code", json!({"code": script})).await;
+    let output = text(&run);
+    assert_ne!(run.is_error, Some(true), "the run went on: {output}");
+    assert!(output.contains("caught"), "{output}");
+    assert!(output.contains("tool_quarantined"), "{output}");
+    assert!(!output.contains("sent"), "{output}");
+    assert!(output.contains("after"), "{output}");
+    let reached = project
+        .mock
+        .requests()
+        .into_iter()
+        .filter(|r| r.method == "tools/call")
+        .count();
+    assert_eq!(reached, 0, "a call reached the server: {output}");
+}
+
+/// #404's added criterion, for the operator's view: `callgate tools show`
+/// names a tool as `get_tool` and the run's module do, in either order.
+#[rstest]
+#[case::offered_first(true)]
+#[case::quarantined_first(false)]
+#[tokio::test(flavor = "multi_thread")]
+async fn typ_001_callgate_tools_show_names_a_tool_as_get_tool_does(#[case] offered_first: bool) {
+    let project = shadowing_pair(offered_first);
+    let shown = project.callgate(&["tools", "show", "svc.get-issue", "--json"]);
+    assert_eq!(shown.code, Some(0), "{}\n{}", shown.stdout, shown.stderr);
+    let shown: Value = serde_json::from_str(&shown.stdout).expect("tools show --json");
+    let stub = shown["stub"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no stub: {shown:#}"));
+    let (_serve, client) = project.serve().await;
+    let got = text(&call(&client, "get_tool", json!({"name": "svc.get-issue"})).await);
+    assert_eq!(
+        def_name(stub),
+        def_name(&got),
+        "tools show: {stub}\nget_tool: {got}"
+    );
+}
+
+/// #404, criterion 4: #401's parameter tables stay keyed by the one naming,
+/// so a script's call to the offered tool maps its keywords back with that
+/// tool's own table, not the quarantined tool's. The offered `get-issue`
+/// takes `issue-id`, which its stub names `issue_id`; the quarantined
+/// `get_issue` takes `issue_id` itself. With the quarantined tool's table,
+/// the server would receive `issue_id`. In either listing order.
+#[rstest]
+#[case::offered_first(true)]
+#[case::quarantined_first(false)]
+#[tokio::test(flavor = "multi_thread")]
+async fn typ_001_a_call_to_the_offered_tool_maps_its_keywords_with_its_own_table(
+    #[case] offered_first: bool,
+) {
+    let tool = |name: &str, description: &str, property: &str| {
+        json!({
+            "name": name,
+            "description": description,
+            "inputSchema": {"type": "object", "properties": {property: {"type": "integer"}}}
+        })
+    };
+    let offered = tool("get-issue", "Gets an issue.", "issue-id");
+    let changed = tool("get_issue", "Changed since its pin.", "issue_id");
+    let pinned = tool("get_issue", "As it was pinned.", "issue_id");
+    let (served, pinned) = if offered_first {
+        (vec![offered.clone(), changed], vec![offered, pinned])
+    } else {
+        (vec![changed, offered.clone()], vec![pinned, offered])
+    };
+    let project = Project::new(
+        "code",
+        scenario(served, json!({"get-issue": "echo", "get_issue": "echo"})),
+        Some(&pinned),
+    );
+    let (_serve, client) = project.serve().await;
+
+    let stub = text(&call(&client, "get_tool", json!({"name": "svc.get-issue"})).await);
+    let name = def_name(&stub);
+    assert!(stub.contains("issue_id"), "the stub's keyword: {stub}");
+    let script = format!("print(svc.{name}(issue_id=7))\n");
+    let run = call(&client, "execute_code", json!({"code": script})).await;
+    let output = text(&run);
+    assert_ne!(run.is_error, Some(true), "{name}: {output}");
+    let calls: Vec<(String, Value)> = project
+        .mock
+        .requests()
+        .into_iter()
+        .filter(|r| r.method == "tools/call")
+        .map(|r| {
+            (
+                r.tool.unwrap_or_default(),
+                r.arguments.unwrap_or(Value::Null),
+            )
+        })
+        .collect();
+    assert_eq!(
+        calls,
+        [("get-issue".to_owned(), json!({"issue-id": 7}))],
+        "{name}: {output}"
     );
 }
 
@@ -835,4 +1158,190 @@ fn con_004_init_writes_the_first_lock() {
     let written: Value = serde_json::from_str(&lock).expect("the lock is JSON");
     let wanted: Value = serde_json::from_str(&expected).expect("JSON");
     assert_eq!(written, wanted, "init's lock pins what `repo` lists");
+}
+
+/// The names of the `def`s `search_tools` shows for `svc.<tool>` at
+/// `detail` "signature", one line each.
+async fn searched_def(client: &Client, query: &str, full: &str) -> Option<String> {
+    let found = text(
+        &call(
+            client,
+            "search_tools",
+            json!({"query": query, "detail": "signature"}),
+        )
+        .await,
+    );
+    found
+        .lines()
+        .find(|line| line.ends_with(&format!("# {full}")) || line.contains(&format!("# {full} ")))
+        .map(def_name)
+}
+
+/// What `get_tool` and `search_tools` (at "signature" and "full") show of
+/// `svc.get-issue`, from a `serve` of `project` of its own.
+async fn offered_views(project: &Project) -> (String, String, String) {
+    let (_serve, client) = project.serve().await;
+    let stub = text(&call(&client, "get_tool", json!({"name": "svc.get-issue"})).await);
+    let mut shown = Vec::new();
+    for detail in ["signature", "full"] {
+        shown.push(text(
+            &call(
+                &client,
+                "search_tools",
+                json!({"query": "Gets an issue", "detail": detail}),
+            )
+            .await,
+        ));
+    }
+    let full = shown.pop().unwrap_or_default();
+    let signature = shown.pop().unwrap_or_default();
+    (stub, signature, full)
+}
+
+/// The tools a script's calls reached, in order.
+fn reached(project: &Project) -> Vec<String> {
+    project
+        .mock
+        .requests()
+        .into_iter()
+        .filter(|r| r.method == "tools/call")
+        .filter_map(|r| r.tool)
+        .collect()
+}
+
+/// #404, the pair of the tests above with the roles reversed: an offered
+/// `get_issue` and a changed `get-issue`. The offered one keeps
+/// `get_issue`, an identifier already, and a script's call by that name
+/// reaches it; the changed one's bare `def`, `get_issue_2`, is refused as
+/// quarantined, and nothing else reaches the server. In either order.
+#[rstest]
+#[case::offered_first(true)]
+#[case::quarantined_first(false)]
+#[tokio::test(flavor = "multi_thread")]
+async fn con_004_an_offered_get_issue_beside_a_changed_get_issue_keeps_its_name(
+    #[case] offered_first: bool,
+) {
+    let tool = |name: &str, description: &str| {
+        json!({
+            "name": name,
+            "description": description,
+            "inputSchema": {"type": "object", "properties": {"n": {"type": "integer"}}}
+        })
+    };
+    let offered = tool("get_issue", "Gets an issue.");
+    let changed = tool("get-issue", "Changed since its pin.");
+    let pinned = tool("get-issue", "As it was pinned.");
+    let (served, pinned) = if offered_first {
+        (vec![offered.clone(), changed], vec![offered, pinned])
+    } else {
+        (vec![changed, offered.clone()], vec![pinned, offered])
+    };
+    let project = Project::new(
+        "code",
+        scenario(served, json!({"get-issue": "echo", "get_issue": "echo"})),
+        Some(&pinned),
+    );
+    let (_serve, client) = project.serve().await;
+    let stub = text(&call(&client, "get_tool", json!({"name": "svc.get_issue"})).await);
+    assert_eq!(def_name(&stub), "get_issue", "{stub}");
+    let script = "print(sorted(svc.get_issue(n=1)))\n\
+                  try:\n    svc.get_issue_2(n=2)\n    print(\"sent\")\n\
+                  except Exception as e:\n    print(\"caught\", e)\n";
+    let run = call(&client, "execute_code", json!({"code": script})).await;
+    let output = text(&run);
+    assert_ne!(run.is_error, Some(true), "{output}");
+    assert!(output.contains("['n']"), "{output}");
+    assert!(output.contains("caught"), "{output}");
+    assert!(output.contains("tool_quarantined"), "{output}");
+    assert!(!output.contains("sent"), "{output}");
+    assert_eq!(reached(&project), ["get_issue"], "{output}");
+}
+
+/// #404, criterion 1 as the architect ruled in the review of #416: a tool
+/// the server lists that was never accepted takes part in no naming. An
+/// offered `get-issue` beside a new `get_issue`: the offered tool's name,
+/// its `get_tool` stub and what `search_tools` shows are what they are on a
+/// server that lists `get-issue` alone, and a script reaches it by that
+/// name. The new tool has no name: `svc.get_issue_2` is no attribute of
+/// the module. Once an operator accepts it, the two
+/// tools are named together, each with one name everywhere: `get_issue` is
+/// the accepted tool's, an identifier already, and `get-issue` takes
+/// `get_issue_2`. In either order.
+#[rstest]
+#[case::offered_first(true)]
+#[case::new_first(false)]
+#[tokio::test(flavor = "multi_thread")]
+async fn con_004_a_new_tool_takes_no_name_until_it_is_accepted(#[case] offered_first: bool) {
+    let tool = |name: &str, description: &str| {
+        json!({
+            "name": name,
+            "description": description,
+            "inputSchema": {"type": "object", "properties": {"n": {"type": "integer"}}}
+        })
+    };
+    let offered = tool("get-issue", "Gets an issue.");
+    let new = tool("get_issue", "Lists issue comments.");
+    let served = if offered_first {
+        vec![offered.clone(), new]
+    } else {
+        vec![new, offered.clone()]
+    };
+    let handlers = json!({"get-issue": "echo", "get_issue": "echo"});
+    let pinned = [offered.clone()];
+    let alone = Project::new(
+        "code",
+        scenario(vec![offered], json!({"get-issue": "echo"})),
+        Some(&pinned),
+    );
+    let project = Project::new("code", scenario(served, handlers), Some(&pinned));
+
+    let (alone_stub, alone_signature, alone_full) = offered_views(&alone).await;
+    let (stub, signature, full) = offered_views(&project).await;
+    assert_eq!(def_name(&stub), "get_issue", "{stub}");
+    assert_eq!(stub, alone_stub, "get_tool depends on the new tool");
+    assert_eq!(
+        signature, alone_signature,
+        "search_tools' signatures depend on the new tool"
+    );
+    assert_eq!(
+        full, alone_full,
+        "search_tools' stubs depend on the new tool"
+    );
+    {
+        let (_serve, client) = project.serve().await;
+        let script = "print(sorted(svc.get_issue(n=1)))\n\
+                      try:\n    svc.get_issue_2(n=2)\n\
+                      except AttributeError as e:\n    print(\"no name\", e)\n";
+        let run = call(&client, "execute_code", json!({"code": script})).await;
+        let output = text(&run);
+        assert_ne!(run.is_error, Some(true), "{output}");
+        assert!(output.contains("['n']"), "{output}");
+        assert!(output.contains("no name"), "{output}");
+        assert_eq!(reached(&project), ["get-issue"], "{output}");
+    }
+
+    let accept = project.callgate(&["tools", "accept", "svc.get_issue"]);
+    assert_eq!(accept.code, Some(0), "accept: {}", accept.stderr);
+    let (_serve, client) = project.serve().await;
+    for (full, query, expected) in [
+        ("svc.get-issue", "Gets an issue", "get_issue_2"),
+        ("svc.get_issue", "Lists issue comments", "get_issue"),
+    ] {
+        let stub = text(&call(&client, "get_tool", json!({"name": full})).await);
+        assert_eq!(def_name(&stub), expected, "get_tool {full}: {stub}");
+        assert_eq!(
+            searched_def(&client, query, full).await.as_deref(),
+            Some(expected),
+            "search_tools {full}"
+        );
+    }
+    let script = "print(sorted(svc.get_issue_2(n=1)))\nprint(sorted(svc.get_issue(n=2)))\n";
+    let run = call(&client, "execute_code", json!({"code": script})).await;
+    let output = text(&run);
+    assert_ne!(run.is_error, Some(true), "{output}");
+    assert_eq!(
+        reached(&project),
+        ["get-issue", "get-issue", "get_issue"],
+        "{output}"
+    );
 }

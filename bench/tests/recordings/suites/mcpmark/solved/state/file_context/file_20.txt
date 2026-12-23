@@ -1,0 +1,3 @@
+DevOps practices bridge development and operations.
+Continuous integration automates testing.
+Continuous deployment reduces manual releases.

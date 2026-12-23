@@ -42,6 +42,7 @@ fn with_closed(dir: &Path, home: &Path, closed: Closed, args: &[&str]) -> (Optio
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("HOME", home)
+        .env("TMPDIR", home)
         .env("NO_COLOR", "1")
         .stdin(Stdio::null());
     match closed {
@@ -135,8 +136,10 @@ async fn dx_001_check_with_a_closed_stdout_exits_quietly() {
     for args in [&["check"][..], &["check", "--json"][..]] {
         let result = project.run(Closed::Stdout, args);
         assert_quiet_exit(&args.join(" "), &result);
+        // `check` lists the protected paths on stderr (#297, criterion 3);
+        // nothing else may be there.
         assert_eq!(
-            result.1,
+            crate::support::without_protected_notes(&result.1),
             "",
             "{}: wrote on stderr: {}",
             args.join(" "),
@@ -201,6 +204,7 @@ fn read_both(project: &Project, args: &[&str]) -> std::process::Output {
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("HOME", project.home.path())
+        .env("TMPDIR", project.home.path())
         .env("NO_COLOR", "1")
         .stdin(Stdio::null())
         .output()
@@ -373,6 +377,7 @@ async fn dx_001_a_full_stdout_is_an_error_not_a_crash() {
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("HOME", project.home.path())
+        .env("TMPDIR", project.home.path())
         .env("NO_COLOR", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::from(full))
@@ -401,6 +406,7 @@ async fn dx_001_serve_stdio_with_a_closed_stdout_ends_as_the_client_left() {
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("HOME", project.home.path())
+        .env("TMPDIR", project.home.path())
         .env("NO_COLOR", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::from(writer))
@@ -444,6 +450,7 @@ fn serve_until_stdout_closes(project: &Project, log: Option<&str>) -> std::proce
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("HOME", project.home.path())
+        .env("TMPDIR", project.home.path())
         .env("NO_COLOR", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -542,6 +549,7 @@ async fn dx_001_serve_stdio_with_a_closed_stderr_keeps_serving() {
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("HOME", project.home.path())
+        .env("TMPDIR", project.home.path())
         .env("NO_COLOR", "1")
         .env("CALLGATE_LOG", "debug")
         .stdin(Stdio::piped())
@@ -637,6 +645,7 @@ async fn dx_001_serve_stdio_stops_its_servers_when_stdout_closes_mid_session() {
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("HOME", project.home.path())
+        .env("TMPDIR", project.home.path())
         .env("NO_COLOR", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

@@ -6,9 +6,10 @@
 use std::fmt;
 use std::io;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
+use axum::response::IntoResponse;
 use callgate_proto::errors::{ErrorCode, ModelError};
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
@@ -16,7 +17,7 @@ use rmcp::model::{
     ListResourceTemplatesResult, ListResourcesRequestMethod, ListResourcesResult, ListToolsResult,
     PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
 };
-use rmcp::service::{RequestContext, ServerInitializeError};
+use rmcp::service::{NotificationContext, RequestContext, ServerInitializeError};
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 use rmcp::{ErrorData, RoleServer, ServerHandler, ServiceExt};
@@ -44,6 +45,160 @@ pub enum Session {
     Stdio,
     /// A 2025-11-25 Streamable HTTP session, by its `Mcp-Session-Id`.
     Http(String),
+}
+
+/// The `_meta` key that names a request's conversation (GAT-005; gate.md,
+/// "Taint tracking"). The client application sets it; the model cannot.
+pub const CONVERSATION_META_KEY: &str = "io.callgate/conversation";
+
+/// The HTTP header that names a request's conversation, when `_meta` does
+/// not (GAT-005).
+pub const CONVERSATION_HEADER: &str = "callgate-conversation";
+
+/// Longest conversation id a client may give, in characters (ruling 3 on
+/// the testability review of #209). A longer one is refused, never cut.
+pub const MAX_CONVERSATION_ID_CHARS: usize = 256;
+
+/// What a conversation id a client gives must be: 1 to 256 characters of
+/// `A–Z a–z 0–9 . _ : -` (ruling 3 on the testability review of #209).
+const CONVERSATION_ID_FORM: &str = "1 to 256 characters of `A-Z a-z 0-9 . _ : -`";
+
+/// Whether `id` is a conversation id a client may give.
+pub fn is_conversation_id(id: &str) -> bool {
+    (1..=MAX_CONVERSATION_ID_CHARS).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
+}
+
+/// The conversation a request belongs to (GAT-005, criterion 9), from the
+/// first of: `_meta["io.callgate/conversation"]`, the
+/// `Callgate-Conversation` header, the transport session, and an id minted
+/// for the request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Conversation {
+    id: String,
+    source: ConversationSource,
+}
+
+/// Where a request's conversation id came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConversationSource {
+    /// The client named it, in `_meta` or the header. It is the client's
+    /// own text, in the form [`is_conversation_id`] checks.
+    Client,
+    /// The transport session's: the stdio process, or a 2025-era HTTP
+    /// session. Minted once for the session.
+    Session,
+    /// Minted for a stateless request that named none. The request's
+    /// answer returns it in `_meta["io.callgate/conversation"]`, so later
+    /// requests can join the conversation by sending it back.
+    Request,
+}
+
+impl Conversation {
+    /// A conversation the client named, `id`, which must be in the form
+    /// [`is_conversation_id`] checks.
+    pub fn named(id: &str) -> Option<Self> {
+        is_conversation_id(id).then(|| Self {
+            id: id.to_owned(),
+            source: ConversationSource::Client,
+        })
+    }
+
+    /// A conversation minted for one stateless request that named none
+    /// ([`ConversationSource::Request`]); `None` when the operating system
+    /// gives no randomness.
+    pub fn for_request() -> Option<Self> {
+        Some(Self {
+            id: random_id(MINTED_PREFIX)?,
+            source: ConversationSource::Request,
+        })
+    }
+
+    /// The conversation's id: the client's, or a minted `conv_…`.
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// Where the id came from.
+    pub fn source(&self) -> ConversationSource {
+        self.source
+    }
+}
+
+/// `prefix` and 128 bits from the operating system's random source, in 26
+/// Crockford base32 digits: an output handle, an approval id, a minted
+/// conversation id. `None` when the operating system gives no randomness.
+pub fn random_id(prefix: &str) -> Option<String> {
+    const CROCKFORD: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).ok()?;
+    let value = u128::from_be_bytes(bytes);
+    let mut id = String::with_capacity(prefix.len() + 26);
+    id.push_str(prefix);
+    for digit in (0..26).rev() {
+        let index = ((value >> (digit * 5)) & 0x1f) as usize;
+        id.push(char::from(CROCKFORD[index]));
+    }
+    Some(id)
+}
+
+/// What a minted conversation id starts with.
+const MINTED_PREFIX: &str = "conv_";
+
+/// The conversation a request's `_meta` names: `Ok(None)` when it names
+/// none (no key, or `null`), an error naming the key when its value is not
+/// an id in the form (ruling 3 on the testability review of #209).
+fn meta_conversation(value: Option<&serde_json::Value>) -> Result<Option<Conversation>, ErrorData> {
+    match value {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(id)) if is_conversation_id(id) => {
+            Ok(Conversation::named(id))
+        }
+        Some(_) => Err(ErrorData::invalid_params(
+            format!(
+                "`_meta[\"{CONVERSATION_META_KEY}\"]` must be a conversation id: \
+                 {CONVERSATION_ID_FORM}"
+            ),
+            None,
+        )),
+    }
+}
+
+/// The conversation the `Callgate-Conversation` header of a request that
+/// came over HTTP names; the HTTP layer refused any other value already
+/// ([`conversation_header`]).
+fn header_conversation(extensions: &rmcp::model::Extensions) -> Option<Conversation> {
+    let parts = extensions.get::<http::request::Parts>()?;
+    let value = parts.headers.get(CONVERSATION_HEADER)?.to_str().ok()?;
+    Conversation::named(value)
+}
+
+/// Refuses, with HTTP 400 and before anything else reads it, a request
+/// whose `Callgate-Conversation` header is not one conversation id in the
+/// form (ruling 3 on the testability review of #209).
+async fn conversation_header(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let mut values = request.headers().get_all(CONVERSATION_HEADER).iter();
+    let refused = match (values.next(), values.next()) {
+        (None, _) => false,
+        (Some(value), None) => !value.to_str().is_ok_and(is_conversation_id),
+        (Some(_), Some(_)) => true,
+    };
+    if refused {
+        return (
+            http::StatusCode::BAD_REQUEST,
+            format!(
+                "the Callgate-Conversation header must be one conversation id: \
+                 {CONVERSATION_ID_FORM}\n"
+            ),
+        )
+            .into_response();
+    }
+    next.run(request).await
 }
 
 /// How a call's client can be asked for input while the call waits for
@@ -86,6 +241,46 @@ pub struct Retry {
 /// taken.
 pub type InputSender = tokio::sync::watch::Sender<Option<rmcp::model::InputRequiredResult>>;
 
+/// Where a waiting call says that it gave up waiting for an approval
+/// request, its run stored waiting on it: the requests' ids (#431). A note
+/// means the call's answer is `approval_pending` for that request, its run
+/// stored and not ended. The call notes them; the `requestState` retry that
+/// finds the call kept reads them once the call has ended, and goes on with
+/// the stored run rather than with the call's own answer. A call that went
+/// on with its run, or that answers with its run's end, keeps its answer.
+#[derive(Clone, Debug, Default)]
+pub struct StoredWaits(Arc<std::sync::Mutex<Vec<String>>>);
+
+impl StoredWaits {
+    /// The call's run was stored waiting on request `approval_id`.
+    pub fn note(&self, approval_id: &str) {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(approval_id.to_owned());
+    }
+
+    /// The call answers with its run's end, after all: it takes back every
+    /// note, so its answer stands for the retry that finds it (A of the
+    /// rulings on the tester's list for #431).
+    pub fn ended(&self) {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
+
+    /// Whether the call noted that its run was stored waiting on request
+    /// `approval_id`.
+    pub fn on(&self, approval_id: &str) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .any(|noted| noted == approval_id)
+    }
+}
+
 /// What the front end knows about who sent a call.
 #[derive(Clone, Default)]
 pub struct CallContext {
@@ -97,8 +292,15 @@ pub struct CallContext {
     ask: Option<ClientAsk>,
     retry: Option<Retry>,
     input: Option<InputSender>,
+    /// Where the call says its run was stored waiting (#431).
+    stored_waits: Option<StoredWaits>,
     /// The client's span (`_meta.traceparent`), parsed strictly (JRN-006).
     trace: Option<callgate_proto::trace::SpanContext>,
+    /// The conversation the request belongs to (GAT-005).
+    conversation: Option<Conversation>,
+    /// Cancelled when the call has ended for its client: the client
+    /// cancelled it, its session ended, or callgate is stopping (#350).
+    ended: Option<CancellationToken>,
 }
 
 impl fmt::Debug for CallContext {
@@ -110,6 +312,7 @@ impl fmt::Debug for CallContext {
             .field("progress", &self.progress.is_some())
             .field("ask", &self.ask)
             .field("retry", &self.retry.is_some())
+            .field("conversation", &self.conversation)
             .finish()
     }
 }
@@ -220,6 +423,18 @@ impl CallContext {
         self.session.as_ref()
     }
 
+    /// A request in `conversation` (GAT-005).
+    pub fn with_conversation(mut self, conversation: Conversation) -> Self {
+        self.conversation = Some(conversation);
+        self
+    }
+
+    /// The conversation the request belongs to. The front end gives every
+    /// request one; `None` only for a context built outside it.
+    pub fn conversation(&self) -> Option<&Conversation> {
+        self.conversation.as_ref()
+    }
+
     /// A call whose client asked for its progress (`_meta.progressToken`),
     /// which goes to `sink`.
     pub fn with_progress(mut self, sink: Arc<dyn ProgressSink>) -> Self {
@@ -244,6 +459,23 @@ impl CallContext {
         self.ask.as_ref()
     }
 
+    /// A call whose end for its client `ended` says: rmcp cancels it when
+    /// the client cancels the call (`notifications/cancelled`), when the
+    /// session ends, and when the server stops, and also once the call
+    /// has answered. It never ends the call itself (#350).
+    pub fn with_ended(mut self, ended: CancellationToken) -> Self {
+        self.ended = Some(ended);
+        self
+    }
+
+    /// Resolves once the call has ended for its client (see
+    /// [`with_ended`](Self::with_ended)); `None` when nothing says.
+    pub fn ended(&self) -> Option<std::pin::Pin<Box<dyn Future<Output = ()> + Send>>> {
+        self.ended
+            .clone()
+            .map(|ended| Box::pin(ended.cancelled_owned()) as _)
+    }
+
     /// A call that retries one that returned `input_required`.
     pub fn with_retry(mut self, retry: Retry) -> Self {
         self.retry = Some(retry);
@@ -264,6 +496,19 @@ impl CallContext {
     /// Where the call hands an input request, when it can make one.
     pub fn input(&self) -> Option<&InputSender> {
         self.input.as_ref()
+    }
+
+    /// A call that says in `waits` when it gives up waiting with its run
+    /// stored (#431).
+    pub fn with_stored_waits(mut self, waits: StoredWaits) -> Self {
+        self.stored_waits = Some(waits);
+        self
+    }
+
+    /// Where the call says its run was stored waiting, when someone reads
+    /// it.
+    pub fn stored_waits(&self) -> Option<&StoredWaits> {
+        self.stored_waits.as_ref()
     }
 
     /// A call whose client sent `traceparent` in its `_meta` (JRN-006): kept
@@ -324,6 +569,11 @@ pub trait Surface: Send + Sync + fmt::Debug + 'static {
     fn tool(&self, _name: &str) -> Option<Tool> {
         None
     }
+
+    /// Activity in `from`'s conversation (GAT-005, the decision on #134):
+    /// the front end reports every request and notification it takes,
+    /// before it answers a request. The default does nothing.
+    async fn activity(&self, _from: &CallContext) {}
 }
 
 /// A fixed list of tools whose calls all fail: what a front end serves until
@@ -360,6 +610,11 @@ impl Surface for Fixed {
 #[derive(Debug, Clone)]
 pub struct FrontEnd {
     surface: Arc<dyn Surface>,
+    /// The transport session's conversation id, minted when first needed
+    /// (GAT-005): the stdio process's, or one 2025-era HTTP session's,
+    /// since rmcp makes a front end for each session
+    /// ([`FrontEnd::for_session`]).
+    session_conversation: Arc<OnceLock<String>>,
 }
 
 impl Default for FrontEnd {
@@ -376,7 +631,93 @@ impl FrontEnd {
 
     /// A front end that serves `surface`.
     pub fn with_surface(surface: Arc<dyn Surface>) -> Self {
-        Self { surface }
+        Self {
+            surface,
+            session_conversation: Arc::default(),
+        }
+    }
+
+    /// The front end of one new HTTP session, or of one stateless request:
+    /// the same surface, a conversation of its own.
+    fn for_session(&self) -> Self {
+        Self::with_surface(self.surface.clone())
+    }
+
+    /// The conversation of a request with `meta` (its `_meta`'s
+    /// conversation value) that came in with `extensions` (GAT-005,
+    /// criterion 9): `_meta`, then the header, then the transport session,
+    /// then an id minted for this request.
+    fn conversation(
+        &self,
+        meta: Option<&serde_json::Value>,
+        extensions: &rmcp::model::Extensions,
+    ) -> Result<Conversation, ErrorData> {
+        if let Some(named) = meta_conversation(meta)? {
+            return Ok(named);
+        }
+        if let Some(named) = header_conversation(extensions) {
+            return Ok(named);
+        }
+        let no_randomness = || {
+            ErrorData::internal_error("no operating-system randomness for a conversation id", None)
+        };
+        if session_of(extensions).is_some() {
+            let id = match self.session_conversation.get() {
+                Some(id) => id.clone(),
+                None => {
+                    let minted = random_id(MINTED_PREFIX).ok_or_else(no_randomness)?;
+                    self.session_conversation.get_or_init(|| minted).clone()
+                }
+            };
+            return Ok(Conversation {
+                id,
+                source: ConversationSource::Session,
+            });
+        }
+        Conversation::for_request().ok_or_else(no_randomness)
+    }
+
+    /// What the front end knows of a request with `meta` and `extensions`
+    /// before its method's own parameters: its session and conversation.
+    /// The request is activity in its conversation, reported before it is
+    /// answered. A conversation id outside its form refuses the request
+    /// (`-32602`) before any work.
+    async fn request(
+        &self,
+        meta: &serde_json::Map<String, serde_json::Value>,
+        extensions: &rmcp::model::Extensions,
+    ) -> Result<CallContext, ErrorData> {
+        let mut from = CallContext::new()
+            .with_conversation(self.conversation(meta.get(CONVERSATION_META_KEY), extensions)?);
+        if let Some(session) = session_of(extensions) {
+            from = from.with_session(session);
+        }
+        self.surface.activity(&from).await;
+        Ok(from)
+    }
+
+    /// A notification is activity in its conversation too. It has no answer
+    /// to refuse it with, so an id outside its form, or none in a request
+    /// with no session, reports nothing.
+    async fn notified(&self, context: &NotificationContext<RoleServer>) {
+        let meta = meta_conversation(context.meta.0.get(CONVERSATION_META_KEY))
+            .ok()
+            .flatten()
+            .or_else(|| header_conversation(&context.extensions));
+        let conversation = match meta {
+            Some(named) => Some(named),
+            None if session_of(&context.extensions).is_some() => {
+                self.conversation(None, &context.extensions).ok()
+            }
+            None => None,
+        };
+        if let Some(conversation) = conversation {
+            let mut from = CallContext::new().with_conversation(conversation);
+            if let Some(session) = session_of(&context.extensions) {
+                from = from.with_session(session);
+            }
+            self.surface.activity(&from).await;
+        }
     }
 
     /// Serves one MCP client on this process's stdin and stdout until the
@@ -402,7 +743,10 @@ impl FrontEnd {
             inner: tokio::io::stdout(),
             left: left.clone(),
         };
-        let session = self.serve((tokio::io::stdin(), stdout));
+        // A client's message that repeats a key is refused before rmcp reads
+        // it (#336).
+        let stdin = crate::keys::RefusingLines::new(tokio::io::stdin());
+        let session = self.serve((stdin, stdout));
         tokio::pin!(session, stop);
         let running = tokio::select! {
             started = &mut session => match started {
@@ -455,7 +799,8 @@ impl FrontEnd {
         let front = self;
         let service: StreamableHttpService<FrontEnd, LocalSessionManager> =
             StreamableHttpService::new(
-                move || Ok(front.clone()),
+                // One front end, so one conversation, per session (GAT-005).
+                move || Ok(front.for_session()),
                 Arc::new(LocalSessionManager::default()),
                 StreamableHttpServerConfig::default()
                     .with_json_response(true)
@@ -470,7 +815,15 @@ impl FrontEnd {
                     .enforce_origin_validation()
                     .with_cancellation_token(cancel.child_token()),
             );
-        let router = axum::Router::new().nest_service(HTTP_PATH, service);
+        // The repeated-key scan is the outer layer: it runs first, before
+        // anything reads the body or its headers (TRU-003, #336).
+        let router = axum::Router::new()
+            .nest_service(HTTP_PATH, service)
+            .layer(axum::middleware::from_fn(conversation_header))
+            .layer(axum::middleware::from_fn_with_state(
+                bound.port(),
+                refuse_repeated_keys,
+            ));
         let stop = cancel.clone();
         let task = tokio::spawn(async move {
             axum::serve(listener, router)
@@ -495,6 +848,36 @@ impl ServerHandler for FrontEnd {
             .with_server_info(Implementation::new("callgate", env!("CARGO_PKG_VERSION")))
     }
 
+    /// A client's message that repeated a key, replaced on its way in
+    /// ([`crate::keys::RefusingLines`]), is refused as an invalid request
+    /// (#336). Any other method this front end does not declare is not
+    /// found, as before.
+    async fn on_custom_request(
+        &self,
+        request: rmcp::model::CustomRequest,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<rmcp::model::CustomResult, ErrorData> {
+        if request.method == crate::keys::REFUSED_METHOD {
+            // The reason `RefusingLines` wrote, named and bounded there.
+            let reason = request
+                .params
+                .as_ref()
+                .and_then(|params| params.get("reason"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("it reads two ways")
+                .to_owned();
+            return Err(ErrorData::invalid_request(
+                format!("callgate refused the message: {reason}"),
+                None,
+            ));
+        }
+        Err(ErrorData::new(
+            rmcp::model::ErrorCode::METHOD_NOT_FOUND,
+            request.method,
+            None,
+        ))
+    }
+
     /// `logging/setLevel` (2025-11-25) is accepted and changes nothing:
     /// callgate sends a client no log messages, and forwards no downstream
     /// server's in Phase 1, so no level has anything to filter. It does not
@@ -505,32 +888,43 @@ impl ServerHandler for FrontEnd {
     async fn set_level(
         &self,
         _request: rmcp::model::SetLevelRequestParams,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<(), ErrorData> {
+        self.request(&context.meta.0, &context.extensions).await?;
+        Ok(())
+    }
+
+    /// Any request is activity in its conversation (GAT-005, the decision
+    /// on #134), a ping included.
+    async fn ping(&self, context: RequestContext<RoleServer>) -> Result<(), ErrorData> {
+        self.request(&context.meta.0, &context.extensions).await?;
         Ok(())
     }
 
     async fn list_prompts(
         &self,
         _request: Option<PaginatedRequestParams>,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<ListPromptsResult, ErrorData> {
+        self.request(&context.meta.0, &context.extensions).await?;
         Err(ErrorData::method_not_found::<ListPromptsRequestMethod>())
     }
 
     async fn list_resources(
         &self,
         _request: Option<PaginatedRequestParams>,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<ListResourcesResult, ErrorData> {
+        self.request(&context.meta.0, &context.extensions).await?;
         Err(ErrorData::method_not_found::<ListResourcesRequestMethod>())
     }
 
     async fn list_resource_templates(
         &self,
         _request: Option<PaginatedRequestParams>,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<ListResourceTemplatesResult, ErrorData> {
+        self.request(&context.meta.0, &context.extensions).await?;
         Err(ErrorData::method_not_found::<
             ListResourceTemplatesRequestMethod,
         >())
@@ -539,11 +933,45 @@ impl ServerHandler for FrontEnd {
     async fn list_tools(
         &self,
         _request: Option<PaginatedRequestParams>,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
+        self.request(&context.meta.0, &context.extensions).await?;
         Ok(ListToolsResult::with_all_items(
             self.surface.list_tools().await?,
         ))
+    }
+
+    async fn on_cancelled(
+        &self,
+        _notification: rmcp::model::CancelledNotificationParam,
+        context: NotificationContext<RoleServer>,
+    ) {
+        self.notified(&context).await;
+    }
+
+    async fn on_progress(
+        &self,
+        _notification: rmcp::model::ProgressNotificationParam,
+        context: NotificationContext<RoleServer>,
+    ) {
+        self.notified(&context).await;
+    }
+
+    async fn on_initialized(&self, context: NotificationContext<RoleServer>) {
+        tracing::info!("client initialized");
+        self.notified(&context).await;
+    }
+
+    async fn on_roots_list_changed(&self, context: NotificationContext<RoleServer>) {
+        self.notified(&context).await;
+    }
+
+    async fn on_custom_notification(
+        &self,
+        _notification: rmcp::model::CustomNotification,
+        context: NotificationContext<RoleServer>,
+    ) {
+        self.notified(&context).await;
     }
 
     fn get_tool(&self, name: &str) -> Option<Tool> {
@@ -555,11 +983,14 @@ impl ServerHandler for FrontEnd {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
-        let mut from = CallContext::new();
+        // Its session and conversation; a conversation id outside its form
+        // refuses the call before any work (GAT-005).
+        let mut from = self.request(&context.meta.0, &context.extensions).await?;
         // Who the client is, and whether it can be asked for an approval
         // (APP-005), by one rule for every transport and revision (#301).
         let peer_info = context.peer.peer_info();
         let client = resolve_client(peer_info.as_deref(), &context.meta);
+        from = from.with_ended(context.ct.clone());
         if let Some(name) = &client.name {
             from = from.with_client(name);
         }
@@ -573,9 +1004,6 @@ impl ServerHandler for FrontEnd {
                 state: state.clone(),
                 responses: request.input_responses.clone().unwrap_or_default(),
             });
-        }
-        if let Some(session) = session_of(&context.extensions) {
-            from = from.with_session(session);
         }
         if let Some(token) = context.meta.get_progress_token() {
             from = from.with_progress(Arc::new(ClientProgress::new(context.peer.clone(), token)));
@@ -683,6 +1111,150 @@ impl HttpFrontEnd {
     }
 }
 
+/// rmcp's bound on a request body ([`StreamableHttpService`]'s default).
+const MAX_REQUEST_BODY_BYTES: usize = 4 * 1024 * 1024;
+
+/// The hosts rmcp's `Host` allowlist names by default, any port.
+const ALLOWED_HOSTS: [&str; 3] = ["localhost", "127.0.0.1", "::1"];
+
+/// Whether `headers` pass the checks rmcp makes before it reads a body
+/// (decision on #19), against the same allowlists: a `Host` naming a
+/// loopback host, and no `Origin`, or callgate's own loopback origin on
+/// `port` ([`own_origins`]). `Err` holds rmcp's status for one that does not.
+fn dns_rebinding_checked(
+    uri: &axum::http::Uri,
+    headers: &axum::http::HeaderMap,
+    port: u16,
+) -> Result<(), axum::http::StatusCode> {
+    use axum::http::StatusCode;
+    let normal = |host: &str| {
+        host.trim_matches('[')
+            .trim_matches(']')
+            .to_ascii_lowercase()
+    };
+    let host = match headers.get(axum::http::header::HOST) {
+        Some(value) => {
+            let text = value.to_str().map_err(|_| StatusCode::BAD_REQUEST)?;
+            let authority =
+                axum::http::uri::Authority::try_from(text).map_err(|_| StatusCode::BAD_REQUEST)?;
+            normal(authority.host())
+        }
+        None => normal(uri.authority().ok_or(StatusCode::BAD_REQUEST)?.host()),
+    };
+    if !ALLOWED_HOSTS.contains(&host.as_str()) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let Some(origin) = headers.get(axum::http::header::ORIGIN) else {
+        return Ok(());
+    };
+    let origin = origin.to_str().map_err(|_| StatusCode::FORBIDDEN)?;
+    let uri = axum::http::Uri::try_from(origin.trim()).map_err(|_| StatusCode::FORBIDDEN)?;
+    let scheme = uri.scheme_str().map(str::to_ascii_lowercase);
+    let authority = uri.authority().ok_or(StatusCode::FORBIDDEN)?;
+    let origin_port = authority
+        .port_u16()
+        .or_else(|| (scheme.as_deref() == Some("http")).then_some(80));
+    let own = scheme.as_deref() == Some("http")
+        && ["127.0.0.1", "localhost", "::1"].contains(&normal(authority.host()).as_str())
+        && origin_port == Some(port);
+    if own {
+        Ok(())
+    } else {
+        Err(StatusCode::FORBIDDEN)
+    }
+}
+
+/// A client's POST whose JSON repeats a key in one of its objects, or nests
+/// too deep, is refused as an invalid request (`-32600`, HTTP 400) before
+/// rmcp reads it, and nothing of it reaches a server (TRU-003, the ruling on
+/// #336). The `Host` and `Origin` are checked first, as rmcp checks them, so
+/// no web page the Origin check stops reaches the scan, and the body is read
+/// only up to rmcp's 4 MiB bound (F5 of the architect's review of #339);
+/// one over it is refused as a parse error (`-32700`, HTTP 413). The
+/// refusal's id is the message's top-level id as the scan read it: none when
+/// there is more than one, or the message is an answer (F6, F7). The first
+/// refusal is logged at `warn`.
+async fn refuse_repeated_keys(
+    axum::extract::State(port): axum::extract::State<u16>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse as _;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static LOGGED: AtomicBool = AtomicBool::new(false);
+    if request.method() != axum::http::Method::POST {
+        return next.run(request).await;
+    }
+    if let Err(status) = dns_rebinding_checked(request.uri(), request.headers(), port) {
+        return (
+            status,
+            "Forbidden: the Host or Origin header is not allowed",
+        )
+            .into_response();
+    }
+    let (parts, body) = request.into_parts();
+    let Ok(bytes) = axum::body::to_bytes(body, MAX_REQUEST_BODY_BYTES).await else {
+        return refusal(
+            axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+            serde_json::Value::Null,
+            -32700,
+            "callgate refused the message: it is over the 4 MiB bound on one request".to_owned(),
+        );
+    };
+    let mut scan = crate::keys::KeyScan::new();
+    for &byte in bytes.iter() {
+        scan.byte(byte);
+    }
+    if let Some(refused) = scan.refused().cloned() {
+        if LOGGED.swap(true, Ordering::Relaxed) {
+            tracing::debug!("another client message was refused");
+        } else {
+            tracing::warn!(
+                refused = %refused.named(None),
+                "a client message was refused: {}; later ones are logged at debug",
+                refused.reason(None)
+            );
+        }
+        let id = if scan.has_method() {
+            scan.top_level_id().unwrap_or(serde_json::Value::Null)
+        } else {
+            serde_json::Value::Null
+        };
+        return refusal(
+            axum::http::StatusCode::BAD_REQUEST,
+            id,
+            -32600,
+            format!("callgate refused the message: {}", refused.reason(None)),
+        );
+    }
+    next.run(axum::extract::Request::from_parts(
+        parts,
+        axum::body::Body::from(bytes),
+    ))
+    .await
+}
+
+/// A JSON-RPC error for request `id`, with `status`.
+fn refusal(
+    status: axum::http::StatusCode,
+    id: serde_json::Value,
+    code: i64,
+    message: String,
+) -> axum::response::Response {
+    use axum::response::IntoResponse as _;
+    let body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {"code": code, "message": message},
+    });
+    (
+        status,
+        [(axum::http::header::CONTENT_TYPE, "application/json")],
+        body.to_string(),
+    )
+        .into_response()
+}
+
 /// How the HTTP server's task ended.
 fn http_ended(ended: Result<io::Result<()>, tokio::task::JoinError>) -> Result<(), FrontEndError> {
     match ended {
@@ -726,6 +1298,171 @@ mod tests {
     use super::*;
 
     const INITIALIZE: &str = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}"#;
+
+    /// TRU-003 (#336): the HTTP front end refuses a client's POST whose JSON
+    /// repeats a key, as an invalid request with its id, before the service
+    /// behind it sees it; a clean POST passes, body intact.
+    #[tokio::test]
+    async fn tru_003_the_http_front_end_refuses_a_repeated_key() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let address = listener.local_addr().expect("address");
+        let router = axum::Router::new()
+            .route(
+                "/mcp",
+                axum::routing::post(|body: String| async move { format!("passed {body}") }),
+            )
+            .layer(axum::middleware::from_fn_with_state(
+                address.port(),
+                refuse_repeated_keys,
+            ));
+        let server = tokio::spawn(async move { axum::serve(listener, router).await });
+        let client = reqwest::Client::new();
+        let post = |body: &'static str| {
+            client
+                .post(format!("http://{address}/mcp"))
+                .header("content-type", "application/json")
+                .body(body)
+                .send()
+        };
+        let refused = post(
+            r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"a","arguments":{"to":"x","to":"y"}}}"#,
+        )
+        .await
+        .expect("post");
+        assert_eq!(refused.status(), 400);
+        let answer: serde_json::Value = refused.json().await.expect("json");
+        assert_eq!(answer["id"], 7, "{answer}");
+        assert_eq!(answer["error"]["code"], -32600, "{answer}");
+        assert!(
+            answer["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("`to`")),
+            "{answer}"
+        );
+        let clean = r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"a","arguments":{"to":"x"}}}"#;
+        let passed = post(clean).await.expect("post");
+        assert_eq!(passed.status(), 200);
+        assert_eq!(
+            passed.text().await.expect("text"),
+            format!("passed {clean}")
+        );
+        // F6: an id that repeats at the top level, after another repeated
+        // key too, is never guessed.
+        let answer: serde_json::Value =
+            post(r#"{"jsonrpc":"2.0","id":31,"method":"x","params":{"a":1,"a":2},"id":32}"#)
+                .await
+                .expect("post")
+                .json()
+                .await
+                .expect("json");
+        assert_eq!(answer["id"], serde_json::Value::Null, "{answer}");
+        // F5: a web page's POST is refused on its Origin before any scan,
+        // repeated key or not, as rmcp refuses it.
+        for body in [
+            clean,
+            r#"{"jsonrpc":"2.0","id":7,"method":"x","params":{"a":1,"a":2}}"#,
+        ] {
+            let from_page = client
+                .post(format!("http://{address}/mcp"))
+                .header("content-type", "application/json")
+                .header("origin", "https://attacker.example")
+                .body(body)
+                .send()
+                .await
+                .expect("post");
+            assert_eq!(from_page.status(), 403, "{body}");
+        }
+        // Its own origin passes.
+        let own = client
+            .post(format!("http://{address}/mcp"))
+            .header("content-type", "application/json")
+            .header("origin", format!("http://127.0.0.1:{}", address.port()))
+            .body(clean)
+            .send()
+            .await
+            .expect("post");
+        assert_eq!(own.status(), 200);
+        server.abort();
+    }
+
+    /// GAT-005, ruling 3 on the testability review of #209: a client's
+    /// conversation id is 1 to 256 characters of `A–Z a–z 0–9 . _ : -`;
+    /// `_meta` without one, or with `null`, names none, and anything else is
+    /// refused naming the key.
+    #[test]
+    fn gat_005_a_clients_conversation_id_is_read_strictly() {
+        for id in [
+            "a",
+            "Az09._:-",
+            &"x".repeat(256),
+            "conv_7Q3M0V9K2T8H5X1D4B6N2P0RJA",
+        ] {
+            let named = meta_conversation(Some(&serde_json::json!(id)))
+                .expect("valid")
+                .expect("named");
+            assert_eq!(
+                (named.id(), named.source()),
+                (id, ConversationSource::Client)
+            );
+        }
+        assert_eq!(meta_conversation(None), Ok(None));
+        assert_eq!(meta_conversation(Some(&serde_json::Value::Null)), Ok(None));
+        for wrong in [
+            serde_json::json!(""),
+            serde_json::json!("x".repeat(257)),
+            serde_json::json!("a b"),
+            serde_json::json!("a/b"),
+            serde_json::json!("caf\u{e9}"),
+            serde_json::json!("\u{212a}"),
+            serde_json::json!(7),
+            serde_json::json!(["a"]),
+            serde_json::json!({"id": "a"}),
+            serde_json::json!(true),
+        ] {
+            let error = meta_conversation(Some(&wrong)).expect_err("refused");
+            assert_eq!(error.code.0, -32602, "{wrong}");
+            assert!(error.message.contains(CONVERSATION_META_KEY), "{wrong}");
+        }
+    }
+
+    proptest::proptest! {
+        /// Whatever string a client sends, it is taken exactly when it is in
+        /// the form, and taken as it is: never cut, folded or trimmed.
+        #[test]
+        fn gat_005_any_string_is_taken_exactly_when_it_is_in_the_form(id in "\\PC{0,300}") {
+            let in_form = !id.is_empty()
+                && id.chars().count() <= MAX_CONVERSATION_ID_CHARS
+                && id.chars().all(|c| c.is_ascii_alphanumeric() || ".-_:".contains(c));
+            match meta_conversation(Some(&serde_json::json!(id))) {
+                Ok(Some(named)) => {
+                    proptest::prop_assert!(in_form);
+                    proptest::prop_assert_eq!(named.id(), id.as_str());
+                }
+                Ok(None) => proptest::prop_assert!(false, "a string always names or fails"),
+                Err(_) => proptest::prop_assert!(!in_form),
+            }
+        }
+    }
+
+    /// Minted ids are `conv_` and 26 Crockford base32 characters, and
+    /// differ.
+    #[test]
+    fn gat_005_minted_conversation_ids_are_random_crockford() {
+        let one = random_id(MINTED_PREFIX).expect("randomness");
+        let two = random_id(MINTED_PREFIX).expect("randomness");
+        assert_ne!(one, two);
+        for id in [&one, &two] {
+            let rest = id.strip_prefix("conv_").expect("prefix");
+            assert_eq!(rest.len(), 26, "{id}");
+            assert!(
+                rest.chars()
+                    .all(|c| c.is_ascii_digit() || (c.is_ascii_uppercase() && !"ILOU".contains(c))),
+                "{id}"
+            );
+        }
+    }
 
     /// A 2025-era client's `initialize`, with `capabilities`, named `name`.
     fn initialize(

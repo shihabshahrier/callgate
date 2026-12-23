@@ -29,7 +29,8 @@ def _parser() -> argparse.ArgumentParser:
         "run", help="run the suite against a harness, inside the conformance VM"
     )
     run.add_argument("--adapter", required=True, type=Path, help="the adapter directory")
-    run.add_argument("--profile", choices=("default", "hardened"), default="default")
+    # `default`, `hardened`, or a profile the adapter declares (`[[profiles]]`).
+    run.add_argument("--profile", default="default")
     run.add_argument("--seed", required=True, type=int)
     run.add_argument("--out", required=True, type=Path, help="the run directory to create")
     run.add_argument(

@@ -43,7 +43,7 @@ use crate::support::{Run, callgate_with_env};
 const BOUND: usize = 16 * 1_048_576;
 
 /// What a test may wait for "at once" (see the module documentation).
-const AT_ONCE: Duration = Duration::from_secs(15);
+pub(crate) const AT_ONCE: Duration = Duration::from_secs(15);
 
 const LIMIT: Duration = Duration::from_secs(120);
 
@@ -55,7 +55,7 @@ const CALL_LIMIT: Duration = Duration::from_secs(70);
 
 /// What the server answers to one request.
 #[derive(Clone)]
-enum Reply {
+pub(crate) enum Reply {
     /// `200 OK`, `application/json`, this body.
     Json(String),
     /// This status line, `text/plain`, this body.
@@ -75,7 +75,7 @@ enum Reply {
 }
 
 /// How the server answers `tools/list` and `tools/call`, given the request id.
-type Answer = Arc<dyn Fn(&Value) -> Reply + Send + Sync>;
+pub(crate) type Answer = Arc<dyn Fn(&Value) -> Reply + Send + Sync>;
 
 /// A JSON-RPC result for `id`.
 fn result(id: &Value, result: Value) -> String {
@@ -88,13 +88,13 @@ fn big_tool() -> Value {
 }
 
 /// One tool, `big`, listed normally.
-fn small_listing(id: &Value) -> Reply {
+pub(crate) fn small_listing(id: &Value) -> Reply {
     Reply::Json(result(id, json!({"tools": [big_tool()]})))
 }
 
 /// What [`small_listing`] lists, for the lock that pins it (CON-004): the
 /// test kit cannot read a server that is a test's own HTTP handler.
-struct SmallListing;
+pub(crate) struct SmallListing;
 
 impl callgate_testkit::home::Listing for SmallListing {
     fn listed_tools(&self) -> Vec<rmcp::model::Tool> {
@@ -151,7 +151,7 @@ fn answer_of(id: &Value, total: usize) -> String {
 
 /// Serves MCP on 127.0.0.1 until the test ends, answering `tools/list` and
 /// `tools/call` as `list` and `call` say. Returns the URL.
-async fn http_server(list: Answer, call: Answer) -> String {
+pub(crate) async fn http_server(list: Answer, call: Answer) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("listen");
@@ -315,7 +315,7 @@ async fn send(stream: &mut tokio::net::TcpStream, reply: Reply) -> bool {
 
 // --- a project around one server -------------------------------------------------------
 
-struct Project {
+pub(crate) struct Project {
     dir: tempfile::TempDir,
     home: tempfile::TempDir,
 }
@@ -323,12 +323,12 @@ struct Project {
 impl Project {
     /// `servers` in `mode`, every listing limit and `result_kb` at its
     /// largest, a journal, and a rule allowing every tool.
-    fn new(mode: &str, servers: &str) -> Project {
+    pub(crate) fn new(mode: &str, servers: &str) -> Project {
         Project::pinning(mode, servers, &[])
     }
 
     /// [`new`](Self::new), the lock pinning what each of `listings` lists.
-    fn pinning(
+    pub(crate) fn pinning(
         mode: &str,
         servers: &str,
         listings: &[(&str, &dyn callgate_testkit::home::Listing)],
@@ -351,12 +351,26 @@ impl Project {
 
     /// The HTTP server at `url` as `web`, its lock pinning [`small_listing`]'s
     /// tool.
-    fn http(mode: &str, url: &str) -> Project {
+    pub(crate) fn http(mode: &str, url: &str) -> Project {
         Project::pinning(
             mode,
             &format!("[server.web]\nurl = {url:?}\ntimeout = \"60s\"\n"),
             &[("web", &SmallListing)],
         )
+    }
+
+    /// `callgate serve --stdio` in the project, with its home and nothing
+    /// else of this process's environment but `PATH`.
+    pub(crate) fn serve_command(&self) -> tokio::process::Command {
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_callgate"));
+        command
+            .args(["serve", "--stdio"])
+            .current_dir(self.dir.path())
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", self.home.path())
+            .env("TMPDIR", self.home.path());
+        command
     }
 
     fn callgate(&self, args: &[&str]) -> Run {
@@ -398,19 +412,15 @@ fn assert_listing_too_large(what: &str, (web, took): &(Value, Duration)) {
 }
 
 /// `serve --stdio`, connected.
-struct Serve {
+pub(crate) struct Serve {
     child: tokio::process::Child,
     client: callgate_testkit::Client,
 }
 
 impl Serve {
-    async fn start(project: &Project) -> Serve {
-        let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_callgate"))
-            .args(["serve", "--stdio"])
-            .current_dir(project.dir.path())
-            .env_clear()
-            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-            .env("HOME", project.home.path())
+    pub(crate) async fn start(project: &Project) -> Serve {
+        let mut child = project
+            .serve_command()
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -440,7 +450,7 @@ impl Serve {
     }
 
     /// Calls `tool` (passthrough), and how long its answer took.
-    async fn call(&self, tool: &str) -> (rmcp::model::CallToolResult, Duration) {
+    pub(crate) async fn call(&self, tool: &str) -> (rmcp::model::CallToolResult, Duration) {
         let request = rmcp::model::CallToolRequestParams::new(tool.to_owned());
         let began = Instant::now();
         let answer = tokio::time::timeout(CALL_LIMIT, self.client.call_tool(request))
@@ -450,8 +460,21 @@ impl Serve {
         (answer, began.elapsed())
     }
 
+    /// Runs `code` with `execute_code` (code mode).
+    pub(crate) async fn execute(&self, code: &str) -> rmcp::model::CallToolResult {
+        let serde_json::Value::Object(arguments) = json!({"code": code}) else {
+            unreachable!()
+        };
+        let request =
+            rmcp::model::CallToolRequestParams::new("execute_code").with_arguments(arguments);
+        tokio::time::timeout(CALL_LIMIT, self.client.call_tool(request))
+            .await
+            .unwrap_or_else(|_| panic!("execute_code: no answer within {CALL_LIMIT:?}"))
+            .expect("an answer")
+    }
+
     /// Ends the session; serve's stderr.
-    async fn stop(self) -> String {
+    pub(crate) async fn stop(self) -> String {
         drop(self.client);
         let mut child = self.child;
         let mut stderr = String::new();
@@ -463,7 +486,7 @@ impl Serve {
     }
 }
 
-fn text(result: &rmcp::model::CallToolResult) -> String {
+pub(crate) fn text(result: &rmcp::model::CallToolResult) -> String {
     result
         .content
         .iter()
@@ -774,6 +797,7 @@ async fn con_001_a_1_gib_json_body_keeps_memory_bounded() {
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("HOME", project.home.path())
+        .env("TMPDIR", project.home.path())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

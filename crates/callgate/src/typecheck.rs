@@ -24,7 +24,7 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use callgate_exec::Sandbox;
+use callgate_exec::{ProgramDir, Sandbox};
 use callgate_proto::MAX_MESSAGE_BYTES;
 use callgate_proto::errors::{ErrorCode, MAX_DETAILS_BYTES, ModelError};
 use callgate_proto::typecheck::{
@@ -32,7 +32,6 @@ use callgate_proto::typecheck::{
     decode_checker_message,
 };
 use serde_json::{Value, json};
-use tempfile::TempDir;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::process::{Child, ChildStdin, ChildStdout};
 use tokio::sync::Semaphore;
@@ -103,7 +102,7 @@ struct Process {
     stdin: ChildStdin,
     stdout: ChildStdout,
     /// Its working directory, removed when it goes.
-    _scratch: TempDir,
+    _scratch: ProgramDir,
     checks: u32,
 }
 
@@ -205,7 +204,10 @@ impl TypeChecks {
     }
 
     async fn start(&self) -> Result<Process, String> {
-        let (mut child, scratch) = self.sandbox.start().map_err(|error| error.to_string())?;
+        let (mut child, scratch) = self
+            .sandbox
+            .start_program()
+            .map_err(|error| error.to_string())?;
         let (Some(stdin), Some(mut stdout)) = (child.stdin.take(), child.stdout.take()) else {
             return Err("the type checker's pipes were not set up".into());
         };

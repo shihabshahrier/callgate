@@ -76,11 +76,20 @@ criterion.workspace = true
 callgate-testkit = { path = "../callgate-testkit" }
 # Answers checked against `execute_code`'s output schema (script.rs tests).
 jsonschema.workspace = true
+# The schema work in this process, for unit tests that build `Calls` (#347):
+# `callgate` itself never links `jsonschema` (`cargo xtask schema-deps`).
+callgate-schema.workspace = true
 # A fake worker's directory, in a temporary directory (script.rs tests).
 tempfile.workspace = true
 # Captures the budget ledger's warning in a unit test (budgets.rs, GAT-007).
 tracing-subscriber.workspace = true
 tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "time"] }
+
+# The counted bench (benches/counted.rs, #373): the process's CPU time and
+# context switches, and leave for a tracer after its warm-up.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+nix = { workspace = true, features = ["resource"] }
+rustix = { workspace = true, features = ["process"] }
 
 [[bench]]
 name = "gate_overhead"
@@ -92,6 +101,15 @@ harness = false
 
 [[bench]]
 name = "gate_check"
+harness = false
+
+[[bench]]
+name = "policy_fixtures"
+harness = false
+
+# Counted work per call (#373; testing.md, "Counted work"): Linux only.
+[[bench]]
+name = "counted"
 harness = false
 
 [features]

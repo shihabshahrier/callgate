@@ -9,7 +9,7 @@ rust-version.workspace = true
 # Published with the facade that depends on it (decisions.md: each release
 # publishes the dependency closure of `callgate` and `callgate-cli`).
 readme = "README.md"
-include = ["src/**/*", "README.md"]
+include = ["src/**/*", "README.md", "LICENSE", "NOTICE"]
 
 [dependencies]
 async-trait.workspace = true
@@ -18,6 +18,9 @@ axum.workspace = true
 # read in chunks, bounded at 16 MiB.
 bytes.workspace = true
 futures-util = { workspace = true, features = ["alloc"] }
+# Minted conversation ids (GAT-005): 128 random bits from the operating
+# system, as output handles have.
+getrandom.workspace = true
 reqwest.workspace = true
 sse-stream.workspace = true
 callgate-gate.workspace = true

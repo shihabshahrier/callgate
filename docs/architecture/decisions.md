@@ -138,6 +138,7 @@ Each decision records the context, the choice, the alternatives considered, and 
 **Status:** Accepted
 
 - **Why:** the suites we reuse (MCPMark, MCP-Universe, AgentDojo, Progent's `agentdojo-mcp`, Inspect-based MCPTox and SandboxEscapeBench) are Python; reusing their graders unchanged matters more than language consistency. The harnesses talk to callgate over MCP, like any client.
+- **Progent's `agentdojo-mcp` (BEN-003; ruling 4 on #362):** only its conversion of an AgentDojo tool to an MCP tool (`convert_agentdojo_tool_to_mcp`) is reused, adapted with its MIT notice kept, and nothing of Progent is vendored. Its server does not fit: it serves over HTTP and grades through REST endpoints, while BEN-003 needs a stdio server that callgate starts, writes the environment's state after every call, and takes the injection placement from its environment. AgentDojo itself is vendored at a release and its graders run unchanged.
 
 ## ADR-018: our own OTLP exporter on `opentelemetry-proto`
 
@@ -149,6 +150,35 @@ Each decision records the context, the choice, the alternatives considered, and 
   - callgate owns the queue and the timeout: the drop count by cause (queue full, export failed), the warning on the host's clock, no proxy, and the 5 s flush at stop;
   - a span holds only the ruled attributes, because it is not made from `tracing` spans, whose fields any crate could add to.
 - **Cost:** callgate keeps the OTLP encoding up to date itself. It sends only traces, only over HTTP with protobuf, and has no gRPC.
+
+## ADR-019: the schema library runs only in a schema worker
+
+**Status:** Accepted (#347; replaces R4 and R8 of the review of #338)
+
+- **Context:** a tool's input and output schemas are its server's text. `jsonschema` compiles and validates them by recursion, with no step count, no deadline and no way to stop a check from outside, and a thread cannot be killed. Inside every bound callgate has, a small schema and one call could take time and memory exponential in the value's depth (an `anyOf` ring against a value 24 deep took 19 GB), or quadratic in embedded `$id`s at compile. Each earlier fix bounded one shape.
+- **Decision:** `serve` never runs the schema library on a server's schema in its own process. Every compile and every check runs in a schema worker, `callgate-schema-worker`: a child confined as a script's worker is (`callgate-confine`: no files, no network, an empty environment, no secret), in a pool of `min(4, cores)`, each holding the schemas it compiled by hash. A check may take 1 s of the child's CPU time and a compile 5 s (`RLIMIT_CPU` set before each request on Linux), ten times those in wall time, and 512 MiB of heap, counted by the worker's own allocator on every platform (it ends with its own exit status past it; `RLIMIT_AS` of 1 GiB is a backstop on Linux). With its stack of at most 256 MiB, a worker holds at most 768 MiB, so four are 3 GiB at worst. A child the backstop stops (an allocation the count did not see fails) ends by abort, which the host reports as "ended", not as the memory limit: the request still fails closed. On macOS, where the CPU time is not limited, the wall time bounds a request. Past any limit, or on a crash or a broken answer, the child is killed, the request fails closed, and the next gets a fresh child. A schema is compiled at its tool's first call, never at listing time, so that a listing of 2,000 tools does not cost 2,000 compiles: stubs and `callgate tools` reflect the bounds the host checks without compiling, and a schema that does not compile is refused with that call. Only the `callgate-schema` crate links `jsonschema`; `cargo xtask schema-deps` checks, with every feature on, that `callgate` and `callgate-cli` do not.
+- **Why:** whatever the library does with a hostile schema or value (overflow its stack, loop, allocate, panic, abort) happens to a process that holds no key, no credential, no file and no network, and is replaced. It does see every argument and every `structuredContent` it checks. The bounds the host keeps (R1's containers, #340's counts, R3's validation budget) now give a reason a server's author can act on; the worker's limits are the safety boundary.
+- **Cost:** one framed round trip over a pipe per check (p50 about 65 µs, p99 about 200 µs for a typical schema, measured warm), and the schema is compiled once per worker. Every mode needs the worker binary: `serve` refuses to start without one, and `doctor` checks it.
+- **Not chosen:** a deadline on a thread (the thread and its memory go on); a bound on `$ref` counts or depth (blind bounds that stop the bad shapes stop real recursive schemas too); inlining references ourselves (a second reading of what the library reads, ruled out on #334); a JSON Schema evaluator of our own with a step count.
+
+## ADR-020: three more licenses for Monty 1.7 and its type checker
+
+**Status:** Accepted (O21, the owner, 2026-12-24, on #1; #228)
+
+- **Context:** callgate is Apache-2.0 (ADR-010), and `deny.toml` allows only permissive licenses the owner approved. Monty 1.7 and its type checker (EXE-005, #228; ADR-005, ADR-013) bring in three more, and none can be dropped by a feature flag.
+- **Decision:** allow all three, each only where it is needed, with a `NOTICE` file at the repository root:
+  - **Python-2.0.1** (the PSF License Agreement, permissive), everywhere. `monty` 1.7 is `MIT AND Python-2.0.1`: it embeds three CPython standard modules (`colorsys`, `keyword`, `stat`) as Python source. It ships in `callgate-worker` only.
+  - **BSD-2-Clause** (permissive), everywhere. `zstd-sys`, through the type checker, at build time only, so nothing callgate ships contains it.
+  - **MPL-2.0** (file-level copyleft), for the crate `colored` only, which the type checker binary links through `ty_site_packages`. It is a `[[licenses.exceptions]]` entry in `deny.toml`, not an `allow`, so any other MPL-2.0 crate still fails `cargo deny check`.
+- **What each license asks of us:**
+  - **Python-2.0.1:** the PSF License Agreement and PSF's copyright line ("Copyright (c) 2001 Python Software Foundation; All Rights Reserved") stay with every copy, in source or binary form (clause 2), and a derivative work includes a brief summary of the changes made to Python (clause 3). `NOTICE` gives the copyright line, the three modules and what Monty changed in two of them, and the source. `licenses/Python-2.0.1.txt` is the agreement, as Monty ships it. The agreement grants no right to PSF's trademarks or name.
+  - **BSD-2-Clause:** source copies keep the copyright notice, the two conditions and the disclaimer, and binary copies reproduce them in their documentation. Nothing callgate ships contains `zstd-sys`, so nothing is asked of our artifacts. A shipped binary that links it would need a `NOTICE` entry first.
+  - **MPL-2.0:** whoever distributes `colored` in executable form must say how to get its Source Code Form, and modified MPL-2.0 files stay under the MPL-2.0. The rest of the binary keeps its own license, because the copyleft is per file. callgate uses `colored` unmodified. Its `NOTICE` entry names its version and where its source is, and `licenses/MPL-2.0.txt` is the license text. Both come with the type checker (#251), which brings `colored` into `Cargo.lock`.
+- **How it stays true:**
+  - `cargo deny check` fails on any license beyond these.
+  - `exe_005_notice_names_each_crate_at_its_locked_version` (`xtask`) fails when `NOTICE` names a crate at another version than `Cargo.lock`, or leaves out `monty` or `colored` when the lock has them.
+  - `cargo xtask package --check` fails on a crate package, the wheel or the sdist without `NOTICE`. It also fails on one without `LICENSE` once the repository root has that file (O1). Phase 3's archives and images take the same check when they are built.
+- **Not allowed without the owner:** a fourth license, or MPL-2.0 for another crate. Either is a new owner item, not an entry in `deny.toml`.
 
 ## Crate stack (2026-11-01)
 
