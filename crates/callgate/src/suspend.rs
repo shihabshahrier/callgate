@@ -530,6 +530,12 @@ impl Suspensions {
         true
     }
 
+    /// Whether an end of run `run_id` is under way here now
+    /// ([`ending_here`](Self::ending_here)).
+    pub(crate) fn ending_now(&self, run_id: &str) -> bool {
+        self.ending().contains_key(run_id)
+    }
+
     /// Whether some process may still run stored run `row` at `now_ms`, so
     /// no sweep may end it (N2 of the re-check of #291): this one runs it,
     /// or the row says its run may run until later (another process's, or

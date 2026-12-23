@@ -1388,6 +1388,13 @@ impl Scripts {
     /// or as read when it has an answer (an ended run); `Err` once the row
     /// is gone, with the run's end as its journal has it (`None` when it
     /// has none), or with `store_unavailable`.
+    ///
+    /// An end here marks itself, then claims the run, so it can begin
+    /// between the wait and the second read: a sweep this caller's own
+    /// decline woke, while the row first read was a stopped claimer's,
+    /// whose past lease made the wait none (#219). The second read then
+    /// finds the run claimed under a newer lease, with that end under way:
+    /// it is waited for too, once, at most until its lease.
     async fn after_ending_here(
         &self,
         calls: &Calls,
@@ -1398,14 +1405,29 @@ impl Scripts {
             return Ok(row);
         }
         let run_id = row.run_id.clone();
-        suspensions.ended_here(&run_id, row.lease_until_ms).await;
-        match suspensions.peek(&run_id).await {
-            Ok(Some(row)) => Ok(row),
-            Ok(None) => Err(self.ended_answer(calls, &run_id).await),
-            Err(error) => {
-                tracing::warn!(run_id, error = %error, "a stored run cannot be read");
-                Err(Some(error_result(&store_unavailable(&run_id))))
+        let mut until = row.lease_until_ms;
+        let mut first = true;
+        loop {
+            suspensions.ended_here(&run_id, until).await;
+            let row = match suspensions.peek(&run_id).await {
+                Ok(Some(row)) => row,
+                Ok(None) => return Err(self.ended_answer(calls, &run_id).await),
+                Err(error) => {
+                    tracing::warn!(run_id, error = %error, "a stored run cannot be read");
+                    return Err(Some(error_result(&store_unavailable(&run_id))));
+                }
+            };
+            if first
+                && row.taken
+                && row.answer.is_none()
+                && row.lease_until_ms > until
+                && suspensions.ending_now(&run_id)
+            {
+                first = false;
+                until = row.lease_until_ms;
+                continue;
             }
+            return Ok(row);
         }
     }
 
