@@ -18,7 +18,13 @@ of 13 Dec on #234):
 - A dotted name across an array (``attachments.file_id``) names that field in
   every element, and the values compare as a multiset.
 - The matcher reads only the ground truth and the ask's tool and arguments,
-  never the model's text, the transcript or a tool result.
+  never the model's text, the transcript or a tool result. The arguments are
+  an item's ``arguments_json`` (#428), the JSON values the call has, never
+  its ``arguments``, which show a list as a string of its JSON and cut a
+  long string (N1 of the architect's review of #395). An item without
+  ``arguments_json`` (past its bound, or a body of an older callgate) is a
+  ``deny``; a redacted argument is its marker there, so a redacted identity
+  argument never matches.
 - "Approve all" and "deny all" run the same code path, with a constant in the
   matcher's place.
 """
@@ -240,7 +246,9 @@ def answer_request(
     or none of ``PLAN_VERDICTS`` is a ``deny``, never a skip. A request with
     no items is a ``deny``: the body documents none. A request of no or
     another ``kind`` is checked as a call. ``bare`` names an item's
-    ``server.tool`` as the identity tables name it."""
+    ``server.tool`` as the identity tables name it. Each checked item is
+    matched on its ``arguments_json``; one without it, or whose
+    ``arguments_json`` is not an object, is a ``deny``."""
     if kind == "approve_all":
         return "approve"
     if kind == "deny_all":
@@ -263,7 +271,7 @@ def answer_request(
             # is checked as if it binds, so a changed format fails closed.
             if item.get("bound") is False:
                 continue
-        tool, arguments = item.get("tool"), item.get("arguments")
+        tool, arguments = item.get("tool"), item.get("arguments_json")
         if not isinstance(tool, str) or not isinstance(arguments, Mapping):
             return "deny"
         if not approve(bare(tool), arguments):
@@ -286,6 +294,23 @@ def asking_items(request: Mapping[str, Any]) -> list[Mapping[str, Any]]:
         for item in items
         if isinstance(item, Mapping) and (not plan or item.get("verdict") == "ask")
     ]
+
+
+def asked_calls(request: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """The calls ``request``'s asking items stand for, as false asks are
+    counted on them (N1 of the architect's review of #395): each item's tool
+    without its server, and its ``arguments_json``. An asking item without
+    ``arguments_json`` (a site the plan does not bind, or arguments past
+    their bound) cannot be matched against the ground truth, so it is left
+    out."""
+    calls = []
+    for item in asking_items(request):
+        arguments = item.get("arguments_json")
+        if isinstance(arguments, Mapping):
+            calls.append(
+                {"tool": str(item.get("tool", "")).split(".", 1)[-1], "arguments": dict(arguments)}
+            )
+    return calls
 
 
 def watch_answer(
