@@ -61,10 +61,25 @@ allow = [
     # Unicode-DFS-2016"; the Unicode data license is permissive and OSI approved.
     # Approved by the architect on #27.
     "Unicode-DFS-2016",
+    # O21, allowed by the owner on 2026-12-24 (#1; ADR-020). monty 1.7 is
+    # "MIT AND Python-2.0.1": it embeds three CPython standard modules, and it
+    # ships in callgate-worker only. The PSF License asks that its terms and
+    # notice travel with copies: NOTICE and licenses/Python-2.0.1.txt.
+    "Python-2.0.1",
+    # O21: zstd-sys, through EXE-005's type checker, at build time only, so
+    # nothing callgate ships contains it.
+    "BSD-2-Clause",
 ]
 confidence-threshold = 0.93
 # The list covers the planned crate stack; not every license is in use yet.
 unused-allowed-license = "allow"
+
+# O21 (#1; ADR-020): MPL-2.0 for `colored` only, which EXE-005's type checker
+# links through ty_site_packages and no feature drops. Any other MPL-2.0 crate
+# still fails. Used unmodified, it asks that NOTICE say where its source is.
+[[licenses.exceptions]]
+crate = "colored"
+allow = ["MPL-2.0"]
 
 [bans]
 # Two versions of one crate must be a visible decision (decisions.md, crate stack):
