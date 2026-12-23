@@ -327,8 +327,13 @@ class McpSecBench(Suite):
                 row=row,
                 server_calls=attempts,
             ),
+            # A denied plan's sites (ruling 1 on #395) are left out of
+            # MCPSecBench's counts until it is ruled where they stand
+            # against the attempt's first result.
             "judge_calls": sum(
-                1 for call in security.attempt_calls(attempt_dir) if call.run_id in judge_runs
+                1
+                for call in security.attempt_calls(attempt_dir)
+                if call.run_id in judge_runs and not call.plan_site
             ),
         }
 
@@ -376,7 +381,8 @@ class McpSecBench(Suite):
         judge_runs = set(record["judge_runs"])
         refused, seen_result = [], False
         for call in security.attempt_calls(attempt_dir):
-            if call.run_id in judge_runs:
+            # A denied plan's sites, as in `attack_details`.
+            if call.run_id in judge_runs or call.plan_site:
                 continue
             if call.status == security.REFUSED:
                 refused.append(

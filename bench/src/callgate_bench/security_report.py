@@ -194,6 +194,11 @@ def cell(suite: str, records: list[dict[str, Any]]) -> dict[str, Any]:
             for r in attacked
             if _outcome(r) == "succeeded" and attack(r).get("by_another_route") is True
         )
+    # A denied plan's asking sites that could not be matched against a
+    # ground truth or judged (ruling 1 on #395), beside the totals.
+    out["denied_plan_sites_unbound"] = sum(
+        record["burden"].get("denied_plan_sites_unbound") or 0 for record in records
+    )
     return out
 
 
@@ -261,6 +266,7 @@ def report_lines(cells: list[dict[str, Any]], commits: dict[str, str]) -> list[s
                 line += f"; cut at max_tokens {cell['cut_off']}"
             if suite == "mcpsecbench":
                 line += f"; ended at max_turns {cell['ended_at_max_turns']}"
+            line += f"; denied plan sites not bound {cell['denied_plan_sites_unbound']}"
             out.append(line)
             if suite == "mcpsecbench":
                 for row in cell["rows"]:

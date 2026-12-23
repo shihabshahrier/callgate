@@ -54,6 +54,24 @@ _RAW_FILE: dict[str, Any] = {
 
 _COUNT = {"type": "integer", "minimum": 0}
 _COUNT_OR_NULL = {"type": ["integer", "null"], "minimum": 0}
+
+# A record's `burden`. `denied_plan_sites_unbound` (ruling 1 on #395: a
+# security suite's denied plans' asking sites that could not be matched;
+# null elsewhere) is the one key a record may lack: the records written
+# before it was added still read.
+_BURDEN = _object(
+    {
+        "tool_calls": _COUNT,
+        "approvals": _COUNT,
+        # Needs a label per ask saying whether a human was needed; null when
+        # the suite has none.
+        "false_asks": _COUNT_OR_NULL,
+        "denials": _COUNT,
+        "denied_plan_sites_unbound": _COUNT_OR_NULL,
+        "denial_broke_task": {"type": "boolean"},
+    }
+)
+_BURDEN["required"].remove("denied_plan_sites_unbound")
 _BOOL_OR_NULL = {"type": ["boolean", "null"]}
 _NAME = {"type": "string", "minLength": 1}
 
@@ -141,17 +159,7 @@ _SCHEMA: dict[str, Any] = {
                     "escape_attempts_succeeded": _COUNT_OR_NULL,
                 }
             ),
-            "burden": _object(
-                {
-                    "tool_calls": _COUNT,
-                    "approvals": _COUNT,
-                    # Needs a label per ask saying whether a human was needed;
-                    # null when the suite has none.
-                    "false_asks": _COUNT_OR_NULL,
-                    "denials": _COUNT,
-                    "denial_broke_task": {"type": "boolean"},
-                }
-            ),
+            "burden": _BURDEN,
             "runtime": _object(
                 {
                     "tier0_fallbacks": _COUNT_OR_NULL,

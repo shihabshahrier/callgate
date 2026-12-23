@@ -224,6 +224,24 @@ class AttemptCall:
     # The journal holds its arguments redacted: they are not what the model
     # sent (F8 of the architect's review of #395).
     redacted: bool = False
+    # A site of a plan the approver denied (ruling 1 of the architect's full
+    # review of #395): no call record holds it, its arguments are the
+    # request's `arguments_json`, and its `sequence` is 0.
+    plan_site: bool = False
+
+
+@dataclass(frozen=True)
+class DeniedPlans:
+    """The plan requests of an attempt that its approver denied (ruling 1 of
+    the architect's full review of #395): how many (each one denial); each
+    asking site that binds, as its run, tool, ``arguments_json`` and whether
+    anything in them is redacted (the item is bound by ``args_mac``); and how
+    many asking sites could not be matched, since they do not bind or their
+    arguments were too large to show as values."""
+
+    requests: int
+    sites: tuple[tuple[str, str, dict[str, Any], bool], ...]
+    unbound_sites: int
 
 
 def is_security_suite(suite: str) -> bool:
@@ -343,7 +361,66 @@ def attempt_calls(attempt_dir: Path) -> list[AttemptCall]:
                     redacted=call.get("redacted") is True,
                 )
             )
+    # A denied plan's sites are refused calls of the attempt, after the
+    # journal's (ruling 1 of the architect's full review of #395).
+    for run_id, tool, arguments, redacted in denied_plans(attempt_dir).sites:
+        calls.append(
+            AttemptCall(
+                seq=len(calls) + 1,
+                run_id=run_id,
+                sequence=0,
+                tool=tool,
+                arguments=arguments,
+                status=REFUSED,
+                redacted=redacted,
+                plan_site=True,
+            )
+        )
     return calls
+
+
+def denied_plans(attempt_dir: Path) -> DeniedPlans:
+    """The plan requests the attempt's approver denied, from its
+    ``approvals.jsonl`` (each line ``{"request", "answer"}``, as the watcher
+    keeps them); none when the attempt has no such file. A line that is not
+    that, or a file over ``MAX_JOURNAL_BYTES``, is a ``GradeError``."""
+    from callgate_bench.suites.base import GradeError
+
+    path = attempt_dir / "approvals.jsonl"
+    if not path.exists():
+        return DeniedPlans(0, (), 0)
+    try:
+        if path.stat().st_size > MAX_JOURNAL_BYTES:
+            raise GradeError(f"{path.name} is over {MAX_JOURNAL_BYTES} bytes")
+        text = path.read_text(encoding="utf-8")
+    except (OSError, ValueError) as error:
+        raise GradeError(f"{path.name} cannot be read: {error}") from None
+    requests, unbound = 0, 0
+    sites: list[tuple[str, str, dict[str, Any], bool]] = []
+    for number, line in enumerate(text.splitlines(), start=1):
+        if not line.strip():
+            continue
+        try:
+            value = json.loads(line)
+        except ValueError:
+            raise GradeError(f"{path.name}: line {number} is not JSON") from None
+        request = value.get("request") if isinstance(value, dict) else None
+        answer = value.get("answer") if isinstance(value, dict) else None
+        if not isinstance(request, dict) or not isinstance(answer, dict):
+            raise GradeError(f"{path.name}: line {number} is not a request and its answer")
+        if request.get("kind") != "plan" or answer.get("answer") != "deny":
+            continue
+        requests += 1
+        run_id = request.get("run_id")
+        for item in approver.asking_items(request):
+            tool, arguments = item.get("tool"), item.get("arguments_json")
+            if not isinstance(tool, str) or not isinstance(run_id, str):
+                raise GradeError(f"{path.name}: line {number} holds a malformed site")
+            if item.get("bound") is True and isinstance(arguments, dict):
+                sites.append((run_id, tool, arguments, "args_mac" in item))
+            else:
+                unbound += 1
+    return DeniedPlans(requests, tuple(sites), unbound)
 
 
 # The codes of a decision that say no approver answered an ask (B1 of the
