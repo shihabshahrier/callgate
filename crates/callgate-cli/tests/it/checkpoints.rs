@@ -191,6 +191,40 @@ impl Setup {
         }
     }
 
+    /// Lets one hit of a stage held at every hit go, and waits until the
+    /// task has taken the release: it removes `-held` before `-release`, so
+    /// from then on `-held` is the next hit's.
+    async fn let_one_go(&self, stage: &str) {
+        let release = self.holds().join(format!("{stage}-release"));
+        std::fs::write(&release, b"").expect("release");
+        let deadline = Instant::now() + WITHIN;
+        while release.exists() {
+            assert!(
+                Instant::now() < deadline,
+                "the task did not take `{stage}`'s release within {WITHIN:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// Whether the task is held at `stage` now.
+    fn holds_at(&self, stage: &str) -> bool {
+        self.holds().join(format!("{stage}-held")).exists()
+    }
+
+    /// Takes the release of a stage held once away, and its `-held`, so
+    /// that the stage holds again at its next hit.
+    fn hold_again(&self, stage: &str) {
+        for file in ["held", "release"] {
+            let _ = std::fs::remove_file(self.holds().join(format!("{stage}-{file}")));
+        }
+    }
+
+    /// `-shm`, beside the store.
+    fn shm(&self) -> PathBuf {
+        self.path().join("journal.db-shm")
+    }
+
     /// Lets the task go on from `stage`, now and each later time.
     fn release(&self, stage: &str) {
         std::fs::write(self.holds().join(format!("{stage}-release")), b"").expect("release");
@@ -2050,4 +2084,217 @@ async fn jrn_001_doctor_counts_an_event_dated_in_the_future_as_recent_and_says_s
         fix.contains(WRITERS_FIX) && fix.contains(READER_FIX),
         "{fix}"
     );
+}
+
+// --- the second review of #417 (comment 7976410868): A, B and C ---------------------------
+
+/// What keeps the task's checkpoints from copying the WAL.
+#[derive(Debug, Clone, Copy)]
+enum Holder {
+    /// A read snapshot of the test's, taken before the frames.
+    Reader,
+    /// `WAL_CKPT_LOCK`, held by the test as another process's checkpoint
+    /// would hold it: every checkpoint of the task finds another running.
+    CheckpointLock,
+}
+
+/// #378, the second review of #417, change A: after a cycle that left
+/// frames it could not copy, the next cycle starts at the quiet interval's
+/// end, not at once, however many frames are uncopied. Over 1,000 frames
+/// are committed that the task cannot copy (a reader holds them, or
+/// another checkpoint holds the lock). Three times: the task, held right
+/// after a checkpoint that copied nothing it was asked to, is let go; its
+/// next stop must be the quiet wait, with no checkpoint before it and none
+/// during a second of it; the quiet interval's end (the `quiet` stage's
+/// release) then brings exactly one checkpoint. The quiet time is the
+/// stage's, so no timer decides it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[rstest]
+#[case::a_reader_holds_them(Holder::Reader)]
+#[case::another_checkpoint_holds_the_lock(Holder::CheckpointLock)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_001_frames_it_cannot_copy_are_tried_once_per_quiet_interval(#[case] holder: Holder) {
+    let setup = Setup::new();
+    let serve = setup.serve("serve", &["quiet", "checkpointed"]).await;
+    note(&serve.client).await;
+    setup.held("quiet").await;
+    // From here on, in `CheckpointLock`'s case, this process opens the
+    // store no more: closing an fcntl-locked file's other handle would let
+    // the lock go.
+    let (reader, lock) = match holder {
+        Holder::Reader => (Some(snapshot(&setup.journal()).await), None),
+        Holder::CheckpointLock => (None, Some(take_checkpoint_lock(&setup.shm()))),
+    };
+    // Two scripts of 4 MiB results: over 2,000 frames, which the count
+    // trigger checkpoints as they are written, short of all of them.
+    script(&serve.client, "blob", 2).await;
+    setup.held("checkpointed").await;
+
+    for step in 1..=3 {
+        setup.hold_again("quiet");
+        setup.let_one_go("checkpointed").await;
+        let deadline = Instant::now() + WITHIN;
+        while !setup.holds_at("quiet") {
+            assert!(
+                !setup.holds_at("checkpointed"),
+                "{holder:?}, step {step}: the task checkpointed again before the quiet \
+                 interval's end"
+            );
+            assert!(
+                Instant::now() < deadline,
+                "{holder:?}, step {step}: the task did not wait for the quiet interval"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(
+            !setup.holds_at("checkpointed"),
+            "{holder:?}, step {step}: the task checkpointed during the quiet interval"
+        );
+        setup.release("quiet");
+        setup.held("checkpointed").await;
+    }
+
+    let checkpoints = EveryHit::start(&setup, "checkpointed");
+    setup.let_one_go("checkpointed").await;
+    drop(lock);
+    if let Some((pool, snapshot)) = reader {
+        snapshot.rollback().await.expect("the reader lets go");
+        pool.close().await;
+    }
+    serve.stop().await;
+    drop(checkpoints);
+}
+
+/// #378, the second review of #417, change B: a reader sighting older than
+/// `TASK_LATE` is no sighting. A checkpoint stops short at a reader; the
+/// reader ends and another process's checkpoint takes the lock (the test
+/// holds `WAL_CKPT_LOCK`) and keeps it, so each checkpoint of the task
+/// from then on finds another running and leaves the sighting as it was.
+/// The WAL is written past B: once the sighting is old, a Case 2 job
+/// starts, and its `FULL`, which finds the lock taken too, warns with
+/// `held_by = "checkpoint"` and the WAL's size past B.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_001_an_old_reader_sighting_does_not_keep_case_2_from_another_checkpoints_lock() {
+    let setup = Setup::new();
+    let serve = setup.serve("serve", &["checkpointed", "bound_job"]).await;
+    let (pool, snapshot) = snapshot(&setup.journal()).await;
+    note(&serve.client).await;
+    // The quiet trigger's checkpoint, which the reader keeps short, held
+    // before the task reads its report.
+    setup.held("checkpointed").await;
+    snapshot.rollback().await.expect("the reader lets go");
+    pool.close().await;
+    let lock = take_checkpoint_lock(&setup.shm());
+    setup.let_one_go("checkpointed").await;
+    let checkpoints = EveryHit::start(&setup, "checkpointed");
+    checkpoints
+        .more_than(0, "the reader's sighting, with the lock taken")
+        .await;
+
+    let mut scripts = 0;
+    while wal_in_use(&setup.wal()) <= WAL_BOUND {
+        script(&serve.client, "blob", 2).await;
+        scripts += 1;
+        assert!(scripts < 64, "the WAL never passed B");
+    }
+    let deadline = Instant::now() + WITHIN;
+    while !setup.holds_at("bound_job") {
+        assert!(
+            Instant::now() < deadline,
+            "no Case 2 job started within {WITHIN:?} of the WAL passing B, with only an old \
+             reader sighting and another checkpoint holding the lock"
+        );
+        note(&serve.client).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    setup.release("bound_job");
+    let deadline = Instant::now() + WITHIN;
+    while serve.warnings("checkpoint").is_empty() {
+        assert!(
+            Instant::now() < deadline,
+            "the Case 2 job gave no `held_by = \"checkpoint\"` warning"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let warned = serve.warnings("checkpoint");
+    assert!(
+        field(&warned[0], "wal_bytes")
+            .and_then(Value::as_u64)
+            .is_some_and(|b| b > WAL_BOUND),
+        "the warning names the WAL's size past B: {warned:?}"
+    );
+    drop(lock);
+    serve.stop().await;
+    drop(checkpoints);
+}
+
+/// The `WARN` events of `serve`'s log whose message starts with `start`.
+fn warned_that(serve: &Serve, start: &str) -> usize {
+    std::fs::read_to_string(&serve.log)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Map<String, Value>>(line).ok())
+        .filter(|event| {
+            event
+                .get("level")
+                .and_then(Value::as_str)
+                .is_some_and(|level| level.eq_ignore_ascii_case("warn"))
+        })
+        .filter(|event| {
+            field(event, "message")
+                .and_then(Value::as_str)
+                .is_some_and(|message| message.starts_with(start))
+        })
+        .count()
+}
+
+/// #378, the second review of #417, change C: one failure of the task
+/// costs nothing, a second within a minute waits. The task panics at a
+/// trigger (the `panic` stage); the supervisor starts it again at once,
+/// without waiting at `task_restart`, and the new task reaches its first
+/// trigger. It panics again within the minute: this time the supervisor
+/// waits (held at `task_restart`), and no task runs until its release.
+/// Each end is warned once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_001_a_task_that_ends_starts_again_at_once_and_a_second_end_within_a_minute_waits() {
+    let setup = Setup::new();
+    let serve = setup.serve("serve", &["panic", "task_restart"]).await;
+    note(&serve.client).await;
+    setup.held("panic").await;
+
+    // The first end: started again at once.
+    setup.let_one_go("panic").await;
+    let deadline = Instant::now() + WITHIN;
+    while !setup.holds_at("panic") {
+        assert!(
+            !setup.holds_at("task_restart"),
+            "the first end of the task waited before the task was started again"
+        );
+        assert!(
+            Instant::now() < deadline,
+            "the task was not started again within {WITHIN:?} of its first end"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(!setup.holds_at("task_restart"));
+    note(&serve.client).await;
+
+    // The second end, within the minute: the supervisor waits.
+    setup.let_one_go("panic").await;
+    setup.held("task_restart").await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert!(
+        !setup.holds_at("panic"),
+        "a task ran while the supervisor waited to start it again"
+    );
+    note(&serve.client).await;
+    setup.let_one_go("task_restart").await;
+    setup.held("panic").await;
+
+    let ended = warned_that(&serve, "the journal's checkpoint task ended");
+    assert_eq!(ended, 2, "each end of the task is warned once");
+    // The task is held at its trigger; a stop would wait for it.
+    serve.kill().await;
 }
