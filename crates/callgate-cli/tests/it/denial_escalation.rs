@@ -3392,7 +3392,9 @@ async fn app_008_a_resume_while_this_process_ends_its_run_waits_for_that_end() {
     // anything of the end is journaled) is not told the run is being
     // resumed by another process: it is not answered while the end is
     // held, and once released it answers `approval_denied`. The run has one
-    // `run_finished`, and its row keeps the refusal (#368, point 3).
+    // `run_finished`, and its row is gone: the sweep's end kept the refusal
+    // on it (#368, point 3), and the resume answered with it took it (the
+    // ruling on #291's merge of #417, point 2).
     let receiver = crate::approval_flows::receiver(0).await;
     let listen = format!("127.0.0.1:{}", crate::approval_flows::free_port());
     let setup = Setup::new("", "60s", "");
@@ -3437,8 +3439,8 @@ async fn app_008_a_resume_while_this_process_ends_its_run_waits_for_that_end() {
     .await;
     assert_eq!(
         kept(&setup, &run_id).await,
-        Some((true, true)),
-        "the sweep's end did not keep its refusal on the row"
+        None,
+        "the row is still stored: the caller answered with its kept refusal did not take it"
     );
 }
 
@@ -3656,8 +3658,9 @@ async fn app_008_a_retry_that_denies_while_this_process_ends_its_run_waits_for_t
     // places the race) and finds the run claimed. It is not told that
     // another process resumes the run: it waits for that end, and once the
     // end is released it answers `approval_denied`, the refusal the end
-    // kept on the row. The run has one `run_finished`, and its row keeps
-    // the refusal (#368, point 3).
+    // kept on the row. The run has one `run_finished`, and its row is gone:
+    // the retry answered with the kept refusal took it (the ruling on
+    // #291's merge of #417, point 2).
     use crate::approval_mcp::{approve, code, complete, input_required, once, retry, the_request};
     let setup = Setup::new("", "60s", "");
     with_mcp(&setup, "short_wait = \"0s\"");
@@ -3715,8 +3718,8 @@ async fn app_008_a_retry_that_denies_while_this_process_ends_its_run_waits_for_t
     .await;
     assert_eq!(
         kept(&setup, &run_id).await,
-        Some((true, true)),
-        "the sweep's end did not keep its refusal on the row"
+        None,
+        "the row is still stored: the caller answered with its kept refusal did not take it"
     );
 }
 
@@ -3728,8 +3731,10 @@ async fn app_008_a_resume_that_read_the_claim_before_the_end_here_was_done_answe
     // `resume_run` reads the row as claimed and is held right after that
     // read (`hold:answer_claimed`). The sweep is released and finishes: the
     // run's end is journaled, its refusal kept on its row (#368, point 3),
-    // and the end's mark here dropped. Then the resume goes on. It must not answer `run_resuming`
-    // from the row it read: it answers the run's end, `approval_denied`.
+    // and the end's mark here dropped. Then the resume goes on. It must not
+    // answer `run_resuming` from the row it read: it answers the run's end,
+    // `approval_denied`, and takes the kept refusal, so the row is gone
+    // (the ruling on #291's merge of #417, point 2).
     let receiver = crate::approval_flows::receiver(0).await;
     let listen = format!("127.0.0.1:{}", crate::approval_flows::free_port());
     let setup = Setup::new("", "60s", "");
@@ -3785,6 +3790,11 @@ async fn app_008_a_resume_that_read_the_claim_before_the_end_here_was_done_answe
         "the ended run",
     )
     .await;
+    assert_eq!(
+        kept(&setup, &run_id).await,
+        None,
+        "the row is still stored: the resume answered with its kept refusal did not take it"
+    );
 }
 
 // --- ruling 3 of 22 Dec on #291: a refused plan counts once ----------------------------------
