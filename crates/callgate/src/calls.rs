@@ -2200,6 +2200,23 @@ impl Calls {
         started_in: Option<&str>,
         floor: &[String],
     ) {
+        self.join_script(run_id, from, started_in, floor).await;
+        self.running_again(run_id, from).await;
+    }
+
+    /// Joins stored script run `run_id` to its conversations, as a resume
+    /// from `from` does ([`resume_script`](Self::resume_script)), without
+    /// going on: a run stored while it waited for its plan (#397) is
+    /// joined before its plan is checked again, so an end there reaches
+    /// both conversations, and is `running` only once its plan holds
+    /// ([`running_again`](Self::running_again)).
+    pub(crate) async fn join_script(
+        &self,
+        run_id: &str,
+        from: &CallContext,
+        started_in: Option<&str>,
+        floor: &[String],
+    ) {
         // GAT-005 x APP-006 (the ruling on #281): the resumed run belongs to
         // the conversation it started in (`started_in`, its key as the
         // stored run names it) and to the one that resumes it, which may be
@@ -2209,6 +2226,11 @@ impl Calls {
         // `conversation_ttl` clears none of it (J2 of the delta re-review).
         self.join_conversations(run_id, from, started_in, floor, false)
             .await;
+    }
+
+    /// Stored script run `run_id`, joined to its conversations, goes on for
+    /// `from`: the `run_state` that leaves its wait.
+    pub(crate) async fn running_again(&self, run_id: &str, from: &CallContext) {
         self.journal.run_state(run_id, RunStateKind::Running).await;
         self.telemetry
             .run_started(run_id, "code", Some(0), from.trace());
@@ -2224,15 +2246,28 @@ impl Calls {
         end: RunEnd,
         answer: &CallToolResult,
     ) -> CallToolResult {
-        let answer = self.conclude(run_id, answer).await.answer;
+        self.refuse_script_kept(run_id, end, answer).await.answer
+    }
+
+    /// [`refuse_script`](Self::refuse_script), with what a stored run
+    /// keeps for a later delivery (#397): a run stored while it waited for
+    /// its plan keeps its end on its row.
+    pub(crate) async fn refuse_script_kept(
+        &self,
+        run_id: &str,
+        end: RunEnd,
+        answer: &CallToolResult,
+    ) -> Ended {
+        let ended = self.conclude(run_id, answer).await;
         self.forget_run(run_id);
-        let mut record = finished(run_id, end, &answer);
-        if let Some(code) = answer_code(&answer) {
+        let mut record = finished(run_id, end, &ended.answer);
+        if let Some(code) = answer_code(&ended.answer) {
             record = record.code(code);
         }
         self.journal.run_finished(record).await;
-        self.telemetry.run_finished(run_id, answer_code(&answer));
-        answer
+        self.telemetry
+            .run_finished(run_id, answer_code(&ended.answer));
+        ended
     }
 
     /// Ends a script's run stopped at a call (APP-006): failed, with `code`,

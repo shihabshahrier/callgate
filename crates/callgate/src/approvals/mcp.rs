@@ -346,6 +346,14 @@ pub(crate) trait Resume: Send + Sync {
     /// `approval_id`: what a retry that answered `approval_id` is asked
     /// next. `None` when there is none.
     async fn next_open(&self, run_id: &str, approval_id: &str) -> Option<String>;
+
+    /// Whether run `run_id` of the caller is stored: waiting, going on, or
+    /// ended with its answer kept. A plan's `requestState` retry of a run
+    /// stored while it waited for its plan continues it as a stored run's
+    /// retry does (#397).
+    async fn stores(&self, _run_id: &str) -> bool {
+        false
+    }
 }
 
 impl Approver {
@@ -434,11 +442,18 @@ impl Approver {
         let id = state.approval_id.clone();
         let now = self.engine().now_ms();
         let waiting = lock(&mcp.waiting).remove(&id);
+        // A plan's request whose script's run is stored (#397): a stored
+        // run's retry, below.
+        let stored_plan = match (state.plan, state.run_id.as_deref(), resume) {
+            (true, Some(run_id), Some(resume)) => resume.stores(run_id).await,
+            _ => false,
+        };
         // A plan's request, with no call of this process waiting for it (it
-        // waits on another `serve`, or that one stopped): the answer decides
-        // it, and the retried `execute_code` runs here, under the plan, if
-        // it claims the plan first (APP-001, ruling on #288).
-        if state.plan && waiting.is_none() && state.expires_at_ms > now {
+        // waits on another `serve`, or that one stopped) and no stored run:
+        // the answer decides it, and the retried `execute_code` runs here,
+        // under the plan, if it claims the plan first (APP-001, ruling on
+        // #288).
+        if state.plan && !stored_plan && waiting.is_none() && state.expires_at_ms > now {
             return match self.take(&id, retry.responses.get(KEY)).await {
                 Err(refused) => Ok(refused.into()),
                 Ok(Took::Left) => Ok(left_elsewhere().into()),
@@ -459,9 +474,11 @@ impl Approver {
         // A stored run whose call no longer runs here (it was suspended
         // after the short wait, or callgate restarted): the retry's answer
         // decides the request, and the retry resumes the run (Q3 on #280).
+        // A script's run stored while it waited for its plan is one too
+        // (#397).
         let running = waiting.as_ref().is_some_and(Waiting::running);
         if let (Some(run_id), Some(resume), false) = (state.run_id.as_deref(), resume, running)
-            && !state.plan
+            && (!state.plan || stored_plan)
             && state.expires_at_ms > now
         {
             return self
@@ -523,6 +540,10 @@ impl Approver {
             Ok(Took::Left) => {
                 return match waiting {
                     Some(waiting) => self.drive(mcp, waiting).await,
+                    // A stored plan's state says it is a plan's (#397).
+                    None if state.plan => {
+                        Ok(crate::suspend::plan_waiting(run_id, id, state.expires_at_ms).into())
+                    }
                     None => Ok(crate::suspend::waiting(run_id, id, state.expires_at_ms).into()),
                 };
             }

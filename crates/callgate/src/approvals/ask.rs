@@ -127,10 +127,14 @@ pub(crate) struct PlanAsk<'a> {
     pub(crate) script: &'a str,
     /// The call that brought the script, whose client can be asked.
     pub(crate) client: Option<&'a CallContext>,
+    /// How the run is stored while it waits, when runs can be stored
+    /// (#397): stored with its plan's request before the request goes out,
+    /// it gives up its wait after the short wait, as a call's run does.
+    pub(crate) suspend: Option<Suspend<'a>>,
 }
 
 /// How a plan's request ended (APP-001).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) enum PlanAnswer {
     /// A person approved it: its bound sites permit their calls
     /// ([`Approvals::permit_plan`]).
@@ -144,6 +148,17 @@ pub(crate) enum PlanAnswer {
     Elsewhere { approval_id: String },
     /// No request could be made or read.
     Unavailable,
+    /// The short wait passed with request `approval_id` still pending
+    /// (#397): the run is stored, waiting for it, until `expires_at_ms`,
+    /// and its next continuation (`resume_run`, a `requestState` retry or
+    /// the identical script) goes on with it.
+    Stored {
+        approval_id: String,
+        expires_at_ms: u64,
+    },
+    /// The run could not be stored before its request (#397): no request
+    /// exists, and the run stops with this error (`journal_error`).
+    Failed(ModelError),
 }
 
 /// How an ask ended.
@@ -606,35 +621,75 @@ impl Approver {
 
     /// The answer to `ask`, a script's plan (APP-001; gate.md, "Plan
     /// preview", step 4): one request for its sites goes out on every
-    /// channel, and the script waits for it before any worker runs it. The
-    /// wait holds no worker, so the run is never stored for it: it waits
-    /// live until the answer or `[approvals] timeout`. Once it is decided,
-    /// the plan is claimed ([`Approvals::claim_plan`]): a 2026-07-28 client's
-    /// retry on another `serve` may have claimed it first, and goes on there
-    /// ([`PlanAnswer::Elsewhere`]). The claimer journals the decided request,
-    /// once.
+    /// channel, and the script waits for it before any worker runs it.
+    /// When runs can be stored (`ask.suspend`), the run is stored with the
+    /// request before it goes out, and waits for it at most the short wait
+    /// (#397): past it, [`PlanAnswer::Stored`], and the run's next
+    /// continuation goes on with it; an answer within it goes on here once
+    /// this wait claims the stored run. Otherwise it waits live until the
+    /// answer or `[approvals] timeout`. Once it is decided, the plan is
+    /// claimed ([`Approvals::claim_plan`]): a 2026-07-28 client's retry on
+    /// another `serve` may have claimed it first, and goes on there
+    /// ([`PlanAnswer::Elsewhere`]). The claimer journals the decided
+    /// request, once.
     pub(crate) async fn ask_plan(self: &Arc<Self>, ask: PlanAsk<'_>) -> PlanAnswer {
-        let pending = match self
-            .engine
-            .request_plan(
-                ask.run_id,
-                ask.items,
-                ask.summary,
-                ask.script,
-                self.engine.now_ms(),
-            )
-            .await
-        {
-            Ok(pending) => pending,
-            Err(error) => {
-                tracing::warn!(run_id = %ask.run_id, error = ?error, "a plan's approval request could not be made");
-                return PlanAnswer::Unavailable;
+        let now = self.engine.now_ms();
+        let pending = match &ask.suspend {
+            // A stored run and its plan's request are written together,
+            // all or none (ruling 4 on #218, N1 of the re-check of #368).
+            Some(suspend) => {
+                let pending = match self.engine.prepare_plan(
+                    ask.run_id,
+                    ask.items,
+                    ask.summary,
+                    ask.script,
+                    now,
+                    true,
+                ) {
+                    Ok(pending) => pending,
+                    Err(error) => {
+                        tracing::warn!(run_id = %ask.run_id, error = ?error, "a plan's approval request could not be made");
+                        return PlanAnswer::Unavailable;
+                    }
+                };
+                if let Err(error) = suspend.store_plan(&pending.row).await {
+                    return PlanAnswer::Failed(error);
+                }
+                pending
             }
+            None => match self
+                .engine
+                .request_plan(ask.run_id, ask.items, ask.summary, ask.script, now)
+                .await
+            {
+                Ok(pending) => pending,
+                Err(error) => {
+                    tracing::warn!(run_id = %ask.run_id, error = ?error, "a plan's approval request could not be made");
+                    return PlanAnswer::Unavailable;
+                }
+            },
         };
         let approval_id = pending.approval_id.clone();
-        let sent = self.send_out(&pending, ask.client, false, true);
-        let (end, here) = self.waited_here(&approval_id, None).await;
-        drop(sent);
+        let expires_at_ms = pending.row.expires_at_ms;
+        let (delivery, elicitation) = self.send_out(&pending, ask.client, false, true);
+        let short_wait = ask
+            .suspend
+            .as_ref()
+            .map(|suspend| Instant::now() + suspend.short_wait());
+        let (end, here) = self.waited_here(&approval_id, short_wait).await;
+        if matches!(end, WaitEnd::ShortWaitOver) {
+            // The callback keeps delivering the request while it is
+            // pending, after the call gives up its wait.
+            if let Some(delivery) = delivery {
+                delivery.detach();
+            }
+            drop(elicitation);
+            return PlanAnswer::Stored {
+                approval_id,
+                expires_at_ms,
+            };
+        }
+        drop((delivery, elicitation));
         match end {
             // A 2026-07-28 client's retry carried the answer to another
             // `serve`, which runs the script there once it claims the plan
@@ -644,6 +699,14 @@ impl Approver {
                 PlanAnswer::Elsewhere { approval_id }
             }
             WaitEnd::Decided(row) => {
+                // The stored run goes on here only if this wait claims it:
+                // a continuation on another `serve` may have claimed it
+                // first, and goes on there.
+                if let Some(suspend) = &ask.suspend
+                    && !suspend.claim(&approval_id).await
+                {
+                    return PlanAnswer::Elsewhere { approval_id };
+                }
                 // A decided plan whose row changed in the store answers
                 // nothing (N3 of the re-check of #288): journaled as
                 // `approval_invalid`, as a call's is, and no call is made.
@@ -668,8 +731,16 @@ impl Approver {
                     ApprovalState::Pending => PlanAnswer::Unavailable,
                 }
             }
-            // Expired here, and journaled with it.
-            WaitEnd::ExpiredHere => PlanAnswer::Expired { approval_id },
+            // Expired here, and journaled with it. A stored run is ended
+            // by whoever claims it.
+            WaitEnd::ExpiredHere => {
+                if let Some(suspend) = &ask.suspend
+                    && !suspend.claim(&approval_id).await
+                {
+                    return PlanAnswer::Elsewhere { approval_id };
+                }
+                PlanAnswer::Expired { approval_id }
+            }
             WaitEnd::Unavailable | WaitEnd::ShortWaitOver => PlanAnswer::Unavailable,
         }
     }

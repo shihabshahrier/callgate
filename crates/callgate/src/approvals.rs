@@ -661,6 +661,25 @@ impl Approvals {
         script: &str,
         now_ms: u64,
     ) -> Result<Pending, RequestError> {
+        let pending = self.prepare_plan(run_id, items, summary, script, now_ms, false)?;
+        self.insert(&pending).await?;
+        Ok(pending)
+    }
+
+    /// [`request_plan`](Self::request_plan)'s request, made and sealed but
+    /// not stored: a run stored while it waits for its plan is stored with
+    /// it, in one transaction (#397; N1 of the re-check of #368). Its text
+    /// then also says what to give the assistant, `resume_run <run_id>`,
+    /// when `resumable`, as a stored call's does (#341, criterion 9).
+    pub(crate) fn prepare_plan(
+        &self,
+        run_id: &str,
+        items: Vec<PlanItem>,
+        summary: PlanSummary,
+        script: &str,
+        now_ms: u64,
+        resumable: bool,
+    ) -> Result<Pending, RequestError> {
         let mut asked = Vec::with_capacity(items.len());
         let mut sites = Vec::with_capacity(items.len());
         for item in items {
@@ -676,9 +695,7 @@ impl Approvals {
             summary,
             script: script.to_owned(),
         };
-        let pending = self.prepare_with(run_id, Kind::Plan, asked, Some(plan), now_ms, false)?;
-        self.insert(&pending).await?;
-        Ok(pending)
+        self.prepare_with(run_id, Kind::Plan, asked, Some(plan), now_ms, resumable)
     }
 
     fn prepare_with(

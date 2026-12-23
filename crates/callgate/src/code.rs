@@ -310,6 +310,23 @@ impl Surface for CodeMode {
         // A call can wait for its client's answer to an approval (APP-005).
         match self.calls.approver() {
             Some(approver) => {
+                // A plan's `requestState` retry whose call is not the plan's
+                // script changes nothing (criterion 8b of #397): refused
+                // before its answer is taken.
+                if from.retry().is_some() {
+                    let arguments = request.arguments.clone().unwrap_or_default();
+                    let code = match MetaToolCall::parse(request.name.as_ref(), &arguments) {
+                        Ok(MetaToolCall::ExecuteCode { code }) => Some(code),
+                        _ => None,
+                    };
+                    if let Some(refused) = self
+                        .scripts
+                        .plan_retry_refused(&self.calls, code, from)
+                        .await
+                    {
+                        return Ok(refused.into());
+                    }
+                }
                 let mode = self.clone();
                 approver
                     .respond(from, Some(self), &*self.calls, move |from| async move {
@@ -330,6 +347,10 @@ impl Resume for CodeMode {
         self.scripts
             .next_open(&self.calls, run_id, approval_id)
             .await
+    }
+
+    async fn stores(&self, run_id: &str) -> bool {
+        self.scripts.stores(run_id).await
     }
 
     async fn claim(&self, run_id: &str, approval_id: &str) -> Option<Replay> {
