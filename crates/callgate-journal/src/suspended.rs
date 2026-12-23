@@ -168,6 +168,14 @@ const GIVE_BACK: &str = "UPDATE suspended SET taken = 0, claimer = NULL, lease_u
      WHERE run_id = ?1 AND taken = 1 AND claimer = ?2 AND lease_until_ms = ?3
        AND answer IS NULL";
 
+/// A script's claim ended at once by its claimer, by compare-and-set on
+/// it, while the row keeps no answer: the row stays taken, so the next
+/// claimer and the sweep read it as claimed before (finding 1 of the
+/// architect's read of #396 at `178378a6`).
+const END_LEASE: &str = "UPDATE suspended SET lease_until_ms = 0
+     WHERE run_id = ?1 AND taken = 1 AND claimer = ?2 AND lease_until_ms = ?3
+       AND answer IS NULL";
+
 /// Who claims a stored run, and until when (A2 of the review of #280).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Claim {
@@ -316,6 +324,17 @@ pub trait SuspendedStore: Send + Sync {
     /// to send ran out) gives its row back, so the next claimer need not
     /// wait out its lease (N4 of the architect's review of #396).
     async fn give_back(&self, run_id: &str, held: &Held) -> Result<bool, StoreError>;
+
+    /// Ends the claim `held` on run `run_id`'s row at once, by
+    /// compare-and-set, while that claim holds it and it keeps no answer:
+    /// the row stays taken, with a lease of 0, so it is claimed again at
+    /// once and read as claimed before. `true` when it was ended. A
+    /// script's claimer that did not start its run gives its row back this
+    /// way (L of the architect's review of #396 at `721a8899`): it may have
+    /// taken something once already (the plan, or the request's answer), so
+    /// the next claimer and the sweep must not read the row as never
+    /// claimed (finding 1 of the read at `178378a6`).
+    async fn end_lease(&self, run_id: &str, held: &Held) -> Result<bool, StoreError>;
 
     /// Keeps run `run_id`'s final answer, `sealed`, in its row: what every
     /// later `resume_run` of the run gets. Kept by compare-and-set on the
@@ -568,6 +587,16 @@ impl SuspendedStore for MemoryStore {
             Some(row) if holds(row, held) && row.answer.is_none() => {
                 row.taken = false;
                 row.claimer = None;
+                row.lease_until_ms = 0;
+                true
+            }
+            _ => false,
+        })
+    }
+
+    async fn end_lease(&self, run_id: &str, held: &Held) -> Result<bool, StoreError> {
+        Ok(match self.suspended_rows().get_mut(run_id) {
+            Some(row) if holds(row, held) && row.answer.is_none() => {
                 row.lease_until_ms = 0;
                 true
             }
@@ -1131,6 +1160,20 @@ impl SuspendedStore for SqliteStore {
             .rows_affected()
             == 1;
         Ok(given)
+    }
+
+    async fn end_lease(&self, run_id: &str, held: &Held) -> Result<bool, StoreError> {
+        let _turn = self.write_turn().await?;
+        let ended = sqlx::query(END_LEASE)
+            .bind(run_id)
+            .bind(&held.claimer)
+            .bind(int(held.lease_until_ms))
+            .execute(self.pool())
+            .await
+            .map_err(sql)?
+            .rows_affected()
+            == 1;
+        Ok(ended)
     }
 
     async fn not_running(&self, run_id: &str) -> Result<(), StoreError> {

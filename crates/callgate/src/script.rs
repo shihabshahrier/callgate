@@ -6996,6 +6996,14 @@ mod tests {
             self.0.give_back(run_id, held).await
         }
 
+        async fn end_lease(
+            &self,
+            run_id: &str,
+            held: &callgate_journal::Held,
+        ) -> Result<bool, callgate_journal::StoreError> {
+            self.0.end_lease(run_id, held).await
+        }
+
         async fn put_answer(
             &self,
             run_id: &str,

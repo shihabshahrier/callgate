@@ -921,6 +921,24 @@ impl Suspensions {
         }
     }
 
+    /// Ends the claim `held` on run `run_id`'s row at once, the row still
+    /// taken, while that claim holds it and it keeps no answer
+    /// ([`SuspendedStore::end_lease`]): a script's claimer with no worker by
+    /// its start-by instant, which may have taken its plan or its request's
+    /// answer already, so the next claimer and the sweep read the row as
+    /// claimed before (finding 1 of the architect's read of #396 at
+    /// `178378a6`). A row another claim took, or the store failing, is left
+    /// as it is: the lease then frees it. `true` when it was ended.
+    pub(crate) async fn end_lease(&self, run_id: &str, held: &Held) -> bool {
+        match self.store.end_lease(run_id, held).await {
+            Ok(ended) => ended,
+            Err(error) => {
+                tracing::warn!(run_id, error = %error, "a stored run's claim could not be ended");
+                false
+            }
+        }
+    }
+
     /// What `row` holds, if it opens for its run and user under the key.
     pub(crate) fn open(&self, row: &SuspendedRow) -> Result<Stored, String> {
         let bytes = self
@@ -2062,6 +2080,10 @@ impl SuspendedStore for FailingPut {
 
     async fn give_back(&self, run_id: &str, held: &Held) -> Result<bool, StoreError> {
         self.0.give_back(run_id, held).await
+    }
+
+    async fn end_lease(&self, run_id: &str, held: &Held) -> Result<bool, StoreError> {
+        self.0.end_lease(run_id, held).await
     }
 
     async fn put_answer(
