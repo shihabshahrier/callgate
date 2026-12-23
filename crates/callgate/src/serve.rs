@@ -606,8 +606,10 @@ pub(crate) async fn open(
     // grant outlives a restart and applies on every replica.
     let grants: Arc<dyn callgate_journal::GrantStore> = store.clone();
     // The rows no grant needs any more (R6 of the re-check of #289):
-    // expired, revoked, or not readable, from this or an earlier `serve`.
-    // JRN-007's retention will sweep them too.
+    // expired or not readable, from this or an earlier `serve`. A revoked
+    // row stays, granting nothing, until its own expiry, so its id is never
+    // made again (F1 of the review at `ad454994`). JRN-007's retention will
+    // sweep them too.
     match grants
         .sweep_grants(callgate_proto::clock::now_ms(clock.as_ref()))
         .await

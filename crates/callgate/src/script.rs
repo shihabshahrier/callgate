@@ -2721,6 +2721,10 @@ fn panic_once_if_asked() {}
 ///   stored and a wait of this process registered for the request is
 ///   marked as answered here, before the retry goes on (item 6 of the
 ///   tester's list for #431).
+/// - `plan_grants_made`: a stored plan taken up (`continue_plan`), once it
+///   has claimed the plan and made the grants its approval carries, before
+///   the script runs, so a test can stop the claimer there (F1 of the
+///   review of #289 at `ad454994`).
 #[cfg(feature = "test-hooks")]
 pub(crate) async fn hold_if_asked(stage: &str) {
     let Ok(named) = std::env::var("CALLGATE_TEST_STORE") else {

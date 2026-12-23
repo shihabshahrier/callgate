@@ -336,9 +336,12 @@ pub trait GrantStore: Send + Sync {
         now_ms: u64,
         sealing: Option<Sealing<'_>>,
     ) -> Result<Option<Revoked>, StoreError>;
-    /// Removes each run grant of run `run_id` when the run ends (F7 of the
-    /// review of #289): it covers that run alone, so it covers nothing
-    /// after. The ids of the grants it removed.
+    /// Removes each live run grant of run `run_id` when the run ends (F7 of
+    /// the review of #289): it covers that run alone, so it covers nothing
+    /// after. A revoked one stays, granting nothing, until its own expiry,
+    /// so a later claim of the run never makes its id again; the sweep
+    /// removes it then (S4 of the read of #289 at `74205124`). The ids of
+    /// the grants it removed.
     async fn end_run_grants(&self, run_id: &str) -> Result<Vec<String>, StoreError>;
     /// Removes every grant that has expired at `now_ms` by its columns or
     /// by its row, or whose row is not readable (R6 of the re-check of
@@ -423,7 +426,7 @@ impl GrantStore for MemoryStore {
         let ended: Vec<String> = grants
             .0
             .values()
-            .filter(|grant| run_grant_of(grant, run_id))
+            .filter(|grant| run_grant_of(grant, run_id) && grant.revoked_ms.is_none())
             .map(|grant| grant.grant_id.clone())
             .collect();
         for id in &ended {
@@ -594,8 +597,11 @@ impl GrantStore for SqliteStore {
             .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(crate::store::sql)?;
+        // A revoked row stays until its expiry, revoked in its index or in
+        // its row (S4 of the read of #289 at `74205124`).
         let rows = sqlx::query(
-            "SELECT grant_id, tool, run_id, data FROM grants WHERE run_id = ?1 ORDER BY grant_id",
+            "SELECT grant_id, tool, run_id, data FROM grants \
+             WHERE run_id = ?1 AND revoked_ms IS NULL ORDER BY grant_id",
         )
         .bind(run_id)
         .fetch_all(&mut *tx)
@@ -612,6 +618,7 @@ impl GrantStore for SqliteStore {
             let id = row.get::<String, _>("grant_id");
             if !columns_match(&grant, &id, &row.get::<String, _>("tool"), run_id)
                 || !run_grant_of(&grant, run_id)
+                || grant.revoked_ms.is_some()
             {
                 continue;
             }
