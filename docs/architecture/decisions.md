@@ -161,6 +161,25 @@ Each decision records the context, the choice, the alternatives considered, and 
 - **Cost:** one framed round trip over a pipe per check (p50 about 65 µs, p99 about 200 µs for a typical schema, measured warm), and the schema is compiled once per worker. Every mode needs the worker binary: `serve` refuses to start without one, and `doctor` checks it.
 - **Not chosen:** a deadline on a thread (the thread and its memory go on); a bound on `$ref` counts or depth (blind bounds that stop the bad shapes stop real recursive schemas too); inlining references ourselves (a second reading of what the library reads, ruled out on #334); a JSON Schema evaluator of our own with a step count.
 
+## ADR-020: three more licenses for Monty 1.7 and its type checker
+
+**Status:** Accepted (O21, the owner, 2026-12-24, on #1; #228)
+
+- **Context:** callgate is Apache-2.0 (ADR-010), and `deny.toml` allows only permissive licenses the owner approved. Monty 1.7 and its type checker (EXE-005, #228; ADR-005, ADR-013) bring in three more, and none can be dropped by a feature flag.
+- **Decision:** allow all three, each only where it is needed, with a `NOTICE` file at the repository root:
+  - **Python-2.0.1** (the PSF License Agreement, permissive), everywhere. `monty` 1.7 is `MIT AND Python-2.0.1`: it embeds three CPython standard modules (`colorsys`, `keyword`, `stat`) as Python source. It ships in `callgate-worker` only.
+  - **BSD-2-Clause** (permissive), everywhere. `zstd-sys`, through the type checker, at build time only, so nothing callgate ships contains it.
+  - **MPL-2.0** (file-level copyleft), for the crate `colored` only, which the type checker binary links through `ty_site_packages`. It is a `[[licenses.exceptions]]` entry in `deny.toml`, not an `allow`, so any other MPL-2.0 crate still fails `cargo deny check`.
+- **What each license asks of us:**
+  - **Python-2.0.1:** the PSF License Agreement and PSF's copyright line ("Copyright (c) 2001 Python Software Foundation; All Rights Reserved") stay with every copy, in source or binary form (clause 2), and a derivative work includes a brief summary of the changes made to Python (clause 3). `NOTICE` gives the copyright line, the three modules and what Monty changed in two of them, and the source. `licenses/Python-2.0.1.txt` is the agreement, as Monty ships it. The agreement grants no right to PSF's trademarks or name.
+  - **BSD-2-Clause:** source copies keep the copyright notice, the two conditions and the disclaimer, and binary copies reproduce them in their documentation. Nothing callgate ships contains `zstd-sys`, so nothing is asked of our artifacts. A shipped binary that links it would need a `NOTICE` entry first.
+  - **MPL-2.0:** whoever distributes `colored` in executable form must say how to get its Source Code Form, and modified MPL-2.0 files stay under the MPL-2.0. The rest of the binary keeps its own license, because the copyleft is per file. callgate uses `colored` unmodified. Its `NOTICE` entry names its version and where its source is, and `licenses/MPL-2.0.txt` is the license text. Both come with the type checker (#251), which brings `colored` into `Cargo.lock`.
+- **How it stays true:**
+  - `cargo deny check` fails on any license beyond these.
+  - `exe_005_notice_names_each_crate_at_its_locked_version` (`xtask`) fails when `NOTICE` names a crate at another version than `Cargo.lock`, or leaves out `monty` or `colored` when the lock has them.
+  - `cargo xtask package --check` fails on a crate package, the wheel or the sdist without `NOTICE`. It also fails on one without `LICENSE` once the repository root has that file (O1). Phase 3's archives and images take the same check when they are built.
+- **Not allowed without the owner:** a fourth license, or MPL-2.0 for another crate. Either is a new owner item, not an entry in `deny.toml`.
+
 ## Crate stack (2026-11-01)
 
 | Purpose | Crate | Version | License |
