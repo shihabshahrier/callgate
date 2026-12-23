@@ -2049,6 +2049,90 @@ mod tests {
         assert!(matches!(outcome, RunOutcome::Done { .. }), "{outcome:?}");
     }
 
+    /// L of the architect's review of #396 at `721a8899`: a run that gives
+    /// up waiting for a worker while the pool is starting one for it leaves
+    /// the pool able to start workers. `run_started_by` drops its checkout
+    /// when `give_up` ends; dropped inside `start_worker`, the start it
+    /// counted in `starting` must not stay counted, or `live()` stays one
+    /// over and a pool of one never starts a worker again.
+    #[tokio::test]
+    async fn app_006_a_give_up_during_a_worker_start_keeps_the_pools_slot() {
+        let (pool, _root) = pool(1).await;
+        let host = Host::default();
+        // The one worker goes, so the next checkout starts one. Dropped on
+        // a thread with no runtime, it starts no replacement in the
+        // background: the checkout below starts the worker itself.
+        let mut pooled = pool.checkout().await.expect("checkout");
+        pooled.discard(Kill::Crash);
+        std::thread::spawn(move || drop(pooled))
+            .join()
+            .expect("the worker dropped");
+        let metrics = pool.metrics();
+        assert_eq!(
+            (metrics.idle, metrics.busy, metrics.starting),
+            (0, 0, 0),
+            "{metrics:?}"
+        );
+        let request = RunRequest::new("run-given-up", Language::Python, "x = 1\nx");
+        let outcome = pool
+            .run_started_by(request, &host, tokio::time::sleep(Duration::from_millis(1)))
+            .await
+            .expect("no error");
+        assert!(
+            outcome.is_none(),
+            "the worker started within 1 ms, so the give-up did not land in its start"
+        );
+        let metrics = pool.metrics();
+        assert_eq!(
+            metrics.starting, 0,
+            "a start the give-up dropped is still counted: {metrics:?}"
+        );
+        let request = RunRequest::new("run-after", Language::Python, "x = 1\nx");
+        let ran = tokio::time::timeout(Duration::from_secs(30), pool.run(request, &host)).await;
+        let outcome = ran
+            .unwrap_or_else(|_| panic!("no worker in 30 s after a give-up: {:?}", pool.metrics()))
+            .expect("ran");
+        assert!(matches!(outcome, RunOutcome::Done { .. }), "{outcome:?}");
+    }
+
+    /// Finding 3 of the architect's read of #396 at `178378a6` (8009769789):
+    /// once `give_up` has ended, `run_started_by` takes no worker, even a
+    /// free one. A pool of one with its worker idle and a `give_up` already
+    /// ended: the run does not start, and the worker stays idle and unused.
+    /// It holds at `178378a6` by reading (the `select!` is biased to
+    /// `give_up`); the test keeps it.
+    #[tokio::test]
+    async fn app_006_a_free_worker_past_give_up_is_not_taken() {
+        let (pool, _root) = pool(1).await;
+        let host = Host::default();
+        let before = pool.metrics();
+        assert_eq!(
+            (before.idle, before.busy, before.starting),
+            (1, 0, 0),
+            "{before:?}"
+        );
+        let request = RunRequest::new("run-past", Language::Python, "print('ran')");
+        let outcome = pool
+            .run_started_by(request, &host, std::future::ready(()))
+            .await
+            .expect("no error");
+        assert!(
+            outcome.is_none(),
+            "a run started past its give-up: {outcome:?}"
+        );
+        let after = pool.metrics();
+        assert_eq!(
+            (after.idle, after.busy, after.starting),
+            (1, 0, 0),
+            "{after:?}"
+        );
+        assert_eq!(after.started, before.started, "{after:?}");
+        assert!(
+            host.output.lock().expect("output").is_empty(),
+            "the script ran"
+        );
+    }
+
     #[tokio::test]
     async fn exe_002_workers_are_recycled_after_max_runs() {
         let (pool, _root) = pool(1).await;
