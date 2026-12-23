@@ -1527,7 +1527,7 @@ fn doctor_wal(
 
 /// The fixes `doctor` names for each cause (#417's `note_wal`), in part.
 const PAST_B_NOW: &str = "the WAL is past its bound of 64.0 MiB now";
-const READER_HELD: &str = "a reader held the WAL past its bound";
+const READER_HELD: &str = "readers kept the WAL's checkpoints from copying it past its bound";
 const WRITERS_CHECKPOINTED: &str = "the writers checkpointed the WAL past its bound";
 const READER_FIX: &str = "end the reader that holds the journal open";
 const PAST_B_FIX: &str = "end what holds the journal open past its bound";
