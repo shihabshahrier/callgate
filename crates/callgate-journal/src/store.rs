@@ -163,6 +163,9 @@ pub struct StoreError {
     /// A row was read and does not decode, as opposed to a store that
     /// could not be read (N2 of the re-check of #368).
     undecodable: bool,
+    /// Refused because an entry's index is stored already
+    /// ([`index_taken`](Self::index_taken)).
+    index_taken: bool,
 }
 
 /// Why the store at `path` may not be opened (#299, as ruled): one of its
@@ -243,6 +246,7 @@ impl StoreError {
         Self {
             message: message.into(),
             undecodable: false,
+            index_taken: false,
         }
     }
 
@@ -251,6 +255,7 @@ impl StoreError {
         Self {
             message: message.into(),
             undecodable: true,
+            index_taken: false,
         }
     }
 
@@ -259,6 +264,48 @@ impl StoreError {
     pub fn is_undecodable(&self) -> bool {
         self.undecodable
     }
+
+    /// An append refused, all of it, because one of its entries has an
+    /// index its run holds already: another writer, such as another
+    /// process sharing the store, appended to the run after this one read
+    /// the run's head (#393). Reading the head again resolves it. Only a
+    /// journal entry's index is such a conflict: a result stored twice is a
+    /// plain error.
+    pub fn index_taken(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            undecodable: false,
+            index_taken: true,
+        }
+    }
+
+    /// Whether the store refused an append because an entry's index was
+    /// taken ([`index_taken`](Self::index_taken)).
+    pub fn is_index_taken(&self) -> bool {
+        self.index_taken
+    }
+}
+
+/// The first of `entries` whose index its run holds already in `runs`, or
+/// that comes twice in `entries`.
+fn taken_index<'e>(runs: &HashMap<String, Vec<Entry>>, entries: &'e [Entry]) -> Option<&'e Entry> {
+    entries.iter().enumerate().find_map(|(at, entry)| {
+        let stored = runs
+            .get(&entry.run_id)
+            .is_some_and(|run| run.iter().any(|e| e.index == entry.index));
+        let twice = entries[..at]
+            .iter()
+            .any(|e| e.run_id == entry.run_id && e.index == entry.index);
+        (stored || twice).then_some(entry)
+    })
+}
+
+/// [`StoreError::index_taken`] for `entry`.
+fn index_taken(entry: &Entry) -> StoreError {
+    StoreError::index_taken(format!(
+        "entry {} of run {} is stored already",
+        entry.index, entry.run_id
+    ))
 }
 
 impl fmt::Display for StoreError {
@@ -361,6 +408,10 @@ impl MemoryStore {
 impl Store for MemoryStore {
     async fn append(&self, entries: &[Entry]) -> Result<(), StoreError> {
         let mut runs = self.runs.lock().unwrap_or_else(|p| p.into_inner());
+        // All or none, as SQLite's primary key makes it (#393).
+        if let Some(entry) = taken_index(&runs, entries) {
+            return Err(index_taken(entry));
+        }
         for entry in entries {
             runs.entry(entry.run_id.clone())
                 .or_default()
@@ -379,23 +430,32 @@ impl Store for MemoryStore {
         entries: &[Entry],
         results: &[SealedResult],
     ) -> Result<(), StoreError> {
-        {
-            let mut stored = self.results.lock().unwrap_or_else(|p| p.into_inner());
-            // All or none, as SQLite's primary key makes it.
-            if let Some(taken) = results
-                .iter()
-                .find(|row| stored.contains_key(&(row.run_id.clone(), row.sequence)))
-            {
-                return Err(StoreError::new(format!(
-                    "a result of call #{} of run {} is stored already",
-                    taken.sequence, taken.run_id
-                )));
-            }
-            for row in results {
-                stored.insert((row.run_id.clone(), row.sequence), row.sealed.clone());
-            }
+        // All or none, as SQLite's transaction makes it: the entries'
+        // indexes (#393) and the results are checked before anything is
+        // stored, under both locks.
+        let mut runs = self.runs.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(entry) = taken_index(&runs, entries) {
+            return Err(index_taken(entry));
         }
-        self.append(entries).await
+        let mut stored = self.results.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(taken) = results
+            .iter()
+            .find(|row| stored.contains_key(&(row.run_id.clone(), row.sequence)))
+        {
+            return Err(StoreError::new(format!(
+                "a result of call #{} of run {} is stored already",
+                taken.sequence, taken.run_id
+            )));
+        }
+        for row in results {
+            stored.insert((row.run_id.clone(), row.sequence), row.sealed.clone());
+        }
+        for entry in entries {
+            runs.entry(entry.run_id.clone())
+                .or_default()
+                .push(entry.clone());
+        }
+        Ok(())
     }
 
     async fn sealed_result(
@@ -720,11 +780,12 @@ pub struct RunRow {
 /// Which runs [`JournalReader::runs`] returns, newest first. A run's status
 /// is its end's `state` (`done` is `ok`, `denied` is `denied`, any other is
 /// `error`). One with no end is `waiting` while its last `run_state` is
-/// `awaiting_call_approval` or `suspended` (APP-006): it is stored, and a
-/// resume continues it. It is `waiting` too while its last `run_state` is
-/// `awaiting_plan_approval` (APP-001), until its plan's request expires and
-/// [`GRACE_MS`] passes, and `abandoned` after: the request no longer waits,
-/// and no process ended the run. Otherwise it is `running` until its start's
+/// `awaiting_call_approval` or `suspended` (APP-006), or
+/// `awaiting_plan_approval` with a stored row (#397): it is stored, and a
+/// resume continues it. A plan's wait with no stored row (APP-001) is
+/// `waiting` until its plan's request expires and [`GRACE_MS`] passes, and
+/// `abandoned` after: the request no longer waits, and no process ended
+/// the run. Otherwise it is `running` until its start's
 /// `wall_ms` ([`DEFAULT_WALL_MS`] if it recorded none) and [`GRACE_MS`]
 /// have passed at `now_ms`, counted from its start or its last change of
 /// state (a resume), whichever is later, then `abandoned`, which is never
@@ -814,22 +875,29 @@ macro_rules! runs_query {
         END
         -- A stored run whose request was refused ends when `serve` next
         -- sees it; until then it is shown as it will end, derived from the
-        -- request in the same file (Q6 on #280).
-        WHEN run_state IN ('awaiting_call_approval', 'suspended')
+        -- request in the same file (Q6 on #280). A run stored while it
+        -- waits for its plan is one (#397): it has a stored row.
+        WHEN (run_state IN ('awaiting_call_approval', 'suspended')
+              OR (run_state = 'awaiting_plan_approval' AND request_state IS NOT NULL))
             AND request_state = 'denied' THEN 'denied'
-        WHEN run_state IN ('awaiting_call_approval', 'suspended')
+        WHEN (run_state IN ('awaiting_call_approval', 'suspended')
+              OR (run_state = 'awaiting_plan_approval' AND request_state IS NOT NULL))
             AND (request_state = 'expired'
                  OR (request_state = 'pending' AND ?1 >= request_expires)) THEN 'expired'
-        WHEN run_state IN ('awaiting_call_approval', 'suspended') THEN 'waiting'
-        -- A plan's request waits live, until it expires (APP-001).
+        WHEN run_state IN ('awaiting_call_approval', 'suspended')
+            OR (run_state = 'awaiting_plan_approval' AND request_state IS NOT NULL) THEN 'waiting'
+        -- A plan's request that waits live, with no stored run, until it
+        -- expires (APP-001).
         WHEN run_state = 'awaiting_plan_approval'
             AND ?1 <= COALESCE(plan_expires, state_ms, started_ms) + ?3 THEN 'waiting'
         WHEN run_state = 'awaiting_plan_approval' THEN 'abandoned'
         -- A stored run claimed to go on (its answer came, or a resume),
         -- past the claim's lease: the claimer stopped mid-way, and
-        -- `resume_run` continues it (A2 of the review of #280). 30000 is
-        -- `LEASE_GRACE_MS`.
-        WHEN run_state = 'running' AND stored AND started_ms IS NOT NULL
+        -- `resume_run` continues it (A2 of the review of #280). A run
+        -- stored while it waited for its plan has a stored row (#397).
+        -- 30000 is `LEASE_GRACE_MS`.
+        WHEN run_state = 'running' AND (stored OR request_state IS NOT NULL)
+            AND started_ms IS NOT NULL
             AND ?1 > COALESCE(state_ms, started_ms) + COALESCE(wall_ms, ?2) + 30000
             THEN 'interrupted'
         WHEN started_ms IS NOT NULL
@@ -1392,7 +1460,12 @@ impl Store for SqliteStore {
             .bind(&entry.hash)
             .execute(&mut *transaction)
             .await
-            .map_err(sql)?;
+            .map_err(|error| match &error {
+                // The run's `(run_id, idx)` key: another writer stored this
+                // index first (#393). The transaction rolls back whole.
+                sqlx::Error::Database(db) if db.is_unique_violation() => index_taken(entry),
+                _ => sql(error),
+            })?;
         }
         transaction.commit().await.map_err(sql)
     }
@@ -1435,6 +1508,68 @@ impl Store for SqliteStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Entry `index` of run `run_id`: what it holds does not matter here.
+    fn entry_at(run_id: &str, index: u64) -> Entry {
+        Entry {
+            run_id: run_id.to_owned(),
+            index,
+            kind: EntryKind::RunState,
+            data: serde_json::json!({"index": index}),
+            prev_hash: None,
+            hash: format!("hash-{index}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn jrn_001_an_append_with_a_taken_index_is_refused_whole_as_index_taken() {
+        // #393: both stores refuse, all or none, an append holding an entry
+        // whose index its run holds already, or that comes twice in it, as
+        // `index_taken`. A result stored twice stays a plain error.
+        let dir = tempfile::tempdir().expect("dir");
+        let sqlite = SqliteStore::open(&dir.path().join("journal.db"))
+            .await
+            .expect("store");
+        let memory = MemoryStore::new();
+        let stores: [(&str, &dyn Store); 2] = [("memory", &memory), ("sqlite", &sqlite)];
+        for (name, store) in stores {
+            store.append(&[entry_at("run-1", 0)]).await.expect(name);
+            let error = store
+                .append(&[entry_at("run-1", 1), entry_at("run-1", 0)])
+                .await
+                .expect_err(name);
+            assert!(error.is_index_taken(), "{name}: {error}");
+            let stored = store.entries("run-1").await.expect(name);
+            assert_eq!(stored.len(), 1, "{name}: none of the append is stored");
+
+            let error = store
+                .append(&[entry_at("run-2", 0), entry_at("run-2", 0)])
+                .await
+                .expect_err(name);
+            assert!(error.is_index_taken(), "{name}: {error}");
+            assert!(
+                store.entries("run-2").await.expect(name).is_empty(),
+                "{name}"
+            );
+
+            let row = SealedResult {
+                run_id: "run-1".to_owned(),
+                sequence: 1,
+                sealed: vec![1, 2, 3],
+            };
+            store
+                .append_with_results(&[entry_at("run-1", 1)], std::slice::from_ref(&row))
+                .await
+                .expect(name);
+            let error = store
+                .append_with_results(&[entry_at("run-1", 2)], &[row])
+                .await
+                .expect_err(name);
+            assert!(!error.is_index_taken(), "{name}: {error}");
+            let stored = store.entries("run-1").await.expect(name);
+            assert_eq!(stored.len(), 2, "{name}: none of the append is stored");
+        }
+    }
 
     /// #299, as ruled: a store whose files are wider than 600 is refused
     /// by every opener, the read-only reader too, naming the fix, and never

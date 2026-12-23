@@ -114,7 +114,9 @@ impl Surface for Passthrough {
             Some(approver) => {
                 let direct = self.clone();
                 approver
-                    .respond(from, None, &*self.calls, move |from| async move {
+                    // No call here is a script: a plan's `requestState`
+                    // on it is refused (criterion 8b of #397).
+                    .respond(from, None, None, &*self.calls, move |from| async move {
                         let answer = direct.answer(request, &from).await;
                         Ok(direct.calls.secrets().result(answer))
                     })

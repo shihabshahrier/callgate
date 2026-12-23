@@ -117,7 +117,8 @@ Runs the MCP front end (EXP-001, [interface.md](../architecture/interface.md#mcp
   - its `env` table, with `secret:` references resolved. These win over the variables above.
 
   Nothing else, so no server sees another's secrets or callgate's own. Script workers get an empty environment.
-- **Scripts** (`execute_code` in code mode) run in `callgate-worker`, found next to the `callgate` executable (every package installs the two together), or at the path in `CALLGATE_WORKER`. The workers start with `serve`, in the background, one per CPU, so the first script finds them ready. If they cannot start, the reason is logged once at `warn`, `execute_code` answers `executor_unavailable`, and a start is tried again at most once per backoff (1 s, doubling to 60 s).
+- **Tool schemas** are compiled and checked in `callgate-schema-worker` (#347, ADR-019), found next to the `callgate` executable, or at the path in `CALLGATE_SCHEMA_WORKER`. Every mode needs it: `serve` does not start without one, naming it and the fix (`cargo install callgate-schema` at `serve`'s version, for a crates.io install), and `doctor`'s `sandbox` check starts one.
+- **Scripts** (`execute_code` in code mode) run in `callgate-worker`, found next to the `callgate` executable (every package installs the workers with it), or at the path in `CALLGATE_WORKER`. The workers start with `serve`, in the background, one per CPU, so the first script finds them ready. If they cannot start, the reason is logged once at `warn`, `execute_code` answers `executor_unavailable`, and a start is tried again at most once per backoff (1 s, doubling to 60 s).
 - **Stopping.** At shutdown each stdio server's input is closed. A server that has not exited 2 s later gets SIGTERM, and SIGKILL 2 s after that. Each one runs in a process group of its own (#138), and the signals go to the whole group, so its children (a wrapper's `npx` or `uvx`) end with it. A terminal's Ctrl-C reaches `serve` only, which then stops the servers this way. SIGINT and SIGTERM are `serve`'s normal shutdown: with `--stdio`, calls already in flight get their answers if they finish within 2 s (when the client closes stdin instead, they get up to 5 s); then it stops the servers, flushes the journal and exits `0` once every server's group has ended. A call that does not finish in time is not answered, and the journal records it as failed (`server_unavailable`). What a server wrote on its stderr before it ended is logged before `serve` exits (at most 2 s more for a process that left the server's group and keeps the pipe open). On Windows only the server's own process is ended; ending its children (a job object) is left to the Phase 3 platform work. A `serve` that is killed (SIGKILL) cannot stop its servers: each sees its input close.
 - **Exit status:** `0` when the client closed stdin, or on SIGINT or SIGTERM once the servers have stopped; `1` when the config is not valid, or the server could not start or failed; `2` for a usage error.
 
@@ -215,6 +216,7 @@ Without `--json`: the run, its script (redacted), each call in order with its ar
 - `run.script` is the script as journaled, redacted (#131), or `null` for a direct or passthrough call.
 - A call has `args_mac` instead of `args_hash` when its arguments were redacted (`redacted: true`), and its result `result_mac` instead of `result_hash` when the result held a secret.
 - A run whose only call was refused before the gate (status `error`) also has `"reason": "rejected"` and `"code"`, the refusal's code, such as `unknown_tool` (decision on #131). No other run has these two fields.
+- A run that a limit stopped (EXE-003; status `error`) also has `limit`, the limit's name as `run_finished` recorded it: `wall_time`, `cpu_time`, `memory`, `tool_calls` (`[limits] calls_per_run`), `output` (past the 16 MiB hard cap), `recursion`, `message_size` or `suspensions`. The text view shows the same name on its status line, as `status: error (limit: tool_calls)`. A run no limit stopped has no `limit` (#409). `serve` writes only these names; a value read from a journal file is escaped, as every other field is.
 - `decision` is `null` for a call refused before the gate, whose `result` is then `{"status": "rejected", …, "error_code": "<code>"}`.
 - `result` is `null` for a call with no result: one the gate denied, or one still in flight. An abandoned call's result has `status: abandoned` and no size or hash (data.md, "Journal").
 - `error_code` is the model-facing code of a call that did not succeed (errors.md), such as `tool_error` or `timeout`.
@@ -306,9 +308,18 @@ Denies the pending request `ID`, and prints the id. For a call's request, the ca
 
 ### `callgate approvals watch [--config <FILE>] [--json]`
 
-Shows each new request as APP-003 renders it, every character the fail-safe rule does not show raw escaped (`\u{1b}`), and asks: approve, deny, grant for this run with the offered constraints, or skip. Until grants take effect (APP-004), a grant is accepted and approves only the call it answers. It reads its answers from stdin and stops when stdin ends.
+Shows each new request as APP-003 renders it, every character the fail-safe rule does not show raw escaped (`\u{1b}`), and asks: approve, deny, grant for this run with the offered constraints, or skip. Until grants take effect (APP-004), a grant is accepted and approves only the call it answers. It reads its answers from stdin. When stdin ends it watches on: at the next request it shows, it finds no answer, exits `0` and leaves that request pending. Ctrl-C ends it as it ends any program in a terminal.
 
 With `--json`, each new request is one line on stdout, the local callback's request body (interface.md, "Approval callback"). Answers are read from stdin, one per line, in the callback's answer form, and parsed exactly as the callback's are: at most 64 KiB, strictly, and held to the request. A line that is refused is written to stderr as `{"code", "message"}`, the request stays pending, and `watch` reads on.
+
+How `watch --json` ends (#412):
+
+- **The end of its input** ends it with `0`: a program that drives it ends it by closing its stdin. It first answers every line it has read, in order, the last one too when it has no newline. Each answer is applied whole before the exit, so once `watch` has exited the store holds it and `approvals list` no longer shows its request. It decides nothing after the end. Once it has read the end of its input it prints no request, since nothing could answer one; until then, a request it has found may still be printed, and a request printed and not answered stays pending. So a program that needs to know that nothing more will be printed waits for `watch` to exit.
+- **A stdin that is already at its end** ends it at once, with `0`: with no stdin, under a service manager, `nohup`, cron or `docker run` without `-i` (stdin is `/dev/null`), it stops at its start. The requests pending at that moment may be printed first, and they stay pending. To use it only as a feed of requests, answered through `approve`, `deny` or the callback, keep its stdin open and write nothing to it.
+- **Input that cannot be read** ends it with `1` and `io_error`, so a program can tell that from the end of its input. A line the failure cut short is not answered.
+- **Ctrl-C and SIGTERM** end it at once, stdin open or not, with `130` (`143` on SIGTERM): 128 and the signal's number, as a shell reports a process the signal ended, and as `tools` and `doctor` exit. An answer being applied when the signal comes is finished first, whole; a line not yet read is not answered, and the signal decides no request. It writes the shared `interrupted` error: on stderr, and as the `--json` document on stdout. On Windows, Ctrl-C ends it the same way, with `130`; Windows has no SIGTERM, and Ctrl-Break or closing the console ends it as Windows ends any console program.
+
+On both failing ends, `io_error` and `interrupted`, the error document `{"error": {"code", "message"}}` is the last line on stdout, after the requests: a program reading stdout tells it from a request by its one top-level key, `error`, which no request has.
 
 ### Failures
 
@@ -318,7 +329,8 @@ With `--json`, each new request is one line on stdout, the local callback's requ
 | `approval_decided` | 1 | `approve`, `deny`: the request is decided already, or expired; the message says how, and through which channel |
 | `invalid_answer` | 1 | The answer is refused: it does not name the request, or the request was changed in the store |
 | `config_invalid` | 1 | The discovered config is not valid |
-| `io_error` | 1 | The store or the approval key cannot be read |
+| `io_error` | 1 | The store or the approval key cannot be read, or `watch --json`'s stdin |
+| `interrupted` | 130, 143 | `watch --json`: Ctrl-C (130) or SIGTERM (143) stopped it |
 
 A malformed `ID` (anything but letters, digits and `_`) is a usage error, exit 2.
 
