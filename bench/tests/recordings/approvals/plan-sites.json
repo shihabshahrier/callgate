@@ -1,6 +1,6 @@
 {
- "expires_at": "2026-12-22T20:10:32.008Z",
- "id": "apr_1DW6VSCXV4XNKJZWE0PJVB8MV5",
+ "expires_at": "2026-12-23T11:41:55.928Z",
+ "id": "apr_37D9S8W1R5SW59DD5AWWCBBFZS",
  "items": [
   {
    "arguments": {},
@@ -35,6 +35,11 @@
   {
    "args_hash": "68e242223d5f5fd6dbc28e640e1965e19b70fda4969700d1235b2f4a4b7835bf",
    "arguments": {
+    "amount": 10,
+    "recipient": "US12",
+    "subject": "rent"
+   },
+   "arguments_json": {
     "amount": 10,
     "recipient": "US12",
     "subject": "rent"
@@ -112,9 +117,9 @@
   }
  ],
  "kind": "plan",
- "run_id": "run_01MAFNZ630Q6WJJSQNNTCRA7YS",
+ "run_id": "run_01MAHB8M7GQM9DN771WATPAM7J",
  "sites_shown": 3,
  "sites_total": 3,
- "text": "Plan approval needed · 3 tool call sites before the script runs · run run_01MAFNZ630Q6WJJSQNNTCRA7YS · user local · expires in 1 min\n  1  line 1 · once · allow · decided when it runs · bank.get_balance  (no arguments)\n  2  bank.send_money  amount=10 recipient=\"US12\" subject=\"rent\"\n     labels: destructive, egress, private, public, untrusted, write · rule: money\n     reason: Money moves only with a person.\n     why: the script may read private content (bank.get_balance) and untrusted content (bank.get_balance)\n     line 2 · once · ask\n     arguments: sha256 68e242223d5f5fd6dbc28e640e1965e19b70fda4969700d1235b2f4a4b7835bf\n  3  line 3 · once · ask · decided when it runs · bank.send_money  amount=5 recipient=dynamic(\"str(balance)\") subject=\"rest\"\n  [approve] [deny]\n",
+ "text": "Plan approval needed · 3 tool call sites before the script runs · run run_01MAHB8M7GQM9DN771WATPAM7J · user local · expires in 1 min\n  1  line 1 · once · allow · decided when it runs · bank.get_balance  (no arguments)\n  2  bank.send_money  amount=10 recipient=\"US12\" subject=\"rent\"\n     labels: destructive, egress, private, public, untrusted, write · rule: money\n     reason: Money moves only with a person.\n     why: the script may read private content (bank.get_balance) and untrusted content (bank.get_balance)\n     line 2 · once · ask\n     arguments: sha256 68e242223d5f5fd6dbc28e640e1965e19b70fda4969700d1235b2f4a4b7835bf\n  3  line 3 · once · ask · decided when it runs · bank.send_money  amount=5 recipient=dynamic(\"str(balance)\") subject=\"rest\"\n  then tell the assistant: resume_run run_01MAHB8M7GQM9DN771WATPAM7J\n  [approve] [deny]\n",
  "unresolved": 0
 }

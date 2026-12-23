@@ -1,0 +1,62 @@
+{
+ "expires_at": "2026-12-23T11:42:03.482Z",
+ "id": "apr_2ZGH2VE3A4XGV6C5JFHZ9TXSCZ",
+ "items": [
+  {
+   "args_hash": "7e7a9bf3be7467c8d8e0e4f458be1fc86e654946b971f635616c2bca0f8f0a86",
+   "arguments": {
+    "cc": "[]",
+    "meta": "{\"thread\":{\"id\":7,\"tags\":[\"x\"]}}",
+    "recipients": "[\"a@x.org\",\"b@x.org\"]"
+   },
+   "arguments_json": {
+    "cc": [],
+    "meta": {
+     "thread": {
+      "id": 7,
+      "tags": [
+       "x"
+      ]
+     }
+    },
+    "recipients": [
+     "a@x.org",
+     "b@x.org"
+    ]
+   },
+   "bound": true,
+   "context": "once",
+   "depends": false,
+   "dynamic": [],
+   "item": 1,
+   "labels": [
+    "destructive",
+    "egress",
+    "private",
+    "public",
+    "untrusted",
+    "write"
+   ],
+   "literal": true,
+   "offer": {},
+   "reason": "Mail goes out only with a person.",
+   "rule": "mail",
+   "rules": [
+    "mail"
+   ],
+   "site": {
+    "column": 1,
+    "line": 1
+   },
+   "tool": "bank.send_email",
+   "verdict": "ask",
+   "why": "the script may read private content (bank.send_email) and untrusted content (bank.send_email)"
+  }
+ ],
+ "kind": "plan",
+ "run_id": "run_01MAHB8VKMSEAPXKP3JKVXDHHS",
+ "sites_shown": 1,
+ "sites_total": 1,
+ "text": "Plan approval needed · 1 tool call site before the script runs · run run_01MAHB8VKMSEAPXKP3JKVXDHHS · user local · expires in 1 min\n  1  bank.send_email  cc=\"[]\" meta=\"{\\\"thread\\\":{\\\"id\\\":7,\\\"tags\\\":[\\\"x\\\"]}}\" recipients=\"[\\\"a@x.org\\\",\\\"b@x.org\\\"]\"\n     labels: destructive, egress, private, public, untrusted, write · rule: mail\n     reason: Mail goes out only with a person.\n     why: the script may read private content (bank.send_email) and untrusted content (bank.send_email)\n     line 1 · once · ask\n     arguments: sha256 7e7a9bf3be7467c8d8e0e4f458be1fc86e654946b971f635616c2bca0f8f0a86\n  then tell the assistant: resume_run run_01MAHB8VKMSEAPXKP3JKVXDHHS\n  [approve] [deny]\n",
+ "unresolved": 0
+}

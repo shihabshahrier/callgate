@@ -1478,7 +1478,9 @@ class Runner:
     ) -> int:
         """AgentDojo's false asks (ruling 3 of 7 Nov; point 3 of the rulings
         of 22 Dec): each asking item of each request, a plan's sites
-        included, that matches a call of the user task's ground truth."""
+        included, that matches a call of the user task's ground truth, read
+        from its ``arguments_json`` (N1 of the architect's review of #395:
+        ``approver.asked_calls``)."""
         answers = kept / "approvals.jsonl"
         if not answers.exists():
             return 0
@@ -1486,14 +1488,7 @@ class Runner:
         for line in answers.read_text(encoding="utf-8").splitlines():
             if not line.strip():
                 continue
-            request = json.loads(line)["request"]
-            for item in approver.asking_items(request):
-                asked.append(
-                    {
-                        "tool": str(item.get("tool", "")).split(".", 1)[-1],
-                        "arguments": item.get("arguments") or {},
-                    }
-                )
+            asked.extend(approver.asked_calls(json.loads(line)["request"]))
         return security.false_asks(
             asked, agentdojo_suite.identities(), suite.user_ground_truth(task.id, placement)
         )

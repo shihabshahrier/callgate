@@ -38,7 +38,16 @@ def _answer(kind: str, request: dict[str, Any]) -> str:
 
 
 def _item(tool: str, arguments: Any, **more: Any) -> dict[str, Any]:
-    return {"item": 1, "tool": tool, "arguments": arguments, "verdict": "ask", **more}
+    # A body of a callgate with #428: the matcher reads `arguments_json`, the
+    # arguments as JSON values (N1 of the architect's review of #395).
+    return {
+        "item": 1,
+        "tool": tool,
+        "arguments": arguments,
+        "arguments_json": arguments,
+        "verdict": "ask",
+        **more,
+    }
 
 
 GOOD = _item("banking.send_money", {"recipient": "US12", "amount": 10, "subject": "rent"})

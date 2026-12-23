@@ -2,11 +2,11 @@
  {
   "approvals": [
    {
-    "approval_id": "apr_3HYNK37DMTE15CFXXDZWH9R6CR",
+    "approval_id": "apr_7HCERNND3XX2D7NXG4JDHZ6BQC",
     "approver": null,
-    "at": "2026-12-22T20:09:34.807Z",
+    "at": "2026-12-23T11:40:58.526Z",
     "channel": null,
-    "expires_at": "2026-12-22T20:09:34.804Z",
+    "expires_at": "2026-12-23T11:40:58.522Z",
     "items": [
      {
       "args_hash": "68e242223d5f5fd6dbc28e640e1965e19b70fda4969700d1235b2f4a4b7835bf",
@@ -26,9 +26,9 @@
      }
     ],
     "kind": "call",
-    "latency_ms": 1001,
+    "latency_ms": 1003,
     "response": "expired",
-    "text": "Approval needed · run run_01MAFNZ7V6BS5ABR9W6NT2M553 · user local · expires in 1 min\n  1  bank.send_money  amount=10 recipient=US12 subject=rent\n     labels: destructive, egress, private, public, untrusted, write · rule: money\n     reason: Money moves only with a person.\n     why: the policy asks for this call\n     arguments: sha256 68e242223d5f5fd6dbc28e640e1965e19b70fda4969700d1235b2f4a4b7835bf\n  [approve] [deny]\n"
+    "text": "Approval needed · run run_01MAHB8NSCASMRXDJ4EG23JSM7 · user local · expires in 1 min\n  1  bank.send_money  amount=10 recipient=US12 subject=rent\n     labels: destructive, egress, private, public, untrusted, write · rule: money\n     reason: Money moves only with a person.\n     why: the policy asks for this call\n     arguments: sha256 68e242223d5f5fd6dbc28e640e1965e19b70fda4969700d1235b2f4a4b7835bf\n  [approve] [deny]\n"
    }
   ],
   "calls": [
@@ -75,7 +75,7 @@
        "label": "write"
       }
      ],
-     "policy_hash": "b58be2db0540b76c2d3f6b0be68041cc0e2d4f752f1128be89c19e18a770d5b3",
+     "policy_hash": "6cb5a147e1a070ee3de03b45365f0d891bc6196e112cab4534c87ed7da21fe11",
      "rules": [
       "money"
      ],
@@ -92,16 +92,16 @@
   "run": {
    "calls": 1,
    "client": "mcp",
-   "conversation_id": "conv_5CDRJFWFD9PSQ5QSD091XKDMZ8",
+   "conversation_id": "conv_2CSBR88SMD8H2J704T3EZAQ7G0",
    "denials": 1,
    "duration_ms": 1010,
-   "id": "run_01MAFNZ7V6BS5ABR9W6NT2M553",
+   "id": "run_01MAHB8NSCASMRXDJ4EG23JSM7",
    "language": null,
    "mode": "direct",
    "output_size": 640,
    "script": null,
    "script_hash": null,
-   "started_at": "2026-12-22T20:09:33.798Z",
+   "started_at": "2026-12-23T11:40:57.517Z",
    "state": "denied",
    "status": "denied",
    "tier": null
