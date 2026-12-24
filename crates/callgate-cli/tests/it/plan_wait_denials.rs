@@ -1085,16 +1085,34 @@ async fn app_008_a_plan_whose_live_wait_expired_its_request_counts_once() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_008_a_pending_plan_past_its_expiry_claimed_again_ends_as_an_expiry() {
     // F4: a claimer took the stored run and stopped before it claimed the
-    // plan; the plan's request is still pending past its expiry. The
-    // client's retry claims the run again. It ends as an expiry does:
+    // plan; the plan's request is still pending. The client's retry finds
+    // the request unexpired, and is held before the engine takes its
+    // answer (`answer_judging`); the request expires meanwhile. The answer
+    // comes too late, and the retry claims the run again with its request
+    // still pending past its expiry. It ends as an expiry does:
     // `approval_expired`, the expiry journaled once and counted once, not
-    // `approval_unavailable` with no record and no count.
+    // `approval_unavailable` with no record and no count. (A sweep of this
+    // process that ends the run first gives the same answer, kept.)
     let setup = Setup::with("60s", "0s", true);
-    let (child, client) = setup.serve(None).await;
+    std::fs::create_dir_all(setup.hold()).expect("the hold dir");
+    let (child, client) = setup.serve(Some("answer_judging")).await;
     let (run, request, state) = setup.stored_plan(&client).await;
     setup.stopped_claimer(&run, None).await;
+    let peer = client.peer().clone();
+    let approving = tokio::spawn(async move {
+        peer.call_tool_once(retry(execute(), &state, approve()))
+            .await
+    });
+    setup.held("answer_judging").await;
     setup.set_clock(61);
-    let ended = complete(once(&client, retry(execute(), &state, approve())).await);
+    setup.release("answer_judging");
+    let ended = complete(
+        tokio::time::timeout(LIMIT, approving)
+            .await
+            .expect("the retry was not answered")
+            .expect("task")
+            .expect("an answer"),
+    );
     stop(child, client).await;
     expired(&ended, "the retry of the plan past its expiry");
     assert_eq!(

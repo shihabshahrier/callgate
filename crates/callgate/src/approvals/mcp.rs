@@ -1023,6 +1023,7 @@ impl Approver {
                 ));
             }
         };
+        crate::script::hold_if_asked("answer_judging").await;
         match engine
             .answer_with_grants(id, answer, &grants, APPROVER, CHANNEL, engine.now_ms())
             .await

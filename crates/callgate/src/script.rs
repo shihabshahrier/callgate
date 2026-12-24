@@ -2557,6 +2557,10 @@ fn panic_once_if_asked() {}
 /// - `sent_out`: a request's call, batch or plan, once its request has
 ///   gone out (a 2026-07-28 client's `input_required` handed) and before
 ///   its wait first reads it (S3 of the review of #431's fix).
+/// - `answer_judging`: a `requestState` retry's take, its answer read and
+///   before the engine decides the request with it: a retry that found
+///   the request unexpired may then find it expired (F4 of the review of
+///   #444).
 /// - `answer_taken`: a `requestState` retry's take, once its answer is
 ///   stored and a wait of this process registered for the request is
 ///   marked as answered here, before the retry goes on (item 6 of the
