@@ -873,6 +873,17 @@ async fn until_finished(setup: &Setup, run_id: &str, within: Duration) {
     }
 }
 
+/// The code run `run_id`'s `run_finished` records: what the run ended
+/// with, whichever answer carried it to the client.
+async fn end_code(setup: &Setup, run_id: &str) -> Option<String> {
+    use callgate_journal::EntryKind;
+    crate::support::journal_entries(setup.path())
+        .await
+        .iter()
+        .find(|e| e.run_id == run_id && e.kind == EntryKind::RunFinished)
+        .and_then(|e| e.data["code"].as_str().map(str::to_owned))
+}
+
 /// Changes run `run_id`'s first journal entry in the store, as the H tests
 /// of #419 do (`resubmission.rs`): its trigger dropped first, as anyone
 /// who can write the file can.
@@ -935,46 +946,72 @@ async fn app_008_a_claimer_killed_between_its_stored_record_and_its_count_loses_
     assert_eq!(setup.denials().await, 1, "the later denial did not count");
 }
 
+#[rstest::rstest]
+#[case::denied("decline")]
+#[case::approved("accept")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn app_008_a_plan_record_the_store_did_not_take_counts_nothing_until_a_claimer_stores_it() {
-    // F1: the claimer that ends the declined plan's run writes the denial's
-    // record, and the store does not take it (`fail:approval_record`). It
-    // counts nothing and does not end the run: its records are not all
-    // stored, so the row stays to its lease. Once the lease passed,
-    // `resume_run` on the next `serve` claims the run again, finds no
-    // record, writes it and counts the one denial.
+async fn app_008_a_plan_record_the_store_did_not_take_counts_nothing_until_a_claimer_stores_it(
+    #[case] action: &str,
+) {
+    // F1: the claimer that the retry's answer leads to writes the plan's
+    // record, and the store does not take it (`fail:approval_record`): a
+    // decline's claimer ends the run (`end_refused`), an accept's goes on
+    // with it (`continue_plan`). Either counts nothing (no denial added,
+    // no reset) and does not end or run anything: it answers
+    // `journal_error`, and the row stays to its lease. Once the lease
+    // passed, `resume_run` on the next `serve` (its sweep held, so the
+    // resume is the claimer) claims the run again, finds no record,
+    // writes it and counts once: a decline's one denial, an accept's
+    // reset of the denial counted before.
     let setup = Setup::new();
     let (child, client) = setup
         .serve_env(None, &[("CALLGATE_TEST_STORE", "fail:approval_record")])
         .await;
+    let before = if action == "accept" {
+        blocked(&client).await;
+        1
+    } else {
+        0
+    };
     let (run, request, state) = setup.stored_plan(&client).await;
-    let failed = complete(once(&client, retry(execute(), &state, decline())).await);
+    let answer = if action == "accept" {
+        approve()
+    } else {
+        decline()
+    };
+    let failed = complete(once(&client, retry(execute(), &state, answer)).await);
     stop(child, client).await;
     let at_failure = (setup.records(&run, &request).await, setup.denials().await);
-    assert_ne!(
+    assert_eq!(
         code(&failed).as_deref(),
-        Some("approval_denied"),
-        "the retry whose record was not stored was answered as an ended run: {}",
+        Some("journal_error"),
+        "the retry whose record was not stored: {}",
         texts(&failed)
     );
     assert_eq!(
         at_failure,
-        ((0, 0, 0), 0),
+        ((0, 0, 0), before),
         "a record the store did not take, yet counted, or the run ended"
     );
     setup.lease_past(&run).await;
-    let (child, client) = setup.serve(None).await;
+    let (child, client) = setup.serve(Some("sweep_held")).await;
     let ended = resume_run(&client, &run).await;
     stop(child, client).await;
-    denied(&ended, "resume_run of the run claimed again");
+    if action == "accept" {
+        refunded(&ended, "resume_run of the run claimed again");
+        assert_eq!(setup.received("refund"), 1);
+    } else {
+        denied(&ended, "resume_run of the run claimed again");
+        assert_eq!(setup.received("refund"), 0);
+    }
     assert_eq!(
         setup.records(&run, &request).await,
         (1, 0, 1),
-        "the denial's record, and the run's end, not once"
+        "the plan's record, and the run's end, not once"
     );
     assert_eq!(
         setup.denials().await,
-        1,
+        1 - before,
         "the claimer that stored the record did not count it once"
     );
 }
@@ -1089,6 +1126,11 @@ async fn app_008_a_plan_whose_live_wait_expired_its_request_counts_once() {
     until_finished(&setup, &run, Duration::from_secs(60)).await;
     stop(child, client).await;
     assert_eq!(
+        end_code(&setup, &run).await.as_deref(),
+        Some("approval_expired"),
+        "the run's end, as its `run_finished` records it"
+    );
+    assert_eq!(
         setup.records(&run, &request).await,
         (1, 0, 1),
         "the expiry's record, and the run's end, not once"
@@ -1180,19 +1222,25 @@ async fn app_008_a_denied_plan_over_a_chain_that_does_not_verify_counts_nothing(
     // chain is then changed in the store. The next continuation reads a
     // chain that does not verify and ends the run there, nothing run: that
     // is no person's answer it can stand on, so nothing is counted. A later
-    // denial still counts.
+    // denial still counts. The second `serve`'s sweep is held
+    // (`sweep_held`), so `resume_run` is the continuation.
     let setup = Setup::new();
     let (child, client) = setup.serve(None).await;
     let (run, request, _) = setup.stored_plan(&client).await;
     stop(child, client).await;
     setup.answer("deny", &request);
     break_chain(&setup, &run).await;
-    let (child, client) = setup.serve(None).await;
+    let (child, client) = setup.serve(Some("sweep_held")).await;
     let ended = resume_run(&client, &run).await;
     let after_end = setup.denials().await;
     blocked(&client).await;
     stop(child, client).await;
-    assert!(code(&ended).is_some(), "the run went on: {}", texts(&ended));
+    assert_eq!(
+        code(&ended).as_deref(),
+        Some("approval_denied"),
+        "resume_run over the broken chain: {}",
+        texts(&ended)
+    );
     assert_eq!(after_end, 0, "a denial over a broken chain was counted");
     assert_eq!(setup.denials().await, 1, "the later denial did not count");
     assert_eq!(setup.received("refund"), 0);
