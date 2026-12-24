@@ -1,10 +1,11 @@
 //! A bounded pre-scan of a Python script's tokens, before anything parses it
 //! into a tree: the one scanner of the type check (EXE-005, the rulings on
 //! #228) and of APP-001's plan extractor, each with its own [`Bounds`] (D3
-//! of the architect's review of #251, and the ruling on it). Parsers and type checkers recurse over the tree, so a script that
-//! nests or chains too deep can overflow their stack, which aborts the whole
-//! process, or keep them busy for minutes. The pre-scan is linear, needs no
-//! recursion, and refuses such a script first.
+//! of the architect's review of #251, and the ruling on it). Parsers and type
+//! checkers recurse over the tree, so a script that nests or chains too deep
+//! can overflow their stack, which aborts the whole process, or keep them
+//! busy for minutes. The pre-scan is linear, needs no recursion, and refuses
+//! such a script first.
 //!
 //! What it counts, from the lexer's tokens only:
 //! - **Nesting:** open brackets (`(`, `[`, `{`, an f-string) plus indented
@@ -15,13 +16,41 @@
 //!   `:=`. Comparisons and `and`/`or` are flat in the tree, so they do not
 //!   count. A comma, a `;` or the end of a statement starts the count again,
 //!   at its bracket level; a comma among a lambda's parameters does not,
-//!   since each `lambda a, b:` nests the next one.
+//!   since each `lambda a, b:` nests the next one. A `*`, `**` or `/` is a
+//!   lambda's parameter marker, which counts nothing, only by its place:
+//!   directly after `lambda`, or after a comma among its parameters (D-2 of
+//!   the delta read of #251 at `23a1ae57`). Anywhere else it is an operator,
+//!   whatever comes before it.
 //! - **Postfix chains:** `.name`, a call `(…)` and a subscript `[…]` applied
-//!   one after another to one primary (`a.b.c`, `f(1)(2)`, `a[0][0]`). Any
-//!   other token ends the chain at its level, but a comment or a line break
-//!   inside brackets does not (`(a\n.b\n.c)` is one chain); a bracket's
-//!   contents are a level of their own, so `a.b(c.d).e` is a chain of four,
-//!   and `c.d` one of one inside it.
+//!   one after another to one primary (`a.b.c`, `f(1)(2)`, `a[0][0]`). A
+//!   `.`, `(` or `[` continues a chain only after a token that ends a
+//!   primary, and which tokens cannot is a closed list
+//!   ([`cannot_end_primary`]): the operators, the opening brackets, `,` `;`
+//!   `:` `=` and the assignment operators, the line and block tokens, and
+//!   the hard keywords. Every other token ends a primary: names, literals,
+//!   closing brackets, the soft keywords (`match`, `case`, `type`, `lazy`),
+//!   which the parser makes names of, and any kind a later lexer adds. Directly
+//!   after a `.`, every keyword ends one too, since the parser makes the
+//!   attribute's name of it (D-1 of the delta read). Any token on the list
+//!   ends the chain at its level, but a comment or a line break inside
+//!   brackets does not (`(a\n.b\n.c)` is one chain); a bracket's contents are
+//!   a level of their own, so `a.b(c.d).e` is a chain of four, and `c.d` one
+//!   of one inside it. Parentheses around an expression make no node, so a
+//!   chain inside them goes on after them: `((a.b).c).d` is a chain of three.
+//! - **Depth:** a bound of the depth of the tree the parser builds, which no
+//!   count above holds alone: a group that closed still lies under what
+//!   follows it (`((1 + 1) + 1) + 1`), and some constructs put more than one
+//!   node on a path (a lambda's default lies under the lambda, its
+//!   parameters and the parameter). Each item of a bracket level, between
+//!   its separators, can be no deeper than its operators, its longest chain,
+//!   the nodes no token counts (`or`, `and` and a comparison, at most one of
+//!   each, a comprehension, a slice's or a dict's `:`, an `as`), and its
+//!   deepest bracket level, or a leaf; a bracket level adds the nodes its
+//!   kind may put above its items ([`Frame`]); a statement adds the module,
+//!   itself, and two for each block around it. [`tree_depth`] measures the
+//!   real depth, without recursion, for the tests and the fuzz targets'
+//!   invariant: a script within its bounds has a tree within
+//!   [`Bounds::depth`].
 //!
 //! The operator and chain counts are summed over the open brackets: a chain
 //! inside a call inside a chain deepens the tree by both. Every bound is
@@ -48,8 +77,10 @@ pub struct Bounds {
 impl Bounds {
     /// The type checker's bounds (#228: the ruling on the spike). At these,
     /// nothing overflows the checker's 8 MiB stack: 200 nested calls around
-    /// a 999-term chain check in 0.02 s, where 3000 terms in one chain abort
-    /// it and an attribute chain of 2000 takes 10 s.
+    /// a 999-term chain (a tree about 1,400 deep) check in 0.02 s, where 3000
+    /// terms in one chain abort it and an attribute chain of 2000 takes 10 s.
+    /// The depth bound sits under the abort, and over that spike's shape,
+    /// which the scan bounds at 1,804.
     pub const TYPE_CHECK: Bounds = Bounds {
         nesting: 200,
         operators: 1000,
@@ -59,8 +90,10 @@ impl Bounds {
 
     /// APP-001's plan extractor's bounds (D3 of the architect's review of
     /// #251: one scanner, each caller with its own bounds): what keeps its
-    /// parser and its walk within their stack. Past them the plan is
-    /// refused (fail closed).
+    /// parser, its walk and its drop within their stack. Past them the plan
+    /// is refused (fail closed). The depth bound is twice the chain bound
+    /// and ten for each level of nesting, room for both chains at their
+    /// bound under every level.
     pub const PLAN: Bounds = Bounds {
         nesting: 200,
         operators: 10_000,
@@ -100,6 +133,9 @@ struct Level {
     chain: usize,
     /// Lambdas at this level whose parameters have not ended (no `:` yet).
     lambdas: usize,
+    /// Opened by a `(` that is no call: parentheses around an expression,
+    /// which make no node, or a tuple.
+    group: bool,
 }
 
 /// The counts while scanning.
@@ -142,8 +178,11 @@ impl Counts {
         self.chain -= level.chain;
     }
 
-    fn open(&mut self) {
-        self.levels.push(Level::default());
+    fn open(&mut self, group: bool) {
+        self.levels.push(Level {
+            group,
+            ..Level::default()
+        });
     }
 
     fn close(&mut self) {
@@ -151,7 +190,14 @@ impl Counts {
             && let Some(level) = self.levels.pop()
         {
             self.operators -= level.operators;
-            self.chain -= level.chain;
+            // Parentheses make no node: the chain in them goes on after
+            // them (`(a.b).c`), and ends at the next token that ends a
+            // chain, as any chain does.
+            if level.group {
+                self.current().chain += level.chain;
+            } else {
+                self.chain -= level.chain;
+            }
         }
     }
 
@@ -168,15 +214,184 @@ impl Counts {
     }
 }
 
-/// Whether `source` stays within `bounds`. A token the lexer does not know is
-/// not counted: the parser reports it.
+/// The nodes a bracket level's kind may put above its items, on one path.
+mod above {
+    /// A `(` that is no call: a tuple, a generator, a sequence pattern, or
+    /// nothing (parentheses around an expression).
+    pub const GROUP: usize = 1;
+    /// A `[` that is no subscript: a list, a list comprehension, a sequence
+    /// pattern.
+    pub const DISPLAY: usize = 1;
+    /// A `{`: a dict, a set or a mapping pattern; in an f-string, an
+    /// interpolation and its format spec.
+    pub const BRACES: usize = 2;
+    /// A `(` after a primary: a call's arguments and a keyword argument; a
+    /// `def`'s parameters, a parameter with its default and the parameter;
+    /// a class's arguments; a class pattern's arguments and a keyword
+    /// pattern.
+    pub const CALL: usize = 3;
+    /// A `[` after a primary: a tuple and a slice; type parameters and a
+    /// type parameter.
+    pub const SUBSCRIPT: usize = 2;
+    /// An f- or t-string: the expression, its part and an interpolation.
+    pub const INTERPOLATED: usize = 3;
+    /// A lambda's parameters: the parameters and a parameter with its
+    /// default.
+    pub const PARAMETERS: usize = 2;
+    /// A leaf and what it holds: a name, a literal and its part, an
+    /// attribute's name.
+    pub const LEAF: usize = 2;
+    /// A compound statement and a clause around its body (`except`,
+    /// `elif`, `else`, a match's case).
+    pub const BLOCK: usize = 2;
+    /// The module, the statement, and a tuple without brackets.
+    pub const STATEMENT: usize = 3;
+}
+
+/// What one item of a bracket level, between its separators, may put on a
+/// path.
+#[derive(Debug, Default, Clone, Copy)]
+struct Item {
+    /// Every operator of the item: each makes one node, and one path may
+    /// pass them all.
+    operators: usize,
+    chain: usize,
+    longest_chain: usize,
+    /// The deepest bracket level that closed in the item.
+    child: usize,
+    /// Nodes no token counts that may repeat on a path: a `:` (a slice, a
+    /// dict's item, an annotation, a body on the header's line, a format
+    /// spec), an `as`, a clause keyword.
+    others: usize,
+    or: bool,
+    and: bool,
+    compare: bool,
+    comprehension: bool,
+}
+
+impl Item {
+    /// Its nodes above any bracket level in it.
+    fn own(&self) -> usize {
+        self.operators
+            + self.longest_chain
+            + self.others
+            + usize::from(self.or)
+            + usize::from(self.and)
+            + usize::from(self.compare)
+            + 2 * usize::from(self.comprehension)
+    }
+
+    fn depth(&self) -> usize {
+        self.own() + self.child.max(above::LEAF)
+    }
+}
+
+/// One bracket level, or a lambda's parameters, of the depth's scan.
+#[derive(Debug, Default)]
+struct Frame {
+    above: usize,
+    item: Item,
+    /// The deepest item that ended at a separator.
+    deepest: usize,
+    parameters: bool,
+}
+
+/// The depth's scan: its frames, and the sum of what each frame's open item
+/// holds, which only grows into the statement's depth.
+#[derive(Debug)]
+struct Depth {
+    frames: Vec<Frame>,
+    open: usize,
+}
+
+impl Depth {
+    fn new() -> Depth {
+        Depth {
+            frames: vec![Frame::default()],
+            open: 0,
+        }
+    }
+
+    fn top(&mut self) -> &mut Frame {
+        let last = self.frames.len() - 1;
+        &mut self.frames[last]
+    }
+
+    fn change(&mut self, change: impl FnOnce(&mut Item)) {
+        let item = &mut self.top().item;
+        let before = item.own();
+        change(item);
+        let after = item.own();
+        self.open = self.open - before + after;
+    }
+
+    fn operator(&mut self) {
+        self.change(|item| {
+            item.chain = 0;
+            item.operators += 1;
+        });
+    }
+
+    fn postfix(&mut self) {
+        self.change(|item| {
+            item.chain += 1;
+            item.longest_chain = item.longest_chain.max(item.chain);
+        });
+    }
+
+    fn end_chain(&mut self) {
+        self.top().item.chain = 0;
+    }
+
+    fn separate(&mut self) {
+        let frame = self.top();
+        let item = std::mem::take(&mut frame.item);
+        frame.deepest = frame.deepest.max(item.depth());
+        self.open -= item.own();
+    }
+
+    fn open(&mut self, above: usize, parameters: bool) {
+        self.frames.push(Frame {
+            above,
+            parameters,
+            ..Frame::default()
+        });
+        self.open += above;
+    }
+
+    /// Closes the top frame, the base excepted, into its parent's item, and
+    /// says how deep it was.
+    fn close(&mut self) -> Option<usize> {
+        if self.frames.len() < 2 {
+            return None;
+        }
+        self.separate();
+        let frame = self.frames.pop()?;
+        self.open -= frame.above;
+        let depth = frame.above + frame.deepest;
+        let item = &mut self.top().item;
+        item.child = item.child.max(depth);
+        Some(depth)
+    }
+
+    /// The end of a logical line: its depth, every frame closed.
+    fn statement(&mut self) -> usize {
+        while self.close().is_some() {}
+        self.separate();
+        let depth = std::mem::take(&mut self.top().deepest);
+        self.open = 0;
+        depth
+    }
+}
+
+/// Whether `source` stays within `bounds`. A token the lexer does not know
+/// ends a primary: the parser reports it.
 pub fn prescan(source: &str, bounds: &Bounds) -> Result<(), Exceeded> {
     scan(source, bounds).map(|_| ())
 }
 
 /// [`prescan`]'s work: the deepest tree its statements may have, as the
-/// scan bounds it, once every bound held. The API only, for now: it bounds
-/// no depth and says 0 (the next commits).
+/// scan bounds it, once every bound held.
 fn scan(source: &str, bounds: &Bounds) -> Result<usize, Exceeded> {
     let mut lexer = lexer::lex(source, Mode::Module);
     let mut counts = Counts {
@@ -185,25 +400,54 @@ fn scan(source: &str, bounds: &Bounds) -> Result<usize, Exceeded> {
         operators: 0,
         chain: 0,
     };
+    let mut depth = Depth::new();
+    let mut deepest = 0;
     // Whether the last token ends a primary, which a postfix operation
     // continues.
     let mut primary = false;
+    // The last token that is no comment or line break inside brackets.
+    let mut last = None;
     loop {
         let kind = lexer.next_token();
         let mut ends_primary = false;
+        // The depth a closing bracket's level reached, checked below with
+        // what stays open around it.
+        let mut closed = 0;
+        let statement = |depth: &mut Depth, blocks: usize| {
+            above::STATEMENT + above::BLOCK * blocks + depth.statement()
+        };
         match kind {
-            TokenKind::EndOfFile => return Ok(0),
+            TokenKind::EndOfFile => {
+                let at_end = statement(&mut depth, counts.blocks);
+                if at_end > bounds.depth {
+                    return Err(Exceeded::Depth);
+                }
+                return Ok(deepest.max(at_end));
+            }
             TokenKind::Lpar | TokenKind::Lsqb => {
+                let call = kind == TokenKind::Lpar;
                 if primary {
                     counts.postfix();
+                    depth.postfix();
+                    depth.open(if call { above::CALL } else { above::SUBSCRIPT }, false);
                 } else {
                     counts.end_chain();
+                    depth.end_chain();
+                    depth.open(if call { above::GROUP } else { above::DISPLAY }, false);
                 }
-                counts.open();
+                counts.open(call && !primary);
             }
-            TokenKind::Lbrace | TokenKind::FStringStart | TokenKind::TStringStart => {
+            TokenKind::Lbrace => {
                 counts.end_chain();
-                counts.open();
+                counts.open(false);
+                depth.end_chain();
+                depth.open(above::BRACES, false);
+            }
+            TokenKind::FStringStart | TokenKind::TStringStart => {
+                counts.end_chain();
+                counts.open(false);
+                depth.end_chain();
+                depth.open(above::INTERPOLATED, false);
             }
             TokenKind::Rpar
             | TokenKind::Rsqb
@@ -211,48 +455,97 @@ fn scan(source: &str, bounds: &Bounds) -> Result<usize, Exceeded> {
             | TokenKind::FStringEnd
             | TokenKind::TStringEnd => {
                 counts.close();
+                closed = depth.close().unwrap_or(0);
                 ends_primary = true;
             }
-            TokenKind::Dot if primary => counts.postfix(),
+            TokenKind::Dot if primary => {
+                counts.postfix();
+                depth.postfix();
+            }
+            // Directly after a `.`, a keyword is the attribute's name.
+            kind if last == Some(TokenKind::Dot) && kind.is_keyword() => ends_primary = true,
             // A lambda deepens the tree, and its parameters run to its `:`:
             // a comma among them separates nothing (D3).
             TokenKind::Lambda => {
                 counts.operator();
                 counts.current().lambdas += 1;
+                depth.operator();
+                depth.open(above::PARAMETERS, true);
             }
             TokenKind::Colon if counts.current().lambdas > 0 => {
                 counts.current().lambdas -= 1;
+                if depth.top().parameters {
+                    closed = depth.close().unwrap_or(0);
+                }
             }
-            TokenKind::Comma if counts.current().lambdas > 0 => counts.end_chain(),
-            // Among a lambda's parameters, a `*`, `**` or `/` that follows no
-            // term marks a parameter, and deepens nothing; in a default
-            // value (`b=2*3`) it follows a term, and counts.
+            TokenKind::Comma if counts.current().lambdas > 0 => {
+                counts.end_chain();
+                depth.separate();
+            }
+            // A parameter marker, by its place only (D-2): directly after
+            // `lambda`, or after a comma among the parameters. Anywhere
+            // else, as in a default value (`b=2*3`), it is an operator.
             TokenKind::Star | TokenKind::DoubleStar | TokenKind::Slash
-                if !primary && counts.current().lambdas > 0 =>
+                if counts.current().lambdas > 0
+                    && matches!(last, Some(TokenKind::Lambda | TokenKind::Comma)) =>
             {
                 counts.end_chain();
+                depth.end_chain();
             }
-            TokenKind::Comma | TokenKind::Semi => counts.separate(),
+            TokenKind::Comma | TokenKind::Semi => {
+                counts.separate();
+                depth.separate();
+            }
             // Neither ends a chain or a term inside brackets (D3).
             TokenKind::Comment | TokenKind::NonLogicalNewline => ends_primary = primary,
-            TokenKind::Newline => counts.statement(),
+            TokenKind::Newline => {
+                let line = statement(&mut depth, counts.blocks);
+                if line > bounds.depth {
+                    return Err(Exceeded::Depth);
+                }
+                deepest = deepest.max(line);
+                counts.statement();
+            }
             TokenKind::Indent => counts.blocks += 1,
             TokenKind::Dedent => counts.blocks = counts.blocks.saturating_sub(1),
-            TokenKind::Identifier
-            | TokenKind::Int
-            | TokenKind::Float
-            | TokenKind::Complex
-            | TokenKind::String
-            | TokenKind::Ellipsis
-            | TokenKind::None
-            | TokenKind::True
-            | TokenKind::False => ends_primary = true,
-            kind if deepens(kind) => counts.operator(),
-            // Anything else (a comparison, `and`, `else`, a colon, …) ends a
-            // chain, and deepens nothing.
-            _ => counts.end_chain(),
+            kind if deepens(kind) => {
+                counts.operator();
+                depth.operator();
+            }
+            // On the closed list: ends a chain, and deepens nothing but the
+            // nodes no token counts.
+            kind if cannot_end_primary(kind) => {
+                counts.end_chain();
+                depth.end_chain();
+                match kind {
+                    TokenKind::Or => depth.change(|item| item.or = true),
+                    TokenKind::And => depth.change(|item| item.and = true),
+                    TokenKind::Less
+                    | TokenKind::Greater
+                    | TokenKind::EqEqual
+                    | TokenKind::NotEqual
+                    | TokenKind::LessEqual
+                    | TokenKind::GreaterEqual
+                    | TokenKind::In
+                    | TokenKind::Is => depth.change(|item| item.compare = true),
+                    TokenKind::For => depth.change(|item| item.comprehension = true),
+                    TokenKind::Colon
+                    | TokenKind::As
+                    | TokenKind::Except
+                    | TokenKind::Elif
+                    | TokenKind::With
+                    | TokenKind::Import => depth.change(|item| item.others += 1),
+                    _ => {}
+                }
+            }
+            // Every other token ends a primary: a name, a literal, a soft
+            // keyword, and any kind a later lexer adds (D-1).
+            _ => ends_primary = true,
         }
         primary = ends_primary;
+        if !matches!(kind, TokenKind::Comment | TokenKind::NonLogicalNewline) {
+            last = Some(kind);
+        }
         if counts.nesting() > bounds.nesting {
             return Err(Exceeded::Nesting);
         }
@@ -261,6 +554,12 @@ fn scan(source: &str, bounds: &Bounds) -> Result<usize, Exceeded> {
         }
         if counts.chain > bounds.postfix {
             return Err(Exceeded::Postfix);
+        }
+        // What is open can only grow into the statement's depth, and a
+        // level that closed lies under it.
+        let open = above::STATEMENT + above::BLOCK * counts.blocks + depth.open;
+        if open + closed > bounds.depth {
+            return Err(Exceeded::Depth);
         }
     }
 }
@@ -290,6 +589,108 @@ fn deepens(kind: TokenKind) -> bool {
             | T::Await
             | T::Yield
             | T::ColonEqual
+    )
+}
+
+/// The closed list of tokens that cannot end a primary (D-1 of the delta
+/// read of #251): after one of them, a `.`, `(` or `[` continues no chain.
+/// Every token not listed ends a primary, so a kind a later lexer adds is
+/// counted, never skipped.
+fn cannot_end_primary(kind: TokenKind) -> bool {
+    use TokenKind as T;
+    matches!(
+        kind,
+        // The operators.
+        T::Plus
+            | T::Minus
+            | T::Star
+            | T::DoubleStar
+            | T::Slash
+            | T::DoubleSlash
+            | T::Percent
+            | T::At
+            | T::Vbar
+            | T::Amper
+            | T::CircumFlex
+            | T::Tilde
+            | T::LeftShift
+            | T::RightShift
+            | T::Less
+            | T::Greater
+            | T::EqEqual
+            | T::NotEqual
+            | T::LessEqual
+            | T::GreaterEqual
+            | T::Dot
+            | T::Rarrow
+            | T::ColonEqual
+            | T::Exclamation
+            | T::Question
+            // The opening brackets.
+            | T::Lpar
+            | T::Lsqb
+            | T::Lbrace
+            | T::FStringStart
+            | T::TStringStart
+            // `,` `;` `:` `=` and the assignment operators.
+            | T::Comma
+            | T::Semi
+            | T::Colon
+            | T::Equal
+            | T::PlusEqual
+            | T::MinusEqual
+            | T::StarEqual
+            | T::SlashEqual
+            | T::DoubleSlashEqual
+            | T::PercentEqual
+            | T::AtEqual
+            | T::AmperEqual
+            | T::VbarEqual
+            | T::CircumflexEqual
+            | T::LeftShiftEqual
+            | T::RightShiftEqual
+            | T::DoubleStarEqual
+            // The line and block tokens.
+            | T::Newline
+            | T::NonLogicalNewline
+            | T::Comment
+            | T::Indent
+            | T::Dedent
+            | T::EndOfFile
+            // The hard keywords, but `True`, `False` and `None`, which are
+            // values (`None.__class__`).
+            | T::And
+            | T::As
+            | T::Assert
+            | T::Async
+            | T::Await
+            | T::Break
+            | T::Class
+            | T::Continue
+            | T::Def
+            | T::Del
+            | T::Elif
+            | T::Else
+            | T::Except
+            | T::Finally
+            | T::For
+            | T::From
+            | T::Global
+            | T::If
+            | T::Import
+            | T::In
+            | T::Is
+            | T::Lambda
+            | T::Nonlocal
+            | T::Not
+            | T::Or
+            | T::Pass
+            | T::Raise
+            | T::Return
+            | T::Try
+            | T::While
+            | T::With
+            | T::Yield
     )
 }
 

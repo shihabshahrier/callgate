@@ -26,11 +26,16 @@
 //!   than [`MAX_CHAIN`] operators, or postfix operations, chained in one
 //!   expression (`a + b + …`, `x.y.z…`, `--1`), counted as the type check
 //!   counts them, by the one scanner both use (`callgate_proto::prescan`; D3
-//!   of the architect's review of #251), at this module's bounds. Each is a
-//!   `script_error`, and so is a script the parser refuses. The chain bound
-//!   keeps every tree this module walks, or drops, shallow enough for its
-//!   own thread's stack ([`STACK_BYTES`]); a long flat list is not deep, and
-//!   is extracted.
+//!   of the architect's review of #251), at this module's bounds, or a
+//!   syntax tree deeper than [`MAX_DEPTH`], which the same scan bounds
+//!   before anything is parsed. Each is a `script_error`, and so is a
+//!   script the parser refuses. The scan keeps every tree this module
+//!   parses, walks or drops within its own thread's stack ([`STACK_BYTES`]),
+//!   and the walk does not rely on the scan alone: it carries its depth and
+//!   refuses a tree deeper than [`MAX_DEPTH`] itself, and it resolves a run
+//!   of attributes (`a.b.c`) once, from its base up, without recursion (D-1
+//!   of the delta read of #251 at `23a1ae57`). A long flat list is not
+//!   deep, and is extracted.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -453,7 +458,11 @@ struct Walker<'a> {
     names: HashMap<String, Vec<Ref>>,
     plan: Plan,
     nodes: usize,
-    /// The steps [`Walker::resolve`] took, for the tests: one a node.
+    /// How deep in the tree the walk is: the statements and expressions
+    /// around the one it walks.
+    depth: usize,
+    /// The steps the resolution of names took, for the tests: one a node
+    /// of a run of attributes, each time it was read.
     #[cfg(test)]
     resolve_steps: std::cell::Cell<usize>,
 }
@@ -471,6 +480,7 @@ impl<'a> Walker<'a> {
                 unresolved: 0,
             },
             nodes: 0,
+            depth: 0,
             #[cfg(test)]
             resolve_steps: std::cell::Cell::new(0),
         }
@@ -485,6 +495,17 @@ impl<'a> Walker<'a> {
         Ok(())
     }
 
+    /// One level deeper, `levels` deep, within [`MAX_DEPTH`]: a tree the
+    /// scan let through deeper than that is refused here, before the walk
+    /// goes down it (D-1 of the delta read of #251).
+    fn deeper(&mut self, levels: usize) -> Result<(), PlanError> {
+        self.depth += levels;
+        if self.depth > MAX_DEPTH {
+            return Err(PlanError::TooDeep);
+        }
+        Ok(())
+    }
+
     fn stmts(&mut self, body: &[Stmt], context: Context) -> Result<(), PlanError> {
         for stmt in body {
             self.stmt(stmt, context)?;
@@ -494,6 +515,13 @@ impl<'a> Walker<'a> {
 
     fn stmt(&mut self, stmt: &Stmt, context: Context) -> Result<(), PlanError> {
         self.node()?;
+        self.deeper(1)?;
+        let walked = self.stmt_here(stmt, context);
+        self.depth -= 1;
+        walked
+    }
+
+    fn stmt_here(&mut self, stmt: &Stmt, context: Context) -> Result<(), PlanError> {
         let loop_ = context.max(Context::InLoop);
         let maybe = context.max(Context::Conditional);
         match stmt {
@@ -654,49 +682,126 @@ impl<'a> Walker<'a> {
     /// What `expr` may refer to, of the `tools` module, a server's module
     /// and a tool: empty when it names none of them.
     fn resolve(&self, expr: &Expr) -> Vec<Ref> {
-        #[cfg(test)]
-        self.resolve_steps.set(self.resolve_steps.get() + 1);
-        match expr {
-            Expr::Name(name) => self
-                .names
-                .get(name.id.as_str())
-                .cloned()
-                .unwrap_or_default(),
-            Expr::Attribute(attribute) => {
-                let attr = attribute.attr.as_str();
-                let mut found = Vec::new();
-                for base in self.resolve(&attribute.value) {
-                    let next = match base {
-                        Ref::Tools if self.tools.contains_key(attr) => Ref::Server(attr.to_owned()),
-                        Ref::Server(server)
-                            if self
-                                .tools
-                                .get(&server)
-                                .is_some_and(|tools| tools.contains(attr)) =>
-                        {
-                            Ref::Tool(server, attr.to_owned())
-                        }
-                        _ => continue,
-                    };
-                    if !found.contains(&next) {
-                        found.push(next);
-                    }
-                }
-                found
-            }
-            _ => Vec::new(),
+        let (names, base) = self.run_of(expr);
+        let (resolved, refs) = self.resolved(base, &names);
+        if resolved == names.len() + 1 {
+            refs
+        } else {
+            Vec::new()
         }
+    }
+
+    /// The run of attributes `expr` is (`a.b.c`): their names, from the
+    /// outermost in, and the expression under them, read without
+    /// recursion.
+    fn run_of<'e>(&self, expr: &'e Expr) -> (Vec<&'e str>, &'e Expr) {
+        let mut names = Vec::new();
+        let mut base = expr;
+        while let Expr::Attribute(attribute) = base {
+            #[cfg(test)]
+            self.resolve_steps.set(self.resolve_steps.get() + 1);
+            names.push(attribute.attr.as_str());
+            base = &attribute.value;
+        }
+        (names, base)
+    }
+
+    /// How many of a run's prefixes refer to something, counted from its
+    /// base up (`0` when its base is no name that does), and what the
+    /// outermost of them refers to. Each prefix is resolved once, from the
+    /// one under it, so a run is read once whatever its length.
+    fn resolved(&self, base: &Expr, names: &[&str]) -> (usize, Vec<Ref>) {
+        let Expr::Name(name) = base else {
+            return (0, Vec::new());
+        };
+        let mut refs = self
+            .names
+            .get(name.id.as_str())
+            .cloned()
+            .unwrap_or_default();
+        if refs.is_empty() {
+            return (0, refs);
+        }
+        let mut resolved = 1;
+        for attr in names.iter().rev() {
+            #[cfg(test)]
+            self.resolve_steps.set(self.resolve_steps.get() + 1);
+            let mut found = Vec::new();
+            for base in &refs {
+                let next = match base {
+                    Ref::Tools if self.tools.contains_key(*attr) => Ref::Server((*attr).to_owned()),
+                    Ref::Server(server)
+                        if self
+                            .tools
+                            .get(server)
+                            .is_some_and(|tools| tools.contains(*attr)) =>
+                    {
+                        Ref::Tool(server.clone(), (*attr).to_owned())
+                    }
+                    _ => continue,
+                };
+                if !found.contains(&next) {
+                    found.push(next);
+                }
+            }
+            if found.is_empty() {
+                break;
+            }
+            refs = found;
+            resolved += 1;
+        }
+        (resolved, refs)
+    }
+
+    /// A name or a run of attributes (`a.b.c`): the outermost of its
+    /// prefixes that refers to a tool or a tool module is a reference that
+    /// cannot be followed, counted once, and nothing under it is walked;
+    /// with none, its base is walked, its depth counted (`eval` and `exec`
+    /// by name).
+    fn run(&mut self, expr: &Expr, context: Context) -> Result<(), PlanError> {
+        let (names, base) = self.run_of(expr);
+        // The run is as deep as its names: past the bound it is refused, as
+        // any deeper tree is, though it is read without recursion.
+        if self.depth + names.len() > MAX_DEPTH {
+            return Err(PlanError::TooDeep);
+        }
+        let (resolved, _) = self.resolved(base, &names);
+        // The prefixes the walk passes before it stops, `expr` counted by
+        // the caller.
+        let passed = (names.len() + 1).saturating_sub(resolved.max(1));
+        for _ in 0..passed {
+            self.node()?;
+        }
+        if resolved > 0 {
+            self.plan.unresolved += 1;
+            return Ok(());
+        }
+        // Monty runs `eval` and `exec`, so a tool call in their text is
+        // one the analysis cannot name. Each use of either name, called or
+        // not, is one unresolved reference; where an alias of it goes is
+        // not followed (finding 5 of the review of #288, and the
+        // architect's answer of 13 Dec).
+        if let Expr::Name(name) = base {
+            if matches!(name.id.as_str(), "eval" | "exec") {
+                self.plan.unresolved += 1;
+            }
+            return Ok(());
+        }
+        self.deeper(names.len())?;
+        let walked = self.expr_here(base, context);
+        self.depth -= names.len();
+        walked
     }
 
     fn expr(&mut self, expr: &Expr, context: Context) -> Result<(), PlanError> {
         self.node()?;
-        // A reference to a tool or a tool module that is not a call's
-        // callee cannot be followed; it is not walked into, so each counts
-        // once.
-        if matches!(expr, Expr::Name(_) | Expr::Attribute(_)) && !self.resolve(expr).is_empty() {
-            self.plan.unresolved += 1;
-            return Ok(());
-        }
+        self.deeper(1)?;
+        let walked = self.expr_here(expr, context);
+        self.depth -= 1;
+        walked
+    }
+
+    fn expr_here(&mut self, expr: &Expr, context: Context) -> Result<(), PlanError> {
         let maybe = context.max(Context::Conditional);
         let loop_ = context.max(Context::InLoop);
         match expr {
@@ -714,15 +819,10 @@ impl<'a> Walker<'a> {
                 }
                 self.arguments(&call.arguments, context)
             }
-            // Monty runs `eval` and `exec`, so a tool call in their text is
-            // one the analysis cannot name. Each use of either name, called
-            // or not, is one unresolved reference; where an alias of it goes
-            // is not followed (finding 5 of the review of #288, and the
-            // architect's answer of 13 Dec).
-            Expr::Name(name) if matches!(name.id.as_str(), "eval" | "exec") => {
-                self.plan.unresolved += 1;
-                Ok(())
-            }
+            // A reference to a tool or a tool module that is not a call's
+            // callee cannot be followed; it is not walked into, so each
+            // counts once.
+            Expr::Name(_) | Expr::Attribute(_) => self.run(expr, context),
             Expr::BoolOp(bool_op) => {
                 let _: &BoolOp = &bool_op.op;
                 for (index, value) in bool_op.values.iter().enumerate() {
@@ -795,7 +895,6 @@ impl<'a> Walker<'a> {
                 }
                 Ok(())
             }
-            Expr::Attribute(attribute) => self.expr(&attribute.value, context),
             Expr::Subscript(subscript) => {
                 self.expr(&subscript.value, context)?;
                 self.expr(&subscript.slice, context)
@@ -806,8 +905,7 @@ impl<'a> Walker<'a> {
                 self.option(slice.upper.as_deref(), context)?;
                 self.option(slice.step.as_deref(), context)
             }
-            Expr::Name(_)
-            | Expr::StringLiteral(_)
+            Expr::StringLiteral(_)
             | Expr::BytesLiteral(_)
             | Expr::NumberLiteral(_)
             | Expr::BooleanLiteral(_)
@@ -879,9 +977,10 @@ impl<'a> Walker<'a> {
         Ok(())
     }
 
-    /// An argument's value: a literal, or the expression's text.
+    /// An argument's value: a literal, or the expression's text. A literal
+    /// is read no deeper than the walk may go from here.
     fn argument(&self, expr: &Expr) -> Argument {
-        match literal(expr) {
+        match literal(expr, MAX_DEPTH.saturating_sub(self.depth)) {
             Some(value) => Argument::Literal(value),
             None => Argument::Dynamic(self.text(expr.range())),
         }
@@ -920,8 +1019,11 @@ pub fn cut_text(text: &str) -> Option<&str> {
 /// `expr` as the JSON value the worker sends for it, when it is a literal:
 /// a string (an f-string with no placeholder too), an integer that fits 64
 /// bits, a finite float, `True`, `False`, `None`, or a list, tuple or dict
-/// of those with string keys. Anything else is known only when it runs.
-fn literal(expr: &Expr) -> Option<Value> {
+/// of those with string keys. Anything else is known only when it runs,
+/// and so is a literal nested deeper than `depth`.
+fn literal(expr: &Expr, depth: usize) -> Option<Value> {
+    let depth = depth.checked_sub(1)?;
+    let literal = |expr: &Expr| literal(expr, depth);
     match expr {
         Expr::StringLiteral(string) => Some(Value::String(string.value.to_str().to_owned())),
         Expr::FString(fstring) => {
