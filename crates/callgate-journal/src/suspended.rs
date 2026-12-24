@@ -2177,6 +2177,213 @@ mod tests {
         assert!(!store.give_back("run_9", &first).await.expect("give back"));
     }
 
+    /// `end_lease` ends a claim at once only from the claim that holds the
+    /// row, while it keeps no answer (finding 1 of the architect's read of
+    /// #396 at `178378a6`; item 5 of the read at `e838de3c`). Ended, the row
+    /// stays taken by the same claimer with a lease of 0, the given-back
+    /// pair, and the next claim takes it at once. Refused, and the row
+    /// unchanged: from a claim another claim replaced, from a lease that is
+    /// not the claim's, once an answer is kept, and on a row nobody claimed
+    /// or that is gone.
+    async fn ends_a_lease_only_from_its_own_claim(store: &dyn SuspendedStore) {
+        store
+            .put_suspended(&row("run_1", "apr_1"))
+            .await
+            .expect("put");
+        let first = store
+            .take_suspended("run_1", "apr_1", &claim("srv_a", 10))
+            .await
+            .expect("take")
+            .expect("taken")
+            .held();
+        assert!(store.end_lease("run_1", &first).await.expect("end lease"));
+        let ended = store.suspended("run_1").await.expect("peek").expect("row");
+        assert!(ended.taken, "{ended:?}");
+        assert_eq!(ended.claimer.as_deref(), Some("srv_a"), "{ended:?}");
+        assert_eq!(ended.lease_until_ms, 0, "{ended:?}");
+        // At once: no lease to wait out.
+        let second = store
+            .take_suspended("run_1", "apr_1", &claim("srv_b", 11))
+            .await
+            .expect("take")
+            .expect("taken again at once")
+            .held();
+        // Another claim holds it now.
+        assert!(!store.end_lease("run_1", &first).await.expect("end lease"));
+        // Not the claim's lease.
+        let other_lease = Held {
+            claimer: second.claimer.clone(),
+            lease_until_ms: second.lease_until_ms + 1,
+        };
+        assert!(
+            !store
+                .end_lease("run_1", &other_lease)
+                .await
+                .expect("end lease")
+        );
+        let held = store.suspended("run_1").await.expect("peek").expect("row");
+        assert_eq!(held.held(), second, "{held:?}");
+        // An answer kept under the claim: the claim is not ended.
+        assert!(
+            store
+                .put_answer("run_1", b"DONE", &second)
+                .await
+                .expect("answer")
+        );
+        assert!(!store.end_lease("run_1", &second).await.expect("end lease"));
+        let kept = store.suspended("run_1").await.expect("peek").expect("row");
+        assert_eq!(kept.answer.as_deref(), Some(b"DONE".as_slice()));
+        assert_eq!(kept.held(), second, "{kept:?}");
+        // A row nobody claimed, and a row that is gone.
+        store
+            .put_suspended(&row("run_2", "apr_2"))
+            .await
+            .expect("put");
+        assert!(!store.end_lease("run_2", &first).await.expect("end lease"));
+        assert_eq!(
+            store.suspended("run_2").await.expect("peek"),
+            Some(row("run_2", "apr_2"))
+        );
+        assert!(!store.end_lease("run_9", &first).await.expect("end lease"));
+    }
+
+    #[tokio::test]
+    async fn app_006_f1_a_claim_is_ended_at_once_only_from_its_own_claim_in_memory() {
+        ends_a_lease_only_from_its_own_claim(&MemoryStore::new()).await;
+    }
+
+    #[tokio::test]
+    async fn app_006_f1_a_claim_is_ended_at_once_only_from_its_own_claim_in_sqlite() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = SqliteStore::open(dir.path().join("journal.db"))
+            .await
+            .expect("store");
+        ends_a_lease_only_from_its_own_claim(&store).await;
+    }
+
+    /// `widen_claim` sets the row's `wall_ms` and the claim's lease only from
+    /// the claim that holds the row, while it keeps no answer (finding 4 of
+    /// the architect's read of #396 at `178378a6`; item 5 of the read at
+    /// `e838de3c`). Widened, both are set, and the claim as it was before
+    /// widens nothing again. Refused, and the row unchanged: from a claim
+    /// another claim replaced, from a lease that is not the claim's, once an
+    /// answer is kept, and on a row nobody claimed or that is gone.
+    async fn widens_a_claim_only_from_its_own_claim(store: &dyn SuspendedStore) {
+        store
+            .put_suspended(&row("run_1", "apr_1"))
+            .await
+            .expect("put");
+        let first = store
+            .take_suspended("run_1", "apr_1", &claim("srv_a", 10))
+            .await
+            .expect("take")
+            .expect("taken")
+            .held();
+        assert_eq!(first.lease_until_ms, 10 + 1_000 + LEASE_GRACE_MS);
+        let widened_lease = first.lease_until_ms + 60_000;
+        assert!(
+            store
+                .widen_claim("run_1", &first, 61_000, widened_lease)
+                .await
+                .expect("widen")
+        );
+        let widened = store.suspended("run_1").await.expect("peek").expect("row");
+        assert_eq!(widened.wall_ms, 61_000, "{widened:?}");
+        assert_eq!(widened.lease_until_ms, widened_lease, "{widened:?}");
+        assert_eq!(widened.claimer.as_deref(), Some("srv_a"), "{widened:?}");
+        // The claim as it was before: its lease is not the row's any more.
+        assert!(
+            !store
+                .widen_claim("run_1", &first, 121_000, widened_lease + 60_000)
+                .await
+                .expect("widen")
+        );
+        let now_held = widened.held();
+        // Past the widened lease another claim takes the row.
+        let second = store
+            .take_suspended("run_1", "apr_1", &claim("srv_b", widened_lease))
+            .await
+            .expect("take")
+            .expect("taken past the lease")
+            .held();
+        assert!(
+            !store
+                .widen_claim("run_1", &now_held, 121_000, second.lease_until_ms + 60_000)
+                .await
+                .expect("widen")
+        );
+        // Not the claim's lease.
+        let other_lease = Held {
+            claimer: second.claimer.clone(),
+            lease_until_ms: second.lease_until_ms + 1,
+        };
+        assert!(
+            !store
+                .widen_claim(
+                    "run_1",
+                    &other_lease,
+                    121_000,
+                    second.lease_until_ms + 60_000
+                )
+                .await
+                .expect("widen")
+        );
+        let held = store.suspended("run_1").await.expect("peek").expect("row");
+        assert_eq!(held.held(), second, "{held:?}");
+        assert_eq!(held.wall_ms, 61_000, "{held:?}");
+        // An answer kept under the claim: nothing is widened.
+        assert!(
+            store
+                .put_answer("run_1", b"DONE", &second)
+                .await
+                .expect("answer")
+        );
+        assert!(
+            !store
+                .widen_claim("run_1", &second, 121_000, second.lease_until_ms + 60_000)
+                .await
+                .expect("widen")
+        );
+        let kept = store.suspended("run_1").await.expect("peek").expect("row");
+        assert_eq!(kept.held(), second, "{kept:?}");
+        assert_eq!(kept.wall_ms, 61_000, "{kept:?}");
+        // A row nobody claimed, and a row that is gone.
+        store
+            .put_suspended(&row("run_2", "apr_2"))
+            .await
+            .expect("put");
+        assert!(
+            !store
+                .widen_claim("run_2", &first, 61_000, widened_lease)
+                .await
+                .expect("widen")
+        );
+        assert_eq!(
+            store.suspended("run_2").await.expect("peek"),
+            Some(row("run_2", "apr_2"))
+        );
+        assert!(
+            !store
+                .widen_claim("run_9", &first, 61_000, widened_lease)
+                .await
+                .expect("widen")
+        );
+    }
+
+    #[tokio::test]
+    async fn app_006_f4_a_claim_is_widened_only_from_its_own_claim_in_memory() {
+        widens_a_claim_only_from_its_own_claim(&MemoryStore::new()).await;
+    }
+
+    #[tokio::test]
+    async fn app_006_f4_a_claim_is_widened_only_from_its_own_claim_in_sqlite() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = SqliteStore::open(dir.path().join("journal.db"))
+            .await
+            .expect("store");
+        widens_a_claim_only_from_its_own_claim(&store).await;
+    }
+
     #[tokio::test]
     async fn app_002_n4_a_row_is_given_back_only_from_its_own_claim_in_memory() {
         gives_back_only_from_its_own_claim(&MemoryStore::new()).await;
