@@ -3105,6 +3105,105 @@ mod tests {
         leaves_a_live_run(&store, "sqlite").await;
     }
 
+    /// The delta read of #466 at `b757a8dd`, "tests and docs": two rows
+    /// only SQLite can hold, since the memory store's fields are integers.
+    /// - A row whose `live_until_ms` is not an integer says nothing of a
+    ///   run that may run, so `claim_to_end_unless_live` takes it at any
+    ///   time (the `typeof` rule): it does not decode, and nothing else
+    ///   ends it.
+    /// - A taken row whose `lease_until_ms` is not an integer is never
+    ///   claimable, by any claim and at any time: SQLite orders text after
+    ///   every number, so no claim's time is past it. It is not listed for
+    ///   the sweep either.
+    #[tokio::test]
+    async fn app_006_a_live_time_not_an_integer_is_claimable_to_end_and_a_lease_not_an_integer_never_is()
+     {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = SqliteStore::open(dir.path().join("journal.db"))
+            .await
+            .expect("store");
+        let edit = async |sql: &str| {
+            let changed = sqlx::query(sql)
+                .execute(store.pool())
+                .await
+                .expect("edit the row")
+                .rows_affected();
+            assert_eq!(changed, 1, "{sql}");
+        };
+
+        let mut live = row("run_1", "apr_1");
+        live.live_until_ms = u64::MAX >> 2;
+        store.put_suspended(&live).await.expect("row");
+        assert!(
+            !store
+                .claim_to_end_unless_live("run_1", &claim("here", 0))
+                .await
+                .expect("claim"),
+            "an integer live time still ahead keeps the run live"
+        );
+        edit("UPDATE suspended SET live_until_ms = 'soon' WHERE run_id = 'run_1'").await;
+        assert!(
+            store
+                .claim_to_end_unless_live("run_1", &claim("here", 0))
+                .await
+                .expect("claim"),
+            "a live time that is not an integer kept the row from being claimed to end"
+        );
+
+        store
+            .put_suspended(&row("run_2", "apr_2"))
+            .await
+            .expect("row");
+        edit(
+            "UPDATE suspended SET taken = 1, claimer = 'gone', lease_until_ms = 'never' \
+             WHERE run_id = 'run_2'",
+        )
+        .await;
+        for now_ms in [0, 5_000, u64::MAX >> 2] {
+            let at = claim("here", now_ms);
+            assert!(
+                !store.claim_to_end("run_2", &at).await.expect("claim"),
+                "claim_to_end at {now_ms}"
+            );
+            assert!(
+                !store
+                    .claim_to_end_unless_live("run_2", &at)
+                    .await
+                    .expect("claim"),
+                "claim_to_end_unless_live at {now_ms}"
+            );
+            assert!(
+                store
+                    .claim_suspended("run_2", "apr_2", &at)
+                    .await
+                    .expect("claim")
+                    .is_none(),
+                "claim_suspended at {now_ms}"
+            );
+            assert!(
+                store
+                    .unclaimed(now_ms, "", 100)
+                    .await
+                    .expect("list")
+                    .iter()
+                    .all(|row| row.run_id != "run_2"),
+                "listed for the sweep at {now_ms}"
+            );
+        }
+        let (taken, claimer, lease): (i64, Option<String>, String) = sqlx::query_as(
+            "SELECT taken, claimer, CAST(lease_until_ms AS TEXT) FROM suspended \
+             WHERE run_id = 'run_2'",
+        )
+        .fetch_one(store.pool())
+        .await
+        .expect("the row");
+        assert_eq!(
+            (taken, claimer.as_deref(), lease.as_str()),
+            (1, Some("gone"), "never"),
+            "the row was changed"
+        );
+    }
+
     #[tokio::test]
     async fn app_006_claim_to_end_leases_for_the_grace_in_both_stores() {
         ends_under_the_grace(&MemoryStore::new()).await;

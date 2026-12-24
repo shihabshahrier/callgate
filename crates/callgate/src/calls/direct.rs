@@ -35,10 +35,9 @@ use super::{
 use crate::listing::Lookup;
 use crate::recorded::{Recorded, Served};
 use crate::script::{
-    BeforeClaim, RowKind, before_claim, claimed, end_claimed_missing, ended_answer, ending, found_end,
-    joined,
-    journal_decided_once, kept_refusal, let_go, lost_claim, missing_request, retried_row, take,
-    take_retried, unread_request, waiting_run,
+    BeforeClaim, RowKind, before_claim, claimed, end_claimed_missing, ended_answer, ending,
+    found_end, joined, journal_decided_once, kept_refusal, let_go, lost_claim, missing_request,
+    retried_row, take, take_retried, unread_request, waiting_run,
 };
 use crate::sizes::Shaped;
 use crate::suspend::{

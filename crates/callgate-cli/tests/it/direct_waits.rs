@@ -6686,8 +6686,7 @@ async fn app_006_a_one_call_run_whose_call_came_back_with_no_end_ends_unknown_ou
 
 /// A script that asks for a refund in a loop (no plan approves it), and
 /// then makes a transfer, allowed, whose answer takes 5 s.
-const TRANSFER_AFTER_THE_ASK: &str =
-    "svc.ping()\nfor _ in range(1):\n    svc.refund(order='o-1')\nsvc.transfer(order='o-1')\nprint('done')\n";
+const TRANSFER_AFTER_THE_ASK: &str = "svc.ping()\nfor _ in range(1):\n    svc.refund(order='o-1')\nsvc.transfer(order='o-1')\nprint('done')\n";
 
 /// A script whose plan asks for its refund, and whose first call is a
 /// transfer, allowed, whose answer takes 5 s.

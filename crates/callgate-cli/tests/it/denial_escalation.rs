@@ -5350,8 +5350,7 @@ async fn app_006_a_request_closed_by_an_end_that_was_not_stored_is_never_journal
         sqlx::sqlite::SqlitePoolOptions::new()
             .max_connections(1)
             .connect_with(
-                sqlx::sqlite::SqliteConnectOptions::new()
-                    .filename(setup.path().join("journal.db")),
+                sqlx::sqlite::SqliteConnectOptions::new().filename(setup.path().join("journal.db")),
             )
             .await
             .expect("open the store")
@@ -5422,14 +5421,17 @@ async fn app_006_a_request_closed_by_an_end_that_was_not_stored_is_never_journal
         resumed["structuredContent"]["details"]["cause"], "request_missing",
         "{resumed}"
     );
-    assert_eq!(code_of(&again), "journal_error", "the second resume: {again}");
+    assert_eq!(
+        code_of(&again),
+        "journal_error",
+        "the second resume: {again}"
+    );
     let entries = journal_entries(setup.path()).await;
     assert_eq!(ends(&entries), 1, "the run's ends");
     let records: Vec<Value> = entries
         .iter()
         .filter(|e| {
-            e.kind == EntryKind::Approval
-                && e.data["approval_id"].as_str() == Some(closed.as_str())
+            e.kind == EntryKind::Approval && e.data["approval_id"].as_str() == Some(closed.as_str())
         })
         .map(|e| e.data.clone())
         .collect();
@@ -5441,12 +5443,13 @@ async fn app_006_a_request_closed_by_an_end_that_was_not_stored_is_never_journal
     assert_eq!(counted, 0, "the closed request counted a denial in c-1");
     // The mark that tells it from an expired request, in the row itself.
     let pool = open().await;
-    let mark: Option<i64> =
-        sqlx::query_scalar("SELECT json_extract(data, '$.closed') FROM approvals WHERE approval_id = ?1")
-            .bind(&closed)
-            .fetch_one(&pool)
-            .await
-            .expect("the closed request");
+    let mark: Option<i64> = sqlx::query_scalar(
+        "SELECT json_extract(data, '$.closed') FROM approvals WHERE approval_id = ?1",
+    )
+    .bind(&closed)
+    .fetch_one(&pool)
+    .await
+    .expect("the closed request");
     pool.close().await;
     assert_eq!(mark, Some(1), "the closed request carries no mark");
     assert_eq!(setup.received("refund"), 0);

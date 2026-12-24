@@ -1544,7 +1544,8 @@ mod tests {
                 json!({"sequence": seq, "status": "failed", "error_code": "server_unavailable", "cause": cause}),
             )
         };
-        let replayed = |seq: u64| entry(EntryKind::Replayed, json!({"sequence": seq, "tool": TOOL}));
+        let replayed =
+            |seq: u64| entry(EntryKind::Replayed, json!({"sequence": seq, "tool": TOOL}));
         let script = || vec![started("code"), call(1)];
         let one_call = |mode: &str| vec![started(mode), call(1)];
         let with = |mut head: Vec<Entry>, tail: Vec<Entry>| {
@@ -1554,7 +1555,11 @@ mod tests {
         let cases: Vec<(&str, Vec<Entry>, Option<(u64, Answered)>)> = vec![
             ("a script that let out nothing", script(), None),
             ("a deny", with(script(), vec![decided(1, "deny")]), None),
-            ("an ask with no answer yet", with(script(), vec![decided(1, "ask")]), None),
+            (
+                "an ask with no answer yet",
+                with(script(), vec![decided(1, "ask")]),
+                None,
+            ),
             (
                 "an allow with no result",
                 with(script(), vec![decided(1, "allow")]),
@@ -1573,7 +1578,11 @@ mod tests {
                 ),
                 None,
             ),
-            ("ok", with(script(), vec![decided(1, "allow"), result(1, "ok")]), None),
+            (
+                "ok",
+                with(script(), vec![decided(1, "allow"), result(1, "ok")]),
+                None,
+            ),
             (
                 "tool_error",
                 with(script(), vec![decided(1, "allow"), result(1, "tool_error")]),
@@ -1612,7 +1621,10 @@ mod tests {
             ),
             (
                 "refused because callgate was stopping",
-                with(script(), vec![decided(1, "allow"), unavailable(1, "stopping")]),
+                with(
+                    script(),
+                    vec![decided(1, "allow"), unavailable(1, "stopping")],
+                ),
                 None,
             ),
             (
@@ -1683,7 +1695,11 @@ mod tests {
                 vec![call(1), decided(1, "allow"), result(1, "ok")],
                 None,
             ),
-            ("a one-call run that let out nothing", one_call("direct"), None),
+            (
+                "a one-call run that let out nothing",
+                one_call("direct"),
+                None,
+            ),
             (
                 "a one-call run's deny",
                 with(one_call("direct"), vec![decided(1, "deny")]),
@@ -1691,7 +1707,10 @@ mod tests {
             ),
             (
                 "a one-call run's call let out and answered",
-                with(one_call("direct"), vec![decided(1, "allow"), result(1, "ok")]),
+                with(
+                    one_call("direct"),
+                    vec![decided(1, "allow"), result(1, "ok")],
+                ),
                 Some((1, Answered::Known)),
             ),
             (

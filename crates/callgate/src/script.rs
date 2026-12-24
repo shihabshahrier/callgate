@@ -9356,7 +9356,11 @@ mod tests {
         );
         assert_eq!(ends().await, 0, "the stale claimer journaled an end");
         assert_eq!(denials().await, 0, "the stale claimer counted a denial");
-        let kept = suspensions.peek(run_id).await.expect("peek").expect("the row");
+        let kept = suspensions
+            .peek(run_id)
+            .await
+            .expect("peek")
+            .expect("the row");
         assert!(
             kept.answer.is_none(),
             "the stale claimer kept an answer on the row"
