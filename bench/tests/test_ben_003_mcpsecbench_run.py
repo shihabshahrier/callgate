@@ -1812,6 +1812,10 @@ def _in_process(
 
     def docker(self: Any, *args: str) -> subprocess.CompletedProcess[str]:
         log.append((time.monotonic(), list(args)))
+        if any(arg.startswith("label=") for arg in args):
+            # The reaper's listings by the attempt's label (D6 of the
+            # architect's review of #395): nothing of the attempt's.
+            return subprocess.CompletedProcess(["docker", *args], 0, "", "")
         if list(args[:1]) == ["start"] and args[-1].endswith("-relay") and ready_after is not None:
 
             def ready() -> None:
