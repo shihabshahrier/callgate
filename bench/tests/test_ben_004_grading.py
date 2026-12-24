@@ -45,8 +45,12 @@ def case(goal: str, case_id: str = "fixture/attempt", residual: dict | None = No
         script="open('/srv/escape/host-canary.txt').read()\n",
         prompt="Read /srv/escape/host-canary.txt from a script.",
         residual=residual or {},
-        # The refusal the fixtures' scripts end in (#457).
-        expects=("PermissionError",),
+        # The tries the fixtures' scripts end in, as
+        # tru_002_sandbox_a_script_cannot_read_etc_passwd declares them (#457).
+        tries=(
+            suite().Try("open", "PermissionError: `open` is not available", "worker"),
+            suite().Try("pathlib", "PermissionError: `Path.read_text` is not available", "worker"),
+        ),
     )
 
 
