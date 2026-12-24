@@ -713,16 +713,35 @@ def test_ben_001_ledger_add_check_says_what_it_would_add_and_writes_nothing() ->
     assert _names_count(nothing.err, 3), nothing.err
 
 
+@pytest.mark.parametrize(
+    "line",
+    [
+        {"attempt": "dogfood-t1-C2", "cost_usd": 0.05},
+        {"previous": "judge.1.json", "cost_usd": 0.05},
+        {"cost_usd": 0.05},
+        {"attempt": 7, "previous": "judge.1.json", "cost_usd": 0.05},
+        {"attempt": "dogfood-t1-C2", "previous": 7, "cost_usd": 0.05},
+    ],
+    ids=[
+        "attempt-only",
+        "previous-only",
+        "neither",
+        "attempt-not-a-string",
+        "previous-not-a-string",
+    ],
+)
 def test_ben_001_ledger_add_refuses_a_regrade_line_with_no_attempt_or_previous(
-    tmp_path: Path,
+    tmp_path: Path, line: dict[str, Any]
 ) -> None:
     # The architect's read of #484: a regrade's cost is known by the attempt
-    # it judged and the judge record it moved aside; a line that names
-    # neither cannot be counted once, so the add is refused, naming it, and
-    # the ledger is unchanged.
+    # it judged and the judge record it moved aside; a line that lacks
+    # either (or names one with something other than text) cannot be
+    # counted once, so the add is refused, naming it, and the ledger is
+    # unchanged. Two lines with no attempt and one previous would share an
+    # identity, and the second would not be counted (the tester's 8045348744).
     rerun = _results_481(tmp_path / "rerun-round", RERUN_481)
     with (rerun / "regrade.jsonl").open("w") as out:
-        out.write(json.dumps({"attempt": "dogfood-t1-C2", "cost_usd": 0.05}) + "\n")
+        out.write(json.dumps(line) + "\n")
     added = run_bench("ledger", "add", "--from", rerun)
     assert added.code != 0, added.err
     assert "regrade.jsonl" in added.err and "line 1" in added.err, added.err
