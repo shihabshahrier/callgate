@@ -342,6 +342,30 @@ async fn exe_005_an_observed_optional_field_never_refuses_a_run() {
         json!({"to": "rahima@example.test", "body": "Your order shipped."}),
     )
     .await;
+    // Observed types do not reach the checker (the ruling on #251): to it,
+    // the result of a tool with no `outputSchema` is `Any`. Unpacked into a
+    // tool that takes `limit`, a `CustomerResult` would be a missing
+    // argument at the tool call itself, which a check refuses whatever its
+    // value; `Any` is not, so the script runs and the host's schema check
+    // refuses the call.
+    let unpacked = call(
+        &client,
+        "execute_code",
+        json!({"code": "c = shop.customer(id=2)\nprint(shop.count_orders(**c))\n"}),
+    )
+    .await;
+    assert_ne!(
+        code(&unpacked).as_deref(),
+        Some("type_error"),
+        "the checker saw the observed type: {}",
+        text(&unpacked)
+    );
+    assert!(
+        text(&unpacked).contains("invalid_arguments"),
+        "{}",
+        text(&unpacked)
+    );
+    assert_eq!(setup.calls_to("count_orders"), Vec::<Value>::new());
 }
 
 /// A2: a diagnostic inside `len(...)` within a tool call's keyword belongs

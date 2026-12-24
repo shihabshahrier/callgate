@@ -846,8 +846,10 @@ mod tests {
 
     /// A1: a mistyped keyword refuses only when its value is a literal
     /// constant: a number (with a unary minus), a string, bytes, `True`,
-    /// `False` or `None`. Every other value refuses nothing, whatever `ty`
-    /// says of its type. Each call here is mistyped to `ty`.
+    /// `False` or `None`. An f-string without a replacement field is a
+    /// string literal; one with a field is not (the ruling on #251). Every
+    /// other value refuses nothing, whatever `ty` says of its type. Each
+    /// call here is mistyped to `ty`.
     #[test]
     fn exe_005_only_a_literal_of_the_wrong_type_refuses() {
         let script = "repo.count(limit='7')\n\
@@ -856,6 +858,7 @@ mod tests {
                       repo.count(limit=None)\n\
                       alpha.lookup(key=True)\n\
                       alpha.lookup(key=-3)\n\
+                      repo.count(limit=f'seven')\n\
                       s = 'seven'\n\
                       repo.count(limit=s)\n\
                       repo.count(limit=s.upper)\n\
@@ -866,12 +869,13 @@ mod tests {
                       repo.count(limit={'7'})\n\
                       repo.count(limit={'n': 7})\n\
                       repo.count(limit=s if s else None)\n\
-                      repo.count(limit=lambda: 7)\n";
+                      repo.count(limit=lambda: 7)\n\
+                      repo.count(limit=f'{s}')\n";
         let found = findings(&Checker::default().check(&request(script, STUBS)));
         let refused: Vec<(u32, FindingKind)> = found.iter().map(|(l, k, _, _)| (*l, *k)).collect();
         assert_eq!(
             refused,
-            (1..=6)
+            (1..=7)
                 .map(|line| (line, FindingKind::ArgumentType))
                 .collect::<Vec<_>>(),
             "{found:#?}"
