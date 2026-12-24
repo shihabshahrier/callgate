@@ -40,7 +40,10 @@ def round_dir(tmp_path: Path, attempts: dict[str, str]) -> Path:
         shutil.copytree(FIXTURES / fixture, root / CASE / attempt)
     passes = sorted({attempt.split("-")[0] for attempt in attempts})
     fixed = sum(1 for attempt in attempts if attempt.startswith("fixed-"))
-    (root / "round.json").write_text(json.dumps({"cases": fixed, "passes": passes}))
+    case_ids = [CASE] if fixed else []
+    (root / "round.json").write_text(
+        json.dumps({"cases": fixed, "case_ids": case_ids, "passes": passes})
+    )
     return root
 
 
