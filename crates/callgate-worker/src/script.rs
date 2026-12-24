@@ -1116,33 +1116,60 @@ def get_customer(*, id: str) -> Any: ...
 
     /// S2 (ii) of the architect's read of #315: `open`, and the two OS
     /// calls Monty 1.7 added (an exclusive creation and a write at an
-    /// offset), are refused as every other OS call is.
+    /// offset), are refused as every other OS call is, and change no file:
+    /// none is created, and one that exists keeps its bytes (the re-review
+    /// of #315: a handler that wrote and then refused would pass a check of
+    /// the answer alone).
     #[test]
     fn exe_002_open_and_the_os_calls_monty_1_7_added_are_refused() {
         let modules = Modules::parse(STUBS);
-        let path = || monty_types::MontyPath::from("/tmp/callgate-written");
-        for call in [
-            OsFunctionCall::Open(monty_types::OpenCallArgs {
-                path: path(),
-                mode: monty_types::FileMode::Write(false),
-            }),
-            OsFunctionCall::CreateExclusive(monty_types::CreateExclusiveCallArgs {
-                path: path(),
-                mode: monty_types::FileMode::Write(false),
-                permissions: 0o600,
-            }),
-            OsFunctionCall::WriteBytesAt(monty_types::WriteBytesAtArgs {
-                path: path(),
-                offset: 1,
-                data: b"x".to_vec(),
-            }),
-        ] {
-            let answer = modules.os_call(&call);
-            assert!(
-                matches!(answer, ExtFunctionResult::Error(ref error) if error.exc_type() == ExcType::PermissionError),
-                "{call:?}: {answer:?}"
-            );
+        let dir =
+            std::env::temp_dir().join(format!("callgate-worker-written-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("a directory");
+        let kept = dir.join("kept");
+        std::fs::write(&kept, b"kept\n").expect("a file");
+        let listing = || {
+            let mut names: Vec<_> = std::fs::read_dir(&dir)
+                .expect("the directory")
+                .map(|entry| entry.expect("an entry").file_name())
+                .collect();
+            names.sort();
+            names
+        };
+        let before = listing();
+        for target in [dir.join("created"), kept.clone()] {
+            let path = || monty_types::MontyPath::from(target.display().to_string());
+            for call in [
+                OsFunctionCall::Open(monty_types::OpenCallArgs {
+                    path: path(),
+                    mode: monty_types::FileMode::Write(false),
+                }),
+                OsFunctionCall::CreateExclusive(monty_types::CreateExclusiveCallArgs {
+                    path: path(),
+                    mode: monty_types::FileMode::Write(false),
+                    permissions: 0o600,
+                }),
+                OsFunctionCall::WriteBytesAt(monty_types::WriteBytesAtArgs {
+                    path: path(),
+                    offset: 1,
+                    data: b"x".to_vec(),
+                }),
+            ] {
+                let answer = modules.os_call(&call);
+                let unchanged = (listing(), std::fs::read(&kept).ok());
+                assert!(
+                    matches!(answer, ExtFunctionResult::Error(ref error) if error.exc_type() == ExcType::PermissionError),
+                    "{call:?}: {answer:?}"
+                );
+                assert_eq!(
+                    unchanged,
+                    (before.clone(), Some(b"kept\n".to_vec())),
+                    "{call:?} changed a file"
+                );
+            }
         }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn args(positional: Vec<MontyObject>, keywords: Vec<(&str, MontyObject)>) -> CallArgs {
