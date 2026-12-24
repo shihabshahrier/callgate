@@ -1023,6 +1023,9 @@ fn number_value(number: &Number, negative: bool) -> Option<Value> {
 }
 
 #[cfg(test)]
+mod depth_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
