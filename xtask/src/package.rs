@@ -1622,7 +1622,10 @@ mod tests {
             );
         }
         for text in &texts {
-            assert!(root.join(text).is_file(), "NOTICE names {text}, which is not at the root");
+            assert!(
+                root.join(text).is_file(),
+                "NOTICE names {text}, which is not at the root"
+            );
         }
     }
 

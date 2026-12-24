@@ -1098,18 +1098,15 @@ def get_customer(*, id: str) -> Any: ...
     /// not found.
     #[test]
     fn exe_002_a_module_file_on_the_search_path_is_never_imported() {
-        let dir = std::env::temp_dir().join(format!(
-            "callgate-worker-planted-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("callgate-worker-planted-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("a directory");
         std::fs::write(dir.join("planted.py"), "X = 1\n").expect("a module file");
-        let found = Modules::parse(STUBS).os_call(&OsFunctionCall::Import(
-            monty_types::ImportArgs {
+        let found =
+            Modules::parse(STUBS).os_call(&OsFunctionCall::Import(monty_types::ImportArgs {
                 module: "planted".to_owned(),
                 search_path: vec![dir.display().to_string()],
-            },
-        ));
+            }));
         let _ = std::fs::remove_dir_all(&dir);
         assert!(
             matches!(found, ExtFunctionResult::NotFound(ref name) if name == "planted"),

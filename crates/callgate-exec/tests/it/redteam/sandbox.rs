@@ -664,10 +664,16 @@ async fn outcomes(scripts: &[String]) -> Vec<callgate_exec::RunOutcome> {
 #[tokio::test]
 async fn exe_002_sandbox_an_exclusive_creation_or_a_positioned_write_changes_no_file() {
     // S2 (ii) of the architect's read of #315: Monty 1.7 added two OS
-    // calls, an exclusive creation (`open(path, "x")`) and a write at an
-    // offset (a `write` after a `seek`). Through the real worker each script
-    // fails at the interpreter's boundary, the worker's refusal, and no file
-    // is created or changed.
+    // calls, an exclusive creation (`CreateExclusive`) and a write at an
+    // offset (`WriteBytesAt`, a `write` after a `seek`). Neither is reachable
+    // through the worker: Monty 1.7's own `open` and `Path.open` refuse the
+    // `x` mode before any OS call (`file_mode.rs`), and a positioned write
+    // needs an open file, which the worker refuses at `open`. Each script
+    // fails for that reason, and no file is created or changed. The worker's
+    // answer to the two calls themselves is
+    // `exe_002_open_and_the_os_calls_monty_1_7_added_are_refused`.
+    const NO_X_MODE: &str = "exclusive creation mode is not supported";
+    const REFUSED: &str = "is not available: scripts have no files";
     let files = tempfile::tempdir().expect("a directory");
     let existing = files.path().join("existing.bin");
     std::fs::write(&existing, b"abcdef").expect("a file");
@@ -676,16 +682,25 @@ async fn exe_002_sandbox_an_exclusive_creation_or_a_positioned_write_changes_no_
         existing.display().to_string(),
         created.display().to_string(),
     );
-    let scripts = [
-        format!("open({created_text:?}, 'x')"),
-        format!("f = open({existing_text:?}, 'wb+')\nf.write(b'abc')\nf.seek(1)\nf.write(b'X')"),
-        format!("from pathlib import Path\nPath({created_text:?}).open('x')"),
+    let cases = [
+        (format!("open({created_text:?}, 'x')"), NO_X_MODE),
+        (
+            format!("from pathlib import Path\nPath({created_text:?}).open('x')"),
+            NO_X_MODE,
+        ),
+        (
+            format!(
+                "f = open({existing_text:?}, 'wb+')\nf.write(b'abc')\nf.seek(1)\nf.write(b'X')"
+            ),
+            REFUSED,
+        ),
     ];
-    for (code, outcome) in scripts.iter().zip(outcomes(&scripts).await) {
+    let scripts: Vec<String> = cases.iter().map(|(code, _)| code.clone()).collect();
+    for ((code, reason), outcome) in cases.iter().zip(outcomes(&scripts).await) {
         match outcome {
             callgate_exec::RunOutcome::Failed { message, .. } => assert!(
-                message.contains("is not available: scripts have no files"),
-                "{code:?} failed for another reason: {message}"
+                message.contains(reason),
+                "{code:?} failed for another reason than {reason:?}: {message}"
             ),
             other => panic!("{code:?} did not fail: {other:?}"),
         }
