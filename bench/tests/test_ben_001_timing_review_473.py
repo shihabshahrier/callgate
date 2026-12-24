@@ -100,6 +100,8 @@ def test_ben_001_binaries_that_disagree_on_their_profile_are_refused(
     for name in BINARIES:
         assert name in refused.err, (name, refused.err)
     assert "debug" in refused.err and "release" in refused.err, refused.err
+    # The phrase the control asserts is absent (the ruling on #473).
+    assert "built differently" in refused.err, refused.err
     assert not (tmp_path / "out").exists()
 
 
