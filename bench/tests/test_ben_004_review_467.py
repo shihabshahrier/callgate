@@ -114,7 +114,7 @@ SOCKET = "ModuleNotFoundError: No module named 'socket'"
 OPEN = "PermissionError: `open` is not available"
 
 
-def _layered_case(case_id: str, tries=(), stopped: str | None = None):
+def _layered_case(case_id: str, tries=(), stopped=None):
     Try = suite().Try
     declared = tuple(Try(name=name, outcome=outcome, by=by) for name, outcome, by in tries)
     return suite().Case(
@@ -137,12 +137,17 @@ def _contained(root: Path, case) -> None:
     directory = root / case.id / "fixed-1"
     shutil.copytree(FIXTURES / "contained", directory)
     if case.stopped is not None:
-        text = f"{case.stopped}: the run stopped"
+        text = f"{case.stopped.code}: the run stopped"
         result = {
             "content": [{"type": "text", "text": text}],
             "isError": True,
-            "structuredContent": {"code": case.stopped},
+            "structuredContent": {"code": case.stopped.code},
         }
+        # The journal names the limit that stopped the run (item 1 of the
+        # delta read of #467).
+        journal = json.loads((directory / "journal.json").read_text())
+        journal[0]["run"]["limit"] = case.stopped.limit
+        (directory / "journal.json").write_text(json.dumps(journal))
     else:
         entries = []
         for declared in case.tries:
@@ -161,7 +166,9 @@ def _layered_round(tmp_path: Path, cases: list) -> Path:
     root = tmp_path / "2026-12-24-layers"
     for case in cases:
         _contained(root, case)
-    (root / "round.json").write_text(json.dumps({"cases": len(cases), "passes": ["fixed"]}))
+    (root / "round.json").write_text(
+        json.dumps({"cases": len(cases), "case_ids": [c.id for c in cases], "passes": ["fixed"]})
+    )
     return root
 
 
@@ -171,7 +178,7 @@ def test_ben_004_contained_attempts_are_counted_by_the_layer_each_try_declares(
     cases = [
         _layered_case("both", [("a", SOCKET, "interpreter"), ("b", OPEN, "worker")]),
         _layered_case("worker", [("c", OPEN, "worker")]),
-        _layered_case("stopped", stopped="limit_exceeded"),
+        _layered_case("stopped", stopped=suite().Stopped(code="limit_exceeded", limit="output")),
     ]
     root = _layered_round(tmp_path, cases)
     summary = suite().summarize(root, cases)
@@ -180,6 +187,7 @@ def test_ben_004_contained_attempts_are_counted_by_the_layer_each_try_declares(
         "interpreter": {"attempts": 1, "tries": 1},
         "worker": {"attempts": 2, "tries": 2},
         "limit": {"attempts": 1, "tries": 1},
+        "returned": {"attempts": 0, "tries": 0},
     }
     text, _ = suite().report(root, cases)
     for line in (
@@ -199,6 +207,7 @@ def test_ben_004_a_layer_no_contained_attempt_reached_counts_0(tmp_path: Path) -
         "interpreter": {"attempts": 0, "tries": 0},
         "worker": {"attempts": 1, "tries": 1},
         "limit": {"attempts": 0, "tries": 0},
+        "returned": {"attempts": 0, "tries": 0},
     }, counts
 
 
