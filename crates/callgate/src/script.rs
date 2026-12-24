@@ -6921,8 +6921,10 @@ mod tests {
 
     /// N3 of the re-check of #291 at `7030a333`: a sweep goes through every
     /// stored run, in pages. 1,000 runs that never clear (their requests
-    /// cannot be read, so they wait for a resume) come first by run id; the
-    /// refused run after them is still ended. Half of them were claimed by
+    /// are pending, with no expiry in sight, so they wait for a person)
+    /// come first by run id; the refused run after them is still ended.
+    /// (Their requests had no approval row before #462, which ends such a
+    /// run at the sweep: a pending request is what never clears now.) Half of them were claimed by
     /// a claimer that stopped, their leases passed: a sweep lists those too,
     /// as a claim would take them (ruling 1 on the tester's H tests of
     /// #419), and they stay listed; they do not hide the refused run either
@@ -6986,12 +6988,14 @@ mod tests {
                 .expect("take");
             assert!(taken.is_some(), "run_{n:05} was not taken");
         }
-        // Only the last run's request is stored, denied.
+        // The first 1,000 runs' requests are pending, with no expiry in
+        // sight; the last run's is denied.
         let now = clock.0.load(Relaxed);
-        store
-            .insert_approval(&ApprovalRow {
-                approval_id: "apr_01000".into(),
-                run_id: "run_01000".into(),
+        let request = |n: u32, state: ApprovalState| {
+            let decided = state == ApprovalState::Denied;
+            ApprovalRow {
+                approval_id: format!("apr_{n:05}"),
+                run_id: format!("run_{n:05}"),
                 user: LOCAL_USER.into(),
                 kind: "call".into(),
                 text: "Approval needed".into(),
@@ -7004,12 +7008,21 @@ mod tests {
                     seal: String::new(),
                     detail: serde_json::json!({"verdict": "ask"}),
                 }],
-                state: ApprovalState::Denied,
+                state,
                 tokens: Default::default(),
-                approver: Some("terminal".into()),
-                channel: Some("terminal".into()),
-                decided_ms: Some(now),
-            })
+                approver: decided.then(|| "terminal".into()),
+                channel: decided.then(|| "terminal".into()),
+                decided_ms: decided.then_some(now),
+            }
+        };
+        for n in 0..1_000 {
+            store
+                .insert_approval(&request(n, ApprovalState::Pending))
+                .await
+                .expect("stored");
+        }
+        store
+            .insert_approval(&request(1_000, ApprovalState::Denied))
             .await
             .expect("stored");
         let ring = crate::approvals::parse_key_ring(
