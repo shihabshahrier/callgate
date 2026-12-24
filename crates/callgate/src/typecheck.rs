@@ -1373,7 +1373,15 @@ mod tests {
             checks.state()
         );
         let (checked, took) = check_within(&checks, budget, Duration::from_secs(5)).await;
-        assert_eq!(checked, Checked::Unchecked(Cause::Unavailable));
+        // Refused a check, with the pause as it was (the ruling 8043458653).
+        match checked {
+            Checked::Paused(TypeCheckPause {
+                failures: 3,
+                reason: callgate_journal::PauseReason::Budget,
+                left_ms,
+            }) => assert!((1..=800).contains(&left_ms), "{left_ms}"),
+            other => panic!("{other:?}"),
+        }
         assert!(took < Duration::from_millis(150), "{took:?}");
         tokio::time::sleep(Duration::from_millis(900)).await;
         let before = lines_in(&starts);
@@ -1438,7 +1446,7 @@ mod tests {
         }
         let unavailable = answers
             .iter()
-            .filter(|checked| **checked == Checked::Unchecked(Cause::Unavailable))
+            .filter(|checked| matches!(checked, Checked::Paused(_)))
             .count();
         let timeout = answers
             .iter()
@@ -1456,6 +1464,36 @@ mod tests {
                 left > Duration::from_millis(400) && left <= Duration::from_millis(800),
                 "doubled once: {left:?}"
             ),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// A script refused a check while starts fail gets the pause as it was
+    /// then (A-7, the architect's ruling 8043458653): three failures,
+    /// `start_failed`, and what the window had left.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn exe_005_a_script_refused_while_starts_fail_gets_the_pause() {
+        let dir = tempfile::tempdir().expect("dir");
+        let checks = Arc::new(TypeChecks::with_limits(
+            fake_checker(dir.path(), "broken", false, "exit 1"),
+            1,
+            CHECK_WALL,
+            Duration::from_secs(5),
+        ));
+        for n in 1..=3 {
+            let (checked, _) =
+                check_within(&checks, Duration::from_secs(5), Duration::from_secs(10)).await;
+            assert_eq!(checked, Checked::Unchecked(Cause::Crash), "start {n}");
+        }
+        let (checked, _) =
+            check_within(&checks, Duration::from_secs(5), Duration::from_secs(10)).await;
+        match checked {
+            Checked::Paused(TypeCheckPause {
+                failures: 3,
+                reason: callgate_journal::PauseReason::StartFailed,
+                left_ms,
+            }) => assert!((4_000..=5_000).contains(&left_ms), "{left_ms}"),
             other => panic!("{other:?}"),
         }
     }

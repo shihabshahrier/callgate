@@ -718,3 +718,44 @@ async fn exe_005_an_unchecked_script_runs_and_its_run_says_why() {
         "{shown:#}"
     );
 }
+
+/// EXE-005 (A-7 of the delta read of #251, the architect's ruling
+/// 8043458653): with a checker that cannot start, `serve` pauses checks
+/// after three failures, and the run of a script refused a check while
+/// they are paused shows the pause where `runs show --json` shows the
+/// record: `unavailable`, its failures, `start_failed`, and `until`, later
+/// than the record's own time.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exe_005_runs_show_has_the_pause_of_a_script_refused_a_check() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let project = Project::new("code");
+    let dead = project.dir.path().join("dead-checker");
+    std::fs::write(&dead, "#!/bin/sh\nexit 1\n").expect("write the dead checker");
+    std::fs::set_permissions(&dead, std::fs::Permissions::from_mode(0o755))
+        .expect("make it runnable");
+    let (_serve, client) = project
+        .serve_with(&[("CALLGATE_TYPECHECK", dead.as_os_str())])
+        .await;
+    let mut seen = Vec::new();
+    for _ in 0..6 {
+        let run = call(&client, "execute_code", json!({"code": "print(1)\n"})).await;
+        assert_ne!(run.is_error, Some(true), "{}", text(&run));
+        let type_check = project.newest_run()["run"]["type_check"].clone();
+        seen.push(type_check.clone());
+        if type_check["cause"] == "unavailable" {
+            assert_eq!(type_check["state"], "unchecked", "{type_check}");
+            assert!(
+                type_check["failures"].as_u64().is_some_and(|n| n >= 3),
+                "{type_check}"
+            );
+            assert_eq!(type_check["reason"], "start_failed", "{type_check}");
+            let at = type_check["at"].as_str().expect("at");
+            let until = type_check["until"].as_str().expect("until");
+            assert!(until > at, "{type_check}");
+            assert!(type_check.get("until_ms").is_none(), "{type_check}");
+            return;
+        }
+    }
+    panic!("no script was refused a check: {seen:?}");
+}

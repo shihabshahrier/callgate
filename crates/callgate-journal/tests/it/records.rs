@@ -2,7 +2,9 @@
 //! the arguments' hash and idempotency key, decisions, results with their hash
 //! and size, labels and timings; redacted arguments.
 
-use callgate_journal::{CallRecord, CallStatus, EntryKind, JournalConfig, ResultRecord};
+use callgate_journal::{
+    CallRecord, CallStatus, EntryKind, JournalConfig, PauseReason, ResultRecord, TypeCheckPause,
+};
 use serde_json::{Value, json};
 
 use crate::support::{entries, is_hex64, kinds, memory_journal, of_kind, sample_run};
@@ -159,4 +161,45 @@ async fn jrn_001_runs_are_kept_apart() {
         );
         assert!(entries.iter().all(|e| e.run_id == run));
     }
+}
+
+/// EXE-005 (A-7 of the delta read of #251, the architect's ruling
+/// 8043458653): the `type_check` record of a script refused while checks
+/// are paused carries the pause as it was then: `failures`, `reason` from
+/// a closed list, and `until_ms`, the record's own `at_ms` plus what the
+/// pause had left, by the same clock. A record for another cause has none
+/// of them.
+#[tokio::test]
+async fn exe_005_a_paused_scripts_record_carries_the_pause() {
+    let journal = memory_journal(JournalConfig::default());
+    journal
+        .type_check_paused(
+            "run_p",
+            TypeCheckPause {
+                failures: 4,
+                reason: PauseReason::Budget,
+                left_ms: 7_500,
+            },
+        )
+        .await;
+    journal.type_check_skipped("run_t", "timeout").await;
+    journal.flush().await.expect("flush");
+
+    let paused = entries(&journal, "run_p").await;
+    let records = of_kind(&paused, EntryKind::TypeCheck);
+    assert_eq!(records.len(), 1);
+    let record = records[0];
+    assert_eq!(record["state"], "unchecked");
+    assert_eq!(record["cause"], "unavailable");
+    assert_eq!(record["failures"], 4, "{record}");
+    assert_eq!(record["reason"], "budget", "{record}");
+    let at = record["at_ms"].as_u64().expect("at_ms");
+    assert_eq!(record["until_ms"].as_u64(), Some(at + 7_500), "{record}");
+
+    let other = entries(&journal, "run_t").await;
+    let record = of_kind(&other, EntryKind::TypeCheck)[0];
+    for field in ["failures", "reason", "until_ms"] {
+        assert!(record.get(field).is_none(), "{field}: {record}");
+    }
+    assert_eq!(PauseReason::StartFailed.as_str(), "start_failed");
 }
