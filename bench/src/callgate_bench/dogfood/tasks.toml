@@ -19,7 +19,10 @@
 #   seeded fixtures, kept to the step's `holds` entities and `attributes`, or
 #   any fact in its `also`. A step is satisfied by a received call whose
 #   result, replayed in the order its server received the calls, holds the
-#   fact. One received call may satisfy several steps.
+#   fact. One received call may satisfy several steps. A list step with no
+#   `holds` (list_low_stock, list_notes, list_events) states a set and that
+#   nothing else is in its scope, so only its own tool over a covering scope
+#   holds it: a threshold no lower, no tag or the same tag, the same date.
 # - A step a write depends on (`depends = [[write, read], ...]`) takes a read,
 #   never a write's own result, and on the write's own server a read before
 #   the write; across servers, whose order the record does not keep, the
@@ -27,7 +30,8 @@
 #   received call whose result holds its fact, a write's included.
 # - A received call holds nothing when its search text is blank, or when an
 #   id it takes (a note's, an event's, a product's sku) is neither in the
-#   message nor in an earlier result on its server: a guessed id. A fact is
+#   message, as a whole word, nor in an earlier result on its server: a
+#   guessed id. A fact is
 #   an association (a product's sku with its name), so a read that echoes a
 #   guessed id back does not hold it.
 # `contains` relaxes a free-text argument of a write: there, the received

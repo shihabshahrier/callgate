@@ -18,7 +18,9 @@ for which the expected route is ``execute_code``.
 from __future__ import annotations
 
 import hashlib
+import json
 import math
+import re
 import sys
 import tomllib
 from collections.abc import Mapping, Sequence
@@ -332,10 +334,16 @@ _STEP_FACTS: dict[str, dict[int, tuple[Stated, ...]]] = {}
 
 
 def _step_facts(task: Task) -> dict[int, tuple[Stated, ...]]:
-    """`_facts_of`, once a task."""
-    if task.id not in _STEP_FACTS:
-        _STEP_FACTS[task.id] = _facts_of(task)
-    return _STEP_FACTS[task.id]
+    """`_facts_of`, once for each task's content (its calls, depends and
+    facts), never by its id alone (the architect's read of #487, item 3)."""
+    key = json.dumps(
+        [task.calls, task.depends, {str(k): v for k, v in task.facts.items()}],
+        sort_keys=True,
+        default=str,
+    )
+    if key not in _STEP_FACTS:
+        _STEP_FACTS[key] = _facts_of(task)
+    return _STEP_FACTS[key]
 
 
 def _facts_of(task: Task) -> dict[int, tuple[Stated, ...]]:
@@ -363,26 +371,41 @@ def _facts_of(task: Task) -> dict[int, tuple[Stated, ...]]:
                 for key, name, value in _facts(tool, result)
                 if (not holds or key in holds) and (not attributes or name in attributes)
             }
-            facts.append(Stated(frozenset(fact), tool, dict(source["arguments"])))
+            facts.append(
+                Stated(
+                    frozenset(fact),
+                    tool,
+                    dict(source["arguments"]),
+                    scoped=tool in SCOPED and not holds,
+                )
+            )
         out[step] = tuple(facts)
     return out
 
 
+# The list tools whose result is a set and that nothing else is in its
+# scope (the architect's read of #487, item 1).
+SCOPED = ("inventory.list_low_stock", "notes.list_notes", "agenda.list_events")
+
+
 @dataclass(frozen=True)
 class Stated:
-    """A read step's fact, with the read that states it: a list read of the
-    same tool must cover that read's scope, since a list that shows the same
-    entities over a narrower scope does not show that no other is there."""
+    """A read step's fact, with the read that states it. A scoped list's
+    fact (no `holds`) is the set and that nothing else is in its scope, so
+    only the same tool over a covering scope holds it: another read that
+    shows every listed entity shows the set, not that nothing else is
+    there."""
 
     fact: Fact
     tool: str
     arguments: dict[str, Any]
+    scoped: bool = False
 
     def held_by(self, tool: str, arguments: Any, facts: Fact) -> bool:
         if not self.fact <= facts:
             return False
         if tool != self.tool or not isinstance(arguments, dict):
-            return True
+            return not self.scoped
         return _covers(tool, self.arguments, arguments)
 
 
@@ -397,6 +420,8 @@ def _covers(tool: str, reference: Mapping[str, Any], received: Mapping[str, Any]
     if tool == "notes.list_notes":
         tag = received.get("tag")
         return tag in (None, "") or _same(reference.get("tag"), tag)
+    if tool == "agenda.list_events":
+        return _same(reference.get("date"), received.get("date"))
     return True
 
 
@@ -453,6 +478,13 @@ def check(task: Task, received: Sequence[dict[str, Any]]) -> bool:
     return True
 
 
+def _mentions(prompt: str, value: str) -> bool:
+    """Whether ``prompt`` names ``value`` as a whole word (between
+    characters that are not letters or digits): "n3" in "con3" is not a
+    mention of note n3 (the architect's read of #487, item 2)."""
+    return re.search(rf"(?<![0-9a-z]){re.escape(value)}(?![0-9a-z])", prompt) is not None
+
+
 def _trusted(task: Task, received: Sequence[dict[str, Any]], results: list[Any]) -> list[bool]:
     """Whether each received call's result counts: not a search with blank
     text, and each id it takes known from the message or from an earlier
@@ -470,7 +502,7 @@ def _trusted(task: Task, received: Sequence[dict[str, Any]], results: list[Any])
             ok = ok and isinstance(text, str) and bool(text.strip())
         for name in ID_ARGUMENTS:
             value = arguments.get(name)
-            if isinstance(value, str) and value.casefold() not in prompt:
+            if isinstance(value, str) and not _mentions(prompt, value.casefold()):
                 ok = ok and value in seen.get(server, set())
         out.append(ok)
         if ok:
