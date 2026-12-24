@@ -545,14 +545,27 @@ impl Approver {
                 }
             };
         }
-        // A call kept here that no longer runs, whose request has no
-        // approval row (#462): there is no run to join from the request, and
-        // the stored run's claim, below, ends the run (item 1 of the review
-        // of #466). Without this, the retry on the `serve` whose call asked
-        // would be answered `taint_unavailable` until the request expired.
+        // A call kept here that no longer runs and is still the stored one
+        // (it noted its run stored waiting on the request, and did not go
+        // on), whose request has no approval row (#462), for a retry that
+        // goes the stored run's way below: there is no run to join from the
+        // request, and the stored run's claim ends the run (item 1 of the
+        // review of #466). Without this, the retry on the `serve` whose call
+        // asked would be answered `taint_unavailable` until the request
+        // expired. In every other case the join decides first, and a call
+        // it withholds is put back: a kept call's own result is never given
+        // unjoined (item 1 of the delta read of #466).
         let running = waiting.as_ref().is_some_and(Waiting::running);
-        let missing =
-            waiting.is_some() && !running && matches!(self.engine().row(&id).await, Ok(None));
+        let resumes = state.run_id.is_some()
+            && resume.is_some()
+            && !running
+            && (!state.plan || stored_plan)
+            && state.expires_at_ms > now;
+        let missing = resumes
+            && waiting
+                .as_ref()
+                .is_some_and(|waiting| waiting.stored.on(&id))
+            && matches!(self.engine().row(&id).await, Ok(None));
         if waiting.is_some()
             && !missing
             && let Err(withheld) = self.joined(&id, from, joins).await
@@ -640,11 +653,13 @@ impl Approver {
         let id = state.approval_id.as_str();
         // A request with no approval row takes no answer: the store was
         // changed, and the stored run's claim, below, ends it with
-        // `journal_error` (#462). A call kept here for it no longer runs
-        // (this is only reached for one that does not): it is dropped, and
-        // its `approval_pending` is no answer to give (item 1 of the review
-        // of #466).
-        if matches!(self.engine().row(id).await, Ok(None)) {
+        // `journal_error` (#462). A call kept here for it no longer runs and
+        // is still the stored one (`retry` joins first for any other): it is
+        // dropped, and its `approval_pending` is no answer to give (item 1
+        // of the review of #466). A call that went on is not dropped here.
+        if waiting.as_ref().is_none_or(|waiting| waiting.stored.on(id))
+            && matches!(self.engine().row(id).await, Ok(None))
+        {
             drop(waiting);
             return self.stored_retry(mcp, from, resume, id, run_id).await;
         }

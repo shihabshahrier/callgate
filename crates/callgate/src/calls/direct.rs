@@ -552,24 +552,13 @@ impl Calls {
                 if !ending(suspensions, &row).await {
                     return lost_claim(self, suspensions, run_id, claim, from).await;
                 }
-                // A row claimed again whose earlier claimer sent the call:
-                // what was sent is checked first (item 8), so the run ends
-                // `unknown_outcome`, as below, and not `request_missing`,
-                // whose words are about calls not sent. A chain that cannot
-                // be read is left to `end_claimed_missing`, which reads it
-                // again and ends nothing.
-                if let Ok(recorded) = Recorded::read(&self.journal, run_id).await
-                    && let Served::Stop(error) = recorded
-                        .serve(&self.journal, SEQUENCE, &call.full_name(), &call.arguments)
-                        .await
-                    && error.code() == ErrorCode::UnknownOutcome
-                {
-                    let error = sent_before(run_id, &call.name, &call.full_name());
-                    return self
-                        .end_unsent(suspensions, &row, claim, &error, true, from)
-                        .await;
-                }
-                return end_claimed_missing(
+                // The chain is read once there: an end in it is answered
+                // first; then a call an earlier claimer sent, with no
+                // result, ends the run `unknown_outcome`, not
+                // `request_missing`, whose words are about calls not sent
+                // (items 7 and 8 of the review of #466; item 2 of its delta
+                // read). Nothing is journaled to find out.
+                return match end_claimed_missing(
                     self,
                     suspensions,
                     &row,
@@ -577,8 +566,13 @@ impl Calls {
                     &waits,
                     &missing,
                     false,
+                    true,
                 )
-                .await;
+                .await
+                {
+                    Some(answer) => answer,
+                    None => lost_claim(self, suspensions, run_id, claim, from).await,
+                };
             }
             Err(error) => {
                 return unread_request(self, suspensions, &row, claim, false, &error).await;

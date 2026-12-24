@@ -431,6 +431,29 @@ impl Recorded {
     }
 }
 
+/// Whether call `seq` of a run whose chain is `entries` was sent and has
+/// no outcome recorded: an `allow` for it with no result after it, a result
+/// refused because callgate was stopping aside, since that sent nothing
+/// (data.md, "Idempotency"). [`Recorded::serve`] answers such a call
+/// `unknown_outcome`; this asks the same of the entries alone, and
+/// journals nothing (item 2 of the architect's delta read of #466).
+pub(crate) fn sent_unanswered(entries: &[Entry], seq: u64) -> bool {
+    let mut sent = false;
+    let mut answered = false;
+    for entry in entries
+        .iter()
+        .filter(|entry| entry.data["sequence"].as_u64() == Some(seq))
+    {
+        match entry.kind {
+            EntryKind::Decision if entry.data["verdict"] == "allow" => sent = true,
+            EntryKind::Result if refused_stopping(&entry.data) => sent = false,
+            EntryKind::Result => answered = true,
+            _ => {}
+        }
+    }
+    sent && !answered
+}
+
 /// Whether result entry `data` is a call refused because callgate was
 /// stopping: `failed`, `server_unavailable`, cause `stopping` (data.md,
 /// "Idempotency"). Nothing was written to the server.
@@ -442,7 +465,7 @@ fn refused_stopping(data: &Value) -> bool {
 
 /// `unknown_outcome`: call `seq` to `tool` was sent and its result never
 /// recorded.
-fn unknown_outcome(run_id: &str, seq: u64, tool: &str) -> ModelError {
+pub(crate) fn unknown_outcome(run_id: &str, seq: u64, tool: &str) -> ModelError {
     ModelError::new(
         ErrorCode::UnknownOutcome,
         format!(

@@ -1121,7 +1121,10 @@ async fn also_of<'c>(
 
 impl SqliteStore {
     /// [`SuspendedStore::claim_to_end`], and with `unless_live` also not a
-    /// row whose run may still run.
+    /// row whose run may still run. A `live_until_ms` that is not an
+    /// integer says nothing of a run that may run, and is not live: the row
+    /// it is on does not decode, and nothing else ends such a row (item 6
+    /// of the architect's delta read of #466).
     async fn claim_to_end_where(
         &self,
         run_id: &str,
@@ -1134,7 +1137,8 @@ impl SqliteStore {
                  lease_until_ms = ?3 + ?4
              WHERE run_id = ?1 AND answer IS NULL
                  AND (taken = 0 OR lease_until_ms <= ?3)
-                 AND (?5 = 0 OR live_until_ms <= ?3)",
+                 AND (?5 = 0 OR typeof(live_until_ms) != 'integer'
+                      OR live_until_ms <= ?3)",
         )
         .bind(run_id)
         .bind(&claim.claimer)

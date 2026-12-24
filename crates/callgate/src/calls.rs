@@ -56,7 +56,7 @@ use crate::tool_labels::ToolLabels;
 const SEQUENCE: u64 = 1;
 
 mod direct;
-pub(crate) use direct::{Retried, Shaper};
+pub(crate) use direct::{Retried, Shaper, sent_before};
 
 /// The user every run acts for until callers authenticate (Phase 4): the
 /// one local principal, a constant, never the operating system's user

@@ -5192,10 +5192,13 @@ async fn app_008_e_a_stale_claimers_denial_end_is_not_journaled() {
 /// A person's decision is always in the journal: the decided request gets
 /// its `approval` record, once, as `end_refused` journals it, and a denial
 /// counts one in the run's conversation, as there. An approval counts
-/// none. The run's end stays `journal_error`, cause `request_missing`.
+/// none. A request nobody decided (`none`) is closed, stored expired, with
+/// no `approval` record and no denial counted (item 5 of the review of
+/// #466). The run's end stays `journal_error`, cause `request_missing`.
 #[rstest::rstest]
 #[case::denied("deny")]
 #[case::approved("approve")]
+#[case::pending("none")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_006_a_decided_sibling_of_a_missing_request_keeps_its_record_and_its_denial(
     #[case] verdict: &str,
@@ -5212,8 +5215,10 @@ async fn app_006_a_decided_sibling_of_a_missing_request_keeps_its_record_and_its
     stop(child, client).await;
     let decided = refund["id"].as_str().expect("an id").to_owned();
     let gone = unlisted["id"].as_str().expect("an id").to_owned();
-    let run = setup.callgate(&["approvals", verdict, &decided]);
-    assert_eq!(run.code, Some(0), "{verdict}: {}", run.stderr);
+    if verdict != "none" {
+        let run = setup.callgate(&["approvals", verdict, &decided]);
+        assert_eq!(run.code, Some(0), "{verdict}: {}", run.stderr);
+    }
     let pool = sqlx::sqlite::SqlitePoolOptions::new()
         .max_connections(1)
         .connect_with(
@@ -5250,9 +5255,28 @@ async fn app_006_a_decided_sibling_of_a_missing_request_keeps_its_record_and_its
         .collect();
     assert_eq!(
         records.len(),
-        1,
+        usize::from(verdict != "none"),
         "{verdict}: the decided request's `approval` records: {records:?}"
     );
+    if verdict == "none" {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                sqlx::sqlite::SqliteConnectOptions::new()
+                    .filename(setup.path().join("journal.db"))
+                    .read_only(true),
+            )
+            .await
+            .expect("open the store");
+        let state: String =
+            sqlx::query_scalar("SELECT state FROM approvals WHERE approval_id = ?1")
+                .bind(&decided)
+                .fetch_one(&pool)
+                .await
+                .expect("the other request");
+        pool.close().await;
+        assert_eq!(state, "expired", "the other request was not closed");
+    }
     let counted = denials_counted(&setup, "c-1").await.unwrap_or(0);
     let want = i64::from(verdict == "deny");
     assert_eq!(counted, want, "{verdict}: the denials counted in c-1");
