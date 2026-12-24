@@ -451,6 +451,11 @@ pub struct ResultView {
     pub at: Option<String>,
     /// The model-facing code of a call that did not succeed.
     pub error_code: Option<String>,
+    /// Why a `server_unavailable` call was not made, as the result entry
+    /// holds it: one of the causes callgate names
+    /// ([`callgate_journal::SERVER_UNAVAILABLE_CAUSES`]; `stopping`: nothing
+    /// was sent), or `None` (#445 follow-up).
+    pub cause: Option<String>,
     /// How many times a resume served it from the recorded results
     /// (`replayed` records; JRN-004).
     pub replayed: u64,
@@ -567,6 +572,7 @@ impl CallView {
                 result.insert("duration_ms".into(), json!(r.duration_ms));
                 result.insert("at".into(), json!(r.at));
                 result.insert("error_code".into(), json!(r.error_code));
+                result.insert("cause".into(), json!(r.cause));
                 result.insert("replayed".into(), json!(r.replayed));
                 if let Some(truncated) = &r.truncated {
                     result.insert("truncated".into(), truncated.clone());
@@ -838,6 +844,7 @@ fn call_view(seq: u64, data: &Value) -> CallView {
             duration_ms: None,
             at: data["at_ms"].as_u64().and_then(rfc3339),
             error_code: text(&data["code"]),
+            cause: None,
             replayed: 0,
             truncated: None,
         }),
@@ -858,6 +865,7 @@ fn result_view(data: &Value) -> ResultView {
         duration_ms: data["duration_ms"].as_u64(),
         at: data["at_ms"].as_u64().and_then(rfc3339),
         error_code: text(&data["error_code"]),
+        cause: text(&data["cause"]),
         replayed: 0,
         truncated: data.get("truncated").filter(|t| t.is_object()).cloned(),
     }
