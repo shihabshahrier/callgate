@@ -2695,6 +2695,87 @@ async fn jrn_001_doctor_shows_the_wal_and_the_stores_totals_and_no_warning_on_a_
     assert!(fix.is_empty(), "a fix on a quiet store: {fix}");
 }
 
+/// #472, the operator's view (the tester's point 3 of 8042691643; ruled
+/// in 8040462377): a restart write a reader keeps from restarting the WAL
+/// is counted as a restart write and not as a restart, so `doctor` shows
+/// restart writes ahead of restarts, in its text and in `--json`. The steps
+/// are the blocked restart write's
+/// (`jrn_001_a_restart_write_a_reader_keeps_from_restarting_counts_no_restart`):
+/// the task, held at its first quiet trigger, makes its restart write once
+/// a reader's snapshot holds every frame, and SQLite cannot restart the
+/// WAL under it. `doctor` runs once `serve` has stopped and the reader has
+/// let go, so its figures are exact.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_001_doctor_shows_restart_writes_ahead_of_restarts_when_a_reader_blocked_one() {
+    let setup = Setup::new();
+    let serve = setup.serve("serve", &["quiet", "restart_write"]).await;
+    note(&serve.client).await;
+    call(&serve.client, "get_tool", json!({"name": "svc.note"})).await;
+    finished_runs(&setup.journal(), 1).await;
+    setup.held("quiet").await;
+    let (pool, snapshot) = snapshot(&setup.journal()).await;
+    let salt = wal_first_salt(&setup.wal()).expect("a WAL header");
+    let before = counts(&setup.journal()).await;
+    let in_use = wal_in_use(&setup.wal());
+    setup.release("quiet");
+    setup.held("restart_write").await;
+    setup.release("restart_write");
+    let deadline = Instant::now() + WITHIN;
+    while wal_in_use(&setup.wal()) <= in_use {
+        assert!(
+            Instant::now() < deadline,
+            "the restart write was never made"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        wal_first_salt(&setup.wal()),
+        Some(salt),
+        "the WAL restarted under the reader"
+    );
+    serve.stop().await;
+    snapshot.rollback().await.expect("the reader lets go");
+    pool.close().await;
+    let after = counts(&setup.journal()).await;
+    assert_eq!(
+        (after.restart_writes, after.restarts),
+        (before.restart_writes + 1, before.restarts),
+        "the blocked restart write: {before:?}, then {after:?}"
+    );
+
+    // `--json`: both figures, exact, the first ahead of the second.
+    let config = doctor_config(&setup, None);
+    let (message, _, wal) = doctor_wal(&config, after, false);
+    let shown = |key: &str| wal.get(key).and_then(Value::as_i64);
+    assert!(
+        shown("restart_writes") > shown("restarts"),
+        "restart writes are not ahead of restarts: {wal:#?}"
+    );
+    let totals = format!(
+        "{} WAL restart writes, {} WAL restarts,",
+        after.restart_writes, after.restarts
+    );
+    assert!(message.contains(&totals), "--json's message: {message}");
+
+    // The text `doctor` prints: the same figures.
+    let dir = setup.path();
+    let text = crate::support::callgate_with_env(
+        dir,
+        dir,
+        &[
+            ("CALLGATE_SECRET_CALLGATE_RESULT_KEY", RESULT_KEY),
+            ("CALLGATE_SECRET_CALLGATE_JOURNAL_MAC", MAC_KEY),
+        ],
+        &["doctor", "--timeout", "2s"],
+    );
+    assert!(
+        text.stdout.contains(&totals),
+        "doctor's text does not show {totals:?}:\n{}\n{}",
+        text.stdout,
+        text.stderr
+    );
+}
+
 /// #378, criterion 18, Case 1: a reader holds the WAL past B. While `-wal`
 /// is past B, `doctor` warns of that and of the reader's event, each with
 /// its fix. Once the reader has let go and `serve` has stopped, the event
