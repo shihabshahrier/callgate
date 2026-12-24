@@ -4546,3 +4546,459 @@ async fn app_004_a_run_claimed_again_over_a_broken_chain_ends_its_run_grants() {
     assert_eq!(pull_requests(&setup), 0, "something ran: {again}");
     assert_eq!(setup.grants(), Vec::<Value>::new(), "the run grant stayed");
 }
+
+// --- #446: a resumed call allowed outright journals its answered request once ---------------
+//
+// gate.md: every request a person answered gets its `approval` record once,
+// whether or not its call is sent. The architect's criteria on #446
+// (8011791491): a stored call whose request a person approved, allowed
+// outright when it resumes (a rule that now allows it, a live grant), gets
+// that request's record exactly once, before the call is sent; the approval
+// is not spent, and the call's decision names what did allow it (data.md:
+// `allowed_by: "rule"` or `"grant"`, not `"approval"`). A denial stands
+// though a grant would now allow the call. A claimer that journaled the
+// record and stopped before the call was sent leaves the next claimer
+// nothing to journal again. A script's stored call and a one-call run alike.
+
+/// `[approvals] short_wait = "0s"`: a call that asks is stored at once.
+fn stored_at_once(setup: &Setup) {
+    rewrite(
+        setup,
+        "timeout = \"60s\"",
+        "timeout = \"60s\"\nshort_wait = \"0s\"",
+    );
+}
+
+/// [`POLICY`]'s rule `prs` allows pull requests from now on.
+fn prs_allowed(setup: &Setup) {
+    rewrite(
+        setup,
+        "verdict = \"ask\"\nreason  = \"Pull requests need a person.\"",
+        "verdict = \"allow\"",
+    );
+}
+
+/// A script in `conversation` whose one call asks: a pull request titled
+/// `title`, through an alias, so it asks at runtime.
+fn pr_script(title: &str) -> Value {
+    json!({"code": format!("pr = gh.create_pull_request\npr(owner='acme', title='{title}')\n")})
+}
+
+/// The run a watched request is for.
+fn run_of(request: &Value) -> String {
+    request["run_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("the request names no run: {request}"))
+        .to_owned()
+}
+
+/// How many times request `approval_id` was spent (`approval_spends`).
+async fn spends_of(setup: &Setup, approval_id: &Value) -> i64 {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new().filename(setup.path().join("journal.db")),
+        )
+        .await
+        .expect("open the store");
+    let spent: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM approval_spends WHERE approval_id = ?1")
+            .bind(approval_id.as_str().expect("an approval id"))
+            .fetch_one(&pool)
+            .await
+            .expect("read the spends");
+    pool.close().await;
+    spent
+}
+
+/// Request `approval_id`'s `approval` records in the journal.
+fn records_of(entries: &[Entry], approval_id: &Value) -> Vec<Value> {
+    entries
+        .iter()
+        .filter(|e| e.kind == EntryKind::Approval && e.data["approval_id"] == *approval_id)
+        .map(|e| e.data.clone())
+        .collect()
+}
+
+/// In run `run_id`'s chain: request `approval_id` has one `approval`
+/// record, saying `approved`, before the `allow` of the run's pull request;
+/// that `allow`.
+fn approved_once_before_the_allow(entries: &[Entry], run_id: &str, approval_id: &Value) -> Value {
+    let chain: Vec<&Entry> = entries.iter().filter(|e| e.run_id == run_id).collect();
+    let records: Vec<usize> = chain
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| e.kind == EntryKind::Approval && e.data["approval_id"] == *approval_id)
+        .map(|(at, _)| at)
+        .collect();
+    let kinds: Vec<_> = chain.iter().map(|e| (e.kind, e.data.clone())).collect();
+    assert_eq!(
+        records.len(),
+        1,
+        "not one `approval` record for {approval_id} in run {run_id}: {kinds:?}"
+    );
+    assert_eq!(chain[records[0]].data["response"], "approved", "{kinds:?}");
+    let sequences: Vec<Value> = chain
+        .iter()
+        .filter(|e| e.kind == EntryKind::Call && e.data["tool"] == "gh.create_pull_request")
+        .map(|e| e.data["sequence"].clone())
+        .collect();
+    let allows: Vec<usize> = chain
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| {
+            e.kind == EntryKind::Decision
+                && e.data["verdict"] == "allow"
+                && sequences.contains(&e.data["sequence"])
+        })
+        .map(|(at, _)| at)
+        .collect();
+    assert_eq!(
+        allows.len(),
+        1,
+        "not one allow of the pull request: {kinds:?}"
+    );
+    assert!(
+        records[0] < allows[0],
+        "the `approval` record comes after the call's allow: {kinds:?}"
+    );
+    chain[allows[0]].data.clone()
+}
+
+/// Sends `resume_run` of `run_id` in `conversation` and waits until `serve`
+/// holds at the test stage `approval_journaled` (in `stages`), then kills
+/// it: a claimer that stopped once the record was stored.
+async fn killed_once_journaled(
+    stages: &Path,
+    mut child: Child,
+    client: Client,
+    conversation: &str,
+    run_id: &str,
+) {
+    let held = stages.join("approval_journaled-held");
+    let resuming = direct(
+        &client,
+        conversation,
+        "resume_run",
+        json!({"run_id": run_id}),
+    );
+    let deadline = std::time::Instant::now() + CALL_LIMIT;
+    while !held.exists() {
+        assert!(
+            !resuming.is_finished(),
+            "resume_run was answered before `serve` held at `approval_journaled`: {}",
+            resuming.await.map(|v| v.to_string()).unwrap_or_default()
+        );
+        assert!(
+            std::time::Instant::now() < deadline,
+            "`serve` did not hold at `approval_journaled` within {CALL_LIMIT:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    child.start_kill().expect("kill serve");
+    let _ = child.wait().await;
+    resuming.abort();
+    drop(client);
+}
+
+/// Ends the lease of run `run_id`'s taken row, as time does for a claimer
+/// that stopped.
+async fn lease_ended(setup: &Setup, run_id: &str) -> u64 {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new().filename(setup.path().join("journal.db")),
+        )
+        .await
+        .expect("open the store");
+    let done =
+        sqlx::query("UPDATE suspended SET lease_until_ms = 1 WHERE run_id = ?1 AND taken = 1")
+            .bind(run_id)
+            .execute(&pool)
+            .await
+            .expect("end the lease")
+            .rows_affected();
+    pool.close().await;
+    done
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_004_an_approved_stored_call_a_grant_now_covers_journals_its_approval_once() {
+    // #446's shape (F5 of the review of #289): run 1's call in c-1 is stored
+    // and approved. Before it resumes, run 2's call in c-1 is granted for
+    // the conversation, a live grant that covers run 1's call too. Run 1
+    // resumes: its call is made under the grant, and request 1 has its
+    // record once, before the call, unspent.
+    let setup = Setup::new("code", "");
+    stored_at_once(&setup);
+    let (child, client) = setup.serve(&[]).await;
+    let mut watch = setup.watch();
+    let first = direct(&client, "c-1", "execute_code", pr_script("first"))
+        .await
+        .expect("task");
+    assert_eq!(code_of(&first), "approval_pending", "{first}");
+    let one = watch.next().await;
+    let run_one = run_of(&one);
+    watch
+        .answer(json!({"id": one["id"], "answer": "approve"}))
+        .await;
+    until_answered(&setup).await;
+
+    let second = direct(&client, "c-1", "execute_code", pr_script("second"))
+        .await
+        .expect("task");
+    assert_eq!(code_of(&second), "approval_pending", "{second}");
+    let two = watch.next().await;
+    let run_two = run_of(&two);
+    watch.grant(&two, "conversation", &["owner"], None).await;
+    until_answered(&setup).await;
+    let made = resume_in(&client, "c-1", &run_two).await;
+    assert_ne!(made["isError"], json!(true), "run 2: {made}");
+    let grants = setup.grants();
+    assert_eq!(
+        grants.len(),
+        1,
+        "no live grant covers run 1's call: {grants:?}"
+    );
+
+    let resumed = resume_in(&client, "c-1", &run_one).await;
+    stop(child, client).await;
+    assert_ne!(resumed["isError"], json!(true), "run 1: {resumed}");
+    assert_eq!(titles(&setup), [json!("second"), json!("first")]);
+    let entries = journal_entries(setup.path()).await;
+    let allow = approved_once_before_the_allow(&entries, &run_one, &one["id"]);
+    assert_eq!(allow["allowed_by"], "grant", "{allow}");
+    assert_eq!(
+        allow["grant_id"], grants[0]["grant_id"],
+        "{allow} {grants:?}"
+    );
+    assert_eq!(records_of(&entries, &one["id"]).len(), 1);
+    assert_eq!(
+        spends_of(&setup, &one["id"]).await,
+        0,
+        "request 1 was spent"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_002_an_approved_stored_call_a_rule_now_allows_journals_its_approval_once() {
+    // `main`'s shape of #446 (builder 2, 8011772517): the call is stored and
+    // approved; the operator changes rule `prs` to allow and restarts
+    // `serve`; the run resumes. The call is allowed by the rule, and its
+    // approved request has its record once, before the call, unspent.
+    let setup = Setup::new("code", "");
+    stored_at_once(&setup);
+    let (child, client) = setup.serve(&[]).await;
+    let mut watch = setup.watch();
+    let first = direct(&client, "c-1", "execute_code", pr_script("first"))
+        .await
+        .expect("task");
+    assert_eq!(code_of(&first), "approval_pending", "{first}");
+    let one = watch.next().await;
+    let run_one = run_of(&one);
+    watch
+        .answer(json!({"id": one["id"], "answer": "approve"}))
+        .await;
+    until_answered(&setup).await;
+    stop(child, client).await;
+
+    prs_allowed(&setup);
+    let (child, client) = setup.serve(&[]).await;
+    let resumed = resume_in(&client, "c-1", &run_one).await;
+    stop(child, client).await;
+    assert_ne!(resumed["isError"], json!(true), "{resumed}");
+    assert_eq!(titles(&setup), [json!("first")]);
+    let entries = journal_entries(setup.path()).await;
+    let allow = approved_once_before_the_allow(&entries, &run_one, &one["id"]);
+    assert_eq!(allow["allowed_by"], "rule", "{allow}");
+    assert_eq!(records_of(&entries, &one["id"]).len(), 1);
+    assert_eq!(
+        spends_of(&setup, &one["id"]).await,
+        0,
+        "request 1 was spent"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_004_a_denied_stored_call_stays_refused_though_a_grant_now_covers_it() {
+    // Criterion 2: run 1's call in c-1 is stored and denied; run 2's call in
+    // c-1 is granted for the conversation, which would allow run 1's call.
+    // Run 1 resumes and is refused: its call is never sent, and request 1
+    // has its record once, saying denied.
+    let setup = Setup::new("code", "");
+    stored_at_once(&setup);
+    let (child, client) = setup.serve(&[]).await;
+    let mut watch = setup.watch();
+    let first = direct(&client, "c-1", "execute_code", pr_script("first"))
+        .await
+        .expect("task");
+    assert_eq!(code_of(&first), "approval_pending", "{first}");
+    let one = watch.next().await;
+    let run_one = run_of(&one);
+    watch.deny(&one).await;
+    until_answered(&setup).await;
+
+    let second = direct(&client, "c-1", "execute_code", pr_script("second"))
+        .await
+        .expect("task");
+    assert_eq!(code_of(&second), "approval_pending", "{second}");
+    let two = watch.next().await;
+    let run_two = run_of(&two);
+    watch.grant(&two, "conversation", &["owner"], None).await;
+    until_answered(&setup).await;
+    let made = resume_in(&client, "c-1", &run_two).await;
+    assert_ne!(made["isError"], json!(true), "run 2: {made}");
+    assert_eq!(setup.grants().len(), 1, "no live grant covers run 1's call");
+
+    let resumed = resume_in(&client, "c-1", &run_one).await;
+    stop(child, client).await;
+    assert_eq!(code_of(&resumed), "approval_denied", "{resumed}");
+    assert_eq!(titles(&setup), [json!("second")], "run 1's call was sent");
+    let entries = journal_entries(setup.path()).await;
+    let records = records_of(&entries, &one["id"]);
+    assert_eq!(records.len(), 1, "request 1's records: {records:?}");
+    assert_eq!(records[0]["response"], "denied", "{records:?}");
+    let allowed: Vec<Value> =
+        decisions(&entries, "gh.create_pull_request", "title", &json!("first"))
+            .into_iter()
+            .filter(|d| d["verdict"] == "allow")
+            .collect();
+    assert_eq!(allowed, Vec::<Value>::new(), "run 1's call was allowed");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_002_an_approved_stored_call_allowed_outright_journals_its_approval_once_across_a_claim_again()
+ {
+    // Criterion 3, in `main`'s shape: the call is stored and approved, rule
+    // `prs` now allows it. The first claimer journals request 1's record
+    // and stops before the call is sent (killed at the test stage
+    // `approval_journaled`, where every continuation that journals a stored
+    // run's record holds once it is in the store). The next claimer makes
+    // the call and does not journal the record again.
+    let setup = Setup::new("code", "");
+    stored_at_once(&setup);
+    let (child, client) = setup.serve(&[]).await;
+    let mut watch = setup.watch();
+    let first = direct(&client, "c-1", "execute_code", pr_script("first"))
+        .await
+        .expect("task");
+    assert_eq!(code_of(&first), "approval_pending", "{first}");
+    let one = watch.next().await;
+    let run_one = run_of(&one);
+    watch
+        .answer(json!({"id": one["id"], "answer": "approve"}))
+        .await;
+    until_answered(&setup).await;
+    stop(child, client).await;
+
+    prs_allowed(&setup);
+    let stages = setup.path().join("stages");
+    std::fs::create_dir_all(&stages).expect("the stages' directory");
+    let hold = format!("hold:approval_journaled:{}", stages.display());
+    let (child, client) = setup.serve(&[("CALLGATE_TEST_STORE", &hold)]).await;
+    killed_once_journaled(&stages, child, client, "c-1", &run_one).await;
+    let at_the_stop = (
+        records_of(&journal_entries(setup.path()).await, &one["id"]).len(),
+        titles(&setup),
+    );
+    let ended = lease_ended(&setup, &run_one).await;
+
+    let (child, client) = setup.serve(&[]).await;
+    let resumed = resume_in(&client, "c-1", &run_one).await;
+    stop(child, client).await;
+    assert_eq!(
+        at_the_stop,
+        (1, Vec::<Value>::new()),
+        "at `approval_journaled`: the record stored, the call not sent"
+    );
+    assert_eq!(ended, 1, "the stopped claimer's row is not taken");
+    assert_ne!(resumed["isError"], json!(true), "{resumed}");
+    assert_eq!(titles(&setup), [json!("first")]);
+    let entries = journal_entries(setup.path()).await;
+    let allow = approved_once_before_the_allow(&entries, &run_one, &one["id"]);
+    assert_eq!(allow["allowed_by"], "rule", "{allow}");
+    assert_eq!(records_of(&entries, &one["id"]).len(), 1);
+    assert_eq!(
+        spends_of(&setup, &one["id"]).await,
+        0,
+        "request 1 was spent"
+    );
+}
+
+#[rstest::rstest]
+#[case::a_grant_now_covers_it("grant")]
+#[case::a_rule_now_allows_it("rule")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_004_an_approved_stored_one_call_run_allowed_outright_journals_its_approval_once(
+    #[case] allowed_by: &str,
+) {
+    // Criterion 4: a direct call in c-1 stored past the short wait (a
+    // one-call run) and approved, then allowed outright when it resumes:
+    // by a conversation grant made for a second direct call, or by rule
+    // `prs` changed to allow (and `serve` restarted). Request 1 has its
+    // record once, before the call, unspent. `hybrid` with the tool direct:
+    // the passthrough surface offers no `resume_run`.
+    let setup = Setup::new("hybrid", "");
+    rewrite(
+        &setup,
+        "mode = \"hybrid\"",
+        "mode = \"hybrid\"\ndirect = [\"gh.create_pull_request\"]",
+    );
+    stored_at_once(&setup);
+    let pr = |title: &str| json!({"owner": "acme", "title": title});
+    let (child, client) = setup.serve(&[]).await;
+    let mut watch = setup.watch();
+    let first = direct(&client, "c-1", "gh__create_pull_request", pr("first"))
+        .await
+        .expect("task");
+    assert_eq!(code_of(&first), "approval_pending", "{first}");
+    let one = watch.next().await;
+    let run_one = run_of(&one);
+    watch
+        .answer(json!({"id": one["id"], "answer": "approve"}))
+        .await;
+    until_answered(&setup).await;
+
+    let mut expected = vec![json!("first")];
+    let (child, client, grant) = if allowed_by == "grant" {
+        let second = direct(&client, "c-1", "gh__create_pull_request", pr("second"))
+            .await
+            .expect("task");
+        assert_eq!(code_of(&second), "approval_pending", "{second}");
+        let two = watch.next().await;
+        let run_two = run_of(&two);
+        watch.grant(&two, "conversation", &["owner"], None).await;
+        until_answered(&setup).await;
+        let made = resume_in(&client, "c-1", &run_two).await;
+        assert_ne!(made["isError"], json!(true), "run 2: {made}");
+        let grants = setup.grants();
+        assert_eq!(
+            grants.len(),
+            1,
+            "no live grant covers run 1's call: {grants:?}"
+        );
+        expected.insert(0, json!("second"));
+        (child, client, Some(grants[0]["grant_id"].clone()))
+    } else {
+        stop(child, client).await;
+        prs_allowed(&setup);
+        let (child, client) = setup.serve(&[]).await;
+        (child, client, None)
+    };
+    let resumed = resume_in(&client, "c-1", &run_one).await;
+    stop(child, client).await;
+    assert_ne!(resumed["isError"], json!(true), "run 1: {resumed}");
+    assert_eq!(titles(&setup), expected);
+    let entries = journal_entries(setup.path()).await;
+    let allow = approved_once_before_the_allow(&entries, &run_one, &one["id"]);
+    assert_eq!(allow["allowed_by"], allowed_by, "{allow}");
+    if let Some(grant) = grant {
+        assert_eq!(allow["grant_id"], grant, "{allow}");
+    }
+    assert_eq!(records_of(&entries, &one["id"]).len(), 1);
+    assert_eq!(
+        spends_of(&setup, &one["id"]).await,
+        0,
+        "request 1 was spent"
+    );
+}
