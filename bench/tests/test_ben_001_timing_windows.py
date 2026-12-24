@@ -48,12 +48,27 @@ def test_ben_001_timing_unclipped_the_same_wait_is_more_than_the_tool_time() -> 
 
 
 @pytest.mark.parametrize("condition", ["C2", "C3"])
-def test_ben_001_timing_a_calls_interval_counts_only_inside_the_windows(condition: str) -> None:
-    # Windows 1000-1200 and 1250-1400 (350 ms); a call 1100-1300 lies in
-    # them for 100 + 50 ms.
+def test_ben_001_timing_a_call_outside_the_runners_windows_is_a_disagreement(
+    condition: str,
+) -> None:
+    # A call is sent only while the runner waits on a tool call, so its
+    # interval lies inside a window. Windows 1000-1200 and 1250-1400; a
+    # call 1100-1300 lies 50 ms outside them: the sources disagree, and the
+    # error names the tool time and the journal's figure.
     documents = [_document([_call(1, 1300, 200)])]
-    own, waited = callgate_time(350, condition, documents, _w((1000, 1200), (1250, 1400)))
-    assert own == 350 - 150, own
+    with pytest.raises(ValueError, match=r"350.*200|200.*350"):
+        callgate_time(350, condition, documents, _w((1000, 1200), (1250, 1400)))
+
+
+@pytest.mark.parametrize("condition", ["C2", "C3"])
+def test_ben_001_timing_a_call_past_a_window_by_the_rounding_counts_inside_it(
+    condition: str,
+) -> None:
+    # Two clocks, each to the millisecond: a call that starts 2 ms before
+    # its window and ends 2 ms after it is inside it, and counts only there.
+    documents = [_document([_call(1, 1302, 304)])]
+    own, waited = callgate_time(400, condition, documents, _w((1000, 1300)))
+    assert own == 0, own
     assert waited == (0 if condition == "C3" else None), waited
 
 
