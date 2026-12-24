@@ -4,6 +4,15 @@
 # forbidden list: no network, HTTP, TLS, database or secret store). The checker's crates
 # beyond the worker's (ty, salsa, rayon, zip, ...) were approved on #228 for the checker
 # alone. Add a crate only with the architect's approval.
+#
+# Approved by name on #251 for the checker alone (E4; the architect's delta read at 23a1ae57,
+# 8041298136), each with what pulls it in. None is on the forbidden list, and none starts a
+# process:
+# - url, idna, idna_adapter, form_urlencoded, percent-encoding: ruff_db's `url`;
+# - constant_time_eq, zeroize, zeroize_derive: ruff_db's `zip`; `zeroize` also comes
+#   through `chacha20`;
+# - lock_api, scopeguard, redox_syscall: ruff_db's `dashmap` and `parking_lot_core`;
+#   `lock_api` also through `parking_lot`. These three were on this list before.
 aho-corasick
 allocator-api2
 anstyle
@@ -201,6 +210,8 @@ unicode-general-category
 unicode-ident
 unicode-normalization
 unicode-width
+# `url::Url::socket_addrs` can ask the system resolver for a name if it is called; nothing in
+# the checker calls it, and the checker's confinement gives it no network (E4 on #251).
 url
 utf8_iter
 utf_types
