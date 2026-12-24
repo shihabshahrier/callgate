@@ -17,7 +17,7 @@ import tomllib
 from pathlib import Path
 
 import pytest
-from support import ESTIMATES, base_config, dump_toml, write_round
+from support import base_config, dump_toml, write_round
 
 BENCH = Path(__file__).resolve().parent.parent
 KEY = "ANTHROPIC_API_KEY"
@@ -40,11 +40,23 @@ def _ledger(spent: float) -> None:
 
 
 def _round(tmp_path: Path, base_url: str | None) -> Path:
+    """A dogfood round in C2, a cell a real run has a runner for, so what
+    refuses it is its spending."""
+    from callgate_bench.dogfood import load_tasks
+
     model = {"provider": "anthropic", "id": "test-frontier-1"}
     if base_url is not None:
         model["base_url"] = base_url
-    config = base_config(models=[model], budget_usd=1_000_000.0)
-    return write_round(tmp_path, config, estimates=ESTIMATES)
+    config = base_config(
+        models=[model], budget_usd=1_000_000.0, suites=["dogfood"], conditions=["C2"]
+    )
+    estimates = {
+        "dogfood": {
+            "tasks": len(load_tasks()),
+            "C2": {"input_tokens": 100_000, "output_tokens": 5_000},
+        }
+    }
+    return write_round(tmp_path, config, estimates=estimates)
 
 
 def test_ben_001_a_billed_round_is_held_to_the_committed_totals(run_cli, tmp_path: Path) -> None:

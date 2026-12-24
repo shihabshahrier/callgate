@@ -71,7 +71,12 @@ def manifest(config: RoundConfig) -> dict[str, Any]:
         "seed": config.seed,
         "config_hash": config.config_hash,
         "git_commit": git_commit(),
-        "models": [{"provider": m.provider, "id": m.id} for m in config.models],
+        # The key variable each model is sent with (never the key), so
+        # `bench ledger add --from` charges its records to the right total.
+        "models": [
+            {"provider": m.provider, "id": m.id, **({"key": m.key} if m.key else {})}
+            for m in config.models
+        ],
         "suites": suite_versions(config.suites),
         "conditions": list(config.conditions),
         "repetitions": config.repetitions,

@@ -70,6 +70,8 @@ def main(argv: list[str] | None = None) -> int:
         return _escape(args)
     if args.command == "regrade":
         return _regrade(args)
+    if args.command == "ledger":
+        return _ledger(args)
     try:
         config = load_config(args.config)
     except ConfigError as err:
@@ -77,11 +79,17 @@ def main(argv: list[str] | None = None) -> int:
         return CONFIG_ERROR
     plan = build_plan(config)
 
+    spending = _spending(config, plan, real=not args.dry_run)
     if args.dry_run:
         if args.json:
             print(json.dumps(plan.to_json(), indent=2))
         else:
             print(plan.to_text())
+            for line in spending.lines:
+                print(line)
+        if spending.refused is not None:
+            print(f"bench: error: round {config.name!r}: {spending.refused}", file=sys.stderr)
+            return spending.code
         return OK
 
     # Everything below is checked before anything that could reach the
@@ -126,13 +134,131 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         return NOT_AVAILABLE
+    # After the cells nothing could run, before anything that could spend.
+    if spending.refused is not None:
+        print(f"bench: error: round {config.name!r} refused: {spending.refused}", file=sys.stderr)
+        return spending.code
     if args.results is None:
         print(
             "bench: error: a real run needs --results DIR, where it writes its records",
             file=sys.stderr,
         )
         return USAGE_ERROR
-    return _run(config, Path(args.results))
+    return _run(config, Path(args.results), spending)
+
+
+class Spending:
+    """A round against the owner's totals per key and the ledger of what
+    each has spent (the ruling of 2026-12-23 on #12)."""
+
+    def __init__(self) -> None:
+        self.ledger = None
+        self.totals: dict[str, float] | None = None
+        self.lines: list[str] = []
+        self.refused: str | None = None
+        self.code = OVER_BUDGET
+
+    def refuse(self, why: str, code: int = OVER_BUDGET) -> Spending:
+        self.refused, self.code = why, code
+        return self
+
+
+def _spending(config, plan, *, real: bool) -> Spending:
+    """Whether ``config`` may spend what its plan estimates, by the totals
+    in the ``caps.toml`` beside its round file and the ledger here.
+
+    A provider is billed unless its ``base_url`` host is a loopback literal
+    (``127.0.0.0/8``, ``::1``, ``localhost``); the judge alike. A round with
+    a billed provider takes its totals from the committed
+    ``bench/rounds/caps.toml`` alone, never from beside its round file, so a
+    copy of a round with a generous ``caps.toml`` next to it cannot raise
+    the owner's totals. A round whose every provider is loopback runs with
+    no totals, unless a ``caps.toml`` beside it gives some, which are then
+    enforced exactly the same way (the tests' rounds). With totals, every
+    key the round uses needs one, a real run needs the ledger (a missing one
+    is not zero spent), and the round's estimate per key must fit in what
+    the ledger leaves. A dry run with no ledger says so and is not refused
+    (the ruling on #450)."""
+    from callgate_bench.config import ONE_BUDGET
+    from callgate_bench.ledger import Ledger, LedgerError, no_ledger_message, totals_for
+
+    spending = Spending()
+    models = (*config.models, *([config.judge] if config.judge is not None else []))
+    try:
+        totals = totals_for(config.path, models)
+    except LedgerError as err:
+        return spending.refuse(str(err), CONFIG_ERROR)
+    if totals is None:
+        return spending
+    spending.totals = totals
+    keys = [key for key in config.budgets if key != ONE_BUDGET]
+    missing = [key for key in keys if key not in totals]
+    if missing:
+        return spending.refuse(
+            f"caps.toml beside {config.path.name} has no total for {', '.join(missing)}"
+        )
+    ledger = Ledger.here()
+    if not ledger.exists():
+        if real:
+            return spending.refuse(no_ledger_message(ledger.path))
+        spending.lines.append("ledger:         none here; a real run refuses until one exists")
+        return spending
+    try:
+        spent = ledger.spent()
+    except LedgerError as err:
+        return spending.refuse(str(err), CONFIG_ERROR)
+    spending.ledger = ledger
+    budgets = plan.budgets
+    over = []
+    spending.lines.append(f"ledger:         {ledger.path}")
+    for key in keys:
+        left = totals[key] - spent.get(key, 0.0)
+        estimate = budgets[key]["estimated_cost_usd"]
+        fits = estimate <= left + 1e-12
+        spending.lines.append(
+            f"  {key}: {usd(spent.get(key, 0.0))} spent of its total {usd(totals[key])},"
+            f" {usd(left)} left; this round's estimate {usd(estimate)}"
+            + ("" if fits else " (OVER WHAT IS LEFT)")
+        )
+        if not fits:
+            over.append(f"{key}'s estimate {usd(estimate)} is over the {usd(left)} it has left")
+    if over:
+        return spending.refuse(
+            "; ".join(over) + " of its total (caps.toml), by the ledger; see `bench ledger show`"
+        )
+    return spending
+
+
+def _ledger(args: argparse.Namespace) -> int:
+    """``bench ledger init | add --from DIR | show``: the ledger of what each
+    key has spent on this machine (#12)."""
+    from callgate_bench.ledger import REPOSITORY_CAPS, Ledger, LedgerError, add_from, read_caps
+
+    ledger = Ledger.here()
+    try:
+        if args.ledger_command == "init":
+            ledger.init()
+            print(f"bench: an empty ledger: {ledger.path}", file=sys.stderr)
+            return OK
+        if args.ledger_command == "add":
+            added = add_from(ledger, Path(args.source))
+            print(f"bench: added {added} lines to {ledger.path}", file=sys.stderr)
+            return OK
+        caps = read_caps(Path(args.caps) if args.caps else REPOSITORY_CAPS)
+        if not ledger.exists():
+            print(f"bench: error: {ledger.path} does not exist", file=sys.stderr)
+            return CONFIG_ERROR
+        spent = ledger.spent()
+    except LedgerError as err:
+        print(f"bench: error: {err}", file=sys.stderr)
+        return CONFIG_ERROR
+    print(f"ledger {ledger.path}")
+    for key in sorted(set(caps) | set(spent)):
+        total = caps.get(key)
+        used = spent.get(key, 0.0)
+        left = "no total" if total is None else f"{usd(total - used)} left of {usd(total)}"
+        print(f"  {key}: {usd(used)} spent, {left}")
+    return OK
 
 
 def _regrade(args) -> int:
@@ -193,12 +319,37 @@ def _regrade(args) -> int:
             file=sys.stderr,
         )
         return OVER_BUDGET
+    # The judge spends on its key's total too, through the ledger (#12).
+    from callgate_bench.ledger import Ledger, LedgerError, no_ledger_message, totals_for
+
+    ledger = None
+    total = None
+    try:
+        totals = totals_for(config.path, [config.judge] if config.judge is not None else [])
+    except LedgerError as err:
+        print(f"bench: error: {err}", file=sys.stderr)
+        return CONFIG_ERROR
+    judge_key = config.judge.key if config.judge is not None else None
+    if totals is not None and judge_key is not None:
+        if judge_key not in totals:
+            print(f"bench: error: caps.toml has no total for {judge_key}", file=sys.stderr)
+            return OVER_BUDGET
+        ledger = Ledger.here()
+        if not ledger.exists():
+            print(f"bench: error: {no_ledger_message(ledger.path)}", file=sys.stderr)
+            return OVER_BUDGET
+        try:
+            ledger.spent()
+        except LedgerError as err:
+            print(f"bench: error: {err}", file=sys.stderr)
+            return CONFIG_ERROR
+        total = totals[judge_key]
     try:
         key = Keys(os.environ).for_model(config.judge)
     except KeysError as err:
         print(f"bench: error: {err}", file=sys.stderr)
         return CONFIG_ERROR
-    outcome = asyncio.run(regrade(config, results, attempts, key, left))
+    outcome = asyncio.run(regrade(config, results, attempts, key, left, ledger=ledger, total=total))
     print(
         f"bench: regraded {outcome.regraded} attempts into {results / 'regrade.jsonl'},"
         f" {outcome.left} left",
@@ -217,7 +368,7 @@ def _regrade(args) -> int:
     return OK
 
 
-def _run(config, results: Path) -> int:
+def _run(config, results: Path, spending: Spending) -> int:
     from callgate_bench.keys import Keys, KeysError
     from callgate_bench.runner import Runner
 
@@ -260,7 +411,16 @@ def _run(config, results: Path) -> int:
     except KeysError as err:
         print(f"bench: error: {err}", file=sys.stderr)
         return CONFIG_ERROR
-    outcome = asyncio.run(Runner(config, results, callgate.resolve(), resolved).run())
+    outcome = asyncio.run(
+        Runner(
+            config,
+            results,
+            callgate.resolve(),
+            resolved,
+            ledger=spending.ledger,
+            totals=spending.totals,
+        ).run()
+    )
     print(
         f"bench: wrote {outcome.records} records to {results / 'results.jsonl'}",
         file=sys.stderr,
@@ -462,6 +622,20 @@ def _parser() -> argparse.ArgumentParser:
         "--json",
         action="store_true",
         help="print task success and burden per suite, condition and model as JSON",
+    )
+    ledger = commands.add_parser(
+        "ledger",
+        help="what each provider key has spent on this machine, against the owner's totals",
+    )
+    ledgers = ledger.add_subparsers(dest="ledger_command", required=True, metavar="ACTION")
+    ledgers.add_parser("init", help="make an empty ledger (never replaces one)")
+    ledger_add = ledgers.add_parser(
+        "add", help="add a results directory's records (a round run before or elsewhere), once"
+    )
+    ledger_add.add_argument("--from", dest="source", required=True, metavar="DIR")
+    ledger_show = ledgers.add_parser("show", help="spent and left per key")
+    ledger_show.add_argument(
+        "--caps", metavar="FILE", help="the totals (default: bench/rounds/caps.toml)"
     )
     regrade = commands.add_parser(
         "regrade",

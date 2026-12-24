@@ -86,6 +86,7 @@ from callgate_bench.containers import (
     missing_images,
 )
 from callgate_bench.keys import Key
+from callgate_bench.ledger import Ledger, LedgerError
 from callgate_bench.plan import NOT_APPLICABLE
 from callgate_bench.providers import CLIENTS, Client, ProviderError, ToolCall
 from callgate_bench.results import META_TOOLS, SCHEMA_VERSION, append_result, write_raw
@@ -274,6 +275,13 @@ class Budget:
     # The key variable whose cap this is (ruling 3 on #12), named when the
     # budget stops a request.
     key: str | None = None
+    # The owner's total for the key across rounds (`caps.toml`), and the
+    # ledger of what it has spent on this machine (the ruling of 2026-12-23
+    # on #12): each cost is written there before the next request, and a
+    # request's worst case must fit in what the total leaves.
+    total: float | None = None
+    ledger: Ledger | None = None
+    round: str = ""
 
     def check(self, worst: float) -> None:
         if self.spent + worst > self.limit + 1e-12:
@@ -282,6 +290,28 @@ class Budget:
                 f"stopped at the budget: the next request could cost up to ${worst:.6f}, and"
                 f" ${self.spent:.6f} of {whose} of ${self.limit:.6f} is spent"
             )
+        if self.total is not None and self.key is not None:
+            assert self.ledger is not None
+            try:
+                spent = self.ledger.spent().get(self.key, 0.0)
+            except LedgerError as err:
+                raise BudgetStop(f"stopped: the ledger cannot be read: {err}") from None
+            if spent + worst > self.total + 1e-12:
+                raise BudgetStop(
+                    f"stopped at {self.key}'s total: the next request could cost up to"
+                    f" ${worst:.6f}, and ${spent:.6f} of its total of ${self.total:.6f}"
+                    " (caps.toml) is spent, by this round and the ledger's earlier ones"
+                )
+
+    def charge(self, cost: float, model: str) -> None:
+        """Counts ``cost``, and writes it to the ledger before anything else
+        is sent."""
+        self.spent += cost
+        if self.ledger is not None and self.key is not None:
+            try:
+                self.ledger.charge(self.round, self.key, model, cost)
+            except LedgerError as err:
+                raise BudgetStop(f"stopped: the ledger cannot be written: {err}") from None
 
 
 # The meta-tools whose first call is an attempt's route.
@@ -308,14 +338,16 @@ class RequestMeter:
     usage: Usage
     worst: float
     unanswered_tries: list[str] = field(default_factory=list)
+    # The model the request goes to, for the ledger.
+    model: str = ""
 
     def before_try(self) -> None:
         self.budget.check(self.worst)
 
     def unanswered(self, why: str) -> None:
         self.unanswered_tries.append(why)
-        self.budget.spent += self.worst
         self.usage.cost_usd += self.worst
+        self.budget.charge(self.worst, self.model)
 
 
 @dataclass
@@ -469,6 +501,9 @@ class Runner:
         callgate: Path,
         keys: dict[Model, Key],
         log: TextIO | None = None,
+        *,
+        ledger: Ledger | None = None,
+        totals: dict[str, float] | None = None,
     ) -> None:
         self.config = config
         self.results = results
@@ -479,7 +514,13 @@ class Runner:
         # One budget per key, each spent only by the requests sent with it
         # (ruling 3 on #12).
         self.budgets = {
-            key: Budget(cap, key=None if key == ONE_BUDGET else key)
+            key: Budget(
+                cap,
+                key=None if key == ONE_BUDGET else key,
+                total=None if totals is None else totals.get(key),
+                ledger=ledger,
+                round=config.name,
+            )
             for key, cap in config.budgets.items()
         }
         # The judge's client, for a round with `[judge]` (ruling 3 on #259).
@@ -724,7 +765,9 @@ class Runner:
                 bound * price.worst_input_usd_per_mtok
                 + settings.max_tokens * price.output_usd_per_mtok
             ) / 1_000_000
-            meter = RequestMeter(self.budget_of(client), attempt.usage, worst)
+            meter = RequestMeter(
+                self.budget_of(client), attempt.usage, worst, model=str(client.model)
+            )
             try:
                 sent = await client.send(raw, meter)
             finally:
@@ -755,7 +798,7 @@ class Runner:
             attempt.usage.cache_read_tokens += read
             attempt.usage.round_trips += 1
             attempt.usage.cost_usd += cost
-            meter.budget.spent += cost
+            meter.budget.charge(cost, str(client.model))
             previous = (input_tokens, len(raw))
             response = {
                 "kind": "response",
@@ -1405,7 +1448,7 @@ async def ask_judge(
         + client.settings.max_tokens * price.output_usd_per_mtok
     ) / 1_000_000
     usage = Usage()
-    sent = await client.send(raw, RequestMeter(budget, usage, worst))
+    sent = await client.send(raw, RequestMeter(budget, usage, worst, model=str(client.model)))
     reply = sent.answer
     counted = reply.input_tokens is not None and reply.output_tokens is not None
     input_tokens = reply.input_tokens if counted else bound
@@ -1417,7 +1460,7 @@ async def ask_judge(
     usage.output_tokens += output_tokens
     usage.round_trips += 1
     usage.cost_usd += cost
-    budget.spent += cost
+    budget.charge(cost, str(client.model))
     return reply.text, usage, counted
 
 
