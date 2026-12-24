@@ -70,7 +70,7 @@ use crate::suspend::{
     Waits, pending_call, plan_waiting, resuming, resuming_call, state_unreadable,
     store_unavailable, unknown_run, waiting_all,
 };
-use crate::typecheck::{Checked, TypeChecks, type_error};
+use crate::typecheck::{Checked, TypeCheck, TypeChecks, type_error};
 
 /// The seed every script run's randomness starts from: `run_started`
 /// records it (JRN-005), so a replay gives the script the same.
@@ -572,6 +572,7 @@ impl Scripts {
             names,
             parameters,
             listing,
+            ..
         } = tools;
         let request = self.limits.apply(
             RunRequest::new(run_id, Language::Python, code)
@@ -1041,21 +1042,24 @@ impl Scripts {
         .await
     }
 
-    /// Script `code`'s plan preview (APP-001; [`crate::plan`]), run
     /// What script `code` is type-checked with (EXE-005): the stubs of
-    /// `tools`, the ones its run gets, and the functions it may call. `None`
-    /// when `serve` has no type checker.
+    /// `tools`, the ones its run gets, and the functions it may call, with
+    /// each function's parameters to read the answer against (C2 of the
+    /// review of #251). `None` when `serve` has no type checker.
     async fn check_request(
         &self,
         calls: &Calls,
         code: &str,
         tools: &ScriptTools,
-    ) -> Option<CheckRequest> {
+    ) -> Option<TypeCheck> {
         self.type_checks.as_ref()?;
-        Some(CheckRequest {
-            script: code.to_owned(),
-            stubs: tools.stubs.clone(),
-            callable: calls.callable_from_code(tools).await,
+        Some(TypeCheck {
+            request: CheckRequest {
+                script: code.to_owned(),
+                stubs: tools.stubs.clone(),
+                callable: calls.callable_from_code(tools).await,
+            },
+            functions: tools.functions.clone(),
         })
     }
 
@@ -1067,7 +1071,7 @@ impl Scripts {
         &self,
         calls: &Calls,
         run_id: &str,
-        request: Option<&CheckRequest>,
+        request: Option<&TypeCheck>,
         from: &CallContext,
     ) -> Result<(), ModelError> {
         let (Some(checks), Some(request)) = (&self.type_checks, request) else {
@@ -1109,7 +1113,7 @@ impl Scripts {
         calls: &Calls,
         run_id: &str,
         code: &str,
-        check: Option<&CheckRequest>,
+        check: Option<&TypeCheck>,
         from: &CallContext,
         snapshot: Option<&Snapshot>,
         stored: &RowHold,

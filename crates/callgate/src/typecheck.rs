@@ -39,8 +39,8 @@ use callgate_exec::{ProgramDir, Sandbox};
 use callgate_proto::MAX_MESSAGE_BYTES;
 use callgate_proto::errors::{ErrorCode, MAX_DETAILS_BYTES, ModelError};
 use callgate_proto::typecheck::{
-    CheckRequest, CheckerMessage, Finding, FindingKind, Unchecked, check_checker_ready,
-    decode_checker_message,
+    CheckRequest, CheckerMessage, Finding, FindingKind, Functions, Unchecked, check_answer,
+    check_checker_ready, decode_checker_message,
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -158,6 +158,14 @@ struct Starts {
     until: Option<Instant>,
 }
 
+/// One script's type check: the request the checker gets, and what the
+/// host reads its answer against (C2 of the review of #251).
+#[derive(Debug, Clone)]
+pub(crate) struct TypeCheck {
+    pub(crate) request: CheckRequest,
+    pub(crate) functions: Functions,
+}
+
 /// `serve`'s checkers.
 pub(crate) struct TypeChecks {
     sandbox: Sandbox,
@@ -234,15 +242,11 @@ impl TypeChecks {
         }
     }
 
-    /// The check of `request`, within `budget` (the run's `wall_ms`) and
+    /// The check of `check`, within `budget` (the run's `wall_ms`) and
     /// [`CHECK_WALL`], whichever is smaller: the wait for a checker, its
     /// start when none is idle, and the exchange together. Past it the
     /// script is unchecked (`timeout`), and the run goes on.
-    pub(crate) async fn check(
-        self: &Arc<Self>,
-        request: &CheckRequest,
-        budget: Duration,
-    ) -> Checked {
+    pub(crate) async fn check(self: &Arc<Self>, check: &TypeCheck, budget: Duration) -> Checked {
         let deadline = Instant::now() + budget.min(self.wall);
         if self.backing_off() {
             return Checked::Unchecked(Cause::Unavailable);
@@ -267,7 +271,7 @@ impl TypeChecks {
             lock(&self.idle).push(process);
             return Checked::Unchecked(Cause::Timeout);
         }
-        let (checked, kept) = exchange(process, request, left).await;
+        let (checked, kept) = exchange(process, check, left).await;
         match kept {
             Some(process) if process.checks < CHECKS_PER_PROCESS && !over_mark(&process) => {
                 lock(&self.idle).push(process);
@@ -380,12 +384,15 @@ impl TypeChecks {
     /// backoff.
     pub(crate) async fn probe(&self) -> Result<(), String> {
         let process = self.start().await?;
-        let request = CheckRequest {
-            script: "x = 1\n".into(),
-            stubs: String::new(),
-            callable: Vec::new(),
+        let check = TypeCheck {
+            request: CheckRequest {
+                script: "x = 1\n".into(),
+                stubs: String::new(),
+                callable: Vec::new(),
+            },
+            functions: Functions::new(),
         };
-        let (checked, kept) = exchange(process, &request, self.wall).await;
+        let (checked, kept) = exchange(process, &check, self.wall).await;
         if let Some(process) = kept {
             stop(process).await;
         }
@@ -437,10 +444,10 @@ impl TypeChecks {
 /// One check by `process`, and the process when it can check again.
 async fn exchange(
     mut process: Process,
-    request: &CheckRequest,
+    check: &TypeCheck,
     wall: Duration,
 ) -> (Checked, Option<Process>) {
-    let Ok(frame) = request.encode() else {
+    let Ok(frame) = check.request.encode() else {
         // Too large for one frame: never sent, and the checker is fine.
         return (Checked::Unchecked(Cause::Error), Some(process));
     };
@@ -470,6 +477,13 @@ async fn exchange(
         }
         Ok(Ok(message)) => message,
     };
+    // An answer that does not fit its request is not believed: the
+    // checker is replaced, and the script runs unchecked (C2).
+    if let Err(error) = check_answer(&check.request, &check.functions, &message) {
+        tracing::warn!(error = %error, "the type checker answered what its request cannot hold");
+        stop(process).await;
+        return (Checked::Unchecked(Cause::Crash), None);
+    }
     process.checks += 1;
     match message {
         CheckerMessage::Checked {
@@ -886,11 +900,14 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    fn a_request() -> CheckRequest {
-        CheckRequest {
-            script: "x = 1\n".into(),
-            stubs: String::new(),
-            callable: Vec::new(),
+    fn a_request() -> TypeCheck {
+        TypeCheck {
+            request: CheckRequest {
+                script: "x = 1\n".into(),
+                stubs: String::new(),
+                callable: Vec::new(),
+            },
+            functions: Functions::new(),
         }
     }
 

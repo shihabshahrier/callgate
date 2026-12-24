@@ -9,6 +9,8 @@
 //! its answers as untrusted too: [`decode_checker_message`] checks every
 //! bound the types cannot say.
 
+use std::collections::BTreeMap;
+
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -117,6 +119,23 @@ impl CheckerMessage {
         }
         Ok(())
     }
+}
+
+/// What the host knows of a request's stubs, to read the answer against
+/// (C2 of the architect's review of #251): each function as a script names
+/// it (`module.function`), and its parameters' names in its stub, in order.
+/// A quarantined tool's function has none.
+pub type Functions = BTreeMap<String, Vec<String>>;
+
+/// Whether `answer`, a checker's answer to `request` (whose stubs hold
+/// `functions`), fits it (C2 of the architect's review of #251; its API
+/// only so far: every answer fits).
+pub fn check_answer(
+    _request: &CheckRequest,
+    _functions: &Functions,
+    _answer: &CheckerMessage,
+) -> Result<(), ProtocolError> {
+    Ok(())
 }
 
 /// Decodes one checker message from the start of `buf` (the host's side):

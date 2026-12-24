@@ -135,6 +135,10 @@ pub(crate) struct ScriptTools {
     /// For each function, its parameters' names in the stub and the
     /// property each is (#399); a function that renames none is left out.
     pub(crate) parameters: BTreeMap<String, Vec<(String, String)>>,
+    /// Every function (`module.function`) and its parameters' names in
+    /// the stub, in order, a quarantined tool's none: what the type
+    /// checker's answer is read against (C2 of the review of #251).
+    pub(crate) functions: callgate_proto::typecheck::Functions,
     /// The listing the run looks its tools up in.
     pub(crate) listing: RunListing,
 }
@@ -851,6 +855,7 @@ impl Listings {
         let mut stubs = String::new();
         let mut names = Vec::new();
         let mut parameters = BTreeMap::new();
+        let mut functions = BTreeMap::new();
         for server in &self.servers {
             let Some(kept) = listed.get(server) else {
                 continue;
@@ -919,11 +924,16 @@ impl Listings {
             // nothing, and is left out, so a run with no renamed parameter
             // records what it did before #399.
             for (function, table) in module_stub.parameters {
+                functions.insert(
+                    format!("{module}.{function}"),
+                    table.iter().map(|(name, _)| name.clone()).collect(),
+                );
                 if table.iter().any(|(name, property)| name != property) {
                     parameters.insert(format!("{module}.{function}"), table);
                 }
             }
             for function in &held_names {
+                functions.insert(format!("{module}.{function}"), Vec::new());
                 stubs.push_str(&format!(
                     "\n# Quarantined until an operator accepts it: every call is refused.\n\
                      def {function}(**arguments) -> Any: ...\n"
@@ -934,6 +944,7 @@ impl Listings {
             stubs,
             names,
             parameters,
+            functions,
             listing: run,
         }
     }
