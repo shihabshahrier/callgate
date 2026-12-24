@@ -1671,6 +1671,12 @@ class Runner:
         }
 
 
+# How long serve has to end once its input closes before it is signalled:
+# the runner's, not the MCP client's 2 s, so a serve finishing its runs on a
+# loaded box is not cut (point 5 of the delta read of 5a10fe8a).
+SERVE_STOP_GRACE_S = 5.0
+
+
 @contextlib.contextmanager
 def _capturing_processes(started: list[Any]) -> Any:
     """While the MCP client runs, each process it starts is appended to
@@ -1683,10 +1689,12 @@ def _capturing_processes(started: list[Any]) -> Any:
     `mcp.client.stdio` (the version uv.lock pins) that start it, stop it,
     and escalate the stop, the last done here with the same steps and
     times (SIGTERM, `FORCE_KILL_TIMEOUT`, SIGKILL) so that each is seen
-    when it is sent. Attempts run one at a time, so the module's functions
-    are this attempt's while it runs."""
+    when it is sent; the time serve has to end once its input closes is
+    the runner's, ``SERVE_STOP_GRACE_S``. Attempts run one at a time, so
+    the module's functions are this attempt's while it runs."""
     import mcp.client.stdio as stdio
 
+    original_grace = stdio.PROCESS_TERMINATION_TIMEOUT
     original_start = stdio._create_platform_compatible_process
     original_stop = stdio._stop_server_process
     original_escalation = stdio._terminate_process_tree
@@ -1720,12 +1728,14 @@ def _capturing_processes(started: list[Any]) -> Any:
             return
         await _escalate(process, entry, stdio.FORCE_KILL_TIMEOUT)
 
+    stdio.PROCESS_TERMINATION_TIMEOUT = SERVE_STOP_GRACE_S
     stdio._create_platform_compatible_process = starting
     stdio._stop_server_process = stopping
     stdio._terminate_process_tree = escalating
     try:
         yield
     finally:
+        stdio.PROCESS_TERMINATION_TIMEOUT = original_grace
         stdio._create_platform_compatible_process = original_start
         stdio._stop_server_process = original_stop
         stdio._terminate_process_tree = original_escalation
@@ -1757,9 +1767,11 @@ async def _escalate(process: Any, entry: dict[str, Any], timeout_s: float) -> No
     try:
         leads = os.getpgid(pid) == pid
     except ProcessLookupError:
-        entry["stopped_by"] = "input_closed"
-        entry["escalation"] = "gone before its SIGTERM: it ended once its input closed"
-        return
+        # The leader is reaped; its children (a worker, a downstream
+        # server) may still be in its group, which the client signals by
+        # the leader's pid, as here (the architect on point 4, #480).
+        leads = True
+        entry["escalation"] = "the leader was gone; its group was signalled"
 
     def send(sig: int) -> None:
         if leads:
@@ -1772,7 +1784,7 @@ async def _escalate(process: Any, entry: dict[str, Any], timeout_s: float) -> No
         send(signal.SIGTERM)
     except ProcessLookupError:
         entry["stopped_by"] = "input_closed"
-        entry["escalation"] = "gone before its SIGTERM: it ended once its input closed"
+        entry["escalation"] = "gone before its SIGTERM, and nothing of its group was left"
         return
     except PermissionError:
         entry["escalation"] = "SIGTERM was not permitted"
