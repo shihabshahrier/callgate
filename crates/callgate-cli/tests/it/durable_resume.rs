@@ -1032,6 +1032,124 @@ async fn app_006_a_policy_that_now_denies_wins_at_resume() {
     );
 }
 
+/// Ten minutes after [`T2`], past the lease of a claim taken at `T2`, and
+/// still within the approvals' `timeout` of an hour from `T1`.
+const T3: &str = "2031-05-06T07:28:09Z";
+
+/// Item 3 of the architect's read of #396 at `0507dcb3`: a script's call
+/// refused because callgate was stopping, whose result record (`failed`,
+/// `server_unavailable`, cause `stopping`) is stored but whose outcome the
+/// script saw is not (`serve` killed between the two), is replayed as not
+/// sent, since nothing was written to the server, where it used to stop
+/// with `unknown_outcome`. The gate decides it again. Asked again, the
+/// request's one item is spent (a script's call never gives its spend
+/// back), so the resume gets `approval_unavailable` and nothing is sent;
+/// allowed by a rule now, it is sent once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_002_i2_a_scripts_call_refused_stopping_with_no_outcome_is_decided_again() {
+    for allowed_now in [false, true] {
+        let what = if allowed_now {
+            "allowed by a rule"
+        } else {
+            "asked"
+        };
+        let setup = Setup::new("0s", false, "");
+        let (child, client) = setup.serve(&[]).await;
+        let _ = planned(&setup, &client, SCRIPT).await;
+        let (approval, run_id) = setup.one_pending().await;
+        stop(child, client).await;
+        setup.approve(&approval);
+
+        // The resume: `ping` is served from its record, and the refund,
+        // listed and decided (`ask`), is held before it takes the request's
+        // answer (`call_asking`). `serve` gets SIGTERM, and once its
+        // dispatcher has stopped the refund goes on: allowed by the request
+        // (its item spent), its send is refused with `stopping`. (Held any
+        // earlier, it would be refused at its listing, before the gate.)
+        // `serve` is killed once that result is stored, before the refusal
+        // the script saw is recorded.
+        setup.set_clock(T2);
+        let hold = setup.path().join("hold");
+        let log = setup.path().join("serve-2.log");
+        let hook = holding("call_asking,script_refused_stopping", &hold);
+        let (mut child, client) = setup
+            .serve_logged(&[("CALLGATE_TEST_STORE", &hook)], &log)
+            .await;
+        let peer = client.peer().clone();
+        let id = run_id.clone();
+        let resumed = tokio::spawn(async move {
+            peer.call_tool(
+                CallToolRequestParams::new("resume_run")
+                    .with_arguments(object(json!({"run_id": id}))),
+            )
+            .await
+        });
+        held(&hold, "call_asking").await;
+        sigterm(&child);
+        wait_for("the server stopped", || {
+            std::fs::read_to_string(&log).is_ok_and(|text| text.contains("the server stopped"))
+        })
+        .await;
+        release(&hold, "call_asking");
+        held(&hold, "script_refused_stopping").await;
+        let deadline = Instant::now() + LIMIT;
+        loop {
+            let results =
+                entries_of(setup.path(), &run_id, callgate_journal::EntryKind::Result).await;
+            if results.iter().any(|result| {
+                result["status"] == "failed"
+                    && result["error_code"] == "server_unavailable"
+                    && result["cause"] == "stopping"
+            }) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{what}: the refused send's result was not stored: {results:#?}\nserve's log:\n{}",
+                std::fs::read_to_string(&log).unwrap_or_default()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+        resumed.abort();
+        drop(client);
+        assert_eq!(
+            setup.received("refund"),
+            0,
+            "{what}: a refused send reached the server"
+        );
+
+        // The next `serve`, past the killed claim's lease.
+        setup.set_clock(T3);
+        if allowed_now {
+            setup.write_config("0s", false, "", "allow");
+        }
+        let (child, client) = setup.serve(&[]).await;
+        let again = resume(&client, &run_id).await;
+        stop(child, client).await;
+        if allowed_now {
+            assert_ne!(again["isError"], json!(true), "{what}: {again}");
+            assert_eq!(setup.received("refund"), 1, "{what}: the refund");
+            assert_eq!(setup.received("fetch"), 1, "{what}: the fetch");
+        } else {
+            assert!(
+                again.to_string().contains("approval_unavailable"),
+                "{what}: the spent item was not refused: {again}"
+            );
+            assert_eq!(setup.received("refund"), 0, "{what}: the refund was sent");
+            assert_eq!(setup.received("fetch"), 0, "{what}: the fetch was sent");
+        }
+        assert_eq!(setup.received("ping"), 1, "{what}: ping was sent again");
+        let unknown = entries_of(setup.path(), &run_id, callgate_journal::EntryKind::Result)
+            .await
+            .into_iter()
+            .filter(|result| result["error_code"] == "unknown_outcome")
+            .count();
+        assert_eq!(unknown, 0, "{what}: the refused call was read as sent");
+    }
+}
+
 // --- forward notes 2 and 3: no re-recording, and the chain first ---------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

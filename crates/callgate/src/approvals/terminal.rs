@@ -334,11 +334,17 @@ fn unknown(id: &str) -> Refusal {
 ///   journals the result. So a test can let another claimer take the run
 ///   while the call is out (W of the architect's review of #396 at
 ///   `d3c445c1`).
-/// - `call_refused_stopping`: a stored one-call run's claimer whose send
-///   the dispatcher refused because callgate is stopping, once its records
-///   are stored (the result with cause `stopping` included), before it
-///   gives its approval's spend and its row back. So a test can kill
-///   `serve` between the two (answer (i) on item 2 of #396).
+/// - `call_refused_stopping`: a stored one-call run's claimer, or the live
+///   run that claimed its own row, whose call was refused because callgate
+///   is stopping, once its records are stored (the result with cause
+///   `stopping` included), before it gives its approval's spend and its
+///   row back. So a test can kill `serve` between the two (answer (i) on
+///   item 2 of #396).
+/// - `script_refused_stopping`: a script's call refused because callgate is
+///   stopping, its result journaled, before the outcome the script saw is
+///   recorded. So a test can kill `serve` between the two, the state a
+///   script's replay then reads as not sent (item 3 of the architect's read
+///   of #396 at `0507dcb3`).
 /// - `run_ending`: any claimer of a stored run (a script's replay, a plan's
 ///   continuation, a one-call send, an end of a refused run), and a live
 ///   run that has a row, right before it checks that its claim still holds

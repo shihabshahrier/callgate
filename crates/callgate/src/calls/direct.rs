@@ -22,7 +22,7 @@
 //!   its result's taint are what they would have been had it not waited.
 //!   The answer is kept on the run's row for every later resume.
 
-use callgate_journal::{ApprovalState, RunEnd, SuspendedRow};
+use callgate_journal::{ApprovalState, Held, RunEnd, SuspendedRow};
 use callgate_mcp::{CallContext, error_result};
 use callgate_proto::errors::{ErrorCode, ModelError};
 use rmcp::model::{CallToolResult, Tool};
@@ -132,11 +132,10 @@ impl Calls {
                 .open(&row)
                 .ok()
                 .and_then(|stored| stored.snapshot.call);
-            let (name, server) = named.map_or_else(
-                || (String::new(), "?".to_owned()),
-                |call| (call.name, call.server),
-            );
-            return Some(Err(error_result(&super::stopping_servers(&name, &server))));
+            let error = named.map_or_else(super::stopping_unnamed, |call| {
+                super::stopping_servers(&call.name, &call.server)
+            });
+            return Some(Err(error_result(&error)));
         }
         take_retried(self, suspensions, &row, approval_id)
             .await
@@ -346,6 +345,30 @@ impl Calls {
                 shaper.shape(self, run_id, name, tool, result, from)
             })
             .await;
+        // The live run that claimed its own row, its answer within the
+        // short wait, is a claimer too (item 2 of the architect's read of
+        // #396 at `0507dcb3`): refused with `stopping` before its send, it
+        // gives its spend back, gives the row back and ends nothing, by the
+        // path a resume takes; then it stops running here, as any stored
+        // run does, so the next `serve` resumes it at once.
+        if let (CallEnd::Failed(error), Some(storing)) = (&end, storing.as_ref())
+            && super::is_stopping(error)
+            && let Some(held) = stored.held()
+        {
+            let answer = self
+                .given_back_stopping(
+                    storing.suspensions,
+                    run_id,
+                    &held,
+                    stored.claim(),
+                    error,
+                    stored.own_spend(),
+                )
+                .await;
+            self.stopped_running(Some(storing.suspensions), run_id, &stored, running)
+                .await;
+            return answer;
+        }
         let answer = self
             .end_call(run_id, end, name, from, shaper, storing.as_ref())
             .await;
@@ -401,7 +424,11 @@ impl Calls {
     /// a run it would claim is not claimed: it is answered as callgate
     /// stopping (`server_unavailable`, cause `stopping`), its row and its
     /// request as they were (item 2 of the architect's read of #396 at
-    /// `e838de3c`, the rule's fast path).
+    /// `e838de3c`, the rule's fast path). Only a run that would be claimed
+    /// to send is: what reads no claim is given as before, the stop begun
+    /// or not, so a run's kept answer, a refusal a sweep kept, or a run
+    /// still waiting or denied is still answered (item 5 of the read at
+    /// `0507dcb3`). None of those takes the row or sends anything.
     async fn join_call(
         &self,
         call: &StoredCall,
@@ -630,7 +657,7 @@ impl Calls {
             // nothing ends (item 2 of the architect's read of #396).
             Err(error) if super::is_stopping(&error) => {
                 return self
-                    .given_back_stopping(suspensions, &row, claim, &error, None)
+                    .given_back_stopping(suspensions, run_id, &row.held(), claim, &error, None)
                     .await;
             }
             Err(error) => {
@@ -702,7 +729,14 @@ impl Calls {
             && super::is_stopping(error)
         {
             return self
-                .given_back_stopping(suspensions, &row, claim, error, resumed.own_spend())
+                .given_back_stopping(
+                    suspensions,
+                    run_id,
+                    &row.held(),
+                    claim,
+                    error,
+                    resumed.own_spend(),
+                )
                 .await;
         }
         let answer = self
@@ -713,12 +747,16 @@ impl Calls {
         answer
     }
 
-    /// What claimed one-call run `row`'s claimer does when its call was not
-    /// sent because callgate is stopping, whenever the stop began relative
-    /// to its claim (item 2 of the architect's read of #396 at `e838de3c`,
-    /// as a rule): the tool's lookup or the dispatcher's send refused it
-    /// with cause `stopping`, or it found the stop begun before its
-    /// decision or before its answer was spent. It ends nothing: no run
+    /// What the runner of one-call run `run_id` that holds its row as
+    /// `held` does when its call was not sent because callgate is stopping,
+    /// whenever the stop began relative to its claim (item 2 of the
+    /// architect's read of #396 at `e838de3c`, as a rule): a resume that
+    /// claimed the row, or the live run that claimed its own row when its
+    /// answer came within the short wait (item 2 of the read at
+    /// `0507dcb3`). The tool's lookup, its listing again before the call is
+    /// decided, or the dispatcher's send refused it with cause `stopping`,
+    /// or it found the stop begun before its decision or before its answer
+    /// was spent. It ends nothing: no run
     /// end, no answer kept on the row, and the request stays `approved`.
     /// What it journaled before (the request's answer, once, and `running`)
     /// stays, and a refused send's `allow` is read as not sent, by its
@@ -740,12 +778,12 @@ impl Calls {
     async fn given_back_stopping(
         &self,
         suspensions: &Suspensions,
-        row: &SuspendedRow,
+        run_id: &str,
+        held: &Held,
         claim: Option<ClaimToken>,
         error: &ModelError,
         spent: Option<crate::suspend::OwnSpend>,
     ) -> CallToolResult {
-        let run_id = row.run_id.as_str();
         let given = match self.journal().flush_run(run_id).await {
             Ok(()) => {
                 // The test stage `call_refused_stopping`: its records
@@ -775,7 +813,7 @@ impl Calls {
                         ),
                     }
                 }
-                suspensions.give_back(run_id, &row.held()).await
+                suspensions.give_back(run_id, held).await
             }
             Err(error) => {
                 tracing::warn!(run_id, error = %error, "a call not sent as callgate stops has records not all stored; its run is left to its lease");

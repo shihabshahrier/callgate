@@ -36,18 +36,23 @@
 - `doctor`'s warning of stored runs nothing can continue counts, in passthrough with a channel,
   only script runs, and says "suspended script runs": a stored one-call run continues when
   the same call is made again.
-- A resumed one-call run that `serve`'s stop catches before its call is sent ends nothing: the
-  same call or a passthrough `requestState` retry that comes once the stop began claims nothing,
-  and a claimer whose call was not sent because callgate is stopping gives the run back with its
-  request still approved. Both answer `server_unavailable`, cause `stopping`, and the next
+- A one-call run that `serve`'s stop catches before its call is sent ends nothing: the same
+  call or a passthrough `requestState` retry that comes once the stop began claims nothing, and
+  a claimer whose call was not sent because callgate is stopping gives the run back with its
+  request still approved. A claimer is a resume, or the live call whose approval came within
+  its short wait. Both answer `server_unavailable`, cause `stopping`, and the next
   `serve` sends the call once. A passthrough retry's resume is a run task, which the stop waits
   for, as a script's resume is.
 - A `server_unavailable` call's `result` record keeps its `cause` when callgate names it
   (`listing_changed`, `listing_too_large`, `message_too_large`, `not_allowed`,
   `not_sent_in_time`, `stopping`). An `allow` whose result has cause `stopping` reads as not
-  sent: nothing was written to the server.
-- A resumed one-call run's claimer whose send the dispatcher refused because callgate is
-  stopping gives back the approval it spent, so the next `serve` sends the call once with the
+  sent: nothing was written to the server. For a script this changes one case: a run killed
+  after that result was stored and before the refusal the script saw was recorded used to stop
+  with `unknown_outcome`. Its replay now decides the call again: it is sent once if a rule
+  allows it, and a call that asks finds its approval spent and gets `approval_unavailable`.
+- A one-call run's claimer (a resume, or the live call whose approval came within its short
+  wait) whose send the dispatcher refused because callgate is stopping gives back the approval it
+  spent, so the next `serve` sends the call once with the
   same approval. Only the decision that spent an approval can give it back (the store keeps the
   decision with the spend), and nothing read from the journal does. If the give-back does not
   happen (a crash, a store failure), the approval stays spent: the next resume answers

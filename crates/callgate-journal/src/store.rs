@@ -904,12 +904,27 @@ pub struct JournalReader {
     pool: SqlitePool,
 }
 
+/// The condition that leaves out a stored run whose chain has its end: a
+/// claimer that stopped between journaling the run's `run_finished` and
+/// keeping its answer on the row leaves the row open, and `runs list`
+/// shows the end (item 4 of the architect's read of #396 at `0507dcb3`).
+/// Both `doctor` counts read it so, as `runs list` does.
+macro_rules! run_not_ended {
+    () => {
+        "
+             AND NOT EXISTS (
+                 SELECT 1 FROM journal_entries AS e
+                 WHERE e.run_id = s.run_id AND e.kind = 'run_finished')"
+    };
+}
+
 /// The count of runs suspended for approval that no claim holds (never
 /// claimed, or given back by their claimer: `taken = 1` with a lease of 0)
 /// and that keep no answer, that a resume could still continue at `?1`, as
 /// [`JournalReader::suspended_runs`] reads it, from a store with only the
 /// `suspended` table (`single`) or with `suspended_requests` too
-/// (`several`), with the conditions `and` after.
+/// (`several`), with the conditions `and` after. A run whose chain has its
+/// end is not one ([`run_not_ended!`]).
 macro_rules! suspended_count {
     (single $(, $and:expr)?) => {
         concat!(
@@ -917,7 +932,8 @@ macro_rules! suspended_count {
              LEFT JOIN approvals AS a ON a.approval_id = s.approval_id
              WHERE (s.taken = 0 OR s.lease_until_ms = 0) AND s.answer IS NULL
                AND (a.approval_id IS NULL
-                    OR (a.state IN ('pending', 'approved') AND a.expires_at_ms > ?1))"
+                    OR (a.state IN ('pending', 'approved') AND a.expires_at_ms > ?1))",
+            run_not_ended!()
             $(, $and)?
         )
     };
@@ -930,7 +946,8 @@ macro_rules! suspended_count {
                                           WHERE run_id = s.run_id) AS r
                  LEFT JOIN approvals AS a ON a.approval_id = r.approval_id
                  WHERE a.approval_id IS NULL
-                    OR (a.state IN ('pending', 'approved') AND a.expires_at_ms > ?1))"
+                    OR (a.state IN ('pending', 'approved') AND a.expires_at_ms > ?1))",
+            run_not_ended!()
             $(, $and)?
         )
     };
@@ -1548,16 +1565,18 @@ impl JournalReader {
     /// A claim its claimer ended at once (a lease of 0: a script's claimer
     /// with no worker in time, finding 1 of the architect's read of #396)
     /// did not stop mid-way, so it is not counted: every claim sets a lease
-    /// above 0.
+    /// above 0. Nor is a run whose chain has its end ([`run_not_ended!`]):
+    /// its claimer stopped after the end, before keeping its answer.
     pub async fn interrupted_runs(&self, now_ms: u64) -> Result<u64, StoreError> {
         if !self.has_suspended_table().await? {
             return Ok(0);
         }
-        let count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM suspended
-             WHERE taken = 1 AND answer IS NULL AND lease_until_ms > 0
-               AND lease_until_ms <= ?1",
-        )
+        let count: i64 = sqlx::query_scalar(concat!(
+            "SELECT COUNT(*) FROM suspended AS s
+             WHERE s.taken = 1 AND s.answer IS NULL AND s.lease_until_ms > 0
+               AND s.lease_until_ms <= ?1",
+            run_not_ended!()
+        ))
         .bind(i64::try_from(now_ms).unwrap_or(i64::MAX))
         .fetch_one(&self.pool)
         .await

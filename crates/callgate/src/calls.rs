@@ -1033,13 +1033,11 @@ impl Calls {
         }
     }
 
-    /// Whether a claimed one-call run's call (`resume`, with a snapshot of a
-    /// call) finds `serve`'s stop begun (item 2 of the architect's read of
-    /// #396 at `e838de3c`): it is then not sent.
-    fn stop_began(&self, resume: Option<&str>, suspend: Option<&Suspend<'_>>) -> bool {
-        resume.is_some()
-            && suspend.is_some_and(|suspend| suspend.snapshot.call.is_some())
-            && self.run_tasks.closed()
+    /// Whether the call's runner finds `serve`'s stop begun while it holds
+    /// a stored one-call run's row ([`holds_stored_call`]; item 2 of the
+    /// architect's read of #396 at `e838de3c`): it is then not sent.
+    fn stop_began(&self, suspend: Option<&Suspend<'_>>) -> bool {
+        holds_stored_call(suspend) && self.run_tasks.closed()
     }
 
     /// Removes run `run_id`'s run grants from the store as it ends (F7 of
@@ -2618,6 +2616,16 @@ impl Calls {
             });
             return Started::Ended(CallEnd::Rejected(error));
         }
+        // A stored one-call run's call once `serve`'s stop has begun (item
+        // 2 of the architect's read of #396 at `e838de3c`): nothing is
+        // journaled for it and nothing is sent, and its runner gives the
+        // run back. Checked before the listing below, which would reach the
+        // stopped dispatcher (item 1 of the read at `0507dcb3`). The fast
+        // path of the rule: a refusal with `stopping` later is read as not
+        // sent too.
+        if self.stop_began(suspend.as_ref()) {
+            return Started::Ended(CallEnd::Failed(stopping_servers(name, server)));
+        }
         // C2 of the review of #275: the tool was looked up at a listing
         // epoch. When the server's epoch moved since (a reconnect, a server
         // updated on restart, or `list_changed`), it is listed again,
@@ -2636,6 +2644,14 @@ impl Calls {
                     checked_at = Some(epoch);
                     relisted = fresh;
                     &relisted
+                }
+                // The stop began after the check above: a runner holding a
+                // stored one-call run's row journals nothing and gives the
+                // run back, as for any refusal with `stopping` before its
+                // send (item 1 of the architect's read of #396 at
+                // `0507dcb3`).
+                Err(error) if is_stopping(&error) && holds_stored_call(suspend.as_ref()) => {
+                    return Started::Ended(CallEnd::Failed(error));
                 }
                 Err(error) => {
                     let call = RejectedCall::new(
@@ -2707,12 +2723,10 @@ impl Calls {
         {
             return Started::Ended(CallEnd::Unheld { lease_until_ms });
         }
-        // A claimed one-call run's call once `serve`'s stop has begun (item
-        // 2 of the architect's read of #396 at `e838de3c`): nothing is
-        // journaled for it and nothing is sent, and its claimer gives the
-        // run back (`send_claimed`). The fast path of the rule: a send the
-        // dispatcher refuses with `stopping` later is read as not sent too.
-        if self.stop_began(resume, suspend.as_ref()) {
+        // Again past the listing and the schema, before anything is
+        // journaled for the call: a stop begun meanwhile journals nothing
+        // either.
+        if self.stop_began(suspend.as_ref()) {
             return Started::Ended(CallEnd::Failed(stopping_servers(name, server)));
         }
         // The claim the call's runner holds on what this process keeps for
@@ -2991,7 +3005,7 @@ impl Calls {
                 // And once the stop has begun, before the answer is spent
                 // (item 2 of the architect's read of #396): the `ask` is
                 // journaled, no `allow`, and nothing is sent.
-                if self.stop_began(resume, suspend.as_ref()) {
+                if self.stop_began(suspend.as_ref()) {
                     span.end(SpanEnd {
                         verdict: Some("ask"),
                         rules: ticket.decision().rules.clone(),
@@ -3034,13 +3048,13 @@ impl Calls {
                     // the run that asked, once it sees the answer (APP-004).
                     Waited::Answered(answered @ Answered::Approved(_)) => {
                         self.reset_denials(run_id).await;
-                        // A resumed one-call run's call spent its request's
-                        // one item under this decision: its claimer notes
-                        // it, the only one that may give it back, should
-                        // its send be refused with `stopping` (answer (i) on
-                        // item 2 of #396).
-                        if let (Some(_), Some(suspend), Answered::Approved(approval)) =
-                            (resume, &suspend, &answered)
+                        // A one-call run's call spent its request's one item
+                        // under this decision, resumed or live: its runner
+                        // notes it, the only one that may give it back,
+                        // should its send be refused with `stopping` while
+                        // it holds the run's row (answer (i) on item 2 of
+                        // #396; item 2 of the read at `0507dcb3`).
+                        if let (Some(suspend), Answered::Approved(approval)) = (&suspend, &answered)
                             && suspend.snapshot.call.is_some()
                         {
                             suspend.stored.note_spend(crate::suspend::OwnSpend {
@@ -4823,6 +4837,17 @@ fn unavailable_cause(error: &ModelError) -> Option<&'static str> {
         .copied()
 }
 
+/// Whether the call's runner holds a stored one-call run's row: a resume
+/// that claimed it, or the live run that claimed its own row when its
+/// answer came within the short wait. Whoever holds one and is refused with
+/// `stopping` before its send gives its spend back, gives the row back and
+/// ends nothing (item 2 of the architect's read of #396 at `e838de3c`, and
+/// item 2 of the read at `0507dcb3`).
+pub(crate) fn holds_stored_call(suspend: Option<&Suspend<'_>>) -> bool {
+    suspend
+        .is_some_and(|suspend| suspend.snapshot.call.is_some() && suspend.stored.held().is_some())
+}
+
 /// Whether `error` refused a call because callgate is stopping
 /// (`server_unavailable`, cause `stopping`): nothing was written to the
 /// server.
@@ -4842,6 +4867,19 @@ fn stopping_servers(name: &str, server: &str) -> ModelError {
         "Try again once callgate is running again.",
     )
     .details(json!({"server": server, "cause": "stopping"}))
+}
+
+/// [`stopping_servers`] for a stored run whose call cannot be read (its
+/// sealed state does not open): the same refusal, naming no tool and no
+/// server (item 5 of the architect's read of #396 at `0507dcb3`).
+pub(crate) fn stopping_unnamed() -> ModelError {
+    ModelError::new(
+        ErrorCode::ServerUnavailable,
+        "The stored call was not made: callgate is stopping.",
+        "Its servers are stopped, so nothing was sent.",
+        "Try again once callgate is running again.",
+    )
+    .details(json!({"cause": "stopping"}))
 }
 
 /// A call to a tool of `server`, which `[servers]` in the config excludes

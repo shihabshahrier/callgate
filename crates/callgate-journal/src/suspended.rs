@@ -1189,6 +1189,10 @@ impl SuspendedStore for SqliteStore {
         .await
         .map_err(sql)?;
         let Some(was_taken) = was_taken else {
+            // Ended at once, not left to the drop: the write lock is let go
+            // here, before this returns (item 5 of the architect's read of
+            // #396 at `0507dcb3`).
+            transaction.rollback().await.map_err(sql)?;
             return Ok(None);
         };
         let row = sqlx::query(

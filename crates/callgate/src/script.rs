@@ -5522,6 +5522,15 @@ impl Host<'_> {
         // call that stopped (DAT-002) or halted (APP-006) the run has no
         // outcome the script saw: the run ends with it.
         if !matches!(outcome, ToolOutcome::Halt | ToolOutcome::Stop(_)) {
+            // The test stage `script_refused_stopping`: a script's call
+            // refused because callgate is stopping, its result journaled,
+            // before the outcome the script saw is recorded (the tests of
+            // item 3 of the architect's read of #396 at `0507dcb3`).
+            if let ToolOutcome::Error(error) = &outcome
+                && crate::calls::is_stopping(error)
+            {
+                crate::approvals::terminal::hold_if_asked("script_refused_stopping").await;
+            }
             self.calls.record_outcome(self.run_id, seq, &outcome).await;
         }
         self.in_flight

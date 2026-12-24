@@ -4993,7 +4993,10 @@ mod tests {
     /// a resume. A run given back by its claimer (`taken = 1`, lease 0) is
     /// `waiting`, at once and after its wall time plus 30 s, though its
     /// claimer journaled `running`. A one-call run's row, which its claimer
-    /// gives back untaken, reads the same.
+    /// gives back untaken, reads the same. A run whose chain has its end
+    /// while its row keeps no answer (its claimer stopped between the two,
+    /// item 4 of the architect's read at `0507dcb3`) is ended for both:
+    /// `ok`, and in neither count, its row claimed or no claim holding it.
     #[tokio::test]
     async fn app_006_runs_list_and_doctor_agree_on_every_row_state() {
         use crate::{Claim, SuspendedRow, SuspendedStore as _};
@@ -5006,6 +5009,8 @@ mod tests {
             ClaimedAgain,
             Ended,
             CallGivenBack,
+            EndedNotKept,
+            EndedUntaken,
         }
         // The run's wall time, as its start records it, and its row's: 60 s
         // before the run starts, then the run.
@@ -5022,7 +5027,7 @@ mod tests {
         // At a time: what `runs list` prints, `doctor`'s interrupted count,
         // and its count of the runs waiting for a resume.
         type Check = (u64, &'static str, u64, u64);
-        let cases: [(Row, Vec<Check>); 6] = [
+        let cases: [(Row, Vec<Check>); 8] = [
             (
                 Row::NeverClaimed,
                 vec![(NOW_MS, "waiting", 0, 1), (lease, "waiting", 0, 1)],
@@ -5061,6 +5066,14 @@ mod tests {
                     (lease, "waiting", 0, 1),
                 ],
             ),
+            (
+                Row::EndedNotKept,
+                vec![(NOW_MS, "ok", 0, 0), (lease, "ok", 0, 0)],
+            ),
+            (
+                Row::EndedUntaken,
+                vec![(NOW_MS, "ok", 0, 0), (lease, "ok", 0, 0)],
+            ),
         ];
         for (case, checks) in cases {
             let dir = tempfile::tempdir().expect("dir");
@@ -5071,7 +5084,7 @@ mod tests {
                 JournalConfig::default().clock(Arc::new(Stopped)),
             );
             let run_id = "run_R";
-            let mode = if case == Row::CallGivenBack {
+            let mode = if matches!(case, Row::CallGivenBack | Row::EndedUntaken) {
                 "direct"
             } else {
                 "code"
@@ -5129,6 +5142,26 @@ mod tests {
                             .await
                             .expect("given back")
                     ),
+                    // Its end journaled, then its claimer stops before it
+                    // keeps the answer: the row stays claimed, no answer.
+                    Row::EndedNotKept => {
+                        journal
+                            .run_finished(RunFinished::new(run_id, RunEnd::Done))
+                            .await;
+                    }
+                    // The same, with the row no claim holds: the state the
+                    // count of runs waiting for a resume reads.
+                    Row::EndedUntaken => {
+                        journal
+                            .run_finished(RunFinished::new(run_id, RunEnd::Done))
+                            .await;
+                        assert!(
+                            store
+                                .give_back(run_id, &taken.held())
+                                .await
+                                .expect("given back")
+                        );
+                    }
                     Row::Ended => {
                         journal
                             .run_finished(RunFinished::new(run_id, RunEnd::Done))
