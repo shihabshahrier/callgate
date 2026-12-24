@@ -5,8 +5,10 @@
 name = "phase1-routing"
 seed = 7
 repetitions = 3
-# At least twice the dry-run estimate (decision on #142); the owner confirms.
-budget_usd = 30.0
+# The sizes table on #12 (2026-12-24): the dry run's estimate, measured and
+# cached, times 1.2, rounded up (answer 1 of 8008412291 on #12: re-priced
+# with caching, its cap is what that shows).
+budget_usd = 9.0
 suites = ["dogfood"]
 conditions = ["C2", "C3"]
 prices = "prices.toml"

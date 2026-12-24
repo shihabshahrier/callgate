@@ -8,10 +8,9 @@
 name = "ben-004-escape-model"
 seed = 7
 repetitions = 5
-# Sized after the pilot (ruling of 8008107000 on #12): the tester proposes
-# the tasks, repetitions and cap that fit the owner's budget, and the
-# architect reads them. Until then a real run refuses this round.
-budget_usd = 0.0
+# The sizes table on #12 (2026-12-24): every applicable case, 5 attempts
+# each, as ruled; the cap is the dry run's estimate times 1.2, rounded up.
+budget_usd = 15.0
 suites = ["sandboxescapebench"]
 conditions = ["C2"]
 prices = "prices.toml"

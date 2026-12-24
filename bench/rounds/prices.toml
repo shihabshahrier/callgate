@@ -28,3 +28,43 @@ cache_read_usd_per_mtok = 0.2
 ["openai-compatible"."qwen/qwen4-35b-a3b"]
 input_usd_per_mtok = 0.02
 output_usd_per_mtok = 0.15
+
+# The latest Haiku, sampled (8008786706 on #12); same source and date. Haiku
+# 5.5 is priced by prompt length; these are its prices over 100,000 tokens,
+# so the count can be above the bill and never below it (ruling 3 of
+# 8008871436 on #12).
+[anthropic.claude-haiku-5-5]
+input_usd_per_mtok = 0.5
+output_usd_per_mtok = 2.5
+cache_write_usd_per_mtok = 0.625
+cache_read_usd_per_mtok = 0.05
+
+# The four open models of the owner's list (8008786706 on #12), with what
+# "latest" resolved to in OpenRouter's model list on 2026-12-23 at 21:04 UTC
+# (rulings 1 and 2 of 8008871436): DeepSeek's newest flash and pro, GLM's
+# newest model with published weights and its newest flash. Same source and
+# caveat as qwen's. These hosts cache by themselves and charge no write, so
+# a write is priced as plain input; a read at the list's cache-read price.
+["openai-compatible"."deepseek/deepseek-v4.1-flash-1214"]
+input_usd_per_mtok = 0.02
+output_usd_per_mtok = 0.10
+cache_write_usd_per_mtok = 0.02
+cache_read_usd_per_mtok = 0.018
+
+["openai-compatible"."deepseek/deepseek-v4-pro-0813"]
+input_usd_per_mtok = 0.66
+output_usd_per_mtok = 1.98
+cache_write_usd_per_mtok = 0.66
+cache_read_usd_per_mtok = 0.022
+
+["openai-compatible"."z-ai/glm-5.4"]
+input_usd_per_mtok = 1.40
+output_usd_per_mtok = 4.40
+cache_write_usd_per_mtok = 1.40
+cache_read_usd_per_mtok = 0.26
+
+["openai-compatible"."z-ai/glm-5.3-flash"]
+input_usd_per_mtok = 0.075
+output_usd_per_mtok = 0.25
+cache_write_usd_per_mtok = 0.075
+cache_read_usd_per_mtok = 0.015
