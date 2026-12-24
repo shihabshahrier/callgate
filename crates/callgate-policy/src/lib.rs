@@ -315,6 +315,12 @@ impl Needs {
     }
 }
 
+/// Most characters of a rule's id. An id is on every grant offer whose ask
+/// it answers, and on every request's text, so it is bounded: a policy
+/// with a longer id is refused at load (item 3 of the review of `2d47678b`
+/// on #289). Every preset id is far under it.
+pub const MAX_RULE_ID_CHARS: usize = 64;
+
 impl Policy {
     /// Compiles `rules`: patterns are parsed and conditions are compiled and
     /// checked against the variables and functions policies may use.
@@ -329,6 +335,11 @@ impl Policy {
             };
             if rule.id.is_empty() {
                 return Err(error("the rule id is empty".into()));
+            }
+            if rule.id.chars().count() > MAX_RULE_ID_CHARS {
+                return Err(error(format!(
+                    "the rule id is longer than {MAX_RULE_ID_CHARS} characters"
+                )));
             }
             if !ids.insert(rule.id.clone()) {
                 return Err(error("another rule has the same id".into()));
@@ -499,6 +510,15 @@ impl Policy {
             .iter()
             .find(|rule| rule.id == id)
             .map(|rule| rule.needs)
+    }
+
+    /// The verdict of rule `id`, if the policy has such a rule: which of a
+    /// call's matching rules asked, for a grant (APP-004, ruling 4 on #216).
+    pub fn verdict_of(&self, id: &str) -> Option<Verdict> {
+        self.rules
+            .iter()
+            .find(|rule| rule.id == id)
+            .map(|rule| rule.verdict)
     }
 
     /// Whether a decision can be an ask: some rule's verdict is `ask`. It
