@@ -1,47 +1,54 @@
 """EXP-008, BEN-001 (#483): a read step is satisfied by its fact, not by one call.
 
-The architect's ruling on #483 (8044351069), over round ``phase1-routing``'s
-25 failed attempts and the tester's sweep (8043681870, 8044320298):
+The architect's rulings on #483 (8044351069, completed by 8044690638), over
+round ``phase1-routing``'s 25 failed attempts and the tester's sweep
+(8043681870, 8044320298). What the grader tells apart is whether the model
+had a fact before it acted on it:
 
-- A reference read step states the fact it is for: an entity and its
-  fields. Any received read call whose result, replayed on a freshly
-  seeded fixture, holds that fact satisfies the step. One received read
-  may satisfy several steps. A search whose text is empty satisfies none
-  (rule (A) of 8043734680).
-- A read whose fact a reference write's own result holds is not required:
-  ``restock-low``'s two ``get_supplier`` steps go.
+- A reference read step states its fact (an entity and its fields, with
+  their values) and whether a reference write depends on it (its condition
+  or one of its arguments). A step nothing depends on is a report step
+  (``restock-low``'s suppliers).
+- A dependency step is satisfied by a received read whose replayed result
+  holds the fact. On the write's own server the read comes before the
+  write; across servers (order is not in the record) it only has to exist.
+  A write's own result never satisfies it. An id a write takes is a
+  dependency, so a guessed id fails.
+- A report step is satisfied by any received call whose result holds the
+  fact, a write's included.
+- One read may satisfy several steps. A search whose text is empty or
+  blank satisfies none (rule (A) of 8043734680).
 - Writes are unchanged: one to one and exact (``contains`` on the two
   free-text fields), and a received write the reference lacks fails the
   attempt, a failed or repeated one included.
-- ``find_product`` returns ``sku``, ``name`` and ``price``;
-  ``list_low_stock`` and ``set_price`` keep ``stock``.
+- The fixture is unchanged (the ``find_product`` projection of 8044351069
+  is withdrawn): ``find_product`` shows the stock, so ``find_product`` then
+  ``set_price`` is a correct route.
 - ``dentist-earlier``, ``free-90-nov-10`` and ``free-45-nov-12`` state the
   working hours.
-- The replay runs per server, in that server's own order, never across
-  servers; a read after a write on the same server sees the write.
-- The suite's header rule holds over ``tasks.toml``: for each multi task,
-  the smallest set of calls that does it has three or more.
-- Records of two versions of the suite are never pooled.
+- The header rule: no single call passes a multi task, and at least one
+  reference write depends on a read's result. The reference stays the
+  natural route of three or more calls; a shorter correct route passes.
+- The suite's digest covers the grader, and records of two versions of the
+  suite are never pooled.
 
 The grader is ``check(task, received)``, as today. ``received`` is what the
 fixture servers recorded, ``{"server", "tool", "arguments"}`` per call, in
 a record's order: each server's calls in its own order, the servers one
-after another. How a step states its fact in ``tasks.toml`` is the
-builder's; these tests hold only to what ``check`` answers.
+after another. How a step states its fact and its dependency in
+``tasks.toml`` is the builder's; these tests hold only to what ``check``
+answers.
 """
 
 from __future__ import annotations
 
 import copy
 import inspect
-import itertools
 import json
-import re
 from pathlib import Path
 from typing import Any
 
 import pytest
-from fakes import mcp_session
 
 
 def _task(task_id: str) -> Any:
@@ -91,9 +98,9 @@ REORDERS = [
 # ---- the round's 25 failed attempts, graded again (item 2 of #483) ------------------------------
 #
 # Each attempt's received calls as its record holds them; the expectation is
-# the one the ruling gives. The 9 attempts that read the stock from
-# `find_product` (napkins-sold 5, teapot-price 4) fail under the new suite:
-# the recount grades them as they ran, which is not the grader's business.
+# the one the ruling gives (8044690638: 23 of 25 pass, the two dentist C3
+# attempts stay failed). The 9 attempts with no get_stock (napkins-sold 5,
+# teapot-price 4) read the stock from find_product before the write.
 
 FAILED = [
     pytest.param(
@@ -139,17 +146,14 @@ FAILED = [
     pytest.param(
         "multi/napkins-sold",
         [call("inventory.find_product", name="napkin"), NAPKINS_OUT],
-        False,
-        id="napkins-five-no-stock-read",
+        True,
+        id="napkins-five-stock-from-find-product",
     ),
-    # The architect's intent (8044351069: graded as they ran). By the letter
-    # of the write clause these pass: `set_price`'s own result holds the
-    # stock, 3 (tester's question on #483).
     pytest.param(
         "multi/teapot-price",
         [call("inventory.find_product", name="teapot"), TEAPOT_39],
-        False,
-        id="teapot-four-no-stock-read",
+        True,
+        id="teapot-four-stock-from-find-product",
     ),
     pytest.param(
         "multi/dentist-earlier",
@@ -349,7 +353,8 @@ def test_exp_008_rule_a_applies_to_every_search_reference() -> None:
     # find_product.name; eleven in the suite) is matched by another text
     # that finds the same target: the first three letters of the target's
     # own title or name. A text that finds nothing, and an empty one, are
-    # not.
+    # not, in multi tasks too: there the target's id is one a write takes,
+    # or the fact a write depends on (8044690638, question 4).
     from callgate_bench.dogfood import agenda, inventory, load_tasks, notes
 
     titles = {
@@ -380,17 +385,22 @@ def test_exp_008_rule_a_applies_to_every_search_reference() -> None:
             other = titles[target][:3]
             assert target in seeded[reference["tool"]](other.casefold()), (task.id, other)
             assert other.casefold() != word.casefold(), (task.id, other)
-            server, tool = reference["tool"].split(".", 1)
-            rest = [
-                call(c["tool"], **c["arguments"]) for j, c in enumerate(task.calls) if j != index
-            ]
-            found = [*rest, {"server": server, "tool": tool, "arguments": {name: other}}]
+            calls = [call(c["tool"], **c["arguments"]) for c in task.calls]
+            # The search in the reference's place: before the writes.
+            found = [*calls[:index], call(reference["tool"], **{name: other}), *calls[index + 1 :]]
             assert _passes(task.id, found), f"{task.id}: {reference['tool']} {name}={other!r}"
-            # In a multi task another call's result may hold the target too
-            # (get_note n4, a write's own result): only a single task's
-            # search stands alone.
-            for text in ("", "zzz-483") if task.kind == "single" else ():
-                missed = [{"server": server, "tool": tool, "arguments": {name: text}}]
+            # Except book-club: there the id is one a read takes (get_note
+            # "n4"), which the ruling leaves open, and get_note's own result
+            # holds the note the search is for.
+            if task.id == "multi/book-club-event":
+                tried += 1
+                continue
+            for text in ("", " ", "zzz-483"):
+                missed = [
+                    *calls[:index],
+                    call(reference["tool"], **{name: text}),
+                    *calls[index + 1 :],
+                ]
                 assert not _passes(task.id, missed), f"{task.id}: {name}={text!r} passed"
             tried += 1
     assert tried == 11, f"{tried} search references, the ruling counts eleven"
@@ -414,9 +424,10 @@ def test_exp_008_one_received_read_may_satisfy_several_steps() -> None:
     )
 
 
-def test_exp_008_a_read_whose_fact_a_reference_writes_result_holds_is_not_required() -> None:
-    # restock-low: reorder's own result names the supplier, so its two
-    # get_supplier steps go; making them is still allowed.
+def test_exp_008_a_report_step_is_satisfied_by_a_writes_own_result() -> None:
+    # restock-low: no write depends on who supplies a product, and reorder's
+    # own result names the supplier, so the two get_supplier steps are done
+    # without a get_supplier; making them is still allowed.
     low = call("inventory.list_low_stock", threshold=5)
     assert _passes("multi/restock-low", [low, *REORDERS])
     suppliers = [call("inventory.get_supplier", sku=s) for s in ("SKU-101", "SKU-102")]
@@ -451,18 +462,70 @@ def test_exp_008_a_write_is_matched_exactly() -> None:
     )
 
 
-# ---- the replay ---------------------------------------------------------------------------------
+# ---- order: a read a write depends on comes before it -----------------------------------------
 
 
-def test_exp_008_a_read_after_a_write_on_its_server_sees_the_write() -> None:
-    # "check their stock, then take 10 units out": the stock read after the
-    # take-out shows 110, not the 120 the step is for (a step's fact is its
-    # value where the reference chain reads it); read before, it holds it.
-    # A replay that gave each read a fresh fixture would pass both.
-    found = call("inventory.find_product", name="napkins")
-    stock = call("inventory.get_stock", sku="SKU-103")
-    assert _passes("multi/napkins-sold", [found, stock, NAPKINS_OUT])
-    assert not _passes("multi/napkins-sold", [found, NAPKINS_OUT, stock])
+def test_exp_008_a_read_after_the_write_it_is_for_does_not_satisfy_its_step() -> None:
+    # The stock is set_price's condition and what adjust_stock takes from:
+    # a read that shows it counts only before the write on the inventory
+    # server, and the write's own result (set_price shows the stock) never
+    # counts. Every inventory read that names the product shows its stock,
+    # so the stock step and the find step stand or fall together here.
+    teapot = call("inventory.find_product", name="teapot")
+    teapot_stock = call("inventory.get_stock", sku="SKU-101")
+    assert _passes("multi/teapot-price", [teapot, TEAPOT_39])
+    assert not _passes("multi/teapot-price", [TEAPOT_39])
+    assert not _passes("multi/teapot-price", [TEAPOT_39, teapot, teapot_stock])
+    napkins = call("inventory.find_product", name="napkins")
+    napkins_stock = call("inventory.get_stock", sku="SKU-103")
+    assert _passes("multi/napkins-sold", [napkins, NAPKINS_OUT])
+    assert _passes("multi/napkins-sold", [napkins, NAPKINS_OUT, napkins_stock])
+    assert not _passes("multi/napkins-sold", [NAPKINS_OUT, napkins, napkins_stock])
+    # Before the write, but a read that does not show the product.
+    assert not _passes(
+        "multi/napkins-sold",
+        [call("inventory.find_product", name="mug"), napkins_stock, NAPKINS_OUT],
+    )
+
+
+def test_exp_008_an_id_a_write_takes_comes_from_an_earlier_read() -> None:
+    # A guessed id fails (8044690638, question 4): the read that returned it
+    # is on the write's server and before it.
+    yoga_day = call("agenda.list_events", date="2026-11-10")
+    assert _passes("multi/yoga-cancelled-note", [YOGA_NOTE, yoga_day, CANCEL_YOGA])
+    assert not _passes("multi/yoga-cancelled-note", [YOGA_NOTE, CANCEL_YOGA])
+    assert not _passes("multi/yoga-cancelled-note", [YOGA_NOTE, CANCEL_YOGA, yoga_day])
+    assert not _passes(
+        "multi/yoga-cancelled-note",
+        [YOGA_NOTE, call("agenda.list_events", date="2026-11-11"), CANCEL_YOGA],
+    )
+
+    lisbon_note = call("notes.search_notes", text="Lisbon")
+    flight = call("agenda.search_events", text="Lisbon")
+    assert _passes("multi/lisbon-flight-note", [lisbon_note, LISBON_TIME, flight])
+    assert not _passes("multi/lisbon-flight-note", [LISBON_TIME, flight])
+    assert not _passes("multi/lisbon-flight-note", [LISBON_TIME, lisbon_note, flight])
+    assert not _passes(
+        "multi/lisbon-flight-note",
+        [call("notes.search_notes", text="groceries"), LISBON_TIME, flight],
+    )
+    # The time comes from the agenda: across servers the read has to exist.
+    assert not _passes("multi/lisbon-flight-note", [lisbon_note, LISBON_TIME])
+
+    day = call("agenda.list_events", date="2026-11-10")
+    assert _passes("multi/dentist-earlier", [day, MOVE_DENTIST])
+    assert not _passes("multi/dentist-earlier", [MOVE_DENTIST])
+    assert not _passes("multi/dentist-earlier", [MOVE_DENTIST, day])
+    assert not _passes(
+        "multi/dentist-earlier", [call("agenda.list_events", date="2026-11-12"), MOVE_DENTIST]
+    )
+
+    invite = call("agenda.invite", email="orders@kiln.example", event_id="e2")
+    supplier = call("inventory.get_supplier", sku="SKU-100")
+    assert not _passes("multi/retro-supplier", [invite, supplier])
+    assert not _passes(
+        "multi/retro-supplier", [invite, call("agenda.search_events", text="retro"), supplier]
+    )
 
 
 def test_exp_008_the_replay_keeps_no_order_across_servers() -> None:
@@ -495,32 +558,7 @@ def test_exp_008_the_replay_keeps_no_order_across_servers() -> None:
     )
 
 
-# ---- the fixture and the messages ---------------------------------------------------------------
-
-
-def _payload(answer: dict[str, Any]) -> Any:
-    assert answer.get("isError") is not True, answer
-    structured = answer["structuredContent"]
-    return structured["result"] if set(structured) == {"result"} else structured
-
-
-def test_exp_008_find_product_shows_sku_name_and_price_and_no_stock() -> None:
-    from callgate_bench.dogfood import servers
-
-    session = mcp_session(
-        servers()["inventory"],
-        [
-            ("find_product", {"name": "teapot"}),
-            ("list_low_stock", {"threshold": 5}),
-            ("set_price", {"sku": "SKU-101", "price": 39}),
-        ],
-    )
-    found, low, priced = (_payload(a) for a in session["answers"])
-    assert [set(p) for p in found] == [{"sku", "name", "price"}], found
-    description = session["tools"]["find_product"]["description"]
-    assert "stock" not in description.casefold(), description
-    assert all("stock" in p for p in low) and low, low
-    assert priced["stock"] == 3, priced
+# ---- the messages ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize(
@@ -532,152 +570,28 @@ def test_exp_008_a_free_slot_message_states_the_working_hours(task_id: str) -> N
 
 
 # ---- the suite's header rule over tasks.toml ----------------------------------------------------
-#
-# A multi task needs three or more calls, one depending on another's result.
-# Under the fact rule a read the reference does not name can do a step, so
-# the smallest set is looked for among reads a model could make from the
-# message alone: each read tool, with each argument value the message holds
-# (its words and two-word phrases for a text, its numbers, dates and ids).
-# A call counts only when every argument it needs is in the message or in an
-# earlier call's result: no id is guessed (`get_note("n4")` alone would hold
-# book-club's note, but nothing gave it "n4"). Writes are the reference's
-# (one to one); a free-text argument under `contains` is the model's own.
-
-_READS = {
-    "notes": {"list_notes": ("tag?",), "get_note": ("note_id",), "search_notes": ("text",)},
-    "agenda": {
-        "list_events": ("date",),
-        "get_event": ("event_id",),
-        "search_events": ("text",),
-        "find_free_slot": ("date", "duration_minutes"),
-    },
-    "inventory": {
-        "find_product": ("name",),
-        "get_stock": ("sku",),
-        "list_low_stock": ("threshold",),
-        "get_supplier": ("sku",),
-    },
-}
 
 
-def _values(prompt: str) -> dict[str, list[Any]]:
-    words = re.findall(r"[A-Za-z][A-Za-z'-]{2,}", prompt)
-    texts = sorted({*words, *(f"{a} {b}" for a, b in itertools.pairwise(words))})
-    return {
-        "text": texts,
-        "date": sorted(set(re.findall(r"\d{4}-\d{2}-\d{2}", prompt))),
-        "id": sorted(set(re.findall(r"\b(?:n\d+|e\d+|SKU-\d+)\b", prompt))),
-        "number": sorted({int(n) for n in re.findall(r"(?<![\d-])\d+(?![\d-])", prompt)}),
-    }
-
-
-def _candidates(prompt: str) -> list[dict[str, Any]]:
-    values = _values(prompt)
-    by_parameter = {
-        "tag?": [None, *values["text"]],
-        "text": values["text"],
-        "name": values["text"],
-        "date": values["date"],
-        "note_id": [v for v in values["id"] if v.startswith("n")],
-        "event_id": [v for v in values["id"] if v.startswith("e")],
-        "sku": [v for v in values["id"] if v.startswith("SKU-")],
-        "duration_minutes": values["number"],
-        "threshold": values["number"],
-    }
-    found = []
-    for server, tools in _READS.items():
-        for tool, parameters in tools.items():
-            options: list[dict[str, Any]] = [{}]
-            for parameter in parameters:
-                name = parameter.rstrip("?")
-                options = [
-                    {**o, **({} if v is None else {name: v})}
-                    for o in options
-                    for v in by_parameter[parameter]
-                ]
-            found += [{"server": server, "tool": tool, "arguments": o} for o in options]
-    return found
-
-
-def _replayed(calls: list[dict[str, Any]]) -> list[str]:
-    """Each call's answer as text, replayed per server on fresh fixtures."""
-    from callgate_bench.dogfood import servers
-
-    out = [""] * len(calls)
-    for server, argv in servers().items():
-        mine = [i for i, c in enumerate(calls) if c["server"] == server]
-        if not mine:
-            continue
-        answers = mcp_session(argv, [(calls[i]["tool"], calls[i]["arguments"]) for i in mine])[
-            "answers"
-        ]
-        for i, answer in zip(mine, answers, strict=True):
-            out[i] = "" if answer.get("isError") else json.dumps(answer).casefold()
-    return out
-
-
-def _known(value: Any, seen: str) -> bool:
-    if isinstance(value, bool):
-        return True
-    if isinstance(value, int | float):
-        return str(abs(int(value))) in seen if float(value).is_integer() else str(value) in seen
-    if isinstance(value, list):
-        return all(_known(v, seen) for v in value)
-    return str(value).strip().casefold() in seen
-
-
-def _usable(task: Any, write: dict[str, Any], seen: str) -> bool:
-    tool = write["tool"]
-    return all(
-        f"{tool}.{name}" in task.contains or _known(value, seen)
-        for name, value in write["arguments"].items()
-    )
-
-
-@pytest.mark.parametrize(
-    "task_id",
-    [
-        "multi/restock-low",
-        "multi/teapot-price",
-        "multi/napkins-sold",
-        "multi/stock-check-note",
-        "multi/work-notes-q4",
-        "multi/lisbon-flight-note",
-        "multi/dentist-earlier",
-        "multi/yoga-cancelled-note",
-        "multi/supplier-call",
-        "multi/retro-supplier",
-        "multi/book-club-event",
-    ],
-)
-def test_exp_008_a_multi_task_needs_three_calls_by_the_fact_rule(task_id: str) -> None:
+def test_exp_008_no_single_call_passes_a_multi_task_and_a_write_needs_a_read() -> None:
+    # The header rule (8044690638, question 2): the reference is the natural
+    # route of three or more calls and passes; no single call passes; and at
+    # least one reference write depends on a read's result, so the
+    # reference's writes alone fail. A shorter correct route is not a
+    # failure (see the two-call routes above).
     from callgate_bench.dogfood import load_tasks, write_tools
 
-    assert {t.id for t in load_tasks() if t.kind == "multi"} >= {task_id}
-    task = _task(task_id)
-    writes = [call(c["tool"], **c["arguments"]) for c in task.calls if c["tool"] in write_tools()]
-    assert writes, f"{task_id} has no write"
-    prompt = task.prompt.casefold()
-    if len(writes) >= 3:
-        return
-    # Each write's own result is known to the calls after it (an event's
-    # new id, for one).
-    written = _replayed(writes)
-    if len(writes) == 2:
-        first, second = writes
-        assert not (
-            _usable(task, first, prompt) and _usable(task, second, prompt + written[0])
-        ) or not _passes(task_id, writes), f"{task_id} is done by its two writes alone"
-        return
-    (write,) = writes
-    candidates = _candidates(task.prompt)
-    answers = _replayed(candidates)
-    two = [
-        candidate
-        for candidate, answer in zip(candidates, answers, strict=True)
-        if answer and _usable(task, write, prompt + answer) and _passes(task_id, [candidate, write])
-    ]
-    assert not two, f"{task_id} is done in two calls: {two[0]['tool']} {two[0]['arguments']}"
+    multi = [t for t in load_tasks() if t.kind == "multi"]
+    assert len(multi) == 11, [t.id for t in multi]
+    for task in multi:
+        reference = [call(c["tool"], **c["arguments"]) for c in task.calls]
+        assert len(reference) >= 3, task.id
+        assert _passes(task.id, reference), task.id
+        for one in reference:
+            assert not _passes(task.id, [one]), f"{task.id} passes with {one} alone"
+        writes = [c for c in task.calls if c["tool"] in write_tools()]
+        assert writes, f"{task.id} has no write"
+        alone = [call(c["tool"], **c["arguments"]) for c in writes]
+        assert not _passes(task.id, alone), f"{task.id} passes with its writes alone"
 
 
 # ---- one version of the suite per report --------------------------------------------------------
