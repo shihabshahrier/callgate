@@ -67,7 +67,7 @@ def test_ben_001_timing_a_call_past_a_window_by_the_rounding_counts_inside_it(
     # Two clocks, each to the millisecond: a call that starts 2 ms before
     # its window and ends 2 ms after it is inside it, and counts only there.
     documents = [_document([_call(1, 1302, 304)])]
-    own, waited = callgate_time(400, condition, documents, _w((1000, 1300)))
+    own, waited = callgate_time(300, condition, documents, _w((1000, 1300)))
     assert own == 0, own
     assert waited == (0 if condition == "C3" else None), waited
 
@@ -78,11 +78,17 @@ def test_ben_001_timing_windows_that_overlap_count_once() -> None:
     assert own == 400 - 300, own
 
 
-def test_ben_001_timing_no_windows_leave_nothing_of_the_journal() -> None:
-    # An attempt that waited on no tool: whatever the journal says, none
-    # of it is inside the tool time.
-    documents = [_document([_call(1, 1300, 300)], [_approval(3000, 2500)])]
+def test_ben_001_timing_no_windows_leave_nothing_of_an_approvals_wait() -> None:
+    # An attempt that waited on no tool: an approval's wait is none of its
+    # tool time.
+    documents = [_document([], [_approval(3000, 2500)])]
     assert callgate_time(0, "C3", documents, []) == (0, 0)
+
+
+def test_ben_001_timing_a_call_with_no_window_at_all_is_a_disagreement() -> None:
+    documents = [_document([_call(1, 1300, 300)])]
+    with pytest.raises(ValueError, match="300 ms"):
+        callgate_time(0, "C2", documents, [])
 
 
 def test_ben_001_timing_efficiency_clips_to_the_attempts_windows() -> None:
