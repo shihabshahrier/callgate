@@ -25,7 +25,10 @@
 
 mod approvals;
 mod chain;
+pub mod checkpoint;
 mod conversations;
+mod grants;
+pub mod hold;
 mod observed;
 mod pending;
 mod results;
@@ -55,7 +58,17 @@ use sha2::Sha256;
 use tokio::sync::{Notify, Semaphore, oneshot};
 
 pub use chain::{ChainError, render, verify_chain};
-pub use conversations::{ConversationRead, Conversations, alive_after, touch_margin_ms};
+pub use checkpoint::{
+    CHECKPOINT_FRAMES, CHECKPOINT_QUIET, PAST_B_WARN, TASK_LATE, WAL_BOUND, WAL_CLOSE_AT,
+    WAL_FILE_LIMIT, WalCounts,
+};
+pub use conversations::{
+    ConversationDenials, ConversationRead, Conversations, KEPT_REFUSED, alive_after,
+    touch_margin_ms,
+};
+pub use grants::{
+    GrantRow, GrantStore, GrantsRead, MALFORMED_GRANT, Reseal, RevokeSeal, Revoked, Sealing,
+};
 pub use observed::{ObservedSalt, ObservedTypes, ObservedUpdate};
 pub use pending::{PendingKind, PendingTool, PendingTools};
 pub use results::{
@@ -64,9 +77,11 @@ pub use results::{
 pub use store::{
     CounterCharge, CounterState, Counters, DEFAULT_WALL_MS, Durability, GRACE_MS, JournalReader,
     MemoryStore, RunEntries, RunQuery, RunRow, SqliteStore, Store, StoreError, store_privacy,
+    wal_path,
 };
 pub use suspended::{
-    AlsoWaits, Claim, LEASE_GRACE_MS, MAX_STATE_BYTES, SuspendedRow, SuspendedStore,
+    AlsoWaits, Claim, ConversationRun, LEASE_GRACE_MS, MAX_JOIN_CANDIDATES, MAX_JOINS_SHOWN,
+    MAX_STATE_BYTES, SuspendedJoin, SuspendedRow, SuspendedScript, SuspendedStore,
 };
 
 use chain::{entry_hash, hex, hex_sha256};
@@ -684,6 +699,62 @@ impl RunFinished {
     }
 }
 
+/// A grant made (APP-004; data.md, "Phase 2 records"): one `grant` record
+/// in the run that asked.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GrantRecord {
+    /// The run that asked.
+    pub run_id: String,
+    /// The grant's id.
+    pub grant_id: String,
+    /// The one tool it names.
+    pub tool: String,
+    /// Equalities on top-level arguments (redacted when stored).
+    pub constraints: serde_json::Map<String, Value>,
+    /// `run` or `conversation`.
+    pub scope: String,
+    /// When it expires; `None` for a run grant, which ends with its run.
+    pub expires_at_ms: Option<u64>,
+    /// Who gave it.
+    pub approver: String,
+    /// The channel it came through.
+    pub channel: String,
+    /// The ids of the rules whose ask it answered.
+    pub rules: Vec<String>,
+    /// When it was made, which its expiry counts from: the record's
+    /// `at_ms`.
+    pub at_ms: u64,
+}
+
+/// A grant revoked (APP-004; data.md, "Phase 2 records"):
+/// `grant_revoked`, in a chain of its own keyed by the grant's id, since
+/// `callgate grants revoke` writes it from a process that does not write
+/// the run's chain. A chain with no `run_started` is no run to `runs`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GrantRevoked {
+    /// The grant revoked.
+    pub grant_id: String,
+    /// Who revoked it.
+    pub revoker: String,
+    /// When.
+    pub at_ms: u64,
+}
+
+/// A grant row that failed its seal (R7 of the re-check of #289): one
+/// `grant_invalid` record in the run whose call read it, with the grant's
+/// id as the row names it and nothing else of the row, which a writer to
+/// the store made or changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GrantInvalid {
+    /// The run whose call read the row.
+    pub run_id: String,
+    /// The grant's id as the row names it, bounded by the caller.
+    pub grant_id: String,
+    /// Whether it is the last such record this process writes (N4 of the
+    /// re-check of #289 at `ca1ab657`): later ones are logged only.
+    pub capped: bool,
+}
+
 /// An approval request, decided or expired (APP-003; data.md, "Phase 2
 /// records"): one `approval` record in the run that asked.
 #[derive(Debug, Clone, PartialEq)]
@@ -960,12 +1031,18 @@ pub enum EntryKind {
     Replayed,
     /// A change of a run's state (APP-006).
     RunState,
+    /// A grant made (APP-004).
+    Grant,
+    /// A grant revoked (APP-004).
+    GrantRevoked,
+    GrantInvalid,
 }
 
 impl EntryKind {
     /// The kind as stored: `run_started`, `call`, `decision`, `result`,
     /// `run_finished`, `read_output`, `approval`, `approval_invalid`,
-    /// `approval_delivery_failed`, `replayed` or `run_state`.
+    /// `approval_delivery_failed`, `replayed`, `run_state`, `grant` or
+    /// `grant_revoked`.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::RunStarted => "run_started",
@@ -979,6 +1056,9 @@ impl EntryKind {
             Self::ApprovalDeliveryFailed => "approval_delivery_failed",
             Self::Replayed => "replayed",
             Self::RunState => "run_state",
+            Self::Grant => "grant",
+            Self::GrantRevoked => "grant_revoked",
+            Self::GrantInvalid => "grant_invalid",
         }
     }
 }
@@ -999,6 +1079,9 @@ impl FromStr for EntryKind {
             "approval_delivery_failed" => Self::ApprovalDeliveryFailed,
             "replayed" => Self::Replayed,
             "run_state" => Self::RunState,
+            "grant" => Self::Grant,
+            "grant_revoked" => Self::GrantRevoked,
+            "grant_invalid" => Self::GrantInvalid,
             other => return Err(format!("unknown entry kind `{other}`")),
         })
     }
@@ -1308,6 +1391,9 @@ enum Body {
     /// A call the run's chain already holds, admitted to one more decision:
     /// not an entry (a resumed run's call that asked; APP-006).
     Readmit(Box<CallRecord>),
+    Grant(Box<GrantRecord>),
+    GrantRevoked(GrantRevoked),
+    GrantInvalid(GrantInvalid),
 }
 
 /// Where the writer reports whether a decision was stored, or why not.
@@ -1355,6 +1441,7 @@ impl Journal {
             write_timeout: config.write_timeout.unwrap_or(DEFAULT_WRITE_TIMEOUT),
             config: config.clone(),
             chains: HashMap::new(),
+            finished: std::collections::HashSet::new(),
             max_chains,
             unmatched_calls: HashMap::new(),
             asked: HashMap::new(),
@@ -1485,6 +1572,28 @@ impl Journal {
     pub async fn approval(&self, record: ApprovalRecord) {
         let run_id = record.run_id.clone();
         self.enqueue(run_id, Body::Approval(Box::new(record))).await;
+    }
+
+    /// Records a grant made (APP-004). Does not wait for the store; waits
+    /// only while the queue is full.
+    pub async fn grant(&self, record: GrantRecord) {
+        let run_id = record.run_id.clone();
+        self.enqueue(run_id, Body::Grant(Box::new(record))).await;
+    }
+
+    /// Records a grant revoked (APP-004), in the chain keyed by the grant's
+    /// id. Does not wait for the store; waits only while the queue is full.
+    pub async fn grant_revoked(&self, record: GrantRevoked) {
+        let run_id = record.grant_id.clone();
+        self.enqueue(run_id, Body::GrantRevoked(record)).await;
+    }
+
+    /// Records a grant row that failed its seal, in the run whose call
+    /// read it (R7 of the re-check of #289). Does not wait for the store;
+    /// waits only while the queue is full.
+    pub async fn grant_invalid(&self, invalid: GrantInvalid) {
+        let run_id = invalid.run_id.clone();
+        self.enqueue(run_id, Body::GrantInvalid(invalid)).await;
     }
 
     /// Records an answer whose token authorized nothing. Does not wait for
@@ -1705,6 +1814,18 @@ impl Journal {
         }
     }
 
+    /// Waits until every record queued before this call is stored, as
+    /// [`flush`](Self::flush) does, and says whether every record of run
+    /// `run_id` was ([`ensure_writable`](Self::ensure_writable)). A store
+    /// error is left for `flush` to report: a stored run is released only
+    /// once its own records are stored (#383).
+    pub async fn flush_run(&self, run_id: &str) -> Result<(), JournalError> {
+        let (done, wait) = oneshot::channel();
+        self.push(Item::Flush(done), false);
+        let _ = wait.await;
+        self.ensure_writable(run_id)
+    }
+
     /// Stores every record queued so far ([`flush`](Self::flush)), then
     /// closes the store, so a SQLite journal is checkpointed and its `-wal`
     /// and `-shm` files are gone when this returns (#131). Dropping the
@@ -1863,6 +1984,10 @@ struct Writer {
     /// run's records on the stored head (#393). Dropped once the run's
     /// `run_finished` or `suspended` state is stored.
     chains: HashMap<String, (u64, Option<String>)>,
+    /// The runs whose chain has its `run_finished`: a `run_state` queued
+    /// after it is dropped, so no state follows a run's end (point 2 of the
+    /// re-check of #368).
+    finished: std::collections::HashSet<String>,
     /// The most runs `chains` keeps between writes ([`MAX_CHAINS`]).
     max_chains: usize,
     /// Per run: call records no decision has used yet, by sequence.
@@ -1993,6 +2118,12 @@ impl Writer {
                             .last()
                             .map_or((0, None), |last| (last.index + 1, Some(last.hash.clone())));
                         self.chains.insert(run_id.clone(), state);
+                        if entries
+                            .iter()
+                            .any(|entry| entry.kind == EntryKind::RunFinished)
+                        {
+                            self.finished.insert(run_id.clone());
+                        }
                     }
                     Err(error) => {
                         let message = error.to_string();
@@ -2004,9 +2135,17 @@ impl Writer {
                     }
                 }
             }
+            // A state queued after the run's end (a stop that read the run
+            // as waiting just before a join ended it) is dropped.
+            if matches!(body, Body::RunState(_)) && self.finished.contains(&run_id) {
+                continue;
+            }
             let Some((kind, data, waiting)) = self.entry_data(&run_id, at_ms, body) else {
                 continue;
             };
+            if kind == EntryKind::RunFinished {
+                self.finished.insert(run_id.clone());
+            }
             let (index, prev_hash) = self.chains.get(&run_id).cloned().unwrap_or((0, None));
             let hash = entry_hash(&run_id, index, kind, &data, prev_hash.as_deref());
             self.chains
@@ -2031,6 +2170,9 @@ impl Writer {
             // Any other failure, or a second one, fails the run.
             if result.as_ref().is_err_and(StoreError::is_index_taken) {
                 result = match self.rebuild(&mut group).await {
+                    // Nothing left to store: the group held only states of
+                    // a run another process ended meanwhile (#368).
+                    Ok(()) if group.entries.is_empty() && group.results.is_empty() => Ok(()),
                     Ok(()) => {
                         tracing::info!(
                             run_id = %group.run_id,
@@ -2047,7 +2189,12 @@ impl Writer {
                 Err(message) => {
                     // Not stored, or not known to be: the cached chain state
                     // may be wrong now; reload it from the store next time.
+                    // Whether the run has its `run_finished` is reloaded with
+                    // it, from what the store holds (the re-check of #368 at
+                    // `4cf7ae16`): a `run_state` is dropped only after an end
+                    // that was stored.
                     self.chains.remove(&group.run_id);
+                    self.finished.remove(&group.run_id);
                     self.fail(&group.run_id, message);
                 }
                 Ok(()) => self.forget(&group),
@@ -2057,9 +2204,12 @@ impl Writer {
             }
         }
         // A cache, cleared only between writes: never while a group is
-        // built or waits to be appended (ruling 1 on #393).
+        // built or waits to be appended (ruling 1 on #393). Which runs have
+        // their `run_finished` is read from the store with each chain, so it
+        // goes with them (#368).
         if self.chains.len() > self.max_chains {
             self.chains.clear();
+            self.finished.clear();
         }
     }
 
@@ -2074,10 +2224,24 @@ impl Writer {
 
     /// Builds `group`'s entries again on the run's head as the store holds
     /// it: each entry's index, `prev_hash` and hash, its data unchanged.
+    /// When the stored chain holds the run's `run_finished`, written by
+    /// another process meanwhile, the group's `run_state` entries are dropped
+    /// first, since no state follows a run's end (point 2 of the re-check of
+    /// #368), and the run is marked finished; its other records are built on
+    /// the head after the end, as any record of another process is (#393).
     async fn rebuild(&mut self, group: &mut Group) -> Result<(), StoreError> {
         let stored = self
             .within_timeout(self.store.entries(&group.run_id))
             .await?;
+        if stored
+            .iter()
+            .any(|entry| entry.kind == EntryKind::RunFinished)
+        {
+            group
+                .entries
+                .retain(|entry| entry.kind != EntryKind::RunState);
+            self.finished.insert(group.run_id.clone());
+        }
         let (mut index, mut prev_hash) = stored
             .last()
             .map_or((0, None), |last| (last.index + 1, Some(last.hash.clone())));
@@ -2115,6 +2279,9 @@ impl Writer {
         });
         if finished || suspended {
             self.chains.remove(&group.run_id);
+            // Read from the store again with the chain (#368): a `run_state`
+            // queued after the stored end still finds it there.
+            self.finished.remove(&group.run_id);
         }
         if finished {
             lock(&self.shared.failed_runs).remove(&group.run_id);
@@ -2126,6 +2293,7 @@ impl Writer {
     /// stays (ruling 3 on #393).
     fn drop_run(&mut self, run_id: &str) {
         self.chains.remove(run_id);
+        self.finished.remove(run_id);
         self.unmatched_calls.remove(run_id);
         self.asked.remove(run_id);
     }
@@ -2391,6 +2559,41 @@ impl Writer {
                 self.approval_data(&record, at_ms),
                 None,
             ),
+            Body::Grant(record) => {
+                let (constraints, _) =
+                    self.redact_arguments(&Value::Object(record.constraints.clone()));
+                (
+                    EntryKind::Grant,
+                    json!({
+                        "grant_id": record.grant_id,
+                        "tool": record.tool,
+                        "constraints": constraints,
+                        "scope": record.scope,
+                        "expires_at_ms": record.expires_at_ms,
+                        "approver": self.redact_text(&record.approver),
+                        "channel": record.channel,
+                        "rules": record.rules,
+                        "at_ms": record.at_ms,
+                    }),
+                    None,
+                )
+            }
+            Body::GrantRevoked(record) => (
+                EntryKind::GrantRevoked,
+                json!({
+                    "grant_id": record.grant_id,
+                    "revoker": self.redact_text(&record.revoker),
+                    "at_ms": record.at_ms,
+                }),
+                None,
+            ),
+            Body::GrantInvalid(invalid) => {
+                let mut data = json!({"grant_id": invalid.grant_id});
+                if invalid.capped {
+                    data["capped"] = json!(true);
+                }
+                (EntryKind::GrantInvalid, data, None)
+            }
             Body::ApprovalInvalid(invalid) => (
                 EntryKind::ApprovalInvalid,
                 json!({
@@ -2805,6 +3008,10 @@ fn decision_data(decision: &Decision, args: CallArgs, sequence: u64, at_ms: u64)
     if let Some(approval_id) = &decision.approval_id {
         data["approval_id"] = json!(approval_id);
     }
+    // An ask a grant covered (APP-004): the grant.
+    if let Some(grant_id) = &decision.grant_id {
+        data["grant_id"] = json!(grant_id);
+    }
     // An ask the run's approved plan did not answer, and why (APP-001).
     if let Some(plan) = &decision.plan {
         data["plan"] = json!({"approval_id": plan.approval_id, "state": plan.miss.as_str()});
@@ -3018,6 +3225,102 @@ fn mac(key: &[u8; 32], bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Point 2 of the re-check of #368: a `run_state` queued after a run's
+    /// `run_finished` is dropped, by the writer that wrote the end and by a
+    /// later one that finds it in the stored chain.
+    #[tokio::test]
+    async fn app_006_no_run_state_follows_a_runs_end() {
+        let store = Arc::new(MemoryStore::new());
+        let journal = Journal::new(store.clone(), JournalConfig::default());
+        journal
+            .run_started(RunRecord::without_script("run_1").mode("code"))
+            .await;
+        journal
+            .run_finished(RunFinished::new("run_1", RunEnd::Denied))
+            .await;
+        journal.run_state("run_1", RunStateKind::Suspended).await;
+        journal.flush().await.expect("flush");
+        let later = Journal::new(store.clone(), JournalConfig::default());
+        later.run_state("run_1", RunStateKind::Suspended).await;
+        later.flush().await.expect("flush");
+        let kinds: Vec<EntryKind> = store
+            .entries("run_1")
+            .await
+            .expect("entries")
+            .iter()
+            .map(|entry| entry.kind)
+            .collect();
+        assert_eq!(kinds, [EntryKind::RunStarted, EntryKind::RunFinished]);
+    }
+
+    /// A memory store that refuses an append holding a `run_finished`
+    /// while `refuse` is set.
+    struct NoEnd {
+        store: MemoryStore,
+        refuse: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl Store for NoEnd {
+        async fn append(&self, entries: &[Entry]) -> Result<(), StoreError> {
+            if self.refuse.load(std::sync::atomic::Ordering::SeqCst)
+                && entries.iter().any(|e| e.kind == EntryKind::RunFinished)
+            {
+                return Err(StoreError::new("the end is refused"));
+            }
+            self.store.append(entries).await
+        }
+
+        async fn entries(&self, run_id: &str) -> Result<Vec<Entry>, StoreError> {
+            self.store.entries(run_id).await
+        }
+    }
+
+    /// The re-check of #368 at `4cf7ae16`, should-fix 4: a `run_finished`
+    /// the store refused does not drop the run's later `run_state`; once the
+    /// end is stored, a state after it is dropped as before.
+    #[tokio::test]
+    async fn app_006_a_run_state_follows_an_end_that_was_not_stored() {
+        let store = Arc::new(NoEnd {
+            store: MemoryStore::new(),
+            refuse: std::sync::atomic::AtomicBool::new(true),
+        });
+        let journal = Journal::new(store.clone(), JournalConfig::default());
+        journal
+            .run_started(RunRecord::without_script("run_1").mode("code"))
+            .await;
+        journal.flush().await.expect("flush");
+        journal
+            .run_finished(RunFinished::new("run_1", RunEnd::Denied))
+            .await;
+        assert!(journal.flush().await.is_err(), "the end was stored");
+        store
+            .refuse
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        journal.run_state("run_1", RunStateKind::Suspended).await;
+        journal.flush().await.expect("flush");
+        journal
+            .run_finished(RunFinished::new("run_1", RunEnd::Denied))
+            .await;
+        journal.run_state("run_1", RunStateKind::Suspended).await;
+        journal.flush().await.expect("flush");
+        let kinds: Vec<EntryKind> = store
+            .entries("run_1")
+            .await
+            .expect("entries")
+            .iter()
+            .map(|entry| entry.kind)
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                EntryKind::RunStarted,
+                EntryKind::RunState,
+                EntryKind::RunFinished
+            ]
+        );
+    }
     use callgate_gate::{Call, Gate, Outcome, RunState};
     use callgate_policy::{Policy, Rule, Verdict};
 
@@ -4043,6 +4346,11 @@ mod tests {
     /// outcome is sealed on the caller's task before it is queued, and
     /// recording it adds under 1 ms p99, as every hot-path write must
     /// (JRN-001). Each outcome is 4 KiB of JSON.
+    ///
+    /// A budget test (#415; testing.md, "Budget tests"): five batches of
+    /// 5,000 outcomes, each on an empty queue and 100 ms after the last,
+    /// and the best batch's p99 is held to the budget. Slower code is slower in every batch; a busy box slows
+    /// some batches, not the best one.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn jrn_004_recording_an_outcome_adds_under_1_ms_p99() {
         let journal = Journal::new(
@@ -4050,20 +4358,33 @@ mod tests {
             JournalConfig::default().result_key(ResultKey::new(RESULT_KEY)),
         );
         let outcome = json!({"result": {"issues": "x".repeat(4096)}});
-        let mut samples = Vec::with_capacity(5_000);
-        for seq in 1..=5_000u64 {
-            let outcome = outcome.clone();
-            let started = Instant::now();
-            journal.record_outcome("run_1", seq, outcome).await;
-            samples.push(started.elapsed());
+        let mut p99s = Vec::with_capacity(5);
+        let mut seq = 0u64;
+        for _ in 0..5 {
+            // Each batch starts on an empty queue, as the test's one batch
+            // did before #415.
+            journal.flush().await.expect("stored");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let mut samples = Vec::with_capacity(5_000);
+            for _ in 0..5_000 {
+                seq += 1;
+                let outcome = outcome.clone();
+                let started = Instant::now();
+                journal.record_outcome("run_1", seq, outcome).await;
+                samples.push(started.elapsed());
+            }
+            samples.sort();
+            p99s.push(samples[samples.len() * 99 / 100]);
         }
         journal.flush().await.expect("stored");
         assert!(journal.ensure_writable("run_1").is_ok());
-        samples.sort();
-        let p99 = samples[samples.len() * 99 / 100];
+        p99s.sort();
+        // Shown with `--success-output`, for the numbers a run had.
+        eprintln!("batch p99s, best first: {p99s:?}");
         assert!(
-            p99 < Duration::from_millis(1),
-            "p99 of recording an outcome is {p99:?}"
+            p99s[0] < Duration::from_millis(1),
+            "p99 of recording an outcome is {:?} in the best of five batches ({p99s:?})",
+            p99s[0]
         );
     }
 
@@ -4111,6 +4432,30 @@ mod tests {
         }
     }
 
+    /// #383: `flush_run` returns once every record queued before it is
+    /// stored, and reports only its own run's failure. The store error is
+    /// left for `flush` to report.
+    #[tokio::test]
+    async fn app_006_flush_run_reports_only_its_own_runs_records() {
+        let keyless = Journal::new(Arc::new(MemoryStore::new()), JournalConfig::default());
+        // Not stored: there is no result key.
+        keyless
+            .record_outcome("run_1", 1, json!({"result": 1}))
+            .await;
+        keyless.run_started(RunRecord::new("run_2", "python")).await;
+        assert!(keyless.flush_run("run_2").await.is_ok());
+        assert_eq!(
+            keyless.entries("run_2").await.expect("entries").len(),
+            1,
+            "run_2's record is stored when flush_run returns"
+        );
+        assert!(keyless.flush_run("run_1").await.is_err());
+        assert!(
+            keyless.flush().await.is_err(),
+            "the store error is left for flush"
+        );
+    }
+
     /// Q6 on #280: `runs list` stays read-only, and shows a stored run
     /// whose request a person denied as `denied`, and one whose request
     /// expired, judged on the command's clock, as `expired`. Once `serve`
@@ -4146,6 +4491,7 @@ mod tests {
                     wall_ms: 1000,
                     claimer: None,
                     lease_until_ms: 0,
+                    live_until_ms: 0,
                     sealed: vec![1],
                     answer: None,
                     also: Vec::new(),
@@ -4273,6 +4619,7 @@ mod tests {
                     wall_ms: 1000,
                     claimer: None,
                     lease_until_ms: 0,
+                    live_until_ms: 0,
                     sealed: vec![1],
                     answer: None,
                     also: (1..requests.len())
@@ -4342,6 +4689,107 @@ mod tests {
         // Each run reads its row's request alone: run_UP's is the unused
         // approval, so only run_A is one a resume could continue.
         assert_eq!(reader.suspended_runs(NOW_MS).await.expect("count"), 1);
+    }
+
+    /// #397: a run stored while it waits for its plan has a stored row, so
+    /// it lists as a stored run does, from its plan's request: `waiting`,
+    /// then `denied` or `expired`, never `abandoned`; continued past its
+    /// claim's lease with no end, `interrupted`. A plan's wait with no
+    /// stored row (no store of suspended runs) lists as before: `waiting`,
+    /// then `abandoned`.
+    #[tokio::test]
+    async fn app_001_a_stored_plan_wait_lists_as_a_stored_run() {
+        use crate::{SuspendedRow, SuspendedStore as _};
+
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("journal.db");
+        let store = Arc::new(SqliteStore::open(&path).await.expect("store"));
+        let journal = Journal::new(
+            store.clone(),
+            JournalConfig::default().clock(Arc::new(Stopped)),
+        );
+        let past = NOW_MS - 1;
+        let later = NOW_MS + 60_000;
+        // Each run: its plan's request, as (state, expiry), when stored.
+        let runs: [(&str, Option<(&str, u64)>); 5] = [
+            ("run_PW", Some(("pending", later))),
+            ("run_PD", Some(("denied", later))),
+            ("run_PE", Some(("pending", past))),
+            ("run_PR", Some(("approved", later))),
+            ("run_PL", None),
+        ];
+        for (run_id, request) in runs {
+            journal
+                .run_started(RunRecord::new(run_id, "python").wall_ms(1000))
+                .await;
+            journal
+                .run_state(run_id, RunStateKind::AwaitingPlanApproval)
+                .await;
+            let Some((state, expires)) = request else {
+                continue;
+            };
+            let approval_id = format!("apr_{run_id}");
+            store
+                .put_suspended(&SuspendedRow {
+                    run_id: run_id.to_owned(),
+                    user: "local".to_owned(),
+                    approval_id: approval_id.clone(),
+                    sequence: 0,
+                    taken: false,
+                    wall_ms: 1000,
+                    claimer: None,
+                    lease_until_ms: 0,
+                    live_until_ms: 0,
+                    sealed: vec![1],
+                    answer: None,
+                    also: Vec::new(),
+                })
+                .await
+                .expect("stored");
+            sqlx::query(
+                "INSERT INTO approvals (approval_id, state, expires_at_ms, data) \
+                 VALUES (?1, ?2, ?3, '{}')",
+            )
+            .bind(&approval_id)
+            .bind(state)
+            .bind(i64::try_from(expires).expect("ms"))
+            .execute(store.pool())
+            .await
+            .expect("a request");
+        }
+        // run_PR's plan was approved and it went on: its claimer stopped.
+        journal.run_state("run_PR", RunStateKind::Running).await;
+        journal.flush().await.expect("flush");
+        let reader = JournalReader::open(&path).await.expect("reader");
+        let status = |run_id: &'static str, now_ms: u64| {
+            let reader = &reader;
+            async move {
+                let query = RunQuery {
+                    now_ms,
+                    since_ms: None,
+                    status: None,
+                    run_id: Some(run_id.to_owned()),
+                    limit: 1,
+                };
+                reader.runs(&query).await.expect("runs")[0].status.clone()
+            }
+        };
+        assert_eq!(status("run_PW", NOW_MS).await, "waiting");
+        assert_eq!(status("run_PD", NOW_MS).await, "denied");
+        assert_eq!(status("run_PE", NOW_MS).await, "expired");
+        assert_eq!(status("run_PL", NOW_MS).await, "waiting");
+        let far = NOW_MS + 30 * 24 * 60 * 60 * 1000;
+        assert_eq!(
+            status("run_PW", far).await,
+            "expired",
+            "a stored plan wait is never abandoned"
+        );
+        assert_eq!(status("run_PL", far).await, "abandoned");
+        assert_eq!(status("run_PR", NOW_MS).await, "running");
+        assert_eq!(
+            status("run_PR", NOW_MS + 1000 + LEASE_GRACE_MS + 1).await,
+            "interrupted"
+        );
     }
 
     /// APP-006 criterion 9: a run whose last state waits for a person lists

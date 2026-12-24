@@ -106,7 +106,7 @@ A script's limits (EXE-003; [runtime.md](../architecture/runtime.md#limits-exe-0
 
 | Key | Type | Default | Values | Notes |
 |---|---|---|---|---|
-| `wall_ms` | integer | `30000` | 1 to 600,000 | Wall time of a run, its tool calls included, in milliseconds. |
+| `wall_ms` | integer | `30000` | 1 to 600,000 | Wall time of a run, its tool calls included, in milliseconds. It also bounds a run grant (APP-004): one lasts at most `wall_ms` plus `[approvals] timeout` after it was given. |
 | `cpu_ms` | integer | `30000` | 1 to 600,000 | CPU time of a run, in milliseconds. |
 | `memory_mb` | integer | `256` | 1 to 4096 | Interpreter memory, in MiB. |
 | `output_kb` | integer | `64` | 1 to 1024 | Output returned to the model, in KB; the rest is kept, with a handle. |
@@ -152,7 +152,7 @@ One policy rule (gate.md, "How a decision is made"). Order does not matter: ever
 
 | Key | Type | Default | Values | Notes |
 |---|---|---|---|---|
-| `id` | string | required | non-empty, unique across files, no `/` | Names the rule in decisions, the journal and errors. `/` is reserved for preset rule ids (`<preset>/<rule>`), whether or not a preset is loaded. |
+| `id` | string | required | non-empty, at most 64 characters, unique across files, no `/` | Names the rule in decisions, the journal and errors. `/` is reserved for preset rule ids (`<preset>/<rule>`), whether or not a preset is loaded. |
 | `tools` | array of tool patterns | every tool | non-empty | |
 | `when` | string | none | a CEL condition | Over `tool`, `args`, `caller` and `run` (gate.md, "Expression context"). `run.seen` is the run's taint (GAT-004) and `conv.seen` the conversation's (GAT-005). A condition that calls `seen()` on anything else is evaluated fail-closed, and `check` warns for it. |
 | `verdict` | string | required | `allow`, `ask`, `deny` | `ask` waits for a person's answer on a channel `[approvals] channels` names (APP-005); with no channel, the call is refused at once with `approval_unavailable`. |
@@ -199,8 +199,8 @@ per = "20/h"
 | Key | Type | Default | Values | Notes |
 |---|---|---|---|---|
 | `calls_per_run` | integer | `100` | 0 or more | Most tool calls one script may make; `0` lets a script call none. |
-| `denials_per_run` | integer | none | 1 to 1000 | **Not in effect yet**: APP-008 (Phase 2). The denial that ends a run: the Nth denied call returns `too_many_denials`. |
-| `denials_per_conversation` | integer | `5` | 1 to 1000 | **Not in effect yet**: APP-008 (Phase 2). The same for direct calls, per conversation. |
+| `denials_per_run` | integer | none | 1 to 1000 | The denial that ends a script's run (APP-008): its Nth denied call returns `too_many_denials`, the worker is stopped and the run ends `denied`. Without it, runs have no denial limit. |
+| `denials_per_conversation` | integer | `5` | 1 to 1000 | The denials, from direct calls and scripts alike, after which a conversation refuses every direct call and new script with `too_many_denials` (APP-008). The denial that reaches it keeps its own code. The count lives as the conversation's taint does (`[taint] conversation_ttl`), and a person approving any request in the conversation sets it back to 0. A denial counts in the conversation the request named, or the one minted for a stateless request that named none, so a stateless client that never sends a conversation id has no conversation limit for its direct calls; `denials_per_run` still ends its scripts. |
 | `listing_mb` | integer | `16` | 1 to 256 | MiB of one server's tool listing, each tool counted as its compact JSON once decoded (#162; data.md, "Listing limits"). |
 | `listing_tools` | integer | `2000` | 1 to 10,000 | Tools in one server's listing. |
 | `tool_description_kb` | integer | `64` | 1 to 1024 | KiB of one tool's description and title together. |
@@ -216,8 +216,8 @@ A server over a listing limit is left out: its tools are not offered, and a call
 | Key | Type | Default | Values | Notes |
 |---|---|---|---|---|
 | `channels` | array of strings | `[]` | `terminal`, `mcp`, `callback` | Where approval requests go (gate.md, "Channels"): `terminal` is `callgate approvals` in another shell, `mcp` asks the client itself (`input_required`, or elicitation for a 2025-era client), and `callback` is the local signed HTTP callback below. Each name once. `webhook` (Phase 4) and `web` (Phase 5) are refused until their phases. With none, every ask is `approval_unavailable` at once, and `check` warns at the first rule that can ask, or, when no rule of yours asks, at the first preset that can (`ask-on-write`, `no-trifecta` or `strict`; ruling on #213). In code mode, a channel alone keeps the store of suspended runs and offers `resume_run`, even when no rule can ask: a run stored before a policy change that stops it asking is resumed, and gets the new verdict (Q4 on #280). `callgate init` writes `["mcp", "terminal"]`. |
-| `timeout` | duration | `"10m"` | `1s` to `30d`, no `ms` | How long a request waits for an answer; then the call is denied with `approval_expired`. Its wall time does not count the wait. |
-| `short_wait` | duration | `"30s"` | `0s` to `5m`, no `ms` | How long a run waiting for an answer keeps its worker (APP-006). The run is stored before its request goes out, so it survives a restart either way. An answer within the short wait continues the run live; past it, the worker goes back to the pool and the client gets `approval_pending` (errors.md), and `resume_run` continues the run once the request is answered (gate.md, "Suspension"). |
+| `timeout` | duration | `"10m"` | `1s` to `30d`, no `ms` | How long a request waits for an answer; then the call is denied with `approval_expired`. Its wall time does not count the wait. With `[execute.limits] wall_ms` it also bounds a run grant (APP-004): one lasts at most the two together after it was given. |
+| `short_wait` | duration | `"30s"` | `0s` to `5m`, no `ms` | How long a run waiting for an answer keeps its worker (APP-006), and how long a script waiting for its plan keeps its call (#397). The run is stored before its request goes out, so it survives a restart either way. If `serve` stops in order while a run waits live within the short wait (SIGTERM, Ctrl-C or the end of stdin), the run stops waiting as at the end of the short wait, and the next `serve` resumes it at once on a `resume_run` or `requestState` retry. If `serve` is killed or crashes instead, a `resume_run` or `requestState` retry of the run gets `run_resuming` until the run's deadline: its wall-time limit, plus the short wait, plus 30 s after it was stored (90 s with the defaults). It is resumed after that. An answer within the short wait continues the run live; past it, the worker goes back to the pool and the client gets `approval_pending` (errors.md), and `resume_run`, a `requestState` retry or the identical script continues the run once the request is answered (gate.md, "Suspension"). |
 | `callback` | table | none | | The local signed HTTP callback: see [`[approvals.callback]`](#approvalscallback). |
 
 ## `[approvals.callback]`
@@ -245,7 +245,7 @@ The record of every run and call (data.md, "Journal").
 
 When redaction can apply (a `redact` path, or any secret loaded), the journal needs its MAC key, the secret `callgate.journal-mac`. A writable store (the keychain) gets it on first start. For the `env` and `file` backends you create it: see data.md, "Journal", and [cli.md](cli.md)'s `secrets`. When approvals are in use (the policy can ask and `[approvals] channels` names a channel), or in code mode `channels` names one (suspended runs stay resumable, Q4 on #280), `serve` also needs the approval key, `callgate.approval-key`, by the same rules: 1 to 8 lines of a base64 key and an optional expiry (data.md, "Keys and cryptography"). It then needs the resume key, `callgate.resume-key`, too, in the same form: it signs the `requestState` that resumes a suspended run (APP-006).
 
-When results are recorded (`[expose] mode` is `code` or `hybrid`, and `record_results` is set or approvals are in use), or suspended runs are kept (`code` or `hybrid` with a channel), `serve` needs the result key, the secret `callgate.result-key` (32 random bytes, base64), the same way. It is one key, not a ring: replacing or deleting it makes every recorded result unreadable, which is how they are erased (data.md, "Recorded results").
+When results are recorded (`[expose] mode` is `code` or `hybrid`, and `record_results` is set or approvals are in use), or suspended runs are kept (`code` or `hybrid` with a channel), `serve` needs the result key, the secret `callgate.result-key` (32 random bytes, base64), the same way. It is one key, not a ring: replacing or deleting it makes every recorded result unreadable, which is how they are erased (data.md, "Recorded results"). One key is derived from it and nothing else: the key of a stored run's script MAC, HMAC-SHA256 of the constant label `callgate.script-key.v1` (#341; data.md, "Suspended runs"), which is never stored, logged or journaled and is not a secret of its own. Replacing the result key also makes every stored run unreadable: a run waiting for approval is then neither joined by its script sent again (its MAC no longer matches, so the script starts a new run) nor resumed by its id (`resume_run` ends it with `journal_error`, nothing sent), as stored runs already were before #341.
 
 
 ## `[telemetry]`

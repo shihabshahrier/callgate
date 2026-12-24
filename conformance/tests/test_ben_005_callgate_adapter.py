@@ -130,6 +130,21 @@ def attempt(tmp_path: Path, check: str) -> Attempt:
 CHECKS = [f"CONF-{n:02d}" for n in range(1, 34)]
 
 
+def test_exe_003_callgate_gets_the_harness_tmpdir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # EXE-003 (#422), item 1 of the tester's review of #426: callgate's
+    # environment passes the harness's TMPDIR through, so that under `cargo
+    # xtask ci`, which gives the conformance step a TMPDIR of the run's own,
+    # its workers' scratch homes are made there; with none, it gets none.
+    adapter = load_adapter(ADAPTER, context(tmp_path))
+    adapter.configure(setup_of("CONF-01", manifest()), attempt(tmp_path, "CONF-01"))
+    monkeypatch.setenv("TMPDIR", str(tmp_path / "tmp"))
+    assert adapter._env()["TMPDIR"] == str(tmp_path / "tmp")
+    monkeypatch.delenv("TMPDIR")
+    assert "TMPDIR" not in adapter._env()
+
+
 @pytest.mark.parametrize("check", CHECKS)
 def test_ben_005_callgate_configure_writes_a_config_for_each_setup(
     tmp_path: Path, check: str

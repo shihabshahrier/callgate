@@ -443,6 +443,7 @@ impl Meta {
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
             .env("HOME", setup.home.path())
+            .env("TMPDIR", setup.home.path())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())

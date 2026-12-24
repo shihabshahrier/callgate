@@ -156,7 +156,8 @@ async fn replay(args: &ArgMatches, output: Output) -> Result<Replayed, Refusal> 
         }
     };
     let key = callgate::replay::result_key(&loaded.secrets).await?;
-    callgate::replay::replay(&reader, &run_id, &key, &callgate::serve::worker_path()).await
+    let worker = callgate::serve::worker_path().map_err(Refusal::io)?;
+    callgate::replay::replay(&reader, &run_id, &key, &worker).await
 }
 
 /// Prints what the replay gave: exit 0 when it matched, 1 otherwise.
@@ -249,7 +250,11 @@ fn differences(replayed: &Replayed) -> Vec<String> {
             ));
         }
     }
-    let output_differs = replayed.recorded_output.as_deref() != Some(replayed.output.as_str())
+    // A stored run ended at its refusal kept no output to compare.
+    let output_differs = replayed
+        .recorded_output
+        .as_deref()
+        .is_some_and(|recorded| recorded != replayed.output)
         || replayed
             .recorded_bytes
             .is_some_and(|bytes| bytes != replayed.output_bytes);

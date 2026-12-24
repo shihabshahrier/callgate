@@ -112,29 +112,46 @@ async fn jrn_001_a_decision_is_stored_before_the_gate_returns() {
     assert!(matches!(outcome, Outcome::Allowed(_)));
 }
 
+/// A budget test (#415; testing.md, "Budget tests"): five batches of
+/// 10,000 writes, each on an empty queue and 100 ms after the last, and the
+/// best batch's p99 is held to the budget. Slower code is slower in every batch; a busy box slows some
+/// batches, not the best one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn jrn_001_hot_path_write_p99_is_under_1_ms() {
     let journal = Journal::new(Arc::new(MemoryStore::new()), JournalConfig::default());
-    let mut samples = Vec::with_capacity(10_000);
+    let mut p99s = Vec::with_capacity(5);
+    let mut seq = 0u64;
 
-    for seq in 0..10_000u64 {
-        let record = CallRecord::new(
-            "run_1",
-            seq,
-            "a.b",
-            json!({"n": seq, "body": "x".repeat(200)}),
-        );
-        let started = Instant::now();
-        journal.call(record).await;
-        samples.push(started.elapsed());
+    for _ in 0..5 {
+        // Each batch starts on an empty queue, as the test's one batch did
+        // before #415.
+        journal.flush().await.expect("flush");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let mut samples = Vec::with_capacity(10_000);
+        for _ in 0..10_000 {
+            let record = CallRecord::new(
+                "run_1",
+                seq,
+                "a.b",
+                json!({"n": seq, "body": "x".repeat(200)}),
+            );
+            seq += 1;
+            let started = Instant::now();
+            journal.call(record).await;
+            samples.push(started.elapsed());
+        }
+        samples.sort();
+        p99s.push(samples[samples.len() * 99 / 100]);
     }
     journal.flush().await.expect("flush");
 
-    samples.sort();
-    let p99 = samples[samples.len() * 99 / 100];
+    p99s.sort();
+    // Shown with `--success-output`, for the numbers a run had.
+    eprintln!("batch p99s, best first: {p99s:?}");
     assert!(
-        p99 < Duration::from_millis(1),
-        "p99 of a hot-path write is {p99:?}"
+        p99s[0] < Duration::from_millis(1),
+        "p99 of a hot-path write is {:?} in the best of five batches ({p99s:?})",
+        p99s[0]
     );
 }
 

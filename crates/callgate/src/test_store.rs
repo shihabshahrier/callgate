@@ -5,10 +5,14 @@
 //! (`fail:conversation_taint,fail:add_conversation_taint`).
 //!
 //! The conversation store's methods can fail this way (GAT-005):
-//! `touch_conversation`, `conversation` and `add_conversation_taint`.
+//! `touch_conversation`, `conversation` and `add_conversation_taint`,
+//! and its denial count's (APP-008): `conversation_denials`,
+//! `add_conversation_denial` and `reset_conversation_denials`.
 //! `conversation_taint`, the name #206 proposed for the read, names
 //! `conversation` too: since #373 one read gives a conversation's taint
-//! with its stored activity.
+//! with its stored activity. `conversation_denials` fails `conversation`
+//! as well as itself: since the single read on #291 that read gives the
+//! denials too, so a store that cannot return the count cannot return it.
 
 use std::sync::Arc;
 
@@ -24,6 +28,9 @@ const OPERATIONS: &[&str] = &[
     "conversation",
     "conversation_taint",
     "add_conversation_taint",
+    "conversation_denials",
+    "add_conversation_denial",
+    "reset_conversation_denials",
 ];
 
 /// `store`, with the operations `CALLGATE_TEST_STORE` names failing. An
@@ -93,6 +100,8 @@ impl Conversations for Failing {
     ) -> Result<Option<ConversationRead>, StoreError> {
         self.check("conversation")?;
         self.check("conversation_taint")?;
+        // The one read gives the denials as well (the single read on #291).
+        self.check("conversation_denials")?;
         self.inner.conversation(key, now_ms, ttl_ms).await
     }
 
@@ -106,6 +115,41 @@ impl Conversations for Failing {
         self.check("add_conversation_taint")?;
         self.inner
             .add_conversation_taint(key, labels, now_ms, ttl_ms)
+            .await
+    }
+
+    async fn conversation_denials(
+        &self,
+        key: &str,
+        now_ms: i64,
+        ttl_ms: i64,
+    ) -> Result<callgate_journal::ConversationDenials, callgate_journal::StoreError> {
+        self.check("conversation_denials")?;
+        self.inner.conversation_denials(key, now_ms, ttl_ms).await
+    }
+
+    async fn add_conversation_denial(
+        &self,
+        key: &str,
+        tool: &str,
+        now_ms: i64,
+        ttl_ms: i64,
+    ) -> Result<(), callgate_journal::StoreError> {
+        self.check("add_conversation_denial")?;
+        self.inner
+            .add_conversation_denial(key, tool, now_ms, ttl_ms)
+            .await
+    }
+
+    async fn reset_conversation_denials(
+        &self,
+        key: &str,
+        now_ms: i64,
+        ttl_ms: i64,
+    ) -> Result<(), callgate_journal::StoreError> {
+        self.check("reset_conversation_denials")?;
+        self.inner
+            .reset_conversation_denials(key, now_ms, ttl_ms)
             .await
     }
 }

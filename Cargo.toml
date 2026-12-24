@@ -15,12 +15,14 @@ rust-version = "1.99"
 # The worker depends only on proto.
 callgate = { path = "crates/callgate", version = "0.0.1" }
 callgate-catalog = { path = "crates/callgate-catalog", version = "0.0.1" }
+callgate-confine = { path = "crates/callgate-confine", version = "0.0.1" }
 callgate-exec = { path = "crates/callgate-exec", version = "0.0.1" }
 callgate-gate = { path = "crates/callgate-gate", version = "0.0.1" }
 callgate-journal = { path = "crates/callgate-journal", version = "0.0.1" }
 callgate-mcp = { path = "crates/callgate-mcp", version = "0.0.1" }
 callgate-policy = { path = "crates/callgate-policy", version = "0.0.1" }
 callgate-proto = { path = "crates/callgate-proto", version = "0.0.1" }
+callgate-schema = { path = "crates/callgate-schema", version = "0.0.1" }
 callgate-secrets = { path = "crates/callgate-secrets", version = "0.0.1" }
 callgate-worker = { path = "crates/callgate-worker", version = "0.0.1" }
 
@@ -175,4 +177,12 @@ opt-level = 3
 opt-level = 3
 
 [profile.dev.package.poly1305]
+opt-level = 3
+
+# The catalog's search is optimized in test builds too, for the same reason:
+# DIS-001's budget test (p99 under 5 ms over 5,000 tools) runs on every pull
+# request (#415), and a debug build of the search takes about 6 ms, every
+# batch alike, on a quiet box. Its index and scoring are the crate's own
+# code, with std's generic `HashMap` compiled in it.
+[profile.dev.package.callgate-catalog]
 opt-level = 3

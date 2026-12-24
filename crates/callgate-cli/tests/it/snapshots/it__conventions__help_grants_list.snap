@@ -1,0 +1,28 @@
+---
+source: crates/callgate-cli/tests/it/conventions.rs
+expression: result.stdout
+---
+List the grants live now: neither revoked nor expired
+
+Usage: callgate grants list [OPTIONS]
+
+Options:
+      --config <FILE>  The config file whose journal store holds the grants [default: see below]
+      --json           Print one JSON document on stdout, also on failure (docs/reference/cli.md)
+  -q, --quiet          Print nothing on stdout on success; problems still go to stderr
+      --color <WHEN>   Color messages: auto (on a terminal, unless NO_COLOR is set), always or never [default: auto]
+  -h, --help           Print help
+
+A grant allows one tool, where its arguments equal the constraints an approver
+kept, for one run or one conversation, until it expires; it answers only the
+rules whose ask it was given for. Grants are made only by a person answering an
+approval request with one. They live in the config's [journal] store (the config
+is found as for every command: --config FILE, $CALLGATE_CONFIG, ./callgate.toml,
+then the user config directory). A revoked grant matches no later call, on any
+callgate serve on the store.
+
+Exit status:
+  0  done
+  1  no journal, the store cannot be read, the config is not valid, or
+     (revoke) no live grant has the id
+  2  usage error
