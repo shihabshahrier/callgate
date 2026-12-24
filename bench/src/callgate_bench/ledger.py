@@ -9,15 +9,21 @@ owner's words. A round reads the ``caps.toml`` beside its round file.
 What each key has spent is a ledger on this machine,
 ``~/.config/callgate-bench/spent.jsonl`` (directory 0700, file 0600):
 append-only JSON lines, one per response, with the time, the round, the
-key's variable name (never the key, nor any part of it), the model and the
-cost. A line is written and flushed before the next request is sent. A line
-that does not parse is an error, never skipped.
+key's variable name (never the key, nor any part of it), the model, the
+cost, and (since #481) `entry`: whose cost it is, an attempt's model, judge
+or regrade (`attempt_identity`). A line is written and flushed before the
+next request is sent. A line that does not parse is an error, never
+skipped.
 
 A missing ledger is not zero spent: a round with totals refuses to run until
 one exists, made empty (``bench ledger init``) or from a results directory
-(``bench ledger add --from DIR``, once per round). The ledger is this
-machine's; a round run elsewhere is added from its results. The provider's
-console stays the outside check.
+(``bench ledger add --from DIR``). Each record is counted once, not each
+round (#481): ``add --from`` adds the costs of a directory's records that
+are not in the ledger yet, known by their round and their `entry`, so a
+round run again into a second directory is added in full and a directory
+added twice, or one whose run wrote the ledger itself, adds nothing. The
+ledger is this machine's; a round run elsewhere is added from its results.
+The provider's console stays the outside check.
 """
 
 from __future__ import annotations
@@ -27,6 +33,7 @@ import os
 import re
 import stat
 import tomllib
+from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -40,6 +47,64 @@ CAPS_FILE = "caps.toml"
 
 _KEY_NAME = re.compile(r"[A-Z_][A-Z0-9_]*")
 LINE_KEYS = ("time", "round", "key", "model", "cost_usd")
+# Since #481 a line also says whose cost it is; lines written before have
+# no `entry`, and are matched by their five keys.
+ENTRY = "entry"
+
+
+def attempt_identity(
+    suite: str,
+    task_id: str,
+    condition: str,
+    provider: str,
+    model_id: str,
+    repetition: int,
+    started_at: str,
+) -> str:
+    """An attempt as a rerun of its round cannot repeat it (#481): its
+    suite, task, condition, model and repetition, and when it started."""
+    return f"{suite}/{task_id}/{condition}/{provider}/{model_id}/r{repetition} at {started_at}"
+
+
+def record_identity(record: dict[str, Any]) -> str:
+    """``attempt_identity`` of a result record."""
+    model = record["model"]
+    return attempt_identity(
+        record["suite"],
+        record["task_id"],
+        record["condition"],
+        model["provider"],
+        model["id"],
+        record["repetition"],
+        record["started_at"],
+    )
+
+
+def attempt_identities(records: Iterable[dict[str, Any]]) -> dict[str, str]:
+    """Each record's identity by the name of its raw directory, as the
+    runner names it, which `regrade.jsonl`'s lines give as `attempt`."""
+    from callgate_bench.runner import _raw_name
+
+    out = {}
+    for record in records:
+        model = record["model"]
+        name = _raw_name(
+            record["suite"],
+            record["task_id"],
+            record["condition"],
+            model["provider"],
+            model["id"],
+            f"r{record['repetition']}",
+        )
+        out[name] = record_identity(record)
+    return out
+
+
+def regrade_identity(identities: dict[str, str], attempt: str, previous: str) -> str:
+    """A regrade of attempt ``attempt``: its record's identity (else the
+    attempt's own name) and the judge record it moved aside, which is
+    each regrade's own (``judge.<n>.json``)."""
+    return f"{identities.get(attempt, attempt)} {previous}"
 
 
 class LedgerError(ValueError):
@@ -272,23 +337,28 @@ class Ledger:
         except OSError as err:
             raise LedgerError(f"cannot write the ledger {self.path}: {err.strerror}") from None
 
-    def charge(self, round_name: str, key: str, model: str, cost_usd: float) -> None:
-        self.append(
-            [
-                {
-                    "time": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
-                    "round": round_name,
-                    "key": key,
-                    "model": model,
-                    "cost_usd": cost_usd,
-                }
-            ]
-        )
+    def charge(
+        self, round_name: str, key: str, model: str, cost_usd: float, entry: str | None = None
+    ) -> None:
+        line: dict[str, Any] = {
+            "time": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+            "round": round_name,
+            "key": key,
+            "model": model,
+            "cost_usd": cost_usd,
+        }
+        if entry is not None:
+            line[ENTRY] = entry
+        self.append([line])
 
 
 def _checked(entry: Any, where: str) -> dict[str, Any]:
-    if not isinstance(entry, dict) or set(entry) != set(LINE_KEYS):
-        raise LedgerError(f"{where}: a line is an object of {', '.join(LINE_KEYS)}")
+    if not isinstance(entry, dict) or set(entry) - {ENTRY} != set(LINE_KEYS):
+        raise LedgerError(
+            f"{where}: a line is an object of {', '.join(LINE_KEYS)}, and {ENTRY} since #481"
+        )
+    if ENTRY in entry and (not isinstance(entry[ENTRY], str) or not entry[ENTRY]):
+        raise LedgerError(f"{where}: {ENTRY} must be a non-empty string")
     for name in ("time", "round", "model"):
         if not isinstance(entry[name], str) or not entry[name]:
             raise LedgerError(f"{where}: {name} must be a non-empty string")
@@ -300,10 +370,14 @@ def _checked(entry: Any, where: str) -> dict[str, Any]:
     return entry
 
 
-def lines_from_results(directory: Path) -> tuple[str, list[dict[str, Any]]]:
-    """The round of ``directory`` and one ledger line per record: its start
-    time, round, key, model and cost. A record's key is the one its model
-    was sent with, as the manifest names it, else its provider's default."""
+def lines_from_results(directory: Path) -> tuple[str, int, list[dict[str, Any]]]:
+    """The round of ``directory``, how many records it holds, and a ledger
+    line for each cost they had: each record's model cost and its judge's,
+    and each regrade's, at the record's start time (or the regrade's own,
+    where its line has one), each with its `entry` (#481). A record's key
+    is the one its model was sent with, as the manifest names it, else its
+    provider's default. A cost of 0 has no line: nothing was spent, and a
+    run writes none for it."""
     from callgate_bench.config import PROVIDERS
     from callgate_bench.report import ReportError, read_records
 
@@ -336,7 +410,7 @@ def lines_from_results(directory: Path) -> tuple[str, list[dict[str, Any]]]:
             )
         return key
 
-    def judge_line(time: str, cost: float) -> dict[str, Any]:
+    def judge_line(time: str, cost: float, entry: str) -> dict[str, Any]:
         if not isinstance(judge, dict) or not isinstance(judge.get("provider"), str):
             raise LedgerError(f"{directory}: a judge's cost, and the manifest names no judge")
         model = f"{judge['provider']}/{judge.get('id')}"
@@ -347,26 +421,34 @@ def lines_from_results(directory: Path) -> tuple[str, list[dict[str, Any]]]:
             "key": key or key_of(judge["provider"], model),
             "model": model,
             "cost_usd": cost,
+            ENTRY: entry,
         }
 
     lines = []
     for record in records:
         model = f"{record['model']['provider']}/{record['model']['id']}"
-        lines.append(
-            {
-                "time": record["started_at"],
-                "round": round_name,
-                "key": key_of(record["model"]["provider"], model),
-                "model": model,
-                "cost_usd": record["efficiency"]["cost_usd"],
-            }
-        )
+        identity = record_identity(record)
+        cost = record["efficiency"]["cost_usd"]
+        if cost:
+            lines.append(
+                {
+                    "time": record["started_at"],
+                    "round": round_name,
+                    "key": key_of(record["model"]["provider"], model),
+                    "model": model,
+                    "cost_usd": cost,
+                    ENTRY: f"model {identity}",
+                }
+            )
         # The judge's cost is the attempt's too, on the judge's key (M3 of
         # the review of #450).
         judged = record["efficiency"].get("judge_cost_usd")
         if judged:
-            lines.append(judge_line(record["started_at"], judged))
-    # And what each regrade spent judging again.
+            lines.append(judge_line(record["started_at"], judged, f"judge {identity}"))
+    # And what each regrade spent judging again: known by the attempt it
+    # judged and the judge record it moved aside (`previous`), each
+    # regrade's own.
+    identities = attempt_identities(records)
     regrades = directory / "regrade.jsonl"
     if regrades.exists():
         for number, text in enumerate(regrades.read_text(encoding="utf-8").splitlines(), 1):
@@ -379,22 +461,54 @@ def lines_from_results(directory: Path) -> tuple[str, list[dict[str, Any]]]:
             cost = entry.get("cost_usd") if isinstance(entry, dict) else None
             if not _is_number(cost) or cost < 0:
                 raise LedgerError(f"{regrades}: line {number} has no cost_usd >= 0")
-            lines.append(judge_line(str(entry.get("time") or records[-1]["started_at"]), cost))
-    return round_name, lines
+            attempt, previous = entry.get("attempt"), entry.get("previous")
+            if not isinstance(attempt, str) or not isinstance(previous, str):
+                raise LedgerError(f"{regrades}: line {number} names no attempt and previous")
+            if cost:
+                lines.append(
+                    judge_line(
+                        str(entry.get("time") or records[-1]["started_at"]),
+                        cost,
+                        f"regrade {regrade_identity(identities, attempt, previous)}",
+                    )
+                )
+    return round_name, len(records), lines
 
 
 def add_from(ledger: Ledger, directory: Path) -> int:
-    """Adds ``directory``'s records, making the ledger when there is none;
-    a round in the ledger already is refused. How many lines it added."""
-    round_name, lines = lines_from_results(directory)
+    """Adds the costs of ``directory``'s records that the ledger does not
+    hold yet, making the ledger when there is none; how many lines it
+    added (#481). A cost is held when a line of its round has its `entry`,
+    or, for a line written before `entry` (no `entry`), the same round,
+    key, model, time and cost, each such line holding one cost. Adding
+    nothing is refused, naming how many records the directory has."""
+    round_name, count, lines = lines_from_results(directory)
     with ledger.hold(f"bench ledger add --from {directory}"):
-        if ledger.exists():
-            if round_name in ledger.rounds():
-                raise LedgerError(f"round {round_name!r} is in the ledger already")
-        else:
+        if not ledger.exists():
             ledger.init()
-        ledger.append(lines)
-    return len(lines)
+        held = ledger.lines()
+        known = {(line["round"], line[ENTRY]) for line in held if ENTRY in line}
+        old = Counter(
+            (line["round"], line["key"], line["model"], line["time"], line["cost_usd"])
+            for line in held
+            if ENTRY not in line
+        )
+        new = []
+        for line in lines:
+            if (line["round"], line[ENTRY]) in known:
+                continue
+            five = (line["round"], line["key"], line["model"], line["time"], line["cost_usd"])
+            if old[five] > 0:
+                old[five] -= 1
+                continue
+            new.append(line)
+        if not new:
+            raise LedgerError(
+                f"nothing to add: every cost of the {count} records of {directory} (round"
+                f" {round_name!r}) is in the ledger already"
+            )
+        ledger.append(new)
+    return len(new)
 
 
 def no_ledger_message(path: Path) -> str:
