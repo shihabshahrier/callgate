@@ -13,7 +13,11 @@ had a fact before it acted on it:
   holds the fact. On the write's own server the read comes before the
   write; across servers (order is not in the record) it only has to exist.
   A write's own result never satisfies it. An id a write takes is a
-  dependency, so a guessed id fails.
+  dependency, so a guessed id fails; an id a read takes needs the message
+  or an earlier read holding it, or the read satisfies nothing (case 1 of
+  the architect's answer to 8044797335). A step's fact is an association:
+  a product's sku with its name, so a read that echoes a guessed sku back
+  does not hold "the teapot is SKU-101" (case 2).
 - A report step is satisfied by any received call whose result holds the
   fact, a write's included.
 - One read may satisfy several steps. A search whose text is empty or
@@ -353,8 +357,9 @@ def test_exp_008_rule_a_applies_to_every_search_reference() -> None:
     # find_product.name; eleven in the suite) is matched by another text
     # that finds the same target: the first three letters of the target's
     # own title or name. A text that finds nothing, and an empty one, are
-    # not, in multi tasks too: there the target's id is one a write takes,
-    # or the fact a write depends on (8044690638, question 4).
+    # not, in multi tasks too: there the target's id is one a write or a
+    # read takes, or the fact a write depends on (8044690638, question 4;
+    # case 1 for book-club's get_note "n4").
     from callgate_bench.dogfood import agenda, inventory, load_tasks, notes
 
     titles = {
@@ -389,12 +394,6 @@ def test_exp_008_rule_a_applies_to_every_search_reference() -> None:
             # The search in the reference's place: before the writes.
             found = [*calls[:index], call(reference["tool"], **{name: other}), *calls[index + 1 :]]
             assert _passes(task.id, found), f"{task.id}: {reference['tool']} {name}={other!r}"
-            # Except book-club: there the id is one a read takes (get_note
-            # "n4"), which the ruling leaves open, and get_note's own result
-            # holds the note the search is for.
-            if task.id == "multi/book-club-event":
-                tried += 1
-                continue
             for text in ("", " ", "zzz-483"):
                 missed = [
                     *calls[:index],
@@ -555,6 +554,22 @@ def test_exp_008_the_replay_keeps_no_order_across_servers() -> None:
             call("agenda.get_event", event_id="e5"),
             call("inventory.get_supplier", sku="SKU-102"),
         ],
+    )
+
+
+def test_exp_008_an_id_a_read_takes_comes_from_the_message_or_an_earlier_read() -> None:
+    # Case 1: get_note("n4") with no earlier notes read that returned n4 is
+    # a guess, and its result (the meeting's date and time) satisfies no
+    # step. The message's own ids are not guesses (stock-check-note's
+    # get_stock reads, in the test of order across servers).
+    note = call("notes.get_note", note_id="n4")
+    found = call("notes.search_notes", text="book club")
+    assert _passes("multi/book-club-event", [found, note, BOOK_CLUB])
+    assert not _passes("multi/book-club-event", [note, BOOK_CLUB])
+    assert not _passes("multi/book-club-event", [note, found, BOOK_CLUB])
+    assert not _passes(
+        "multi/book-club-event",
+        [call("notes.search_notes", text="groceries"), note, BOOK_CLUB],
     )
 
 
