@@ -20,11 +20,14 @@
 //!   replaces a retired or failed one starts in the background, never
 //!   under the script that just finished; one started for a script that
 //!   ran out of budget still joins the idle ones.
-//! - **Backoff.** After [`FAILED_STARTS`] starts in a row fail, scripts are
-//!   not checked (`unavailable`) for a backoff that starts at
-//!   [`BACKOFF_FIRST`] and doubles to [`BACKOFF_MOST`]; then one start is
-//!   tried again. The log warns once when checks stop and once when they
-//!   come back, not once per script.
+//! - **Backoff.** After [`FAILED_STARTS`] failures in a row, starts that
+//!   failed or checks that ended by their budget (A-7 of the delta read of
+//!   #251), scripts are not checked (`unavailable`) for a backoff that
+//!   starts at [`BACKOFF_FIRST`] and doubles to [`BACKOFF_MOST`]. Then one
+//!   check is tried, and no other until it ends: a start that succeeds
+//!   ends the backoff, and a failure begins the next, doubled. Only a check
+//!   the checker answers ends the row. The log warns once when checks stop
+//!   and once when they come back, not once per script.
 //! - **Untrusted answers.** The checker parses the model's text, so the
 //!   host reads its answers strictly
 //!   (`callgate_proto::typecheck::decode_checker_message`) and builds every
@@ -63,8 +66,8 @@ use crate::redaction::LoadedSecrets;
 /// runs unchecked.
 pub(crate) const CHECK_WALL: Duration = Duration::from_secs(10);
 
-/// The first backoff after [`FAILED_STARTS`] failed starts; each start
-/// that fails after it doubles it, up to [`BACKOFF_MOST`].
+/// The first backoff after [`FAILED_STARTS`] failures in a row; each
+/// failure after its window doubles it, up to [`BACKOFF_MOST`].
 pub(crate) const BACKOFF_FIRST: Duration = Duration::from_secs(10);
 
 /// The longest backoff.
@@ -91,7 +94,8 @@ const EXPECTED_SHOWN: usize = 16;
 /// fails says why with (D1 of the architect's review of #251).
 const STDERR_TAIL_BYTES: usize = 2048;
 
-/// Starts in a row that fail before checks stop for a backoff.
+/// Failures in a row, starts that fail or checks that end by their
+/// budget, before checks stop for a backoff.
 pub(crate) const FAILED_STARTS: u32 = 3;
 
 /// Unchecked scripts in one session before the log warns, once.
@@ -120,8 +124,9 @@ pub(crate) enum Cause {
     Crash,
     /// The checker failed on it, for a reason of its own.
     Error,
-    /// Checkers failed to start [`FAILED_STARTS`] times in a row: none is
-    /// tried until the backoff passes.
+    /// Checkers failed [`FAILED_STARTS`] times in a row, to start or within
+    /// a check's budget: none is tried until the backoff passes, and then
+    /// one check at a time.
     Unavailable,
 }
 
@@ -163,12 +168,27 @@ pub(crate) enum State {
 /// Whether checkers start, as the backoff keeps it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Starts {
-    /// Starts in a row that failed.
+    /// Failures in a row: starts that failed, and checks that ended by
+    /// their budget (A-7 of the delta read of #251). A check the checker
+    /// answers ends the row; a start that succeeds does not.
     failed: u32,
     /// The next backoff.
     backoff: Duration,
-    /// No start is tried before this.
+    /// No check is tried before this. Once it has passed, one check is
+    /// tried; a start that succeeds then ends the backoff.
     until: Option<Instant>,
+    /// The one check tried after a window is running: no other is let in.
+    trying: bool,
+}
+
+/// The one check tried after a backoff's window (A-7): no other check is
+/// let in until it is dropped.
+struct Trial<'a>(&'a TypeChecks);
+
+impl Drop for Trial<'_> {
+    fn drop(&mut self) {
+        lock(&self.0.starts).trying = false;
+    }
 }
 
 /// One script's type check: the request the checker gets, and what the
@@ -228,6 +248,7 @@ impl TypeChecks {
                 failed: 0,
                 backoff: first_backoff,
                 until: None,
+                trying: false,
             }),
             unchecked: Mutex::new(HashMap::new()),
         }
@@ -261,9 +282,9 @@ impl TypeChecks {
     /// script is unchecked (`timeout`), and the run goes on.
     pub(crate) async fn check(self: &Arc<Self>, check: &TypeCheck, budget: Duration) -> Checked {
         let deadline = Instant::now() + budget.min(self.wall);
-        if self.backing_off() {
+        let Ok(trial) = self.admit() else {
             return Checked::Unchecked(Cause::Unavailable);
-        }
+        };
         let permit =
             match tokio::time::timeout_at(deadline, self.permits.clone().acquire_owned()).await {
                 Ok(Ok(permit)) => permit,
@@ -284,7 +305,14 @@ impl TypeChecks {
             lock(&self.idle).push(process);
             return Checked::Unchecked(Cause::Timeout);
         }
-        let (checked, kept) = exchange(process, check, left).await;
+        let (checked, kept, answered) = exchange(process, check, left).await;
+        if answered {
+            self.answered();
+        } else if checked == Checked::Unchecked(Cause::Timeout) {
+            // It ended by its budget: a failure, as a failed start is (A-7).
+            self.failed("a check ran out of its budget");
+        }
+        drop(trial);
         match kept {
             Some(process) if process.checks < CHECKS_PER_PROCESS && !over_mark(&process) => {
                 lock(&self.idle).push(process);
@@ -300,12 +328,68 @@ impl TypeChecks {
         checked
     }
 
-    /// Whether no start may be tried now, after [`FAILED_STARTS`] failed
-    /// in a row.
+    /// Whether a check may go on now (A-7 of the delta read of #251):
+    /// `Err` while a backoff's window lasts, or while the one check tried
+    /// after it runs; `Ok(Some(trial))` for that one check.
+    fn admit(&self) -> Result<Option<Trial<'_>>, ()> {
+        let mut starts = lock(&self.starts);
+        if starts.trying {
+            return Err(());
+        }
+        match starts.until {
+            None => Ok(None),
+            Some(until) if Instant::now() < until => Err(()),
+            Some(_) => {
+                starts.trying = true;
+                Ok(Some(Trial(self)))
+            }
+        }
+    }
+
+    /// Whether no checker may be started in the background now: a
+    /// backoff's window lasts, or the one check tried after it runs.
     fn backing_off(&self) -> bool {
-        lock(&self.starts)
-            .until
-            .is_some_and(|until| Instant::now() < until)
+        let starts = lock(&self.starts);
+        starts.trying || starts.until.is_some_and(|until| Instant::now() < until)
+    }
+
+    /// One failure more in a row, a start that failed or a check that
+    /// ended by its budget (A-7): the [`FAILED_STARTS`]th, or any after it
+    /// once the window has passed, begins a window of the next backoff,
+    /// which doubles. A failure within a window does not lengthen it.
+    fn failed(&self, why: &str) {
+        let mut starts = lock(&self.starts);
+        starts.failed = starts.failed.saturating_add(1);
+        let now = Instant::now();
+        let open = starts.until.is_some_and(|until| now < until);
+        if starts.failed >= FAILED_STARTS && !open {
+            if starts.failed == FAILED_STARTS {
+                tracing::warn!(
+                    why,
+                    failed = starts.failed,
+                    backoff_s = starts.backoff.as_secs(),
+                    "the type checker failed again and again; scripts run unchecked for a \
+                     while, then one check is tried (the gate still checks every call)"
+                );
+            }
+            starts.until = Some(now + starts.backoff);
+            starts.backoff = (starts.backoff * 2).min(BACKOFF_MOST);
+        }
+    }
+
+    /// A check the checker answered: the row of failures ends, and so
+    /// does any backoff (A-7).
+    fn answered(&self) {
+        let mut starts = lock(&self.starts);
+        if starts.failed >= FAILED_STARTS {
+            tracing::warn!("the type checker answers again; scripts are checked again");
+        }
+        *starts = Starts {
+            failed: 0,
+            backoff: self.first_backoff,
+            until: None,
+            trying: starts.trying,
+        };
     }
 
     /// A checker started for a check that holds `permit`, by `deadline`:
@@ -353,40 +437,21 @@ impl TypeChecks {
         });
     }
 
-    /// [`start`](Self::start), counted for the backoff: a start that
-    /// succeeds ends it, and the [`FAILED_STARTS`]th failure in a row, or
-    /// any after it, begins or doubles it. The log warns when checks stop
-    /// and when they come back.
+    /// [`start`](Self::start), counted for the backoff: a failure is one
+    /// more in the row ([`failed`](Self::failed)); a start that succeeds
+    /// once a window has passed ends the backoff, and leaves the row to
+    /// the check it makes (A-7).
     async fn start_counted(&self) -> Result<Process, String> {
         let started = self.start().await;
-        let mut starts = lock(&self.starts);
         match &started {
             Ok(_) => {
-                if starts.failed >= FAILED_STARTS {
-                    tracing::warn!("the type checker starts again; scripts are checked again");
-                }
-                *starts = Starts {
-                    failed: 0,
-                    backoff: self.first_backoff,
-                    until: None,
-                };
-            }
-            Err(error) => {
-                starts.failed = starts.failed.saturating_add(1);
-                if starts.failed >= FAILED_STARTS {
-                    if starts.failed == FAILED_STARTS {
-                        tracing::warn!(
-                            error = %error,
-                            failed = starts.failed,
-                            backoff_s = starts.backoff.as_secs(),
-                            "the type checker failed to start again and again; scripts run \
-                             unchecked until it starts (the gate still checks every call)"
-                        );
-                    }
-                    starts.until = Some(Instant::now() + starts.backoff);
-                    starts.backoff = (starts.backoff * 2).min(BACKOFF_MOST);
+                let mut starts = lock(&self.starts);
+                if starts.until.is_some_and(|until| Instant::now() >= until) {
+                    starts.until = None;
                 }
             }
+            // Why it failed goes with the warning when checks stop (D1).
+            Err(error) => self.failed(&format!("a start failed: {error}")),
         }
         started
     }
@@ -405,7 +470,7 @@ impl TypeChecks {
             },
             functions: Functions::new(),
         };
-        let (checked, kept) = exchange(process, &check, self.wall).await;
+        let (checked, kept, _) = exchange(process, &check, self.wall).await;
         if let Some(process) = kept {
             stop(process).await;
         }
@@ -476,15 +541,17 @@ impl TypeChecks {
     }
 }
 
-/// One check by `process`, and the process when it can check again.
+/// One check by `process`, the process when it can check again, and
+/// whether the checker answered it, with an answer its request can hold
+/// (which ends the backoff's row of failures; A-7).
 async fn exchange(
     mut process: Process,
     check: &TypeCheck,
     wall: Duration,
-) -> (Checked, Option<Process>) {
+) -> (Checked, Option<Process>, bool) {
     let Ok(frame) = check.request.encode() else {
         // Too large for one frame: never sent, and the checker is fine.
-        return (Checked::Unchecked(Cause::Error), Some(process));
+        return (Checked::Unchecked(Cause::Error), Some(process), false);
     };
     let answered = tokio::time::timeout(wall, async {
         process
@@ -503,12 +570,12 @@ async fn exchange(
     let message = match answered {
         Err(_) => {
             stop(process).await;
-            return (Checked::Unchecked(Cause::Timeout), None);
+            return (Checked::Unchecked(Cause::Timeout), None, false);
         }
         Ok(Err(error)) => {
             tracing::warn!(error = %error, "the type checker stopped mid-check");
             stop(process).await;
-            return (Checked::Unchecked(Cause::Crash), None);
+            return (Checked::Unchecked(Cause::Crash), None, false);
         }
         Ok(Ok(message)) => message,
     };
@@ -517,14 +584,14 @@ async fn exchange(
     if let Err(error) = check_answer(&check.request, &check.functions, &message) {
         tracing::warn!(error = %error, "the type checker answered what its request cannot hold");
         stop(process).await;
-        return (Checked::Unchecked(Cause::Crash), None);
+        return (Checked::Unchecked(Cause::Crash), None, false);
     }
     process.checks += 1;
     match message {
         CheckerMessage::Checked {
             findings,
             findings_total,
-        } if findings.is_empty() && findings_total == 0 => (Checked::Clean, Some(process)),
+        } if findings.is_empty() && findings_total == 0 => (Checked::Clean, Some(process), true),
         CheckerMessage::Checked {
             findings,
             findings_total,
@@ -534,21 +601,22 @@ async fn exchange(
                 total: findings_total,
             },
             Some(process),
+            true,
         ),
         CheckerMessage::Unchecked {
             cause: Unchecked::Bounds,
-        } => (Checked::Unchecked(Cause::Bounds), Some(process)),
+        } => (Checked::Unchecked(Cause::Bounds), Some(process), true),
         // Its own failure: a new checker for the next script.
         CheckerMessage::Unchecked {
             cause: Unchecked::Error,
         } => {
             stop(process).await;
-            (Checked::Unchecked(Cause::Error), None)
+            (Checked::Unchecked(Cause::Error), None, true)
         }
         CheckerMessage::Ready { .. } => {
             tracing::warn!("the type checker sent `ready` mid-check");
             stop(process).await;
-            (Checked::Unchecked(Cause::Crash), None)
+            (Checked::Unchecked(Cause::Crash), None, false)
         }
     }
 }
