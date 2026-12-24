@@ -2244,6 +2244,48 @@ mod tests {
         assert_eq!(type_check_pause(&loaded).await, None);
     }
 
+    /// D-3 of the delta read of #251: a script checked but for the
+    /// sections the checker left out was checked, so it ends the report of
+    /// a pause before it, though its run has a `type_check` record.
+    #[tokio::test]
+    async fn exe_005_a_partly_checked_script_ends_the_pause_report() {
+        let dir = tempfile::tempdir().expect("dir");
+        let loaded = stranded_config(dir.path(), "");
+        started(
+            dir.path(),
+            callgate_journal::RunRecord::new("run_1", "python").mode("code"),
+        )
+        .await;
+        type_check_paused(
+            dir.path(),
+            "run_1",
+            callgate_journal::TypeCheckPause {
+                failures: 3,
+                reason: callgate_journal::PauseReason::Budget,
+                left_ms: 10_000,
+            },
+        )
+        .await;
+        assert!(type_check_pause(&loaded).await.is_some());
+        started(
+            dir.path(),
+            callgate_journal::RunRecord::new("run_2", "python").mode("code"),
+        )
+        .await;
+        let store = SqliteStore::open(dir.path().join("journal.db"))
+            .await
+            .expect("journal");
+        let journal = callgate_journal::Journal::new(
+            std::sync::Arc::new(store),
+            callgate_journal::JournalConfig::default(),
+        );
+        journal
+            .type_check_left_out("run_2", &["json".to_owned()])
+            .await;
+        journal.flush().await.expect("flushed");
+        assert_eq!(type_check_pause(&loaded).await, None);
+    }
+
     /// Journals that run `run_id`'s script ran unchecked while checks were
     /// paused, with `pause`.
     async fn type_check_paused(dir: &Path, run_id: &str, pause: callgate_journal::TypeCheckPause) {

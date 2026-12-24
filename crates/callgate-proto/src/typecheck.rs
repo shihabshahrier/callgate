@@ -891,4 +891,33 @@ mod tests {
         assert!(!fits(with("repo.list_issues", &["owner", "**options"])));
         assert!(!fits(with("alpha.lookup", &["key", "**kwargs"])));
     }
+
+    /// D-3 of the delta read of #251 at `23a1ae57`: the modules an answer
+    /// leaves out are each a server module of its request's stubs, named
+    /// once, as C2 reads functions; anything else is not believed.
+    #[test]
+    fn exe_005_an_answer_leaves_out_only_its_requests_modules() {
+        let request = CheckRequest {
+            script: "a = 1\n".into(),
+            stubs: "# server: repo · 1 tool\nx = 1\n# server: alpha · 1 tool\ny = 2\n".into(),
+            callable: Vec::new(),
+        };
+        let leaving = |left_out: &[&str]| CheckerMessage::Checked {
+            findings: Vec::new(),
+            findings_total: 0,
+            left_out: left_out.iter().map(|name| (*name).to_owned()).collect(),
+        };
+        for fits in [&[][..], &["alpha"], &["repo", "alpha"]] {
+            assert!(
+                check_answer(&request, &functions(), &leaving(fits)).is_ok(),
+                "{fits:?}"
+            );
+        }
+        for does_not in [&["beta"][..], &["alpha", "alpha"], &["tools"], &["a b"]] {
+            assert!(
+                check_answer(&request, &functions(), &leaving(does_not)).is_err(),
+                "{does_not:?}"
+            );
+        }
+    }
 }

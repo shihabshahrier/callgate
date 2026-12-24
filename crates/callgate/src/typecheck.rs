@@ -1850,4 +1850,49 @@ mod tests {
             "{message}"
         );
     }
+
+    /// D-3 of the delta read of #251 at `23a1ae57`: a clean answer that
+    /// names modules the checker left out is `Checked::Partly`, so the
+    /// script runs and its record names them; one that names a module its
+    /// request does not hold is not believed.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn exe_005_a_clean_answer_with_sections_left_out_is_partly_checked() {
+        let stubs = "# server: repo · 1 tool\nfrom typing import Any\n\n\
+                     def count(*, limit: int) -> Any: ...\n\
+                     # server: json · 1 tool\nfrom typing import Any\n\n\
+                     def loads(*, text: str) -> Any: ...\n";
+        for (named, expected) in [
+            ("json", Checked::Partly(vec!["json".to_owned()])),
+            ("beta", Checked::Unchecked(Cause::Crash)),
+        ] {
+            let dir = tempfile::tempdir().expect("dir");
+            let answer = CheckerMessage::Checked {
+                findings: Vec::new(),
+                findings_total: 0,
+                left_out: vec![named.to_owned()],
+            }
+            .encode()
+            .expect("frame");
+            let answer_path = dir.path().join("answer");
+            std::fs::write(&answer_path, answer).expect("answer");
+            let program = fake_checker(
+                dir.path(),
+                "partly",
+                true,
+                &format!("cat '{}'\nsleep 60", answer_path.display()),
+            );
+            let checks = Arc::new(TypeChecks::new(program, 1));
+            let check = TypeCheck {
+                request: CheckRequest {
+                    script: "repo.count(limit=1)\n".into(),
+                    stubs: stubs.into(),
+                    callable: vec!["repo.count".into(), "json.loads".into()],
+                },
+                functions: Functions::new(),
+            };
+            let checked = checks.check(&check, Duration::from_secs(5)).await;
+            assert_eq!(checked, expected, "{named}");
+        }
+    }
 }

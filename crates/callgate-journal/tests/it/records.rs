@@ -203,3 +203,33 @@ async fn exe_005_a_paused_scripts_record_carries_the_pause() {
     }
     assert_eq!(PauseReason::StartFailed.as_str(), "start_failed");
 }
+
+/// EXE-005 (D-3 of the delta read of #251 at `23a1ae57`): a script the
+/// checker checked but for the sections it left out gets a `type_check`
+/// record with a cause of its own naming those servers, bounded: at most
+/// 16 names, and how many there were.
+#[tokio::test]
+async fn exe_005_a_partly_checked_scripts_record_names_the_servers_left_out() {
+    let journal = memory_journal(JournalConfig::default());
+    journal
+        .type_check_left_out("run_l", &["alpha".to_owned(), "json".to_owned()])
+        .await;
+    let many: Vec<String> = (0..20).map(|n| format!("server_{n:02}")).collect();
+    journal.type_check_left_out("run_m", &many).await;
+    journal.flush().await.expect("flush");
+
+    let partly = entries(&journal, "run_l").await;
+    let records = of_kind(&partly, EntryKind::TypeCheck);
+    assert_eq!(records.len(), 1);
+    let record = records[0];
+    assert_eq!(record["state"], "partial", "{record}");
+    assert_eq!(record["cause"], "left_out", "{record}");
+    assert_eq!(record["servers"], json!(["alpha", "json"]), "{record}");
+    assert_eq!(record["servers_total"], 2, "{record}");
+    assert!(record["at_ms"].as_u64().is_some(), "{record}");
+
+    let bounded = entries(&journal, "run_m").await;
+    let record = of_kind(&bounded, EntryKind::TypeCheck)[0];
+    assert_eq!(record["servers"], json!(many[..16]), "{record}");
+    assert_eq!(record["servers_total"], 20, "{record}");
+}

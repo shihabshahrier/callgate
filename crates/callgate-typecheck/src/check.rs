@@ -1428,4 +1428,39 @@ mod tests {
             )]
         );
     }
+
+    /// D-3 of the delta read of #251 at `23a1ae57`: the answer names the
+    /// modules whose sections the checker left out (D4), in the stubs'
+    /// order, so the host can record that calls through them went
+    /// unchecked: a section that does not parse, and a server named as a
+    /// module the sandbox provides or as one the checker binds itself. A
+    /// request with nothing left out names none.
+    #[test]
+    fn exe_005_the_answer_names_the_sections_it_left_out() {
+        let left_out = |answer: &CheckerMessage| match answer {
+            CheckerMessage::Checked { left_out, .. } => left_out.clone(),
+            other => panic!("not checked: {other:?}"),
+        };
+        let mut checker = Checker::default();
+        assert_eq!(
+            left_out(&checker.check(&request("repo.count(limit=1)\n", STUBS))),
+            Vec::<String>::new()
+        );
+        let stubs = "# server: repo · 2 tools\n\
+                     \"\"\"Server `repo` is `repo` in scripts.\"\"\"\n\
+                     from typing import Any\n\n\
+                     def list_issues(*, owner: str, repo: str) -> Any: ...\n\
+                     def count(*, limit: int) -> Any: ...\n\
+                     # server: alpha · 1 tool\n\
+                     from typing import Any\n\n\
+                     def lookup(*, key: str -> Any: ...\n\
+                     # server: json · 1 tool\n\
+                     from typing import Any\n\n\
+                     def loads(*, text: str) -> Any: ...\n\
+                     # server: tools · 1 tool\n\
+                     from typing import Any\n\n\
+                     def ping() -> Any: ...\n";
+        let answer = checker.check(&request("repo.count(limit=1)\n", stubs));
+        assert_eq!(left_out(&answer), ["alpha", "json", "tools"]);
+    }
 }
