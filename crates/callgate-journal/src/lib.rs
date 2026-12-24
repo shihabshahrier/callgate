@@ -4779,7 +4779,7 @@ mod tests {
     /// then `abandoned`.
     #[tokio::test]
     async fn app_001_a_stored_plan_wait_lists_as_a_stored_run() {
-        use crate::{SuspendedRow, SuspendedStore as _};
+        use crate::{Claim, SuspendedRow, SuspendedStore as _};
 
         let dir = tempfile::tempdir().expect("dir");
         let path = dir.path().join("journal.db");
@@ -4837,7 +4837,22 @@ mod tests {
             .await
             .expect("a request");
         }
-        // run_PR's plan was approved and it went on: its claimer stopped.
+        // run_PR's plan was approved and it went on: its claimer took the
+        // row, then stopped. `runs` reads the claim from the row (ruling 1
+        // of the architect's read of #396 at `e838de3c`).
+        let claimed = store
+            .take_suspended(
+                "run_PR",
+                "apr_run_PR",
+                &Claim {
+                    claimer: "srv_a".to_owned(),
+                    now_ms: NOW_MS,
+                },
+            )
+            .await
+            .expect("take")
+            .expect("claimed");
+        assert_eq!(claimed.lease_until_ms, NOW_MS + 1000 + LEASE_GRACE_MS);
         journal.run_state("run_PR", RunStateKind::Running).await;
         journal.flush().await.expect("flush");
         let reader = JournalReader::open(&path).await.expect("reader");
