@@ -73,3 +73,167 @@ def test_ben_001_serves_log_is_kept_on_every_harness_error(tmp_path: Path) -> No
     kept = list((run.out / "kept").glob("*/callgate.log"))
     assert kept, f"no callgate.log kept: {sorted(p.name for p in run.out.rglob('*'))}"
 
+
+# ---- the architect's read of 449a10ae (8043161594), fixes 2 and 3 ------------------------------
+
+_DEAF = """#!@PYTHON@ -I
+# CALLGATE_BIN: `serve` answers nothing and ignores its stop (its input
+# closing, and SIGTERM); every other command is the real callgate's.
+import os, signal, sys, time
+if "serve" in sys.argv[1:]:
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    while True:
+        time.sleep(60)
+os.execv(@REAL@, [@REAL@, *sys.argv[1:]])
+"""
+
+
+def test_ben_001_a_serve_that_ignores_its_stop_is_recorded_as_the_client_killed_it(
+    run_cli, tmp_path: Path, monkeypatch
+) -> None:
+    # Fix 3: what the client did is observed, not inferred from the signal.
+    # This serve answers nothing (the initialize step's limit ends the
+    # attempt) and ignores its input closing and SIGTERM: the client
+    # escalates to SIGKILL.
+    import sys
+
+    from fakes import (
+        ANTHROPIC,
+        CANARY_KEYS,
+        KEY_VARIABLES,
+        Answer,
+        FakeProvider,
+        RealRun,
+        dogfood_round,
+        link_workers,
+        real_callgate,
+        results,
+    )
+
+    from callgate_bench import runner
+    from callgate_bench.dogfood import load_tasks
+
+    real = real_callgate()
+    directory = tmp_path / "bin"
+    directory.mkdir()
+    deaf = directory / "callgate"
+    deaf.write_text(_DEAF.replace("@PYTHON@", sys.executable).replace("@REAL@", repr(str(real))))
+    deaf.chmod(0o755)
+    link_workers(directory, real)
+    monkeypatch.setattr(runner, "INITIALIZE_TIMEOUT_S", 1.0)
+    monkeypatch.setenv("CALLGATE_BIN", str(deaf))
+    monkeypatch.setenv(KEY_VARIABLES[ANTHROPIC], CANARY_KEYS[ANTHROPIC])
+    task = next(iter(load_tasks()))
+    out = tmp_path / "results"
+    with FakeProvider(lambda talk: Answer()) as fake:
+        path = dogfood_round(tmp_path / "round", fake, task_ids=[task.id])
+        done = run_cli("run", "--results", out, path)
+    assert done.code == 0, done.err
+    (record,) = results(out)
+    assert "initialize" in (record["harness_error"] or ""), record
+    (serve,) = RealRun(done, out, fake, directory, path).raw(record["serves"])
+    assert serve["stopped_by"] == "killed", serve
+    assert serve["signal"] == 9 and serve["exit_code"] is None, serve
+    assert serve["running"] is False, serve
+
+
+def test_ben_001_a_serve_still_running_adds_its_sentence_to_another_harness_error() -> None:
+    # Fix 3: a serve still running when the attempt ends is said, whatever
+    # other harness error the attempt has.
+    from callgate_bench import runner
+
+    class _Running:
+        pid = 4_000_001
+        returncode = None
+
+    attempt = runner.Attempt()
+    attempt.harness_error = "callgate: initialize did not answer in 60 s"
+    runner._note_serves(attempt, [{"process": _Running(), "started_at": 1.0, "stopped_by": None}])
+    (serve,) = attempt.serves
+    assert serve["running"] is True and serve["seen_ended_at"] is None, serve
+    assert attempt.harness_error.startswith("callgate: initialize"), attempt.harness_error
+    assert "pid 4000001" in attempt.harness_error and "still running" in attempt.harness_error
+
+
+def test_ben_001_a_kept_file_is_scrubbed_then_cut_to_its_last_bytes(tmp_path: Path) -> None:
+    # Fix 2: the one scrub-then-cut function: keys go first, then the file
+    # is cut to its last KEPT_FILE_BYTES, and its first line says so.
+    from callgate_bench import runner
+
+    bound = runner.KEPT_FILE_BYTES
+    secret = "sk-test-0123456789abcdef"
+    text = f"start {secret}\n" + "x" * (3 * bound) + f"\nend {secret}\n"
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "callgate.log").write_text(text)
+
+    class _Runner:
+        results = tmp_path / "results"
+
+        def secrets(self) -> list[str]:
+            return [secret]
+
+    kept = runner.Runner.keep(_Runner(), work, "attempt-1")  # type: ignore[arg-type]
+    shown = (kept / "callgate.log").read_text()
+    first, rest = shown.split("\n", 1)
+    assert str(bound) in first and str(len(runner.scrub(text, [secret]))) in first, first
+    assert len(rest.encode()) <= bound, len(rest.encode())
+    assert secret not in shown, "a key survived"
+    # The cut keeps the end, where the error is.
+    assert rest.endswith("\nend [key]\n"), rest[-80:]
+
+
+def test_ben_001_a_kept_file_under_the_bound_is_kept_whole(tmp_path: Path) -> None:
+    from callgate_bench import runner
+
+    work = tmp_path / "work"
+    work.mkdir()
+    (work / "callgate.log").write_text("a short log\n")
+
+    class _Runner:
+        results = tmp_path / "results"
+
+        def secrets(self) -> list[str]:
+            return []
+
+    kept = runner.Runner.keep(_Runner(), work, "attempt-1")  # type: ignore[arg-type]
+    assert (kept / "callgate.log").read_text() == "a short log\n"
+
+
+def test_ben_001_a_suite_attempts_log_is_kept_on_every_harness_error(tmp_path: Path) -> None:
+    # Fix 2: as for a dogfood attempt, a utility suite's attempt keeps
+    # callgate's log on any harness error, not only on a mismatch.
+    from fakes import (
+        ANTHROPIC,
+        CANARY_KEYS,
+        KEY_VARIABLES,
+        FakeProvider,
+        Status,
+        callgate_wrapper,
+        real_callgate,
+        results,
+        run_bench,
+    )
+    from test_ben_002_run import fake_docker, suite_round
+
+    wrapper, _ = callgate_wrapper(tmp_path / "bin", real_callgate())
+    docker, _ = fake_docker(tmp_path / "docker")
+    out = tmp_path / "results"
+    with FakeProvider(lambda talk: Status("bad_request")) as fake:
+        path = suite_round(tmp_path / "round", fake, conditions=("C2",))
+        done = run_bench(
+            "run",
+            "--results",
+            out,
+            path,
+            env={
+                "CALLGATE_BIN": str(wrapper),
+                "CALLGATE_BENCH_DOCKER": str(docker),
+                KEY_VARIABLES[ANTHROPIC]: CANARY_KEYS[ANTHROPIC],
+            },
+        )
+    assert done.code == 0, done.err
+    (record,) = results(out)
+    assert record["harness_error"] is not None, record
+    kept = list((out / "kept").glob("*/callgate.log"))
+    assert kept, f"no callgate.log kept: {sorted(str(p.relative_to(out)) for p in out.rglob('*'))}"

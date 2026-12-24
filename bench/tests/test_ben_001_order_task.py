@@ -461,3 +461,66 @@ def test_ben_001_an_export_takes_an_attempt_not_run_without_a_transcript(
     assert done.code == 0, done.err
     lines = (exported / "results.jsonl").read_text().splitlines()
     assert [json.loads(line)["not_run"] for line in lines] == [NOT_RUN], lines
+
+
+# ---- fix 9 of the architect's read of 449a10ae (8043161594) -----------------------------------
+
+
+def test_ben_001_a_planned_task_with_no_record_is_not_run_unless_the_budget_stopped(
+    run_cli, tmp_path: Path
+) -> None:
+    # A round that ended some other way (a crash, a ledger error): its
+    # planned tasks with no record were not run, not "cut by the budget".
+    records = [_attempt("t1", "C1", True), _attempt("t1", "C2", True)]
+    directory = _directory(tmp_path / "r", ["t1", "t2", "t3"], records, stopped=None)
+    shown = run_cli("report", directory)
+    assert shown.code == 0, shown.err
+    assert "1 of 3 tasks complete; 2 not run" in shown.out, shown.out
+    assert "cut by the budget" not in shown.out, shown.out
+    data = run_cli("report", "--json", directory)
+    (tasks,) = json.loads(data.out)["tasks"]
+    assert (tasks["cut_before"], tasks["not_started"]) == (0, 2), tasks
+
+
+def test_ben_001_a_ledger_stop_is_not_a_budget_cut(run_cli, tmp_path: Path) -> None:
+    records = [_attempt("t1", "C1", True), _attempt("t1", "C2", True)]
+    directory = _directory(tmp_path / "r", ["t1", "t2"], records, stopped="ledger")
+    shown = run_cli("report", directory)
+    assert shown.code == 0, shown.err
+    assert "1 not run" in shown.out and "cut by the budget" not in shown.out, shown.out
+
+
+def test_ben_001_a_round_cut_before_its_first_task_reports_an_empty_round(
+    run_cli, tmp_path: Path
+) -> None:
+    directory = _directory(tmp_path / "r", ["t1", "t2"], [])
+    (directory / "results.jsonl").unlink()
+    shown = run_cli("report", directory)
+    assert shown.code == 0, shown.err
+    assert "0 of 2 tasks complete; 2 cut by the budget before they started" in shown.out, shown.out
+    data = run_cli("report", "--json", directory)
+    assert data.code == 0, data.err
+    assert json.loads(data.out)["cells"] == [], data.out
+
+
+def test_ben_001_the_runner_writes_the_rounds_stop(
+    tmp_path: Path, costs: dict[str, dict[str, float]]
+) -> None:
+    # A round stopped at its cap says so in `stopped.json`, by code; one no
+    # stop ended has none.
+    (first,) = _task_ids(1)
+    run = real_run(
+        tmp_path / "stopped",
+        _answering,
+        conditions=("C2", "C3"),
+        task_ids=[first],
+        run=RUN,
+        order="task",
+        budget_usd=costs["C2"]["worst"] / 2,
+    )
+    assert run.done.code == BUDGET_STOP, run.done.err
+    stop = json.loads((run.out / "stopped.json").read_text())
+    assert stop["code"] == "budget" and "stopped at" in stop["reason"], stop
+    whole = real_run(tmp_path / "whole", _answering, conditions=("C2",), task_ids=[first], run=RUN)
+    assert whole.done.code == 0, whole.done.err
+    assert not (whole.out / "stopped.json").exists()

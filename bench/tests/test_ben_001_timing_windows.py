@@ -217,3 +217,102 @@ def test_ben_001_timing_only_the_cut_window_may_be_overrun() -> None:
     windows = _w((1000, 3000), (6000, 7000))
     with pytest.raises(ValueError, match="outside"):
         callgate_time(3000, "C2", documents, windows, windows[1])
+
+
+# ---- the architect's read of 449a10ae (8043161594) ---------------------------------------------
+
+
+class _Session:
+    """A session whose `call_tool` raises ``error`` after ``seconds``."""
+
+    def __init__(self, error: BaseException, seconds: float = 0.05) -> None:
+        self.error, self.seconds = error, seconds
+
+    async def call_tool(self, name, arguments):
+        import asyncio
+
+        await asyncio.sleep(self.seconds)
+        raise self.error
+
+
+@pytest.mark.parametrize(
+    "error",
+    [RuntimeError("the transport broke"), __import__("asyncio").CancelledError()],
+    ids=["another-error", "cancelled"],
+)
+def test_ben_001_timing_any_end_of_a_tool_call_keeps_its_window(error: BaseException) -> None:
+    # Fix 4: whatever ends the call (an error the runner does not handle,
+    # a cancellation), its window and its time are the attempt's.
+    import asyncio
+
+    from callgate_bench import runner
+    from callgate_bench.providers import ToolCall
+
+    attempt = runner.Attempt()
+    call = ToolCall("1", "call_tool", {"tool": "notes.list_notes", "arguments": {}})
+
+    async def go() -> None:
+        await runner.Runner.call(None, attempt, _Session(error), call)  # type: ignore[arg-type]
+
+    with pytest.raises(type(error)):
+        asyncio.run(go())
+    (window,) = attempt.tool_windows
+    assert window[1] - window[0] == attempt.usage.tool_ms >= 50, (window, attempt.usage)
+
+
+def test_ben_001_timing_a_call_of_no_duration_outside_every_window_is_a_disagreement() -> None:
+    # Fix 5: an interval of length 0 is checked too.
+    documents = [_document([_call(1, 2000, 0)])]
+    with pytest.raises(ValueError, match="outside"):
+        callgate_time(300, "C2", documents, _w((1000, 1300)))
+
+
+def test_ben_001_timing_a_call_spanning_two_tool_calls_is_a_disagreement() -> None:
+    # Fix 5: both ends of a call lie in one window; one that starts in a
+    # tool call and ends in the next was not sent within either.
+    documents = [_document([_call(1, 2100, 1200)])]
+    with pytest.raises(ValueError, match="outside"):
+        callgate_time(400, "C2", documents, _w((900, 1300), (1900, 2200)))
+
+
+def test_ben_001_timing_an_attempt_with_no_tool_call_has_no_windows_not_no_check() -> None:
+    # Fix 5: no windows is [], for records this code writes: a journal call
+    # with no tool call to hold it is a disagreement.
+    from callgate_bench import runner
+
+    attempt = runner.Attempt()
+    assert attempt.tool_windows == []
+    documents = [_document([_call(1, 1300, 300)])]
+    efficiency = runner.efficiency(attempt, 2000, "C2", documents)
+    assert efficiency["callgate_ms"] is None, efficiency
+    assert isinstance(efficiency["timing_error"], str), efficiency
+
+
+def test_ben_001_timing_the_report_shows_both_approval_waits_for_c3(
+    run_cli, tmp_path: Path
+) -> None:
+    # Fix 6: the clipped wait in the timing table, the whole wait beside it.
+    import copy
+    import json
+
+    from test_ben_002_report import FIXTURE
+
+    base = json.loads(FIXTURE.read_text())
+    rows = []
+    for wait, whole in ((200, 2500), (400, 900)):
+        record = copy.deepcopy(base)
+        record["condition"] = "C3"
+        record["efficiency"]["approval_wait_ms"] = wait
+        record["efficiency"]["approval_wait_whole_ms"] = whole
+        rows.append(record)
+    directory = tmp_path / "r"
+    directory.mkdir()
+    (directory / "results.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    data = run_cli("report", "--json", directory)
+    assert data.code == 0, data.err
+    (cell,) = json.loads(data.out)["cells"]
+    efficiency = cell["efficiency"]
+    assert efficiency["approval_wait_ms"]["median"] == 200, efficiency
+    assert efficiency["approval_wait_whole_ms"]["p90"] == 900, efficiency
+    shown = run_cli("report", directory)
+    assert "approval_wait_ms 200" in shown.out and "approval_wait_whole_ms" in shown.out, shown.out

@@ -1150,6 +1150,37 @@ mod tests {
         assert_eq!(calls[3]["result"], Value::Null);
     }
 
+    /// Fix 7 of the architect's read of #480 at `449a10ae`: a result's
+    /// `cause` is shown only when it is one callgate names
+    /// ([`callgate_journal::SERVER_UNAVAILABLE_CAUSES`]); any other text in
+    /// the entry (a journal file written elsewhere) shows as no cause.
+    #[test]
+    fn jrn_002_runs_show_json_shows_no_cause_callgate_does_not_name() {
+        let entries = [
+            entry(
+                0,
+                EntryKind::RunStarted,
+                json!({"mode": "code", "at_ms": 1_798_113_600_000_u64}),
+            ),
+            entry(
+                1,
+                EntryKind::Call,
+                json!({"sequence": 1, "tool": "a.b", "caller": "code",
+                "arguments": {}, "args_hash": "ah", "at_ms": 1_798_113_600_000_u64}),
+            ),
+            entry(
+                2,
+                EntryKind::Result,
+                json!({"sequence": 1, "status": "failed", "error_code": "server_unavailable",
+                "cause": "the server said so", "at_ms": 1_798_113_600_001_u64}),
+            ),
+        ];
+        let json = detail(summary(Status::Error), &entries, 0).json();
+        let result = &json["calls"][0]["result"];
+        assert_eq!(result["error_code"], "server_unavailable", "{json:#}");
+        assert_eq!(result["cause"], Value::Null, "{json:#}");
+    }
+
     /// #445 follow-up (item 2; the architect's answer 8039576742): each
     /// result gives the `cause` its entry holds, the reason callgate names
     /// for a `server_unavailable` (`stopping`: nothing was sent), and null

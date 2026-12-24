@@ -67,3 +67,61 @@ def test_ben_001_timing_an_attempt_with_no_judge_has_no_judge_ms() -> None:
     efficiency = runner.efficiency(attempt, 1000, "C2", [])
     assert "judge_ms" not in efficiency, efficiency
     assert efficiency["harness_ms"] == 600, efficiency
+
+
+_CALLS_NOT_A_LIST = """#!@PYTHON@ -I
+# runs show --json with each run's `calls` a string; every other command as
+# it was.
+import json, os, subprocess, sys
+
+inner = @INNER@
+args = sys.argv[1:]
+if args[:2] == ["runs", "show"] and "--json" in args:
+    done = subprocess.run([inner, *args], capture_output=True, text=True)
+    sys.stderr.write(done.stderr)
+    out = done.stdout
+    if done.returncode == 0:
+        document = json.loads(out)
+        document["calls"] = "not a list"
+        out = json.dumps(document)
+    sys.stdout.write(out)
+    sys.exit(done.returncode)
+os.execv(inner, [inner, *args])
+"""
+
+
+def test_ben_001_a_journal_document_of_the_wrong_shape_is_that_attempts_harness_error(
+    tmp_path: Path,
+) -> None:
+    # The read of 449a10ae, "smaller": a document whose `calls` is not a
+    # list ends neither the attempt's record nor the round; it is the
+    # attempt's harness error, and the next attempt runs.
+    import sys
+
+    from fakes import link_workers, real_callgate, real_run, reference_model
+
+    real = real_callgate()
+    doctor = tmp_path / "doctor"
+    doctor.mkdir()
+    wrapper = doctor / "callgate"
+    wrapper.write_text(
+        _CALLS_NOT_A_LIST.replace("@PYTHON@", sys.executable).replace(
+            "@INNER@", repr(str(tmp_path / "bin" / "callgate"))
+        )
+    )
+    wrapper.chmod(0o755)
+    link_workers(doctor, real)
+    tasks = _single_tasks(2)
+    run = real_run(
+        tmp_path,
+        reference_model(tasks),
+        conditions=("C2",),
+        task_ids=[t.id for t in tasks],
+        env={"CALLGATE_BIN": str(wrapper)},
+    )
+    assert run.done.code == 0, run.done.err
+    records = run.records()
+    assert [r["task_id"] for r in records] == [t.id for t in tasks], run.done.err
+    for record in records:
+        error = record["harness_error"] or ""
+        assert "calls" in error and "journal" in error, record
