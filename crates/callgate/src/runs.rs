@@ -584,7 +584,14 @@ pub async fn show(
     let Some((row, found)) = reader.run(id, now_ms).await? else {
         return Ok(None);
     };
+    let given_back = row.given_back;
     let mut detail = detail(Summary::new(row), &found.entries, found.unknown);
+    // A run its claimer gave back waits for a resume, as before the claim
+    // (ruling 1 of the architect's read of #396 at `e838de3c`); its states
+    // stay the journal's, the claimer's `running` included.
+    if given_back {
+        "suspended".clone_into(&mut detail.state);
+    }
     // Kept beside the run's chain, which has one writer (#341).
     detail.joined = reader
         .suspended_joins(id)

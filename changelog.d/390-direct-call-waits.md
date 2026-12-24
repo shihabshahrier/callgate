@@ -36,6 +36,12 @@
 - `doctor`'s warning of stored runs nothing can continue counts, in passthrough with a channel,
   only script runs, and says "suspended script runs": a stored one-call run continues when
   the same call is made again.
+- `callgate runs list` and `runs show` read a stored run's status from its row, as `doctor`
+  counts it. A run given back by its claimer, which waits for the next resume, is `waiting`
+  (its state in `runs show` is `suspended`), not `running` and later `interrupted`. A claimed
+  run is `interrupted` once its claim's lease has passed, not before: for a script, 60 seconds
+  later than before. `doctor` counts a given-back run among the runs nothing can continue,
+  and no longer counts a stored run that has ended.
 
 ### Fixed
 
