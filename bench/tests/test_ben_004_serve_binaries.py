@@ -87,7 +87,9 @@ def test_ben_004_the_process_probe_counts_the_schema_worker_as_callgates_own(
 
 
 def _docker(directory: Path) -> tuple[Path, Path]:
-    """A stand-in for ``docker`` that logs each command's arguments."""
+    """A stand-in for ``docker`` that logs each command's arguments, and
+    writes an image id where a build is given ``--iidfile`` (the script runs
+    the image by it, #467)."""
     directory.mkdir(parents=True, exist_ok=True)
     log = directory / "docker.log"
     docker = directory / "docker"
@@ -95,6 +97,10 @@ def _docker(directory: Path) -> tuple[Path, Path]:
         "#!/bin/sh\n"
         f'printf "%s\\n" "$(python3 -I -c \'import json, sys; print(json.dumps(sys.argv[1:]))\' "$@")"'
         f" >> {log}\n"
+        "while [ $# -gt 0 ]; do\n"
+        '    if [ "$1" = --iidfile ]; then printf "sha256:%064d" 0 > "$2"; fi\n'
+        "    shift\n"
+        "done\n"
         "exit 0\n"
     )
     docker.chmod(0o755)
