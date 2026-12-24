@@ -5457,6 +5457,12 @@ enum EndFault {
     /// The chain cannot be read, so whether the run ended already is not
     /// known: `journal_entries` is gone.
     ReadFails,
+    /// The chain cannot be read while writes still work: the run's first
+    /// entry's kind is one callgate does not know (the delta read of #466,
+    /// tests for item 3). Entries are append-only, so the change is made
+    /// with the store's update trigger dropped, and the trigger is put back
+    /// at once ([`update_entries`]).
+    ReadFailsWritesWork,
 }
 
 /// Item 3 of the review of #466: a claimer (`resume_run`) finds the
@@ -5467,13 +5473,17 @@ enum EndFault {
 /// - When the chain cannot be read, it ends nothing and answers
 ///   `store_unavailable`.
 ///
-/// No end is journaled either way. Once the journal is back and the
-/// claim's lease has passed, the next claimer ends the run once.
+/// No end is journaled either way. The row stays claimed, its lease ended
+/// at once, so the next claimer can try again without waiting for it
+/// (item 6 of the delta read of #466). Once the journal is back, the next
+/// claimer ends the run once.
 #[rstest::rstest]
 #[case::script_write_fails(Stored::Script, EndFault::WriteFails)]
 #[case::script_read_fails(Stored::Script, EndFault::ReadFails)]
+#[case::script_read_fails_writes_work(Stored::Script, EndFault::ReadFailsWritesWork)]
 #[case::call_write_fails(Stored::Call, EndFault::WriteFails)]
 #[case::call_read_fails(Stored::Call, EndFault::ReadFails)]
+#[case::call_read_fails_writes_work(Stored::Call, EndFault::ReadFailsWritesWork)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_006_a_claimer_whose_end_is_not_stored_keeps_nothing_and_the_next_ends_the_run_once(
     #[case] kind: Stored,
@@ -5511,6 +5521,16 @@ async fn app_006_a_claimer_whose_end_is_not_stored_keeps_nothing_and_the_next_en
             EndFault::ReadFails => {
                 rename_table(setup.path(), "journal_entries", "journal_entries_gone").await;
             }
+            EndFault::ReadFailsWritesWork => {
+                let changed = update_entries(
+                    setup.path(),
+                    "UPDATE journal_entries SET kind = 'unknown_' || kind WHERE run_id = ?1 \
+                     AND idx = (SELECT MIN(idx) FROM journal_entries WHERE run_id = ?1)",
+                    &run,
+                )
+                .await;
+                assert_eq!(changed, 1, "{what}: no entry of {run}");
+            }
         }
         std::fs::write(holds.join("run_ending-release"), b"").expect("release");
         claimer.await
@@ -5523,6 +5543,16 @@ async fn app_006_a_claimer_whose_end_is_not_stored_keeps_nothing_and_the_next_en
         EndFault::ReadFails => {
             rename_table(setup.path(), "journal_entries_gone", "journal_entries").await;
         }
+        EndFault::ReadFailsWritesWork => {
+            let restored = update_entries(
+                setup.path(),
+                "UPDATE journal_entries SET kind = substr(kind, 9) WHERE run_id = ?1 \
+                 AND kind LIKE 'unknown_%'",
+                &run,
+            )
+            .await;
+            assert_eq!(restored, 1, "{what}: the entry was not put back");
+        }
     }
     let row = stored_row(setup.path(), &run).await;
     let ended = ends(setup.path(), &run).await;
@@ -5531,16 +5561,18 @@ async fn app_006_a_claimer_whose_end_is_not_stored_keeps_nothing_and_the_next_en
     let next = resume_run(&client, Some("c1"), &run).await;
     stop(child, client).await;
     assert_eq!(code_of(&first), "journal_error", "{what}: {first}");
-    if matches!(fault, EndFault::ReadFails) {
+    if matches!(fault, EndFault::ReadFails | EndFault::ReadFailsWritesWork) {
         assert!(
             text_of(&first).contains(STORE_UNAVAILABLE),
             "{what}: not store_unavailable: {first}"
         );
     }
     assert!(ended.is_empty(), "{what}: an end was journaled: {ended:?}");
-    assert!(
-        matches!(row, Some((false, _))),
-        "{what}: the row kept an answer, or is gone, with no end in the journal: {row:?}"
+    assert_eq!(
+        row,
+        Some((false, true)),
+        "{what}: the row kept an answer, is gone, or is no longer claimed, with no end in \
+         the journal"
     );
     request_missing(&next, &format!("{what}: the next claimer"));
     ended_once_request_missing(&setup, &run, &what).await;
@@ -6092,4 +6124,20 @@ async fn app_006_a_script_claimed_again_after_its_asking_call_was_sent_answers_u
     assert_eq!(ends.len(), 1, "{ends:?}");
     assert_eq!(ends[0]["code"], "unknown_outcome", "{ends:?}");
     assert_ne!(ends[0]["cause"], "request_missing", "{ends:?}");
+}
+
+/// Runs `statement` on run `run_id`'s journal entries, which are
+/// append-only, with the store's update trigger dropped for it: the
+/// trigger is created again right after, as the store creates it.
+async fn update_entries(dir: &Path, statement: &'static str, run_id: &str) -> u64 {
+    edit_store(dir, "DROP TRIGGER journal_entries_no_update", &[]).await;
+    let changed = edit_store(dir, statement, &[run_id]).await;
+    edit_store(
+        dir,
+        "CREATE TRIGGER journal_entries_no_update BEFORE UPDATE ON journal_entries \
+         BEGIN SELECT RAISE(ABORT, 'journal entries are append-only'); END",
+        &[],
+    )
+    .await;
+    changed
 }
