@@ -10,7 +10,11 @@ Copied from runs of `crates/callgate-cli/tests/it/approval_flows.rs` on
   (`app_005_a_call_nobody_answers_expires_at_the_timeout`);
 - `unavailable.json`: no channel could ask (`channels = []`,
   `app_005_without_a_channel_an_ask_is_approval_unavailable_at_once`).
+- `pending.json`: the same denied run, shown while its ask was still open
+  (state `awaiting_call_approval`): the last decision is the `ask`, with no
+  code, no result and no approval record yet.
 
 None of the calls was sent: each has `result: null`, and its last decision
-is `deny` (denied, expired) or the `ask` itself (unavailable). The bench's
+is `deny` (denied, expired) or the `ask` itself (unavailable, with its
+code; pending, with none). The bench's
 timing tests read them as `callgate_time` reads a run's documents.

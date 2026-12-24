@@ -223,3 +223,19 @@ def test_ben_001_timing_an_ask_a_person_denied_expired_or_none_could_answer_adds
     documents = [_document([_call(1, 1300, 300)]), document]
     tool_ms = 300 + waited + 100
     assert callgate_time(tool_ms, "C3", documents) == (100, waited)
+
+
+def test_ben_001_timing_an_ask_still_open_when_the_attempt_ends_gives_null() -> None:
+    # The ruling on #473 (8037158113, point 1): its last decision is the
+    # `ask`, with no code, no result and no approval record; the time it
+    # was held is inside tool_ms and nothing gives its length. A real run
+    # shown while its ask was open (fixtures/runs-show/pending.json).
+    from callgate_bench.runner import callgate_time
+
+    document = _real("pending")
+    (asked,) = document["calls"]
+    assert asked["decision"]["verdict"] == "ask" and asked["decision"]["code"] is None, asked
+    assert asked["result"] is None and not document.get("approvals"), document
+    documents = [_document([_call(1, 1300, 300)]), document]
+    for condition in ("C2", "C3"):
+        assert callgate_time(5000, condition, documents) == (None, None), condition
