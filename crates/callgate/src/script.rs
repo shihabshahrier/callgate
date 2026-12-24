@@ -969,7 +969,7 @@ impl Scripts {
         }
         calls.reset_denials(run_id).await;
         calls.planned(run_id, claim, approval_id);
-        calls.make_plan_grants(run_id, approval_id).await;
+        calls.make_plan_grants(run_id, claim, approval_id).await;
         calls
             .journal()
             .run_state(run_id, RunStateKind::Running)
@@ -1095,7 +1095,9 @@ impl Scripts {
                     PlanAnswer::Approved { approval_id } => {
                         calls.reset_denials(run_id).await;
                         calls.planned(run_id, stored.claim(), &approval_id);
-                        calls.make_plan_grants(run_id, &approval_id).await;
+                        calls
+                            .make_plan_grants(run_id, stored.claim(), &approval_id)
+                            .await;
                         approved = Some(approval_id);
                     }
                     // A retry or a resume claimed the plan, or the stored
@@ -1828,7 +1830,7 @@ impl Scripts {
         calls.planned(run_id, claim, &approval_id);
         // The grants its approval carries, as for a plan answered live
         // (APP-004): made by the run that takes the plan up.
-        calls.make_plan_grants(run_id, &approval_id).await;
+        calls.make_plan_grants(run_id, claim, &approval_id).await;
         // Where a test stops a claimer once it made them (F1 of the review
         // of #289 at `ad454994`).
         hold_if_asked("plan_grants_made").await;

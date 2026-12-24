@@ -83,6 +83,16 @@ const MAX_COUNTED_TOOLS: usize = 4096;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ClaimToken(u64);
 
+/// What a grant is made for ([`Calls::make_grants`]).
+#[derive(Debug, Clone, Copy)]
+enum Making {
+    /// A call's answer, by the call that asked.
+    Call,
+    /// An approved plan, taken up under this claim: made only while it is
+    /// the claim that holds the run here.
+    Claim(Option<ClaimToken>),
+}
+
 pub(crate) struct Calls {
     dispatcher: Arc<Dispatcher>,
     gate: Gate,
@@ -753,10 +763,28 @@ impl Calls {
     /// site calls, with its definition as pinned now, so a grant is made
     /// only while that tool is as the plan's analysis saw it (R2 of the
     /// re-check of #289). A tool its server no longer offers gets none.
-    pub(crate) async fn make_plan_grants(&self, run_id: &str, approval_id: &str) {
+    ///
+    /// Only under `claim` while it is the claim that holds the run here, as
+    /// for [`planned`](Self::planned) (the architect's answer on the merge
+    /// of main into #396 at `31029d06`): a stale claimer ends nothing and
+    /// journals nothing, and makes no grant either. Its grants' ids are the
+    /// holder's, but their rows need not be as the holder left them: the
+    /// run may have ended under the newer claim, which removed its run
+    /// grants, or a person may have revoked one. So the claim is checked
+    /// before anything is read, and again before each grant's record and
+    /// before its row.
+    pub(crate) async fn make_plan_grants(
+        &self,
+        run_id: &str,
+        claim: Option<ClaimToken>,
+        approval_id: &str,
+    ) {
         let Some(approver) = &self.approver else {
             return;
         };
+        if !self.holds(run_id, claim) {
+            return;
+        }
         let row = match approver.engine().approved(approval_id, self.now_ms()).await {
             Ok(Some(row)) => row,
             Ok(None) => return,
@@ -781,7 +809,7 @@ impl Calls {
             };
             let tool_hash =
                 callgate_catalog::lock::pin(&callgate_catalog::lock::definition(&found));
-            self.make_grants(run_id, approval_id, &tool, &tool_hash)
+            self.make_grants(run_id, approval_id, &tool, &tool_hash, Making::Claim(claim))
                 .await;
         }
     }
@@ -805,10 +833,27 @@ impl Calls {
     ///   conversation of its own for a conversation grant, or whose
     ///   constraints are not an object, is not made (F9): the call asked,
     ///   and its later calls ask again.
-    async fn make_grants(&self, run_id: &str, approval_id: &str, tool: &str, tool_hash: &str) {
+    /// - Made for a plan ([`Making::Claim`]), it is made only while that
+    ///   claim holds the run here: checked first, and again before its
+    ///   record and before its row.
+    async fn make_grants(
+        &self,
+        run_id: &str,
+        approval_id: &str,
+        tool: &str,
+        tool_hash: &str,
+        making: Making,
+    ) {
         let Some(approver) = &self.approver else {
             return;
         };
+        let still = || match making {
+            Making::Call => true,
+            Making::Claim(claim) => self.holds(run_id, claim),
+        };
+        if !still() {
+            return;
+        }
         let now = self.now_ms();
         // Only from a request approved and sealed as it was answered.
         let row = match approver.engine().approved(approval_id, now).await {
@@ -954,7 +999,11 @@ impl Calls {
             // The record first, stored, then the row (R8 of the re-check of
             // #289): a crash between the two leaves a record with no grant,
             // never a grant with no record. Two processes that see one
-            // answer at once make one row, and may each record it.
+            // answer at once make one row, and may each record it. A plan's
+            // claim that no longer holds the run records nothing.
+            if !still() {
+                return;
+            }
             self.journal
                 .grant(GrantRecord {
                     run_id: run_id.to_owned(),
@@ -972,6 +1021,11 @@ impl Calls {
             if let Err(error) = self.journal.flush().await {
                 tracing::warn!(run_id = %run_id, error = %error, "a grant could not be recorded, so it is not made; later calls ask");
                 continue;
+            }
+            // Replaced while its record was written: no row, as a crash
+            // between the two would leave it.
+            if !still() {
+                return;
             }
             if let Err(error) = self.grants.insert_grant(&grant).await {
                 tracing::warn!(run_id = %run_id, error = %error, "a grant could not be kept; later calls ask");
@@ -2951,6 +3005,7 @@ impl Calls {
                                 approval.approval_id(),
                                 &namespaced,
                                 &tool_hash,
+                                Making::Call,
                             )
                             .await;
                         }
@@ -2979,6 +3034,7 @@ impl Calls {
                                 approval.approval_id(),
                                 &namespaced,
                                 &tool_hash,
+                                Making::Call,
                             )
                             .await;
                         }
@@ -6999,6 +7055,251 @@ mod tests {
             .finish_script("run_r3", claim, RunEnd::Done, &answer, None, None, None)
             .await;
         assert_eq!(live().await, 0, "finished, the run's grant stayed");
+    }
+
+    /// A `Calls` with server `svc` offering `refund` (a mock on loopback,
+    /// pinned in a lock), an approver, and run `run_id`'s plan approved
+    /// with a `run` grant for its one site: the calls, the plan's request
+    /// id, its grant's id, and what must outlive the test (the answer on
+    /// the merge of main into #396 at `31029d06`).
+    async fn approved_plan_grant(
+        run_id: &str,
+    ) -> (
+        Calls,
+        String,
+        String,
+        (
+            callgate_testkit::MockServer,
+            Box<dyn std::any::Any>,
+            tempfile::TempDir,
+        ),
+    ) {
+        use base64::Engine as _;
+        use callgate_journal::JournalConfig;
+        use callgate_testkit::{MockServer, MockTool, Response};
+
+        let mock = MockServer::builder("svc")
+            .tool(
+                MockTool::new("refund")
+                    .input_schema(
+                        json!({"type": "object", "properties": {"n": {"type": "integer"}}}),
+                    )
+                    .respond(Response::text("refunded")),
+            )
+            .build();
+        let http = mock.serve_http().await.expect("svc on loopback");
+        let url = http.url().to_owned();
+        let dir = tempfile::tempdir().expect("a directory");
+        let config = format!("version = 1\n\n[server.svc]\nurl = {url:?}\n");
+        callgate_testkit::home::write_lock(
+            &dir.path().join("callgate.toml"),
+            &config,
+            &[("svc", &mock)],
+        );
+        let store = Arc::new(MemoryStore::new());
+        let journal = Arc::new(Journal::new(store.clone(), JournalConfig::default()));
+        let policy = callgate_policy::Policy::new(Vec::new()).expect("policy");
+        let gate = Gate::new(policy, journal.clone());
+        let dispatcher = Arc::new(
+            Dispatcher::new(vec![callgate_mcp::ServerConfig::http("svc", url)])
+                .expect("dispatcher"),
+        );
+        let ring = crate::approvals::parse_key_ring(
+            &base64::engine::general_purpose::STANDARD.encode([7u8; 32]),
+        )
+        .expect("a ring");
+        let engine = crate::approvals::Approvals::new(
+            Arc::new(ring),
+            store.clone(),
+            journal.clone(),
+            Duration::from_secs(60),
+        );
+        let calls = Calls::new(
+            dispatcher,
+            gate,
+            journal.clone(),
+            vec!["svc".to_owned()],
+            RunIds::new(Arc::new(crate::clock::SystemClock)).expect("run ids"),
+            Arc::new(LoadedSecrets::default()),
+            Arc::new(
+                Pins::load(
+                    dir.path().join(callgate_testkit::home::LOCK_FILE),
+                    1024,
+                    Arc::new(callgate_journal::PendingTools::memory()),
+                )
+                .expect("the lock"),
+            ),
+            Arc::new(callgate_schema::InProcess::new()),
+        )
+        .conversations(store.clone(), Duration::from_secs(3600), None)
+        .with_approver(Arc::new(Approver::new(Arc::new(engine), journal)));
+        // The site, under the policy and the tool's definition as pinned
+        // now, so a grant of it can be made.
+        let Ok(Lookup::Offered(found, _)) = calls.lookup("svc", "refund").await else {
+            panic!("svc offers refund");
+        };
+        let tool_hash = callgate_catalog::lock::pin(&callgate_catalog::lock::definition(&found));
+        let item = crate::approvals::PlanItem {
+            asked: crate::approvals::Asked {
+                tool: "svc.refund".to_owned(),
+                arguments: json!({"n": 1}),
+                labels: Vec::new(),
+                verdict: "ask".to_owned(),
+                rules: vec!["refunds".to_owned()],
+                asking: vec!["refunds".to_owned()],
+                scopes: vec!["run".to_owned()],
+                policy_hash: calls.gate.policy_hash().to_string(),
+                tool_hash,
+                rule: Some("refunds".to_owned()),
+                reason: Some("Refunds need a person.".to_owned()),
+                why: Vec::new(),
+                sequence: None,
+            },
+            site: callgate_gate::approvals::PlanSite {
+                line: 1,
+                column: 1,
+                context: "once".to_owned(),
+                verdict: "ask".to_owned(),
+                depends: false,
+                bound: true,
+                dynamic: Vec::new(),
+            },
+            literal: true,
+            dynamic: Vec::new(),
+        };
+        let summary = callgate_gate::approvals::PlanSummary {
+            sites_total: 1,
+            sites_shown: 1,
+            unresolved: 0,
+        };
+        let engine = calls.approver().expect("an approver").engine();
+        let now = calls.now_ms();
+        let pending = engine
+            .request_plan(run_id, vec![item], summary, "print(svc.refund(n=1))\n", now)
+            .await
+            .expect("requested");
+        let run_grant = crate::approvals::AnswerGrant {
+            item: 1,
+            scope: crate::approvals::AnswerScope::Run,
+            constraints: serde_json::Map::new(),
+            expires: None,
+        };
+        engine
+            .answer_with_grants(
+                &pending.approval_id,
+                crate::approvals::Answer::Approve,
+                &[run_grant],
+                "local",
+                "terminal",
+                now,
+            )
+            .await
+            .expect("answered");
+        let approval_id = pending.approval_id.clone();
+        let grant = grant_id(&approval_id, 1);
+        (calls, approval_id, grant, (mock, Box::new(http), dir))
+    }
+
+    /// The grants of `calls` live now, by id.
+    async fn live_grant_ids(calls: &Calls) -> Vec<String> {
+        let read = calls
+            .grants
+            .live_grants(calls.now_ms())
+            .await
+            .expect("read");
+        read.live.into_iter().map(|grant| grant.grant_id).collect()
+    }
+
+    /// The `grant` records of run `run_id` in the journal.
+    async fn grant_records(calls: &Calls, run_id: &str) -> usize {
+        calls
+            .journal()
+            .entries(run_id)
+            .await
+            .expect("entries")
+            .iter()
+            .filter(|entry| entry.kind == callgate_journal::EntryKind::Grant)
+            .count()
+    }
+
+    /// The answer on the merge of main into #396 at `31029d06`: a stale
+    /// claimer's `make_plan_grants` makes nothing, as `planned` keeps
+    /// nothing. With the run ended under the newer claim, which removed its
+    /// run grant, the stale claimer leaves no grant of the run; with the
+    /// grant revoked, it leaves the row as the revoke left it. Neither
+    /// records a second grant.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn app_004_a_stale_claimer_makes_no_plan_grant() {
+        // After the holder's run ended.
+        let run = "run_plan_ended";
+        let (calls, approval_id, grant, _kept) = approved_plan_grant(run).await;
+        let stale = Some(calls.take_claim(run));
+        let holder = Some(calls.take_claim(run));
+        calls.make_plan_grants(run, holder, &approval_id).await;
+        assert_eq!(
+            live_grant_ids(&calls).await,
+            std::slice::from_ref(&grant),
+            "the holder made none"
+        );
+        assert_eq!(grant_records(&calls, run).await, 1);
+        // Its end, under the holder's claim, ends its run grants.
+        calls.end_run_grants(run).await;
+        assert!(live_grant_ids(&calls).await.is_empty());
+        calls.make_plan_grants(run, stale, &approval_id).await;
+        assert!(
+            live_grant_ids(&calls).await.is_empty(),
+            "a stale claimer made a grant for a finished run"
+        );
+        assert!(!calls.grants.grant_known(&grant).await.expect("read"));
+        assert_eq!(
+            grant_records(&calls, run).await,
+            1,
+            "a stale claimer recorded a grant"
+        );
+
+        // After a revoke.
+        let run = "run_plan_revoked";
+        let (calls, approval_id, grant, _kept) = approved_plan_grant(run).await;
+        let stale = Some(calls.take_claim(run));
+        let holder = Some(calls.take_claim(run));
+        calls.make_plan_grants(run, holder, &approval_id).await;
+        assert_eq!(
+            live_grant_ids(&calls).await,
+            std::slice::from_ref(&grant),
+            "the holder made none"
+        );
+        let now = calls.now_ms();
+        assert!(
+            calls
+                .grants
+                .revoke_grant(&grant, "local", now, None)
+                .await
+                .expect("revoke")
+                .is_some()
+        );
+        calls.make_plan_grants(run, stale, &approval_id).await;
+        assert!(
+            live_grant_ids(&calls).await.is_empty(),
+            "the revoked grant is live again"
+        );
+        assert!(
+            calls.grants.grant_known(&grant).await.expect("read"),
+            "the revoked row went"
+        );
+        // Still revoked: no row says it is live.
+        assert!(
+            calls
+                .grants
+                .revoke_grant(&grant, "local", now + 1, None)
+                .await
+                .expect("revoke")
+                .is_none()
+        );
+        assert_eq!(
+            grant_records(&calls, run).await,
+            1,
+            "a stale claimer recorded a grant"
+        );
     }
 
     // --- the single read (ruling 7964021038 on #291) ---------------------------------------
