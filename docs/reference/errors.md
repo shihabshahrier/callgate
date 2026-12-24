@@ -371,7 +371,7 @@ executor_unavailable: callgate is stopping, so the script did not start. Nothing
 The script was refused before it ran (EXE-005): a call to a tool does not match the tool's stub, the same stub the script would have run with. Only calls to tools are checked: an unknown tool, an unknown, missing or mistyped argument, or a positional argument (tools take keyword arguments only). A bare tool name called as a function names the call to make instead. The text names the first mistake by line, counted from line 1 of the script as sent, and the parameters the tool expects; `details` holds `run_id`, `line`, `column`, `tool`, and `errors`, every mistake as `{"line", "column", "message"}` for as many as fit in 4,096 bytes, with `errors_total`. No call was made.
 
 ```text
-type_error: Line 4: repo.create_pull_request() got unexpected argument "repository"; expected owner, repo, title, head, base, body. The script's calls to tools were checked against the tools' stubs before it ran, and this one does not match, so nothing ran. Fix the call and run the script again; `get_tool` shows the tool's stub.
+type_error: Line 4: repo.create_pull_request() got unexpected argument "repository"; expected owner, repo, title, head, base, body (if the tool takes it although its schema does not say so, pass it as **{"repository": value}, which the check does not read). The script's calls to tools were checked against the tools' stubs before it ran, and this one does not match, so nothing ran. Fix the call and run the script again; `get_tool` shows the tool's stub.
 ```
 
 ### script_error

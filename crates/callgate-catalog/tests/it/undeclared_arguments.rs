@@ -11,6 +11,12 @@
 //! | `properties`, `additionalProperties` `true` or `T` | the declared parameters, then `**kwargs: Any` or `**kwargs: T` |
 //! | `properties`, `additionalProperties` absent or `false` | the declared parameters only |
 //! | cut by the bound or the visit budget | `def t(**kwargs: Any)` |
+//! | a keyword that can admit a name outside the merged `properties` (`anyOf`, `oneOf`, `patternProperties`, `propertyNames`, `if`, `then`, `else`, `dependentSchemas`, `unevaluatedProperties`) | the declared parameters, then `**kwargs: Any` |
+//!
+//! "Top level" is the merged object: the schema's own keys, and those of a
+//! local `$ref` and each `allOf` member, as the declared parameters are
+//! read (A3 of the architect's review of #251). An `additionalProperties`
+//! `true` that arrives through either takes any keyword too.
 //!
 //! `get_tool` and `search_tools` (`signature`, `full`) show the same text.
 
@@ -323,4 +329,140 @@ fn typ_001_search_and_get_tool_show_the_keywords() {
     let full = catalog.describe(&["demo.t"], Detail::Full);
     assert!(full.contains("def t(**kwargs: Any) -> Any:"), "{full}");
     assert!(full.contains(UNDECLARED), "{full}");
+}
+
+// --- A3 of the architect's review of #251: when in doubt, open ------------------------------
+
+/// A declared parameter, and one keyword at the top level that can admit a
+/// name outside `properties`: the stub takes `**kwargs: Any` after the
+/// parameter, so a call with a name only that keyword admits is not
+/// refused. One case per keyword.
+#[rstest::rstest]
+#[case::any_of("anyOf", json!([{"properties": {"b": {"type": "string"}}}]))]
+#[case::one_of("oneOf", json!([{"properties": {"b": {"type": "string"}}}, {"required": ["a"]}]))]
+#[case::pattern_properties("patternProperties", json!({"^x_": {"type": "string"}}))]
+#[case::property_names("propertyNames", json!({"maxLength": 8}))]
+#[case::if_("if", json!({"required": ["a"]}))]
+#[case::then("then", json!({"properties": {"b": {"type": "string"}}}))]
+#[case::else_("else", json!({"properties": {"b": {"type": "string"}}}))]
+#[case::dependent_schemas("dependentSchemas", json!({"a": {"properties": {"b": {"type": "string"}}}}))]
+#[case::unevaluated_properties("unevaluatedProperties", json!({"type": "string"}))]
+fn typ_001_a_keyword_that_admits_more_names_opens_the_stub(
+    #[case] keyword: &str,
+    #[case] value: Value,
+) {
+    let mut input = json!({
+        "type": "object",
+        "properties": {"a": {"type": "string"}},
+        "required": ["a"]
+    });
+    input[keyword] = value;
+    let stub = stub(input.clone());
+    assert_eq!(
+        arguments(&stub),
+        takes(&["a"], Some("Any")),
+        "{input}:\n{}",
+        stub.source
+    );
+    assert!(
+        stub.source
+            .contains("def t(*, a: str, **kwargs: Any) -> Any:"),
+        "{input}:\n{}",
+        stub.source
+    );
+}
+
+/// The same keyword inside an `allOf` member or a local `$ref` opens the
+/// stub too: the top level is the merged object.
+#[rstest::rstest]
+#[case::through_all_of(json!({
+    "type": "object",
+    "allOf": [
+        {"properties": {"a": {"type": "string"}}, "required": ["a"]},
+        {"oneOf": [{"properties": {"b": {"type": "string"}}}]}
+    ]
+}))]
+#[case::through_ref(json!({
+    "type": "object",
+    "$ref": "#/$defs/Args",
+    "$defs": {"Args": {
+        "properties": {"a": {"type": "string"}},
+        "required": ["a"],
+        "patternProperties": {"^x_": {"type": "string"}}
+    }}
+}))]
+fn typ_001_a_merged_keyword_that_admits_more_names_opens_the_stub(#[case] input: Value) {
+    let stub = stub(input.clone());
+    assert_eq!(
+        arguments(&stub),
+        takes(&["a"], Some("Any")),
+        "{input}:\n{}",
+        stub.source
+    );
+}
+
+/// `additionalProperties: true` read from the merged object: through an
+/// `allOf` member or a local `$ref`, the stub takes `**kwargs: Any`.
+#[rstest::rstest]
+#[case::through_all_of(json!({
+    "type": "object",
+    "properties": {"a": {"type": "string"}},
+    "required": ["a"],
+    "allOf": [{"additionalProperties": true}]
+}))]
+#[case::through_ref(json!({
+    "type": "object",
+    "$ref": "#/$defs/Args",
+    "$defs": {"Args": {
+        "properties": {"a": {"type": "string"}},
+        "required": ["a"],
+        "additionalProperties": true
+    }}
+}))]
+fn typ_001_additional_properties_is_read_from_the_merged_object(#[case] input: Value) {
+    let stub = stub(input.clone());
+    assert_eq!(
+        arguments(&stub),
+        takes(&["a"], Some("Any")),
+        "{input}:\n{}",
+        stub.source
+    );
+}
+
+/// What stays closed: declared parameters with no keyword that admits more
+/// names, `additionalProperties` absent or `false` wherever it is, keep
+/// the declared parameters only (row 5), so a misspelt name is still found.
+/// So does a schema whose own `additionalProperties` is `false` with no
+/// `patternProperties`, whatever else it has: no keyword can admit a name
+/// past it, and a `oneOf` that only says which declared names go together
+/// keeps finding a misspelt one.
+#[test]
+fn typ_001_a_merged_object_with_nothing_that_admits_more_names_stays_closed() {
+    for input in [
+        json!({
+            "type": "object",
+            "properties": {"a": {"type": "string"}, "c": {"type": "string"}},
+            "additionalProperties": false,
+            "oneOf": [{"required": ["a"]}, {"required": ["c"]}]
+        }),
+        json!({
+            "type": "object",
+            "allOf": [{"properties": {"a": {"type": "string"}}, "required": ["a"]}]
+        }),
+        json!({
+            "type": "object",
+            "properties": {"a": {"type": "string"}},
+            "required": ["a"],
+            "allOf": [{"additionalProperties": false}]
+        }),
+    ] {
+        let stub = stub(input.clone());
+        let found = arguments(&stub);
+        assert_eq!(found.kwargs, None, "{input}:\n{}", stub.source);
+        assert!(
+            found.named.iter().any(|name| name == "a"),
+            "{input}:\n{}",
+            stub.source
+        );
+    }
 }

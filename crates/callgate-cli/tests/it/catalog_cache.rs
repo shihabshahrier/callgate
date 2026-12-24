@@ -537,6 +537,51 @@ async fn con_005_a_script_looks_tools_up_in_the_listing_its_run_started_with() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn con_005_a_bare_name_in_call_tool_lists_no_server_again_within_its_ttl() {
+    // B1 of the architect's review of #251: `call_tool` with a bare name
+    // looks it up in each server's kept listing for its hint, and lists no
+    // server again for it, whether a server offers the name (`echo`) or
+    // none does (`nothing_here`). A model's typo is not a request to every
+    // downstream server, and CON-005's "no request until the TTL" holds.
+    let setup = Setup::new(
+        "code",
+        hinted("alpha", json!(60_000)),
+        hinted("beta", json!(60_000)),
+        "",
+    );
+    let (child, client) = setup.serve().await;
+    let found = call(&client, "search_tools", json!({"query": "echo"})).await;
+    assert_ne!(found["isError"], json!(true), "{found}");
+    let before = setup.listings();
+    let unknown = call(
+        &client,
+        "call_tool",
+        json!({"tool": "nothing_here", "arguments": {}}),
+    )
+    .await;
+    let bare = call(
+        &client,
+        "call_tool",
+        json!({"tool": "echo", "arguments": {}}),
+    )
+    .await;
+    let after = setup.listings();
+    stop(child, client).await;
+    assert_eq!(before, (1, 1), "each server is listed once to search");
+    assert_eq!(unknown["isError"], json!(true), "{unknown}");
+    assert_eq!(bare["isError"], json!(true), "{bare}");
+    let hint = bare.to_string();
+    assert!(
+        hint.contains("alpha.echo") && hint.contains("beta.echo"),
+        "the bare name's hint names both servers' tool: {hint}"
+    );
+    assert_eq!(
+        after, before,
+        "a bare name in call_tool listed a server again within its ttlMs"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn con_005_list_changed_during_a_script_relists_before_its_next_call() {
     // Q2's exception: alpha changes `echo`'s description at its first call
     // and sends `list_changed` before answering it. The run's next call to
