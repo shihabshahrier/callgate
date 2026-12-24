@@ -54,10 +54,21 @@ OPEN = {
     "base_url": "https://openrouter.example/api/v1",
     "key": OPEN_KEY,
 }
+# A billed Anthropic model's entry has cache prices (M5 of the review of #450).
 PRICES: dict[str, Any] = {
     "anthropic": {
-        "test-frontier-1": {"input_usd_per_mtok": 3.0, "output_usd_per_mtok": 15.0},
-        "test-frontier-2": {"input_usd_per_mtok": 2.0, "output_usd_per_mtok": 8.0},
+        "test-frontier-1": {
+            "input_usd_per_mtok": 3.0,
+            "output_usd_per_mtok": 15.0,
+            "cache_write_usd_per_mtok": 3.75,
+            "cache_read_usd_per_mtok": 0.3,
+        },
+        "test-frontier-2": {
+            "input_usd_per_mtok": 2.0,
+            "output_usd_per_mtok": 8.0,
+            "cache_write_usd_per_mtok": 2.5,
+            "cache_read_usd_per_mtok": 0.2,
+        },
     },
     "openai-compatible": {
         "test-open-1": {"input_usd_per_mtok": 0.2, "output_usd_per_mtok": 0.6},
