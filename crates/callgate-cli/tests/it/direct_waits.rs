@@ -5825,3 +5825,97 @@ async fn app_006_a_claimer_keeps_an_end_of_another_kind_already_in_the_chain(#[c
     assert_eq!(after, before, "{kind:?}: the chain's end changed");
     assert_eq!(setup.called("refund"), 0, "{kind:?}: the refund was sent");
 }
+
+/// Item 8 of the review of #466: `request_missing` says that none of the
+/// run's *remaining* calls is sent. A script may have made calls before it
+/// suspended, and an earlier claimer may have sent the call, so "none of
+/// its calls is sent" can be false.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_the_request_missing_answer_says_none_of_its_remaining_calls_is_sent() {
+    let setup = Setup::new("code", "0s");
+    let (child, client) = setup.serve().await;
+    let (run, id) = Stored::Script.store(&setup, &client).await;
+    stop(child, client).await;
+    let (child, client) = setup.serve().await;
+    remove_request(setup.path(), &id).await;
+    let resumed = resume_run(&client, Some("c1"), &run).await;
+    stop(child, client).await;
+    request_missing(&resumed, "the resume");
+    let reason = resumed["structuredContent"]["reason"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        reason.contains("none of its remaining calls is sent"),
+        "{resumed}"
+    );
+    assert!(!reason.contains("none of its calls is sent"), "{resumed}");
+    assert!(
+        text_of(&resumed).contains("none of its remaining calls is sent"),
+        "{resumed}"
+    );
+}
+
+/// Item 8 of the review of #466: a one-call run claimed again after its
+/// call was sent answers `unknown_outcome`, though its request's row is
+/// gone: the check of what was sent comes first for a row claimed again.
+/// Claimer A, the request approved, sends the refund and holds right after
+/// the send returns (`call_answered`) while its whole lease passes; the
+/// request's row is removed; claimer B, in the same `serve` or another,
+/// claims the run. B answers `unknown_outcome` and ends the run so,
+/// nothing sent again; not `request_missing`, which says nothing was sent.
+#[rstest::rstest]
+#[case::one_serve(false)]
+#[case::two_serves(true)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_row_claimed_again_after_its_call_was_sent_answers_unknown_outcome_though_its_request_is_gone(
+    #[case] two_serves: bool,
+) {
+    let setup = Setup::new("code", "0s");
+    let clock = setup.path().join("clock");
+    set_clock(&clock, 0);
+    let holds = setup.path().join("holds");
+    std::fs::create_dir(&holds).expect("the holds directory");
+    let hook = format!("hold:call_answered:{}", holds.display());
+    let env = [
+        ("CALLGATE_TEST_CLOCK", clock.to_str().expect("a UTF-8 path")),
+        ("CALLGATE_TEST_STORE", hook.as_str()),
+    ];
+    let (child, client) = setup.serve_with(&env).await;
+    let other = if two_serves {
+        Some(setup.serve_with(&env[..1]).await)
+    } else {
+        None
+    };
+    let (run, id) = waiting(&refund(&client, Some("c1"), "o-1").await);
+    setup.approve(&id).await;
+    let ended = {
+        let a = resume_run(&client, Some("c1"), &run);
+        tokio::pin!(a);
+        until_held(&mut a, &holds, "call_answered").await;
+        // A's whole lease passes: its 60 s to send, the server's 60 s and
+        // the 30 s grace.
+        set_clock(&clock, 151);
+        remove_request(setup.path(), &id).await;
+        let b = other.as_ref().map_or(&client, |(_, client)| client);
+        let ended = resume_run(b, Some("c1"), &run).await;
+        std::fs::write(holds.join("call_answered-release"), b"").expect("release");
+        let _ = a.await;
+        ended
+    };
+    if let Some((child, client)) = other {
+        stop(child, client).await;
+    }
+    stop(child, client).await;
+    assert_eq!(setup.called("refund"), 1, "two_serves: {two_serves}");
+    assert_eq!(
+        code_of(&ended),
+        "unknown_outcome",
+        "two_serves: {two_serves}: {ended}"
+    );
+    let ends = ends(setup.path(), &run).await;
+    assert_eq!(ends.len(), 1, "two_serves: {two_serves}: {ends:?}");
+    assert_ne!(
+        ends[0]["cause"], "request_missing",
+        "two_serves: {two_serves}: {ends:?}"
+    );
+}
