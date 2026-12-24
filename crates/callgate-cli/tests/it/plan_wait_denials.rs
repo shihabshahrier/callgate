@@ -904,16 +904,18 @@ async fn break_chain(setup: &Setup, run_id: &str) {
 // F1: the record is stored first, then counted.
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn app_008_a_claimer_killed_between_its_stored_record_and_its_count_loses_that_count() {
-    // F1 of the review of #444: a claimer counts a plan's answer only once
-    // its record is stored. The declining retry's claimer is killed where
-    // it holds once the denial's record is stored and before it counts
-    // (`plan_recorded`). The next `serve`'s `resume_run` claims the run
-    // again, finds the record in the chain and counts nothing: the one
-    // count lost is the window data.md accepts, never a doubled one. A
-    // later denial still counts.
+async fn app_008_a_claimer_killed_between_its_stored_record_and_its_count_is_counted_by_the_next() {
+    // F1, as the delta read of #444 at `4d07f52c` rules it (8032492977):
+    // whoever sets the request's `counted` mark counts, once the record
+    // is in the run's stored chain. The declining retry's claimer is
+    // killed where it holds once it found the denial's record in the
+    // chain, before it set the mark and counted (`plan_recorded`). The
+    // next `serve`'s `resume_run` (its sweep held, so the resume is the
+    // claimer) claims the run again, finds the record in the chain and
+    // the mark unset: it counts the denial, once. A later denial still
+    // counts.
     let setup = Setup::new();
-    let (child, client) = setup.serve(Some("plan_recorded")).await;
+    let (child, client) = setup.serve(Some("plan_recorded,sweep_held")).await;
     let (run, request, state) = setup.stored_plan(&client).await;
     setup.stopped_claimer(&run, None).await;
     killed_at(
@@ -926,7 +928,7 @@ async fn app_008_a_claimer_killed_between_its_stored_record_and_its_count_loses_
     .await;
     let at_kill = (setup.records(&run, &request).await, setup.denials().await);
     setup.lease_past(&run).await;
-    let (child, client) = setup.serve(None).await;
+    let (child, client) = setup.serve(Some("sweep_held")).await;
     let ended = resume_run(&client, &run).await;
     let after_end = setup.denials().await;
     blocked(&client).await;
@@ -942,8 +944,11 @@ async fn app_008_a_claimer_killed_between_its_stored_record_and_its_count_loses_
         (1, 0, 1),
         "the denial's record, and the run's end, not once"
     );
-    assert_eq!(after_end, 0, "the claimer that found the record counted it");
-    assert_eq!(setup.denials().await, 1, "the later denial did not count");
+    assert_eq!(
+        after_end, 1,
+        "the claimer that found the record and the mark unset did not count it once"
+    );
+    assert_eq!(setup.denials().await, 2, "the later denial did not count");
 }
 
 #[rstest::rstest]
