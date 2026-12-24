@@ -1033,6 +1033,15 @@ impl Calls {
         }
     }
 
+    /// Whether a claimed one-call run's call (`resume`, with a snapshot of a
+    /// call) finds `serve`'s stop begun (item 2 of the architect's read of
+    /// #396 at `e838de3c`): it is then not sent.
+    fn stop_began(&self, resume: Option<&str>, suspend: Option<&Suspend<'_>>) -> bool {
+        resume.is_some()
+            && suspend.is_some_and(|suspend| suspend.snapshot.call.is_some())
+            && self.run_tasks.closed()
+    }
+
     /// Removes run `run_id`'s run grants from the store as it ends (F7 of
     /// the review of #289): wherever its `run_finished` is written, never
     /// when it is only stored to wait for a person, so a run grant covers
@@ -2698,6 +2707,14 @@ impl Calls {
         {
             return Started::Ended(CallEnd::Unheld { lease_until_ms });
         }
+        // A claimed one-call run's call once `serve`'s stop has begun (item
+        // 2 of the architect's read of #396 at `e838de3c`): nothing is
+        // journaled for it and nothing is sent, and its claimer gives the
+        // run back (`send_claimed`). The fast path of the rule: a send the
+        // dispatcher refuses with `stopping` later is read as not sent too.
+        if self.stop_began(resume, suspend.as_ref()) {
+            return Started::Ended(CallEnd::Failed(stopping_servers(name, server)));
+        }
         // The claim the call's runner holds on what this process keeps for
         // the run (C of the architect's review of #396 at `d3c445c1`). A
         // run with no way to be stored is never claimed again, so its
@@ -2967,6 +2984,21 @@ impl Calls {
                         ..SpanEnd::default()
                     });
                     return ended(CallEnd::Unheld { lease_until_ms });
+                }
+                // And once the stop has begun, before the answer is spent
+                // (item 2 of the architect's read of #396): the `ask` is
+                // journaled, no `allow`, and nothing is sent.
+                if self.stop_began(resume, suspend.as_ref()) {
+                    span.end(SpanEnd {
+                        verdict: Some("ask"),
+                        rules: ticket.decision().rules.clone(),
+                        ..SpanEnd::default()
+                    });
+                    let server = suspend
+                        .as_ref()
+                        .and_then(|suspend| suspend.snapshot.call.as_ref())
+                        .map_or("?", |call| call.server.as_str());
+                    return ended(CallEnd::Failed(stopping_servers(name, server)));
                 }
                 let waited = match (planned, answered, &self.approver) {
                     (Some(approval), _, _) => Waited::Answered(Answered::Planned(approval)),
@@ -3350,6 +3382,7 @@ impl Calls {
                 .iter()
                 .map(|label| Taint::call(label.clone(), namespaced.clone(), None)),
         );
+        let mut cause = None;
         let (status, recorded, code, end, truncated) = match outcome {
             Ok(result) => {
                 let (status, code) = if result.is_error == Some(true) {
@@ -3376,6 +3409,12 @@ impl Calls {
             Err(error) => {
                 tracing::warn!(tool = %namespaced, error = %error, "a call failed");
                 let error = dispatch_error(name, &error);
+                // The cause callgate named for a `server_unavailable`, which
+                // its record keeps (item 2 of the architect's read of #396
+                // at `e838de3c`, answer (a)): `stopping` says nothing was
+                // written to the server (`Connection::peer` refuses before
+                // any request has a handle), so a resume sends it.
+                cause = unavailable_cause(&error);
                 (
                     CallStatus::Failed,
                     error.structured(),
@@ -3409,6 +3448,9 @@ impl Calls {
             .labels_added(labels_added);
         if let Some(code) = code {
             record = record.error_code(code.as_str());
+        }
+        if let Some(cause) = cause {
+            record = record.cause(cause);
         }
         record = record.canonical(canonical);
         let was_cut = truncated.is_some();
@@ -4746,6 +4788,27 @@ pub(crate) fn dispatch_error(name: &str, error: &DispatchError) -> ModelError {
         return message_too_large(name, error.server().unwrap_or("?"));
     }
     shown_error(name, error.code(), error.server(), error.message())
+}
+
+/// The `details.cause` of `error` when it is a `server_unavailable` with a
+/// cause callgate names ([`callgate_journal::SERVER_UNAVAILABLE_CAUSES`]),
+/// for its result record.
+fn unavailable_cause(error: &ModelError) -> Option<&'static str> {
+    if error.code() != ErrorCode::ServerUnavailable {
+        return None;
+    }
+    let cause = error.details_value()?.get("cause")?.as_str()?;
+    callgate_journal::SERVER_UNAVAILABLE_CAUSES
+        .iter()
+        .find(|known| **known == cause)
+        .copied()
+}
+
+/// Whether `error` refused a call because callgate is stopping
+/// (`server_unavailable`, cause `stopping`): nothing was written to the
+/// server.
+pub(crate) fn is_stopping(error: &ModelError) -> bool {
+    unavailable_cause(error) == Some("stopping")
 }
 
 /// A call made once `serve`'s stop has shut the dispatcher down (#383,

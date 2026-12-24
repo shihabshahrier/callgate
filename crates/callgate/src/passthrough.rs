@@ -176,13 +176,19 @@ impl Resume for Passthrough {
 
     async fn claim(&self, run_id: &str, approval_id: &str) -> Option<Replay> {
         let suspensions = Arc::clone(self.calls.suspensions()?);
+        // A run task from before the claim to the call's end, as a script's
+        // resume holds one (code.rs): `serve`'s stop waits for it. None
+        // begins once the stop has begun, and nothing is claimed then (item
+        // 2 of the architect's read of #396 at `e838de3c`).
+        let task = self.calls.run_tasks().begin(Some(run_id));
         let claimed = self
             .calls
-            .claim_call(&suspensions, run_id, approval_id)
+            .claim_call(&suspensions, run_id, approval_id, task.is_none())
             .await?;
         let direct = self.clone();
         Some(Box::new(move |from: CallContext| {
             Box::pin(async move {
+                let _task = task;
                 let answer = match claimed {
                     Ok(row) => {
                         direct

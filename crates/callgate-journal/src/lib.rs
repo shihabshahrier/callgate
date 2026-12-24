@@ -391,6 +391,19 @@ impl CallStatus {
     }
 }
 
+/// The causes callgate itself names for a `server_unavailable` (errors.md,
+/// `server_unavailable`): the only values a result record's `cause` takes,
+/// never a server's text (condition 1 of the architect's answer on item 2
+/// of #396).
+pub const SERVER_UNAVAILABLE_CAUSES: [&str; 6] = [
+    "listing_changed",
+    "listing_too_large",
+    "message_too_large",
+    "not_allowed",
+    "not_sent_in_time",
+    "stopping",
+];
+
 /// The result of a call.
 #[derive(Debug, Clone)]
 pub struct ResultRecord {
@@ -404,6 +417,9 @@ pub struct ResultRecord {
     reason: Option<String>,
     /// The model-facing code of a call that did not succeed.
     error_code: Option<String>,
+    /// Why a `server_unavailable` call was not made, from
+    /// [`SERVER_UNAVAILABLE_CAUSES`].
+    cause: Option<&'static str>,
     /// The result's canonical JSON, when the caller computed it already.
     canonical: Option<String>,
     /// How the result was cut for the client (DAT-002): `{"handle",
@@ -428,6 +444,7 @@ impl ResultRecord {
             duration_ms: None,
             reason: None,
             error_code: None,
+            cause: None,
             canonical: None,
             truncated: None,
         }
@@ -470,6 +487,20 @@ impl ResultRecord {
     /// as `tool_error` or `server_unavailable`.
     pub fn error_code(mut self, code: impl Into<String>) -> Self {
         self.error_code = Some(code.into());
+        self
+    }
+
+    /// Why a `server_unavailable` call failed, as its error's
+    /// `details.cause` names it (item 2 of the architect's read of #396 at
+    /// `e838de3c`, and its answer (a)): kept only when it is one of
+    /// [`SERVER_UNAVAILABLE_CAUSES`], and written only beside the code
+    /// `server_unavailable`. A resume reads an `allow` whose result is
+    /// `failed` with cause `stopping` as a call not sent.
+    pub fn cause(mut self, cause: &str) -> Self {
+        self.cause = SERVER_UNAVAILABLE_CAUSES
+            .iter()
+            .find(|known| **known == cause)
+            .copied();
         self
     }
 
@@ -2531,6 +2562,14 @@ impl Writer {
                     if let Some(code) = &result.error_code {
                         fields.insert("error_code".into(), json!(code));
                     }
+                    // Only callgate's own names, beside `server_unavailable`
+                    // (condition 1 of the architect's answer on item 2 of
+                    // #396): nothing from a server.
+                    if result.error_code.as_deref() == Some("server_unavailable")
+                        && let Some(cause) = result.cause
+                    {
+                        fields.insert("cause".into(), json!(cause));
+                    }
                     if let Some(truncated) = result.truncated.take() {
                         fields.insert("truncated".into(), truncated);
                     }
@@ -3737,6 +3776,65 @@ mod tests {
                 other => other.clone(),
             }
         }
+    }
+
+    /// Condition 1 of the architect's answer (a) on item 2 of #396: a
+    /// `server_unavailable` result keeps its `cause` when it is one callgate
+    /// names, and only then. A server's text, a cause beside another code,
+    /// and no cause give no `cause`; the chain holds with the field
+    /// (condition 6).
+    #[tokio::test]
+    async fn app_002_i2_a_server_unavailable_result_keeps_callgates_cause_only() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = SqliteStore::open(dir.path().join("journal.db"))
+            .await
+            .expect("store");
+        let journal = Journal::new(Arc::new(store), JournalConfig::default());
+        let run = "run_CAUSE1";
+        journal
+            .run_started(RunRecord::without_script(run).mode("direct"))
+            .await;
+        let results = [
+            (1, "server_unavailable", Some("stopping")),
+            (2, "server_unavailable", Some("not_sent_in_time")),
+            (3, "server_unavailable", Some("the server said: stopping")),
+            (4, "timeout", Some("stopping")),
+            (5, "server_unavailable", None),
+        ];
+        for (seq, code, cause) in results {
+            journal
+                .call(CallRecord::new(run, seq, "svc.refund", json!({"n": seq})))
+                .await;
+            let mut record =
+                ResultRecord::new(run, seq, CallStatus::Failed, json!({})).error_code(code);
+            if let Some(cause) = cause {
+                record = record.cause(cause);
+            }
+            journal.result(record).await;
+        }
+        journal.flush().await.expect("flush");
+        let entries = journal.entries(run).await.expect("entries");
+        verify_chain(&entries).expect("the chain holds");
+        let causes: Vec<(u64, Option<&str>)> = entries
+            .iter()
+            .filter(|entry| entry.kind == EntryKind::Result)
+            .map(|entry| {
+                (
+                    entry.data["sequence"].as_u64().expect("a sequence"),
+                    entry.data.get("cause").and_then(Value::as_str),
+                )
+            })
+            .collect();
+        assert_eq!(
+            causes,
+            [
+                (1, Some("stopping")),
+                (2, Some("not_sent_in_time")),
+                (3, None),
+                (4, None),
+                (5, None),
+            ]
+        );
     }
 
     /// JRN-002: what `callgate runs show` needs is recorded: the script

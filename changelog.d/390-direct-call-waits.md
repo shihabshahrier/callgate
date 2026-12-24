@@ -36,6 +36,16 @@
 - `doctor`'s warning of stored runs nothing can continue counts, in passthrough with a channel,
   only script runs, and says "suspended script runs": a stored one-call run continues when
   the same call is made again.
+- A resumed one-call run that `serve`'s stop catches before its call is sent ends nothing: the
+  same call or a passthrough `requestState` retry that comes once the stop began claims nothing,
+  and a claimer whose call was not sent because callgate is stopping gives the run back with its
+  request still approved. Both answer `server_unavailable`, cause `stopping`, and the next
+  `serve` sends the call once. A passthrough retry's resume is a run task, which the stop waits
+  for, as a script's resume is.
+- A `server_unavailable` call's `result` record keeps its `cause` when callgate names it
+  (`listing_changed`, `listing_too_large`, `message_too_large`, `not_allowed`,
+  `not_sent_in_time`, `stopping`). An `allow` whose result has cause `stopping` reads as not
+  sent: nothing was written to the server.
 - `callgate runs list` and `runs show` read a stored run's status from its row, as `doctor`
   counts it. A run given back by its claimer, which waits for the next resume, is `waiting`
   (its state in `runs show` is `suspended`), not `running` and later `interrupted`. A claimed

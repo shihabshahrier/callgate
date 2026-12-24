@@ -185,6 +185,13 @@ impl RunTasks {
         self.state().closed = true;
     }
 
+    /// Whether the stop has begun ([`close`](Self::close)): a one-call
+    /// claimer that finds it so sends nothing and gives its run back (item 2
+    /// of the architect's read of #396 at `e838de3c`).
+    pub(crate) fn closed(&self) -> bool {
+        self.state().closed
+    }
+
     /// Waits until every task has ended, or until `deadline`. Past it, one
     /// warning names the runs left (up to [`NAMED_LEFT`] run ids, and how
     /// many more): each is left as a kill would leave it, a stored one free

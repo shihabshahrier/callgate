@@ -1566,6 +1566,50 @@ mod tests {
         assert_eq!(authorization, &format!("Bearer {TOKEN}"));
     }
 
+    /// Condition 3 of the architect's answer (a) on item 2 of #396: a
+    /// refusal with `stopping` writes nothing to the server. Its one site is
+    /// `Connection::peer` (`DispatchError::stopping`), before the request
+    /// has a handle to the server; the slot's own refusal at shutdown is
+    /// another error. An HTTP server that stays up past the dispatcher's
+    /// shutdown hears no request at all once the call is refused, and the
+    /// tool was called once, before the shutdown.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn app_002_i2_a_stopping_refusal_writes_nothing_to_the_server() {
+        use callgate_testkit::{MockServer, MockTool, Response};
+
+        let server = MockServer::builder("shop")
+            .tool(
+                MockTool::new("refund")
+                    .input_schema(json!({"type": "object"}))
+                    .respond(Response::text("refunded")),
+            )
+            .build();
+        let http = server.serve_http().await.expect("serve");
+        let dispatcher =
+            Dispatcher::new(vec![ServerConfig::http("shop", http.url())]).expect("valid");
+        let call = Call::new("shop.refund", json!({"order": "o-1"}));
+        let permit = allowed(&call).await;
+        dispatcher
+            .call(permit, call.clone())
+            .await
+            .expect("answered before the shutdown");
+        assert_eq!(server.recorder().calls_to("refund").len(), 1);
+        dispatcher.shutdown().await;
+        let heard = server.recorder().requests().len();
+        let permit = allowed(&call).await;
+        let error = dispatcher
+            .call(permit, call)
+            .await
+            .expect_err("answered after the shutdown");
+        assert_eq!(error.code(), "stopping", "{error}");
+        assert_eq!(
+            server.recorder().requests().len(),
+            heard,
+            "a request reached the server once the call was refused with `stopping`"
+        );
+        assert_eq!(server.recorder().calls_to("refund").len(), 1);
+    }
+
     /// What the sink got, in order.
     #[derive(Default)]
     struct Recorded(std::sync::Mutex<Vec<crate::Update>>);
