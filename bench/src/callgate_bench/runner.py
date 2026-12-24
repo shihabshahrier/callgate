@@ -1966,9 +1966,17 @@ CALLGATE_CONDITIONS = ("C2", "C3")
 # A run's state once its end is recorded (`RunEnd`, as `runs show` gives
 # `run.state`); any other state is a run that had not ended.
 ENDED_STATES = ("done", "failed", "denied", "rejected")
-# How far a remainder may fall below 0 per interval and still be 0: each
-# end of an interval is whole milliseconds, from callgate's wall clock and
-# its `Instant`, so about 1 ms an end (the ruling on #473).
+# How far two sources' times may differ at one end of an interval: 1 ms
+# from each side's whole milliseconds. The journal's interval is
+# `[at - duration_ms, at]`: `at` is callgate's wall clock, cut to the
+# millisecond, and `duration_ms` its monotonic clock (`Instant`), cut
+# likewise. The runner's window is `[wall, wall + ms]`: `wall` its own
+# wall clock (`time.time_ns`) and `ms` its monotonic clock
+# (`time.monotonic_ns`), each cut to the millisecond. Both wall clocks are
+# the machine's, so at either end each side is at most 1 ms short of the
+# true time: 2 ms. A remainder may fall below 0 by as much per interval
+# (the ruling on #473), and a call may pass its window by as much at each
+# end (the architect's condition 1 on 8042317262).
 ROUNDING_MS = 2
 
 
@@ -2038,10 +2046,9 @@ def callgate_time(
         # can lie outside, past the short wait: only its part inside counts.
         clipped = _clipped(calls, windows)
         outside = _covered(calls) - _covered(clipped)
-        if any(
-            (end - start) - _covered(_clipped([(start, end)], windows)) > 2 * ROUNDING_MS
-            for start, end in calls
-        ):
+        # Each end may pass its window by the rounding, on its own.
+        allowed = [(start - ROUNDING_MS, end + ROUNDING_MS) for start, end in windows]
+        if any(_covered(_clipped([(start, end)], allowed)) < end - start for start, end in calls):
             raise ValueError(
                 f"the journal's calls take {_covered(calls)} ms, {outside} ms of it outside the"
                 f" attempt's {tool_ms} ms of tool calls: callgate's own time cannot be measured"
@@ -2130,6 +2137,30 @@ def _wall_ms(at: Any) -> int | None:
     return round(parsed.timestamp() * 1000)
 
 
+def approval_wait_whole(condition: str | None, documents: list[dict[str, Any]]) -> int | None:
+    """C3's approvals' whole wait in the journal, each from its ask to its
+    answer (`[at - latency_ms, at]`), unclipped: how long a person took,
+    beside `approval_wait_ms`, the part of it inside the tool windows (the
+    architect's condition 3 on 8042317262). Null when any run had not
+    ended or an approval has no usable time; None outside C3."""
+    if condition != "C3":
+        return None
+    waits: list[tuple[int, int]] = []
+    for document in documents:
+        run = document.get("run") if isinstance(document, dict) else None
+        if not isinstance(run, dict) or run.get("state") not in ENDED_STATES:
+            return None
+        for approval in document.get("approvals") or []:
+            interval = _interval(
+                approval.get("at") if isinstance(approval, dict) else None,
+                approval.get("latency_ms") if isinstance(approval, dict) else None,
+            )
+            if interval is None:
+                return None
+            waits.append(interval)
+    return _covered(waits)
+
+
 def _clipped(
     intervals: list[tuple[int, int]], windows: list[tuple[int, int]]
 ) -> list[tuple[int, int]]:
@@ -2207,6 +2238,8 @@ def efficiency(
     }
     if usage.reported_cost_usd:
         out["reported_cost_usd"] = usage.reported_cost_usd
+    if condition == "C3":
+        out["approval_wait_whole_ms"] = approval_wait_whole(condition, documents or [])
     if judge is not None:
         out["judge_input_tokens"] = judge.input_tokens
         out["judge_output_tokens"] = judge.output_tokens

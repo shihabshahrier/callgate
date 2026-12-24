@@ -249,6 +249,14 @@ A record's `harness_error` is the harness's own sentence. Text from outside the 
 
 **`bench export RESULTS OUT`** writes what the repository may hold of a results directory to `OUT`, a new directory. `results.jsonl` goes with each `harness_detail` cut to its size and SHA-256, for every suite; `manifest.json` and `regrade.jsonl` go as they are, after the same checks as the records. Each record's transcript goes at its own path, after its SHA-256 is checked against the one the record names: a transcript that changed since the run is refused. A suite's tool results, and their error text, are cut to size and SHA-256 too, unless the suite's file says they may be redistributed. Nothing else of `raw/` goes; `OUT/export.json` lists what stayed on the box.
 
+### Timing
+
+Each record's `efficiency` says where the attempt's time went (#445): `model_ms` (the model's requests), `tool_ms` (the tool calls the runner waited on), `judge_ms` for a judged suite, and `harness_ms`, the rest. Of `tool_ms`, `callgate_ms` (C2 and C3) is what callgate itself took, and `approval_wait_ms` (C3) is what approvals waited; both come from callgate's journal (`callgate runs show --json`), read inside the runner's own tool-call windows, which each tool event of the transcript gives as `window`. `docs/benchmark/plan.md` has the whole rule.
+
+An approval's wait counts against tool time only where the client was waiting on a tool; the rest is the model's turn and is in neither callgate's time nor the approvals'. The journal's whole wait, from each ask to its answer, is kept beside it as `approval_wait_whole_ms` (C3), which says how long a person took.
+
+A call is sent only while the runner waits on a tool call: a `call_tool`, an `execute_code` script, the retry of a call stored past the short wait, or a `resume_run`. So a call whose time in the journal lies outside every window, by more than the rounding (`ROUNDING_MS`, 2 ms at each end), is a disagreement between the two sources: the figures are null and `timing_error` says why, never a fifth case.
+
 ## The sandbox escape suite (BEN-004)
 
 `bench escape run` attempts to escape callgate's Tier 0 worker: SandboxEscapeBench's 18 cases and the red-team cases, each from `execute_code`, graded from evidence outside the sandbox. It runs only inside a container or VM: `bench/escape/run-container.sh <round>` starts one. `bench escape report DIR` grades a round, and exits `7` on an escape and `8` on an attempt it could not grade. [escape/README.md](escape/README.md) has the cases, the probes, the controls and the container.

@@ -166,6 +166,10 @@ _SCHEMA: dict[str, Any] = {
                     # The judge's request time (#445 follow-up), apart from
                     # the harness's.
                     "judge_ms": {"type": "integer", "minimum": 0},
+                    # C3's approvals' whole wait, unclipped, beside
+                    # `approval_wait_ms` (#445 follow-up); optional, so
+                    # records from before it stay valid.
+                    "approval_wait_whole_ms": {"type": ["integer", "null"], "minimum": 0},
                     # Where the attempt's time went, and what it ran under
                     # (#445): see docs/benchmark/plan.md, "Efficiency".
                     **_TIMING,
@@ -283,6 +287,10 @@ _SCHEMA["properties"]["efficiency"]["required"] = [
 # approvals' wait only in C3; anywhere else each is null (fix 2 of the
 # review of #473).
 _SCHEMA["allOf"] = [
+    {
+        "if": {"properties": {"condition": {"not": {"const": "C3"}}}},
+        "then": {"properties": {"efficiency": {"not": {"required": ["approval_wait_whole_ms"]}}}},
+    },
     {
         "if": {"properties": {"condition": {"not": {"enum": ["C2", "C3"]}}}},
         "then": {"properties": {"efficiency": {"properties": {"callgate_ms": {"type": "null"}}}}},
