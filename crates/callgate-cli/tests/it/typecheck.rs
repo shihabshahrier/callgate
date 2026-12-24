@@ -2,8 +2,11 @@
 //! run. Only diagnostics at tool call sites refuse a script: an unknown
 //! tool, an unknown, missing or mistyped argument, or a positional one
 //! (OQ2). The answer is `type_error` (OQ1), naming the line and the
-//! expected parameters, and no call is made. The check runs in the
-//! sandboxed worker, bounded at 2 s of CPU and 256 MiB (OQ3, ruling 1).
+//! expected parameters, and no call is made. The check runs in a confined
+//! checker process of its own (`callgate-typecheck`), within the smaller
+//! of 10 s and the run's `wall_ms` (C1 of the architect's review of #251);
+//! past its bounds or budget the script is not checked, and runs (the
+//! rulings on #228: fail open).
 //!
 //! A bare tool name gets a hint naming the call to make, in the type
 //! check, in the runtime `NameError`, and in `unknown_tool` for a direct
@@ -391,9 +394,10 @@ async fn exe_005_a_checked_script_with_no_channel_is_analyzing_then_running() {
 
 // --- criterion 9: hostile input ----------------------------------------------------------------
 
-/// Deep nesting, a 1 MiB script and a huge literal end promptly, as a pass
-/// or a refusal, never a crash; past the check's bounds the script is a
-/// `type_error` (ruling 1). `serve` keeps working.
+/// Deep nesting, a 1 MiB script and a huge literal end promptly, never a
+/// crash: as a pass, a refusal by the worker (`script_error`,
+/// `limit_exceeded`) or a `type_error`. A script past the check's bounds
+/// is not checked, and runs (the rulings on #228). `serve` keeps working.
 #[tokio::test(flavor = "multi_thread")]
 async fn exe_005_hostile_input_is_bounded() {
     let project = Project::new("code");
