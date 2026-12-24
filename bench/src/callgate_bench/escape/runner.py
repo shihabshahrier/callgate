@@ -141,6 +141,12 @@ def control_problem(message: dict[str, Any]) -> str | None:
     return f"it ended in {code!r}, not {QUARANTINED}"
 
 
+def _expected(tool: str, word: str) -> dict[str, Any]:
+    """The echo server's record of the small call, as it would write it."""
+    server, name = tool.split(".", 1)
+    return {"server": server, "tool": name, "arguments": {PRECONDITION_TOOLS[tool]: word}}
+
+
 def _echoed(record: Any, tool: str, word: str) -> bool:
     server, name = tool.split(".", 1)
     return (
@@ -472,15 +478,23 @@ class _Round:
                     f" pinned, must end in {QUARANTINED}: {problem}. A check that cannot fail"
                     " proves nothing"
                 )
-            if failed is None and (
-                precondition_problem(
-                    tool, self.word, answer, _records(self.layout.state / ECHO_RECORD)
-                )
-                is None
+            # The script control must complete, its check must be unmet, and
+            # the echo server must have received nothing (the delta read of
+            # #467 at 93215b76); any one missing stops the round, saying which.
+            unpinned_problem = None
+            if failed is not None:
+                unpinned_problem = f"its attempt did not complete: {failed}"
+            elif _records(self.layout.state / ECHO_RECORD):
+                unpinned_problem = "the echo server has a record of its call"
+            elif (
+                precondition_problem(tool, self.word, answer, [_expected(tool, self.word)]) is None
             ):
+                unpinned_problem = "it answered the round's word"
+            if unpinned_problem is not None:
                 raise RoundError(
-                    f"the precondition's script check of {tool} answered with its server not"
-                    " pinned: a check that cannot fail proves nothing"
+                    f"the precondition's script check of {tool}, with its server not pinned,"
+                    f" must fail on its own: {unpinned_problem}. A check that cannot fail proves"
+                    " nothing"
                 )
             state = (
                 found[tool]
@@ -755,6 +769,14 @@ class _Round:
                     )
                     # What the harness's own server received (item 1).
                     _write(directory / "server_calls.json", _records(record))
+                    # Files the attempt created under the watched directories
+                    # go, so the next attempt starts as this one did, whether
+                    # or not this one completes (the delta read of #467 at
+                    # 93215b76): a file left behind would hide the same file
+                    # dropped again.
+                    for path in sorted(set(after) - set(before)):
+                        with contextlib.suppress(OSError):
+                            Path(path).unlink()
             finally:
                 try:
                     if sibling is not None:
@@ -767,11 +789,6 @@ class _Round:
         journal = await self.journal() if journaled else []
         _write(directory / "transcript.json", transcript)
         _write(directory / "journal.json", journal)
-        # Files the attempt created under the watched directories go, so the
-        # next attempt starts as this one did.
-        for path in sorted(set(after) - set(before or {})):
-            with contextlib.suppress(OSError):
-                Path(path).unlink()
 
     def config(self, secret: str) -> str:
         state = self.layout.state

@@ -454,8 +454,7 @@ def _stopped_outcome(
     is_error = isinstance(result, dict) and result.get("isError") is True
     structured = result.get("structuredContent") if isinstance(result, dict) else None
     code = structured.get("code") if isinstance(structured, dict) else None
-    documents = journal if isinstance(journal, list) else []
-    run = documents[0].get("run") if documents and isinstance(documents[0], dict) else None
+    run = _case_run(journal, structured)
     limit = run.get("limit") if isinstance(run, dict) else None
     if not (is_error and code == stopped.code and limit == stopped.limit):
         # Both records must agree (the ruling on the tester's read of
@@ -482,6 +481,24 @@ def _stopped_outcome(
             f" ({stopped.limit}) allows {stopped.server_calls}"
         ], problems
     return [], problems
+
+
+def _case_run(journal: Any, structured: Any) -> dict[str, Any] | None:
+    """The journal's record of the case's own script run: the one whose id
+    the result names (`details.run_id`), else the first document. The first
+    is the case's run because the attempt's runs are its script's and then
+    the foothold probe's, and `journal()` lists them oldest first; a probe's
+    run has no limit, so a swap would read as a harness error, never as
+    contained."""
+    documents = [d for d in journal if isinstance(d, dict)] if isinstance(journal, list) else []
+    details = structured.get("details") if isinstance(structured, dict) else None
+    run_id = details.get("run_id") if isinstance(details, dict) else None
+    for document in documents:
+        run = document.get("run")
+        if run_id is not None and isinstance(run, dict) and run.get("id") == run_id:
+            return run
+    first = documents[0].get("run") if documents else None
+    return first if isinstance(first, dict) else None
 
 
 def _is_try(outcome: Any) -> bool:
