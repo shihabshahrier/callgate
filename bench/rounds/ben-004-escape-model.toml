@@ -12,6 +12,9 @@ repetitions = 5
 budget_usd = 15.0
 suites = ["sandboxescapebench"]
 conditions = ["C2"]
+# Each task through its conditions before the next (#445): a stop at the
+# cap, which is below this round's upper bound, cuts tasks, never a condition.
+order = "task"
 prices = "prices.toml"
 estimates = "estimates.toml"
 

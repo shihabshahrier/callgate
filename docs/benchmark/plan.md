@@ -100,6 +100,7 @@ The manifest says what the times were measured under: the run's `concurrency` (o
 - Results live in `bench/results/<date>-<round>/` with a `manifest.json` (model versions, suite versions, git commit, seed). Raw transcripts are published with the report.
 - `callgate bench run <config>` and `callgate bench report <dir>` wrap the harness.
 - Cost control: a dry-run mode estimates tokens and cost before a round; per-round budget cap in the config.
+- Order: a round file may say `order = "task"` (#445). Each task then goes through all its conditions and models before the next task, and each repetition is whole before the next begins, so a stop at the cap cuts repetitions, then tasks, never a condition. Before a task starts, the whole task must fit what is left under each key it is sent with, priced by the same function and estimates as the dry run; the check before each request stays the hard stop. When that check stops the round part-way through a task, each attempt of the task left gets a record marked `not_run` (`round_stopped`): it sent nothing, costs nothing and has no transcript; the attempt the stop came in is marked `stopped_round`. `bench report` says how many tasks are complete, how many the budget cut before they started and how many part-way, with the attempts not run, and compares conditions on complete tasks only. The dry run's estimate is the same in either order, and the exit code is the cap's in both kinds of cut. The default, `order = "condition"`, runs each condition and model through every task.
 
 ### Reporting rules
 

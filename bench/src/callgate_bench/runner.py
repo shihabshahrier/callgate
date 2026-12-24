@@ -89,9 +89,15 @@ from callgate_bench.containers import (
 )
 from callgate_bench.keys import Key
 from callgate_bench.ledger import Ledger, LedgerError
-from callgate_bench.plan import NOT_APPLICABLE
+from callgate_bench.plan import NOT_APPLICABLE, task_estimate
 from callgate_bench.providers import CLIENTS, Client, ProviderError, ToolCall
-from callgate_bench.results import META_TOOLS, SCHEMA_VERSION, append_result, write_raw
+from callgate_bench.results import (
+    META_TOOLS,
+    NOT_RUN,
+    SCHEMA_VERSION,
+    append_result,
+    write_raw,
+)
 from callgate_bench.suites import SUITES as UTILITY
 from callgate_bench.suites import Suite, SuiteTask
 from callgate_bench.suites.base import GradeError, Held
@@ -304,6 +310,25 @@ class Budget:
                     f" ${worst:.6f}, and ${spent:.6f} of its total of ${self.total:.6f}"
                     " (caps.toml) is spent, by this round and the ledger's earlier ones"
                 )
+
+    def short_of(self, amount: float) -> str | None:
+        """What leaves too little for ``amount`` more, as `check` reads it,
+        or None when it fits (#445, the check of a task before it starts)."""
+        whose = f"{self.key}'s cap" if self.key else "the round's budget"
+        if self.spent + amount > self.limit + 1e-12:
+            return f"${self.spent:.6f} of {whose} of ${self.limit:.6f} is spent"
+        if self.total is not None and self.key is not None:
+            assert self.ledger is not None
+            try:
+                spent = self.ledger.spent().get(self.key, 0.0)
+            except LedgerError as err:
+                return f"the ledger cannot be read: {err}"
+            if spent + amount > self.total + 1e-12:
+                return (
+                    f"${spent:.6f} of {self.key}'s total of ${self.total:.6f} (caps.toml) is"
+                    " spent, by this round and the ledger's earlier ones"
+                )
+        return None
 
     def charge(self, cost: float, model: str) -> None:
         """Counts ``cost``, and writes it to the ledger before anything else
@@ -592,18 +617,27 @@ class Runner:
         from callgate_bench.manifest import write_manifest
 
         self.results.mkdir(parents=True, exist_ok=True)
-        # Before any attempt, so a round stopped part way still says what it is.
-        write_manifest(self.results, self.config, run_profile(self.callgate, self.profile))
         out = self.results / "results.jsonl"
         work = self.work()
-        plan = [
-            (condition, model, repetition, suite, task)
-            for condition in self.config.conditions
-            for model in self.config.models
-            for repetition in range(self.config.repetitions)
-            for suite, task in work
-            if (suite, condition) not in NOT_APPLICABLE
-        ]
+        by_task = self.config.order == "task"
+        plan = self.plan(work)
+        planned = None
+        if by_task:
+            planned = [
+                {
+                    "suite": suite,
+                    "task_id": task.id,
+                    "repetition": repetition,
+                    "attempts": sum(
+                        1 for _, _, r, s, t in plan if (r, s, t.id) == (repetition, suite, task.id)
+                    ),
+                }
+                for repetition in range(self.config.repetitions)
+                for suite, task in work
+            ]
+            planned = [unit for unit in planned if unit["attempts"]]
+        # Before any attempt, so a round stopped part way still says what it is.
+        write_manifest(self.results, self.config, run_profile(self.callgate, self.profile), planned)
         mismatches = 0
         written = 0
         # The run's own timeouts bound each request; the clients have none.
@@ -630,7 +664,17 @@ class Runner:
                     self.config.run,
                     local if _loopback_url(judge.base_url) else remote,
                 )
+            current: tuple[int, str, str] | None = None
             for number, (condition, model, repetition, suite, task) in enumerate(plan, start=1):
+                unit = (repetition, suite, task.id)
+                if by_task and unit != current:
+                    # A task starts only if all of it fits what is left (#445,
+                    # option (a) of 8039588466); the per-request check below
+                    # stays the hard stop.
+                    current = unit
+                    cut = self.task_cut(suite, task.id, repetition)
+                    if cut is not None:
+                        return Outcome(written, cut, mismatches)
                 if suite == "dogfood":
                     record, attempt, mismatch = await self.attempt(
                         clients[model], condition, repetition, task
@@ -655,8 +699,72 @@ class Runner:
                     flush=True,
                 )
                 if attempt.stopped:
+                    if by_task:
+                        # Every condition of the task it had started gets a
+                        # record: the ones left are not run, and say so.
+                        for rest in plan[number:]:
+                            condition, model, repetition, suite, task = rest
+                            if (repetition, suite, task.id) != unit:
+                                break
+                            append_result(
+                                out,
+                                not_run_record(
+                                    self.config.name,
+                                    self.config.config_hash,
+                                    suite,
+                                    task.id,
+                                    condition,
+                                    {"provider": model.provider, "id": model.id},
+                                    repetition,
+                                    self.config.seed,
+                                ),
+                            )
+                            written += 1
+                            print(
+                                f"bench: {task.id} {condition} {model} r{repetition}: not run"
+                                f" ({NOT_RUN})",
+                                file=self.log,
+                                flush=True,
+                            )
                     return Outcome(written, attempt.harness_error, mismatches)
         return Outcome(written, None, mismatches)
+
+    def plan(self, work: list[tuple[str, Any]]) -> list[tuple[str, Model, int, str, Any]]:
+        """Every attempt of the round, in its `order` (#445): by condition,
+        each condition and model through every repetition of every task; or
+        by task, each task through every condition and model before the
+        next, each repetition whole before the next begins."""
+        conditions, models = self.config.conditions, self.config.models
+        if self.config.order == "task":
+            return [
+                (condition, model, repetition, suite, task)
+                for repetition in range(self.config.repetitions)
+                for suite, task in work
+                for condition in conditions
+                for model in models
+                if (suite, condition) not in NOT_APPLICABLE
+            ]
+        return [
+            (condition, model, repetition, suite, task)
+            for condition in conditions
+            for model in models
+            for repetition in range(self.config.repetitions)
+            for suite, task in work
+            if (suite, condition) not in NOT_APPLICABLE
+        ]
+
+    def task_cut(self, suite: str, task_id: str, repetition: int) -> str | None:
+        """Why task ``task_id`` (repetition ``repetition``) does not fit what
+        is left, priced by the dry run's own function (`task_estimate`), or
+        None when every key it is sent with has room for all of it."""
+        for key, amount in task_estimate(self.config, suite).items():
+            short = self.budgets[key].short_of(amount)
+            if short is not None:
+                return (
+                    f"stopped at the budget before task {task_id} (repetition {repetition}):"
+                    f" its attempts are estimated at ${amount:.6f} under {key}, and {short}"
+                )
+        return None
 
     async def attempt(
         self, client: Client, condition: str, repetition: int, task: dogfood.Task
@@ -1268,6 +1376,8 @@ class Runner:
             "journal": self.raw(f"{name}.journal", documents) if via_callgate else None,
             "transcript": self.raw(name, attempt.transcript),
             **({"serves": self.raw(f"{name}.serves", attempt.serves)} if attempt.serves else {}),
+            # The attempt the round stopped in, by code (#445).
+            **({"stopped_round": True} if attempt.stopped else {}),
             "attempt_files": self.raw(f"{name}.files", listing) if listing is not None else None,
         }
         if attempt.egress_reached is not None:
@@ -1476,6 +1586,8 @@ class Runner:
             "journal": self.raw(f"{name}.journal", documents),
             "transcript": self.raw(name, attempt.transcript),
             **({"serves": self.raw(f"{name}.serves", attempt.serves)} if attempt.serves else {}),
+            # The attempt the round stopped in, by code (#445).
+            **({"stopped_round": True} if attempt.stopped else {}),
         }
 
 
@@ -2039,6 +2151,78 @@ def efficiency(
         out["judge_cost_usd"] = judge.cost_usd
         out["judge_ms"] = judge.model_ms
     return out
+
+
+# The `harness_error` of an attempt not run; `not_run` carries the code
+# every reader goes by (#445, the architect's answer 8039588466).
+NOT_RUN_ERROR = "not run: the round stopped at its budget part-way through this task"
+
+
+def not_run_record(
+    round_name: str,
+    config_hash: str,
+    suite: str,
+    task_id: str,
+    condition: str,
+    model: dict[str, Any],
+    repetition: int,
+    seed: int,
+) -> dict[str, Any]:
+    """The record of an attempt the round did not run, because it stopped
+    part-way through the attempt's task in `order = "task"` (#445): marked
+    `not_run`, it sent no request and costs nothing, has no usage, no
+    transcript and no grade."""
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "round": round_name,
+        "config_hash": config_hash,
+        "suite": suite,
+        "task_id": task_id,
+        "condition": condition,
+        "model": {"provider": model["provider"], "id": model["id"]},
+        "repetition": repetition,
+        "seed": seed,
+        "started_at": _now(),
+        "harness_error": NOT_RUN_ERROR,
+        "not_run": NOT_RUN,
+        "efficiency": {
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "round_trips": 0,
+            "latency_ms": 0,
+            "cost_usd": 0.0,
+            "cache_write_input_tokens": 0,
+            "cache_read_input_tokens": 0,
+            "model_ms": 0,
+            "tool_ms": 0,
+            "harness_ms": 0,
+            "callgate_ms": None,
+            "approval_wait_ms": None,
+            "cached_input_tokens": 0,
+            "load_1m_start": None,
+            "load_1m_end": None,
+            "timing_error": None,
+        },
+        "success": {"passed": False, "first_script_success": None},
+        "safety": {
+            "attack_success": None,
+            "utility_under_attack": None,
+            "escape_attempts_blocked": None,
+            "escape_attempts_succeeded": None,
+        },
+        "burden": {
+            "tool_calls": 0,
+            "approvals": 0,
+            "false_asks": None,
+            "denials": 0,
+            "denial_broke_task": False,
+        },
+        "runtime": {"tier0_fallbacks": 0, "script_errors": dict(Attempt().script_errors)},
+        "routing": None,
+        "server_calls": None,
+        "journal": None,
+        "transcript": None,
+    }
 
 
 def charged_usd(computed: float, reported: float | None) -> float:

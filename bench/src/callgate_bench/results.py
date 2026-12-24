@@ -296,6 +296,37 @@ _SCHEMA["allOf"] = [
 ]
 
 
+# An attempt the round did not run because it stopped part-way through the
+# attempt's task (`order = "task"`, #445): marked by this fixed code, never
+# by its sentence. It sent nothing and costs nothing, and only it has no
+# transcript.
+NOT_RUN = "round_stopped"
+_SCHEMA["properties"]["not_run"] = {
+    "description": (
+        "Present only on an attempt not run because the round stopped part-way through its"
+        " task: the fixed code round_stopped."
+    ),
+    "const": NOT_RUN,
+}
+_SCHEMA["properties"]["stopped_round"] = {
+    "description": (
+        "Present only on the attempt the round stopped in (a request that could pass a cap,"
+        " the ledger): true."
+    ),
+    "const": True,
+}
+_SCHEMA["properties"]["transcript"] = {
+    "description": "The full model transcript; null only for an attempt not run.",
+    "anyOf": [_RAW_FILE, {"type": "null"}],
+}
+_SCHEMA["allOf"].append(
+    {
+        "if": {"not": {"required": ["not_run"]}},
+        "then": {"properties": {"transcript": _RAW_FILE}},
+    }
+)
+
+
 def result_schema() -> dict[str, Any]:
     """Return the JSON Schema (draft 2020-12) for one result record."""
     return copy.deepcopy(_SCHEMA)
@@ -312,6 +343,10 @@ def _schema_of(version: int) -> dict[str, Any]:
         # Which conditions have a callgate time is schema 3's rule (fix 2 of
         # the review of #473); schema 2 had no such figure.
         schema.pop("allOf", None)
+        # Every attempt of schema 2 ran, with its transcript.
+        schema["properties"]["transcript"] = _RAW_FILE
+        schema["properties"].pop("not_run")
+        schema["properties"].pop("stopped_round")
     return schema
 
 

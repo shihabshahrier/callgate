@@ -60,7 +60,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from callgate_bench.results import ResultValidationError, validate_record
+from callgate_bench.results import NOT_RUN, ResultValidationError, validate_record
 from callgate_bench.runner import CUT_OFF_ERROR, _raw_name
 
 # z for a two-sided 95% interval.
@@ -231,13 +231,17 @@ def report(directories: Path | list[Path]) -> str:
     from callgate_bench.dogfood import load_tasks
 
     kinds = {task.id: task.kind for task in load_tasks()}
-    records = pooled_records(directories)
+    records, tasks = _pooled(directories)
+    # Only complete tasks are compared between conditions (#445).
+    records = [record for record in records if not record.get("_cut")]
     # Records of different configs (another policy, another C3) are never
     # pooled (decision on #142).
     by_config: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for record in records:
         by_config[record["config_hash"]].append(record)
-    out: list[str] = []
+    out: list[str] = [_tasks_line(entry) for entry in tasks]
+    if out:
+        out.append("")
     for config_hash, group in sorted(by_config.items()):
         if out:
             out.append("")
@@ -251,7 +255,22 @@ def report(directories: Path | list[Path]) -> str:
 def report_json(directories: Path | list[Path]) -> dict[str, Any]:
     """Task success, burden and efficiency per config, suite, condition and
     model, over ``directories`` pooled."""
-    return {"cells": cells(pooled_records(directories))}
+    records, tasks = _pooled(directories)
+    return {
+        "cells": cells([record for record in records if not record.get("_cut")]),
+        "tasks": tasks,
+    }
+
+
+def _tasks_line(entry: dict[str, Any]) -> str:
+    """How a round in `task` order ended, task by task (#445)."""
+    left = entry["not_run"]
+    return (
+        f"round {entry['round']} ({entry['directory']}): {entry['complete']} of"
+        f" {entry['planned']} tasks complete; {entry['cut_before']} cut by the budget before"
+        f" they started; {entry['cut_part_way']} cut part-way ({left}"
+        f" attempt{'' if left == 1 else 's'} not run)"
+    )
 
 
 # What a run's times were measured under, which runs pooled in one report
@@ -262,12 +281,22 @@ TIMED_ALIKE = ("concurrency", "callgate_profile")
 
 def pooled_records(directories: Path | list[Path]) -> list[dict[str, Any]]:
     """The records of every directory, pooled (#445), each marked when it
-    ran at a load above its run's CPU count (`_loaded`). Directories whose
-    manifests differ in ``TIMED_ALIKE`` are refused."""
+    ran at a load above its run's CPU count (`_loaded`), and when its task
+    is one a stop at the cap cut in a round in `task` order (`_cut`).
+    Directories whose manifests differ in ``TIMED_ALIKE`` are refused."""
+    return _pooled(directories)[0]
+
+
+def _pooled(
+    directories: Path | list[Path],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """`pooled_records`, and how each round in `task` order ended
+    (`_task_counts`)."""
     if isinstance(directories, Path):
         directories = [directories]
     seen: dict[str, tuple[Any, Path]] = {}
     records: list[dict[str, Any]] = []
+    tasks: list[dict[str, Any]] = []
     for directory in directories:
         manifest = _manifest(directory)
         for name in TIMED_ALIKE:
@@ -279,14 +308,77 @@ def pooled_records(directories: Path | list[Path]) -> list[dict[str, Any]]:
                 )
             seen.setdefault(name, (value, directory))
         cpus = manifest.get("cpu_count")
-        for record in regraded_records(directory):
+        own = regraded_records(directory)
+        counts, cut = _task_counts(directory, manifest, own)
+        if counts is not None:
+            tasks.append(counts)
+        for record in own:
             efficiency = record["efficiency"]
             loads = [efficiency.get("load_1m_start"), efficiency.get("load_1m_end")]
             record["_loaded"] = isinstance(cpus, int) and any(
                 isinstance(load, int | float) and load > cpus for load in loads
             )
+            record["_cut"] = (record["suite"], record["task_id"], record["repetition"]) in cut
             records.append(record)
-    return records
+    return records, tasks
+
+
+def _task_counts(
+    directory: Path, manifest: dict[str, Any], records: list[dict[str, Any]]
+) -> tuple[dict[str, Any] | None, set[tuple[str, str, int]]]:
+    """For a round in `task` order (#445): how many of the tasks its
+    manifest planned are complete, cut by the budget before they started,
+    or cut part-way, with the attempts not run; and the tasks it cut, which
+    no comparison between conditions holds. Read by code: `not_run` and
+    `stopped_round`, never a sentence. None for a round in `condition`
+    order."""
+    planned = manifest.get("planned")
+    if manifest.get("order") != "task":
+        return None, set()
+    if not isinstance(planned, list) or not all(_is_unit(unit) for unit in planned):
+        raise ReportError(
+            f"{directory / 'manifest.json'}: a round in task order lists each planned task as"
+            " {suite, task_id, repetition, attempts}"
+        )
+    by_unit: dict[tuple[str, str, int], list[dict[str, Any]]] = defaultdict(list)
+    for record in records:
+        by_unit[(record["suite"], record["task_id"], record["repetition"])].append(record)
+    complete = cut_before = cut_part_way = not_run = 0
+    cut: set[tuple[str, str, int]] = set()
+    for unit in planned:
+        key = (unit["suite"], unit["task_id"], unit["repetition"])
+        got = by_unit.get(key, [])
+        left = sum(record.get("not_run") == NOT_RUN for record in got)
+        if not got:
+            cut_before += 1
+        elif (
+            left or any(r.get("stopped_round") is True for r in got) or len(got) < unit["attempts"]
+        ):
+            cut_part_way += 1
+            not_run += left
+            cut.add(key)
+        else:
+            complete += 1
+    return {
+        "directory": str(directory),
+        "round": manifest.get("round"),
+        "planned": len(planned),
+        "complete": complete,
+        "cut_before": cut_before,
+        "cut_part_way": cut_part_way,
+        "not_run": not_run,
+    }, cut
+
+
+def _is_unit(unit: Any) -> bool:
+    return (
+        isinstance(unit, dict)
+        and isinstance(unit.get("suite"), str)
+        and isinstance(unit.get("task_id"), str)
+        and isinstance(unit.get("repetition"), int)
+        and isinstance(unit.get("attempts"), int)
+        and unit["attempts"] > 0
+    )
 
 
 def _manifest(directory: Path) -> dict[str, Any]:
