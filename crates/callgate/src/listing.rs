@@ -135,9 +135,12 @@ pub(crate) struct ScriptTools {
     /// For each function, its parameters' names in the stub and the
     /// property each is (#399); a function that renames none is left out.
     pub(crate) parameters: BTreeMap<String, Vec<(String, String)>>,
-    /// Every function (`module.function`) and its parameters' names in
-    /// the stub, in order, a quarantined tool's none: what the type
-    /// checker's answer is read against (C2 of the review of #251).
+    /// Every function (`module.function`) and its signature in the stub:
+    /// each parameter's name and annotation, in order, and its `**`
+    /// parameter's (a quarantined tool's bare `def` has `**arguments`
+    /// only). What the type checker's answer is read against (C2 of the
+    /// review of #251), and what a parameter takes, in a `type_error`
+    /// (A-2 of the delta read of it).
     pub(crate) functions: callgate_proto::typecheck::Functions,
     /// The listing the run looks its tools up in.
     pub(crate) listing: RunListing,
@@ -924,16 +927,25 @@ impl Listings {
             // nothing, and is left out, so a run with no renamed parameter
             // records what it did before #399.
             for (function, table) in module_stub.parameters {
-                functions.insert(
-                    format!("{module}.{function}"),
-                    table.iter().map(|(name, _)| name.clone()).collect(),
-                );
                 if table.iter().any(|(name, property)| name != property) {
                     parameters.insert(format!("{module}.{function}"), table);
                 }
             }
+            // Each function as its `def` reads, for the host to read the
+            // checker's answer against and to say what a parameter takes
+            // (C2 of the architect's review of #251, A-2 of the delta read).
+            for (function, signature) in module_stub.signatures {
+                functions.insert(format!("{module}.{function}"), signature);
+            }
             for function in &held_names {
-                functions.insert(format!("{module}.{function}"), Vec::new());
+                // A quarantined tool's bare `def` takes `**arguments`, of any type.
+                functions.insert(
+                    format!("{module}.{function}"),
+                    callgate_proto::typecheck::Signature {
+                        parameters: Vec::new(),
+                        keywords: Some(("arguments".to_owned(), "Any".to_owned())),
+                    },
+                );
                 stubs.push_str(&format!(
                     "\n{}\ndef {function}(**arguments) -> Any: ...\n",
                     callgate_proto::python::QUARANTINE_MARK

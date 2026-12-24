@@ -19,6 +19,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use callgate_proto::python::{KEYWORDS, MAX_IDENTIFIER_CHARS, identifier};
 use callgate_proto::text::is_invisible;
+use callgate_proto::typecheck::Signature;
 use rmcp::model::Tool;
 use serde_json::{Map, Value};
 
@@ -197,6 +198,10 @@ pub struct ModuleStub {
     /// [`Parameters`]: named by the walk that wrote the `def`, never paired
     /// by position (item 1 of the review of `ca192107` on #401).
     pub parameters: Vec<(String, Parameters)>,
+    /// For each tool, in order, its function's name in the stub and its
+    /// [`Signature`] as the `def` writes it, from the same walk: what the
+    /// host says a parameter takes (A-2 of the delta read of #251).
+    pub signatures: Vec<(String, Signature)>,
 }
 
 /// [`python_stub_with`], and each tool's [`Parameters`] from the same walk,
@@ -208,10 +213,11 @@ pub fn python_module_stub(
     notes: &[Option<Note>],
     lock: Option<&str>,
 ) -> ModuleStub {
-    let (stub, parameters) = module_stub(server, tools, notes, lock);
+    let (stub, parameters, signatures) = module_stub(server, tools, notes, lock);
     ModuleStub {
         text: stub.text,
         parameters,
+        signatures,
     }
 }
 
@@ -233,10 +239,12 @@ pub fn python_module_stub_named(
     notes: &[Option<Note>],
     lock: Option<&str>,
 ) -> Result<ModuleStub, NameError> {
-    let (stub, parameters) = module_stub_named(server, tools, names, reserved, notes, lock)?;
+    let (stub, parameters, signatures) =
+        module_stub_named(server, tools, names, reserved, notes, lock)?;
     Ok(ModuleStub {
         text: stub.text,
         parameters,
+        signatures,
     })
 }
 
@@ -259,7 +267,7 @@ pub fn python_tool_stub_named(
         &[note.cloned()],
         lock,
     )
-    .map(|(stub, _)| stub)
+    .map(|(stub, ..)| stub)
 }
 
 /// Why names given to [`python_module_stub_named`] were refused (#404):
@@ -350,7 +358,7 @@ fn module_stub(
     tools: &[Tool],
     notes: &[Option<Note>],
     lock: Option<&str>,
-) -> (ToolStub, Vec<(String, Parameters)>) {
+) -> Written {
     let mut module = Module::with_imports();
     let names = claim_all(
         tools.iter().map(|tool| tool.name.as_ref()),
@@ -369,7 +377,7 @@ fn module_stub_named(
     reserved: &[String],
     notes: &[Option<Note>],
     lock: Option<&str>,
-) -> Result<(ToolStub, Vec<(String, Parameters)>), NameError> {
+) -> Result<Written, NameError> {
     if tools.len() != names.len() {
         return Err(NameError::Count {
             tools: tools.len(),
@@ -380,6 +388,14 @@ fn module_stub_named(
     Ok(write_module(module, server, tools, names, notes, lock))
 }
 
+/// A module stub, written, with each tool's [`Parameters`] and
+/// [`Signature`], in order.
+type Written = (
+    ToolStub,
+    Vec<(String, Parameters)>,
+    Vec<(String, Signature)>,
+);
+
 /// The module of `tools`, named `names` (one each, already taken in
 /// `module`), written.
 fn write_module(
@@ -389,7 +405,7 @@ fn write_module(
     names: &[String],
     notes: &[Option<Note>],
     lock: Option<&str>,
-) -> (ToolStub, Vec<(String, Parameters)>) {
+) -> Written {
     let functions: Vec<Function> = tools
         .iter()
         .zip(names)
@@ -425,9 +441,11 @@ fn write_module(
     }
     let over_budget = functions.iter().any(|function| function.over_budget);
     let mut parameters = Vec::with_capacity(functions.len());
+    let mut signatures = Vec::with_capacity(functions.len());
     for function in functions {
         out.push_str("\n\n");
         out.push_str(&function.render());
+        signatures.push((function.name.clone(), function.signature));
         parameters.push((function.name, function.names));
     }
     (
@@ -436,6 +454,7 @@ fn write_module(
             over_budget,
         },
         parameters,
+        signatures,
     )
 }
 
@@ -632,6 +651,9 @@ struct Function {
     /// Each parameter's name in the stub and the property it is, in the
     /// stub's order (#399): [`Parameters`].
     names: Parameters,
+    /// Each parameter's name and annotation, and the `**` parameter's, as
+    /// the `def` writes them (A-2 of the delta read of #251).
+    signature: Signature,
     returns: String,
     doc: String,
     /// The `**` parameter, `<name>: <type>`, when the tool takes keywords
@@ -851,6 +873,10 @@ impl Module {
             name: name.to_owned(),
             params: Vec::new(),
             names: Vec::new(),
+            signature: Signature {
+                parameters: Vec::new(),
+                keywords: Some((KWARGS.to_owned(), Ty::Any.render())),
+            },
             returns: Ty::Any.render(),
             doc: tool_doc(server, tool, name, note, Some(TOO_LARGE)),
             // Its parameters are not known, so it takes any keyword (TYP-001,
@@ -905,6 +931,7 @@ impl Module {
         let mut taken = HashSet::new();
         let identifiers = claim_all(order.iter().map(String::as_str), &mut taken);
         let mut params = Vec::new();
+        let mut annotations = Vec::new();
         let mut param_docs = Vec::new();
         for (key, ident) in order.iter().zip(&identifiers) {
             let schema = properties.get(key).cloned().unwrap_or(Value::Bool(true));
@@ -913,15 +940,19 @@ impl Module {
                 pascal(key).unwrap_or_else(|| "Param".to_owned())
             );
             let ty = self.ty(&schema, &mut root, &hint, 1);
-            let param = if required.contains(key) {
-                format!("{ident}: {}", ty.render())
+            let (annotation, default) = if required.contains(key) {
+                (ty.render(), None)
             } else {
                 match schema.get("default").and_then(python_literal) {
-                    Some(default) => format!("{ident}: {} = {default}", ty.render()),
-                    None => format!("{ident}: {} = None", Ty::union([ty, Ty::None]).render()),
+                    Some(default) => (ty.render(), Some(default)),
+                    None => (Ty::union([ty, Ty::None]).render(), Some("None".to_owned())),
                 }
             };
-            params.push(param);
+            params.push(match &default {
+                Some(default) => format!("{ident}: {annotation} = {default}"),
+                None => format!("{ident}: {annotation}"),
+            });
+            annotations.push(annotation);
             let description = schema
                 .get("description")
                 .and_then(Value::as_str)
@@ -1050,10 +1081,15 @@ impl Module {
             }
         }
 
+        let signature = Signature {
+            parameters: identifiers.iter().cloned().zip(annotations).collect(),
+            keywords: kwargs.as_ref().map(|ty| (kwargs_name.clone(), ty.render())),
+        };
         Function {
             name: name.to_owned(),
             params,
             names: identifiers.into_iter().zip(order).collect(),
+            signature,
             returns: returns.render(),
             doc,
             kwargs: kwargs.map(|ty| format!("{kwargs_name}: {}", ty.render())),

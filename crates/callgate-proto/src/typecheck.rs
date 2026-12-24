@@ -129,9 +129,42 @@ impl CheckerMessage {
 
 /// What the host knows of a request's stubs, to read the answer against
 /// (C2 of the architect's review of #251): each function as a script names
-/// it (`module.function`), and its parameters' names in its stub, in order.
-/// A quarantined tool's function has none.
-pub type Functions = BTreeMap<String, Vec<String>>;
+/// it (`module.function`), and its [`Signature`] in its stub.
+pub type Functions = BTreeMap<String, Signature>;
+
+/// A function of a request's stubs as the host wrote it (C2 of the
+/// architect's review of #251, A-2 of the delta read of it): each
+/// parameter's name and annotation, in the stub's order, and the `**`
+/// parameter's, when the function takes keywords its schema does not
+/// declare. What a parameter takes is the host's to say, from this, never
+/// the checker's.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Signature {
+    /// `(name, annotation)`, as the `def` writes them.
+    pub parameters: Vec<(String, String)>,
+    /// The `**` parameter's name, without the `**`, and its annotation.
+    pub keywords: Option<(String, String)>,
+}
+
+impl Signature {
+    /// Whether a parameter is named `name`.
+    pub fn has(&self, name: &str) -> bool {
+        self.parameters
+            .iter()
+            .any(|(parameter, _)| parameter == name)
+    }
+
+    /// The type the stub declares for the argument `argument`: its
+    /// parameter's, or, for a keyword no parameter names, the `**`
+    /// parameter's, which takes it.
+    pub fn type_of(&self, argument: &str) -> Option<&str> {
+        self.parameters
+            .iter()
+            .find(|(name, _)| name == argument)
+            .or(self.keywords.as_ref())
+            .map(|(_, annotation)| annotation.as_str())
+    }
+}
 
 /// The package a script may reach every server's module through
 /// (`tools.repo.list_issues`), as the worker binds it.
@@ -224,7 +257,7 @@ pub fn check_answer(
             | FindingKind::ArgumentType
             | FindingKind::PositionalArgument => {
                 let tool = finding.tool.strip_prefix("tools.").unwrap_or(&finding.tool);
-                let Some(parameters) = functions.get(tool) else {
+                let Some(signature) = functions.get(tool) else {
                     return Err(refused("a tool its stubs do not hold"));
                 };
                 let mut keywords = 0;
@@ -232,7 +265,7 @@ pub fn check_answer(
                     match name.strip_prefix("**") {
                         Some(keyword) if is_identifier(keyword) => keywords += 1,
                         Some(_) => return Err(refused("a `**` parameter that is no identifier")),
-                        None if name == LONG_NAME || parameters.contains(name) => {}
+                        None if name == LONG_NAME || signature.has(name) => {}
                         None => return Err(refused("an expected name that is no parameter")),
                     }
                 }
@@ -240,9 +273,10 @@ pub fn check_answer(
                     return Err(refused("more than one `**` parameter"));
                 }
                 if finding.kind == FindingKind::MissingArgument
-                    && !finding.argument.as_ref().is_some_and(|argument| {
-                        argument == LONG_NAME || parameters.contains(argument)
-                    })
+                    && !finding
+                        .argument
+                        .as_ref()
+                        .is_some_and(|argument| argument == LONG_NAME || signature.has(argument))
                 {
                     return Err(refused("a missing argument that is no parameter"));
                 }
