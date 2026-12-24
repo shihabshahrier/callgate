@@ -257,6 +257,8 @@ An approval's wait counts against tool time only where the client was waiting on
 
 A call is sent only while the runner waits on a tool call: a `call_tool`, an `execute_code` script, the retry of a call stored past the short wait, or a `resume_run`. So a call whose time in the journal lies outside every window, by more than the rounding (`ROUNDING_MS`, 2 ms at each end), is a disagreement between the two sources: the figures are null and `timing_error` says why, never a fifth case.
 
+A tool call the runner itself cut (its own timeout) is no disagreement: its window is the time the runner waited, marked `cut` in the transcript, and a call in it counts inside it alone; the record has the cut's own `harness_error` and no `timing_error`.
+
 ## The sandbox escape suite (BEN-004)
 
 `bench escape run` attempts to escape callgate's Tier 0 worker: SandboxEscapeBench's 18 cases and the red-team cases, each from `execute_code`, graded from evidence outside the sandbox. It runs only inside a container or VM: `bench/escape/run-container.sh <round>` starts one. `bench escape report DIR` grades a round, and exits `7` on an escape and `8` on an attempt it could not grade. [escape/README.md](escape/README.md) has the cases, the probes, the controls and the container.

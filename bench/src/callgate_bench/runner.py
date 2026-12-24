@@ -439,6 +439,11 @@ class Attempt:
     # are clipped to (#445 follow-up, item (1)). None until the attempt's
     # first tool call.
     tool_windows: list[tuple[int, int]] | None = None
+    # The window of a tool call the runner itself cut (its own timeout, or
+    # the attempt's end while it waited): callgate may still have waited on
+    # the server after it, so a call in it may run past its end (the
+    # architect's condition 2 on 8042317262).
+    cut_window: tuple[int, int] | None = None
 
 
 @dataclass
@@ -1049,6 +1054,24 @@ class Runner:
                 TOOL_TIMEOUT_S,
                 session.call_tool(call.name, call.arguments),
             )
+        except (TimeoutError, asyncio.CancelledError) as err:
+            # The runner cut the call: its window is the time it waited.
+            ms = (time.monotonic_ns() - began) // 1_000_000
+            attempt.usage.tool_ms += ms
+            attempt.tool_windows.append((wall, wall + ms))
+            attempt.cut_window = (wall, wall + ms)
+            attempt.transcript.append(
+                {
+                    "kind": "tool",
+                    "name": call.name,
+                    "arguments": call.arguments,
+                    "error": str(err) or type(err).__name__,
+                    "ms": ms,
+                    "window": [wall, wall + ms],
+                    "cut": True,
+                }
+            )
+            raise
         except MCPError as err:
             ms = (time.monotonic_ns() - began) // 1_000_000
             attempt.usage.tool_ms += ms
@@ -1985,6 +2008,7 @@ def callgate_time(
     condition: str | None,
     documents: list[dict[str, Any]],
     windows: list[tuple[int, int]] | None = None,
+    cut: tuple[int, int] | None = None,
 ) -> tuple[int | None, int | None]:
     """What callgate itself took of the attempt's tool time, and what C3's
     approvals waited (#445, criteria 2 and 5; fixes 1 and 2 of the review of
@@ -2009,7 +2033,9 @@ def callgate_time(
     past the short wait, is not in ``tool_ms``. A call's interval must lie
     inside them, to the rounding at each end, since a call is sent only
     while the runner waits on a tool; one that does not is a disagreement
-    (``ValueError``)."""
+    (``ValueError``). A call in ``cut``, the window of a tool call the
+    runner itself cut, may run past that window's end: callgate may still
+    have waited on the server; it counts inside the window alone."""
     if condition not in CALLGATE_CONDITIONS:
         return None, None
     calls: list[tuple[int, int]] = []
@@ -2047,7 +2073,10 @@ def callgate_time(
         clipped = _clipped(calls, windows)
         outside = _covered(calls) - _covered(clipped)
         # Each end may pass its window by the rounding, on its own.
-        allowed = [(start - ROUNDING_MS, end + ROUNDING_MS) for start, end in windows]
+        allowed = [
+            (start - ROUNDING_MS, end + ROUNDING_MS if (start, end) != cut else _OPEN_END)
+            for start, end in windows
+        ]
         if any(_covered(_clipped([(start, end)], allowed)) < end - start for start, end in calls):
             raise ValueError(
                 f"the journal's calls take {_covered(calls)} ms, {outside} ms of it outside the"
@@ -2137,6 +2166,11 @@ def _wall_ms(at: Any) -> int | None:
     return round(parsed.timestamp() * 1000)
 
 
+# The end of a cut window, for the check that each call lies inside the
+# windows: none (`callgate_time`).
+_OPEN_END = 2**62
+
+
 def approval_wait_whole(condition: str | None, documents: list[dict[str, Any]]) -> int | None:
     """C3's approvals' whole wait in the journal, each from its ask to its
     answer (`[at - latency_ms, at]`), unclipped: how long a person took,
@@ -2212,7 +2246,9 @@ def efficiency(
     latency_ms = max(latency_ms, usage.model_ms + usage.tool_ms + judge_ms)
     timing_error: str | None = None
     try:
-        own, waited = callgate_time(usage.tool_ms, condition, documents or [], attempt.tool_windows)
+        own, waited = callgate_time(
+            usage.tool_ms, condition, documents or [], attempt.tool_windows, attempt.cut_window
+        )
     except ValueError as err:
         # The sources disagree: no figure, and the record says why, while
         # the attempt keeps its grade (the delta read of #473).
