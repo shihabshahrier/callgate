@@ -2850,7 +2850,16 @@ mod tests {
             );
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
-        let size = std::fs::metadata(&wal).expect("the -wal file").len();
+        // SQLite writes the restarted header first and cuts the file to
+        // `journal_size_limit` at the end of that commit, so a read between
+        // the two still sees the old size: the cut is waited for, at most
+        // 2 s, and the bound is asserted on the file as it is then.
+        let cut_by = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut size = std::fs::metadata(&wal).expect("the -wal file").len();
+        while size > limit && std::time::Instant::now() < cut_by {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            size = std::fs::metadata(&wal).expect("the -wal file").len();
+        }
         assert!(
             size <= limit,
             "the -wal file is {size} bytes after the restart, past journal_size_limit {limit}"
