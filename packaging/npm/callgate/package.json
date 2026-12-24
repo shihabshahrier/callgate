@@ -11,7 +11,7 @@
   "bin": {
     "callgate": "bin/callgate.js"
   },
-  "files": ["bin/callgate.js", "README.md"],
+  "files": ["bin/callgate.js", "README.md", "NOTICE", "licenses/"],
   "engines": {
     "node": ">=18"
   },
