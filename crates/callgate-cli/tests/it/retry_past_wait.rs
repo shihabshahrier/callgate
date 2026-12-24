@@ -23,6 +23,11 @@
 //!   cannot pass through the fallback, the stored run's retry.
 //!
 //! Each for a plan's wait, a single call's and a batch's.
+//!
+//! #429 (criterion 4, and the architect's ruling there): the retry's wait
+//! for the call it took the answer of is bounded by `suspending_wait`,
+//! `[journal] write_timeout` + 5 s; past it, `run_resuming`. Its stage is
+//! `past_wait`.
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -99,15 +104,20 @@ impl Setup {
     /// `svc` as [`Setup::new`] has it, with `short_wait` (a line, or none
     /// for the default) and the approval `channels` given.
     fn with(short_wait: &str, channels: &str) -> Setup {
+        Setup::with_journal(short_wait, channels, "")
+    }
+
+    /// [`Setup::with`], with `journal` (lines) in `[journal]`.
+    fn with_journal(short_wait: &str, channels: &str, journal: &str) -> Setup {
         let dir = tempfile::tempdir().expect("dir");
         let scenario = svc();
         let mock = StdioMock::new(&scenario);
         let config = format!(
-            "version = 1\n\n[expose]\nmode = \"code\"\n\n[journal]\nstore = {journal:?}\n\n\
+            "version = 1\n\n[expose]\nmode = \"code\"\n\n[journal]\n{journal}store = {store:?}\n\n\
              [secrets]\nbackend = \"env\"\n\n[approvals]\nchannels = {channels}\n\
              timeout = \"60s\"\n{short_wait}\n\
              [server.svc]\ncommand = {command:?}\nargs = {args:?}\n\n{POLICY}",
-            journal = format!("sqlite:{}", dir.path().join("journal.db").display()),
+            store = format!("sqlite:{}", dir.path().join("journal.db").display()),
             command = mock.program().display().to_string(),
             args = mock.args(),
         );
@@ -1126,4 +1136,77 @@ async fn app_005_a_call_approved_once_its_default_short_wait_gave_up_resumes_its
     assert!(done.contains("refunded"), "{done}");
     setup.exactly_once(1, 1, "the default short wait").await;
     stop(child, client).await;
+}
+
+// --- #429: the retry's wait for the call is bounded ----------------------------------------
+
+/// How long criterion 4's retry may take at most: well under the 35 s a
+/// fixed bound with the default `write_timeout` would give.
+const BOUNDED: Duration = Duration::from_secs(30);
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_002_a_retry_waits_for_a_call_past_its_wait_at_most_the_suspending_wait() {
+    // #429, criterion 4, and the architect's ruling there: a retry that
+    // took the answer of a call that gave up its wait waits for that call
+    // to end at most `suspending_wait`, `[journal] write_timeout` + 5 s
+    // (here 1 s + 5 s), read from the config in effect. A call that does
+    // not end within it (held at `past_wait`, never released while the
+    // retry waits) gets `run_resuming` for its run, with `retry_after_ms`,
+    // never `approval_pending`. For a plan's wait, a call's and a batch's.
+    // Nothing is sent twice.
+    let mut wrong = Vec::new();
+    for asks in [Asks::Plan, Asks::Call, Asks::Batch] {
+        let setup = Setup::with_journal(
+            "short_wait = \"0s\"\n",
+            "[\"mcp\"]",
+            "write_timeout = \"1s\"\n",
+        );
+        let (child, client, state, _) = at_window(&setup, "past_wait", asks).await;
+        let peer = client.peer().clone();
+        let params = retry(execute(asks.code()), &state, approve());
+        let began = std::time::Instant::now();
+        let answer = tokio::time::timeout(BOUNDED, peer.call_tool_once(params)).await;
+        let took = began.elapsed();
+        setup.release("past_wait");
+        match answer {
+            Err(_) => wrong.push(format!(
+                "{asks:?}: the retry was still held after {BOUNDED:?}: its wait for the call has no bound"
+            )),
+            Ok(answer) => match answer.expect("a tools/call answer") {
+                CallToolResponse::Complete(result) => {
+                    let details = result
+                        .structured_content
+                        .as_ref()
+                        .map(|s| s["details"].clone())
+                        .unwrap_or_default();
+                    if code(&result).as_deref() != Some("run_resuming")
+                        || !details["retry_after_ms"].is_u64()
+                        || details["run_id"].as_str().is_none()
+                    {
+                        wrong.push(format!(
+                            "{asks:?}: {:?} after {took:?}, not run_resuming with retry_after_ms: {} {details}",
+                            code(&result),
+                            texts(&result)
+                        ));
+                    } else if took < Duration::from_secs(5) {
+                        wrong.push(format!(
+                            "{asks:?}: run_resuming after {took:?}, before the 6 s bound"
+                        ));
+                    }
+                }
+                other => wrong.push(format!("{asks:?}: not a complete answer: {other:?}")),
+            },
+        }
+        stop(child, client).await;
+        let refunds = setup
+            .svc
+            .requests()
+            .into_iter()
+            .filter(|r| r.method == "tools/call" && r.tool.as_deref() == Some("refund"))
+            .count();
+        if refunds > asks.pending_first() as usize {
+            wrong.push(format!("{asks:?}: {refunds} refunds sent"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
