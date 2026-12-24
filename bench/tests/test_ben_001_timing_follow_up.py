@@ -38,3 +38,32 @@ def test_ben_001_timing_efficiency_with_documents_that_disagree() -> None:
     error = efficiency["timing_error"]
     assert isinstance(error, str) and "100" in error and "600" in error, error
     assert attempt.harness_error is None, attempt.harness_error
+
+
+def test_ben_001_timing_a_judges_time_is_its_own_not_the_harnesss() -> None:
+    # The architect's item 3 of the review of #473: `judge_ms` beside
+    # `judge_cost_usd`, so a judged suite's harness time is not mostly a
+    # model's. The four parts add up to the attempt's wall time.
+    from callgate_bench import runner
+
+    attempt = runner.Attempt()
+    attempt.usage.model_ms = 400
+    attempt.usage.tool_ms = 300
+    attempt.judge_usage = runner.Usage(
+        input_tokens=1_000, output_tokens=50, round_trips=1, cost_usd=0.01, model_ms=900
+    )
+    efficiency = runner.efficiency(attempt, 2000, "C2", [])
+    assert efficiency["judge_ms"] == 900, efficiency
+    assert efficiency["harness_ms"] == 2000 - 400 - 300 - 900, efficiency
+    parts = ("model_ms", "tool_ms", "judge_ms", "harness_ms")
+    assert sum(efficiency[k] for k in parts) == efficiency["latency_ms"], efficiency
+
+
+def test_ben_001_timing_an_attempt_with_no_judge_has_no_judge_ms() -> None:
+    from callgate_bench import runner
+
+    attempt = runner.Attempt()
+    attempt.usage.model_ms = 400
+    efficiency = runner.efficiency(attempt, 1000, "C2", [])
+    assert "judge_ms" not in efficiency, efficiency
+    assert efficiency["harness_ms"] == 600, efficiency
