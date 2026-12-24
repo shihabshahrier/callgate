@@ -1168,4 +1168,33 @@ mod tests {
         assert_eq!(idle.len(), 1, "one checker in its place");
         assert_ne!(idle[0], first, "the checker that answered so was kept");
     }
+
+    // --- D1 of the architect's review of #251 -------------------------------------------
+
+    /// A checker that fails to start says why on its stderr (a
+    /// confinement failure is all it writes there): the start's error
+    /// carries a bounded tail of it, escaped, so the log and `doctor` say
+    /// more than "it closed its output".
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn exe_005_a_failed_start_keeps_the_tail_of_the_checkers_stderr() {
+        let dir = tempfile::tempdir().expect("dir");
+        let program = fake_checker(
+            dir.path(),
+            "unconfined",
+            false,
+            "head -c 20000 /dev/zero | tr '\\0' 'x' >&2\n\
+             printf 'callgate-typecheck: Landlock is not available on this kernel\\033[2J\\n' >&2\n\
+             exit 3",
+        );
+        let checks = TypeChecks::new(program, 1);
+        let error = checks.probe().await.expect_err("it does not start");
+        assert!(
+            error.contains("callgate-typecheck: Landlock is not available on this kernel"),
+            "{error}"
+        );
+        assert!(error.contains("\\u{1b}[2J"), "escaped: {error}");
+        assert!(!error.contains('\u{1b}'), "raw: {error}");
+        assert!(error.len() < 4096, "not bounded: {} bytes", error.len());
+    }
 }
