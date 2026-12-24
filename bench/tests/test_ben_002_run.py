@@ -613,8 +613,11 @@ def test_ben_002_a_suite_server_that_cannot_start_says_what_the_runtime_said(
     that carries the container runtime's message, and the model is not
     asked."""
     record, asked = _server_that_cannot_start(tmp_path)
+    # The runtime's own text is the record's `harness_detail`, outside text
+    # kept out of `harness_error` (X1 of the review of #450).
     error = record["harness_error"] or ""
-    assert "mount path must be absolute" in error, error
+    detail = record.get("harness_detail") or ""
+    assert "mount path must be absolute" in detail, (error, detail)
     assert asked == 0, "the model was asked although no server started"
 
 
