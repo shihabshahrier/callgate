@@ -821,3 +821,218 @@ async fn typ_001_a_resume_and_a_replay_pass_a_call_refused_before_the_host() {
     let document: Value = serde_json::from_str(&replayed.stdout).expect("replay --json");
     assert_eq!(document["matched"], json!(true), "{document}");
 }
+
+// --- criterion 7: a grant carries across a direct call and a script ---------------------------
+
+/// A call of `tool` with `arguments` in conversation `conversation`, on a
+/// task of its own (it may wait for an answer).
+fn in_conversation(
+    client: &Client,
+    conversation: &str,
+    tool: &str,
+    arguments: Value,
+) -> tokio::task::JoinHandle<Value> {
+    let peer = client.peer().clone();
+    let Value::Object(arguments) = arguments else {
+        panic!("arguments must be an object")
+    };
+    let mut params = CallToolRequestParams::new(tool.to_owned()).with_arguments(arguments);
+    let mut meta = serde_json::Map::new();
+    meta.insert("io.callgate/conversation".into(), json!(conversation));
+    params.meta = Some(rmcp::model::RequestMetaObject(
+        rmcp::model::MetaObject::from(meta),
+    ));
+    tokio::spawn(async move {
+        let answer = tokio::time::timeout(LIMIT, peer.call_tool(params))
+            .await
+            .expect("an answer in time")
+            .expect("a tool result");
+        serde_json::to_value(answer).expect("json")
+    })
+}
+
+/// The next request `approvals watch --json` prints.
+async fn next_request(lines: &mut Lines<BufReader<ChildStdout>>) -> Value {
+    let line = tokio::time::timeout(LIMIT, lines.next_line())
+        .await
+        .expect("a request in time")
+        .expect("read")
+        .expect("watch printed a line");
+    serde_json::from_str(&line).expect("a JSON request")
+}
+
+/// Another request within `wait`, if one comes.
+async fn another_request(
+    lines: &mut Lines<BufReader<ChildStdout>>,
+    wait: Duration,
+) -> Option<Value> {
+    match tokio::time::timeout(wait, lines.next_line()).await {
+        Ok(Ok(Some(line))) => serde_json::from_str(&line).ok(),
+        _ => None,
+    }
+}
+
+/// Writes `answer` to `approvals watch`'s stdin.
+async fn answer_on(watch: &mut Child, answer: Value) {
+    use tokio::io::AsyncWriteExt as _;
+    watch
+        .stdin
+        .as_mut()
+        .expect("watch's stdin")
+        .write_all(format!("{answer}\n").as_bytes())
+        .await
+        .expect("answer");
+}
+
+/// The arguments `svc.send` received, in order.
+fn sent(setup: &Setup) -> Vec<Value> {
+    setup
+        .received()
+        .into_iter()
+        .filter(|(tool, _)| tool == "send")
+        .map(|(_, arguments)| arguments)
+        .collect()
+}
+
+/// Criterion 7 of #399 (owed in #289's PR): a conversation grant made on a
+/// direct call with a constraint on `from` covers a script's `from_=` call
+/// with that value in the conversation. The script's plan still lists the
+/// site (a plan preview does not consult grants); once the plan is
+/// approved, the grant answers the call at runtime, as #289 rules for a
+/// site a live grant covers, and the call reaches the server as `from`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn typ_001_a_grant_on_a_direct_call_covers_a_scripts_renamed_argument() {
+    let setup = Setup::previewing();
+    let (child, client) = setup.serve().await;
+    let (mut watch, mut lines) = setup.watch();
+    let direct = in_conversation(
+        &client,
+        "chat-c7",
+        "call_tool",
+        json!({"tool": "svc.send", "arguments": {"from": "y", "to": "b"}}),
+    );
+    let request = next_request(&mut lines).await;
+    assert_eq!(request["items"][0]["offer"]["from"], "y", "{request}");
+    answer_on(
+        &mut watch,
+        json!({"id": request["id"], "answer": "grant", "item": 1,
+               "scope": "conversation", "constraints": {"from": "y"}}),
+    )
+    .await;
+    let first = direct.await.expect("the direct call's task");
+    let script = in_conversation(
+        &client,
+        "chat-c7",
+        "execute_code",
+        json!({"code": "print(sorted(svc.send(from_='y', to='c')))\n"}),
+    );
+    let plan = next_request(&mut lines).await;
+    assert_eq!(plan["kind"], "plan", "{plan}");
+    answer_on(&mut watch, json!({"id": plan["id"], "answer": "approve"})).await;
+    let asked = another_request(&mut lines, Duration::from_secs(3)).await;
+    if let Some(request) = &asked {
+        // Denied, so the call ends and the assert below shows the request.
+        answer_on(&mut watch, json!({"id": request["id"], "answer": "deny"})).await;
+    }
+    let second = script.await.expect("the script's task");
+    let _ = watch.start_kill();
+    stop(child, client).await;
+
+    assert!(asked.is_none(), "the script's call asked again: {asked:?}");
+    assert_ne!(first["isError"], json!(true), "{first}");
+    assert_ne!(second["isError"], json!(true), "{second}");
+    assert_eq!(
+        sent(&setup),
+        [
+            json!({"from": "y", "to": "b"}),
+            json!({"from": "y", "to": "c"})
+        ]
+    );
+    let scripts = args_hash(&json!({"from": "y", "to": "c"}));
+    let decided: Vec<Value> = setup
+        .decisions()
+        .await
+        .into_iter()
+        .filter(|d| d["args_hash"] == scripts && d["verdict"] == "allow")
+        .collect();
+    assert!(
+        decided.iter().any(|d| d["allowed_by"] == "grant"),
+        "the script's call is allowed by the grant: {decided:?}"
+    );
+}
+
+/// Criterion 7, the reverse: a conversation grant made on a script's plan
+/// site, `from_='y'` shown and offered under the property name `from`,
+/// covers a direct call with those arguments in the conversation, which
+/// asks nothing. A plan item's grant takes its whole offer (#289).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn typ_001_a_grant_on_a_scripts_renamed_argument_covers_a_direct_call() {
+    let setup = Setup::previewing();
+    let (child, client) = setup.serve().await;
+    let (mut watch, mut lines) = setup.watch();
+    let script = in_conversation(
+        &client,
+        "chat-c7r",
+        "execute_code",
+        json!({"code": "print(sorted(svc.send(from_='y', to='b')))\n"}),
+    );
+    let plan = next_request(&mut lines).await;
+    assert_eq!(plan["kind"], "plan", "{plan}");
+    let site = plan["items"]
+        .as_array()
+        .and_then(|items| items.iter().find(|i| i["tool"] == "svc.send"))
+        .cloned()
+        .expect("the site's item");
+    assert_eq!(site["arguments"], json!({"from": "y", "to": "b"}), "{site}");
+    assert_eq!(site["offer"], json!({"from": "y", "to": "b"}), "{site}");
+    answer_on(
+        &mut watch,
+        json!({"id": plan["id"], "answer": "approve",
+               "grants": [{"item": site["item"], "scope": "conversation", "constraints": {}}]}),
+    )
+    .await;
+    let extra = another_request(&mut lines, Duration::from_secs(3)).await;
+    if let Some(request) = &extra {
+        answer_on(&mut watch, json!({"id": request["id"], "answer": "deny"})).await;
+    }
+    let first = script.await.expect("the script's task");
+    assert!(
+        extra.is_none(),
+        "the approved plan's call asked again: {extra:?}"
+    );
+    let direct = in_conversation(
+        &client,
+        "chat-c7r",
+        "call_tool",
+        json!({"tool": "svc.send", "arguments": {"from": "y", "to": "b"}}),
+    );
+    let asked = another_request(&mut lines, Duration::from_secs(3)).await;
+    if let Some(request) = &asked {
+        // Denied, so the call ends and the assert below shows the request.
+        answer_on(&mut watch, json!({"id": request["id"], "answer": "deny"})).await;
+    }
+    let second = direct.await.expect("the direct call's task");
+    let _ = watch.start_kill();
+    stop(child, client).await;
+
+    assert!(asked.is_none(), "the direct call asked again: {asked:?}");
+    assert_ne!(first["isError"], json!(true), "{first}");
+    assert_ne!(second["isError"], json!(true), "{second}");
+    assert_eq!(
+        sent(&setup),
+        [
+            json!({"from": "y", "to": "b"}),
+            json!({"from": "y", "to": "b"})
+        ]
+    );
+    // The script's own call is answered by the grant too (a live grant
+    // before the plan's site, #289's ruling 1); the direct call is the one
+    // this criterion is about.
+    let decisions = setup.decisions().await;
+    assert!(
+        decisions
+            .iter()
+            .any(|d| d["caller"] == "direct" && d["allowed_by"] == "grant"),
+        "the direct call is allowed by the grant: {decisions:?}"
+    );
+}

@@ -66,8 +66,14 @@ struct Decision {
     /// Its known arguments name a protected path (#297): a certain deny.
     protected: bool,
     rules: Vec<String>,
+    /// Those of `rules` whose verdict is `ask` (APP-004). The item records
+    /// them, though a plan's site offers no grant.
+    asking: Vec<String>,
     rule: Option<String>,
     reason: Option<String>,
+    /// The pinned definition hash of its tool as its server lists it at
+    /// analysis (R2 of the re-check of #289).
+    tool_hash: String,
 }
 
 /// The plan of script `code`, run `run_id`, decided: what happens before it
@@ -147,6 +153,7 @@ pub(crate) async fn analyze(calls: &Calls, run_id: &str, code: &str) -> Result<D
         // repeated keyword (findings 2 and 10 of the review of #288).
         let dynamic = site.unknown_keys();
         let (uses, unknown) = calls.preview_labels(server, &tool, &arguments, &dynamic);
+        let tool_hash = callgate_catalog::lock::pin(&callgate_catalog::lock::definition(&tool));
         for label in split(&uses).0 {
             if !why.iter().any(|had| had.label == label) {
                 why.push(Taint {
@@ -156,7 +163,7 @@ pub(crate) async fn analyze(calls: &Calls, run_id: &str, code: &str) -> Result<D
                 });
             }
         }
-        labelled.push((site, name, arguments, dynamic, uses, unknown));
+        labelled.push((site, name, arguments, dynamic, uses, unknown, tool_hash));
     }
     // The run's taint now, and the labels the script's own calls may add
     // to it. Every source site counts as run before every sink site, so a
@@ -186,7 +193,7 @@ pub(crate) async fn analyze(calls: &Calls, run_id: &str, code: &str) -> Result<D
     };
     // Pass 2: each site, decided with that taint.
     let mut decided = Vec::with_capacity(labelled.len());
-    for (site, name, arguments, dynamic, uses, unknown) in labelled {
+    for (site, name, arguments, dynamic, uses, unknown, tool_hash) in labelled {
         decided.push(
             decide(
                 calls,
@@ -198,6 +205,7 @@ pub(crate) async fn analyze(calls: &Calls, run_id: &str, code: &str) -> Result<D
                 dynamic,
                 uses,
                 unknown,
+                tool_hash,
             )
             .await,
         );
@@ -220,14 +228,20 @@ pub(crate) async fn analyze(calls: &Calls, run_id: &str, code: &str) -> Result<D
         sites_shown: decided.len(),
         unresolved,
     };
-    let items = decided.into_iter().map(|d| item(d, &why)).collect();
+    let policy_hash = calls.policy_hash();
+    let scopes = calls.grant_scopes(run_id);
+    let items = decided
+        .into_iter()
+        .map(|d| item(d, &why, &policy_hash, &scopes))
+        .collect();
     Ok(Decided::Ask { items, summary })
 }
 
 /// The gate's preview of one site, in a run whose taint is `taint`, of
 /// which `added` are labels only the script's own calls may add, and whose
 /// conversation's is `conversation` (GAT-005). `unknown_keys` are its
-/// arguments not known before it runs.
+/// arguments not known before it runs; `tool_hash` is its tool's pinned
+/// definition hash.
 #[allow(clippy::too_many_arguments)]
 async fn decide(
     calls: &Calls,
@@ -239,6 +253,7 @@ async fn decide(
     unknown_keys: Vec<String>,
     uses: Vec<LabelUse>,
     unknown: Vec<String>,
+    tool_hash: String,
 ) -> Decision {
     let mut labels: Vec<String> = uses.iter().map(|used| used.label.clone()).collect();
     labels.sort();
@@ -291,8 +306,10 @@ async fn decide(
             depends: false,
             protected: true,
             rules: Vec::new(),
+            asking: Vec::new(),
             rule: None,
             reason: None,
+            tool_hash,
         },
         Previewed::Policy(preview) => {
             let evaluation = preview.evaluation;
@@ -305,16 +322,21 @@ async fn decide(
                 verdict: evaluation.verdict,
                 depends: preview.depends,
                 protected: false,
+                asking: calls.asking_of(&evaluation.matched),
                 rules: evaluation.matched,
                 rule: evaluation.rule,
                 reason: evaluation.reason,
+                tool_hash,
             }
         }
     }
 }
 
-/// A site's item in the plan's request.
-fn item(decision: Decision, why: &[Taint]) -> PlanItem {
+/// A site's item in the plan's request, decided under the policy whose
+/// hash is `policy_hash`. A site that asks offers a grant in the run's
+/// `scopes` (APP-004, criterion 8 of #216; ruling 2 of 22 Dec on #289);
+/// one that does not, none.
+fn item(decision: Decision, why: &[Taint], policy_hash: &str, scopes: &[String]) -> PlanItem {
     let verdict = verdict_text(decision.verdict);
     let literal = decision.site.literal;
     // Approving binds a literal `ask` site outside a loop to its arguments;
@@ -328,6 +350,14 @@ fn item(decision: Decision, why: &[Taint]) -> PlanItem {
             labels: decision.labels,
             verdict: verdict.to_owned(),
             rules: decision.rules,
+            scopes: if decision.verdict == Verdict::Ask {
+                scopes.to_vec()
+            } else {
+                Vec::new()
+            },
+            asking: decision.asking,
+            policy_hash: policy_hash.to_owned(),
+            tool_hash: decision.tool_hash,
             rule: decision.rule,
             reason: decision.reason,
             why: why.to_vec(),
