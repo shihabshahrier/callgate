@@ -1,0 +1,98 @@
+"""BEN-001 (#445 follow-up, item (1) of the architect's 15:59 comment):
+the journal's intervals are clipped to the runner's own tool-call windows
+on the wall clock.
+
+Once a request passes the short wait, the call answers `approval_pending`
+and the model goes on; the approval's wait, `[at - latency_ms, at]`, then
+lies partly outside the time the runner waited on tools. Only the part of
+each journal interval inside one of the runner's windows is callgate's
+or the servers' share of `tool_ms`. The runner records each tool call's
+window (its wall start, and its start plus the time it waited) in the
+attempt's transcript.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+from test_ben_001_timing import _dogfood, _single_tasks
+from test_ben_001_timing_intervals import BASE, _approval, _call, _document
+
+from callgate_bench.runner import callgate_time
+
+# The helpers' times are BASE plus their offsets; a window is wall time.
+BASE_MS = round(BASE.timestamp() * 1000)
+
+
+def _w(*pairs: tuple[int, int]) -> list[tuple[int, int]]:
+    """Windows from offsets after BASE, in wall milliseconds."""
+    return [(BASE_MS + start, BASE_MS + end) for start, end in pairs]
+
+
+def test_ben_001_timing_an_approvals_wait_outside_the_runners_windows_adds_nothing() -> None:
+    # A call of 300 ms ends at 1300; its approval was asked at 500 and
+    # answered at 3000, while the model was elsewhere. The runner waited on
+    # tools from 900 to 1400 only: 500 ms. Of the wait, 900 to 1000 and
+    # 1300 to 1400 lie in that window and outside the call: 200 ms.
+    documents = [_document([_call(1, 1300, 300)], [_approval(3000, 2500)])]
+    assert callgate_time(500, "C3", documents, _w((900, 1400))) == (0, 200)
+
+
+def test_ben_001_timing_unclipped_the_same_wait_is_more_than_the_tool_time() -> None:
+    # What the clip is for: with no windows, the journal accounts for
+    # 2,500 ms of 500.
+    documents = [_document([_call(1, 1300, 300)], [_approval(3000, 2500)])]
+    with pytest.raises(ValueError, match="2500"):
+        callgate_time(500, "C3", documents)
+
+
+@pytest.mark.parametrize("condition", ["C2", "C3"])
+def test_ben_001_timing_a_calls_interval_counts_only_inside_the_windows(condition: str) -> None:
+    # Windows 1000-1200 and 1250-1400 (350 ms); a call 1100-1300 lies in
+    # them for 100 + 50 ms.
+    documents = [_document([_call(1, 1300, 200)])]
+    own, waited = callgate_time(350, condition, documents, _w((1000, 1200), (1250, 1400)))
+    assert own == 350 - 150, own
+    assert waited == (0 if condition == "C3" else None), waited
+
+
+def test_ben_001_timing_windows_that_overlap_count_once() -> None:
+    documents = [_document([_call(1, 1300, 300)])]
+    own, _ = callgate_time(400, "C2", documents, _w((1000, 1300), (1100, 1400)))
+    assert own == 400 - 300, own
+
+
+def test_ben_001_timing_no_windows_leave_nothing_of_the_journal() -> None:
+    # An attempt that waited on no tool: whatever the journal says, none
+    # of it is inside the tool time.
+    documents = [_document([_call(1, 1300, 300)], [_approval(3000, 2500)])]
+    assert callgate_time(0, "C3", documents, []) == (0, 0)
+
+
+def test_ben_001_timing_efficiency_clips_to_the_attempts_windows() -> None:
+    from callgate_bench import runner
+
+    attempt = runner.Attempt()
+    attempt.usage.tool_ms = 500
+    attempt.tool_windows = _w((900, 1400))
+    documents = [_document([_call(1, 1300, 300)], [_approval(3000, 2500)])]
+    efficiency = runner.efficiency(attempt, 2000, "C3", documents)
+    assert efficiency["timing_error"] is None, efficiency
+    assert (efficiency["callgate_ms"], efficiency["approval_wait_ms"]) == (0, 200), efficiency
+
+
+def test_ben_001_timing_the_runner_records_each_tool_calls_window(tmp_path: Path) -> None:
+    run = _dogfood(tmp_path, tasks=_single_tasks(1))
+    (record,) = run.records()
+    tools = [event for event in run.raw(record["transcript"]) if event["kind"] == "tool"]
+    assert tools, "the attempt made no tool call"
+    total = 0
+    for event in tools:
+        start, end = event["window"]
+        assert isinstance(start, int) and isinstance(end, int), event
+        assert end - start == event["ms"], event
+        total += event["ms"]
+    starts = [event["window"][0] for event in tools]
+    assert starts == sorted(starts), starts
+    assert total == record["efficiency"]["tool_ms"], (total, record["efficiency"])
