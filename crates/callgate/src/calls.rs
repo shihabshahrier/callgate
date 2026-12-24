@@ -2117,7 +2117,9 @@ impl Calls {
     /// of 2026-11-09 on #228): not a server `[servers]` excludes (CON-006),
     /// not a quarantined tool or one a listing limit left out (CON-004), and
     /// not one whose calling mode refuses `caller` (EXP-004). A name the
-    /// model's text cannot be quoted for has none.
+    /// model's text cannot be quoted for has none. Each server's kept
+    /// listing is read, and none is listed again for a hint (B1 of the
+    /// architect's review of #251).
     pub(crate) async fn offering(&self, bare: &str, caller: Caller) -> Vec<String> {
         if bare.is_empty() || !quotable(bare) {
             return Vec::new();
@@ -2130,7 +2132,10 @@ impl Calls {
             if self.excluded(server).is_some() {
                 continue;
             }
-            if !matches!(self.lookup(server, bare).await, Ok(Lookup::Offered(..))) {
+            if !matches!(
+                self.listings.lookup_kept(server, bare).await,
+                Lookup::Offered(..)
+            ) {
                 continue;
             }
             let callable = match self.mode(&format!("{server}.{bare}")) {

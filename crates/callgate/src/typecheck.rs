@@ -428,9 +428,15 @@ fn describe(finding: &Finding, secrets: &LoadedSecrets) -> String {
             .join(", ")
     };
     match finding.kind {
-        FindingKind::UnknownArgument => {
-            format!("{tool}() got unexpected argument \"{argument}\"; expected {expected}")
-        }
+        // The tool's stub takes no other keyword: its schema is closed. The
+        // model may know better than the schema, so the text names the way
+        // through, which the check does not read (A4 of the architect's
+        // review of #251).
+        FindingKind::UnknownArgument => format!(
+            "{tool}() got unexpected argument \"{argument}\"; expected {expected} (if the tool \
+             takes it although its schema does not say so, pass it as \
+             **{{\"{argument}\": value}}, which the check does not read)"
+        ),
         FindingKind::MissingArgument => {
             format!("{tool}() is missing its required argument \"{argument}\"; expected {expected}")
         }

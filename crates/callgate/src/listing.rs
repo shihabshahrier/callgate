@@ -680,6 +680,27 @@ impl Listings {
         self.lookup_as(LOCAL_USER, server, tool).await
     }
 
+    /// `server`'s tool `tool` in the listing kept for it, fresh or not,
+    /// read under the lock and not listed again for it (B1 of the
+    /// architect's review of #251): what a hint reads, so a call by a bare
+    /// name, or by a name no listing has, sends no `tools/list` to a server
+    /// whose listing is kept, and CON-005's "no request until the TTL"
+    /// holds. A server with no listing kept yet is listed once, as any
+    /// first lookup lists it. Pins changed meanwhile are applied first, as
+    /// for any lookup, so a quarantined tool is never hinted. `NotListed`
+    /// when the server has no such tool or cannot be listed.
+    pub(crate) async fn lookup_kept(&self, server: &str, tool: &str) -> Lookup {
+        self.refresh().await;
+        let key = (LOCAL_USER.to_owned(), server.to_owned());
+        if let Some(entry) = lock(&self.kept).get(&key) {
+            return found_in(entry, tool).unwrap_or(Lookup::NotListed);
+        }
+        match self.relist(LOCAL_USER, server).await {
+            Ok(kept) => found_in(&kept, tool).unwrap_or(Lookup::NotListed),
+            Err(_) => Lookup::NotListed,
+        }
+    }
+
     /// [`lookup`](Self::lookup), for `principal`.
     pub(crate) async fn lookup_as(
         &self,

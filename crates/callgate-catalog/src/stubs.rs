@@ -42,6 +42,35 @@ const TOO_LARGE: &str =
 /// declared parameter has it.
 const KWARGS: &str = "kwargs";
 
+/// The keywords of an object schema that can admit a name outside its
+/// merged `properties` (A3 of the architect's review of #251): a tool
+/// whose input schema has one at its top level takes `**kwargs: Any`,
+/// since the check cannot tell which names the server takes. When in
+/// doubt, open.
+const ADMITS_MORE: &[&str] = &[
+    "anyOf",
+    "oneOf",
+    "patternProperties",
+    "propertyNames",
+    "if",
+    "then",
+    "else",
+    "dependentSchemas",
+    "unevaluatedProperties",
+];
+
+/// What an input schema's merged top level says of the names it does not
+/// declare (A3 of the architect's review of #251): read with its declared
+/// parameters, from its own keys and those of a local `$ref` and each
+/// `allOf` member.
+#[derive(Default)]
+struct Undeclared {
+    /// One of [`ADMITS_MORE`] is there.
+    admits_more: bool,
+    /// Each `additionalProperties` found, the schema's own first.
+    additional: Vec<Value>,
+}
+
 /// The docstring's sentence for a tool whose input schema has no
 /// `properties` and does not close or type the rest (TYP-001, the
 /// architect's answer (B) on #251): its function takes `**kwargs: Any`.
@@ -839,7 +868,9 @@ impl Module {
         };
         let mut root = Root::of(&input);
         let tool_class = pascal(name).unwrap_or_else(|| "Tool".to_owned());
-        let (properties, required) = self.object_parts(&input, &mut root);
+        let mut undeclared_names = Undeclared::default();
+        let (properties, required) =
+            self.object_parts_with(&input, &mut root, &mut undeclared_names);
 
         // Required parameters in `required`'s order, then the others by name.
         let mut order: Vec<String> = Vec::new();
@@ -894,26 +925,42 @@ impl Module {
         }
 
         // The keywords the schema does not declare (TYP-001, the architect's
-        // answer (B) on #251), read from its top level: `additionalProperties`
-        // `false` closes them; `true` or a schema takes them, of that type;
-        // absent takes them only when there are no `properties`, since a
-        // server that declares no arguments has said nothing of what its
-        // tool takes. A refused schema takes any keyword, as a stub cut by
-        // the budget does.
+        // answer (B) on #251), read from its merged top level (A3 of the
+        // review of #251): a keyword that can admit another name takes any
+        // keyword, unless the schema's own `additionalProperties` is
+        // `false` with no `patternProperties`, which no keyword can get
+        // past. Otherwise `additionalProperties` `true` anywhere takes any
+        // keyword; one schema takes them, of that type, and several of any;
+        // `false` closes them; absent takes them only when there are no
+        // `properties`, since a server that declares no arguments has said
+        // nothing of what its tool takes. A refused schema takes any
+        // keyword, as a stub cut by the budget does.
         let declares =
             !properties.is_empty() || input.get("properties").is_some_and(Value::is_object);
+        let own_closed = input.get("additionalProperties") == Some(&Value::Bool(false))
+            && input.get("patternProperties").is_none();
+        let schemas: Vec<&Value> = undeclared_names
+            .additional
+            .iter()
+            .filter(|value| value.is_object())
+            .collect();
         let kwargs = if input_refused.is_some() {
             Some(Ty::Any)
+        } else if own_closed {
+            None
+        } else if undeclared_names.admits_more
+            || undeclared_names.additional.contains(&Value::Bool(true))
+        {
+            Some(Ty::Any)
+        } else if let [values] = schemas.as_slice() {
+            let values = (*values).clone();
+            Some(self.ty(&values, &mut root, &format!("{tool_class}Keyword"), 1))
+        } else if !schemas.is_empty() {
+            Some(Ty::Any)
+        } else if undeclared_names.additional.contains(&Value::Bool(false)) || declares {
+            None
         } else {
-            match input.get("additionalProperties") {
-                Some(Value::Bool(false)) => None,
-                Some(Value::Bool(true)) => Some(Ty::Any),
-                Some(values) if values.is_object() => {
-                    Some(self.ty(values, &mut root, &format!("{tool_class}Keyword"), 1))
-                }
-                _ if declares => None,
-                _ => Some(Ty::Any),
-            }
+            Some(Ty::Any)
         };
         let undeclared = input_refused.is_none() && !declares && kwargs == Some(Ty::Any);
         let kwargs_name = (1..)
@@ -1174,9 +1221,20 @@ impl Module {
         schema: &Value,
         root: &mut Root<'_>,
     ) -> (BTreeMap<String, Value>, Vec<String>) {
+        self.object_parts_with(schema, root, &mut Undeclared::default())
+    }
+
+    /// [`object_parts`](Self::object_parts), and what the merged object
+    /// says of the names it does not declare, into `undeclared`.
+    fn object_parts_with(
+        &mut self,
+        schema: &Value,
+        root: &mut Root<'_>,
+        undeclared: &mut Undeclared,
+    ) -> (BTreeMap<String, Value>, Vec<String>) {
         let mut properties = BTreeMap::new();
         let mut required = Vec::new();
-        self.collect_parts(schema, root, &mut properties, &mut required, 0);
+        self.collect_parts(schema, root, &mut properties, &mut required, undeclared, 0);
         (properties, required)
     }
 
@@ -1186,6 +1244,7 @@ impl Module {
         root: &mut Root<'_>,
         properties: &mut BTreeMap<String, Value>,
         required: &mut Vec<String>,
+        undeclared: &mut Undeclared,
         depth: usize,
     ) {
         if !self.enter() || depth > MAX_DEPTH {
@@ -1194,17 +1253,26 @@ impl Module {
         let Some(object) = schema.as_object() else {
             return;
         };
+        if ADMITS_MORE
+            .iter()
+            .any(|keyword| object.contains_key(*keyword))
+        {
+            undeclared.admits_more = true;
+        }
+        if let Some(additional) = object.get("additionalProperties") {
+            undeclared.additional.push(additional.clone());
+        }
         if let Some(key) = object
             .get("$ref")
             .and_then(Value::as_str)
             .and_then(local_def)
             && let Some(def) = root.defs.and_then(|defs| defs.get(&key)).cloned()
         {
-            self.collect_parts(&def, root, properties, required, depth + 1);
+            self.collect_parts(&def, root, properties, required, undeclared, depth + 1);
         }
         if let Some(members) = object.get("allOf").and_then(Value::as_array) {
             for member in members {
-                self.collect_parts(member, root, properties, required, depth + 1);
+                self.collect_parts(member, root, properties, required, undeclared, depth + 1);
             }
         }
         if let Some(own) = object.get("properties").and_then(Value::as_object) {
