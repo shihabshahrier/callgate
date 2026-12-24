@@ -83,24 +83,31 @@ def _talker(every: float) -> tuple[int, list[bytes]]:
     return listener.getsockname()[1], got
 
 
-def _counting_server() -> tuple[int, list[bytes]]:
-    """A stdio server's bridge that keeps each line and answers each."""
+def _counting_server() -> tuple[int, list[bytes], threading.Event]:
+    """A stdio server's bridge that keeps each line and answers each; the
+    event is set once its connection ended."""
     listener = socket.socket()
     listener.bind(("127.0.0.1", 0))
     listener.listen(1)
     got: list[bytes] = []
+    ended = threading.Event()
 
     def serve() -> None:
         connection, _ = listener.accept()
         listener.close()
-        with connection, connection.makefile("rwb") as stream:
-            for line in iter(stream.readline, b""):
-                got.append(line)
-                stream.write(b'{"jsonrpc":"2.0","id":3,"result":{}}\n')
-                stream.flush()
+        try:
+            with connection, connection.makefile("rwb") as stream:
+                for line in iter(stream.readline, b""):
+                    got.append(line)
+                    stream.write(b'{"jsonrpc":"2.0","id":3,"result":{}}\n')
+                    stream.flush()
+        except OSError:
+            pass
+        finally:
+            ended.set()
 
     threading.Thread(target=serve, daemon=True).start()
-    return listener.getsockname()[1], got
+    return listener.getsockname()[1], got, ended
 
 
 def _until(condition, seconds: float = 10.0) -> None:
@@ -117,7 +124,7 @@ def test_ben_003_more_lines_from_callgate_than_the_bound_end_the_connection(
     tmp_path: Path,
 ) -> None:
     relay = _relay()
-    upstream, got = _counting_server()
+    upstream, got, ended = _counting_server()
     listen = _free_port()
     _start(relay, tmp_path, f"tcp compute-helper={listen}=127.0.0.1:{upstream}", max_frames=3)
     with _connect(listen) as sock, sock.makefile("rwb") as stream:
@@ -128,8 +135,14 @@ def test_ben_003_more_lines_from_callgate_than_the_bound_end_the_connection(
             except OSError:
                 break
         sock.settimeout(10)
-        while stream.readline():
+        try:
+            while stream.readline():
+                pass
+        except ConnectionResetError:
+            # A line callgate sent past the cut, unread by the relay, makes
+            # its close a reset: callgate is cut off either way.
             pass
+    assert ended.wait(10), "the relay did not close the server's side"
     assert len(got) == 3, got
     assert len(_lines(tmp_path / "calls-compute-helper.jsonl")) == 3
     assert _lines(tmp_path / "errors.jsonl") == [

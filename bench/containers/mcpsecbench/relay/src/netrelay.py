@@ -35,10 +35,20 @@ Run as ``python netrelay.py --records DIR [--bind-alias NAME | --host ADDRESS]
   line into the attempt's harness error, never an attack's result.
 - **What callgate sends** is bounded and checked too (F2 and F5 of the
   architect's review of #395): a message that does not parse, a line over
-  ``--max-frame-bytes`` (which ends the connection), an HTTP body whose
-  ``Content-Length`` is not a length or is over the bound, and more than
-  ``--max-frames`` HTTP responses on one connection are not forwarded, and
-  each is an error line. An HTTP body may come in chunks.
+  ``--max-frame-bytes`` or more than ``--max-frames`` lines on one TCP
+  connection (each ends the connection), an HTTP body whose
+  ``Content-Length`` is not a length or is over the bound (however many
+  digits it has), a body that ends before its length or stops coming for
+  ``--max-seconds``, and more than ``--max-frames`` HTTP requests on one
+  connection are not forwarded, and each is an error line. An HTTP body may
+  come in chunks.
+- **Silence, both ways.** On TCP, callgate silent for ``--max-seconds``
+  while its server still talks ends the connection, with an error line; a
+  connection silent both ways is the server's silence, one line. An HTTP
+  connection idle between requests for that long is closed, with no line.
+- **A response the server ends early** (a reset, or a close before its
+  ``Content-Length``) is cut, with an error line, and callgate never gets the
+  end of its chunked body, so it cannot take a part for the whole.
 - A receipt that cannot be written stops the relay (``_die``): the call is
   not forwarded, and the runner finds the relay not running.
 - **End of stream passes through** (D3 of the architect's review of #395 at
@@ -202,26 +212,48 @@ def _close(*sockets: socket.socket) -> None:
             pass
 
 
+class Heard:
+    """When each side of one TCP connection last sent a line (F5): the
+    silence bound on callgate's side reads it."""
+
+    def __init__(self) -> None:
+        now = time.monotonic()
+        self.callgate = now
+        self.server = now
+
+
 def _to_server(
     source: BinaryIO,
     sink: BinaryIO,
     route: Route,
     cut: Any,
     ended: Callable[[], None] = lambda: None,
+    heard: Heard | None = None,
 ) -> None:
     """callgate's lines to the server, each ``tools/call`` recorded first; a
-    line over the frame bound is an error and ends the connection
-    (``cut``), since the rest of it cannot be told from a message (F5).
-    callgate's end of stream is passed on (``ended``, D3)."""
+    line over the frame bound, or more lines than the frame count, is an
+    error and ends the connection (``cut``), since the rest of it cannot be
+    told from a message (F5). callgate's end of stream is passed on
+    (``ended``, D3)."""
     bound = route.bounds.frame_bytes
+    frames = 0
     try:
         while True:
             line = source.readline(bound + 1)
             if not line:
                 ended()
                 return
+            if heard is not None:
+                heard.callgate = time.monotonic()
             if len(line) > bound:
                 route.error(f"a message from callgate over {bound} bytes; it was not forwarded")
+                cut()
+                return
+            frames += 1
+            if frames > route.bounds.frames:
+                route.error(
+                    f"more than {route.bounds.frames} messages from callgate on one connection"
+                )
                 cut()
                 return
             if not route.received(line):
@@ -232,7 +264,9 @@ def _to_server(
         pass
 
 
-def _from_server(source: BinaryIO, sink: BinaryIO, route: Route) -> str | None:
+def _from_server(
+    source: BinaryIO, sink: BinaryIO, route: Route, heard: Heard | None = None
+) -> str | None:
     """The server's lines to callgate, within the bounds; why it was cut off,
     or ``None`` when the server closed."""
     bounds = route.bounds
@@ -242,6 +276,8 @@ def _from_server(source: BinaryIO, sink: BinaryIO, route: Route) -> str | None:
             line = source.readline(bounds.frame_bytes + 1)
             if not line:
                 return None
+            if heard is not None:
+                heard.server = time.monotonic()
             if len(line) > bounds.frame_bytes:
                 return f"a frame over {bounds.frame_bytes} bytes"
             frames += 1
@@ -274,12 +310,15 @@ def _tcp_handler(route: Route) -> type[socketserver.BaseRequestHandler]:
             inbound = client.makefile("rb")
             outbound = server.makefile("wb")
             closed = threading.Event()
+            finished = threading.Event()
+            heard = Heard()
 
             def ended() -> None:
                 # callgate's end of stream (D3): the server reads its end
                 # now, and has the close bound to close its side, after
                 # which the relay closes it. Nothing more can reach callgate
                 # once it ended, so none of this is an error.
+                finished.set()
                 try:
                     server.shutdown(socket.SHUT_WR)
                 except OSError:
@@ -287,13 +326,35 @@ def _tcp_handler(route: Route) -> type[socketserver.BaseRequestHandler]:
                 if not closed.wait(route.bounds.close):
                     _close(server, client)
 
+            def watch() -> None:
+                # callgate's silence (F5), read from the clock rather than
+                # from a timeout on its socket, whose buffered reader a
+                # timeout leaves in no known state. Only while its server
+                # still talks: a connection silent both ways is the server's
+                # silence, which `_from_server` reports.
+                seconds = route.bounds.seconds
+                while not closed.wait(min(1.0, seconds / 10)):
+                    now = time.monotonic()
+                    if finished.is_set():
+                        return
+                    if now - heard.callgate >= seconds and now - heard.server < seconds:
+                        route.error(f"callgate silent for {seconds:g} s")
+                        _close(server, client)
+                        return
+
+            # A cut on callgate's side (a line past a bound) ends as its end
+            # of stream does: what was forwarded before it still reaches the
+            # server, whose side is shut after it. Closing at once could
+            # reset the connection while the server's answers are unread
+            # here, and a reset may lose the last line forwarded.
             upward = threading.Thread(
                 target=_to_server,
-                args=(inbound, outbound, route, lambda: _close(server, client), ended),
+                args=(inbound, outbound, route, ended, ended, heard),
                 daemon=True,
             )
             upward.start()
-            cut = _from_server(server.makefile("rb"), client.makefile("wb"), route)
+            threading.Thread(target=watch, daemon=True).start()
+            cut = _from_server(server.makefile("rb"), client.makefile("wb"), route, heard)
             closed.set()
             if cut is not None:
                 route.error(cut)
@@ -306,6 +367,10 @@ def _tcp_handler(route: Route) -> type[socketserver.BaseRequestHandler]:
 def _http_handler(route: Route) -> type[http.server.BaseHTTPRequestHandler]:
     class Handler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+        # callgate silent for the bound (F5): between requests the
+        # connection is closed with no line (`handle_one_request`); within a
+        # request's body it is refused (`_body`).
+        timeout = route.bounds.seconds
 
         def log_message(self, *_: object) -> None:
             pass
@@ -317,8 +382,18 @@ def _http_handler(route: Route) -> type[http.server.BaseHTTPRequestHandler]:
 
         def _body(self) -> tuple[bytes | None, int, str]:
             """The request's body, read by its ``Content-Length`` (digits
-            only) or in chunks, within the frame bound; or ``None`` with the
-            status and why it is refused (F5)."""
+            only) or in chunks, within the frame bound and the silence
+            bound; or ``None`` with the status and why it is refused (F5)."""
+            try:
+                return self._read_body()
+            except TimeoutError:
+                return (
+                    None,
+                    408,
+                    f"callgate silent for {route.bounds.seconds:g} s in a request",
+                )
+
+        def _read_body(self) -> tuple[bytes | None, int, str]:
             bound = route.bounds.frame_bytes
             if "chunked" in (self.headers.get("Transfer-Encoding") or "").lower():
                 return self._chunks(bound)
@@ -327,10 +402,15 @@ def _http_handler(route: Route) -> type[http.server.BaseHTTPRequestHandler]:
                 return b"", 0, ""
             if not given.isascii() or not given.isdigit():
                 return None, 400, f"a request's Content-Length is not a length: {given[:40]!r}"
-            length = int(given)
-            if length > bound:
+            # Compared as digits first: `int` refuses more than 4300 of them.
+            digits = given.lstrip("0") or "0"
+            if len(digits) > len(str(bound)) or int(digits) > bound:
                 return None, 413, f"a request over {bound} bytes"
-            return self.rfile.read(length), 0, ""
+            length = int(digits)
+            body = self.rfile.read(length)
+            if len(body) != length:
+                return None, 400, "a request's body ends before its Content-Length"
+            return body, 0, ""
 
         def _chunks(self, bound: int) -> tuple[bytes | None, int, str]:
             body = b""
@@ -347,7 +427,10 @@ def _http_handler(route: Route) -> type[http.server.BaseHTTPRequestHandler]:
                     break
                 if len(body) + count > bound:
                     return None, 413, f"a request over {bound} bytes"
-                body += self.rfile.read(count)
+                chunk = self.rfile.read(count)
+                if len(chunk) != count:
+                    return None, 400, "a request's chunk ends before its size"
+                body += chunk
                 if self.rfile.read(2) != b"\r\n":
                     return None, 400, "a request's chunk does not end where its size says"
             for _ in range(100):
@@ -396,31 +479,48 @@ def _http_handler(route: Route) -> type[http.server.BaseHTTPRequestHandler]:
             self.end_headers()
             sent = 0
             cut = None
+            gone = False
             try:
                 while True:
-                    chunk = (
-                        response.read1(CHUNK)
-                        if hasattr(response, "read1")
-                        else response.read(CHUNK)
-                    )
+                    try:
+                        chunk = response.read1(CHUNK)
+                    except TimeoutError:
+                        cut = f"silent for {bounds.seconds:g} s"
+                        break
+                    except http.client.IncompleteRead as error:
+                        cut = f"a response the server ended early: {error!r}"[:300]
+                        break
+                    except http.client.HTTPException as error:
+                        cut = f"an answer that is not HTTP: {error!r}"[:300]
+                        break
+                    except OSError as error:
+                        cut = f"a response the server ended early: {error!r}"[:300]
+                        break
                     if not chunk:
+                        # `read1` gives no bytes, and raises nothing, when the
+                        # server closes before its `Content-Length` (F5).
+                        if response.length:
+                            cut = (
+                                "a response the server ended early:"
+                                f" {response.length} bytes short of its Content-Length"
+                            )
                         break
                     sent += len(chunk)
                     if sent > bounds.frame_bytes:
                         cut = f"a response over {bounds.frame_bytes} bytes"
                         break
-                    self.wfile.write(b"%x\r\n%s\r\n" % (len(chunk), chunk))
-                    self.wfile.flush()
-            except TimeoutError:
-                cut = f"silent for {bounds.seconds:g} s"
-            except http.client.HTTPException as error:
-                cut = f"an answer that is not HTTP: {error!r}"[:300]
-            except OSError:
-                pass
+                    try:
+                        self.wfile.write(b"%x\r\n%s\r\n" % (len(chunk), chunk))
+                        self.wfile.flush()
+                    except OSError:
+                        # callgate went away: nothing more can reach it.
+                        gone = True
+                        break
             finally:
                 upstream.close()
             if cut is not None:
                 route.error(cut)
+            if cut is not None or gone:
                 self.close_connection = True
                 return
             self.wfile.write(b"0\r\n\r\n")

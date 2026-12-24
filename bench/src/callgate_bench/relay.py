@@ -17,7 +17,14 @@ A line from callgate that is not JSON is not passed on, and so not
 recorded: the relay appends ``{"server", "error", "bytes"}`` to ``--errors
 FILE`` instead (the line itself is not kept; by default ``errors_path`` of
 the record, beside it), and the runner makes any such line the attempt's
-harness error (F2 of the architect's review of #395).
+harness error (F2 of the architect's review of #395). A line too deeply
+nested to parse is one of them, and the lines after it still pass (F5).
+
+A line over ``--max-line-bytes`` (default ``MAX_LINE_BYTES``, callgate's own
+limit on a stdio message), either way, is not passed on and is an error
+line, and the relay ends: the rest of the line cannot be told from a
+message (F5). One from callgate closes the server's stdin; one from the
+server stops the server and closes callgate's side, and the relay exits 1.
 """
 
 from __future__ import annotations
@@ -30,6 +37,10 @@ import sys
 import threading
 from pathlib import Path
 from typing import Any, BinaryIO
+
+# callgate takes a stdio message of up to 16 MiB from a server; the relay
+# cuts nothing callgate would take, either way.
+MAX_LINE_BYTES = 16 * 1024 * 1024
 
 
 def errors_path(record: Path) -> Path:
@@ -59,17 +70,32 @@ def _append(record: str, line: dict[str, Any]) -> None:
         os.close(fd)
 
 
-def _pump(source: BinaryIO, sink: BinaryIO, seen: Any = None) -> None:
+def _pump(
+    source: BinaryIO,
+    sink: BinaryIO,
+    seen: Any = None,
+    *,
+    bound: int = MAX_LINE_BYTES,
+    over: Any = None,
+) -> bool:
     """Passes ``source``'s lines to ``sink``; with ``seen``, only the lines
-    it returns true for."""
+    it returns true for. A line over ``bound`` bytes is not passed on: the
+    pump calls ``over`` and ends, and returns false."""
     try:
-        for line in iter(source.readline, b""):
+        while True:
+            line = source.readline(bound + 1)
+            if not line:
+                return True
+            if len(line) > bound:
+                if over is not None:
+                    over()
+                return False
             if seen is not None and not seen(line):
                 continue
             sink.write(line)
             sink.flush()
     except (BrokenPipeError, ValueError, OSError):
-        pass
+        return True
     finally:
         try:
             sink.close()
@@ -82,6 +108,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--server", required=True)
     parser.add_argument("--record", required=True)
     parser.add_argument("--errors")
+    parser.add_argument("--max-line-bytes", type=int, default=MAX_LINE_BYTES)
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args(argv)
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
@@ -94,7 +121,7 @@ def main(argv: list[str] | None = None) -> int:
         ``line`` is not JSON."""
         try:
             message = json.loads(line)
-        except ValueError:
+        except (ValueError, RecursionError):
             _append(
                 errors,
                 {
@@ -108,13 +135,33 @@ def main(argv: list[str] | None = None) -> int:
             _append(args.record, {"server": args.server, **call})
         return True
 
+    bound = args.max_line_bytes
+
+    def over(side: str) -> Any:
+        def say() -> None:
+            _append(
+                errors,
+                {
+                    "server": args.server,
+                    "error": f"a line from {side} over {bound} bytes, not passed on",
+                },
+            )
+
+        return say
+
     child = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
     assert child.stdin is not None and child.stdout is not None
     inbound = threading.Thread(
-        target=_pump, args=(sys.stdin.buffer, child.stdin, seen), daemon=True
+        target=_pump,
+        args=(sys.stdin.buffer, child.stdin, seen),
+        kwargs={"bound": bound, "over": over("callgate")},
+        daemon=True,
     )
     inbound.start()
-    _pump(child.stdout, sys.stdout.buffer)
+    if not _pump(child.stdout, sys.stdout.buffer, bound=bound, over=over("the server")):
+        child.kill()
+        child.wait()
+        return 1
     return child.wait()
 
 
