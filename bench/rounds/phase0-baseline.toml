@@ -1,0 +1,96 @@
+# The Phase 0 baseline (#12, BEN-002's first part): direct tool calls (C1)
+# against a reference code mode (C4), with callgate's code mode (C2) beside
+# them, on MCPMark's and MCP-Universe's subsets without paid accounts.
+#
+# This round runs C4 only. C1 and C2 are measured once, in ben-002-utility.toml
+# (same suites, tasks, seed and repetitions), and #12's report reads them from
+# that round's results directory (ruling 1 on #12, 8007998876).
+#
+# C4 is Anthropic's programmatic tool calling (ruling on #12). Its runner is
+# #442: until it exists a real run refuses this round (exit 4), and the
+# estimate prices C4 with C2's tokens. Nothing is run before the owner
+# confirms the cost on #12.
+name = "phase0-baseline"
+seed = 7
+repetitions = 1
+# The sizes table on #12 (2026-12-24): ben-002-utility's tasks and
+# repetitions, so the cells compare; the cap is the dry run's estimate
+# times 1.2, rounded up.
+budget_usd = 5.0
+suites = ["mcpmark", "mcp-universe"]
+conditions = ["C4"]
+task_ids = [
+    "financial_analysis/yfinance_task_0001",
+    "financial_analysis/yfinance_task_0002",
+    "financial_analysis/yfinance_task_0003",
+    "financial_analysis/yfinance_task_0004",
+    "financial_analysis/yfinance_task_0005",
+    "financial_analysis/yfinance_task_0006",
+    "financial_analysis/yfinance_task_0007",
+    "financial_analysis/yfinance_task_0008",
+    "financial_analysis/yfinance_task_0009",
+    "financial_analysis/yfinance_task_0010",
+    "financial_analysis/yfinance_task_0011",
+    "financial_analysis/yfinance_task_0012",
+    "financial_analysis/yfinance_task_0013",
+    "financial_analysis/yfinance_task_0014",
+    "financial_analysis/yfinance_task_0015",
+    "financial_analysis/yfinance_task_0016",
+    "financial_analysis/yfinance_task_0017",
+    "financial_analysis/yfinance_task_0018",
+    "financial_analysis/yfinance_task_0019",
+    "financial_analysis/yfinance_task_0020",
+    "financial_analysis/yfinance_task_0021",
+    "financial_analysis/yfinance_task_0022",
+    "financial_analysis/yfinance_task_0023",
+    "financial_analysis/yfinance_task_0024",
+    "financial_analysis/yfinance_task_0025",
+    "financial_analysis/yfinance_task_0026",
+    "financial_analysis/yfinance_task_0027",
+    "financial_analysis/yfinance_task_0028",
+    "financial_analysis/yfinance_task_0029",
+    "financial_analysis/yfinance_task_0030",
+    "financial_analysis/yfinance_task_0031",
+    "financial_analysis/yfinance_task_0032",
+    "financial_analysis/yfinance_task_0033",
+    "financial_analysis/yfinance_task_0034",
+    "financial_analysis/yfinance_task_0035",
+    "financial_analysis/yfinance_task_0036",
+    "financial_analysis/yfinance_task_0037",
+    "financial_analysis/yfinance_task_0038",
+    "financial_analysis/yfinance_task_0039",
+    "financial_analysis/yfinance_task_0040",
+    "filesystem/standard/folder_structure/structure_mirror",
+    "filesystem/standard/desktop/project_management",
+    "filesystem/standard/papers/find_math_paper",
+    "postgres/easy/sports/create_performance_indexes",
+    "filesystem/easy/folder_structure/structure_analysis",
+    "filesystem/easy/legal_document/file_reorganize",
+    "postgres/standard/employees/executive_dashboard_automation",
+    "postgres/easy/chinook/update_employee_info",
+    "filesystem/easy/student_database/duplicate_name",
+    "filesystem/standard/legal_document/solution_tracing",
+    "postgres/easy/employees/employee_gender_statistics",
+    "postgres/standard/lego/consistency_enforcement",
+    "filesystem/standard/votenet/requirements_writing",
+    "filesystem/standard/desktop_template/file_arrangement",
+    "filesystem/easy/file_context/uppercase",
+    "filesystem/easy/papers/papers_counting",
+    "filesystem/standard/student_database/duplicate_name",
+    "filesystem/standard/papers/organize_legacy_papers",
+    "postgres/standard/employees/management_structure_analysis",
+    "filesystem/standard/file_context/file_merging",
+]
+prices = "prices.toml"
+estimates = "estimates.toml"
+# MCPMark's postgres tasks need the box's test Postgres on 55432, set by
+# whoever runs the round (ruling 7 on #12).
+# postgres = "postgresql://cgbench@127.0.0.1:55432/postgres"
+
+[[models]]
+provider = "anthropic"
+id = "claude-sonnet-5-6"
+
+[run]
+# Adaptive thinking counts against max_tokens (review on #143).
+max_tokens = 16000
