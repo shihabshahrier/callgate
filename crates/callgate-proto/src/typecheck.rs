@@ -457,7 +457,6 @@ mod tests {
             tool: "repo.create_pull_request".into(),
             argument: Some("repository".into()),
             expected: vec!["owner".into(), "repo".into()],
-            expected_type: None,
             candidates: Vec::new(),
         }
     }
@@ -611,7 +610,6 @@ mod tests {
             tool: "repo.list_issues".into(),
             argument: None,
             expected: vec!["owner".into(), "repo".into()],
-            expected_type: None,
             candidates: Vec::new(),
         }
     }
@@ -641,7 +639,6 @@ mod tests {
         };
         let typed = Finding {
             argument: Some("repo".into()),
-            expected_type: Some("str".into()),
             ..at(FindingKind::ArgumentType)
         };
         let positional = at(FindingKind::PositionalArgument);

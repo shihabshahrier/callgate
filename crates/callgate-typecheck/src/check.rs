@@ -1060,12 +1060,10 @@ mod tests {
         }
     }
 
-    /// What a finding says the tool takes, and the argument's type.
-    fn expected(finding: &Finding) -> (Vec<&str>, Option<&str>) {
-        (
-            finding.expected.iter().map(String::as_str).collect(),
-            finding.expected_type.as_deref(),
-        )
+    /// What a finding says the tool takes. It names no type: the host says
+    /// that from its own stubs (A-2 of the delta read of #251).
+    fn expected(finding: &Finding) -> Vec<&str> {
+        finding.expected.iter().map(String::as_str).collect()
     }
 
     fn at(line: u32, kind: FindingKind, argument: &str) -> (u32, FindingKind, Option<String>) {
@@ -1093,7 +1091,7 @@ mod tests {
         // not "no arguments".
         let whole = row_findings("svc.open_any('o-1')\n");
         assert_eq!(whole.len(), 1, "{whole:?}");
-        assert_eq!(expected(&whole[0]), (vec!["**kwargs"], None));
+        assert_eq!(expected(&whole[0]), ["**kwargs"]);
     }
 
     /// Row 2: each keyword is checked against the `**kwargs` type.
@@ -1113,10 +1111,11 @@ mod tests {
             "{found:?}"
         );
         assert_eq!(found[0], at(2, FindingKind::ArgumentType, "n"));
-        // The keyword's type is the `**kwargs` annotation.
+        // The finding names the `**kwargs` parameter, whose annotation is
+        // the type the host shows (A-2 of the delta read of #251).
         let whole = row_findings("svc.typed(n='three')\n");
         assert_eq!(whole.len(), 1, "{whole:?}");
-        assert_eq!(expected(&whole[0]), (vec!["**kwargs"], Some("int")));
+        assert_eq!(expected(&whole[0]), ["**kwargs"]);
     }
 
     /// Row 3: a closed tool without properties takes no argument.
@@ -1160,7 +1159,7 @@ mod tests {
         assert_eq!(found[0], at(2, FindingKind::MissingArgument, "key"));
         let whole = row_findings("svc.more(kye='k')\n");
         assert_eq!(whole.len(), 1, "{whole:?}");
-        assert_eq!(expected(&whole[0]), (vec!["key", "**kwargs"], None));
+        assert_eq!(expected(&whole[0]), ["key", "**kwargs"]);
     }
 
     /// Row 5: declared parameters only. A misspelt name and an extra one
@@ -1187,7 +1186,7 @@ mod tests {
         assert_eq!(found[0], at(2, FindingKind::UnknownArgument, "kye"));
         assert_eq!(found[2], at(3, FindingKind::UnknownArgument, "extra"));
         let whole = row_findings("svc.strict(kye='k')\n");
-        assert_eq!(expected(&whole[0]), (vec!["key"], None));
+        assert_eq!(expected(&whole[0]), ["key"]);
     }
 
     /// Row 6: a cut stub takes any keyword, as row 1.

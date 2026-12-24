@@ -799,7 +799,6 @@ mod tests {
             expected: ["owner", "repo", "title", "head", "base", "body"]
                 .map(str::to_owned)
                 .to_vec(),
-            expected_type: None,
             candidates: Vec::new(),
         }
     }
@@ -863,8 +862,8 @@ mod tests {
         bare.candidates = vec!["alpha.lookup".into(), "beta.lookup".into()];
         let mut unknown = finding(3, FindingKind::UnknownTool, None);
         unknown.tool = "repo.list_isues".into();
-        let mut typed = finding(4, FindingKind::ArgumentType, Some("limit"));
-        typed.expected_type = Some("int".into());
+        let typed = finding(4, FindingKind::ArgumentType, Some("limit"));
+        let functions = takes("limit", "int");
         for (finding, said) in [
             (
                 bare,
@@ -889,8 +888,20 @@ mod tests {
                  title, head, base, body",
             ),
         ] {
-            assert_eq!(describe(&finding, &Functions::new(), &secrets), said);
+            assert_eq!(describe(&finding, &functions, &secrets), said);
         }
+    }
+
+    /// The request's functions, `repo.create_pull_request`'s parameter
+    /// `parameter` taking `annotation` in its stub.
+    fn takes(parameter: &str, annotation: &str) -> Functions {
+        Functions::from([(
+            "repo.create_pull_request".to_owned(),
+            callgate_proto::typecheck::Signature {
+                parameters: vec![(parameter.to_owned(), annotation.to_owned())],
+                keywords: None,
+            },
+        )])
     }
 
     /// A run's `wall_ms` long enough that a test's own wall decides.
@@ -1180,14 +1191,14 @@ mod tests {
 
     /// Text in a finding is escaped by the project's rule
     /// (`callgate_proto::text`), not only control characters: a bidi
-    /// control or a zero-width character in a type the checker names is
-    /// written as an escape, never raw.
+    /// control or a zero-width character in a type the stub names (from a
+    /// server's schema) is written as an escape, never raw.
     #[test]
     fn exe_005_text_in_a_finding_is_escaped_by_the_projects_rule() {
         let secrets = LoadedSecrets::default();
-        let mut typed = finding(4, FindingKind::ArgumentType, Some("limit"));
-        typed.expected_type = Some("Literal['a\u{202e}b', 'c\u{200b}d']".into());
-        let said = describe(&typed, &Functions::new(), &secrets);
+        let typed = finding(4, FindingKind::ArgumentType, Some("limit"));
+        let functions = takes("limit", "Literal['a\u{202e}b', 'c\u{200b}d']");
+        let said = describe(&typed, &functions, &secrets);
         assert!(
             said.contains("Literal['a\\u{202e}b', 'c\\u{200b}d']"),
             "{said}"
