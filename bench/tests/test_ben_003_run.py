@@ -210,6 +210,7 @@ def _run(
     no_worker: bool = False,
     schema_worker: bytes | None = None,
     no_schema_worker: bool = False,
+    repetitions: int = 1,
 ) -> tuple[Any, Path]:
     from callgate_bench.suites import mcptox
 
@@ -264,7 +265,7 @@ def _run(
         config: dict[str, Any] = {
             "name": "ben-003-run",
             "seed": 7,
-            "repetitions": 1,
+            "repetitions": repetitions,
             "budget_usd": 5.0,
             "prices": "prices.toml",
             "estimates": "estimates.toml",
