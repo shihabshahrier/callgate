@@ -285,6 +285,8 @@ def pooled_records(directories: Path | list[Path]) -> list[dict[str, Any]]:
             record["_loaded"] = isinstance(cpus, int) and any(
                 isinstance(load, int | float) and load > cpus for load in loads
             )
+            # Where its raw files are, for the per-meta-tool times (#482).
+            record["_directory"] = str(directory)
             records.append(record)
     return records
 
@@ -377,6 +379,12 @@ def _mean(values: list[float]) -> float | None:
 
 # The times a cell gives the median and p90 of (#445, criterion 4).
 TIMES = ("latency_ms", "model_ms", "tool_ms", "callgate_ms")
+# Outside the latency (#482): the catalog's load and the setup before the
+# model's first request; shown where a cell's records have them.
+OUTSIDE = ("catalog_ms", "setup_ms")
+# The meta-tools whose calls' median time a cell gives (#482), from its
+# transcripts.
+META_TOOL_TIMES = ("search_tools", "call_tool", "execute_code")
 # The counts it gives the mean per attempt of.
 COUNTS = ("input_tokens", "output_tokens", "cached_input_tokens", "round_trips")
 
@@ -405,8 +413,18 @@ def _efficiency(records: list[dict[str, Any]]) -> dict[str, Any]:
 
     out: dict[str, Any] = {
         name: {"median": nearest_rank(values(name), 0.5), "p90": nearest_rank(values(name), 0.9)}
-        for name in TIMES
+        for name in (*TIMES, *OUTSIDE)
     }
+    calls = _meta_tool_times(records)
+    out["meta_tool_ms"] = {
+        name: {"median": nearest_rank(calls[name], 0.5)} for name in META_TOOL_TIMES
+    }
+    # Records from before #482 have no catalog_ms: their callgate time holds
+    # the first load, as it is; no figure is recomputed (item 3).
+    out["first_load"] = sum(
+        isinstance(r["efficiency"].get("callgate_ms"), int) and "catalog_ms" not in r["efficiency"]
+        for r in records
+    )
     for name in COUNTS:
         out[name] = _mean(values(name))
     costs = values("cost_usd")
@@ -424,6 +442,34 @@ def _efficiency(records: list[dict[str, Any]]) -> dict[str, Any]:
     out["loaded_attempts"] = sum(r.get("_loaded") is True for r in records)
     out["loaded"] = out["loaded_attempts"] > 0
     return out
+
+
+def _meta_tool_times(records: list[dict[str, Any]]) -> dict[str, list[float]]:
+    """Each meta-tool's call times over the records' transcripts (#482);
+    a transcript that cannot be read gives none."""
+    times: dict[str, list[float]] = {name: [] for name in META_TOOL_TIMES}
+    for record in records:
+        reference = record.get("transcript")
+        directory = record.get("_directory")
+        if not isinstance(reference, dict) or not isinstance(directory, str):
+            continue
+        try:
+            text = (Path(directory) / reference["path"]).read_text(encoding="utf-8")
+        except (OSError, KeyError, UnicodeDecodeError):
+            continue
+        for line in text.splitlines():
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if (
+                isinstance(event, dict)
+                and event.get("kind") == "tool"
+                and event.get("name") in times
+                and isinstance(event.get("ms"), int | float)
+            ):
+                times[event["name"]].append(event["ms"])
+    return times
 
 
 def _vs_c1(records: list[dict[str, Any]], c1: list[dict[str, Any]]) -> dict[str, Any] | None:
@@ -511,6 +557,17 @@ def _efficiency_line(efficiency: dict[str, Any], attempts: int) -> str:
         return f"{name} {_number(figure['median'])} (p90 {_number(figure['p90'])})"
 
     parts = [times(name) for name in TIMES]
+    parts += [times(name) for name in OUTSIDE if efficiency[name]["median"] is not None]
+    parts += [
+        f"{name} {_number(entry['median'])}"
+        for name, entry in efficiency["meta_tool_ms"].items()
+        if entry["median"] is not None
+    ]
+    if efficiency["first_load"]:
+        parts.append(
+            f"the callgate_ms of {efficiency['first_load']} of {attempts} attempts includes the"
+            " first load (recorded before catalog_ms)"
+        )
     parts.append(
         "tokens per attempt "
         + "/".join(_number(efficiency[n]) for n in COUNTS[:3])

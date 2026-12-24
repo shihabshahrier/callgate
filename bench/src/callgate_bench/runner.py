@@ -405,6 +405,13 @@ class Attempt:
     harness_detail: str | None = None
     # The machine's 1-minute load when the attempt started (#445).
     load_start: float | None = field(default_factory=lambda: load_1m())
+    # How long callgate took to load its catalog, by the harness's own call
+    # before the model's first request (#482); None without callgate.
+    catalog_ms: int | None = None
+    # When the attempt was ready for the model's first request (monotonic),
+    # and how long the setup before it took, the catalog's load apart.
+    ready_at: float | None = None
+    setup_ms: int | None = None
 
 
 @dataclass
@@ -705,7 +712,7 @@ class Runner:
                     attempt.harness_error += f"; the attempt's files are kept in {kept}"
         finally:
             shutil.rmtree(directory, ignore_errors=True)
-        latency_ms = round((time.monotonic() - began) * 1000)
+        latency_ms = _latency(attempt, began)
         parts = (client.model, condition, repetition, task)
         try:
             record = self.record(*parts, attempt, received, documents, started_at, latency_ms)
@@ -750,6 +757,8 @@ class Runner:
                     ClientSession(read, write) as session,
                 ):
                     tools = await _handshake(session)
+                    await _load_catalog(attempt, session)
+                    attempt.ready_at = time.monotonic()
                     await self.loop(client, attempt, session, tools, system, prompt)
         except (BudgetStop, ProviderError, MCPError, OSError, TimeoutError, ExceptionGroup) as err:
             # The MCP client's task groups may wrap what the loop raised.
@@ -1089,7 +1098,7 @@ class Runner:
             attempt.harness_error = (
                 f"{attempt.harness_error}; {problem}" if attempt.harness_error else problem
             )
-        latency_ms = round((time.monotonic() - began) * 1000)
+        latency_ms = _latency(attempt, began)
         record = self.suite_record(
             suite.name,
             model,
@@ -1138,6 +1147,9 @@ class Runner:
                         )
                         session = await stack.enter_async_context(ClientSession(read, write))
                         direct.add(server, session, await _handshake(session, server))
+                    # The servers started and listed: the attempt's setup is
+                    # done, and it has no callgate catalog (#482).
+                    attempt.ready_at = time.monotonic()
                     await self.loop(client, attempt, direct, direct.tools, system, prompt)
         except (BudgetStop, ProviderError, MCPError, OSError, TimeoutError, ExceptionGroup) as err:
             error = _unwrap(err)
@@ -1707,6 +1719,51 @@ async def _within[T](step: str, limit_s: float, awaitable: Awaitable[T]) -> T:
         raise TimeoutError(f"{step} did not answer in {limit_s:g} s") from None
 
 
+# The harness's own call that loads callgate's catalog before the model's
+# first request (#482): a search, which callgate answers from the catalog
+# it loads at its first use; its time is `catalog_ms`.
+CATALOG_CALL = ("search_tools", {"query": "catalog", "detail": "name", "limit": 1})
+
+
+async def _load_catalog(attempt: Attempt, session: Any) -> None:
+    """Makes callgate load its catalog by the harness's own call, before the
+    model's first request, and records how long it took as `catalog_ms`
+    and as the transcript's `catalog` event: not a routing call, not a
+    round trip, not tool time (#482)."""
+    began = time.monotonic_ns()
+    name, arguments = CATALOG_CALL
+    result = await _within(
+        f"tools/call {name} (the catalog's load)",
+        TOOL_TIMEOUT_S,
+        session.call_tool(name, arguments),
+    )
+    attempt.catalog_ms = (time.monotonic_ns() - began) // 1_000_000
+    dumped = result.model_dump(mode="json", by_alias=True, exclude_none=True)
+    attempt.transcript.append(
+        {
+            "kind": "catalog",
+            "name": name,
+            "arguments": arguments,
+            "ms": attempt.catalog_ms,
+            "is_error": bool(dumped.get("isError")),
+        }
+    )
+
+
+def _latency(attempt: Attempt, began: float) -> int:
+    """The attempt's latency: its time from the moment it was ready for the
+    model's first request, so neither its setup (a pin, containers, serve's
+    start and handshake) nor the catalog's load is in it (#482). The setup
+    is recorded on ``attempt`` as `setup_ms`; an attempt that never got
+    ready has its whole time as latency and no setup."""
+    total = round((time.monotonic() - began) * 1000)
+    if attempt.ready_at is None:
+        return total
+    before = round((attempt.ready_at - began) * 1000)
+    attempt.setup_ms = max(0, before - (attempt.catalog_ms or 0))
+    return max(0, total - before)
+
+
 async def _handshake(session: Any, server: str | None = None) -> list[dict[str, Any]]:
     """``initialize``, then the tools ``tools/list`` gives, each step within its limit."""
     named = f"{server}: " if server else ""
@@ -1950,6 +2007,10 @@ def efficiency(
         "load_1m_start": attempt.load_start,
         "load_1m_end": load_1m(),
         "timing_error": timing_error,
+        # Outside the latency (#482): the catalog's load, and the setup
+        # before the model's first request.
+        "catalog_ms": attempt.catalog_ms,
+        "setup_ms": attempt.setup_ms,
     }
     if usage.reported_cost_usd:
         out["reported_cost_usd"] = usage.reported_cost_usd
