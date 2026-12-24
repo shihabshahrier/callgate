@@ -591,8 +591,13 @@ mod tests {
     #[tokio::test]
     async fn exe_005_a_slow_or_dead_checker_leaves_the_script_unchecked() {
         let dir = tempfile::tempdir().expect("dir");
-        // `ready` as a frame: its 4-byte length (29), then the JSON.
-        let ready = r#"printf '\000\000\000\035{"type":"ready","protocol":1}'"#;
+        // `ready` as a frame: its 4-byte length, then the JSON, at the
+        // protocol version the host expects.
+        let json = format!(
+            r#"{{"type":"ready","protocol":{}}}"#,
+            callgate_proto::PROTOCOL_VERSION
+        );
+        let ready = format!(r"printf '\000\000\000\{:03o}{json}'", json.len());
         let fake = |name: &str, then: &str| {
             let path = dir.path().join(name);
             std::fs::write(&path, format!("#!/bin/sh\n{ready}\n{then}\n")).expect("script");
