@@ -2537,4 +2537,59 @@ mod tests {
             .collect();
         assert_eq!(errors, [json!(NOT_ASKED), json!(WENT_AWAY)]);
     }
+
+    /// Item 2 of the architect's review of #469 (8031831718): a retry's
+    /// bound runs from the call's mark, not from the retry's drive. On a
+    /// paused clock: a call marked `suspending_wait` less 5 s before the
+    /// retry drives it is waited for 5 s at most; one marked longer ago
+    /// than `suspending_wait` is not waited for at all. Either way the
+    /// answer is `run_resuming` and the call is kept for the next retry.
+    /// The mark's time is tokio's, so the paused clock moves it.
+    #[tokio::test(start_paused = true)]
+    async fn app_002_a_suspending_calls_bound_runs_from_its_mark() {
+        let (approver, _) = approver(60_000);
+        let mcp = approver.mcp().expect("the MCP channel");
+        let wait = approver.suspending_wait();
+        let five = std::time::Duration::from_secs(5);
+        for (before, at_most) in [
+            (wait - five, five),
+            (wait + five, std::time::Duration::ZERO),
+        ] {
+            let from = CallContext::new().with_ask(ClientAsk::InputRequired);
+            let waiting = approver.start(&from, |context| async move {
+                context
+                    .stored_waits()
+                    .expect("the call's marks")
+                    .suspending();
+                std::future::pending::<Result<CallToolResult, ErrorData>>().await
+            });
+            waiting.stored.until_suspending().await;
+            tokio::time::sleep(before).await;
+            let began = tokio::time::Instant::now();
+            let driven = approver
+                .drive_within(
+                    mcp,
+                    waiting,
+                    Some(Suspending {
+                        approval_id: "apr_1",
+                        run_id: "run_1",
+                        script: true,
+                    }),
+                )
+                .await
+                .expect("driven");
+            let took = began.elapsed();
+            assert!(
+                matches!(driven, Driven::Bounded(_)),
+                "{before:?} after the mark: not run_resuming"
+            );
+            assert!(
+                took <= at_most,
+                "{before:?} after the mark, the retry waited {took:?}, not {at_most:?} at most: \
+                 its bound runs from the retry, not from the mark"
+            );
+            assert_eq!(mcp.len(), 1, "the call is not kept for the next retry");
+            lock(&mcp.waiting).clear();
+        }
+    }
 }
