@@ -23,7 +23,8 @@
     "approval_wait_ms": null,
     "cached_input_tokens": 12000,
     "load_1m_start": 0.42,
-    "load_1m_end": 0.51
+    "load_1m_end": 0.51,
+    "timing_error": null
   },
   "success": {
     "passed": true,

@@ -99,6 +99,7 @@ NEW_KEYS = (
     "cached_input_tokens",
     "load_1m_start",
     "load_1m_end",
+    "timing_error",
 )
 
 

@@ -13,7 +13,9 @@ The architect's review (8035361572, fixes 1 and 2) and its addition
   cover. ``callgate_ms`` is the tool time less both. Calls gathered by a
   script run together and wait together: two of 300 ms are about 300 ms on
   the wall, not 600.
-- A result marked ``replayed`` is not downstream time in this attempt.
+- A result later replayed counts its original send's interval once: a
+  replay is a count on that result, not a send of its own (the architect's
+  delta read of #473 at 569b3918).
 - A call whose result has no ``at`` or no integer ``duration_ms``, or an
   approval with no ``at`` or no integer ``latency_ms``, gives null: no
   guess.
@@ -47,7 +49,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from fakes import link_workers, real_callgate, real_run, reference_model
+from fakes import link_workers, real_callgate, real_run, reference_model, run_bench
 from test_ben_001_timing import _single_tasks, _slow_tool_run
 
 # The wall time every document's times are counted from.
@@ -182,10 +184,11 @@ def test_ben_001_timing_a_wait_under_a_running_call_is_not_counted_twice() -> No
     assert own == 1300 - 1000 - 200, own
 
 
-def test_ben_001_timing_a_replayed_result_is_not_downstream_time() -> None:
-    # Served from the journal on a resume, not sent to the server again.
+def test_ben_001_timing_a_replayed_result_counts_its_original_interval_once() -> None:
+    # The replays are a count on the result, whose `at` and `duration_ms`
+    # stay the original send's, which was this attempt's.
     calls = [_call(1, 1300, 300), _call(2, 2500, 500, replayed=1)]
-    assert callgate_time(400, "C2", [_document(calls)]) == (100, None)
+    assert callgate_time(900, "C2", [_document(calls)]) == (100, None)
 
 
 def test_ben_001_timing_a_denied_call_adds_nothing() -> None:
@@ -365,9 +368,8 @@ def test_ben_001_timing_a_records_callgate_ms_is_from_runs_shows_result_times(
             assert isinstance(result.get("at"), str), result
             assert RFC3339_MS.fullmatch(result["at"]), result
             assert isinstance(result["duration_ms"], int), result
-            if result["replayed"] == 0:
-                end = _ms(result["at"])
-                intervals.append((end - result["duration_ms"], end))
+            end = _ms(result["at"])
+            intervals.append((end - result["duration_ms"], end))
     assert intervals, documents
     efficiency = record["efficiency"]
     remainder = efficiency["tool_ms"] - _union(intervals)
@@ -399,10 +401,13 @@ os.execv(inner, [inner, *args])
 """
 
 
-def test_ben_001_timing_a_journal_claiming_more_than_the_tool_time_is_a_harness_error(
+def test_ben_001_timing_a_journal_claiming_more_than_the_tool_time_keeps_the_grade(
     tmp_path: Path,
 ) -> None:
-    # The sources disagree: a figure clamped to 0 would hide it.
+    # The sources disagree: a figure clamped to 0 would hide it, and a
+    # harness error would throw away a paid attempt's grade. The grade
+    # stands; the figures are null and `timing_error` says why (the
+    # architect's delta read of #473 at 569b3918).
     real = real_callgate()
     doctor = tmp_path / "doctor"
     doctor.mkdir()
@@ -434,7 +439,15 @@ def test_ben_001_timing_a_journal_claiming_more_than_the_tool_time_is_a_harness_
     ]
     assert durations and min(durations) >= 600000, durations
     efficiency = record["efficiency"]
-    error = record["harness_error"]
+    assert record["harness_error"] is None, record
+    error = efficiency["timing_error"]
     assert isinstance(error, str), record
     assert str(efficiency["tool_ms"]) in error, error
     assert efficiency["callgate_ms"] is None, efficiency
+    assert efficiency["approval_wait_ms"] is None, efficiency
+    # The run and the report say how many attempts have no callgate time.
+    line = "1 of 1 attempts have no callgate time"
+    assert line in run.done.err, run.done.err
+    report = run_bench("report", run.out)
+    assert report.code == 0, report.err
+    assert line in report.out, report.out
