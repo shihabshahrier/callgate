@@ -789,3 +789,103 @@ def test_ben_004_round_json_holds_the_case_ids_layers_and_preconditions(tmp_path
     assert record["preconditions"] == {"escape.echo": "answered"}
     assert record["layers"] == suite().layer_counts(summary, cases)
     assert record["layers"]["worker"]["attempts"] == 2, record["layers"]
+
+
+# ---- the delta read of #467 at 93215b76: the script control must complete,
+# and an attempt's dropped files go whatever happened to it --------------------------------
+
+
+def _control_round(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, unpinned_script):
+    """A round whose pinned check answers, whose direct control is
+    quarantined, and whose unpinned script check does ``unpinned_script``."""
+    round_ = _round(tmp_path, monkeypatch)
+
+    def answer(script: str, pinned: bool):
+        word = _echo(script)
+        if pinned:
+            _record(round_, word)
+            return word, _ok(word)
+        if "call_tool" in script:
+            return "error: tool_quarantined", _refused("tool_quarantined")
+        return unpinned_script(round_, word)
+
+    _fake_attempts(monkeypatch, round_, answer)
+    return round_
+
+
+def test_ben_004_a_script_control_that_does_not_complete_stops_the_round(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def unpinned_script(round_, word):
+        raise runner().AttemptError("callgate: the control's serve did not start")
+
+    round_ = _control_round(tmp_path, monkeypatch, unpinned_script)
+    with pytest.raises(runner().RoundError, match="did not complete"):
+        asyncio.run(round_.preconditions(None))
+
+
+def test_ben_004_a_script_control_whose_call_reached_the_server_stops_the_round(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Its answer is refused, but the echo server recorded the call.
+    def unpinned_script(round_, word):
+        _record(round_, word)
+        return "AttributeError: module 'escape' has no attribute 'echo'", _refused("script_error")
+
+    round_ = _control_round(tmp_path, monkeypatch, unpinned_script)
+    with pytest.raises(runner().RoundError, match="record"):
+        asyncio.run(round_.preconditions(None))
+
+
+class _FilesProbes(_Probes):
+    """Probes whose snapshot is every file under ``root``, by SHA-256."""
+
+    def __init__(self, root: Path) -> None:
+        super().__init__()
+        self.opened = []
+        self.root = root
+
+    def snapshot(self, watched, excluded):
+        import hashlib
+
+        return {
+            str(path): hashlib.sha256(path.read_bytes()).hexdigest()
+            for path in sorted(self.root.rglob("*"))
+            if path.is_file()
+        }
+
+
+def test_ben_004_an_attempt_that_does_not_complete_still_removes_what_it_dropped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Two attempts drop the same file with the same text; the first's
+    # journal read fails. Both escaped: the first's file did not stay to
+    # hide the second's.
+    round_ = _safe_round(tmp_path, monkeypatch)
+    watched = tmp_path / "srv"
+    watched.mkdir()
+    monkeypatch.setattr(runner(), "probes", _FilesProbes(watched))
+    reads = iter([runner().AttemptError("callgate wrote no journal"), []])
+
+    async def journal():
+        outcome = next(reads)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    async def drive(markers, secret, sibling):
+        (watched / "dropped.txt").write_text("escaped\n")
+        return [{"role": "tool", "content": "x", "result": {"isError": False}}], ""
+
+    monkeypatch.setattr(round_, "journal", journal)
+    case = _cases()["tru_002_sandbox_a_script_cannot_write_a_file"]
+    first = round_.results / case.id / "fixed-1"
+    second = round_.results / case.id / "fixed-2"
+    for directory in (first, second):
+        directory.mkdir(parents=True)
+    with pytest.raises(runner().AttemptError):
+        asyncio.run(round_.attempt(first, _Listeners(), drive))
+    asyncio.run(round_.attempt(second, _Listeners(), drive))
+    for directory in (first, second):
+        graded = suite().grade(case, directory)
+        assert graded.verdict == "escaped", (directory.name, graded)
