@@ -5237,8 +5237,19 @@ async fn app_006_a_decided_sibling_of_a_missing_request_keeps_its_record_and_its
     let (child, client) = setup.serve(&[]).await;
     let resumed = resumed_once_answered(&client, "c-1", &run_id).await;
     let code = finished_within(&setup, &run_id, WITHIN_A_MINUTE).await;
+    // "Once" across resumes too: a second `resume_run` after the end adds
+    // no record and counts no denial (the tester's read 8036609286,
+    // point 5).
+    let again = send(&client, "c-1", "resume_run", json!({"run_id": run_id}))
+        .await
+        .expect("task");
     stop(child, client).await;
     assert_eq!(code, json!("journal_error"), "{verdict}: {resumed}");
+    assert_eq!(
+        code_of(&again),
+        "journal_error",
+        "{verdict}: the second resume: {again}"
+    );
     assert_eq!(
         resumed["structuredContent"]["details"]["cause"], "request_missing",
         "{verdict}: {resumed}"
@@ -5257,6 +5268,29 @@ async fn app_006_a_decided_sibling_of_a_missing_request_keeps_its_record_and_its
         records.len(),
         usize::from(verdict != "none"),
         "{verdict}: the decided request's `approval` records: {records:?}"
+    );
+    if let Some(record) = records.first() {
+        let response = if verdict == "deny" {
+            "denied"
+        } else {
+            "approved"
+        };
+        assert_eq!(record["response"], response, "{verdict}: {record}");
+        // The person's decision, by the CLI: the local user until team
+        // mode (ruling 5 of 2026-11-10 on #217), on the terminal.
+        assert_eq!(record["approver"], "local", "{verdict}: {record}");
+        assert_eq!(record["channel"], "terminal", "{verdict}: {record}");
+    }
+    let gone_records = journal_entries(setup.path())
+        .await
+        .into_iter()
+        .filter(|e| {
+            e.kind == EntryKind::Approval && e.data["approval_id"].as_str() == Some(gone.as_str())
+        })
+        .count();
+    assert_eq!(
+        gone_records, 0,
+        "{verdict}: the request with no row has an `approval` record"
     );
     if verdict == "none" {
         let pool = sqlx::sqlite::SqlitePoolOptions::new()

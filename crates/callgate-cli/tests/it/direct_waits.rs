@@ -6120,6 +6120,9 @@ async fn app_006_a_script_claimed_again_after_its_asking_call_was_sent_answers_u
         "the run ended before the kill: {before:?}"
     );
     assert_eq!(setup.called("transfer"), 1, "the transfer was sent again");
+    // `svc.ping()` ran before the script asked: the replay serves it from
+    // the journal (the tester's read 8036609286, point 4).
+    assert_eq!(setup.called("ping"), 1, "the ping was sent again");
     assert_eq!(
         code_of(&next),
         "unknown_outcome",
@@ -6330,4 +6333,116 @@ async fn update_entries(dir: &Path, statement: &'static str, run_id: &str) -> u6
     )
     .await;
     changed
+}
+
+/// Item 2 of the delta read of #466, its first bullet, built as the
+/// tester's read 8036609286 (point 3) describes: a chain that holds an
+/// `allow` with no outcome and then a `run_finished`. The run's approved
+/// transfer is out when its `serve` is killed; the test clock then passes
+/// the approval's expiry, so the next start's sweep ends the run
+/// `approval_expired` (an approval not used in time) and leaves the sent
+/// transfer with no result. The row is then found claimed with nothing
+/// kept and the request's row gone. The next claimer answers with the end
+/// in the chain and journals nothing: the whole chain is the same after
+/// it. Before the fix the one-call path journaled `unknown_outcome` for
+/// the transfer and a second `run_finished`.
+#[rstest::rstest]
+#[case::call(false)]
+#[case::script(true)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_claimer_after_an_end_that_left_a_sent_call_without_its_outcome_journals_nothing(
+    #[case] script: bool,
+) {
+    let what = if script { "script" } else { "call" };
+    let setup = Setup::with("code", "0s", TRANSFERS_ASK);
+    let clock = setup.path().join("clock");
+    set_clock(&clock, 0);
+    let env = [("CALLGATE_TEST_CLOCK", clock.to_str().expect("a UTF-8 path"))];
+    let (mut child, client) = setup.serve_with(&env).await;
+    let answer = if script {
+        setup.past_plans(&client, "c1", TRANSFER_SCRIPT).await
+    } else {
+        call_tool(&client, Some("c1"), "svc.transfer", json!({"order": "o-1"})).await
+    };
+    let (run, id) = waiting(&answer);
+    setup.approve(&id).await;
+    {
+        let resumed = resume_run(&client, Some("c1"), &run);
+        tokio::pin!(resumed);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while setup.called("transfer") == 0 {
+            tokio::select! {
+                answer = resumed.as_mut() => panic!("{what}: the resume answered before its transfer was out: {answer}"),
+                () = tokio::time::sleep(Duration::from_millis(20)) => {}
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{what}: the transfer was never sent"
+            );
+        }
+    }
+    let _ = child.start_kill();
+    let _ = child.wait().await;
+    drop(client);
+    set_clock(&clock, 2 * 3600);
+    let (child, client) = setup.serve_with(&env).await;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while ends(setup.path(), &run).await.is_empty() {
+        assert!(
+            Instant::now() < deadline,
+            "{what}: the start sweep did not end the run in 30 s"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    stop(child, client).await;
+    let before = chain(setup.path(), &run).await;
+    // The premise: one end, `approval_expired`, after an `allow` that has
+    // no result.
+    let ended = ends(setup.path(), &run).await;
+    assert_eq!(ended.len(), 1, "{what}: {ended:?}");
+    assert_eq!(ended[0]["code"], "approval_expired", "{what}: {ended:?}");
+    let last_end = before
+        .iter()
+        .rposition(|(kind, _)| *kind == callgate_journal::EntryKind::RunFinished)
+        .expect("an end");
+    let unanswered: Vec<u64> = before[..last_end]
+        .iter()
+        .filter(|(kind, data)| {
+            *kind == callgate_journal::EntryKind::Decision && data["verdict"] == "allow"
+        })
+        .filter_map(|(_, data)| data["sequence"].as_u64())
+        .filter(|seq| {
+            !before.iter().any(|(kind, data)| {
+                *kind == callgate_journal::EntryKind::Result
+                    && data["sequence"].as_u64() == Some(*seq)
+            })
+        })
+        .collect();
+    assert_eq!(
+        unanswered.len(),
+        1,
+        "{what}: not one allow with no outcome before the end: {before:?}"
+    );
+    let (child, client) = setup.serve_with(&env).await;
+    claimed_by_a_stopped_claimer(setup.path(), &run).await;
+    remove_request(setup.path(), &id).await;
+    let next = resume_run(&client, Some("c1"), &run).await;
+    stop(child, client).await;
+    let after = chain(setup.path(), &run).await;
+    assert_eq!(
+        code_of(&next),
+        "approval_expired",
+        "{what}: the claimer did not answer with the end in the chain: {next}"
+    );
+    assert_eq!(
+        after[before.len().min(after.len())..],
+        [],
+        "{what}: the claimer journaled after the end: {next}"
+    );
+    assert_eq!(after, before, "{what}: the chain changed: {next}");
+    assert_eq!(
+        setup.called("transfer"),
+        1,
+        "{what}: the transfer was sent again"
+    );
 }

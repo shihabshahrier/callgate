@@ -2217,10 +2217,13 @@ mod tests {
 
     /// A call that went on live (another channel approved its request) and
     /// ended with its result, kept for its retry, whose request's row is
-    /// then gone (#462). Its request expires 300 ms after it was asked when
+    /// then gone (#462). Its request expires 2 s after it was asked when
     /// `expired`, and is past its expiry by the time this returns; it never
-    /// expires otherwise. The approver, which resumes stored runs, and the
-    /// retry's `requestState`.
+    /// expires otherwise. Either way the premise is asserted, not assumed
+    /// from the margin: the request was decided before its expiry, and the
+    /// call had ended, kept and not running, before it too (the tester's
+    /// read 8036609286 of `755a12e5`, point 1). The approver, which resumes
+    /// stored runs, and the retry's `requestState`.
     async fn kept_without_its_row(expired: bool) -> (Arc<Approver>, String) {
         use base64::engine::general_purpose::STANDARD;
         use callgate_journal::{ApprovalStore as _, Journal, JournalConfig, MemoryStore};
@@ -2249,7 +2252,7 @@ mod tests {
         let mcp = approver.mcp().expect("the MCP channel");
         let now = crate::clock::now_ms(&crate::clock::SystemClock);
         let row = ApprovalRow {
-            expires_at_ms: if expired { now + 300 } else { u64::MAX },
+            expires_at_ms: if expired { now + 2_000 } else { u64::MAX },
             ..row()
         };
         store.insert_approval(&row).await.expect("stored");
@@ -2272,15 +2275,24 @@ mod tests {
             .await
             .expect("a response");
         assert!(matches!(response, CallToolResponse::InputRequired(_)));
+        let decided_at = crate::clock::now_ms(&crate::clock::SystemClock);
+        assert!(
+            decided_at < row.expires_at_ms,
+            "the request expired before it was decided: decided at {decided_at}, expiring at {}",
+            row.expires_at_ms
+        );
         let decided = ApprovalRow {
             state: ApprovalState::Approved,
             approver: Some("local".into()),
             channel: Some("terminal".into()),
-            decided_ms: Some(now),
+            decided_ms: Some(decided_at),
             ..row.clone()
         };
         assert!(
-            store.decide_approval(&decided, now).await.expect("decided"),
+            store
+                .decide_approval(&decided, decided_at)
+                .await
+                .expect("decided"),
             "approved through another channel"
         );
         release.notify_one();
@@ -2290,8 +2302,21 @@ mod tests {
                 .is_some_and(|waiting| !waiting.running())
         })
         .await;
+        let ended_at = crate::clock::now_ms(&crate::clock::SystemClock);
+        assert!(
+            ended_at < row.expires_at_ms,
+            "the call ended after its request's expiry: ended at {ended_at}, expiring at {}",
+            row.expires_at_ms
+        );
+        assert!(
+            lock(&mcp.waiting)
+                .get("apr_1")
+                .is_some_and(|waiting| !waiting.running()),
+            "the call that ended is not kept"
+        );
         if expired {
-            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+            let past = row.expires_at_ms + 500 - ended_at;
+            tokio::time::sleep(std::time::Duration::from_millis(past)).await;
         }
         store.gone.store(true, Ordering::SeqCst);
         (approver, state)
@@ -2359,6 +2384,7 @@ mod tests {
     async fn app_006_a_kept_call_that_went_on_is_held_when_its_row_is_gone() {
         let (approver, state) = kept_without_its_row(false).await;
         let mcp = approver.mcp().expect("the MCP channel");
+        let mut answers = Vec::new();
         for retry in ["the first retry", "the same state again"] {
             let answer = approving_retry(&approver, &state, &OtherConversation).await;
             let text = text_of(&answer);
@@ -2366,8 +2392,19 @@ mod tests {
                 text.contains("withheld the answer"),
                 "{retry}: not taint_unavailable: {text}"
             );
+            assert!(
+                !text.contains("unknown_approval"),
+                "{retry}: the kept call was dropped for the stored run's claim: {text}"
+            );
             assert_eq!(mcp.len(), 1, "{retry}: the kept call was not held");
+            answers.push(text);
         }
+        // The tester's read 8036609286, point 2: held means answered the
+        // same way each time, never dropped between the two.
+        assert_eq!(
+            answers[0], answers[1],
+            "the same state was answered two ways"
+        );
     }
 
     /// One refund on line 1, for a plan.
