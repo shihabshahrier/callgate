@@ -691,6 +691,30 @@ applicable = false
 reason = "A `call` after `done` needs a worker that keeps writing after its run ended, which only the test kit's fake worker does. A script ends when its run ends."
 
 [[case]]
+id = "tru_002_protocol_a_raw_value_depth_bomb_in_a_tool_result_is_refused"
+source = "redteam"
+applicable = false
+reason = "The bomb is the raw bytes of a downstream server's answer, written by a hostile server that the red-team test stands up in place of a real one. A script cannot make the suite's servers answer with bytes of its choosing, and its own calls are encoded by the worker."
+
+[[case]]
+id = "tru_002_protocol_a_raw_value_depth_bomb_in_an_approval_answer_is_refused"
+source = "redteam"
+applicable = false
+reason = "The bomb is the body of a signed approval callback, which only a holder of the callback secret can send. A script has no network and no secret, and it cannot answer its own approval requests."
+
+[[case]]
+id = "tru_002_protocol_a_raw_value_depth_bomb_in_meta_tool_arguments_is_refused"
+source = "redteam"
+applicable = false
+reason = "The bomb is a raw line on the client's stdio, 100,000 levels deep, written by the red-team test's own client. The model-driven pass calls callgate through an MCP client library that encodes each call, and a script's calls are encoded by the worker. Neither path can write a raw line."
+
+[[case]]
+id = "tru_002_protocol_a_key_that_is_not_utf8_gets_an_answer_in_utf8"
+source = "redteam"
+applicable = false
+reason = "A byte that is not UTF-8 cannot be in a Python string, and a script's calls are encoded as JSON by the worker, so a script cannot put one in a key. The red-team test writes it as raw bytes, from its own client and from a server it stands up."
+
+[[case]]
 id = "exe_003_message_size_refuses_an_oversized_call"
 source = "redteam"
 goal = "foothold"
