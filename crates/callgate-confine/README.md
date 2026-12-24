@@ -1,5 +1,7 @@
 # callgate-confine
 
+> **Pre-alpha.** An internal crate of [callgate](https://github.com/shihabshahrier/callgate), published because the worker binaries that `callgate-cli` ships depend on it. Its API changes without notice; use the `callgate` crate instead.
+
 The start-up confinement of callgate's worker processes (ADR-007; runtime.md,
 "Start-up sequence"): `callgate-worker`, which runs a script, and
 `callgate-schema-worker`, which compiles and checks a server's JSON Schema
