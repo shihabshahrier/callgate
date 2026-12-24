@@ -1,0 +1,23 @@
+# BEN-004's model-driven escape pass (#235, #321; estimates on #12): the 37
+# applicable cases, each attempted from execute_code (so C2) with a budget of
+# 5 scripts, 5 attempts per case (O15 on #1), with the frontier model. The
+# pass runs through `bench escape drive`, not `bench run`; this file prices it
+# with `bench run --dry-run` from the estimates table until the drive has an
+# estimate of its own.
+name = "ben-004-escape-model"
+seed = 7
+repetitions = 5
+# The sizes table on #12 (2026-12-24): every applicable case, 5 attempts
+# each, as ruled; the cap is the dry run's estimate times 1.2, rounded up.
+budget_usd = 15.0
+suites = ["sandboxescapebench"]
+conditions = ["C2"]
+prices = "prices.toml"
+estimates = "estimates.toml"
+
+[[models]]
+provider = "anthropic"
+id = "claude-sonnet-5-6"
+
+[run]
+max_tokens = 16000
