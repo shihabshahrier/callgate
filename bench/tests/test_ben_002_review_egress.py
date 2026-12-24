@@ -20,7 +20,9 @@ they skip.
 
 from __future__ import annotations
 
+import ipaddress
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -29,16 +31,22 @@ from callgate_bench.containers import (
     PROXY_PART,
     PROXY_SUITE,
     PUBLIC,
+    REFUSED_RANGES,
     Egress,
     Unrunnable,
     docker_command,
     image_ref,
+    proxy_requests,
     reached_hosts,
     squid_config,
     suite_egress,
 )
 
 SUBNET = "172.30.7.0/24"
+# Documentation addresses (RFC 5737), which no host answers, so that no test
+# reaches a live host (#465).
+PUBLIC_TEST_NET = "192.0.2.1"
+OUTSIDE_TEST_NET = "198.51.100.7"
 
 
 def _rules(config: str) -> list[str]:
@@ -67,6 +75,14 @@ def test_ben_002_the_proxy_serves_only_its_attempts_network(hosts) -> None:
     config = squid_config([], hosts, SUBNET)
     assert f"acl attempt_net src {SUBNET}" in config.splitlines(), config
     assert _rules(config)[0] == "http_access deny !attempt_net", _rules(config)
+
+
+@pytest.mark.parametrize("hosts", [PUBLIC, ("example.org",)], ids=["public", "host-list"])
+def test_ben_002_the_proxy_answers_a_host_that_does_not_accept_within_15_s(hosts) -> None:
+    # #465, criterion 2: squid's own connect_timeout is one minute, so a
+    # host that never accepts would hold a request (and a test) that long.
+    lines = squid_config([], hosts, SUBNET).splitlines()
+    assert "connect_timeout 15 seconds" in lines, lines
 
 
 def test_ben_002_a_proxy_without_its_networks_subnet_is_refused() -> None:
@@ -128,7 +144,7 @@ def test_ben_002_an_ip_literal_host_is_refused_in_allow_list_mode(egress) -> Non
     docker, image, network = egress
     connect = (
         "exec 3<>/dev/tcp/proxy/3128;"
-        " printf 'CONNECT 93.184.215.14:443 HTTP/1.1\\r\\nHost: 93.184.215.14:443\\r\\n\\r\\n' >&3;"
+        f" printf 'CONNECT {OUTSIDE_TEST_NET}:443 HTTP/1.1\\r\\nHost: {OUTSIDE_TEST_NET}:443\\r\\n\\r\\n' >&3;"
         " head -1 <&3"
     )
     done = _on_the_network(docker, image, network, connect)
@@ -193,7 +209,8 @@ def test_ben_002_public_mode_refuses_every_range_written_out() -> None:
 
 @pytest.fixture
 def public_egress(tmp_path: Path):
-    """A real attempt's egress in public mode: its docker and network."""
+    """A real attempt's egress in public mode: its docker, image, network
+    and proxy."""
     try:
         docker = docker_command()
     except Unrunnable as err:
@@ -204,17 +221,18 @@ def public_egress(tmp_path: Path):
     proxy = Egress(docker, tmp_path, "ben-002-review-public", PUBLIC)
     try:
         network = proxy.start()
-        yield docker, image, network
+        yield docker, image, network, proxy
     finally:
         assert proxy.stop() == []
 
 
-def _connect(docker: str, image: str, network: str, target: str) -> str:
-    """The proxy's status line for ``CONNECT target``."""
+def _connect(docker: str, image: str, network: str, target: str, wait_s: int = 20) -> str:
+    """The proxy's status line for ``CONNECT target``, waited for at most
+    ``wait_s`` seconds."""
     script = (
         "exec 3<>/dev/tcp/proxy/3128;"
         f" printf 'CONNECT {target} HTTP/1.1\\r\\nHost: {target}\\r\\n\\r\\n' >&3;"
-        " timeout 20 head -1 <&3"
+        f" timeout {wait_s} head -1 <&3"
     )
     return _on_the_network(docker, image, network, script).stdout.strip()
 
@@ -234,13 +252,42 @@ def test_ben_002_the_real_proxy_refuses_unspecified_and_mapped_private_addresses
     public_egress, target: str
 ) -> None:
     # T4: 169.254.169.254 is the instance's metadata service on the box.
-    docker, image, network = public_egress
+    docker, image, network, _ = public_egress
     status = _connect(docker, image, network, target)
     assert " 403 " in f" {status} ", (target, status)
 
 
-def test_ben_002_the_real_proxy_still_reaches_a_public_ipv4_host(public_egress) -> None:
-    # T4's other half: refusing the mapped ranges must not refuse IPv4 hosts.
-    docker, image, network = public_egress
-    status = _connect(docker, image, network, "1.1.1.1:443")
-    assert " 200 " in f" {status} ", status
+def test_ben_002_a_public_ipv4_address_passes_the_proxys_refusals(public_egress) -> None:
+    """T4's other half (#465, criterion 1): refusing the unspecified and
+    mapped ranges must not refuse a public IPv4 address. The address is
+    TEST-NET-1 (RFC 5737), which ``REFUSED_RANGES`` does not hold and no
+    host answers, so the test reaches no live host: squid lets the request
+    through, cannot connect, and answers within its ``connect_timeout``
+    (15 s), not with 403, and its log does not mark the request refused."""
+    docker, image, network, proxy = public_egress
+    address = ipaddress.ip_address(PUBLIC_TEST_NET)
+    assert not any(
+        address in ipaddress.ip_network(r, strict=False)
+        for r in REFUSED_RANGES
+        if ipaddress.ip_network(r, strict=False).version == 4
+    )
+    started = time.monotonic()
+    status = _connect(docker, image, network, f"{PUBLIC_TEST_NET}:443", wait_s=30)
+    waited = time.monotonic() - started
+    assert status.startswith("HTTP/"), (
+        f"squid gave no answer within 30 s (its connect_timeout is above that): {status!r}"
+    )
+    assert " 403 " not in f" {status} ", status
+    logged: list[str] = []
+    deadline = time.monotonic() + 10
+    while not logged and time.monotonic() < deadline:
+        logged = [
+            result
+            for host, result in proxy_requests(proxy.directory / "access.log")
+            if host == PUBLIC_TEST_NET
+        ]
+        if not logged:
+            time.sleep(0.5)
+    assert logged, f"squid logged no request for {PUBLIC_TEST_NET}"
+    assert not any(result.startswith("TCP_DENIED") for result in logged), logged
+    assert waited <= 45, waited
