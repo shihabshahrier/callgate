@@ -1205,20 +1205,24 @@ async fn pause_between_reads() {
 /// approval can still be used at `?1`, since a resume replays the run; else
 /// `denied` when any was; else `expired`, an approval past its expiry
 /// included (F3 of the re-check of #285). A run with one request reads as
-/// that request.
+/// that request. A request with no row in `approvals` is open, with no
+/// expiry: a resume reads it as unanswered and replays the run, and
+/// `doctor` counts the run as waiting for one (#459).
 macro_rules! stored_requests {
     () => {
         "LEFT JOIN (SELECT r.run_id,
                 CASE
-                    WHEN SUM(a.state = 'pending' AND a.expires_at_ms > ?1) > 0 THEN 'pending'
+                    WHEN SUM(a.approval_id IS NULL
+                             OR (a.state = 'pending' AND a.expires_at_ms > ?1)) > 0 THEN 'pending'
                     WHEN SUM(a.state = 'approved' AND a.expires_at_ms > ?1) > 0 THEN 'approved'
                     WHEN SUM(a.state = 'denied') > 0 THEN 'denied'
                     ELSE 'expired'
                 END AS request_state,
-                MAX(a.expires_at_ms) AS request_expires
+                CASE WHEN SUM(a.approval_id IS NULL) > 0 THEN NULL
+                     ELSE MAX(a.expires_at_ms) END AS request_expires
             FROM (SELECT run_id, approval_id FROM suspended
                   UNION ALL SELECT run_id, approval_id FROM suspended_requests) AS r
-            JOIN approvals AS a ON a.approval_id = r.approval_id
+            LEFT JOIN approvals AS a ON a.approval_id = r.approval_id
             GROUP BY r.run_id)
          AS req ON req.run_id = runs.run_id"
     };
