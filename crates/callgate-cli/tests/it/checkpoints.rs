@@ -879,6 +879,7 @@ async fn jrn_001_a_restart_write_a_reader_keeps_from_restarting_counts_no_restar
     let (pool, snapshot) = snapshot(&setup.journal()).await;
     let sequence = wal_checkpoint_sequence(&setup.wal()).expect("a WAL header");
     let before = counts(&setup.journal()).await;
+    let writes = restart_writes(&setup.journal()).await;
     let in_use = wal_in_use(&setup.wal());
     setup.release("quiet");
     setup.held("restart_write").await;
@@ -900,11 +901,22 @@ async fn jrn_001_a_restart_write_a_reader_keeps_from_restarting_counts_no_restar
         Some(sequence),
         "the WAL restarted under the reader"
     );
+    assert_eq!(
+        written_past(&setup, writes, "the restart write").await,
+        writes + 1,
+        "the restart write is counted as one, restart or not"
+    );
     let during = counts(&setup.journal()).await;
     serve.stop().await;
     let after = counts(&setup.journal()).await;
+    let after_writes = restart_writes(&setup.journal()).await;
     snapshot.rollback().await.expect("the reader lets go");
     pool.close().await;
+    assert_eq!(
+        after_writes,
+        writes + 1,
+        "restart writes after `serve` stopped"
+    );
     assert_eq!(
         during.restarts, before.restarts,
         "a restart write the reader kept from restarting counted a restart: {before:?}, then \
@@ -938,6 +950,7 @@ async fn jrn_001_a_close_whose_restart_a_reader_blocks_counts_the_close_and_no_r
     }
     setup.held("close").await;
     let before = counts(&setup.journal()).await;
+    let writes = restart_writes(&setup.journal()).await;
     let sequence = wal_checkpoint_sequence(&setup.wal()).expect("a WAL header");
     first.let_go().await;
     let latest = Snapshot::begin(&setup.journal()).await;
@@ -966,10 +979,22 @@ async fn jrn_001_a_close_whose_restart_a_reader_blocks_counts_the_close_and_no_r
         (before.closes + 1, before.short_closes),
         "not one close that copied everything: {before:?}, then {during:?}"
     );
+    // The close's restart write counts itself with the close, in one write.
+    assert_eq!(
+        restart_writes(&setup.journal()).await,
+        writes + 1,
+        "the close's restart write is counted as one, restart or not"
+    );
     serve.stop().await;
     drop(later);
     let after = counts(&setup.journal()).await;
+    let after_writes = restart_writes(&setup.journal()).await;
     latest.let_go().await;
+    assert_eq!(
+        after_writes,
+        writes + 1,
+        "restart writes after `serve` stopped (the later closes fall short and make none)"
+    );
     assert_eq!(
         during.restarts, before.restarts,
         "a close whose restart write the reader blocked counted a restart: {before:?}, then \
@@ -1016,6 +1041,7 @@ async fn jrn_001_a_case_2_restart_a_reader_blocks_counts_the_checkpoint_and_no_r
         () = &mut writes => unreachable!("the writes never end"),
     }
     let before = counts(&setup.journal()).await;
+    let writes_before = restart_writes(&setup.journal()).await;
     let latest = Snapshot::begin(&setup.journal()).await;
     setup.release("bound_checkpoint");
     let deadline = Instant::now() + WITHIN;
@@ -1037,11 +1063,24 @@ async fn jrn_001_a_case_2_restart_a_reader_blocks_counts_the_checkpoint_and_no_r
         before.bound_checkpoints + 1,
         "not one Case 2 checkpoint: {before:?}, then {during:?}"
     );
+    // The job's restart write counts itself with the checkpoint, in one
+    // write.
+    assert_eq!(
+        restart_writes(&setup.journal()).await,
+        writes_before + 1,
+        "the Case 2 restart write is counted as one, restart or not"
+    );
     drop(writes);
     setup.release("trigger");
     serve.stop().await;
     let after = counts(&setup.journal()).await;
+    let after_writes = restart_writes(&setup.journal()).await;
     latest.let_go().await;
+    assert_eq!(
+        after_writes,
+        writes_before + 1,
+        "restart writes after `serve` stopped (the task's cycles stop at the reader and make none)"
+    );
     assert_eq!(
         during.restarts, before.restarts,
         "a Case 2 restart write the reader blocked counted a restart: {before:?}, then \
@@ -1050,6 +1089,361 @@ async fn jrn_001_a_case_2_restart_a_reader_blocks_counts_the_checkpoint_and_no_r
     assert_eq!(
         after.restarts, before.restarts,
         "after `serve` stopped: {before:?}, then {after:?}"
+    );
+}
+
+/// #472, the twin of
+/// [`jrn_001_a_restart_write_a_reader_keeps_from_restarting_counts_no_restart`]
+/// with no reader: the same steps, and the restart write restarts the WAL.
+/// The task is held at its first quiet trigger until every record of the
+/// first call is committed, so its cycle begins after the last commit and
+/// no later cycle follows. The restart write is counted as one at once;
+/// the restart, seen after it, by the time `serve` has stopped and flushed
+/// what it kept. Nothing else is counted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_001_a_restart_write_with_no_reader_counts_its_restart() {
+    let setup = Setup::new();
+    let serve = setup.serve("serve", &["quiet", "restart_write"]).await;
+    note(&serve.client).await;
+    call(&serve.client, "get_tool", json!({"name": "svc.note"})).await;
+    finished_runs(&setup.journal(), 1).await;
+    setup.held("quiet").await;
+    let sequence = wal_checkpoint_sequence(&setup.wal()).expect("a WAL header");
+    let before = counts(&setup.journal()).await;
+    let writes = restart_writes(&setup.journal()).await;
+    setup.release("quiet");
+    setup.held("restart_write").await;
+    assert!(
+        WalState::read(&setup).all_copied(),
+        "the task held before its restart write with the WAL not all copied"
+    );
+    setup.release("restart_write");
+    assert_eq!(
+        written_past(&setup, writes, "the restart write").await,
+        writes + 1,
+        "the restart write is counted as one"
+    );
+    assert_eq!(
+        wal_checkpoint_sequence(&setup.wal()),
+        Some(sequence.wrapping_add(1)),
+        "the restart write did not restart the WAL once"
+    );
+    serve.stop().await;
+    let after = counts(&setup.journal()).await;
+    assert_eq!(
+        after.restarts,
+        before.restarts + 1,
+        "the WAL restarted once, and once is counted: {before:?}, then {after:?}"
+    );
+    assert_eq!(
+        restart_writes(&setup.journal()).await,
+        writes + 1,
+        "restart writes after `serve` stopped"
+    );
+    assert_eq!(
+        (after.closes, after.short_closes, after.bound_checkpoints),
+        (before.closes, before.short_closes, before.bound_checkpoints),
+        "a restart write counted something else: {before:?}, then {after:?}"
+    );
+}
+
+/// #472, the twin of
+/// [`jrn_001_a_close_whose_restart_a_reader_blocks_counts_the_close_and_no_restart`]
+/// with no second reader. The task is held at its first trigger while the
+/// WAL grows past R with the first reader holding, and let go once every
+/// run has finished, so its one cycle begins after the last commit: it
+/// copies up to the reader and goes to close. At `close` the reader lets
+/// go and none begins; the tail's `FULL` copies everything and the restart
+/// write restarts the WAL. No commit follows, so no later cycle restarts
+/// it again. The close is counted, not short, with its restart write at
+/// once; the restart by the time `serve` has stopped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_001_a_close_with_no_reader_counts_the_close_and_its_restart() {
+    let setup = Setup::new();
+    let serve = setup.serve("serve", &["close", "trigger"]).await;
+    note(&serve.client).await;
+    let first = Snapshot::begin(&setup.journal()).await;
+    let mut scripts = 0;
+    while wal_in_use(&setup.wal()) <= WAL_CLOSE {
+        script(&serve.client, "blob", 1).await;
+        scripts += 1;
+        assert!(scripts < 12, "the WAL never passed R");
+    }
+    call(&serve.client, "get_tool", json!({"name": "svc.note"})).await;
+    finished_runs(&setup.journal(), scripts + 1).await;
+    setup.release("trigger");
+    setup.held("close").await;
+    let before = counts(&setup.journal()).await;
+    let writes = restart_writes(&setup.journal()).await;
+    let sequence = wal_checkpoint_sequence(&setup.wal()).expect("a WAL header");
+    first.let_go().await;
+    setup.release("close");
+    gone_on(&setup, "close").await;
+    let later = EveryHit::start(&setup, "close");
+    let deadline = Instant::now() + WITHIN;
+    let during = loop {
+        let now = counts(&setup.journal()).await;
+        if now.closes > before.closes {
+            break now;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the close was never counted: {now:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    assert_eq!(
+        wal_checkpoint_sequence(&setup.wal()),
+        Some(sequence.wrapping_add(1)),
+        "the close did not restart the WAL once"
+    );
+    assert_eq!(
+        (during.closes, during.short_closes),
+        (before.closes + 1, before.short_closes),
+        "not one close that copied everything: {before:?}, then {during:?}"
+    );
+    assert_eq!(
+        restart_writes(&setup.journal()).await,
+        writes + 1,
+        "the close's restart write is counted as one"
+    );
+    serve.stop().await;
+    drop(later);
+    let after = counts(&setup.journal()).await;
+    assert_eq!(
+        after.restarts,
+        before.restarts + 1,
+        "the close restarted the WAL once, and once is counted: {before:?}, then {after:?}"
+    );
+    assert_eq!(
+        restart_writes(&setup.journal()).await,
+        writes + 1,
+        "restart writes after `serve` stopped"
+    );
+    assert_eq!(
+        (after.closes, after.short_closes, after.bound_checkpoints),
+        (
+            before.closes + 1,
+            before.short_closes,
+            before.bound_checkpoints
+        ),
+        "{before:?}, then {after:?}"
+    );
+}
+
+/// #472, the twin of
+/// [`jrn_001_a_case_2_restart_a_reader_blocks_counts_the_checkpoint_and_no_restart`]
+/// with no reader. With the task held at `trigger`, writes take the WAL
+/// past B until a turn's end begins the Case 2 job; they stop at
+/// `bound_job` (the job begun, before it takes the turn), so nothing is
+/// committed after the job. The job's `FULL` copies everything and its
+/// restart write restarts the WAL: the Case 2 checkpoint and the restart
+/// write are counted at once. The task, held at `trigger` all along, must
+/// go on for `serve` to stop: the cycle it holds then copies the job's
+/// restart write and restarts the WAL once more, by a restart write of its
+/// own. So two restarts happen, the job's first, and after `serve` stops
+/// both are counted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_001_a_case_2_with_no_reader_counts_the_checkpoint_and_its_restart() {
+    let setup = Setup::new();
+    let serve = setup.serve("serve", &["trigger", "bound_job"]).await;
+    note(&serve.client).await;
+    setup.held("trigger").await;
+    let sequence = wal_checkpoint_sequence(&setup.wal()).expect("a WAL header");
+    let stop_writing = std::sync::atomic::AtomicBool::new(false);
+    let mut writes = Box::pin(async {
+        let mut scripts = 0;
+        while !stop_writing.load(std::sync::atomic::Ordering::SeqCst) {
+            if wal_in_use(&setup.wal()) <= WAL_BOUND {
+                script(&serve.client, "blob", 1).await;
+                scripts += 1;
+                assert!(scripts < 64, "the WAL never passed B");
+            } else {
+                note(&serve.client).await;
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
+    });
+    tokio::select! {
+        () = setup.held("bound_job") => {}
+        () = &mut writes => unreachable!("the writes end only once the job has begun"),
+    }
+    // The call in hand ends (the job does not hold the turn yet), then the
+    // writes stop.
+    stop_writing.store(true, std::sync::atomic::Ordering::SeqCst);
+    writes.await;
+    let before = counts(&setup.journal()).await;
+    let writes_before = restart_writes(&setup.journal()).await;
+    assert_eq!(
+        wal_checkpoint_sequence(&setup.wal()),
+        Some(sequence),
+        "the WAL restarted before the job"
+    );
+    setup.release("bound_job");
+    let deadline = Instant::now() + WITHIN;
+    while serve.warnings("writers").is_empty() {
+        assert!(Instant::now() < deadline, "the Case 2 job gave no warning");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let during = counts(&setup.journal()).await;
+    assert_eq!(
+        wal_checkpoint_sequence(&setup.wal()),
+        Some(sequence.wrapping_add(1)),
+        "the Case 2 restart write did not restart the WAL once"
+    );
+    assert_eq!(
+        during.bound_checkpoints,
+        before.bound_checkpoints + 1,
+        "not one Case 2 checkpoint: {before:?}, then {during:?}"
+    );
+    assert_eq!(
+        restart_writes(&setup.journal()).await,
+        writes_before + 1,
+        "the Case 2 restart write is counted as one"
+    );
+    setup.release("trigger");
+    restarted(
+        &setup,
+        Some(sequence.wrapping_add(1)),
+        None,
+        "the task was let go",
+    )
+    .await;
+    assert_eq!(
+        written_past(&setup, writes_before + 1, "the task's restart write").await,
+        writes_before + 2,
+        "the task's restart write is counted as one"
+    );
+    serve.stop().await;
+    let after = counts(&setup.journal()).await;
+    assert_eq!(
+        after.restarts,
+        before.restarts + 2,
+        "the job and then the task restarted the WAL, and both are counted: {before:?}, then \
+         {after:?}"
+    );
+    assert_eq!(
+        restart_writes(&setup.journal()).await,
+        writes_before + 2,
+        "restart writes after `serve` stopped"
+    );
+    assert_eq!(
+        (after.closes, after.short_closes, after.bound_checkpoints),
+        (
+            before.closes,
+            before.short_closes,
+            before.bound_checkpoints + 1
+        ),
+        "{before:?}, then {after:?}"
+    );
+}
+
+/// #472: a restart write with nothing else to count still restarts the WAL
+/// when no reader holds it, on a store's second `serve` as on its first. A
+/// write that changes no value in `wal_restart`'s row appends no frame, and
+/// a commit with no frame restarts nothing; so every restart write must
+/// change the row. Each `serve` makes one call; its task is held before
+/// its first checkpoint until the call is in the WAL, so the restart comes
+/// after the WAL's header is read, and the run's records are all committed
+/// before the task goes on, so one restart follows and no other. Each
+/// restart is seen in the WAL's header, and counted once `serve` stops.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_001_a_restart_write_with_nothing_else_to_count_restarts_the_wal_on_each_serve() {
+    let setup = Setup::new();
+    for (n, name) in [(1, "serve-1"), (2, "serve-2")] {
+        for file in ["checkpoint-held", "checkpoint-release"] {
+            let _ = std::fs::remove_file(setup.holds().join(file));
+        }
+        let serve = setup.serve(name, &["checkpoint"]).await;
+        note(&serve.client).await;
+        call(&serve.client, "get_tool", json!({"name": "svc.note"})).await;
+        finished_runs(&setup.journal(), n).await;
+        setup.held("checkpoint").await;
+        let sequence = wal_checkpoint_sequence(&setup.wal());
+        assert!(sequence.is_some(), "{name}: no WAL after a call");
+        setup.release("checkpoint");
+        restarted(&setup, sequence, None, &format!("{name}'s call")).await;
+        serve.stop().await;
+        let counted = counts(&setup.journal()).await;
+        assert_eq!(
+            counted.restarts, n,
+            "{name}: one restart a `serve`, each counted: {counted:?}"
+        );
+    }
+}
+
+/// #472: a store whose `wal_restart` table was made before
+/// `restart_writes` gets the column when `serve` opens it, with 0 restart
+/// writes, and keeps its other totals; the first restart write counts 1.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_001_a_store_from_before_restart_writes_gets_the_column_and_keeps_its_totals() {
+    let setup = Setup::new();
+    {
+        // `wal_restart` as #378 made it, with a row, in a file of its own.
+        let options = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(setup.journal())
+            .create_if_missing(true);
+        let mut old = <sqlx::SqliteConnection as sqlx::Connection>::connect_with(&options)
+            .await
+            .expect("connect");
+        for statement in [
+            "CREATE TABLE wal_restart (
+                id                INTEGER PRIMARY KEY CHECK (id = 1),
+                restarts          INTEGER NOT NULL DEFAULT 0,
+                closes            INTEGER NOT NULL DEFAULT 0,
+                short_closes      INTEGER NOT NULL DEFAULT 0,
+                bound_checkpoints INTEGER NOT NULL DEFAULT 0,
+                reader_warnings   INTEGER NOT NULL DEFAULT 0,
+                last_bound_ms     INTEGER,
+                last_reader_ms    INTEGER
+            )",
+            "INSERT INTO wal_restart VALUES (1, 7, 3, 1, 2, 4, 5, 6)",
+        ] {
+            sqlx::query(statement).execute(&mut old).await.expect("old");
+        }
+        sqlx::Connection::close(old).await.expect("close");
+        std::fs::set_permissions(
+            setup.journal(),
+            <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o600),
+        )
+        .expect("chmod");
+    }
+    let seeded = Counts {
+        restarts: 7,
+        closes: 3,
+        short_closes: 1,
+        bound_checkpoints: 2,
+        reader_warnings: 4,
+        last_bound_ms: Some(5),
+        last_reader_ms: Some(6),
+    };
+    let serve = setup.serve("serve", &["checkpoint"]).await;
+    note(&serve.client).await;
+    call(&serve.client, "get_tool", json!({"name": "svc.note"})).await;
+    finished_runs(&setup.journal(), 1).await;
+    setup.held("checkpoint").await;
+    assert_eq!(
+        restart_writes(&setup.journal()).await,
+        0,
+        "restart writes on a store from before the column"
+    );
+    assert_eq!(counts(&setup.journal()).await, seeded, "the totals kept");
+    let sequence = wal_checkpoint_sequence(&setup.wal());
+    setup.release("checkpoint");
+    restarted(&setup, sequence, None, "the call").await;
+    assert_eq!(
+        written_past(&setup, 0, "the restart write").await,
+        1,
+        "the first restart write"
+    );
+    serve.stop().await;
+    assert_eq!(
+        counts(&setup.journal()).await,
+        Counts {
+            restarts: 8,
+            ..seeded
+        },
+        "the restart counted on the totals kept"
     );
 }
 
@@ -2479,6 +2873,38 @@ async fn snapshot(journal: &Path) -> (sqlx::SqlitePool, sqlx::Transaction<'stati
         .await
         .expect("a snapshot");
     (pool, snapshot)
+}
+
+/// `wal_restart`'s `restart_writes` (#472): the restart writes made, each
+/// counted in the write itself, so the row shows it once the write has
+/// committed, whether or not SQLite restarted the WAL at it. 0 before the
+/// first count. Read on its own, so the tests that read [`counts`] do not
+/// depend on the column.
+async fn restart_writes(journal: &Path) -> i64 {
+    let pool = reader(journal).await;
+    let found: Option<i64> =
+        sqlx::query_scalar("SELECT restart_writes FROM wal_restart WHERE id = 1")
+            .fetch_optional(&pool)
+            .await
+            .expect("wal_restart's restart_writes");
+    pool.close().await;
+    found.unwrap_or_default()
+}
+
+/// [`restart_writes`] once it is past `before`, within [`WITHIN`].
+async fn written_past(setup: &Setup, before: i64, what: &str) -> i64 {
+    let deadline = Instant::now() + WITHIN;
+    loop {
+        let now = restart_writes(&setup.journal()).await;
+        if now > before {
+            return now;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{what}: no restart write was counted within {WITHIN:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 /// Waits until the store holds `runs` `run_finished` entries, read through
