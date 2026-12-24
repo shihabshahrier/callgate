@@ -328,8 +328,8 @@ async fn exe_005_many_mistakes_are_bounded() {
 
 // --- criterion 8: the journal ------------------------------------------------------------------
 
-/// The journal records the run as failed with `type_error`, with no call
-/// records.
+/// The journal records the run as failed with `type_error` in `analyzing`
+/// (criterion 8), with no call records.
 #[tokio::test(flavor = "multi_thread")]
 async fn exe_005_the_journal_records_a_refused_script() {
     let project = Project::new("code");
@@ -337,6 +337,7 @@ async fn exe_005_the_journal_records_a_refused_script() {
     run(&client, "repo.list_issues(owner=\"acme\")\n").await;
     let shown = project.newest_run();
     assert_eq!(shown["run"]["status"], json!("error"), "{shown:#}");
+    assert_eq!(states(&shown), ["analyzing"], "{shown:#}");
     assert_eq!(shown["calls"], json!([]), "{shown:#}");
     assert!(
         shown.to_string().contains("type_error"),
