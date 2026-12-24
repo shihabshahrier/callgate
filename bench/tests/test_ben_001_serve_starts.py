@@ -25,3 +25,28 @@ def test_ben_001_the_wrapper_records_each_starts_time(tmp_path: Path) -> None:
     assert isinstance(start["started_at"], float), start
     assert before <= start["started_at"] <= after, (before, start["started_at"], after)
     assert json.loads(log.read_text().splitlines()[0])["argv"] == ["--version"]
+
+
+# ---- the runner records each serve it starts (#441, criterion 5) ---------------------------
+
+
+def _serves(run, record) -> list[dict]:
+    reference = record["serves"]
+    return run.raw(reference)
+
+
+def test_ben_001_each_serve_the_runner_starts_is_recorded_with_its_end(tmp_path: Path) -> None:
+    from test_ben_001_timing import _dogfood, _single_tasks
+
+    run = _dogfood(tmp_path, tasks=_single_tasks(1))
+    (record,) = run.records()
+    (serve,) = _serves(run, record)
+    assert isinstance(serve["pid"], int) and serve["pid"] > 0, serve
+    assert isinstance(serve["started_at"], float), serve
+    assert isinstance(serve["ended_at"], float), serve
+    assert serve["started_at"] <= serve["ended_at"], serve
+    # It ended by itself once its client went (stdin closed), or by the
+    # stop's signal; either way the runner says which, and whether it had
+    # to kill it.
+    assert (serve["exit_code"] is None) != (serve["signal"] is None), serve
+    assert serve["killed"] in (True, False), serve
