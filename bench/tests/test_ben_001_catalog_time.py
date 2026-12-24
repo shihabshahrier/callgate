@@ -18,8 +18,11 @@ all of it the first tool call of each attempt: the first use of a new
    ``callgate_ms`` includes the first load.
 
 The serve test uses the BEN-002 stand-ins: a docker stand-in that starts
-the fake filesystem server, here with its ``tools/list`` slowed by
-``SLOW_LIST_S``. The report test writes fixed records and transcripts, so
+the fake filesystem server, here slow to start: it waits ``SLOW_START_S``
+before it serves, so before it answers ``initialize`` (the architect's
+answer on #482, 8049469187). A server slow to list would make every call
+slow, since callgate lists the server again on each call (#490), which is
+not the cold start this issue measures. The report test writes fixed records and transcripts, so
 its numbers are exact.
 
 Choices these tests make that #482 leaves open (a ``test-change:`` commit
@@ -59,43 +62,33 @@ from test_ben_001_timing import _list_work
 from test_ben_002_run import _DOCKER, TESTS, suite_round
 
 REPO = Path(__file__).resolve().parents[2]
-# How long the stand-in filesystem server takes to answer `tools/list`. The
+# How long the stand-in filesystem server takes to start serving. The
 # acceptance in #482 names 500 ms; 2 s leaves the one fast call a wide gap
 # below it on a loaded box.
-SLOW_LIST_S = 2.0
-SLOW_LIST_MS = int(SLOW_LIST_S * 1000)
+SLOW_START_S = 2.0
+SLOW_START_MS = int(SLOW_START_S * 1000)
 
-_SLOW_LIST_SERVER = """\
-# The fake filesystem server, its tools/list answered after @DELAY@ s.
+_SLOW_START_SERVER = """\
+# The fake filesystem server, serving after @DELAY@ s: slow to start.
 import json, runpy, sys, time
 
-import anyio
-from mcp.server.mcpserver import MCPServer
-
-_listed = MCPServer.list_tools
-
-
-async def _slow(self):
-    with open(@LOG@, "a", encoding="utf-8") as log:
-        log.write(json.dumps({"listed_at": time.time()}) + "\\n")
-    await anyio.sleep(@DELAY@)
-    return await _listed(self)
-
-
-MCPServer.list_tools = _slow
+with open(@LOG@, "a", encoding="utf-8") as log:
+    log.write(json.dumps({"started_at": time.time()}) + "\\n")
+time.sleep(@DELAY@)
 sys.argv = [@FAKE@, *sys.argv[1:]]
 runpy.run_path(@FAKE@, run_name="__main__")
 """
 
 
-def _slow_list_docker(directory: Path, delay_s: float) -> Path:
-    """A docker stand-in whose filesystem server answers ``tools/list``
-    after ``delay_s`` seconds; each listing is logged to ``lists.jsonl``."""
+def _slow_start_docker(directory: Path, delay_s: float) -> Path:
+    """A docker stand-in whose filesystem server waits ``delay_s`` seconds
+    before it serves (so before it answers ``initialize``); each start is
+    logged to ``starts.jsonl``."""
     directory.mkdir(parents=True, exist_ok=True)
-    server = directory / "slow_list_server.py"
+    server = directory / "slow_start_server.py"
     server.write_text(
-        _SLOW_LIST_SERVER.replace("@DELAY@", repr(delay_s))
-        .replace("@LOG@", repr(str(directory / "lists.jsonl")))
+        _SLOW_START_SERVER.replace("@DELAY@", repr(delay_s))
+        .replace("@LOG@", repr(str(directory / "starts.jsonl")))
         .replace("@FAKE@", repr(str(TESTS / "fake_fs_server.py")))
     )
     path = directory / "docker"
@@ -109,13 +102,13 @@ def _slow_list_docker(directory: Path, delay_s: float) -> Path:
     return path
 
 
-def _slow_list_run(
+def _slow_start_run(
     tmp_path: Path, delay_s: float, conditions: tuple[str, ...]
 ) -> tuple[Path, dict[str, dict]]:
     """An MCPMark task whose one call is ``list_directory``, through a
-    server slow to list: the results directory and each condition's record."""
+    server slow to start: the results directory and each condition's record."""
     wrapper, _ = callgate_wrapper(tmp_path / "bin", real_callgate())
-    docker = _slow_list_docker(tmp_path / "docker", delay_s)
+    docker = _slow_start_docker(tmp_path / "docker", delay_s)
     with FakeProvider(_list_work) as fake:
         round_path = suite_round(tmp_path / "round", fake, conditions=conditions)
         out = tmp_path / "results"
@@ -142,26 +135,26 @@ def _transcript(directory: Path, record: dict[str, Any]) -> list[dict[str, Any]]
 
 
 def test_ben_001_catalog_ms_is_outside_tool_time(tmp_path: Path) -> None:
-    out, records = _slow_list_run(tmp_path, SLOW_LIST_S, ("C2",))
-    assert (tmp_path / "docker" / "lists.jsonl").exists(), "the slow server was never listed"
+    out, records = _slow_start_run(tmp_path, SLOW_START_S, ("C2",))
+    assert (tmp_path / "docker" / "starts.jsonl").exists(), "the slow server never started"
     efficiency = records["C2"]["efficiency"]
     catalog = efficiency.get("catalog_ms")
     assert isinstance(catalog, int) and not isinstance(catalog, bool), efficiency
-    # The runner waited for the slow listing before the model's first request.
-    assert catalog >= SLOW_LIST_MS, efficiency
+    # The runner waited for the slow start before the model's first request.
+    assert catalog >= SLOW_START_MS, efficiency
     # ... and none of it is tool time or callgate's own time: the model's
     # first call does not pay the load. (latency_ms is not bounded here: an
     # MCPMark attempt's clock also holds its pin, `callgate tools list` and
     # `tools accept --all` with their own start of the slow server, and the
     # graders; reported on #482.)
-    assert efficiency["tool_ms"] < SLOW_LIST_MS, efficiency
+    assert efficiency["tool_ms"] < SLOW_START_MS, efficiency
     assert isinstance(efficiency["callgate_ms"], int), efficiency
     assert 0 <= efficiency["callgate_ms"] <= efficiency["tool_ms"], efficiency
     parts = efficiency["model_ms"] + efficiency["tool_ms"] + efficiency["harness_ms"]
     assert parts == efficiency["latency_ms"], efficiency
     calls = [e for e in _transcript(out, records["C2"]) if e["kind"] == "tool"]
     assert calls and calls[0]["name"] == "call_tool", calls
-    assert calls[0]["ms"] < SLOW_LIST_MS, calls[0]
+    assert calls[0]["ms"] < SLOW_START_MS, calls[0]
 
 
 def test_ben_001_plan_md_defines_catalog_ms() -> None:
@@ -233,7 +226,7 @@ def _one_line(out: str, *needles: str) -> str:
 
 
 def test_ben_001_report_shows_cold_and_per_tool_times(tmp_path: Path) -> None:
-    out, records = _slow_list_run(tmp_path / "run", 0.1, ("C1", "C2"))
+    out, records = _slow_start_run(tmp_path / "run", 0.1, ("C1", "C2"))
 
     new = _fixed(tmp_path / "new", out, records, catalog=True)
     shown = run_bench("report", "--json", new)
@@ -274,16 +267,16 @@ def test_ben_001_setup_and_catalog_are_outside_the_attempts_latency(tmp_path: Pa
     # starts and lists the slow server; serve's start and handshake) is
     # `setup_ms`, and the catalog's load is `catalog_ms`: neither is in
     # `latency_ms` nor `harness_ms`, and the parts still add up. Both slow
-    # listings are outside the attempt's clock, so its latency is below
-    # one of them.
-    out, records = _slow_list_run(tmp_path, SLOW_LIST_S, ("C2",))
+    # starts are outside the attempt's clock (the pin's and serve's), so its
+    # latency is below one of them.
+    out, records = _slow_start_run(tmp_path, SLOW_START_S, ("C2",))
     efficiency = records["C2"]["efficiency"]
     setup = efficiency.get("setup_ms")
-    assert isinstance(setup, int) and setup >= SLOW_LIST_MS, efficiency
-    assert efficiency["catalog_ms"] >= SLOW_LIST_MS, efficiency
+    assert isinstance(setup, int) and setup >= SLOW_START_MS, efficiency
+    assert efficiency["catalog_ms"] >= SLOW_START_MS, efficiency
     parts = efficiency["model_ms"] + efficiency["tool_ms"] + efficiency["harness_ms"]
     assert parts == efficiency["latency_ms"], efficiency
-    assert efficiency["latency_ms"] < SLOW_LIST_MS, efficiency
+    assert efficiency["latency_ms"] < SLOW_START_MS, efficiency
     # The harness's own call that loads the catalog is not the model's.
     routing = records["C2"]["routing"]
     assert [c["meta_tool"] for c in routing["calls"]] == ["call_tool"], routing
@@ -297,7 +290,7 @@ def test_ben_001_setup_and_catalog_are_outside_the_attempts_latency(tmp_path: Pa
 def test_ben_001_a_c1_attempt_has_setup_and_no_catalog(tmp_path: Path) -> None:
     # C1 talks to the servers directly: their start and listing are its
     # setup, and there is no callgate catalog.
-    _, records = _slow_list_run(tmp_path, 0.1, ("C1",))
+    _, records = _slow_start_run(tmp_path, 0.1, ("C1",))
     efficiency = records["C1"]["efficiency"]
     assert efficiency["catalog_ms"] is None, efficiency
     assert isinstance(efficiency["setup_ms"], int), efficiency
@@ -306,7 +299,7 @@ def test_ben_001_a_c1_attempt_has_setup_and_no_catalog(tmp_path: Path) -> None:
 
 
 def test_ben_001_report_shows_setup_where_records_have_it(tmp_path: Path) -> None:
-    out, records = _slow_list_run(tmp_path / "run", 0.1, ("C1", "C2"))
+    out, records = _slow_start_run(tmp_path / "run", 0.1, ("C1", "C2"))
     new = _fixed(tmp_path / "new", out, records, catalog=True)
     rows = [json.loads(line) for line in (new / "results.jsonl").read_text().splitlines()]
     for row, setup in zip(rows, (100, 200, 300, 400, 500, 600), strict=True):
