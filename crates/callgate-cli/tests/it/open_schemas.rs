@@ -361,3 +361,84 @@ async fn typ_001_a_required_name_without_properties_is_a_parameter_and_the_rest_
     );
     assert_eq!(setup.calls_to("lookup"), [json!({"id": 7, "extra": true})]);
 }
+
+// --- A4 of the architect's review of #251: the way through, end to end ------------------------
+
+/// `svc` with one closed tool with declared parameters: `cancel` declares
+/// `order` (required) and says nothing of other names, so its stub takes
+/// `order` only (row 5 of answer (B)).
+fn closed_scenario() -> Scenario {
+    Scenario::from_json(
+        &json!({
+            "name": "svc",
+            "tools": [
+                {"name": "cancel", "description": "Cancels an order.",
+                 "inputSchema": {"type": "object", "properties": {"order": {"type": "string"}},
+                                 "required": ["order"]}}
+            ],
+            "responses": {"cancel": {"text": "cancelled"}}
+        })
+        .to_string(),
+    )
+    .expect("a valid scenario")
+}
+
+impl Setup {
+    /// [`closed_scenario`] in code mode, as [`Setup::open`] is set up.
+    fn closed() -> Setup {
+        let dir = tempfile::tempdir().expect("dir");
+        let svc = StdioMock::new(&closed_scenario());
+        let config = format!(
+            "version = 1\n\n[expose]\nmode = \"code\"\n\n[journal]\nstore = {journal:?}\n\n\
+             [secrets]\nbackend = \"env\"\n\n\
+             [server.svc]\ncommand = {command:?}\nargs = {args:?}\n\n\
+             [[rule]]\nid = \"all\"\nverdict = \"allow\"\n",
+            journal = format!("sqlite:{}", dir.path().join("journal.db").display()),
+            command = svc.program().display().to_string(),
+            args = svc.args(),
+        );
+        callgate_testkit::home::write_config(&dir.path().join("callgate.toml"), &config);
+        Setup { dir, svc }
+    }
+}
+
+/// A4 of the architect's review of #251, as its delta read asks: an
+/// unknown keyword to a closed tool with declared parameters is refused,
+/// and the text names the way through, `**{"name": value}`, which the
+/// check does not read. Taken, the call passes the check and reaches the
+/// server with the keyword as written; both scripts were checked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exe_005_the_way_an_unknown_argument_names_reaches_a_closed_tool() {
+    let setup = Setup::closed();
+    let answers = answers(
+        &setup,
+        &[
+            "print(svc.cancel(order='o-1', reason='late'))\n",
+            "print(svc.cancel(order='o-1', **{'reason': 'late'}))\n",
+        ],
+    )
+    .await;
+    let refused = text(&answers[0]);
+    assert!(answers[0].failed(), "{refused}");
+    assert!(
+        refused.starts_with(
+            "type_error: Line 1: svc.cancel() got unexpected argument \"reason\"; expected order"
+        ),
+        "{refused}"
+    );
+    assert!(
+        refused.contains("pass it with **{\"name\": value}"),
+        "{refused}"
+    );
+    assert!(!answers[1].failed(), "{}", text(&answers[1]));
+    assert!(
+        text(&answers[1]).contains("cancelled"),
+        "{}",
+        text(&answers[1])
+    );
+    no_script_went_unchecked(&setup);
+    assert_eq!(
+        setup.calls_to("cancel"),
+        [json!({"order": "o-1", "reason": "late"})]
+    );
+}
