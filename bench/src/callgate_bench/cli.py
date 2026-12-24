@@ -560,10 +560,8 @@ def _run(config, results: Path, spending: Spending, profile: str | None = None) 
     # stand, so the exit code does not change.
     untimed, written = _timing_errors(results / "results.jsonl")
     print(
-        f"bench: {untimed} of {written} attempts have no callgate time: the journal and the"
-        " runner disagree"
-        if untimed
-        else f"bench: every attempt's callgate time was measured ({written} records)",
+        f"bench: {untimed} of {written} attempts have no callgate time because the journal and"
+        " the runner disagree",
         file=sys.stderr,
     )
     if outcome.stopped is not None:

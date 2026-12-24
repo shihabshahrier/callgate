@@ -1191,8 +1191,6 @@ class Runner:
         )
         via_callgate = condition != "C1"
         route = next((c["meta_tool"] for c in attempt.calls if c["meta_tool"] in ROUTES), None)
-        # First: a journal whose times disagree with the attempt's sets its
-        # harness_error, which the record reads below.
         measured = efficiency(attempt, latency_ms, condition, documents)
         record = {
             "schema_version": SCHEMA_VERSION,
@@ -1402,8 +1400,6 @@ class Runner:
             if (call.get("decision") or {}).get("verdict") not in (None, "allow")
         )
         route = next((c["meta_tool"] for c in attempt.calls if c["meta_tool"] in ROUTES), None)
-        # First: a journal whose times disagree with the attempt's sets its
-        # harness_error, which the record reads below.
         measured = efficiency(attempt, latency_ms, condition, documents)
         return {
             "schema_version": SCHEMA_VERSION,
