@@ -63,7 +63,7 @@ def main(argv: list[str] | None = None) -> int:
             return CONFIG_ERROR
         return OK
     if args.command == "report":
-        return _report(Path(args.directory), as_json=args.json)
+        return _report([Path(d) for d in args.directory], as_json=args.json)
     if args.command == "images":
         return _images(args.action, args.suites)
     if args.command == "escape":
@@ -175,7 +175,7 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         return USAGE_ERROR
-    return _run(config, Path(args.results), spending)
+    return _run(config, Path(args.results), spending, args.callgate_profile)
 
 
 class Spending:
@@ -192,6 +192,26 @@ class Spending:
     def refuse(self, why: str, code: int = OVER_BUDGET) -> Spending:
         self.refused, self.code = why, code
         return self
+
+
+def _timing_errors(path: Path) -> tuple[int, int]:
+    """How many of ``path``'s records have a ``timing_error``, and how many
+    records there are."""
+    untimed = written = 0
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return 0, 0
+    for line in lines:
+        if not line.strip():
+            continue
+        written += 1
+        try:
+            efficiency = json.loads(line).get("efficiency") or {}
+        except (ValueError, AttributeError):
+            continue
+        untimed += isinstance(efficiency.get("timing_error"), str)
+    return untimed, written
 
 
 def _uncached(config) -> list[str]:
@@ -433,8 +453,9 @@ def _regrade(args) -> int:
     return OK
 
 
-def _run(config, results: Path, spending: Spending) -> int:
+def _run(config, results: Path, spending: Spending, profile: str | None = None) -> int:
     from callgate_bench.keys import Keys, KeysError
+    from callgate_bench.ledger import loopback
     from callgate_bench.runner import Runner
 
     # Absolute from the start: every container's bind mount names the
@@ -444,6 +465,17 @@ def _run(config, results: Path, spending: Spending) -> int:
     if (results / "results.jsonl").exists():
         print(
             f"bench: error: {results} holds the results of another run; give a new directory",
+            file=sys.stderr,
+        )
+        return CONFIG_ERROR
+    # A paid round's times say what they were measured under: the build
+    # it was told, which the binaries must show too (#445, criterion 3).
+    judged = [config.judge] if config.judge is not None else []
+    billed = any(not loopback(model.base_url) for model in (*config.models, *judged))
+    if billed and profile is None:
+        print(
+            f"bench: error: round {config.name!r} is paid, so it names the build profile of"
+            " CALLGATE_BIN: --callgate-profile release or debug (#445)",
             file=sys.stderr,
         )
         return CONFIG_ERROR
@@ -474,8 +506,20 @@ def _run(config, results: Path, spending: Spending) -> int:
         )
         return CONFIG_ERROR
     try:
+        shown = binaries.profile_of(callgate)
+    except binaries.ProfileMismatch as err:
+        # Every round, paid or not (the ruling on #473).
+        print(f"bench: error: CALLGATE_BIN={value}: {err}", file=sys.stderr)
+        return CONFIG_ERROR
+    if profile is not None and shown is not None and shown != profile:
+        print(
+            f"bench: error: --callgate-profile {profile}, but CALLGATE_BIN={value} and its"
+            f" workers show a {shown} build",
+            file=sys.stderr,
+        )
+        return CONFIG_ERROR
+    try:
         keys = Keys(os.environ)
-        judged = [config.judge] if config.judge is not None else []
         resolved = {model: keys.for_model(model) for model in (*config.models, *judged)}
     except KeysError as err:
         print(f"bench: error: {err}", file=sys.stderr)
@@ -501,6 +545,7 @@ def _run(config, results: Path, spending: Spending) -> int:
                     resolved,
                     ledger=spending.ledger,
                     totals=spending.totals,
+                    profile=binaries.run_profile(callgate, profile),
                 ).run()
             )
     except LedgerError as err:
@@ -508,6 +553,17 @@ def _run(config, results: Path, spending: Spending) -> int:
         return CONFIG_ERROR
     print(
         f"bench: wrote {outcome.records} records to {results / 'results.jsonl'}",
+        file=sys.stderr,
+    )
+    # The round's count of attempts with no callgate time because the
+    # journal and the runner disagree (the delta read of #473); their grades
+    # stand, so the exit code does not change.
+    untimed, written = _timing_errors(results / "results.jsonl")
+    print(
+        f"bench: {untimed} of {written} attempts have no callgate time: the journal and the"
+        " runner disagree"
+        if untimed
+        else f"bench: every attempt's callgate time was measured ({written} records)",
         file=sys.stderr,
     )
     if outcome.stopped is not None:
@@ -583,14 +639,14 @@ def _images(action: str | None, suites: list[str]) -> int:
     return OK
 
 
-def _report(directory: Path, as_json: bool = False) -> int:
+def _report(directories: list[Path], as_json: bool = False) -> int:
     from callgate_bench.report import ReportError, report, report_json
 
     try:
         if as_json:
-            print(json.dumps(report_json(directory), indent=2))
+            print(json.dumps(report_json(directories), indent=2))
         else:
-            print(report(directory), end="")
+            print(report(directories), end="")
     except ReportError as err:
         print(f"bench: error: {err}", file=sys.stderr)
         return CONFIG_ERROR
@@ -605,7 +661,13 @@ def _escape(args: argparse.Namespace) -> int:
         if not directory.is_dir():
             print(f"bench: error: {directory} is not a directory", file=sys.stderr)
             return CONFIG_ERROR
-        text, summary = report(directory)
+        from callgate_bench.escape.results import EscapeReportError
+
+        try:
+            text, summary = report(directory)
+        except EscapeReportError as err:
+            print(f"bench: error: {err}", file=sys.stderr)
+            return CONFIG_ERROR
     else:
         outcome = _escape_run(args)
         if isinstance(outcome, int):
@@ -671,6 +733,11 @@ def _parser() -> argparse.ArgumentParser:
         metavar="DIR",
         help="where a real run writes results.jsonl and raw/ (a new directory)",
     )
+    run.add_argument(
+        "--callgate-profile",
+        choices=("release", "debug"),
+        help="the cargo profile CALLGATE_BIN was built with; a paid round needs it (#445)",
+    )
     vendor = commands.add_parser(
         "vendor", help="pin a suite under bench/suites/ at a commit (fetches)"
     )
@@ -702,7 +769,12 @@ def _parser() -> argparse.ArgumentParser:
     report = commands.add_parser(
         "report", help="the routing shares, task success and burden of a round's results"
     )
-    report.add_argument("directory", metavar="DIR", help="a `bench run --results` directory")
+    report.add_argument(
+        "directory",
+        metavar="DIR",
+        nargs="+",
+        help="a `bench run --results` directory; several are pooled when timed alike",
+    )
     report.add_argument(
         "--json",
         action="store_true",
