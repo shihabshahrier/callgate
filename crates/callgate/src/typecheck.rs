@@ -1904,4 +1904,32 @@ mod tests {
             assert_eq!(checked, expected, "{named}");
         }
     }
+
+    /// D-4 of the delta read of #251 at `23a1ae57`: past the checker's
+    /// count bound, `details.errors_total` says "at least": the total, and
+    /// `errors_total_at_least`. A counted total has no such key.
+    #[test]
+    fn exe_005_a_total_past_the_count_bound_says_at_least() {
+        use callgate_proto::typecheck::MAX_FINDINGS_COUNTED;
+        let secrets = LoadedSecrets::default();
+        let one = [finding(3, FindingKind::UnknownArgument, Some("repository"))];
+        let past = type_error(
+            "run_1",
+            &one,
+            MAX_FINDINGS_COUNTED + 1,
+            &Functions::new(),
+            &secrets,
+        );
+        let details = past.structured()["details"].clone();
+        assert_eq!(
+            details["errors_total"],
+            MAX_FINDINGS_COUNTED + 1,
+            "{details}"
+        );
+        assert_eq!(details["errors_total_at_least"], true, "{details}");
+        let counted = type_error("run_1", &one, 3, &Functions::new(), &secrets);
+        let details = counted.structured()["details"].clone();
+        assert_eq!(details["errors_total"], 3, "{details}");
+        assert!(details.get("errors_total_at_least").is_none(), "{details}");
+    }
 }

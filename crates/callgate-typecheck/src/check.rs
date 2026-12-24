@@ -1473,4 +1473,57 @@ mod tests {
         let answer = checker.check(&request("repo.count(limit=1)\n", stubs));
         assert_eq!(left_out(&answer), ["alpha", "json", "tools"]);
     }
+
+    /// D-4 of the delta read of #251 at `23a1ae57`: the cap bounds what the
+    /// count holds, not only the findings kept. Past `MAX_FINDINGS_COUNTED`
+    /// distinct findings the count holds no more, the total is one more,
+    /// "at least that many"; a finding seen before still counts once; and
+    /// a finding that comes twice past the cap is kept once.
+    #[test]
+    fn exe_005_past_the_count_bound_the_total_says_at_least() {
+        use callgate_proto::typecheck::MAX_FINDINGS_COUNTED;
+        let at = |line: u32| Finding {
+            line,
+            column: 1,
+            kind: FindingKind::UnknownArgument,
+            tool: "repo.count".into(),
+            argument: Some("wrong".into()),
+            expected: vec!["limit".into()],
+            candidates: Vec::new(),
+        };
+        let counted = MAX_FINDINGS_COUNTED;
+        let mut found = Found::default();
+        for line in 1..=counted {
+            found.add(at(line));
+        }
+        found.add(at(1));
+        assert_eq!(found.seen.len(), counted as usize);
+        // Past the bound, earlier by column than every finding kept.
+        let mut first = at(1);
+        first.column = 0;
+        found.add(first.clone());
+        found.add(first);
+        // Two more past the bound: counted as one more, and not held.
+        found.add(at(counted + 1));
+        found.add(at(counted + 2));
+        assert_eq!(found.seen.len(), counted as usize, "held past the bound");
+        let CheckerMessage::Checked {
+            findings,
+            findings_total,
+            ..
+        } = found.answer(Vec::new())
+        else {
+            panic!("not checked");
+        };
+        assert_eq!(findings_total, counted + 1, "at least");
+        assert_eq!(findings.len(), MAX_FINDINGS);
+        assert_eq!(
+            findings
+                .iter()
+                .filter(|finding| finding.column == 0)
+                .count(),
+            1,
+            "kept once"
+        );
+    }
 }

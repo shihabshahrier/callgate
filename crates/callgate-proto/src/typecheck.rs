@@ -947,4 +947,21 @@ mod tests {
             );
         }
     }
+
+    /// D-4 of the delta read of #251 at `23a1ae57`: a `findings_total` of
+    /// one more than `MAX_FINDINGS_COUNTED` says "at least that many"; none
+    /// is higher.
+    #[test]
+    fn exe_005_a_total_past_the_count_bound_is_refused() {
+        let answer = |total: u32| CheckerMessage::Checked {
+            findings: vec![finding(FindingKind::UnknownArgument)],
+            findings_total: total,
+            left_out: Vec::new(),
+        };
+        assert!(roundtrip(&answer(MAX_FINDINGS_COUNTED + 1)).is_ok());
+        assert!(matches!(
+            roundtrip(&answer(MAX_FINDINGS_COUNTED + 2)),
+            Err(ProtocolError::Malformed { .. })
+        ));
+    }
 }
