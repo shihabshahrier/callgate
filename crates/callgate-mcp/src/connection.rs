@@ -115,6 +115,10 @@ struct State {
     held_until: Option<Instant>,
     /// Numbers connections, so a health check replaces only the one it checked.
     generation: u64,
+    /// The dispatcher's shutdown has begun ([`Server::take_for_shutdown`]):
+    /// from then on the server is never started and no request gets its
+    /// connection (#383, criterion 7).
+    shut_down: bool,
 }
 
 /// What starting a server needs: where its `secret:` references resolve,
@@ -183,6 +187,7 @@ impl Server {
                 backoff: FIRST_BACKOFF,
                 held_until: None,
                 generation: 0,
+                shut_down: false,
             }),
         }
     }
@@ -224,6 +229,11 @@ impl Server {
     /// oversized answers, starting the server first if it is not running.
     async fn peer(&self, start: Start<'_>) -> Result<Handles, DispatchError> {
         let mut state = self.state.lock().await;
+        // Set under this lock before the shutdown takes the connection, so
+        // no start slips in between (A of the review of #388).
+        if state.shut_down {
+            return Err(DispatchError::stopping(self.name()));
+        }
         if let Some(connection) = &state.connection
             && !is_closed(&connection.client)
         {
@@ -356,9 +366,13 @@ impl Server {
         }
     }
 
-    /// Takes the connection out, for [`Dispatcher::shutdown`](crate::Dispatcher::shutdown).
+    /// Takes the connection out, for [`Dispatcher::shutdown`](crate::Dispatcher::shutdown),
+    /// and marks the server shut down first, under the same lock a start
+    /// takes: a start under way finishes before this, and its connection is
+    /// taken here; any later one is refused with `stopping`.
     pub(crate) async fn take_for_shutdown(&self) -> Option<Connection> {
         let mut state = self.state.lock().await;
+        state.shut_down = true;
         let connection = state.connection.take()?;
         state.stopped_because = Some("callgate shut it down".into());
         tracing::info!(server = %self.name(), "the server stopped: callgate shut it down");

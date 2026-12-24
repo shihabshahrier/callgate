@@ -155,12 +155,16 @@ impl Bench {
             CallEnd::Failed(error) | CallEnd::Stopped(error) => {
                 (callgate_mcp::error_result(&error), RunEnd::Failed)
             }
-            // A direct call waits live: it never suspends.
+            // A direct call waits live: it never suspends, and holds no
+            // stored run's claim.
             CallEnd::Suspended { approval_id, .. } => {
                 return Err(format!("{name}: suspended waiting for {approval_id}"));
             }
+            CallEnd::Unheld { .. } => return Err(format!("{name}: its claim ran out of time")),
+            CallEnd::Lost => return Err(format!("{name}: another claim took its run")),
         };
-        let answer = self.calls.finish(&run_id, end, &answer).await;
+        let claim = self.calls.claim_of(&run_id);
+        let answer = self.calls.finish(&run_id, claim, end, &answer).await;
         answered(&name, &answer)?;
         Ok(took)
     }

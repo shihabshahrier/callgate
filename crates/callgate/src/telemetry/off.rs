@@ -58,5 +58,11 @@ impl Telemetry {
 
     pub(crate) fn run_finished(&self, _run_id: &str, _code: Option<&str>) {}
 
+    /// No span is ever open.
+    #[cfg(feature = "test-hooks")]
+    pub(crate) fn open_runs(&self) -> Vec<String> {
+        Vec::new()
+    }
+
     pub(crate) async fn stop(&self) {}
 }

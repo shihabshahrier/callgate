@@ -353,6 +353,12 @@ pub struct Detail {
     /// Its answers whose token authorized nothing: each `approval_invalid`
     /// record, its time as RFC 3339.
     pub approvals_invalid: Vec<Value>,
+    /// The scoped grants its answers made (APP-004): each `grant` record,
+    /// its times as RFC 3339.
+    pub grants: Vec<Value>,
+    /// Grant rows its calls read that failed their seal (R7 of the
+    /// re-check of #289): each `grant_invalid` record, its time as RFC 3339.
+    pub grants_invalid: Vec<Value>,
     /// Its changes of state (APP-001, APP-006): each `run_state` record,
     /// its time as RFC 3339. None for a run that never asked and had no
     /// plan preview.
@@ -500,6 +506,12 @@ impl Detail {
         if !self.approvals_invalid.is_empty() {
             document["approvals_invalid"] = json!(self.approvals_invalid);
         }
+        if !self.grants_invalid.is_empty() {
+            document["grants_invalid"] = json!(self.grants_invalid);
+        }
+        if !self.grants.is_empty() {
+            document["grants"] = json!(self.grants);
+        }
         if !self.joined.is_empty() {
             document["joined"] = json!(self.joined);
         }
@@ -572,7 +584,14 @@ pub async fn show(
     let Some((row, found)) = reader.run(id, now_ms).await? else {
         return Ok(None);
     };
+    let given_back = row.given_back;
     let mut detail = detail(Summary::new(row), &found.entries, found.unknown);
+    // A run its claimer gave back waits for a resume, as before the claim
+    // (ruling 1 of the architect's read of #396 at `e838de3c`); its states
+    // stay the journal's, the claimer's `running` included.
+    if given_back {
+        "suspended".clone_into(&mut detail.state);
+    }
     // Kept beside the run's chain, which has one writer (#341).
     detail.joined = reader
         .suspended_joins(id)
@@ -582,7 +601,32 @@ pub async fn show(
             json!({"at_ms": join.at_ms, "conversation": join.conversation, "count": join.count})
         })
         .collect();
+    // A grant's revocation is in a chain of its own, the grant's: shown
+    // with the grant (F9 of the review of #289).
+    for grant in &mut detail.grants {
+        let Some(grant_id) = grant["grant_id"].as_str().map(str::to_owned) else {
+            continue;
+        };
+        if let Some(revoked) = revocation(reader, &grant_id).await? {
+            grant["revoked"] = revoked;
+        }
+    }
     Ok(Some(detail))
+}
+
+/// Grant `grant_id`'s revocation (`grant_revoked`, APP-004), as `runs show`
+/// shows it: who revoked it and when (`at`); `None` while it is not
+/// revoked.
+pub async fn revocation(
+    reader: &JournalReader,
+    grant_id: &str,
+) -> Result<Option<Value>, RunsError> {
+    let found = reader.entries(grant_id).await?;
+    Ok(found
+        .entries
+        .iter()
+        .find(|entry| entry.kind == EntryKind::GrantRevoked)
+        .map(|entry| with_times(&entry.data)))
 }
 
 fn strings(value: &Value) -> Vec<String> {
@@ -630,6 +674,8 @@ fn detail(summary: Summary, entries: &[Entry], unknown: usize) -> Detail {
     let mut calls: BTreeMap<u64, CallView> = BTreeMap::new();
     let mut approvals = Vec::new();
     let mut approvals_invalid = Vec::new();
+    let mut grants_invalid = Vec::new();
+    let mut grants = Vec::new();
     let mut states = Vec::new();
     for entry in entries {
         let data = &entry.data;
@@ -685,11 +731,16 @@ fn detail(summary: Summary, entries: &[Entry], unknown: usize) -> Detail {
             }
             EntryKind::Approval => approvals.push(with_times(data)),
             EntryKind::ApprovalInvalid => approvals_invalid.push(with_times(data)),
+            EntryKind::Grant => grants.push(with_times(data)),
+            EntryKind::GrantInvalid => grants_invalid.push(with_times(data)),
             EntryKind::RunState => states.push(with_times(data)),
             EntryKind::RunStarted
             | EntryKind::RunFinished
             | EntryKind::ReadOutput
-            | EntryKind::ApprovalDeliveryFailed => {}
+            | EntryKind::ApprovalDeliveryFailed
+            // A revocation is in a chain of its own, the grant's, never a
+            // run's.
+            | EntryKind::GrantRevoked => {}
         }
     }
     let rejected = (finished.and_then(|f| f["state"].as_str()) == Some("rejected")).then(|| {
@@ -722,6 +773,8 @@ fn detail(summary: Summary, entries: &[Entry], unknown: usize) -> Detail {
         calls: calls.into_values().collect(),
         approvals,
         approvals_invalid,
+        grants,
+        grants_invalid,
         states,
         joined: Vec::new(),
         state,
@@ -741,6 +794,10 @@ fn with_times(data: &Value) -> Value {
         match (key.strip_suffix("_ms"), value.as_u64()) {
             (Some(name), Some(ms)) if matches!(name, "at" | "expires_at") => {
                 shown.insert(name.to_owned(), json!(rfc3339(ms)));
+            }
+            // A run grant has no expiry: it ends with its run (APP-004).
+            (Some(name), None) if matches!(name, "at" | "expires_at") && value.is_null() => {
+                shown.insert(name.to_owned(), Value::Null);
             }
             _ => {
                 shown.insert(key.clone(), value.clone());
@@ -822,6 +879,71 @@ fn budgets_view(budgets: &Value) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Ruling 1 of the architect's read of #396 at `e838de3c`: `runs show`
+    /// of a run its claimer gave back (`taken = 1`, lease 0) says `waiting`,
+    /// with the run's state `suspended`, read from its row, at once and
+    /// after its wall time plus 30 s. Its states stay the journal's, the
+    /// claimer's `running` included.
+    #[tokio::test]
+    async fn app_006_runs_show_reads_a_given_back_run_as_suspended() {
+        use callgate_journal::{
+            Claim, Journal, JournalConfig, RunRecord, RunStateKind, SqliteStore, SuspendedRow,
+            SuspendedStore as _,
+        };
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("journal.db");
+        let store = std::sync::Arc::new(SqliteStore::open(&path).await.expect("store"));
+        let journal = Journal::new(store.clone(), JournalConfig::default());
+        let run_id = "run_01JDA8Z0J5V3Q2F6K9M4N7P1R8";
+        journal
+            .run_started(RunRecord::new(run_id, "python").wall_ms(1_000))
+            .await;
+        journal.run_state(run_id, RunStateKind::Suspended).await;
+        store
+            .put_suspended(&SuspendedRow {
+                run_id: run_id.to_owned(),
+                user: "local".to_owned(),
+                approval_id: "apr_1".to_owned(),
+                sequence: 1,
+                taken: false,
+                wall_ms: 61_000,
+                claimer: None,
+                lease_until_ms: 0,
+                live_until_ms: 0,
+                sealed: vec![1],
+                answer: None,
+                also: Vec::new(),
+            })
+            .await
+            .expect("stored");
+        let now = crate::clock::now_ms(crate::clock::from_env().as_ref());
+        let taken = store
+            .take_suspended(
+                run_id,
+                "apr_1",
+                &Claim {
+                    claimer: "srv_a".to_owned(),
+                    now_ms: now,
+                },
+            )
+            .await
+            .expect("take")
+            .expect("taken");
+        journal.run_state(run_id, RunStateKind::Running).await;
+        assert!(store.end_lease(run_id, &taken.held()).await.expect("ended"));
+        journal.flush().await.expect("flush");
+        let reader = callgate_journal::JournalReader::open(&path)
+            .await
+            .expect("reader");
+        for at in [now, now + 1_000 + 30_000 + 1, taken.lease_until_ms] {
+            let detail = show(&reader, run_id, at).await.expect("show").expect("run");
+            assert_eq!(detail.summary.status, Status::Waiting, "at {at}");
+            assert_eq!(detail.state, "suspended", "at {at}");
+            let states: Vec<&Value> = detail.states.iter().map(|s| &s["state"]).collect();
+            assert_eq!(states, [&json!("suspended"), &json!("running")], "at {at}");
+        }
+    }
 
     #[test]
     fn jrn_002_short_ids_tell_every_run_apart() {

@@ -328,6 +328,7 @@ pub struct MemoryStore {
     results: Mutex<HashMap<(String, u64), Vec<u8>>>,
     observed: Mutex<crate::observed::MemoryObserved>,
     suspended: Mutex<crate::suspended::MemorySuspended>,
+    grants: Mutex<crate::grants::MemoryGrants>,
     suspended_scripts: Mutex<crate::suspended::MemoryScripts>,
     suspended_joins: Mutex<Vec<crate::suspended::SuspendedJoin>>,
     suspended_refusals: Mutex<HashMap<String, u64>>,
@@ -368,6 +369,10 @@ impl MemoryStore {
         &self,
     ) -> std::sync::MutexGuard<'_, HashMap<String, crate::conversations::ConversationRow>> {
         self.conversations.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    pub(crate) fn grants(&self) -> std::sync::MutexGuard<'_, crate::grants::MemoryGrants> {
+        self.grants.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     pub(crate) fn observed_rows(
@@ -614,6 +619,7 @@ fn schema() -> impl Iterator<Item = &'static str> {
         .chain(crate::suspended::SCHEMA)
         .chain(crate::conversations::SCHEMA)
         .chain(crate::observed::SCHEMA)
+        .chain(crate::grants::SCHEMA)
         .chain(crate::checkpoint::SCHEMA)
         .copied()
 }
@@ -751,6 +757,8 @@ impl SqliteStore {
         crate::conversations::add_columns(&pool, "conversations", crate::conversations::ADDED)
             .await?;
         crate::conversations::add_columns(&pool, "suspended", crate::suspended::ADDED).await?;
+        crate::conversations::add_columns(&pool, "approval_spends", crate::approvals::ADDED)
+            .await?;
         let shared = if serving {
             Some(Arc::new(Shared::open(wal_path(path), &options).await?))
         } else {
@@ -896,6 +904,69 @@ pub struct JournalReader {
     pool: SqlitePool,
 }
 
+/// The condition that leaves out a stored run whose chain has its end: a
+/// claimer that stopped between journaling the run's `run_finished` and
+/// keeping its answer on the row leaves the row open, and `runs list`
+/// shows the end (item 4 of the architect's read of #396 at `0507dcb3`).
+/// Both `doctor` counts read it so, as `runs list` does.
+macro_rules! run_not_ended {
+    () => {
+        "
+             AND NOT EXISTS (
+                 SELECT 1 FROM journal_entries AS e
+                 WHERE e.run_id = s.run_id AND e.kind = 'run_finished')"
+    };
+}
+
+/// The count of runs suspended for approval that no claim holds (never
+/// claimed, or given back by their claimer: `taken = 1` with a lease of 0)
+/// and that keep no answer, that a resume could still continue at `?1`, as
+/// [`JournalReader::suspended_runs`] reads it, from a store with only the
+/// `suspended` table (`single`) or with `suspended_requests` too
+/// (`several`), with the conditions `and` after. A run whose chain has its
+/// end is not one ([`run_not_ended!`]).
+macro_rules! suspended_count {
+    (single $(, $and:expr)?) => {
+        concat!(
+            "SELECT COUNT(*) FROM suspended AS s
+             LEFT JOIN approvals AS a ON a.approval_id = s.approval_id
+             WHERE (s.taken = 0 OR s.lease_until_ms = 0) AND s.answer IS NULL
+               AND (a.approval_id IS NULL
+                    OR (a.state IN ('pending', 'approved') AND a.expires_at_ms > ?1))",
+            run_not_ended!()
+            $(, $and)?
+        )
+    };
+    (several $(, $and:expr)?) => {
+        concat!(
+            "SELECT COUNT(*) FROM suspended AS s
+             WHERE (s.taken = 0 OR s.lease_until_ms = 0) AND s.answer IS NULL AND EXISTS (
+                 SELECT 1 FROM (SELECT approval_id FROM suspended WHERE run_id = s.run_id
+                                UNION ALL SELECT approval_id FROM suspended_requests
+                                          WHERE run_id = s.run_id) AS r
+                 LEFT JOIN approvals AS a ON a.approval_id = r.approval_id
+                 WHERE a.approval_id IS NULL
+                    OR (a.state IN ('pending', 'approved') AND a.expires_at_ms > ?1))",
+            run_not_ended!()
+            $(, $and)?
+        )
+    };
+}
+
+/// The condition that leaves one-call runs (#390) out of a
+/// [`suspended_count!`]: a run whose `run_started` names mode `direct` or
+/// `passthrough`. Read from the journal's own record of the run's start, as
+/// `runs list` reads a run's mode, so the store needs no column of its own.
+macro_rules! one_call_runs_left_out {
+    () => {
+        "
+             AND NOT EXISTS (
+                 SELECT 1 FROM journal_entries AS j
+                 WHERE j.run_id = s.run_id AND j.kind = 'run_started'
+                   AND json_extract(j.data, '$.mode') IN ('direct', 'passthrough'))"
+    };
+}
+
 /// The wall-time limit of a run whose start recorded none: the default
 /// `wall_ms`.
 pub const DEFAULT_WALL_MS: u64 = 30_000;
@@ -921,18 +992,30 @@ pub struct RunRow {
     pub conversation_id: Option<String>,
     /// `code`, `direct` or `passthrough`.
     pub mode: Option<String>,
-    /// `ok`, `error`, `denied`, `waiting`, `running` or `abandoned` (see
-    /// [`RunQuery`]).
+    /// `ok`, `error`, `denied`, `waiting`, `running`, `abandoned`,
+    /// `expired` or `interrupted` (see [`RunQuery`]).
     pub status: String,
     /// Its call entries, rejected calls included.
     pub calls: u64,
     /// Its decisions that did not allow the call.
     pub denials: u64,
+    /// Whether its claimer gave it back (ruling 1 of the architect's read
+    /// of #396 at `e838de3c`): it has not ended, its stored row keeps no
+    /// answer and no claim holds it, though its last state is the
+    /// claimer's `running`. It waits for a resume, so `runs show` gives its
+    /// state as `suspended`.
+    pub given_back: bool,
 }
 
 /// Which runs [`JournalReader::runs`] returns, newest first. A run's status
 /// is its end's `state` (`done` is `ok`, `denied` is `denied`, any other is
-/// `error`). One with no end is `waiting` while its last `run_state` is
+/// `error`). One with no end and a stored row that keeps no answer is read
+/// from its row, as `doctor` reads it (ruling 1 of the architect's read of
+/// #396 at `e838de3c`): `interrupted` once its claim's lease has passed,
+/// `running` while it holds, and, when no claim holds it (never claimed,
+/// or given back by its claimer), `waiting`, `denied` or `expired` as its
+/// requests stand, whatever state its last claimer journaled. Otherwise,
+/// one with no end is `waiting` while its last `run_state` is
 /// `awaiting_call_approval` or `suspended` (APP-006), or
 /// `awaiting_plan_approval` with a stored row (#397): it is stored, and a
 /// resume continues it. A plan's wait with no stored row (APP-001) is
@@ -971,7 +1054,7 @@ pub struct RunEntries {
 /// script or an output is parsed but never returned, then filtered, sorted
 /// and limited in SQL; `$where` selects the entries of one run, or all.
 macro_rules! runs_query {
-    ($where:literal, $requests:expr, $plans:expr) => {
+    ($where:literal, $requests:expr, $plans:expr, $row:expr) => {
         concat!("WITH scoped AS (
     SELECT * FROM journal_entries ", $where, "
 ), finals AS (
@@ -1007,17 +1090,26 @@ macro_rules! runs_query {
                IN ('awaiting_call_approval', 'suspended')) AS stored
     FROM scoped
     GROUP BY run_id
+    -- A chain with no start is no run: a grant's revocation (APP-004).
+    HAVING MAX(kind = 'run_started')
 ), stated AS (
     SELECT runs.*,
            COALESCE(denied.denials, 0) AS denials,
            json_extract(last.data, '$.state') AS run_state,
            json_extract(last.data, '$.at_ms') AS state_ms,
-           req.request_state, req.request_expires, plan.plan_expires
+           req.request_state, req.request_expires, plan.plan_expires,
+           -- The run's own stored row, when it has one that keeps no
+           -- answer: whether a claim holds it, and until when (ruling 1
+           -- of the architect's read of #396 at `e838de3c`).
+           (held.run_id IS NOT NULL AND held.answer IS NULL) AS row_open,
+           (held.taken = 1 AND held.lease_until_ms > 0) AS row_claimed,
+           held.lease_until_ms AS row_lease
     FROM runs LEFT JOIN journal_entries AS last
         ON last.run_id = runs.run_id AND last.idx = runs.state_idx
         LEFT JOIN denied ON denied.run_id = runs.run_id
         ", $requests, "
         ", $plans, "
+        ", $row, "
 ), listed AS (
     SELECT *, CASE
         WHEN finished THEN CASE
@@ -1026,6 +1118,21 @@ macro_rules! runs_query {
             WHEN state = 'denied' THEN 'denied'
             ELSE 'error'
         END
+        -- A run with a stored row that keeps no answer is read from its
+        -- row, as `doctor` reads it (ruling 1 of the architect's read of
+        -- #396 at `e838de3c`). A claim whose lease has passed stopped
+        -- mid-way: `interrupted`, which `doctor` counts. A claim whose
+        -- lease is ahead runs. A row no claim holds, never claimed or given
+        -- back by its claimer (`taken = 1` with a lease of 0, or a one-call
+        -- run's row untaken again), waits for a resume, whatever state its
+        -- last claimer journaled, and reads as its requests stand.
+        WHEN row_open AND row_claimed AND row_lease <= ?1 THEN 'interrupted'
+        WHEN row_open AND row_claimed THEN 'running'
+        WHEN row_open AND request_state = 'denied' THEN 'denied'
+        WHEN row_open
+            AND (request_state = 'expired'
+                 OR (request_state = 'pending' AND ?1 >= request_expires)) THEN 'expired'
+        WHEN row_open THEN 'waiting'
         -- A stored run whose request was refused ends when `serve` next
         -- sees it; until then it is shown as it will end, derived from the
         -- request in the same file (Q6 on #280). A run stored while it
@@ -1060,7 +1167,8 @@ macro_rules! runs_query {
     END AS status
     FROM stated
 )
-SELECT run_id, started_ms, ended_ms, client, conversation_id, mode, status, calls, denials
+SELECT run_id, started_ms, ended_ms, client, conversation_id, mode, status, calls, denials,
+       (NOT finished AND row_open AND NOT row_claimed AND run_state = 'running') AS given_back
 FROM listed
 WHERE (?4 IS NULL OR started_ms >= ?4) AND (?5 IS NULL OR status = ?5)
 ORDER BY started_ms DESC, run_id DESC
@@ -1128,11 +1236,25 @@ macro_rules! plan_requests {
     };
 }
 
+/// Each run's own stored row (APP-006), from the `suspended` table: what
+/// `runs` reads a claim from, as `doctor` does (ruling 1 of the architect's
+/// read of #396 at `e838de3c`).
+macro_rules! stored_row {
+    () => {
+        "LEFT JOIN suspended AS held ON held.run_id = runs.run_id"
+    };
+}
+
 /// [`runs_query`] over every run, with each stored run's requests
 /// ([`stored_requests`]) and plans ([`plan_requests`]).
-const RUNS_ALL: &str = runs_query!("", stored_requests!(), plan_requests!());
+const RUNS_ALL: &str = runs_query!("", stored_requests!(), plan_requests!(), stored_row!());
 /// [`runs_query`] over run `?7` alone.
-const RUNS_ONE: &str = runs_query!("WHERE run_id = ?7", stored_requests!(), plan_requests!());
+const RUNS_ONE: &str = runs_query!(
+    "WHERE run_id = ?7",
+    stored_requests!(),
+    plan_requests!(),
+    stored_row!()
+);
 /// [`RUNS_ALL`], for a journal from before a stored run could wait for
 /// several requests: each stored run's one request.
 const RUNS_ALL_SINGLE: &str = runs_query!(
@@ -1143,7 +1265,8 @@ const RUNS_ALL_SINGLE: &str = runs_query!(
                        a.expires_at_ms AS request_expires
                 FROM suspended AS s JOIN approvals AS a ON a.approval_id = s.approval_id)
          AS req ON req.run_id = runs.run_id",
-    plan_requests!()
+    plan_requests!(),
+    stored_row!()
 );
 /// [`RUNS_ONE`], for a journal from before a stored run could wait for
 /// several requests.
@@ -1155,21 +1278,26 @@ const RUNS_ONE_SINGLE: &str = runs_query!(
                        a.expires_at_ms AS request_expires
                 FROM suspended AS s JOIN approvals AS a ON a.approval_id = s.approval_id)
          AS req ON req.run_id = runs.run_id",
-    plan_requests!()
+    plan_requests!(),
+    stored_row!()
 );
 /// [`RUNS_ALL`], for a journal from before the store of suspended runs.
 const RUNS_ALL_BEFORE: &str = runs_query!(
     "",
     "LEFT JOIN (SELECT NULL AS run_id, NULL AS request_state, NULL AS request_expires)
          AS req ON 0",
-    "LEFT JOIN (SELECT NULL AS run_id, NULL AS plan_expires) AS plan ON 0"
+    "LEFT JOIN (SELECT NULL AS run_id, NULL AS plan_expires) AS plan ON 0",
+    "LEFT JOIN (SELECT NULL AS run_id, NULL AS answer, NULL AS taken, NULL AS lease_until_ms)
+         AS held ON 0"
 );
 /// [`RUNS_ONE`], for a journal from before the store of suspended runs.
 const RUNS_ONE_BEFORE: &str = runs_query!(
     "WHERE run_id = ?7",
     "LEFT JOIN (SELECT NULL AS run_id, NULL AS request_state, NULL AS request_expires)
          AS req ON 0",
-    "LEFT JOIN (SELECT NULL AS run_id, NULL AS plan_expires) AS plan ON 0"
+    "LEFT JOIN (SELECT NULL AS run_id, NULL AS plan_expires) AS plan ON 0",
+    "LEFT JOIN (SELECT NULL AS run_id, NULL AS answer, NULL AS taken, NULL AS lease_until_ms)
+         AS held ON 0"
 );
 
 impl JournalReader {
@@ -1299,6 +1427,11 @@ impl JournalReader {
                     status: row.try_get("status").map_err(sql)?,
                     calls: count(row, "calls")?,
                     denials: count(row, "denials")?,
+                    given_back: row
+                        .try_get::<Option<i64>, _>("given_back")
+                        .ok()
+                        .flatten()
+                        .is_some_and(|flag| flag != 0),
                 })
             })
             .collect()
@@ -1429,14 +1562,21 @@ impl JournalReader {
     /// How many stored runs were claimed for a replay that stopped before
     /// it ended (A2 of the review of #280): claimed, with no answer kept,
     /// and past the claim's lease at `now_ms`. `resume_run` continues them.
+    /// A claim its claimer ended at once (a lease of 0: a script's claimer
+    /// with no worker in time, finding 1 of the architect's read of #396)
+    /// did not stop mid-way, so it is not counted: every claim sets a lease
+    /// above 0. Nor is a run whose chain has its end ([`run_not_ended!`]):
+    /// its claimer stopped after the end, before keeping its answer.
     pub async fn interrupted_runs(&self, now_ms: u64) -> Result<u64, StoreError> {
         if !self.has_suspended_table().await? {
             return Ok(0);
         }
-        let count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM suspended
-             WHERE taken = 1 AND answer IS NULL AND lease_until_ms <= ?1",
-        )
+        let count: i64 = sqlx::query_scalar(concat!(
+            "SELECT COUNT(*) FROM suspended AS s
+             WHERE s.taken = 1 AND s.answer IS NULL AND s.lease_until_ms > 0
+               AND s.lease_until_ms <= ?1",
+            run_not_ended!()
+        ))
         .bind(i64::try_from(now_ms).unwrap_or(i64::MAX))
         .fetch_one(&self.pool)
         .await
@@ -1470,8 +1610,11 @@ impl JournalReader {
         })
     }
 
-    /// How many runs are suspended for approval and not claimed yet that a
-    /// `resume_run` could still continue at `now_ms` (APP-006): with a
+    /// How many runs are suspended for approval, held by no claim and with
+    /// no answer kept, that a `resume_run` could still continue at `now_ms`
+    /// (APP-006). A run its claimer gave back (`taken = 1` with a lease of
+    /// 0) is one: it waits for a resume as before its claim, as `runs list`
+    /// shows it (item 1 of the architect's read of #396 at `e838de3c`). With a
     /// request still open, or an approval still usable, as `standing` reads
     /// them (a request row that cannot be found is replayed as unanswered,
     /// so it counts too). A run whose every request was denied, expired, or
@@ -1479,26 +1622,31 @@ impl JournalReader {
     /// when `serve` next sees it (A3 and A8 of the review of #280), so it is
     /// not one. A journal from before the store of suspended runs has none.
     pub async fn suspended_runs(&self, now_ms: u64) -> Result<u64, StoreError> {
+        self.count_suspended(now_ms, false).await
+    }
+
+    /// [`suspended_runs`](Self::suspended_runs), counting only script runs
+    /// (#390, the architect's ruling on #396): a one-call run, whose
+    /// `run_started` names mode `direct` or `passthrough`, is continued by
+    /// making the same call again, which passthrough allows, so it is not
+    /// stranded there. A run whose start the journal does not hold is
+    /// counted, so the count errs towards a warning.
+    pub async fn suspended_script_runs(&self, now_ms: u64) -> Result<u64, StoreError> {
+        self.count_suspended(now_ms, true).await
+    }
+
+    /// The count of [`suspended_runs`](Self::suspended_runs), of every run
+    /// or, when `scripts_only`, of script runs.
+    async fn count_suspended(&self, now_ms: u64, scripts_only: bool) -> Result<u64, StoreError> {
         // A run that waits for several requests (K4 of the review of #285)
         // is one while any of them has not expired.
-        let text = match self.stored_runs().await? {
-            StoredRuns::None => return Ok(0),
-            StoredRuns::Single => {
-                "SELECT COUNT(*) FROM suspended AS s
-                 LEFT JOIN approvals AS a ON a.approval_id = s.approval_id
-                 WHERE s.taken = 0
-                   AND (a.approval_id IS NULL
-                        OR (a.state IN ('pending', 'approved') AND a.expires_at_ms > ?1))"
-            }
-            StoredRuns::Several => {
-                "SELECT COUNT(*) FROM suspended AS s
-                 WHERE s.taken = 0 AND EXISTS (
-                     SELECT 1 FROM (SELECT approval_id FROM suspended WHERE run_id = s.run_id
-                                    UNION ALL SELECT approval_id FROM suspended_requests
-                                              WHERE run_id = s.run_id) AS r
-                     LEFT JOIN approvals AS a ON a.approval_id = r.approval_id
-                     WHERE a.approval_id IS NULL
-                        OR (a.state IN ('pending', 'approved') AND a.expires_at_ms > ?1))"
+        let text = match (self.stored_runs().await?, scripts_only) {
+            (StoredRuns::None, _) => return Ok(0),
+            (StoredRuns::Single, false) => suspended_count!(single),
+            (StoredRuns::Single, true) => suspended_count!(single, one_call_runs_left_out!()),
+            (StoredRuns::Several, false) => suspended_count!(several),
+            (StoredRuns::Several, true) => {
+                suspended_count!(several, one_call_runs_left_out!())
             }
         };
         let count: i64 = sqlx::query_scalar(text)
@@ -1904,6 +2052,7 @@ mod tests {
             "DROP TABLE conversations",
             "DROP TABLE observed_types",
             "DROP TABLE observed_salt",
+            "DROP TABLE grants",
             "DROP TABLE wal_restart",
         ] {
             sqlx::query(statement)

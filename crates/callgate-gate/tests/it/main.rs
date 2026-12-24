@@ -18,6 +18,8 @@ mod clippy_probe;
 mod clock_free;
 mod compile_fail;
 mod conversation_taint;
+mod grant_asking;
+mod grant_offers;
 mod run_taint;
 mod source_paths;
 mod support;
