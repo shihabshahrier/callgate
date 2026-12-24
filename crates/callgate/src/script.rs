@@ -1093,7 +1093,7 @@ impl Scripts {
         Some(CheckRequest {
             script: code.to_owned(),
             stubs: tools.stubs.clone(),
-            callable: calls.callable_from_code(&tools.names).await,
+            callable: calls.callable_from_code(tools).await,
         })
     }
 

@@ -1899,19 +1899,28 @@ impl Calls {
         offering
     }
 
-    /// Of the functions a run's stubs name (`names`: each `module.function`
-    /// with its `server.tool`), those a script can call, in order: offered,
-    /// and not direct only (EXP-004). What the type check's bare-name hint
-    /// may suggest (EXE-005), as the comments on #228 rule for hints.
-    pub(crate) async fn callable_from_code(&self, names: &[(String, String)]) -> Vec<String> {
+    /// Of the functions a run's stubs name (`tools.names`: each
+    /// `module.function` with its `server.tool`), those a script can call,
+    /// in order: offered, and not direct only (EXP-004). What the type
+    /// check's bare-name hint may suggest (EXE-005), as the comments on #228
+    /// rule for hints. Each tool is looked up in the listing the run's
+    /// stubs were written from, as the script's calls are (Q2 on #275), so
+    /// a server with `ttlMs: 0` is not listed again for each of its tools.
+    pub(crate) async fn callable_from_code(
+        &self,
+        tools: &crate::listing::ScriptTools,
+    ) -> Vec<String> {
         let mut callable = Vec::new();
-        for (function, tool) in names {
+        for (function, tool) in &tools.names {
             let Some((server, name)) = tool.split_once('.') else {
                 continue;
             };
             if self.excluded(server).is_some()
                 || self.mode(tool) == CallingMode::DirectOnly
-                || !matches!(self.lookup(server, name).await, Ok(Lookup::Offered(..)))
+                || !matches!(
+                    self.lookup_in(&tools.listing, server, name).await,
+                    Ok(Lookup::Offered(..))
+                )
             {
                 continue;
             }
