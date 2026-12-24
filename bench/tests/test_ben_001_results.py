@@ -115,7 +115,7 @@ REQUIRED_PATHS = [
 
 BAD_VALUES = [
     ("schema_version", 1),
-    ("schema_version", 3),
+    ("schema_version", 4),
     # The route is call_tool, execute_code or neither (null); the calls are
     # callgate's meta-tools, each with the tool it named (#142).
     ("routing.route", "search_tools"),

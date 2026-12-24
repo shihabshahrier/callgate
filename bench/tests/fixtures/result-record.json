@@ -1,5 +1,5 @@
 {
-  "schema_version": 2,
+  "schema_version": 3,
   "round": "2026-11-15-p0-baseline",
   "config_hash": "sha256:9f2c4e1a7b3d5f60812c4e6a8b0d2f4163857a9cbedf0123456789abcdef0123",
   "suite": "mcpmark",
@@ -15,7 +15,15 @@
     "output_tokens": 1450,
     "round_trips": 3,
     "latency_ms": 41250,
-    "cost_usd": 0.076452
+    "cost_usd": 0.076452,
+    "model_ms": 30120,
+    "tool_ms": 9870,
+    "harness_ms": 1260,
+    "callgate_ms": 410,
+    "approval_wait_ms": null,
+    "cached_input_tokens": 12000,
+    "load_1m_start": 0.42,
+    "load_1m_end": 0.51
   },
   "success": {
     "passed": true,
