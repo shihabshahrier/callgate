@@ -1119,18 +1119,14 @@ mod tests {
         // Fails until the file `works` exists, then is a checker that
         // answers nothing (a crash after the start, which is no failed
         // start).
+        let ready = format!(
+            r#"{{"type":"ready","protocol":{}}}"#,
+            callgate_proto::PROTOCOL_VERSION
+        );
         let script = format!(
-            "if [ ! -e '{flag}' ]; then exit 1; fi\nprintf '\\000\\000\\000\\{len:03o}{json}'\nexit 0",
+            "if [ ! -e '{flag}' ]; then exit 1; fi\nprintf '\\000\\000\\000\\{len:03o}{ready}'\nexit 0",
             flag = flag.display(),
-            len = format!(
-                r#"{{"type":"ready","protocol":{}}}"#,
-                callgate_proto::PROTOCOL_VERSION
-            )
-            .len(),
-            json = format!(
-                r#"{{"type":"ready","protocol":{}}}"#,
-                callgate_proto::PROTOCOL_VERSION
-            ),
+            len = ready.len(),
         );
         let program = fake_checker(dir.path(), "flaky", false, &script);
         let checks = Arc::new(TypeChecks::with_limits(
