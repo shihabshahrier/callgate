@@ -3956,6 +3956,11 @@ enum LateResume {
     /// The passthrough retry, as in `RequestStateRetry`, held at
     /// `call_claimed`: it claimed the row before the stop began.
     ClaimedRequestStateRetry,
+    /// The identical call, as in `IdenticalCall`, held at `call_allowed`:
+    /// its `allow` is journaled and its send is not made yet (the
+    /// architect's fourth case, "held at `call_sending`"; ruling (a) on
+    /// #396: the result record keeps `cause`).
+    AllowedIdenticalCall,
 }
 
 impl LateResume {
@@ -3967,6 +3972,7 @@ impl LateResume {
             LateResume::ClaimedIdenticalCall | LateResume::ClaimedRequestStateRetry => {
                 "call_claimed"
             }
+            LateResume::AllowedIdenticalCall => "call_allowed",
         }
     }
 
@@ -3982,7 +3988,9 @@ impl LateResume {
     fn claimed(self) -> bool {
         matches!(
             self,
-            LateResume::ClaimedIdenticalCall | LateResume::ClaimedRequestStateRetry
+            LateResume::ClaimedIdenticalCall
+                | LateResume::ClaimedRequestStateRetry
+                | LateResume::AllowedIdenticalCall
         )
     }
 }
@@ -4028,10 +4036,19 @@ async fn server_stopped(log: &Path) {
 /// approved, nothing is sent, and the run does not end. Its `running`
 /// state and the request's `approval` record may be journaled once.
 ///
+/// The fifth case is held at `call_allowed`, once its `allow` is journaled
+/// and before its send, and goes on as the claimed cases do: the
+/// dispatcher refuses its send with `stopping`, and it ends nothing in the
+/// same way (ruling (a) on #396). The call's `result` is journaled `failed`,
+/// `server_unavailable`, with cause `stopping`, which a later claimer reads
+/// as not sent.
+///
 /// In every case `serve` exits 0 by itself, and the next `serve` resumes
 /// the run at once with the same resume: the refund's result, sent once,
 /// the run ended `done` once, and the request's `approval` record in the
-/// chain once.
+/// chain once. After the fifth case, the chain holds two `allow` decisions
+/// and two results for the call: the first `failed`, `server_unavailable`,
+/// cause `stopping`; the second `ok`.
 ///
 /// Before the fix, a passthrough claim begins no run task, and a joining
 /// call whose task could not begin still takes the row. A claimer whose
@@ -4042,6 +4059,7 @@ async fn server_stopped(log: &Path) {
 #[case::a_passthrough_request_state_retry(LateResume::RequestStateRetry)]
 #[case::the_identical_call_claimed_before_the_stop(LateResume::ClaimedIdenticalCall)]
 #[case::a_passthrough_retry_claimed_before_the_stop(LateResume::ClaimedRequestStateRetry)]
+#[case::the_identical_call_allowed_before_its_send(LateResume::AllowedIdenticalCall)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_002_i2_a_one_call_resume_landing_after_the_stop_began_claims_nothing(
     #[case] late: LateResume,
@@ -4222,6 +4240,35 @@ async fn app_002_i2_a_one_call_resume_landing_after_the_stop_began_claims_nothin
         1,
         "{what}: the request's answer is not in the chain once"
     );
+    if matches!(late, LateResume::AllowedIdenticalCall) {
+        // Ruling (a) on #396: the first claimer's `allow` and its result,
+        // not sent because callgate was stopping, then the next claimer's.
+        let decisions = of_kind(setup.path(), &run, callgate_journal::EntryKind::Decision).await;
+        let allows = decisions
+            .iter()
+            .filter(|d| d["tool"] == "svc.refund" && d["verdict"] == "allow")
+            .count();
+        assert_eq!(allows, 2, "{what}: the call's decisions: {decisions:#?}");
+        let results = of_kind(setup.path(), &run, callgate_journal::EntryKind::Result).await;
+        assert_eq!(results.len(), 2, "{what}: the call's results: {results:#?}");
+        assert_eq!(
+            (
+                &results[0]["status"],
+                &results[0]["error_code"],
+                &results[0]["cause"]
+            ),
+            (
+                &json!("failed"),
+                &json!("server_unavailable"),
+                &json!("stopping")
+            ),
+            "{what}: the first result: {results:#?}"
+        );
+        assert_eq!(
+            results[1]["status"], "ok",
+            "{what}: the second result: {results:#?}"
+        );
+    }
 }
 
 /// Item 4 of the architect's read of #396 at `e838de3c`. A one-call
