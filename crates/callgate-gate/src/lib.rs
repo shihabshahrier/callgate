@@ -199,6 +199,16 @@ pub struct Call {
     /// dispatcher sends it only while it is still the epoch (C2 of the
     /// review of #275). It plays no part in the decision.
     listed_at: Option<u64>,
+    /// How long the dispatcher may wait for the server's concurrency slot,
+    /// and for the server to start, before it sends the call: the time a
+    /// stored one-call run's claim has left before its send (B of the
+    /// review of #396). It plays no part in the decision.
+    send_within: Option<std::time::Duration>,
+    /// The longest its request waits for an answer, below the server's own
+    /// timeout: a resumed one-call run's stored timeout (N9 of the
+    /// architect's review of #396 at `34b9457c`). It plays no part in the
+    /// decision.
+    timeout_within: Option<std::time::Duration>,
     /// A person's refusal of this same call, before its run was suspended:
     /// final whatever the policy says now (APP-006).
     refused: Option<Refused>,
@@ -290,6 +300,8 @@ impl Call {
             traceparent: None,
             labels: None,
             listed_at: None,
+            send_within: None,
+            timeout_within: None,
             refused: None,
             plan: None,
         }
@@ -314,6 +326,33 @@ impl Call {
     /// The listing epoch [`listed_at`](Self::listed_at) set, if any.
     pub fn listing_epoch(&self) -> Option<u64> {
         self.listed_at
+    }
+
+    /// The call is sent only if its server's concurrency slot is free, and
+    /// the server running, within `wait`; otherwise it is not sent (B of
+    /// the review of #396).
+    pub fn send_within(mut self, wait: std::time::Duration) -> Self {
+        self.send_within = Some(wait);
+        self
+    }
+
+    /// The wait [`send_within`](Self::send_within) set, if any.
+    pub fn send_wait(&self) -> Option<std::time::Duration> {
+        self.send_within
+    }
+
+    /// The call's request waits for its answer at most `timeout`, or the
+    /// server's request timeout if that is shorter (N9 of the architect's
+    /// review of #396 at `34b9457c`): a resumed one-call run's send is
+    /// bounded by the timeout its claim's lease was measured by.
+    pub fn timeout_within(mut self, timeout: std::time::Duration) -> Self {
+        self.timeout_within = Some(timeout);
+        self
+    }
+
+    /// The bound [`timeout_within`](Self::timeout_within) set, if any.
+    pub fn timeout_bound(&self) -> Option<std::time::Duration> {
+        self.timeout_within
     }
 
     /// The call, which a person refused before its run was suspended: its

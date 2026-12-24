@@ -584,7 +584,14 @@ pub async fn show(
     let Some((row, found)) = reader.run(id, now_ms).await? else {
         return Ok(None);
     };
+    let given_back = row.given_back;
     let mut detail = detail(Summary::new(row), &found.entries, found.unknown);
+    // A run its claimer gave back waits for a resume, as before the claim
+    // (ruling 1 of the architect's read of #396 at `e838de3c`); its states
+    // stay the journal's, the claimer's `running` included.
+    if given_back {
+        "suspended".clone_into(&mut detail.state);
+    }
     // Kept beside the run's chain, which has one writer (#341).
     detail.joined = reader
         .suspended_joins(id)
@@ -872,6 +879,71 @@ fn budgets_view(budgets: &Value) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Ruling 1 of the architect's read of #396 at `e838de3c`: `runs show`
+    /// of a run its claimer gave back (`taken = 1`, lease 0) says `waiting`,
+    /// with the run's state `suspended`, read from its row, at once and
+    /// after its wall time plus 30 s. Its states stay the journal's, the
+    /// claimer's `running` included.
+    #[tokio::test]
+    async fn app_006_runs_show_reads_a_given_back_run_as_suspended() {
+        use callgate_journal::{
+            Claim, Journal, JournalConfig, RunRecord, RunStateKind, SqliteStore, SuspendedRow,
+            SuspendedStore as _,
+        };
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("journal.db");
+        let store = std::sync::Arc::new(SqliteStore::open(&path).await.expect("store"));
+        let journal = Journal::new(store.clone(), JournalConfig::default());
+        let run_id = "run_01JDA8Z0J5V3Q2F6K9M4N7P1R8";
+        journal
+            .run_started(RunRecord::new(run_id, "python").wall_ms(1_000))
+            .await;
+        journal.run_state(run_id, RunStateKind::Suspended).await;
+        store
+            .put_suspended(&SuspendedRow {
+                run_id: run_id.to_owned(),
+                user: "local".to_owned(),
+                approval_id: "apr_1".to_owned(),
+                sequence: 1,
+                taken: false,
+                wall_ms: 61_000,
+                claimer: None,
+                lease_until_ms: 0,
+                live_until_ms: 0,
+                sealed: vec![1],
+                answer: None,
+                also: Vec::new(),
+            })
+            .await
+            .expect("stored");
+        let now = crate::clock::now_ms(crate::clock::from_env().as_ref());
+        let taken = store
+            .take_suspended(
+                run_id,
+                "apr_1",
+                &Claim {
+                    claimer: "srv_a".to_owned(),
+                    now_ms: now,
+                },
+            )
+            .await
+            .expect("take")
+            .expect("taken");
+        journal.run_state(run_id, RunStateKind::Running).await;
+        assert!(store.end_lease(run_id, &taken.held()).await.expect("ended"));
+        journal.flush().await.expect("flush");
+        let reader = callgate_journal::JournalReader::open(&path)
+            .await
+            .expect("reader");
+        for at in [now, now + 1_000 + 30_000 + 1, taken.lease_until_ms] {
+            let detail = show(&reader, run_id, at).await.expect("show").expect("run");
+            assert_eq!(detail.summary.status, Status::Waiting, "at {at}");
+            assert_eq!(detail.state, "suspended", "at {at}");
+            let states: Vec<&Value> = detail.states.iter().map(|s| &s["state"]).collect();
+            assert_eq!(states, [&json!("suspended"), &json!("running")], "at {at}");
+        }
+    }
 
     #[test]
     fn jrn_002_short_ids_tell_every_run_apart() {

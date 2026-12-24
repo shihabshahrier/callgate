@@ -303,10 +303,73 @@ fn unknown(id: &str) -> Refusal {
 ///   print them. So a test can end `watch --json`'s stdin while a request
 ///   that read found is in hand (criterion 3 of #412).
 /// - `approval_journaled`: a continuation of a stored run (a resume, a
-///   `requestState` retry, the same script, or the start-up sweep) that
-///   journaled a request's `approval` record, once the record is in the
-///   store and before the run goes on or ends. So a test can stop a
-///   claimer after its record was stored (H of the review of #419).
+///   `requestState` retry, the same script or call, or the start-up sweep)
+///   that journaled a request's `approval` record, once the record is in
+///   the store and before the run goes on or ends; a one-call run's claimer
+///   too (C of the architect's review of #396 at `d3c445c1`). So a test can
+///   stop a claimer after its record was stored (H of the review of #419).
+/// - `call_landed`: a direct call, as it reaches `Calls::run`, before it
+///   begins its run task and joins a stored run. So a test can begin the
+///   stop while the call is there (item 2 of the architect's read of #396
+///   at `e838de3c`).
+/// - `call_claimed`: a stored one-call run's claimer (a `resume_run`, a
+///   `requestState` retry or the identical call), after its claim and its
+///   chain's check, before the tool is looked up. So a test can make the
+///   claimer slow past its time to send (B of the review of #396).
+/// - `call_looked_up`: a stored one-call run's claimer, after its tool's
+///   lookup, before its call is decided. With `call_claimed`, a test can
+///   hold two claimers of one run in one `serve` in turn (B1 of the
+///   architect's review of #396 at `34b9457c`).
+/// - `call_asking`: a resume's call, decided (`ask`), right before it
+///   checks its time to send again and takes the request's answer. So a
+///   test can let that time run out between the two (N2 of the review at
+///   `34b9457c`).
+/// - `call_allowed`: a stored one-call run's call, once it is decided and
+///   allowed and the journal is found writable, right before its time to
+///   send is read for the dispatcher. So a test can let that time run out
+///   between the decision and the send (N1 of the architect's review of
+///   #396 at `7f02e192`).
+/// - `call_answered`: a stored one-call run's call, once its send returned,
+///   right before it checks that its claim still holds the row and
+///   journals the result. So a test can let another claimer take the run
+///   while the call is out (W of the architect's review of #396 at
+///   `d3c445c1`).
+/// - `call_refused_stopping`: a stored one-call run's claimer, or the live
+///   run that claimed its own row, whose call was refused because callgate
+///   is stopping, once its records are stored (the result with cause
+///   `stopping` included), before it gives its approval's spend and its
+///   row back. So a test can kill `serve` between the two (answer (i) on
+///   item 2 of #396).
+/// - `script_refused_stopping`: a script's call refused because callgate is
+///   stopping, its result journaled, before the outcome the script saw is
+///   recorded. So a test can kill `serve` between the two, the state a
+///   script's replay then reads as not sent (item 3 of the architect's read
+///   of #396 at `0507dcb3`).
+/// - `run_ending`: any claimer of a stored run (a script's replay, a plan's
+///   continuation, a one-call send, an end of a refused run), and a live
+///   run that has a row, right before it checks that its claim still holds
+///   the row and journals `run_finished`. So a test can release a claimer
+///   after its lease (B of the review of #396).
+/// - `claim_held`: the same claimers, once that check said the claim holds
+///   the row, before the run's end is journaled and kept. So a test can let
+///   another claimer take the run between the check and the end (C of the
+///   architect's review of #396 at `d3c445c1`).
+/// - `run_stopping`: a run whose wait gave up past the short wait, a
+///   script's or a one-call run's, right before it asks the store how it
+///   stopped (`Suspensions::at_stop`: still waiting, claimed by another, or
+///   ended). So a test can claim or end the run between the two (N10 of
+///   the tester's list on #396).
+/// - `answer_journaling`: a stored one-call run's claimer, at the start of
+///   journaling the request's answer once, before the request is read. So
+///   a test can change the request or the chain before that read (N11 of
+///   the tester's list on #396).
+/// - `script_call`: a script's calls, a live run's or a resumed one's, as
+///   they reach the host, before anything is decided, while the run holds
+///   its worker. So a test can keep the pool's one worker busy (L of the
+///   architect's review of #396 at `721a8899`).
+/// - `worker_waiting`: a claimer that runs a worker (a script's replay, a
+///   plan's continuation), right before it waits for one. So a test can
+///   place its claim's time, and its wait, in its pre-run window (L).
 ///
 /// It is the same protocol as the stages of #291's runs. Without the
 /// `test-hooks` feature it does nothing, and the variable's name is not in
@@ -342,3 +405,37 @@ pub async fn hold_if_asked(stage: &str) {
 /// [`hold_if_asked`] in a build without test hooks: nothing.
 #[cfg(not(feature = "test-hooks"))]
 pub async fn hold_if_asked(_stage: &str) {}
+
+/// The test hook `held.json` (test-hooks builds only; C of the architect's
+/// review of #396 at `d3c445c1`): with `CALLGATE_TEST_STORE=hold:…:<dir>`,
+/// `serve` writes `<dir>/held.json` right before it returns each
+/// `tools/call`: for each run it keeps anything for, the parts it keeps
+/// ([`Calls::held`](crate::calls::Calls::held)), as a JSON object. So a test
+/// can see that a claimer that stopped running a run left nothing behind.
+/// Written whole, then renamed into place.
+#[cfg(feature = "test-hooks")]
+pub(crate) async fn write_held_if_asked(calls: &crate::calls::Calls) {
+    static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let Ok(named) = std::env::var("CALLGATE_TEST_STORE") else {
+        return;
+    };
+    let Some((_, dir)) = named
+        .strip_prefix("hold:")
+        .and_then(|rest| rest.split_once(':'))
+    else {
+        return;
+    };
+    let dir = std::path::Path::new(dir);
+    let Ok(text) = serde_json::to_vec(&calls.held().await) else {
+        return;
+    };
+    let write = WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let partial = dir.join(format!("held.json.{}.{write}", std::process::id()));
+    if std::fs::write(&partial, text).is_ok() {
+        let _ = std::fs::rename(&partial, dir.join("held.json"));
+    }
+}
+
+/// [`write_held_if_asked`] in a build without test hooks: nothing.
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) async fn write_held_if_asked(_calls: &crate::calls::Calls) {}
