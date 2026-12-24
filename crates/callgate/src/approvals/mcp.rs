@@ -2090,6 +2090,271 @@ mod tests {
         );
     }
 
+    /// A store of requests that loses its rows once `gone` is set, as a
+    /// store changed by hand does (#462).
+    struct Forgets {
+        inner: callgate_journal::MemoryStore,
+        gone: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl callgate_journal::ApprovalStore for Forgets {
+        async fn insert_approval(
+            &self,
+            row: &ApprovalRow,
+        ) -> Result<(), callgate_journal::StoreError> {
+            self.inner.insert_approval(row).await
+        }
+        async fn approval(
+            &self,
+            id: &str,
+        ) -> Result<Option<ApprovalRow>, callgate_journal::StoreError> {
+            if self.gone.load(Ordering::SeqCst) {
+                return Ok(None);
+            }
+            self.inner.approval(id).await
+        }
+        async fn decide_approval(
+            &self,
+            row: &ApprovalRow,
+            now: u64,
+        ) -> Result<bool, callgate_journal::StoreError> {
+            self.inner.decide_approval(row, now).await
+        }
+        async fn spend_approval(
+            &self,
+            id: &str,
+            item: u32,
+            spender: Option<&str>,
+        ) -> Result<bool, callgate_journal::StoreError> {
+            self.inner.spend_approval(id, item, spender).await
+        }
+        async fn unspend_approval(
+            &self,
+            id: &str,
+            item: u32,
+            spender: &str,
+        ) -> Result<bool, callgate_journal::StoreError> {
+            self.inner.unspend_approval(id, item, spender).await
+        }
+        async fn approval_spent(
+            &self,
+            id: &str,
+            item: u32,
+        ) -> Result<bool, callgate_journal::StoreError> {
+            self.inner.approval_spent(id, item).await
+        }
+        async fn claim_approval(
+            &self,
+            id: &str,
+            claim: u32,
+        ) -> Result<bool, callgate_journal::StoreError> {
+            self.inner.claim_approval(id, claim).await
+        }
+        async fn expire_approval(
+            &self,
+            id: &str,
+            now: u64,
+        ) -> Result<Option<ApprovalRow>, callgate_journal::StoreError> {
+            self.inner.expire_approval(id, now).await
+        }
+        async fn close_approval(
+            &self,
+            id: &str,
+            now: u64,
+        ) -> Result<Option<ApprovalRow>, callgate_journal::StoreError> {
+            self.inner.close_approval(id, now).await
+        }
+        async fn pending_approvals(
+            &self,
+            now: u64,
+        ) -> Result<Vec<ApprovalRow>, callgate_journal::StoreError> {
+            self.inner.pending_approvals(now).await
+        }
+        async fn note_delivery_failure(
+            &self,
+            approval_id: &str,
+            channel: &str,
+            cap: u32,
+        ) -> Result<Option<u32>, callgate_journal::StoreError> {
+            self.inner
+                .note_delivery_failure(approval_id, channel, cap)
+                .await
+        }
+        async fn delivery_failures(
+            &self,
+            approval_id: &str,
+        ) -> Result<std::collections::BTreeMap<String, u32>, callgate_journal::StoreError> {
+            self.inner.delivery_failures(approval_id).await
+        }
+    }
+
+    /// A retry from another conversation: the run's taint cannot be joined
+    /// into it.
+    struct OtherConversation;
+
+    #[async_trait::async_trait]
+    impl Joins for OtherConversation {
+        async fn join(&self, _: &str, _: &CallContext) -> Result<(), ()> {
+            Err(())
+        }
+    }
+
+    /// A call that went on live (another channel approved its request) and
+    /// ended with its result, kept for its retry, whose request's row is
+    /// then gone (#462). Its request expires 300 ms after it was asked when
+    /// `expired`, and is past its expiry by the time this returns; it never
+    /// expires otherwise. The approver, which resumes stored runs, and the
+    /// retry's `requestState`.
+    async fn kept_without_its_row(expired: bool) -> (Arc<Approver>, String) {
+        use base64::engine::general_purpose::STANDARD;
+        use callgate_journal::{ApprovalStore as _, Journal, JournalConfig, MemoryStore};
+
+        let keys = crate::approvals::parse_key_ring(&STANDARD.encode([7u8; 32])).expect("a ring");
+        let resume = crate::approvals::parse_key_ring(&STANDARD.encode([9u8; 32])).expect("a ring");
+        let journal = Arc::new(Journal::new(
+            Arc::new(MemoryStore::new()),
+            JournalConfig::default(),
+        ));
+        let store = Arc::new(Forgets {
+            inner: MemoryStore::new(),
+            gone: std::sync::atomic::AtomicBool::new(false),
+        });
+        let engine = crate::approvals::Approvals::new(
+            Arc::new(keys),
+            store.clone(),
+            journal.clone(),
+            std::time::Duration::from_secs(60),
+        );
+        let approver = Arc::new(
+            Approver::new(Arc::new(engine), journal)
+                .asking(McpChannel::keeping(60_000))
+                .resuming(Arc::new(resume)),
+        );
+        let mcp = approver.mcp().expect("the MCP channel");
+        let now = crate::clock::now_ms(&crate::clock::SystemClock);
+        let row = ApprovalRow {
+            expires_at_ms: if expired { now + 300 } else { u64::MAX },
+            ..row()
+        };
+        store.insert_approval(&row).await.expect("stored");
+        let asked = approver
+            .input_required(&row, true)
+            .expect("an input request");
+        let state = asked.request_state.clone().expect("a requestState");
+        let release = Arc::new(tokio::sync::Notify::new());
+        let released = release.clone();
+        let from = CallContext::new().with_ask(ClientAsk::InputRequired);
+        let response = approver
+            .respond(&from, None, None, None, &NoRun, move |context| async move {
+                let input = context.input().expect("a channel for input").clone();
+                input.send_replace(Some(asked));
+                released.notified().await;
+                Ok(CallToolResult::success(vec![
+                    rmcp::model::ContentBlock::text("the call's result"),
+                ]))
+            })
+            .await
+            .expect("a response");
+        assert!(matches!(response, CallToolResponse::InputRequired(_)));
+        let decided = ApprovalRow {
+            state: ApprovalState::Approved,
+            approver: Some("local".into()),
+            channel: Some("terminal".into()),
+            decided_ms: Some(now),
+            ..row.clone()
+        };
+        assert!(
+            store.decide_approval(&decided, now).await.expect("decided"),
+            "approved through another channel"
+        );
+        release.notify_one();
+        until(|| {
+            lock(&mcp.waiting)
+                .get("apr_1")
+                .is_some_and(|waiting| !waiting.running())
+        })
+        .await;
+        if expired {
+            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        }
+        store.gone.store(true, Ordering::SeqCst);
+        (approver, state)
+    }
+
+    /// The retry of `state` that approves, joining the run as `joins` does.
+    async fn approving_retry(
+        approver: &Arc<Approver>,
+        state: &str,
+        joins: &dyn Joins,
+    ) -> CallToolResponse {
+        let responses = [(
+            KEY.to_owned(),
+            json!({"action": "accept", "content": {"answer": "approve"}}),
+        )]
+        .into_iter()
+        .collect();
+        let from = CallContext::new()
+            .with_ask(ClientAsk::InputRequired)
+            .with_retry(Retry {
+                state: state.to_owned(),
+                responses,
+            });
+        approver
+            .respond(&from, None, None, Some(&Unreadable), joins, |_| async {
+                Ok(CallToolResult::success(Vec::new()))
+            })
+            .await
+            .expect("a response")
+    }
+
+    /// Item 1 of the architect's delta read of #466 (`d3c35851`): a retry
+    /// past its request's expiry, of a kept call that ended, whose request's
+    /// row is gone. The skip of the taint join is for the branch into the
+    /// stored run only: here the join decides as before, and a join that
+    /// cannot read the request withholds the call's result, from another
+    /// conversation and from the call's own alike.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn app_006_an_expired_retry_of_a_kept_call_without_its_row_is_withheld() {
+        for (joins, conversation) in [
+            (&OtherConversation as &dyn Joins, "another conversation"),
+            (&NoRun as &dyn Joins, "the call's own conversation"),
+        ] {
+            let (approver, state) = kept_without_its_row(true).await;
+            let answer = approving_retry(&approver, &state, joins).await;
+            let text = text_of(&answer);
+            assert!(
+                !text.contains("the call's result"),
+                "{conversation}: the kept call's result was given unjoined: {text}"
+            );
+            assert!(
+                text.contains("withheld the answer"),
+                "{conversation}: not taint_unavailable: {text}"
+            );
+        }
+    }
+
+    /// Item 1 of the delta read of #466, `resume()`: a kept call that went
+    /// on with its run and ended (it noted no stored run), retried before
+    /// its request's expiry once the request's row is gone. The call is
+    /// still held for the next retry, not dropped for the stored run's
+    /// claim, and the join that cannot read the request withholds its
+    /// result: the same state again is answered the same way.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn app_006_a_kept_call_that_went_on_is_held_when_its_row_is_gone() {
+        let (approver, state) = kept_without_its_row(false).await;
+        let mcp = approver.mcp().expect("the MCP channel");
+        for retry in ["the first retry", "the same state again"] {
+            let answer = approving_retry(&approver, &state, &OtherConversation).await;
+            let text = text_of(&answer);
+            assert!(
+                text.contains("withheld the answer"),
+                "{retry}: not taint_unavailable: {text}"
+            );
+            assert_eq!(mcp.len(), 1, "{retry}: the kept call was not held");
+        }
+    }
+
     /// One refund on line 1, for a plan.
     fn plan_site() -> crate::approvals::PlanItem {
         crate::approvals::PlanItem {

@@ -5919,3 +5919,177 @@ async fn app_006_a_row_claimed_again_after_its_call_was_sent_answers_unknown_out
         "two_serves: {two_serves}: {ends:?}"
     );
 }
+
+// --- The architect's delta read of #466 at `d3c35851` (builder's red step) ---------------------
+
+/// Every journal entry of run `run_id`, in order: its kind and its data.
+async fn chain(dir: &Path, run_id: &str) -> Vec<(callgate_journal::EntryKind, Value)> {
+    journal_entries(dir)
+        .await
+        .into_iter()
+        .filter(|entry| entry.run_id == run_id)
+        .map(|entry| (entry.kind, entry.data))
+        .collect()
+}
+
+/// Item 2 of the delta read of #466 (item 7's scenario): the chain holds
+/// an end of another kind (`approval_denied`, by the start sweep), the row
+/// is found claimed with nothing kept, and the request's row is gone. The
+/// next claimer answers with the end in the chain and journals nothing at
+/// all: the whole chain is the same after it, not only its `run_finished`
+/// entries. The chain is read once, and an end in it is answered before
+/// anything asks whether a call was sent.
+#[rstest::rstest]
+#[case::script(Stored::Script)]
+#[case::call(Stored::Call)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_claimer_that_finds_an_end_in_the_chain_journals_nothing(#[case] kind: Stored) {
+    let setup = Setup::new("code", "0s");
+    let (child, client) = setup.serve().await;
+    let (run, id) = kind.store(&setup, &client).await;
+    stop(child, client).await;
+    setup.deny(&id).await;
+    let (child, client) = setup.serve().await;
+    stop(child, client).await;
+    let before = chain(setup.path(), &run).await;
+    let (child, client) = setup.serve().await;
+    claimed_by_a_stopped_claimer(setup.path(), &run).await;
+    remove_request(setup.path(), &id).await;
+    let next = resume_run(&client, Some("c1"), &run).await;
+    stop(child, client).await;
+    let after = chain(setup.path(), &run).await;
+    assert_eq!(
+        code_of(&next),
+        "approval_denied",
+        "{kind:?}: the next claimer did not answer with the end in the chain: {next}"
+    );
+    assert_eq!(
+        after[before.len().min(after.len())..],
+        [],
+        "{kind:?}: the claimer that found the end journaled after it"
+    );
+    assert_eq!(after, before, "{kind:?}: the chain changed");
+    assert_eq!(setup.called("refund"), 0, "{kind:?}: the refund was sent");
+}
+
+/// Item 2 of the delta read of #466: a one-call run whose call was sent
+/// and whose request's row is gone is ended `unknown_outcome` by the
+/// claimer after the sender (item 8). That end is then found unkept (the
+/// claimer stopped before it kept it), so a third claimer, `resume_run`
+/// once the start sweep has passed, takes the row: it finds the end in the
+/// chain and journals nothing, no second
+/// `unknown_outcome` record, no `replayed` record and no second
+/// `run_finished`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_claimer_after_an_unkept_unknown_outcome_end_journals_nothing() {
+    let setup = Setup::new("code", "0s");
+    let clock = setup.path().join("clock");
+    set_clock(&clock, 0);
+    let holds = setup.path().join("holds");
+    std::fs::create_dir(&holds).expect("the holds directory");
+    let hook = format!("hold:call_answered:{}", holds.display());
+    let env = [
+        ("CALLGATE_TEST_CLOCK", clock.to_str().expect("a UTF-8 path")),
+        ("CALLGATE_TEST_STORE", hook.as_str()),
+    ];
+    let (child, client) = setup.serve_with(&env).await;
+    let (run, id) = waiting(&refund(&client, Some("c1"), "o-1").await);
+    setup.approve(&id).await;
+    let ended = {
+        let a = resume_run(&client, Some("c1"), &run);
+        tokio::pin!(a);
+        until_held(&mut a, &holds, "call_answered").await;
+        set_clock(&clock, 151);
+        remove_request(setup.path(), &id).await;
+        let ended = resume_run(&client, Some("c1"), &run).await;
+        std::fs::write(holds.join("call_answered-release"), b"").expect("release");
+        let _ = a.await;
+        ended
+    };
+    stop(child, client).await;
+    // Unkept once this `serve`'s start sweep has passed, so the resume is
+    // the claimer that finds it.
+    let (child, client) = setup.serve_with(&env[..1]).await;
+    claimed_by_a_stopped_claimer(setup.path(), &run).await;
+    let before = chain(setup.path(), &run).await;
+    let next = resume_run(&client, Some("c1"), &run).await;
+    stop(child, client).await;
+    let after = chain(setup.path(), &run).await;
+    assert_eq!(
+        code_of(&ended),
+        "unknown_outcome",
+        "the second claimer: {ended}"
+    );
+    assert_eq!(
+        after[before.len().min(after.len())..],
+        [],
+        "the third claimer journaled after the end: {next}"
+    );
+    assert_eq!(after, before, "the chain changed: {next}");
+    assert_eq!(setup.called("refund"), 1, "the refund was sent again");
+    assert_ne!(code_of(&next), "journal_error", "{next}");
+}
+
+/// The config line that makes `svc.transfer`, whose answer takes 5 s, a
+/// call that asks.
+const TRANSFERS_ASK: &str =
+    "[[rule]]\nid = \"transfers\"\ntools = [\"svc.transfer\"]\nverdict = \"ask\"\n";
+
+/// [`SCRIPT`] with a transfer where the refund is.
+const TRANSFER_SCRIPT: &str =
+    "svc.ping()\nfor _ in range(1):\n    svc.transfer(order='o-1')\nprint('done')\n";
+
+/// Item 8 of the review of #466 for a script (the ruling 8035298741): a
+/// script run whose asking call was sent and has no result in the chain
+/// (its `serve` was killed while the transfer was out), its lease long
+/// past, and its request's row removed. The next claimer ends it as a
+/// sent call with no recorded result ends everywhere else:
+/// `unknown_outcome`, one end, nothing sent again; never `request_missing`,
+/// which hides that a call went out and may have taken effect.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_script_claimed_again_after_its_asking_call_was_sent_answers_unknown_outcome_though_its_request_is_gone()
+ {
+    let setup = Setup::with("code", "0s", TRANSFERS_ASK);
+    let clock = setup.path().join("clock");
+    set_clock(&clock, 0);
+    let env = [("CALLGATE_TEST_CLOCK", clock.to_str().expect("a UTF-8 path"))];
+    let (mut child, client) = setup.serve_with(&env).await;
+    let answer = setup.past_plans(&client, "c1", TRANSFER_SCRIPT).await;
+    let (run, id) = waiting(&answer);
+    setup.approve(&id).await;
+    {
+        let resumed = resume_run(&client, Some("c1"), &run);
+        tokio::pin!(resumed);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while setup.called("transfer") == 0 {
+            tokio::select! {
+                answer = resumed.as_mut() => panic!("the resume answered before its transfer was out: {answer}"),
+                () = tokio::time::sleep(Duration::from_millis(20)) => {}
+            }
+            assert!(Instant::now() < deadline, "the transfer was never sent");
+        }
+    }
+    let _ = child.start_kill();
+    let _ = child.wait().await;
+    drop(client);
+    let before = ends(setup.path(), &run).await;
+    set_clock(&clock, 2_000);
+    remove_request(setup.path(), &id).await;
+    let (child, client) = setup.serve_with(&env).await;
+    let next = resume_run(&client, Some("c1"), &run).await;
+    stop(child, client).await;
+    assert!(
+        before.is_empty(),
+        "the run ended before the kill: {before:?}"
+    );
+    assert_eq!(setup.called("transfer"), 1, "the transfer was sent again");
+    assert_eq!(
+        code_of(&next),
+        "unknown_outcome",
+        "a sent call with no result, its request gone: {next}"
+    );
+    let ends = ends(setup.path(), &run).await;
+    assert_eq!(ends.len(), 1, "{ends:?}");
+    assert_eq!(ends[0]["code"], "unknown_outcome", "{ends:?}");
+    assert_ne!(ends[0]["cause"], "request_missing", "{ends:?}");
+}

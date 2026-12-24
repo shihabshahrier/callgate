@@ -5185,3 +5185,77 @@ async fn app_008_e_a_stale_claimers_denial_end_is_not_journaled() {
         .collect();
     assert_eq!(finished.len(), 1, "{finished:#?}");
 }
+
+/// Item 5 of the architect's delta read of #466 (`d3c35851`): a stored
+/// batch [refund, unlisted] ends because the `unlisted` request has no
+/// approval row (#462), while a person had decided the `refund` request.
+/// A person's decision is always in the journal: the decided request gets
+/// its `approval` record, once, as `end_refused` journals it, and a denial
+/// counts one in the run's conversation, as there. An approval counts
+/// none. The run's end stays `journal_error`, cause `request_missing`.
+#[rstest::rstest]
+#[case::denied("deny")]
+#[case::approved("approve")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_decided_sibling_of_a_missing_request_keeps_its_record_and_its_denial(
+    #[case] verdict: &str,
+) {
+    let setup = Setup::new("denials_per_conversation = 5", "60s", UNLISTED_ASKS);
+    with_approvals(&setup, "short_wait = \"0s\"");
+    let (child, client) = setup.serve(&[]).await;
+    let mut watch = setup.watch();
+    let pending = script(&client, "c-1", TWO_ASKS).await;
+    assert_eq!(code_of(&pending), "approval_pending", "{pending}");
+    let run_id = run_id_of(&pending);
+    let (refund, unlisted) = refund_and_unlisted(&mut watch).await;
+    drop(watch);
+    stop(child, client).await;
+    let decided = refund["id"].as_str().expect("an id").to_owned();
+    let gone = unlisted["id"].as_str().expect("an id").to_owned();
+    let run = setup.callgate(&["approvals", verdict, &decided]);
+    assert_eq!(run.code, Some(0), "{verdict}: {}", run.stderr);
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new().filename(setup.path().join("journal.db")),
+        )
+        .await
+        .expect("open the store");
+    let removed = sqlx::query("DELETE FROM approvals WHERE approval_id = ?1")
+        .bind(&gone)
+        .execute(&pool)
+        .await
+        .expect("remove the request")
+        .rows_affected();
+    pool.close().await;
+    assert_eq!(removed, 1, "{verdict}: no request {gone}");
+    let (child, client) = setup.serve(&[]).await;
+    let resumed = resumed_once_answered(&client, "c-1", &run_id).await;
+    let code = finished_within(&setup, &run_id, WITHIN_A_MINUTE).await;
+    stop(child, client).await;
+    assert_eq!(code, json!("journal_error"), "{verdict}: {resumed}");
+    assert_eq!(
+        resumed["structuredContent"]["details"]["cause"], "request_missing",
+        "{verdict}: {resumed}"
+    );
+    let records: Vec<Value> = journal_entries(setup.path())
+        .await
+        .into_iter()
+        .filter(|e| {
+            e.run_id == run_id
+                && e.kind == EntryKind::Approval
+                && e.data["approval_id"].as_str() == Some(decided.as_str())
+        })
+        .map(|e| e.data)
+        .collect();
+    assert_eq!(
+        records.len(),
+        1,
+        "{verdict}: the decided request's `approval` records: {records:?}"
+    );
+    let counted = denials_counted(&setup, "c-1").await.unwrap_or(0);
+    let want = i64::from(verdict == "deny");
+    assert_eq!(counted, want, "{verdict}: the denials counted in c-1");
+    assert_eq!(setup.received("refund"), 0, "{verdict}");
+    assert_eq!(setup.received("unlisted"), 0, "{verdict}");
+}
