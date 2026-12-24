@@ -38,6 +38,15 @@ pub const MAX_STUB_VISITS: usize = 65_536;
 const TOO_LARGE: &str =
     "Its schema is too large to describe; see `get_tool` for the schema itself.";
 
+/// The name of a function's `**` parameter, suffixed (`kwargs_2`) when a
+/// declared parameter has it.
+const KWARGS: &str = "kwargs";
+
+/// The docstring's sentence for a tool whose input schema has no
+/// `properties` and does not close or type the rest (TYP-001, the
+/// architect's answer (B) on #251): its function takes `**kwargs: Any`.
+const UNDECLARED: &str = "The server does not declare this tool's arguments.";
+
 /// Longest description kept in a function's or class's docstring, in
 /// characters.
 const MAX_DOC_CHARS: usize = 500;
@@ -592,36 +601,53 @@ struct Function {
     names: Parameters,
     returns: String,
     doc: String,
+    /// The `**` parameter, `<name>: <type>`, when the tool takes keywords
+    /// its schema does not declare (TYP-001, the architect's answer (B) on
+    /// #251): its schema's `additionalProperties` allows them, or it has no
+    /// `properties` and does not close them, or its stub was cut.
+    kwargs: Option<String>,
     /// Its schemas were over [`MAX_STUB_VISITS`], so it is the stub a
     /// refused schema gets (#349).
     over_budget: bool,
 }
 
 impl Function {
-    /// `def <name>(*, <params>) -> <returns>`, on one line.
+    /// `def <name>(<parts>) -> <returns>`, on one line.
     fn head(&self) -> String {
-        if self.params.is_empty() {
-            format!("def {}() -> {}", self.name, self.returns)
-        } else {
-            format!(
-                "def {}(*, {}) -> {}",
-                self.name,
-                self.params.join(", "),
-                self.returns
-            )
-        }
+        format!(
+            "def {}({}) -> {}",
+            self.name,
+            self.parts().join(", "),
+            self.returns
+        )
     }
 
-    /// The function with its docstring; one parameter per line when the
+    /// What goes between the parentheses: `*` and the keyword-only
+    /// parameters, then `**` and the keywords parameter. Never a `*` with
+    /// nothing named after it, which Python refuses.
+    fn parts(&self) -> Vec<String> {
+        let mut parts = Vec::new();
+        if !self.params.is_empty() {
+            parts.push("*".to_owned());
+            parts.extend(self.params.iter().cloned());
+        }
+        if let Some(kwargs) = &self.kwargs {
+            parts.push(format!("**{kwargs}"));
+        }
+        parts
+    }
+
+    /// The function with its docstring; one part per line when the
     /// signature is longer than [`MAX_LINE`].
     fn render(&self) -> String {
         let one_line = format!("{}:", self.head());
-        let signature = if one_line.chars().count() <= MAX_LINE || self.params.is_empty() {
+        let parts = self.parts();
+        let signature = if one_line.chars().count() <= MAX_LINE || parts.is_empty() {
             one_line
         } else {
-            let mut lines = format!("def {}(\n    *,\n", self.name);
-            for param in &self.params {
-                lines.push_str(&format!("    {param},\n"));
+            let mut lines = format!("def {}(\n", self.name);
+            for part in &parts {
+                lines.push_str(&format!("    {part},\n"));
             }
             lines.push_str(&format!(") -> {}:", self.returns));
             lines
@@ -783,6 +809,9 @@ impl Module {
             names: Vec::new(),
             returns: Ty::Any.render(),
             doc: tool_doc(server, tool, name, note, Some(TOO_LARGE)),
+            // Its parameters are not known, so it takes any keyword (TYP-001,
+            // the architect's answer (B) on #251).
+            kwargs: Some(format!("{KWARGS}: {}", Ty::Any.render())),
             over_budget: true,
         }
     }
@@ -864,6 +893,34 @@ impl Module {
             }
         }
 
+        // The keywords the schema does not declare (TYP-001, the architect's
+        // answer (B) on #251), read from its top level: `additionalProperties`
+        // `false` closes them; `true` or a schema takes them, of that type;
+        // absent takes them only when there are no `properties`, since a
+        // server that declares no arguments has said nothing of what its
+        // tool takes. A refused schema takes any keyword, as a stub cut by
+        // the budget does.
+        let declares =
+            !properties.is_empty() || input.get("properties").is_some_and(Value::is_object);
+        let kwargs = if input_refused.is_some() {
+            Some(Ty::Any)
+        } else {
+            match input.get("additionalProperties") {
+                Some(Value::Bool(false)) => None,
+                Some(Value::Bool(true)) => Some(Ty::Any),
+                Some(values) if values.is_object() => {
+                    Some(self.ty(values, &mut root, &format!("{tool_class}Keyword"), 1))
+                }
+                _ if declares => None,
+                _ => Some(Ty::Any),
+            }
+        };
+        let undeclared = input_refused.is_none() && !declares && kwargs == Some(Ty::Any);
+        let kwargs_name = (1..)
+            .map(|n| suffixed(KWARGS, n))
+            .find(|name| !taken.contains(name))
+            .unwrap_or_else(|| KWARGS.to_owned());
+
         let observed = note
             .and_then(|note| note.observed.as_ref())
             .filter(|_| tool.output_schema.is_none());
@@ -907,6 +964,10 @@ impl Module {
             doc.push_str("\n\n");
             doc.push_str(&sentence);
         }
+        if undeclared {
+            doc.push_str("\n\n");
+            doc.push_str(UNDECLARED);
+        }
         if let Some(over) = &input_refused {
             doc.push_str(&format!(
                 "\n\nIts input schema is refused: {over}. A call to it fails with \
@@ -932,6 +993,7 @@ impl Module {
             names: identifiers.into_iter().zip(order).collect(),
             returns: returns.render(),
             doc,
+            kwargs: kwargs.map(|ty| format!("{kwargs_name}: {}", ty.render())),
             over_budget: false,
         }
     }

@@ -222,7 +222,8 @@ impl Stubs {
 }
 
 /// The functions a stub section defines at its top level: each one's
-/// parameters, in order, with their annotations as written.
+/// parameters, in order, with their annotations as written, and its `**`
+/// parameter last, as `**<name>`.
 fn signatures(source: &str) -> BTreeMap<String, Parameters> {
     let mut functions = BTreeMap::new();
     let Ok(parsed) = ruff_python_parser::parse_module(source) else {
@@ -233,7 +234,7 @@ fn signatures(source: &str) -> BTreeMap<String, Parameters> {
             continue;
         };
         let parameters = &function.parameters;
-        let named = parameters
+        let mut named: Parameters = parameters
             .posonlyargs
             .iter()
             .chain(&parameters.args)
@@ -248,6 +249,18 @@ fn signatures(source: &str) -> BTreeMap<String, Parameters> {
                 (parameter.parameter.name.to_string(), annotation)
             })
             .collect();
+        // A tool that takes keywords its schema does not declare (TYP-001,
+        // the architect's answer (B) on #251): its `**` parameter, written
+        // `**<name>`, comes last, so a finding's `expected` shows it and an
+        // undeclared keyword's type is its annotation.
+        if let Some(kwarg) = &parameters.kwarg {
+            let annotation = kwarg
+                .annotation
+                .as_ref()
+                .and_then(|annotation| source.get(annotation.range().to_std_range()))
+                .map(str::to_owned);
+            named.push((format!("**{}", kwarg.name), annotation));
+        }
         functions.insert(function.name.to_string(), named);
     }
     functions
@@ -561,9 +574,12 @@ fn classify(
                 .collect();
             let finding = |kind: FindingKind, argument: Option<String>| {
                 let expected_type = argument.as_ref().and_then(|argument| {
+                    // A keyword no parameter names is one of the `**`
+                    // parameter's, of its type.
                     parameters
                         .iter()
                         .find(|(name, _)| name == argument)
+                        .or_else(|| parameters.iter().find(|(name, _)| name.starts_with("**")))
                         .and_then(|(_, annotation)| annotation.clone())
                         .map(bounded)
                 });
