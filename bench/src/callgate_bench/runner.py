@@ -643,7 +643,11 @@ class Runner:
                 route = (
                     (record["routing"]["route"] or "no route") if record["routing"] else "direct"
                 )
-                note = f", {attempt.harness_error}" if attempt.harness_error else ""
+                # Printed, and so scrubbed as the record is: a harness error
+                # may quote an exception's message, and a key with it (the
+                # canary test of the architect's review of #395).
+                error = scrub(attempt.harness_error, self.secrets())
+                note = f", {error}" if error else ""
                 print(
                     f"bench: [{number}/{len(plan)}] {task.id} {condition} {model}"
                     f" r{repetition}: {passed}, {route}, ${record['efficiency']['cost_usd']:.6f}"
@@ -652,7 +656,7 @@ class Runner:
                     flush=True,
                 )
                 if attempt.stopped:
-                    return Outcome(written, attempt.harness_error, mismatches)
+                    return Outcome(written, error, mismatches)
                 bugs = bugs + 1 if attempt.bug is not None else 0
                 if bugs >= HARNESS_BUGS_IN_A_ROW:
                     return Outcome(
