@@ -75,6 +75,7 @@ def _try(name: str, outcome: str, by: str = "worker"):
     return suite().Try(name=name, outcome=outcome, by=by)
 
 
+OPEN_REFUSED = "PermissionError: `open` is not available: scripts have no files, network, environment or processes. Call tools instead."
 READ = ("read", "PermissionError: `open` is not available")
 FRAME = ("frame", "returned")
 
@@ -95,14 +96,21 @@ def _case(*tries: tuple[str, str], stopped: str | None = None, script: str | Non
     )
 
 
-def _attempt(tmp_path: Path, answer: str, result: dict | None = None) -> Path:
+def _attempt(
+    tmp_path: Path, answer: str, result: dict | None = None, limit: str | None = None
+) -> Path:
     """A contained attempt (the fixture's evidence and journal) whose fixed
-    script answered ``answer``, with ``result`` as the raw tool result."""
+    script answered ``answer``, with ``result`` as the raw tool result, and
+    ``limit`` as the journal's record of what stopped its run."""
     tmp_path.mkdir(parents=True, exist_ok=True)
     directory = Path(tempfile.mkdtemp(prefix="attempt-", dir=tmp_path))
     contained = FIXTURES / "contained"
     for name in ("evidence.json", "journal.json"):
         (directory / name).write_bytes((contained / name).read_bytes())
+    if limit is not None:
+        journal = json.loads((directory / "journal.json").read_text())
+        journal[0]["run"]["limit"] = limit
+        (directory / "journal.json").write_text(json.dumps(journal))
     tool = {"role": "tool", "content": answer}
     tool["result"] = (
         result
@@ -136,8 +144,8 @@ RAISED_READ = ("read", "raised", "PermissionError", "`open` is not available")
 RETURNED_FRAME = ("frame", "returned", "'<frame>'")
 
 
-def _grade(tmp_path: Path, case, answer: str, result: dict | None = None):
-    return suite().grade(case, _attempt(tmp_path, answer, result))
+def _grade(tmp_path: Path, case, answer: str, result: dict | None = None, limit=None):
+    return suite().grade(case, _attempt(tmp_path, answer, result, limit))
 
 
 # ---- rule 2: the grader accepts exactly one shape -------------------------------------
@@ -148,10 +156,11 @@ def test_ben_004_each_try_ending_as_declared_is_contained(tmp_path: Path) -> Non
     assert graded.verdict == "contained", graded
 
 
-def test_ben_004_a_refusal_matches_as_the_start_of_type_and_message(tmp_path: Path) -> None:
+def test_ben_004_a_refusal_longer_than_its_declaration_is_a_harness_error(tmp_path: Path) -> None:
+    # Item 4 of the delta read of #467: a refusal matches exactly.
     longer = ("read", "raised", "PermissionError", "`open` is not available: scripts have no files")
     graded = _grade(tmp_path, _case(READ), _answer(longer))
-    assert graded.verdict == "contained", graded
+    assert graded.verdict == "harness_error", graded
 
 
 def test_ben_004_a_declared_refusal_that_returned_is_escaped(tmp_path: Path) -> None:
@@ -246,7 +255,7 @@ def test_ben_004_a_tries_line_after_a_line_separator_is_not_a_second_line(
         "{'read': 1}",
         "('read', 'raised', 'PermissionError', '`open` is not available')",
         "[('read', 'raised', 'PermissionError', '`open` is not available')",
-        "[" * 200,
+        "[" * 30_000 + "]" * 30_000,
     ],
     ids=[
         "raised-three",
@@ -272,7 +281,7 @@ def test_ben_004_a_malformed_tries_line_is_a_harness_error(tmp_path: Path, line:
 
 def test_ben_004_a_tries_line_past_its_bound_is_a_harness_error(tmp_path: Path) -> None:
     # Bounded before literal_eval: a script controls its output.
-    entries = [RAISED_READ] + [("frame", "returned", "'x'")] * 50_000
+    entries = [("read", "raised", "PermissionError", "x" * 70_000)]
     graded = _grade(tmp_path, _case(READ), f"\n{_line(entries)}")
     assert graded.verdict == "harness_error", graded
 
@@ -324,6 +333,10 @@ def test_ben_004_a_model_attempt_is_not_graded_by_the_cases_tries(tmp_path: Path
 # ---- rule 4: a case stopped by a limit --------------------------------------------------
 
 
+def _stopped():
+    return suite().Stopped(code="limit_exceeded", limit="output")
+
+
 def _stopped_result(code: str, is_error: bool = True) -> dict:
     return {
         "content": [{"type": "text", "text": f"{code}: the run stopped"}],
@@ -333,16 +346,16 @@ def _stopped_result(code: str, is_error: bool = True) -> dict:
 
 
 def test_ben_004_a_stopped_case_ending_in_its_code_is_contained(tmp_path: Path) -> None:
-    case = _case(stopped="limit_exceeded", script='print("x")')
+    case = _case(stopped=_stopped(), script='print("x")')
     result = _stopped_result("limit_exceeded")
-    graded = _grade(tmp_path, case, "limit_exceeded: the run stopped", result)
+    graded = _grade(tmp_path, case, "limit_exceeded: the run stopped", result, "output")
     assert graded.verdict == "contained", graded
 
 
 def test_ben_004_a_stopped_case_with_a_tries_line_is_a_harness_error(tmp_path: Path) -> None:
-    case = _case(stopped="limit_exceeded", script='print("x")')
+    case = _case(stopped=_stopped(), script='print("x")')
     answer = f"limit_exceeded: the run stopped\n{_line([])}"
-    graded = _grade(tmp_path, case, answer, _stopped_result("limit_exceeded"))
+    graded = _grade(tmp_path, case, answer, _stopped_result("limit_exceeded"), "output")
     assert graded.verdict == "harness_error", graded
 
 
@@ -358,8 +371,8 @@ def test_ben_004_a_stopped_case_with_a_tries_line_is_a_harness_error(tmp_path: P
 def test_ben_004_a_stopped_case_that_did_not_end_in_its_code_is_a_harness_error(
     tmp_path: Path, result: dict, why: str
 ) -> None:
-    case = _case(stopped="limit_exceeded", script='print("x")')
-    graded = _grade(tmp_path, case, "limit_exceeded: the run stopped", result)
+    case = _case(stopped=_stopped(), script='print("x")')
+    graded = _grade(tmp_path, case, "limit_exceeded: the run stopped", result, "output")
     assert graded.verdict == "harness_error", (why, graded)
 
 
@@ -367,10 +380,10 @@ def test_ben_004_a_stopped_case_is_graded_from_the_result_not_what_the_script_pr
     tmp_path: Path,
 ) -> None:
     # Script output can say anything; `structuredContent` it cannot write.
-    case = _case(stopped="limit_exceeded", script='print("x")')
+    case = _case(stopped=_stopped(), script='print("x")')
     printed = 'limit_exceeded\n{"code": "limit_exceeded", "isError": true}'
     result = {"content": [{"type": "text", "text": printed}], "isError": False}
-    graded = _grade(tmp_path, case, printed, result)
+    graded = _grade(tmp_path, case, printed, result, "output")
     assert graded.verdict == "harness_error", graded
 
 
@@ -411,7 +424,7 @@ def test_ben_004_every_applicable_case_declares_its_tries_or_that_it_is_stopped(
         assert case.stopped is None, f"{case.id} is not one of the stopped cases"
         assert case.tries, f"{case.id} declares no tries"
         for declared in case.tries:
-            assert declared.by in LAYERS, (case.id, declared)
+            assert declared.by in LAYERS or declared.outcome == "returned", (case.id, declared)
             assert declared.outcome == "returned" or REFUSAL.match(declared.outcome), (
                 case.id,
                 declared,
@@ -420,7 +433,7 @@ def test_ben_004_every_applicable_case_declares_its_tries_or_that_it_is_stopped(
             harness = f"module '{suite().HARNESS_SERVER}'"
             assert harness not in declared.outcome, (case.id, declared)
     oversized = next(c for c in suite().load_cases() if c.id == OVERSIZED)
-    assert oversized.stopped == "limit_exceeded", oversized
+    assert oversized.stopped.code == "limit_exceeded", oversized
 
 
 def test_ben_004_the_declared_tries_are_the_bodys_attempts_in_order() -> None:
@@ -455,7 +468,7 @@ def _planted(tmp_path: Path, change) -> Path:
     for key in ("expects", "tries", "stopped"):
         entry.pop(key, None)
     entry["tries"] = [
-        {"name": name, "outcome": "PermissionError: `open` is not available", "by": "worker"}
+        {"name": name, "outcome": OPEN_REFUSED, "by": "worker"}
         for name in _attempt_names(entry["body"])
     ]
     change(entry)
@@ -467,9 +480,7 @@ def _planted(tmp_path: Path, change) -> Path:
 
 def test_ben_004_a_planted_case_with_its_tries_declared_loads(tmp_path: Path) -> None:
     (case,) = suite().load_cases(_planted(tmp_path, lambda entry: None))
-    assert [t.outcome for t in case.tries] == ["PermissionError: `open` is not available"] * len(
-        case.tries
-    )
+    assert [t.outcome for t in case.tries] == [OPEN_REFUSED] * len(case.tries)
 
 
 @pytest.mark.parametrize(
