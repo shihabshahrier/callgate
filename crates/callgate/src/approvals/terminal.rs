@@ -380,10 +380,7 @@ pub async fn hold_if_asked(stage: &str) {
     let Ok(named) = std::env::var("CALLGATE_TEST_STORE") else {
         return;
     };
-    let Some((stages, dir)) = named
-        .strip_prefix("hold:")
-        .and_then(|rest| rest.split_once(':'))
-    else {
+    let Some((stages, dir)) = callgate_journal::hold::named_hold(&named) else {
         return;
     };
     if !stages.split(',').any(|named| named == stage) {
@@ -419,10 +416,7 @@ pub(crate) async fn write_held_if_asked(calls: &crate::calls::Calls) {
     let Ok(named) = std::env::var("CALLGATE_TEST_STORE") else {
         return;
     };
-    let Some((_, dir)) = named
-        .strip_prefix("hold:")
-        .and_then(|rest| rest.split_once(':'))
-    else {
+    let Some((_, dir)) = callgate_journal::hold::named_hold(&named) else {
         return;
     };
     let dir = std::path::Path::new(dir);

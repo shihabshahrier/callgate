@@ -2626,10 +2626,7 @@ pub(crate) async fn hold_if_asked(stage: &str) {
     let Ok(named) = std::env::var("CALLGATE_TEST_STORE") else {
         return;
     };
-    let Some((stages, dir)) = named
-        .strip_prefix("hold:")
-        .and_then(|rest| rest.split_once(':'))
-    else {
+    let Some((stages, dir)) = callgate_journal::hold::named_hold(&named) else {
         return;
     };
     if !stages.split(',').any(|named| named == stage) {
@@ -2671,10 +2668,7 @@ fn sweep_held() -> bool {
     let Ok(named) = std::env::var("CALLGATE_TEST_STORE") else {
         return false;
     };
-    let Some((stages, dir)) = named
-        .strip_prefix("hold:")
-        .and_then(|rest| rest.split_once(':'))
-    else {
+    let Some((stages, dir)) = callgate_journal::hold::named_hold(&named) else {
         return false;
     };
     if !stages.split(',').any(|stage| stage == "sweep_held") {

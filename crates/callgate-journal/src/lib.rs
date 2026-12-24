@@ -1482,10 +1482,7 @@ async fn hold_approval_storing(records: &[(String, u64, Body)]) {
     let Ok(named) = std::env::var("CALLGATE_TEST_STORE") else {
         return;
     };
-    let Some((stages, dir)) = named
-        .strip_prefix("hold:")
-        .and_then(|rest| rest.split_once(':'))
-    else {
+    let Some((stages, dir)) = crate::hold::named_hold(&named) else {
         return;
     };
     if !stages.split(',').any(|stage| stage == "approval_storing") {
