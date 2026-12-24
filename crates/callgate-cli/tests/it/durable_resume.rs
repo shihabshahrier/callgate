@@ -5229,6 +5229,75 @@ async fn exe_006_a_removed_row_with_the_first_request_denied() {
     assert!(refunded(&setup).is_empty());
 }
 
+/// #462, criterion 6: a run stored waiting on two requests, one of
+/// which has no approval row, ends with `journal_error`, cause
+/// `request_missing`, at the sequence of that request's call, whatever
+/// the other request's state (pending, approved, denied or expired) and
+/// whichever of the two is gone. Nothing goes out, and the run is ended
+/// once, by the sweep of `serve`'s start or by the resume, which gets
+/// that end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exe_006_a_request_with_no_approval_row_beside_each_other_state_ends_the_run() {
+    for gone in [0, 1] {
+        for other in ["pending", "approved", "denied", "expired"] {
+            let case = format!("request {gone} gone, the other {other}");
+            let setup = Setup::new("0s", false, "");
+            let (_, run_id, open) = k4_two_asks_stored(&setup).await;
+            let kept = &open[1 - gone].0;
+            match other {
+                "approved" => setup.approve(kept),
+                "denied" => deny(&setup, kept),
+                _ => {}
+            }
+            let pool = k4_store(setup.path()).await;
+            if other == "expired" {
+                sqlx::query("UPDATE approvals SET state = 'expired' WHERE approval_id = ?1")
+                    .bind(kept)
+                    .execute(&pool)
+                    .await
+                    .expect("expire the other request");
+            }
+            let removed = sqlx::query("DELETE FROM approvals WHERE approval_id = ?1")
+                .bind(&open[gone].0)
+                .execute(&pool)
+                .await
+                .expect("remove the request")
+                .rows_affected();
+            pool.close().await;
+            assert_eq!(removed, 1, "{case}");
+            let (child, client) = setup.serve(&[]).await;
+            let resumed = resume(&client, &run_id).await;
+            stop(child, client).await;
+            assert_eq!(
+                resumed["structuredContent"]["code"], "journal_error",
+                "{case}: {resumed}"
+            );
+            assert_eq!(
+                resumed["structuredContent"]["details"]["cause"], "request_missing",
+                "{case}: {resumed}"
+            );
+            assert!(refunded(&setup).is_empty(), "{case}: a refund went out");
+            let finished = entries_of(
+                setup.path(),
+                &run_id,
+                callgate_journal::EntryKind::RunFinished,
+            )
+            .await;
+            assert_eq!(finished.len(), 1, "{case}: {finished:?}");
+            assert_eq!(finished[0]["code"], "journal_error", "{case}: {finished:?}");
+            assert_eq!(
+                finished[0]["cause"], "request_missing",
+                "{case}: {finished:?}"
+            );
+            assert_eq!(
+                finished[0]["sequence"],
+                json!(open[gone].1),
+                "{case}: the end names the call whose request is gone: {finished:?}"
+            );
+        }
+    }
+}
+
 /// K4 (an old journal): a store written before `suspended_requests`
 /// existed (the table dropped, one run stored waiting for one request).
 /// `runs list`, `approvals list` and `doctor` read it; a `serve` start
