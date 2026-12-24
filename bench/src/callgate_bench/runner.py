@@ -1906,12 +1906,20 @@ def callgate_time(
     return own, (waited if condition == "C3" else None)
 
 
+# The results of a let-out call that say nothing was sent, as
+# (`error_code`, `cause`) from `runs show --json`: a list of one (the
+# architect's answer on #445, 8039576742). Any other cause, no cause, and a
+# cause the bench does not know count as sent.
+NOT_SENT_RESULTS = (("server_unavailable", "stopping"),)
+
+
 def _call_interval(call: Any) -> tuple[tuple[int, int] | None, bool]:
     """A call's interval on the wall, and whether the call counts (the
     ruling on #473): only a call that was let out counts, its last decision
     `allow` (a rule's, or an approved ask's). A call never sent adds
     nothing: refused before the gate (no decision, a `rejected` result),
-    denied by the gate, or asked and denied, expired or unanswerable. A
+    denied by the gate, asked and denied, expired or unanswerable, or let
+    out and refused because callgate was stopping (`NOT_SENT_RESULTS`). A
     result later replayed counts its original send once. A call let out with no result,
     an unknown outcome or no usable time, and an ask still open, count and
     have no interval."""
@@ -1939,6 +1947,9 @@ def _call_interval(call: Any) -> tuple[tuple[int, int] | None, bool]:
     # read of #473).
     if result.get("status") == "unknown" or result.get("error_code") == "unknown_outcome":
         return None, True
+    if (result.get("error_code"), result.get("cause")) in NOT_SENT_RESULTS:
+        # Refused as it was to be sent: nothing was written to the server.
+        return None, False
     return _interval(result.get("at"), result.get("duration_ms")), True
 
 
