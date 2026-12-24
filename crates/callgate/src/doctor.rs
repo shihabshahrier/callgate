@@ -384,6 +384,24 @@ fn warn_interrupted(check: &mut Check, count: u64) {
     }
 }
 
+/// `serve`'s type check backing off, as the journal shows it (EXE-005, C1
+/// of the architect's review of #251): its latest script ran unchecked,
+/// `unavailable`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TypeCheckBackoff {
+    /// That script's run.
+    run_id: String,
+}
+
+/// The backoff, when the journal shows one (not yet read: the tests of C1
+/// come first).
+async fn type_check_backoff(_loaded: &Loaded) -> Option<TypeCheckBackoff> {
+    None
+}
+
+/// Notes `backoff` on `check` (not yet: the tests of C1 come first).
+fn warn_type_check_backoff(_check: &mut Check, _backoff: &TypeCheckBackoff) {}
+
 /// How long after a Case 1 or Case 2 event of the journal's WAL `doctor`
 /// still warns about it (#378): long enough to be seen on the next day's
 /// run, short enough that one old event does not warn for ever.
@@ -1994,6 +2012,89 @@ mod tests {
                 "`[expose] mode` is passthrough, which offers no `resume_run`"
             ))
         );
+    }
+
+    /// EXE-005 (C1 of the architect's review of #251): when `serve`'s
+    /// latest script ran unchecked because the type checker failed to start
+    /// again and again (`unavailable`, its backoff), the sandbox check warns
+    /// and says so, with the fix. A later script that was checked, or one
+    /// unchecked for another cause, says nothing; a one-call run is no
+    /// script, and does not count.
+    #[tokio::test]
+    async fn exe_005_doctor_says_when_serves_type_check_backs_off() {
+        let dir = tempfile::tempdir().expect("dir");
+        let loaded = stranded_config(dir.path(), "");
+        // No journal yet: nothing to say.
+        assert_eq!(type_check_backoff(&loaded).await, None);
+        started(
+            dir.path(),
+            callgate_journal::RunRecord::new("run_1", "python").mode("code"),
+        )
+        .await;
+        type_check_skipped(dir.path(), "run_1", "unavailable").await;
+        started(
+            dir.path(),
+            callgate_journal::RunRecord::without_script("run_direct").mode("direct"),
+        )
+        .await;
+        let backoff = type_check_backoff(&loaded)
+            .await
+            .expect("the backoff is seen");
+        assert_eq!(backoff.run_id, "run_1");
+
+        let mut check = Check::new("sandbox", Status::Ok, "a worker started in 5 ms")
+            .details(json!({"worker": "/bin/callgate-worker"}));
+        warn_type_check_backoff(&mut check, &backoff);
+        assert_eq!(check.status, Status::Warn);
+        assert_eq!(
+            check.message,
+            "a worker started in 5 ms; serve's latest script (run_1) ran unchecked: the type \
+             checker failed to start again and again, and serve waits before it tries again"
+        );
+        let fix = check.fix.as_deref().expect("a fix");
+        assert!(fix.contains("serve's log"), "{fix}");
+        assert_eq!(check.details["type_check_backoff_run"], "run_1");
+
+        // A failure stays one.
+        let mut failed = Check::new("sandbox", Status::Fail, "no Landlock").fix("use Linux 5.13");
+        warn_type_check_backoff(&mut failed, &backoff);
+        assert_eq!(failed.status, Status::Fail);
+        assert!(
+            failed
+                .fix
+                .as_deref()
+                .expect("fix")
+                .starts_with("use Linux 5.13; ")
+        );
+
+        // Another cause is not the backoff.
+        started(
+            dir.path(),
+            callgate_journal::RunRecord::new("run_2", "python").mode("code"),
+        )
+        .await;
+        type_check_skipped(dir.path(), "run_2", "timeout").await;
+        assert_eq!(type_check_backoff(&loaded).await, None);
+        // A script checked after it: nothing to say either.
+        started(
+            dir.path(),
+            callgate_journal::RunRecord::new("run_3", "python").mode("code"),
+        )
+        .await;
+        assert_eq!(type_check_backoff(&loaded).await, None);
+    }
+
+    /// Journals that run `run_id`'s script ran unchecked, for `cause`.
+    async fn type_check_skipped(dir: &Path, run_id: &str, cause: &'static str) {
+        let store = SqliteStore::open(dir.join("journal.db"))
+            .await
+            .expect("journal");
+        let journal = callgate_journal::Journal::new(
+            std::sync::Arc::new(store),
+            callgate_journal::JournalConfig::default(),
+        );
+        journal.type_check_skipped(run_id, cause).await;
+        journal.flush().await.expect("flushed");
     }
 
     /// Journals run `run`'s start in the journal at `dir`, as `serve` does
