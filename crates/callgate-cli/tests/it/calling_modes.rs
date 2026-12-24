@@ -898,6 +898,64 @@ async fn exe_005_a_scripts_bare_name_hint_names_no_direct_only_tool() {
     );
 }
 
+/// A-1 of the delta read of #251 at `23a1ae57`: a hint names only a way
+/// that works from where it is given. In `hybrid`, a bare name sent as a
+/// direct tool names a tool by its direct name only when `[expose] direct`
+/// lists it. A code-only tool is named as code mode names it, from a
+/// script, and a tool the direct list leaves out as code mode names it,
+/// with `call_tool` or from a script. Each way hinted works.
+#[tokio::test(flavor = "multi_thread")]
+async fn exe_005_hybrid_hints_a_bare_name_only_by_a_way_that_works() {
+    let project = Project::new(
+        "hybrid",
+        "direct = [\"svc.ping\"]\ncode_only = [\"svc.secret\"]",
+        "",
+    );
+    let (_serve, client) = project.serve().await;
+    // A client's first tools/list, which keeps svc's listing.
+    names(&client).await;
+    for (bare, said) in [
+        ("ping", "Call `svc__ping`."),
+        ("secret", "Call `svc.secret` from a script."),
+        (
+            "notify",
+            "Call `svc.notify` with `call_tool`, or from a script.",
+        ),
+    ] {
+        let result = call(&client, bare, json!({})).await;
+        assert_eq!(
+            code(&result).as_deref(),
+            Some("unknown_tool"),
+            "{bare}: {result:?}"
+        );
+        assert_eq!(next(&result), said, "{bare}");
+    }
+    let direct = call(&client, "svc__ping", json!({})).await;
+    assert_ne!(direct.is_error, Some(true), "{direct:?}");
+    let through = call(
+        &client,
+        "call_tool",
+        json!({"tool": "svc.notify", "arguments": {}}),
+    )
+    .await;
+    assert_ne!(through.is_error, Some(true), "{through:?}");
+    let script = call(
+        &client,
+        "execute_code",
+        json!({"code": "print(svc.secret())\n"}),
+    )
+    .await;
+    assert_ne!(script.is_error, Some(true), "{script:?}");
+    assert_eq!(
+        (
+            project.received("ping"),
+            project.received("notify"),
+            project.received("secret")
+        ),
+        (1, 1, 1)
+    );
+}
+
 // --- B2 of the architect's review of #251: the stubs say it (the ruling on it) --------------
 
 /// The line a direct-only tool's stub has directly above its `def`
