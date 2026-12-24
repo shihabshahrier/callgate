@@ -52,6 +52,12 @@ pub const MAX_NODES: usize = 1_000_000;
 /// Most operators, and most postfix operations, an expression may chain,
 /// summed over the brackets open around them (`callgate_proto::prescan`).
 pub const MAX_CHAIN: usize = 10_000;
+/// Deepest syntax tree a script may have: its parse, its walk and its drop
+/// stay within the extractor's stack ([`STACK_BYTES`]). The scan bounds the
+/// tree's depth before anything parses it ([`Bounds::depth`]), and the walk
+/// refuses a deeper tree itself, so a tree the scan missed is refused, not
+/// walked off the stack (D-1 of the delta read of #251 at `23a1ae57`).
+pub const MAX_DEPTH: usize = 22_000;
 /// The stack of the thread a script is parsed, walked and dropped on.
 pub const STACK_BYTES: usize = 64 * 1024 * 1024;
 /// Most characters of an expression a dynamic argument shows. The request
@@ -186,7 +192,8 @@ pub enum PlanError {
         column: usize,
         message: String,
     },
-    /// Its brackets and blocks nest deeper than [`MAX_NESTING`].
+    /// Its brackets and blocks nest deeper than [`MAX_NESTING`], or its
+    /// syntax tree is deeper than [`MAX_DEPTH`].
     TooDeep,
     /// One statement chains more than [`MAX_CHAIN`] operators.
     TooLong,
@@ -206,7 +213,8 @@ impl std::fmt::Display for PlanError {
             } => write!(f, "line {line}, column {column}: {message}"),
             Self::TooDeep => write!(
                 f,
-                "its brackets and blocks nest deeper than {MAX_NESTING} levels"
+                "it nests too deep: more than {MAX_NESTING} levels of brackets and blocks, \
+                 or a syntax tree more than {MAX_DEPTH} levels deep"
             ),
             Self::TooLong => write!(
                 f,
@@ -223,7 +231,13 @@ impl std::error::Error for PlanError {}
 /// The plan of `source`, a script that can call `tools`. Parsed, walked and
 /// dropped on a thread of its own with a [`STACK_BYTES`] stack.
 pub fn extract(source: &str, tools: &Tools) -> Result<Plan, PlanError> {
-    prescan(source)?;
+    extract_within(source, tools, &Bounds::PLAN)
+}
+
+/// [`extract`] with the scan at `bounds`: the plan's own in every caller
+/// but the tests, which raise them to reach the walk's own bound.
+fn extract_within(source: &str, tools: &Tools, bounds: &Bounds) -> Result<Plan, PlanError> {
+    prescan(source, bounds)?;
     std::thread::scope(|scope| {
         std::thread::Builder::new()
             .name("callgate-plan".into())
@@ -249,10 +263,10 @@ pub fn extract(source: &str, tools: &Tools) -> Result<Plan, PlanError> {
 /// check's scanner (`callgate_proto::prescan`, the one scanner of both; D3
 /// of the architect's review of #251) at the plan's bounds,
 /// [`Bounds::PLAN`]. Past them the plan is refused (fail closed).
-fn prescan(source: &str) -> Result<(), PlanError> {
-    match callgate_proto::prescan::prescan(source, &Bounds::PLAN) {
+fn prescan(source: &str, bounds: &Bounds) -> Result<(), PlanError> {
+    match callgate_proto::prescan::prescan(source, bounds) {
         Ok(()) => Ok(()),
-        Err(Exceeded::Nesting) => Err(PlanError::TooDeep),
+        Err(Exceeded::Nesting | Exceeded::Depth) => Err(PlanError::TooDeep),
         Err(Exceeded::Operators | Exceeded::Postfix) => Err(PlanError::TooLong),
     }
 }
@@ -262,6 +276,7 @@ const _: () = assert!(
     Bounds::PLAN.nesting == MAX_NESTING
         && Bounds::PLAN.operators == MAX_CHAIN
         && Bounds::PLAN.postfix == MAX_CHAIN
+        && Bounds::PLAN.depth == MAX_DEPTH
 );
 
 /// [`extract`]'s work, on its own thread.
@@ -275,17 +290,7 @@ fn extract_here(source: &str, tools: &Tools) -> Result<Plan, PlanError> {
         }
     })?;
     let module = parsed.syntax();
-    let mut walker = Walker {
-        source,
-        lines: Lines::new(source),
-        tools,
-        names: names(&module.body, tools),
-        plan: Plan {
-            sites: Vec::new(),
-            unresolved: 0,
-        },
-        nodes: 0,
-    };
+    let mut walker = Walker::new(source, tools, &module.body);
     walker.stmts(&module.body, Context::Once)?;
     Ok(walker.plan)
 }
@@ -448,9 +453,29 @@ struct Walker<'a> {
     names: HashMap<String, Vec<Ref>>,
     plan: Plan,
     nodes: usize,
+    /// The steps [`Walker::resolve`] took, for the tests: one a node.
+    #[cfg(test)]
+    resolve_steps: std::cell::Cell<usize>,
 }
 
-impl Walker<'_> {
+impl<'a> Walker<'a> {
+    /// A walk of `body`, a script's statements, that can call `tools`.
+    fn new(source: &'a str, tools: &'a Tools, body: &[Stmt]) -> Walker<'a> {
+        Walker {
+            source,
+            lines: Lines::new(source),
+            tools,
+            names: names(body, tools),
+            plan: Plan {
+                sites: Vec::new(),
+                unresolved: 0,
+            },
+            nodes: 0,
+            #[cfg(test)]
+            resolve_steps: std::cell::Cell::new(0),
+        }
+    }
+
     /// Counts one syntax node against [`MAX_NODES`].
     fn node(&mut self) -> Result<(), PlanError> {
         self.nodes += 1;
@@ -629,6 +654,8 @@ impl Walker<'_> {
     /// What `expr` may refer to, of the `tools` module, a server's module
     /// and a tool: empty when it names none of them.
     fn resolve(&self, expr: &Expr) -> Vec<Ref> {
+        #[cfg(test)]
+        self.resolve_steps.set(self.resolve_steps.get() + 1);
         match expr {
             Expr::Name(name) => self
                 .names

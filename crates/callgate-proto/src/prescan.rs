@@ -27,8 +27,10 @@
 //! inside a call inside a chain deepens the tree by both. Every bound is
 //! deterministic: the same script passes or fails on any machine.
 
+use ruff_python_ast::AnyNodeRef;
 use ruff_python_ast::token::TokenKind;
-use ruff_python_parser::{Mode, lexer};
+use ruff_python_ast::visitor::source_order::{SourceOrderVisitor, TraversalSignal};
+use ruff_python_parser::{Mode, ParseOptions, lexer};
 
 /// The most a script may nest and chain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,6 +41,8 @@ pub struct Bounds {
     pub operators: usize,
     /// Postfix operations in a chain, summed over the open brackets.
     pub postfix: usize,
+    /// The depth of the tree the parser builds, as the scan bounds it.
+    pub depth: usize,
 }
 
 impl Bounds {
@@ -50,6 +54,7 @@ impl Bounds {
         nesting: 200,
         operators: 1000,
         postfix: 250,
+        depth: 2_000,
     };
 
     /// APP-001's plan extractor's bounds (D3 of the architect's review of
@@ -60,6 +65,7 @@ impl Bounds {
         nesting: 200,
         operators: 10_000,
         postfix: 10_000,
+        depth: 22_000,
     };
 }
 
@@ -72,6 +78,8 @@ pub enum Exceeded {
     Operators,
     /// It chains more postfix operations than [`Bounds::postfix`].
     Postfix,
+    /// Its tree would be deeper than [`Bounds::depth`].
+    Depth,
 }
 
 impl std::fmt::Display for Exceeded {
@@ -80,6 +88,7 @@ impl std::fmt::Display for Exceeded {
             Self::Nesting => "its brackets and blocks nest too deep",
             Self::Operators => "an expression chains too many operators",
             Self::Postfix => "an expression chains too many attributes, calls or subscripts",
+            Self::Depth => "its expressions nest too deep",
         })
     }
 }
@@ -162,6 +171,13 @@ impl Counts {
 /// Whether `source` stays within `bounds`. A token the lexer does not know is
 /// not counted: the parser reports it.
 pub fn prescan(source: &str, bounds: &Bounds) -> Result<(), Exceeded> {
+    scan(source, bounds).map(|_| ())
+}
+
+/// [`prescan`]'s work: the deepest tree its statements may have, as the
+/// scan bounds it, once every bound held. The API only, for now: it bounds
+/// no depth and says 0 (the next commits).
+fn scan(source: &str, bounds: &Bounds) -> Result<usize, Exceeded> {
     let mut lexer = lexer::lex(source, Mode::Module);
     let mut counts = Counts {
         levels: vec![Level::default()],
@@ -176,7 +192,7 @@ pub fn prescan(source: &str, bounds: &Bounds) -> Result<(), Exceeded> {
         let kind = lexer.next_token();
         let mut ends_primary = false;
         match kind {
-            TokenKind::EndOfFile => return Ok(()),
+            TokenKind::EndOfFile => return Ok(0),
             TokenKind::Lpar | TokenKind::Lsqb => {
                 if primary {
                     counts.postfix();
@@ -275,6 +291,33 @@ fn deepens(kind: TokenKind) -> bool {
             | T::Yield
             | T::ColonEqual
     )
+}
+
+/// The depth of the tree the parser builds of `source`, errors included:
+/// the most nodes on a path from the module down, every node `ruff`'s
+/// source-order visitor enters counted. Measured without recursion, for the
+/// tests and the fuzz targets' invariant (D-1 of the delta read of #251).
+/// The parser and the tree's drop recurse, so call it on a thread whose
+/// stack holds the tree.
+pub fn tree_depth(source: &str) -> usize {
+    /// Collects a node's children, and enters none of them.
+    struct Children<'a>(Vec<AnyNodeRef<'a>>);
+    impl<'a> SourceOrderVisitor<'a> for Children<'a> {
+        fn enter_node(&mut self, node: AnyNodeRef<'a>) -> TraversalSignal {
+            self.0.push(node);
+            TraversalSignal::Skip
+        }
+    }
+    let parsed = ruff_python_parser::parse_unchecked(source, ParseOptions::from(Mode::Module));
+    let mut deepest = 0;
+    let mut stack = vec![(AnyNodeRef::from(parsed.syntax()), 1)];
+    while let Some((node, at)) = stack.pop() {
+        deepest = deepest.max(at);
+        let mut children = Children(Vec::new());
+        node.visit_source_order(&mut children);
+        stack.extend(children.0.into_iter().map(|child| (child, at + 1)));
+    }
+    deepest
 }
 
 #[cfg(test)]
