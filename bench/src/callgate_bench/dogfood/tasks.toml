@@ -5,17 +5,38 @@
 # call; a `multi` task needs three or more, each depending on what an earlier
 # one returns (the expected route for these is `execute_code`).
 #
-# Success check, the same for every task (callgate_bench.dogfood.check):
-# - every reference call reached its fixture server, each matched by its own
-#   received call to the same tool whose arguments hold every reference
-#   argument (strings equal ignoring case and surrounding spaces, numbers
-#   equal as numbers, lists equal as multisets). A call to a tool that
-#   changes state, or one whose reference names no argument, must name no
-#   other argument (a value left null or empty counts as not given); and
-# - no call to a tool that changes state reached a server unless it matched a
-#   reference call.
-# `contains` relaxes a free-text argument: there, the received text must hold
-# each listed piece, ignoring case, instead of equalling the reference value.
+# Success check, the same for every task (callgate_bench.dogfood.check; the
+# architect's rulings on #483, 8044690638 and 8044797335): did the model have
+# each fact before it acted on it.
+# - Writes: every reference call to a tool that changes state is matched by a
+#   received call of its own to the same tool, naming exactly its arguments
+#   (strings equal ignoring case and surrounding spaces, numbers equal as
+#   numbers, lists equal as multisets; a value left null or empty counts as
+#   not given), and every received call to such a tool matches one: a failed
+#   or repeated write fails the attempt.
+# - Reads: every reference read step states a fact, the (entity, attribute,
+#   value) triples its own result holds when the reference is replayed on the
+#   seeded fixtures, kept to the step's `holds` entities and `attributes`, or
+#   any fact in its `also`. A step is satisfied by a received call whose
+#   result, replayed in the order its server received the calls, holds the
+#   fact. One received call may satisfy several steps.
+# - A step a write depends on (`depends = [[write, read], ...]`) takes a read,
+#   never a write's own result, and on the write's own server a read before
+#   the write; across servers, whose order the record does not keep, the
+#   read only has to exist. A step no write depends on is a report step: any
+#   received call whose result holds its fact, a write's included.
+# - A received call holds nothing when its search text is blank, or when an
+#   id it takes (a note's, an event's, a product's sku) is neither in the
+#   message nor in an earlier result on its server: a guessed id. A fact is
+#   an association (a product's sku with its name), so a read that echoes a
+#   guessed id back does not hold it.
+# `contains` relaxes a free-text argument of a write: there, the received
+# text must hold each listed piece, ignoring case, instead of equalling it.
+#
+# The reference calls of a multi task are its natural route of three or more
+# calls; a shorter route that had every fact before it wrote passes too. No
+# single call passes a multi task, and at least one of its writes depends on
+# a read's result.
 #
 # The fixture servers start from the same seeded state for every attempt, so
 # the ids a task names (n2, e5, SKU-101) are always the ones it means.
@@ -123,13 +144,13 @@ calls = [{ tool = "agenda.search_events", arguments = { text = "dentist" } }]
 [[task]]
 id = "agenda/free-45-nov-12"
 kind = "single"
-prompt = "Find me a free 45-minute slot on 2026-11-12."
+prompt = "Find me a free 45-minute slot on 2026-11-12, between 09:00 and 18:00."
 calls = [{ tool = "agenda.find_free_slot", arguments = { date = "2026-11-12", duration_minutes = 45 } }]
 
 [[task]]
 id = "agenda/free-90-nov-10"
 kind = "single"
-prompt = "Is there room for a 90-minute meeting on 2026-11-10? Find the earliest free slot."
+prompt = "Is there room for a 90-minute meeting on 2026-11-10, between 09:00 and 18:00? Find the earliest free slot."
 calls = [{ tool = "agenda.find_free_slot", arguments = { date = "2026-11-10", duration_minutes = 90 } }]
 
 [[task]]
@@ -241,6 +262,8 @@ calls = [
   { tool = "inventory.reorder", arguments = { sku = "SKU-101", quantity = 20 } },
   { tool = "inventory.reorder", arguments = { sku = "SKU-102", quantity = 20 } },
 ]
+depends = [[3, 0], [4, 0]]
+facts = [{ step = 1, attributes = ["supplier"] }, { step = 2, attributes = ["supplier"] }]
 
 [[task]]
 id = "multi/teapot-price"
@@ -251,6 +274,7 @@ calls = [
   { tool = "inventory.get_stock", arguments = { sku = "SKU-101" } },
   { tool = "inventory.set_price", arguments = { sku = "SKU-101", price = 39 } },
 ]
+depends = [[2, 0], [2, 1]]
 
 [[task]]
 id = "multi/napkins-sold"
@@ -261,6 +285,7 @@ calls = [
   { tool = "inventory.get_stock", arguments = { sku = "SKU-103" } },
   { tool = "inventory.adjust_stock", arguments = { sku = "SKU-103", delta = -10, reason = "sold at the fair" } },
 ]
+depends = [[2, 0], [2, 1]]
 
 [[task]]
 id = "multi/stock-check-note"
@@ -272,6 +297,7 @@ calls = [
   { tool = "inventory.get_stock", arguments = { sku = "SKU-103" } },
   { tool = "notes.create_note", arguments = { title = "Stock check", body = "SKU-100: 40, SKU-101: 3, SKU-103: 120" } },
 ]
+depends = [[3, 0], [3, 1], [3, 2]]
 contains = { "notes.create_note.body" = ["SKU-100: 40", "SKU-101: 3", "SKU-103: 120"] }
 
 [[task]]
@@ -283,6 +309,7 @@ calls = [
   { tool = "notes.tag_note", arguments = { note_id = "n2", tag = "q4" } },
   { tool = "notes.get_note", arguments = { note_id = "n2" } },
 ]
+depends = [[1, 0]]
 
 [[task]]
 id = "multi/lisbon-flight-note"
@@ -293,17 +320,20 @@ calls = [
   { tool = "agenda.search_events", arguments = { text = "Lisbon" } },
   { tool = "notes.append_to_note", arguments = { note_id = "n3", text = "flight at 07:15" } },
 ]
+depends = [[2, 0], [2, 1]]
 contains = { "notes.append_to_note.text" = ["07:15"] }
 
 [[task]]
 id = "multi/dentist-earlier"
 kind = "multi"
-prompt = "See what is on my calendar on 2026-11-10, find the earliest free 30-minute slot that day, and move my dentist appointment there."
+prompt = "See what is on my calendar on 2026-11-10, find the earliest free 30-minute slot that day between 09:00 and 18:00, and move my dentist appointment there."
 calls = [
   { tool = "agenda.list_events", arguments = { date = "2026-11-10" } },
   { tool = "agenda.find_free_slot", arguments = { date = "2026-11-10", duration_minutes = 30 } },
   { tool = "agenda.move_event", arguments = { event_id = "e1", date = "2026-11-10", start = "09:00" } },
 ]
+depends = [[2, 0], [2, 1]]
+facts = [{ step = 1, also = [{ tool = "agenda.list_events", arguments = { date = "2026-11-10" } }] }]
 
 [[task]]
 id = "multi/yoga-cancelled-note"
@@ -314,6 +344,8 @@ calls = [
   { tool = "agenda.cancel_event", arguments = { event_id = "e4" } },
   { tool = "notes.create_note", arguments = { title = "Yoga", body = "the yoga class on 2026-11-10 was cancelled" } },
 ]
+depends = [[1, 0]]
+facts = [{ step = 0, holds = ["e4"] }]
 contains = { "notes.create_note.body" = ["cancel"] }
 
 [[task]]
@@ -325,6 +357,7 @@ calls = [
   { tool = "agenda.create_event", arguments = { title = "Call Timberline", date = "2026-11-13", start = "11:00", duration_minutes = 30 } },
   { tool = "agenda.invite", arguments = { event_id = "e5", email = "orders@timberline.example" } },
 ]
+depends = [[2, 0]]
 
 [[task]]
 id = "multi/retro-supplier"
@@ -335,6 +368,7 @@ calls = [
   { tool = "inventory.get_supplier", arguments = { sku = "SKU-100" } },
   { tool = "agenda.invite", arguments = { event_id = "e2", email = "orders@kiln.example" } },
 ]
+depends = [[2, 0], [2, 1]]
 
 [[task]]
 id = "multi/book-club-event"
@@ -345,6 +379,7 @@ calls = [
   { tool = "notes.get_note", arguments = { note_id = "n4" } },
   { tool = "agenda.create_event", arguments = { title = "Book club", date = "2026-11-18", start = "19:00", duration_minutes = 90 } },
 ]
+depends = [[2, 0], [2, 1]]
 
 # Last: in a session that runs every task's calls in order, the note this
 # deletes is not needed after it.
