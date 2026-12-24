@@ -117,3 +117,83 @@ def test_ben_001_timing_the_runner_records_each_tool_calls_window(tmp_path: Path
     starts = [event["window"][0] for event in tools]
     assert starts == sorted(starts), starts
     assert total == record["efficiency"]["tool_ms"], (total, record["efficiency"])
+
+
+# ---- the architect's conditions on the refinement (8042317262) -------------------------------
+
+
+@pytest.mark.parametrize(
+    ("start", "end", "inside"),
+    [(998, 1300, True), (997, 1300, False), (1000, 1302, True), (1000, 1303, False)],
+    ids=["start-at-the-allowance", "start-one-past", "end-at-the-allowance", "end-one-past"],
+)
+def test_ben_001_timing_a_calls_end_may_pass_its_window_by_the_rounding_and_no_more(
+    start: int, end: int, inside: bool
+) -> None:
+    # Condition 1: the allowance is ROUNDING_MS at each end, on its own:
+    # 2 ms past the window's start (or end) is inside it, 3 ms is not, even
+    # with the other end exactly inside.
+    from callgate_bench.runner import ROUNDING_MS
+
+    assert ROUNDING_MS == 2
+    documents = [_document([_call(1, end, end - start)])]
+    if inside:
+        assert callgate_time(300, "C2", documents, _w((1000, 1300))) == (0, None)
+    else:
+        with pytest.raises(ValueError, match="outside"):
+            callgate_time(300, "C2", documents, _w((1000, 1300)))
+
+
+def test_ben_001_timing_the_record_keeps_the_whole_wait_beside_the_clipped_one() -> None:
+    # Condition 3: nothing is lost by the clip. `approval_wait_ms` is the
+    # wait inside the tool windows; `approval_wait_whole_ms` is the
+    # journal's whole wait, each approval from its ask to its answer.
+    from callgate_bench import runner
+
+    attempt = runner.Attempt()
+    attempt.usage.tool_ms = 500
+    attempt.tool_windows = _w((900, 1400))
+    documents = [_document([_call(1, 1300, 300)], [_approval(3000, 2500)])]
+    efficiency = runner.efficiency(attempt, 4000, "C3", documents)
+    assert efficiency["approval_wait_ms"] == 200, efficiency
+    assert efficiency["approval_wait_whole_ms"] == 2500, efficiency
+
+
+def test_ben_001_timing_the_whole_wait_is_c3s_alone() -> None:
+    from callgate_bench import runner
+
+    attempt = runner.Attempt()
+    attempt.usage.tool_ms = 500
+    attempt.tool_windows = _w((900, 1400))
+    documents = [_document([_call(1, 1300, 300)])]
+    efficiency = runner.efficiency(attempt, 4000, "C2", documents)
+    assert "approval_wait_whole_ms" not in efficiency, efficiency
+
+
+def test_ben_001_timing_the_whole_wait_is_null_when_an_approval_has_no_usable_time() -> None:
+    from callgate_bench import runner
+
+    attempt = runner.Attempt()
+    attempt.usage.tool_ms = 500
+    attempt.tool_windows = _w((900, 1400))
+    documents = [_document([_call(1, 1300, 300)], [_approval(3000, None)])]
+    efficiency = runner.efficiency(attempt, 4000, "C3", documents)
+    assert efficiency["approval_wait_whole_ms"] is None, efficiency
+
+
+def test_ben_001_timing_only_c3_may_carry_a_whole_wait() -> None:
+    import json
+
+    from test_ben_002_report import FIXTURE
+
+    from callgate_bench.results import ResultValidationError, validate_record
+
+    record = json.loads(FIXTURE.read_text())
+    record["condition"] = "C3"
+    record["efficiency"]["approval_wait_ms"] = 0
+    record["efficiency"]["approval_wait_whole_ms"] = 2500
+    validate_record(record)
+    record["condition"] = "C2"
+    record["efficiency"]["approval_wait_ms"] = None
+    with pytest.raises(ResultValidationError):
+        validate_record(record)
