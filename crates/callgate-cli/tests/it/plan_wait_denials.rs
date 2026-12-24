@@ -260,8 +260,24 @@ impl Setup {
             .expect("open the store")
     }
 
-    /// The denials counted in [`CONVERSATION`] (APP-008).
+    /// The denials counted in [`CONVERSATION`] (APP-008), once no other
+    /// conversation holds a count: a count or a reset under another key
+    /// fails here, in every test that reads the count (the delta read of
+    /// #444 at `4d07f52c`).
     async fn denials(&self) -> i64 {
+        let pool = self.store(true).await;
+        let elsewhere: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT key, denials FROM conversations WHERE key != ?1 AND denials != 0",
+        )
+        .bind(CONVERSATION)
+        .fetch_all(&pool)
+        .await
+        .expect("the denials of the other conversations");
+        pool.close().await;
+        assert!(
+            elsewhere.is_empty(),
+            "denials counted outside {CONVERSATION}: {elsewhere:?}"
+        );
         self.denials_in(CONVERSATION).await
     }
 
