@@ -1789,16 +1789,91 @@ async fn app_002_a_retry_dropped_inside_the_bound_leaves_the_run_to_the_next(
     let setup = bounded();
     let (child, client, state, _) = at_window(&setup, "past_wait", asks).await;
     let again = || retry(execute(asks.code()), &state, approve());
-    let dropped = sent(&client, again());
-    setup.decided(1, &what).await;
+    dropped_retry(&setup, &client, again(), 1, &what).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    setup.release("past_wait");
+    tokio::time::sleep(ENDS).await;
+    let answer = settled(&client, again, &what).await;
+    let what = format!(
+        "{what} (refunds sent by the next retry's answer: {}, stored rows open: {})",
+        setup.received("refund"),
+        setup
+            .number("SELECT COUNT(*) FROM suspended WHERE answer IS NULL")
+            .await
+    );
+    approved_to_the_end(&client, asks, answer, &what).await;
+    setup
+        .exactly_once(asks.refunds(), asks.requests(), &what)
+        .await;
+    stop(child, client).await;
+}
+
+/// A retry `client` sends with `params` and drops 1 s after `setup` has
+/// `decided` requests decided: rmcp's `call_tool_once` sends
+/// `notifications/cancelled` for it.
+async fn dropped_retry(
+    setup: &Setup,
+    client: &RunningService<RoleClient, ClientConfig>,
+    params: CallToolRequestParams,
+    decided: i64,
+    what: &str,
+) {
+    let dropped = sent(client, params);
+    setup.decided(decided, what).await;
     tokio::time::sleep(Duration::from_secs(1)).await;
+    if dropped.is_finished() {
+        let answer = dropped.await.expect("a retry's task");
+        panic!(
+            "{what}: the retry was answered within 1 s, before it was dropped, though the call \
+             is held: {}",
+            shown(&answer)
+        );
+    }
     dropped.abort();
     assert!(
         dropped.await.is_err_and(|error| error.is_cancelled()),
-        "{what}: the retry was answered before it was dropped"
+        "{what}: the retry was answered as it was dropped"
     );
+}
+
+/// How the retries of item 6 are dropped.
+#[derive(Clone, Copy, Debug)]
+enum Dropped {
+    /// One, while the call is held at `sent_out`: its short wait not
+    /// given up, the call not suspending.
+    BeforeSuspending,
+    /// Two in a row, each inside the bound, the call held at `past_wait`.
+    Twice,
+}
+
+#[rstest::rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_002_a_retry_dropped_before_the_call_suspends_or_twice_leaves_the_run_to_the_next(
+    #[values(Dropped::BeforeSuspending, Dropped::Twice)] dropped: Dropped,
+    #[values(Asks::Plan, Asks::Call, Asks::Batch)] asks: Asks,
+) {
+    // Item 6 of the review of #469 (the architect's ruling on the
+    // tester's finding: a retry's dropped future puts its call back), its
+    // two further cases. A retry dropped while the call is held before it
+    // is suspending (`sent_out`), whose call then goes on with the answer
+    // the retry gave; and two retries dropped in a row inside the bound.
+    // Either way the next retry with the same state gets the run: its
+    // output or its next request, and the run completes once, each refund
+    // sent once, one `approval` record for each request.
+    let what = format!("{asks:?}, {dropped:?}");
+    let setup = bounded();
+    let window = match dropped {
+        Dropped::BeforeSuspending => "sent_out",
+        Dropped::Twice => "past_wait",
+    };
+    let (child, client, state, _) = at_window(&setup, window, asks).await;
+    let again = || retry(execute(asks.code()), &state, approve());
+    dropped_retry(&setup, &client, again(), 1, &format!("{what}: the first")).await;
+    if matches!(dropped, Dropped::Twice) {
+        dropped_retry(&setup, &client, again(), 1, &format!("{what}: the second")).await;
+    }
     tokio::time::sleep(Duration::from_millis(500)).await;
-    setup.release("past_wait");
+    setup.release(window);
     tokio::time::sleep(ENDS).await;
     let answer = settled(&client, again, &what).await;
     let what = format!(
