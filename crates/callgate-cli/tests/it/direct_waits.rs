@@ -36,6 +36,9 @@
 //!   run that lands once the stop began claims nothing (#383, criterion
 //!   7), and a claimer whose call the stop refused ends nothing (ruling
 //!   8016361679); the sweep journals a given-back call's answer once.
+//!   Items 1 and 2 of the read at `0507dcb3`: so does a claimer the stop
+//!   meets where its call begins, and a live call approved after the stop
+//!   began, which also gives its spend back.
 //! - **Criterion 9:** gate.md no longer says a direct call waits live.
 
 use std::path::Path;
@@ -3961,6 +3964,15 @@ enum LateResume {
     /// architect's fourth case, "held at `call_sending`"; ruling (a) on
     /// #396: the result record keeps `cause`).
     AllowedIdenticalCall,
+    /// The identical call, as in `IdenticalCall`, held at `call_looked_up`:
+    /// it claimed the row and looked its tool up before the stop began, so
+    /// the listing is kept, and the stop's `stopping` meets it where the
+    /// call begins (`listing_now`; item 1 of the architect's read of #396
+    /// at `0507dcb3`).
+    LookedUpIdenticalCall,
+    /// The passthrough retry, as in `RequestStateRetry`, held at
+    /// `call_looked_up`, as `LookedUpIdenticalCall` is.
+    LookedUpRequestStateRetry,
 }
 
 impl LateResume {
@@ -3973,6 +3985,9 @@ impl LateResume {
                 "call_claimed"
             }
             LateResume::AllowedIdenticalCall => "call_allowed",
+            LateResume::LookedUpIdenticalCall | LateResume::LookedUpRequestStateRetry => {
+                "call_looked_up"
+            }
         }
     }
 
@@ -3980,7 +3995,9 @@ impl LateResume {
     fn is_retry(self) -> bool {
         matches!(
             self,
-            LateResume::RequestStateRetry | LateResume::ClaimedRequestStateRetry
+            LateResume::RequestStateRetry
+                | LateResume::ClaimedRequestStateRetry
+                | LateResume::LookedUpRequestStateRetry
         )
     }
 
@@ -3991,6 +4008,8 @@ impl LateResume {
             LateResume::ClaimedIdenticalCall
                 | LateResume::ClaimedRequestStateRetry
                 | LateResume::AllowedIdenticalCall
+                | LateResume::LookedUpIdenticalCall
+                | LateResume::LookedUpRequestStateRetry
         )
     }
 }
@@ -4043,6 +4062,17 @@ async fn server_stopped(log: &Path) {
 /// `server_unavailable`, with cause `stopping`, which a later claimer reads
 /// as not sent.
 ///
+/// The sixth and seventh cases are held at `call_looked_up`, once the
+/// claimer has looked its tool up and before its call is decided, and go
+/// on as the claimed cases do (item 1 of the architect's read of #396 at
+/// `0507dcb3`). The listing their lookup used is kept, so the stop's
+/// `stopping` meets them where the call begins, when its server's listing
+/// is read again (`listing_now`), or at the check of the stop before it.
+/// They end nothing in the same way, and journal no `rejected` call. (The
+/// `call_claimed` cases do not walk that path: on that `serve` nothing had
+/// listed `svc` before, so their lookup lists it now, and the dispatcher's
+/// refusal meets them at the lookup.)
+///
 /// In every case `serve` exits 0 by itself, and the next `serve` resumes
 /// the run at once with the same resume: the refund's result, sent once,
 /// the run ended `done` once, and the request's `approval` record in the
@@ -4050,16 +4080,20 @@ async fn server_stopped(log: &Path) {
 /// and two results for the call: the first `failed`, `server_unavailable`,
 /// cause `stopping`; the second `ok`.
 ///
-/// Before the fix, a passthrough claim begins no run task, and a joining
+/// Before the fixes, a passthrough claim begins no run task, and a joining
 /// call whose task could not begin still takes the row. A claimer whose
 /// send is refused with `stopping` ends the run `Failed` and keeps that
-/// answer on the row, so the next `serve` cannot resume it.
+/// answer on the row, so the next `serve` cannot resume it. At `0507dcb3`,
+/// a claimer whose call begins after the dispatcher was shut down ends the
+/// run `rejected`.
 #[rstest::rstest]
 #[case::the_identical_call(LateResume::IdenticalCall)]
 #[case::a_passthrough_request_state_retry(LateResume::RequestStateRetry)]
 #[case::the_identical_call_claimed_before_the_stop(LateResume::ClaimedIdenticalCall)]
 #[case::a_passthrough_retry_claimed_before_the_stop(LateResume::ClaimedRequestStateRetry)]
 #[case::the_identical_call_allowed_before_its_send(LateResume::AllowedIdenticalCall)]
+#[case::the_identical_call_looked_up_before_the_stop(LateResume::LookedUpIdenticalCall)]
+#[case::a_passthrough_retry_looked_up_before_the_stop(LateResume::LookedUpRequestStateRetry)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_002_i2_a_one_call_resume_landing_after_the_stop_began_claims_nothing(
     #[case] late: LateResume,
@@ -4182,6 +4216,15 @@ async fn app_002_i2_a_one_call_resume_landing_after_the_stop_began_claims_nothin
         );
     }
     assert_eq!(setup.called("refund"), 0, "{what}: sent as serve stopped");
+    let rejected: Vec<Value> = of_kind(setup.path(), &run, callgate_journal::EntryKind::Call)
+        .await
+        .into_iter()
+        .filter(|call| call["status"] == "rejected")
+        .collect();
+    assert!(
+        rejected.is_empty(),
+        "{what}: a call not sent because callgate stopped was journaled rejected: {rejected:#?}"
+    );
     assert!(
         ends(setup.path(), &run).await.is_empty(),
         "{what}: the run ended as serve stopped: {:?}",
@@ -4593,5 +4636,145 @@ async fn app_002_i2_two_claimers_after_a_given_back_spend_send_once() {
         spends[0].1.as_deref(),
         asked["decision_id"].as_str(),
         "the item is not spent by B's decision: {decisions:#?}"
+    );
+}
+
+/// Item 2 of the architect's read of #396 at `0507dcb3`: the live claimer
+/// is a claimer too. A direct call waits live in its short wait (30 s),
+/// holding its stored one-call row. `serve` gets SIGTERM and is held at
+/// `stop_began`, before its dispatcher is shut down and before the live
+/// waits are ended. The request is approved then: the live call decides
+/// its call, spends the request's item, and is held at `call_allowed`.
+/// Once the log says a server stopped, it goes on, and the dispatcher
+/// refuses its send with `stopping`.
+///
+/// The ruling: whoever holds a stored one-call row and is refused with
+/// `stopping` before its send gives its spend back, gives the row back and
+/// ends nothing. So the row is given back (not taken, no answer kept), the
+/// request stays approved and its item unspent, nothing is sent, the run
+/// does not end, and `serve` exits 0 by itself. The next `serve` resumes
+/// the run at once with the identical call: the refund is sent once, the
+/// run ends `done` once, and the chain holds the request's `approval`
+/// record once, two `allow` decisions for the call and two results (the
+/// first `failed`, `server_unavailable`, cause `stopping`; the second
+/// `ok`). The item is spent once, by the second decision.
+///
+/// At `0507dcb3` the live call has no stopping path (`stop_began` and
+/// `note_spend` are for a resume only): the run ends `failed`, the answer
+/// is kept, and the spend is not given back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_002_i2_a_live_call_approved_after_the_stop_began_ends_nothing() {
+    let setup = Setup::new("code", "30s");
+    let holds = setup.path().join("holds");
+    std::fs::create_dir(&holds).expect("the holds directory");
+    let hook = format!("hold:stop_began,call_allowed:{}", holds.display());
+    let log = setup.path().join("serve-stopping.log");
+    let (mut child, client) = setup
+        .serve_logged((), &[("CALLGATE_TEST_STORE", &hook)], &log)
+        .await;
+    let peer = client.peer().clone();
+    let live = tokio::spawn(async move {
+        peer.call_tool(params(
+            "call_tool",
+            json!({"tool": "svc.refund", "arguments": {"order": "o-1"}}),
+            Some("c1"),
+        ))
+        .await
+    });
+    let pending = setup.wait_pending(1).await;
+    let id = pending[0]["id"].as_str().expect("an id").to_owned();
+    let run = pending[0]["run_id"].as_str().expect("a run id").to_owned();
+    assert!(!live.is_finished(), "the call did not wait live");
+
+    // The stop begins; the approval arrives before the dispatcher is shut
+    // down, and the live call is held once its `allow` is journaled.
+    crate::durable_resume::sigterm(&child);
+    crate::durable_resume::stop_begun(&log).await;
+    wait_held(&holds, "stop_began").await;
+    setup.approve(&id).await;
+    wait_held(&holds, "call_allowed").await;
+    let spent = spends_of(setup.path(), &id).await;
+    release(&holds, "stop_began");
+    server_stopped(&log).await;
+    release(&holds, "call_allowed");
+    let _ = tokio::time::timeout(LIMIT, live).await;
+    crate::durable_resume::exited_in_order(&mut child, "the live call's serve").await;
+    drop(client);
+
+    // What the test stands on: the live call's decision spent the item
+    // before its send was refused.
+    assert_eq!(spent.len(), 1, "the live call spent nothing: {spent:?}");
+    // It ended nothing.
+    assert_eq!(
+        crate::durable_resume::row_of(setup.path(), &run).await,
+        Some((0, false)),
+        "the row is still taken, or was given an answer, as serve stopped"
+    );
+    assert_eq!(
+        crate::durable_resume::request_state(setup.path(), &id).await,
+        "approved",
+        "the request is not approved"
+    );
+    assert_eq!(
+        spends_of(setup.path(), &id).await,
+        [],
+        "the refused send's spend was not given back"
+    );
+    assert_eq!(setup.called("refund"), 0, "sent as serve stopped");
+    assert!(
+        ends(setup.path(), &run).await.is_empty(),
+        "the run ended as serve stopped: {:?}",
+        ends(setup.path(), &run).await
+    );
+    let log_text = std::fs::read_to_string(&log).expect("the log");
+    assert!(!log_text.contains("panicked"), "serve panicked: {log_text}");
+
+    // The next `serve` resumes it at once, with the identical call.
+    let (child, client) = setup.serve().await;
+    let resumed = refund(&client, Some("c1"), "o-1").await;
+    stop(child, client).await;
+    assert!(
+        refunded(&resumed),
+        "the next serve did not resume it at once: {resumed}"
+    );
+    assert_eq!(setup.called("refund"), 1, "not sent once");
+    let ended = ends(setup.path(), &run).await;
+    assert_eq!(ended.len(), 1, "{ended:?}");
+    assert_eq!(ended[0]["state"], "done", "{ended:?}");
+    assert_eq!(
+        approval_records(setup.path(), &run, &id).await,
+        1,
+        "the request's answer is not in the chain once"
+    );
+    let decisions = of_kind(setup.path(), &run, callgate_journal::EntryKind::Decision).await;
+    let allows: Vec<&Value> = decisions
+        .iter()
+        .filter(|d| d["tool"] == "svc.refund" && d["verdict"] == "allow")
+        .collect();
+    assert_eq!(allows.len(), 2, "the call's decisions: {decisions:#?}");
+    let results = of_kind(setup.path(), &run, callgate_journal::EntryKind::Result).await;
+    assert_eq!(results.len(), 2, "the call's results: {results:#?}");
+    assert_eq!(
+        (
+            &results[0]["status"],
+            &results[0]["error_code"],
+            &results[0]["cause"]
+        ),
+        (
+            &json!("failed"),
+            &json!("server_unavailable"),
+            &json!("stopping")
+        ),
+        "the first result: {results:#?}"
+    );
+    assert_eq!(
+        results[1]["status"], "ok",
+        "the second result: {results:#?}"
+    );
+    let spends = spends_of(setup.path(), &id).await;
+    assert_eq!(spends.len(), 1, "{spends:?}");
+    assert_ne!(
+        spends, spent,
+        "the item is spent by the live call's decision, not the resume's"
     );
 }
