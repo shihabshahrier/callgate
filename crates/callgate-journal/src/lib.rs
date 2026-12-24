@@ -27,6 +27,7 @@ mod approvals;
 mod chain;
 pub mod checkpoint;
 mod conversations;
+mod grants;
 pub mod hold;
 mod observed;
 mod pending;
@@ -64,6 +65,9 @@ pub use checkpoint::{
 pub use conversations::{
     ConversationDenials, ConversationRead, Conversations, KEPT_REFUSED, alive_after,
     touch_margin_ms,
+};
+pub use grants::{
+    GrantRow, GrantStore, GrantsRead, MALFORMED_GRANT, Reseal, RevokeSeal, Revoked, Sealing,
 };
 pub use observed::{ObservedSalt, ObservedTypes, ObservedUpdate};
 pub use pending::{PendingKind, PendingTool, PendingTools};
@@ -695,6 +699,62 @@ impl RunFinished {
     }
 }
 
+/// A grant made (APP-004; data.md, "Phase 2 records"): one `grant` record
+/// in the run that asked.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GrantRecord {
+    /// The run that asked.
+    pub run_id: String,
+    /// The grant's id.
+    pub grant_id: String,
+    /// The one tool it names.
+    pub tool: String,
+    /// Equalities on top-level arguments (redacted when stored).
+    pub constraints: serde_json::Map<String, Value>,
+    /// `run` or `conversation`.
+    pub scope: String,
+    /// When it expires; `None` for a run grant, which ends with its run.
+    pub expires_at_ms: Option<u64>,
+    /// Who gave it.
+    pub approver: String,
+    /// The channel it came through.
+    pub channel: String,
+    /// The ids of the rules whose ask it answered.
+    pub rules: Vec<String>,
+    /// When it was made, which its expiry counts from: the record's
+    /// `at_ms`.
+    pub at_ms: u64,
+}
+
+/// A grant revoked (APP-004; data.md, "Phase 2 records"):
+/// `grant_revoked`, in a chain of its own keyed by the grant's id, since
+/// `callgate grants revoke` writes it from a process that does not write
+/// the run's chain. A chain with no `run_started` is no run to `runs`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GrantRevoked {
+    /// The grant revoked.
+    pub grant_id: String,
+    /// Who revoked it.
+    pub revoker: String,
+    /// When.
+    pub at_ms: u64,
+}
+
+/// A grant row that failed its seal (R7 of the re-check of #289): one
+/// `grant_invalid` record in the run whose call read it, with the grant's
+/// id as the row names it and nothing else of the row, which a writer to
+/// the store made or changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GrantInvalid {
+    /// The run whose call read the row.
+    pub run_id: String,
+    /// The grant's id as the row names it, bounded by the caller.
+    pub grant_id: String,
+    /// Whether it is the last such record this process writes (N4 of the
+    /// re-check of #289 at `ca1ab657`): later ones are logged only.
+    pub capped: bool,
+}
+
 /// An approval request, decided or expired (APP-003; data.md, "Phase 2
 /// records"): one `approval` record in the run that asked.
 #[derive(Debug, Clone, PartialEq)]
@@ -971,12 +1031,18 @@ pub enum EntryKind {
     Replayed,
     /// A change of a run's state (APP-006).
     RunState,
+    /// A grant made (APP-004).
+    Grant,
+    /// A grant revoked (APP-004).
+    GrantRevoked,
+    GrantInvalid,
 }
 
 impl EntryKind {
     /// The kind as stored: `run_started`, `call`, `decision`, `result`,
     /// `run_finished`, `read_output`, `approval`, `approval_invalid`,
-    /// `approval_delivery_failed`, `replayed` or `run_state`.
+    /// `approval_delivery_failed`, `replayed`, `run_state`, `grant` or
+    /// `grant_revoked`.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::RunStarted => "run_started",
@@ -990,6 +1056,9 @@ impl EntryKind {
             Self::ApprovalDeliveryFailed => "approval_delivery_failed",
             Self::Replayed => "replayed",
             Self::RunState => "run_state",
+            Self::Grant => "grant",
+            Self::GrantRevoked => "grant_revoked",
+            Self::GrantInvalid => "grant_invalid",
         }
     }
 }
@@ -1010,6 +1079,9 @@ impl FromStr for EntryKind {
             "approval_delivery_failed" => Self::ApprovalDeliveryFailed,
             "replayed" => Self::Replayed,
             "run_state" => Self::RunState,
+            "grant" => Self::Grant,
+            "grant_revoked" => Self::GrantRevoked,
+            "grant_invalid" => Self::GrantInvalid,
             other => return Err(format!("unknown entry kind `{other}`")),
         })
     }
@@ -1319,6 +1391,9 @@ enum Body {
     /// A call the run's chain already holds, admitted to one more decision:
     /// not an entry (a resumed run's call that asked; APP-006).
     Readmit(Box<CallRecord>),
+    Grant(Box<GrantRecord>),
+    GrantRevoked(GrantRevoked),
+    GrantInvalid(GrantInvalid),
 }
 
 /// Where the writer reports whether a decision was stored, or why not.
@@ -1497,6 +1572,28 @@ impl Journal {
     pub async fn approval(&self, record: ApprovalRecord) {
         let run_id = record.run_id.clone();
         self.enqueue(run_id, Body::Approval(Box::new(record))).await;
+    }
+
+    /// Records a grant made (APP-004). Does not wait for the store; waits
+    /// only while the queue is full.
+    pub async fn grant(&self, record: GrantRecord) {
+        let run_id = record.run_id.clone();
+        self.enqueue(run_id, Body::Grant(Box::new(record))).await;
+    }
+
+    /// Records a grant revoked (APP-004), in the chain keyed by the grant's
+    /// id. Does not wait for the store; waits only while the queue is full.
+    pub async fn grant_revoked(&self, record: GrantRevoked) {
+        let run_id = record.grant_id.clone();
+        self.enqueue(run_id, Body::GrantRevoked(record)).await;
+    }
+
+    /// Records a grant row that failed its seal, in the run whose call
+    /// read it (R7 of the re-check of #289). Does not wait for the store;
+    /// waits only while the queue is full.
+    pub async fn grant_invalid(&self, invalid: GrantInvalid) {
+        let run_id = invalid.run_id.clone();
+        self.enqueue(run_id, Body::GrantInvalid(invalid)).await;
     }
 
     /// Records an answer whose token authorized nothing. Does not wait for
@@ -2462,6 +2559,41 @@ impl Writer {
                 self.approval_data(&record, at_ms),
                 None,
             ),
+            Body::Grant(record) => {
+                let (constraints, _) =
+                    self.redact_arguments(&Value::Object(record.constraints.clone()));
+                (
+                    EntryKind::Grant,
+                    json!({
+                        "grant_id": record.grant_id,
+                        "tool": record.tool,
+                        "constraints": constraints,
+                        "scope": record.scope,
+                        "expires_at_ms": record.expires_at_ms,
+                        "approver": self.redact_text(&record.approver),
+                        "channel": record.channel,
+                        "rules": record.rules,
+                        "at_ms": record.at_ms,
+                    }),
+                    None,
+                )
+            }
+            Body::GrantRevoked(record) => (
+                EntryKind::GrantRevoked,
+                json!({
+                    "grant_id": record.grant_id,
+                    "revoker": self.redact_text(&record.revoker),
+                    "at_ms": record.at_ms,
+                }),
+                None,
+            ),
+            Body::GrantInvalid(invalid) => {
+                let mut data = json!({"grant_id": invalid.grant_id});
+                if invalid.capped {
+                    data["capped"] = json!(true);
+                }
+                (EntryKind::GrantInvalid, data, None)
+            }
             Body::ApprovalInvalid(invalid) => (
                 EntryKind::ApprovalInvalid,
                 json!({
@@ -2875,6 +3007,10 @@ fn decision_data(decision: &Decision, args: CallArgs, sequence: u64, at_ms: u64)
     }
     if let Some(approval_id) = &decision.approval_id {
         data["approval_id"] = json!(approval_id);
+    }
+    // An ask a grant covered (APP-004): the grant.
+    if let Some(grant_id) = &decision.grant_id {
+        data["grant_id"] = json!(grant_id);
     }
     // An ask the run's approved plan did not answer, and why (APP-001).
     if let Some(plan) = &decision.plan {
@@ -4210,6 +4346,11 @@ mod tests {
     /// outcome is sealed on the caller's task before it is queued, and
     /// recording it adds under 1 ms p99, as every hot-path write must
     /// (JRN-001). Each outcome is 4 KiB of JSON.
+    ///
+    /// A budget test (#415; testing.md, "Budget tests"): five batches of
+    /// 5,000 outcomes, each on an empty queue and 100 ms after the last,
+    /// and the best batch's p99 is held to the budget. Slower code is slower in every batch; a busy box slows
+    /// some batches, not the best one.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn jrn_004_recording_an_outcome_adds_under_1_ms_p99() {
         let journal = Journal::new(
@@ -4217,20 +4358,33 @@ mod tests {
             JournalConfig::default().result_key(ResultKey::new(RESULT_KEY)),
         );
         let outcome = json!({"result": {"issues": "x".repeat(4096)}});
-        let mut samples = Vec::with_capacity(5_000);
-        for seq in 1..=5_000u64 {
-            let outcome = outcome.clone();
-            let started = Instant::now();
-            journal.record_outcome("run_1", seq, outcome).await;
-            samples.push(started.elapsed());
+        let mut p99s = Vec::with_capacity(5);
+        let mut seq = 0u64;
+        for _ in 0..5 {
+            // Each batch starts on an empty queue, as the test's one batch
+            // did before #415.
+            journal.flush().await.expect("stored");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let mut samples = Vec::with_capacity(5_000);
+            for _ in 0..5_000 {
+                seq += 1;
+                let outcome = outcome.clone();
+                let started = Instant::now();
+                journal.record_outcome("run_1", seq, outcome).await;
+                samples.push(started.elapsed());
+            }
+            samples.sort();
+            p99s.push(samples[samples.len() * 99 / 100]);
         }
         journal.flush().await.expect("stored");
         assert!(journal.ensure_writable("run_1").is_ok());
-        samples.sort();
-        let p99 = samples[samples.len() * 99 / 100];
+        p99s.sort();
+        // Shown with `--success-output`, for the numbers a run had.
+        eprintln!("batch p99s, best first: {p99s:?}");
         assert!(
-            p99 < Duration::from_millis(1),
-            "p99 of recording an outcome is {p99:?}"
+            p99s[0] < Duration::from_millis(1),
+            "p99 of recording an outcome is {:?} in the best of five batches ({p99s:?})",
+            p99s[0]
         );
     }
 

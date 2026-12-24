@@ -321,6 +321,11 @@ pub(crate) struct Project {
 }
 
 impl Project {
+    /// The project's directory: its config and its journal.
+    pub(crate) fn dir(&self) -> &std::path::Path {
+        self.dir.path()
+    }
+
     /// `servers` in `mode`, every listing limit and `result_kb` at its
     /// largest, a journal, and a rule allowing every tool.
     pub(crate) fn new(mode: &str, servers: &str) -> Project {
