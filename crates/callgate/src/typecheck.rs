@@ -1249,6 +1249,187 @@ mod tests {
         assert_eq!(checks.state(), State::Up);
     }
 
+    // --- A-7 of the delta read of #251 at `23a1ae57` ---------------------------------------
+
+    /// A checker that says `ready`, then writes a line to `starts` and
+    /// hangs on every script.
+    #[cfg(target_os = "linux")]
+    fn hanging_checker(dir: &std::path::Path, starts: &std::path::Path) -> PathBuf {
+        fake_checker(
+            dir,
+            "hang",
+            true,
+            &format!("echo started >> '{}'\nsleep 60", starts.display()),
+        )
+    }
+
+    /// The lines in `starts`: one per checker started.
+    #[cfg(target_os = "linux")]
+    fn lines_in(starts: &std::path::Path) -> usize {
+        std::fs::read_to_string(starts)
+            .unwrap_or_default()
+            .lines()
+            .count()
+    }
+
+    /// A check that ends by its budget counts as a failed start does
+    /// (A-7): a checker that says `ready` and then hangs on every script
+    /// backs off after three such checks, so the fourth script runs
+    /// unchecked (`unavailable`) at once instead of paying its budget.
+    /// After the window, one start is tried; it starts, and its check
+    /// hangs too, so the backoff doubles.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn exe_005_checks_that_end_by_their_budget_back_off_as_failed_starts_do() {
+        let dir = tempfile::tempdir().expect("dir");
+        let starts = dir.path().join("starts");
+        let checks = Arc::new(TypeChecks::with_limits(
+            hanging_checker(dir.path(), &starts),
+            1,
+            CHECK_WALL,
+            Duration::from_millis(800),
+        ));
+        let budget = Duration::from_millis(300);
+        for n in 1..=3 {
+            let (checked, _) = check_within(&checks, budget, Duration::from_secs(5)).await;
+            assert_eq!(checked, Checked::Unchecked(Cause::Timeout), "check {n}");
+        }
+        assert!(
+            matches!(checks.state(), State::BackingOff { failed: 3, .. }),
+            "{:?}",
+            checks.state()
+        );
+        let (checked, took) = check_within(&checks, budget, Duration::from_secs(5)).await;
+        assert_eq!(checked, Checked::Unchecked(Cause::Unavailable));
+        assert!(took < Duration::from_millis(150), "{took:?}");
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        let before = lines_in(&starts);
+        let (checked, _) = check_within(&checks, budget, Duration::from_secs(5)).await;
+        assert_eq!(checked, Checked::Unchecked(Cause::Timeout), "the one tried");
+        assert_eq!(
+            lines_in(&starts) - before,
+            1,
+            "one start once the window passed"
+        );
+        match checks.state() {
+            State::BackingOff { failed: 4, left } => {
+                assert!(left > Duration::from_millis(1000), "not doubled: {left:?}");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// After a backoff's window, one check is tried, and no other until it
+    /// ends (A-7; the module doc): of four scripts at once with four
+    /// checker slots, one starts a checker and three run unchecked
+    /// (`unavailable`) at once. The one tried fails, and the backoff
+    /// doubles once, not once per script.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn exe_005_after_a_backoff_one_check_is_tried_at_a_time() {
+        let dir = tempfile::tempdir().expect("dir");
+        let starts = dir.path().join("starts");
+        let checks = Arc::new(TypeChecks::with_limits(
+            hanging_checker(dir.path(), &starts),
+            4,
+            CHECK_WALL,
+            Duration::from_millis(400),
+        ));
+        let budget = Duration::from_millis(300);
+        for n in 1..=3 {
+            let (checked, _) = check_within(&checks, budget, Duration::from_secs(5)).await;
+            assert_eq!(checked, Checked::Unchecked(Cause::Timeout), "check {n}");
+        }
+        assert!(
+            matches!(checks.state(), State::BackingOff { failed: 3, .. }),
+            "{:?}",
+            checks.state()
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let before = lines_in(&starts);
+        let mut all = Vec::new();
+        for _ in 0..4 {
+            let checks = checks.clone();
+            all.push(tokio::spawn(async move {
+                checks.check(&a_request(), budget).await
+            }));
+        }
+        let mut answers = Vec::new();
+        for one in all {
+            answers.push(
+                tokio::time::timeout(Duration::from_secs(5), one)
+                    .await
+                    .expect("a script waited past its budget")
+                    .expect("task"),
+            );
+        }
+        let unavailable = answers
+            .iter()
+            .filter(|checked| **checked == Checked::Unchecked(Cause::Unavailable))
+            .count();
+        let timeout = answers
+            .iter()
+            .filter(|checked| **checked == Checked::Unchecked(Cause::Timeout))
+            .count();
+        assert_eq!((unavailable, timeout), (3, 1), "{answers:?}");
+        // At most one: a checker a replacement started during the window
+        // may be idle, and the one check tried takes it.
+        assert!(
+            lines_in(&starts) - before <= 1,
+            "one start at most, for the one check tried"
+        );
+        match checks.state() {
+            State::BackingOff { failed: 4, left } => assert!(
+                left > Duration::from_millis(400) && left <= Duration::from_millis(800),
+                "doubled once: {left:?}"
+            ),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// A check the checker answers ends the count of failures in a row
+    /// (A-7): two checks that end by their budget, one answered, then two
+    /// more that end by their budget leave the checks up. The checker
+    /// reads the request's first bytes, then answers it clean while the
+    /// file `answer` exists, and hangs.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn exe_005_a_check_that_answers_ends_the_count() {
+        let dir = tempfile::tempdir().expect("dir");
+        let flag = dir.path().join("answer");
+        let clean = r#"{"type":"checked","findings":[],"findings_total":0}"#;
+        let program = fake_checker(
+            dir.path(),
+            "answers",
+            true,
+            &format!(
+                "head -c 4 >/dev/null\nif [ -e '{flag}' ]; then printf '\\000\\000\\000\\{len:03o}{clean}'; fi\nsleep 60",
+                flag = flag.display(),
+                len = clean.len(),
+            ),
+        );
+        let checks = Arc::new(TypeChecks::with_limits(
+            program,
+            1,
+            CHECK_WALL,
+            Duration::from_secs(5),
+        ));
+        let budget = Duration::from_millis(400);
+        for n in 1..=2 {
+            let (checked, _) = check_within(&checks, budget, Duration::from_secs(5)).await;
+            assert_eq!(checked, Checked::Unchecked(Cause::Timeout), "check {n}");
+        }
+        std::fs::write(&flag, "").expect("flag");
+        let (checked, _) = check_within(&checks, budget, Duration::from_secs(5)).await;
+        assert_eq!(checked, Checked::Clean);
+        std::fs::remove_file(&flag).expect("flag");
+        for n in 4..=5 {
+            let (checked, _) = check_within(&checks, budget, Duration::from_secs(5)).await;
+            assert_eq!(checked, Checked::Unchecked(Cause::Timeout), "check {n}");
+        }
+        assert_eq!(checks.state(), State::Up);
+    }
+
     // --- C2 of the architect's review of #251 -------------------------------------------
 
     /// Text in a finding is escaped by the project's rule
