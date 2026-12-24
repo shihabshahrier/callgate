@@ -316,3 +316,21 @@ def test_ben_001_timing_the_report_shows_both_approval_waits_for_c3(
     assert efficiency["approval_wait_whole_ms"]["p90"] == 2500, efficiency
     shown = run_cli("report", directory)
     assert "approval_wait_ms 200" in shown.out and "approval_wait_whole_ms" in shown.out, shown.out
+
+
+@pytest.mark.parametrize("condition", ["C2", "C3"])
+def test_ben_001_timing_a_call_callgate_sent_after_the_runner_cut_it_is_no_disagreement(
+    condition: str,
+) -> None:
+    # Batch 1224c's reruns: the runner cut its call at 3000, while callgate
+    # was still starting the server, and callgate sent the call at 3200 and
+    # had its answer at 4200. It is the call the runner gave up on, so it
+    # is no disagreement, and none of it is inside the window.
+    documents = [_document([_call(1, 4200, 1000)])]
+    window = _w((1000, 3000))
+    own, waited = callgate_time(2000, condition, documents, window, window[0])
+    assert own == 2000, own
+    assert waited == (0 if condition == "C3" else None), waited
+    # A window the runner did not cut takes no such call.
+    with pytest.raises(ValueError, match="outside"):
+        callgate_time(2000, condition, documents, window)
