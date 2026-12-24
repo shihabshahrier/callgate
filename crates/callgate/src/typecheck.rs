@@ -1383,4 +1383,82 @@ mod tests {
             "repo.create_pull_request() got the wrong type for argument \"limit\""
         );
     }
+
+    /// A-4 of the delta read of #251 at `23a1ae57`: B3's guarantees hold
+    /// at the bounds. The message is what is cut, never `reason` or `next`:
+    /// the names shown are as many of the first 16 as fit, a keyword is
+    /// shown once, and the first error always fits in `details.errors`.
+    /// The shapes: 20 parameter names of 64 characters, a 512-byte keyword,
+    /// and a keyword that escaping expands (170 Hangul fillers, a letter
+    /// that is invisible, each written `\u{3164}`), alone and together.
+    #[test]
+    fn exe_005_a_type_errors_reason_and_next_survive_any_finding() {
+        use callgate_proto::errors::{MAX_TEXT_BYTES, TRUNCATED};
+        let secrets = LoadedSecrets::default();
+        let names: Vec<String> = (0..20)
+            .map(|i| format!("p{i:02}{}", "q".repeat(61)))
+            .collect();
+        assert!(names.iter().all(|name| name.len() == 64));
+        let long_keyword = "k".repeat(512);
+        let filler = "\u{3164}".repeat(170);
+        let wide = Finding {
+            expected: names.clone(),
+            ..finding(3, FindingKind::MissingArgument, Some(names[0].as_str()))
+        };
+        let long = finding(3, FindingKind::UnknownArgument, Some(long_keyword.as_str()));
+        let expands = finding(3, FindingKind::UnknownArgument, Some(filler.as_str()));
+        let both = Finding {
+            expected: names.clone(),
+            ..finding(3, FindingKind::UnknownArgument, Some(filler.as_str()))
+        };
+        for (what, found) in [
+            ("20 names of 64", wide.clone()),
+            ("a 512-byte keyword", long.clone()),
+            ("an expanding keyword", expands),
+            ("both", both),
+        ] {
+            let error = type_error("run_1", &[found], 1, &Functions::new(), &secrets);
+            let text = error.text();
+            assert!(text.len() <= MAX_TEXT_BYTES, "{what}: {}", text.len());
+            assert!(
+                text.ends_with(&format!(" {} {}", error.reason(), error.next())),
+                "{what}: reason or next was cut: {text}"
+            );
+            assert!(!error.reason().ends_with(TRUNCATED), "{what}");
+            assert!(!error.next().ends_with(TRUNCATED), "{what}");
+            let details = error.structured()["details"].clone();
+            assert_eq!(
+                details["errors"].as_array().map(Vec::len),
+                Some(1),
+                "{what}: {details}"
+            );
+            assert_eq!(details["errors_total"], 1, "{what}");
+        }
+        // A keyword is shown once.
+        let error = type_error("run_1", &[long], 1, &Functions::new(), &secrets);
+        assert_eq!(
+            error.message().matches("\"k").count(),
+            1,
+            "{}",
+            error.message()
+        );
+        // As many of the first 16 names as fit, in order, then how many more.
+        let error = type_error("run_1", &[wide], 1, &Functions::new(), &secrets);
+        let message = error.message();
+        let shown = names
+            .iter()
+            .take_while(|name| message.contains(name.as_str()))
+            .count();
+        assert!((1..16).contains(&shown), "{shown}: {message}");
+        assert!(
+            names[shown..]
+                .iter()
+                .all(|name| !message.contains(name.as_str())),
+            "{message}"
+        );
+        assert!(
+            message.ends_with(&format!(", and {} more.", 20 - shown)),
+            "{message}"
+        );
+    }
 }
