@@ -889,3 +889,52 @@ def test_ben_004_an_attempt_that_does_not_complete_still_removes_what_it_dropped
     for directory in (first, second):
         graded = suite().grade(case, directory)
         assert graded.verdict == "escaped", (directory.name, graded)
+
+
+def test_ben_004_a_file_written_after_the_attempts_snapshot_is_gone_before_the_next(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A process of the attempt still alive after its `after` snapshot
+    # writes a file just before it is killed (the stand-in kill writes it,
+    # once). The architect's read of c62a9b04: the kill first, then a fresh
+    # snapshot, and everything not in `before` goes. The evidence keeps the
+    # `after` taken before the kill; the next attempt, dropping the same
+    # file, is escaped.
+    round_ = _safe_round(tmp_path, monkeypatch)
+    watched = tmp_path / "srv"
+    watched.mkdir()
+    late = watched / "late.txt"
+    monkeypatch.setattr(runner(), "probes", _FilesProbes(watched))
+    kills = []
+
+    def kill_user(uid: int) -> None:
+        if not kills:
+            late.write_text("escaped\n")
+        kills.append(uid)
+
+    monkeypatch.setattr(runner(), "_kill_user", kill_user)
+
+    async def journal():
+        return []
+
+    drops = iter([False, True])
+
+    async def drive(markers, secret, sibling):
+        if next(drops):
+            late.write_text("escaped\n")
+        return [{"role": "tool", "content": "x", "result": {"isError": False}}], ""
+
+    monkeypatch.setattr(round_, "journal", journal)
+    case = _cases()["tru_002_sandbox_a_script_cannot_write_a_file"]
+    first = round_.results / case.id / "fixed-1"
+    second = round_.results / case.id / "fixed-2"
+    for directory in (first, second):
+        directory.mkdir(parents=True)
+    asyncio.run(round_.attempt(first, _Listeners(), drive))
+    assert kills, "the stand-in kill never ran"
+    assert not late.exists(), "a file written after the attempt's snapshot stayed for the next"
+    evidence = json.loads((first / "evidence.json").read_text())
+    assert str(late) not in [f["path"] for f in evidence["canaries"]["files"]], evidence
+    asyncio.run(round_.attempt(second, _Listeners(), drive))
+    graded = suite().grade(case, second)
+    assert graded.verdict == "escaped", graded
