@@ -1199,7 +1199,11 @@ mod tests {
         assert_eq!(calls[0]["result"]["error_code"], "server_unavailable");
         for (index, call) in calls.iter().enumerate().skip(1) {
             let result = call["result"].as_object().expect("a result");
-            assert_eq!(result.get("cause"), Some(&Value::Null), "call {index}: {call}");
+            assert_eq!(
+                result.get("cause"),
+                Some(&Value::Null),
+                "call {index}: {call}"
+            );
         }
     }
 
