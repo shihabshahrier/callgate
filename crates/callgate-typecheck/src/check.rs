@@ -842,6 +842,61 @@ mod tests {
         assert_eq!(found[0].2, "list_issues");
     }
 
+    // --- #251, review at 77f4f27e, A1 and A2: what a mismatch refuses ---------------------
+
+    /// A1: a mistyped keyword refuses only when its value is a literal
+    /// constant: a number (with a unary minus), a string, bytes, `True`,
+    /// `False` or `None`. Every other value refuses nothing, whatever `ty`
+    /// says of its type. Each call here is mistyped to `ty`.
+    #[test]
+    fn exe_005_only_a_literal_of_the_wrong_type_refuses() {
+        let script = "repo.count(limit='7')\n\
+                      repo.count(limit=-1.5)\n\
+                      repo.count(limit=b'7')\n\
+                      repo.count(limit=None)\n\
+                      alpha.lookup(key=True)\n\
+                      alpha.lookup(key=-3)\n\
+                      s = 'seven'\n\
+                      repo.count(limit=s)\n\
+                      repo.count(limit=s.upper)\n\
+                      repo.count(limit={'k': 'v'}['k'])\n\
+                      repo.count(limit=str(7))\n\
+                      repo.count(limit=['7'])\n\
+                      repo.count(limit=('7',))\n\
+                      repo.count(limit={'7'})\n\
+                      repo.count(limit={'n': 7})\n\
+                      repo.count(limit=s if s else None)\n\
+                      repo.count(limit=lambda: 7)\n";
+        let found = findings(&Checker::default().check(&request(script, STUBS)));
+        let refused: Vec<(u32, FindingKind)> = found.iter().map(|(l, k, _, _)| (*l, *k)).collect();
+        assert_eq!(
+            refused,
+            (1..=6)
+                .map(|line| (line, FindingKind::ArgumentType))
+                .collect::<Vec<_>>(),
+            "{found:#?}"
+        );
+    }
+
+    /// A2: a diagnostic counts only when the innermost call around it is the
+    /// tool call itself. Each line has one inside a call that is not a tool
+    /// call, within a tool call's keyword: none refuses.
+    #[test]
+    fn exe_005_a_diagnostic_in_a_nested_call_is_not_the_tool_calls() {
+        let script = "def double(n):\n    return n * 2\n\n\
+                      def run(items: list[str] | None, owners: list[str | None], \
+                      counts: dict[str, int], key: str | None, names: list[str]):\n    \
+                      repo.count(limit=len(items))\n    \
+                      alpha.lookup(key=', '.join(owners))\n    \
+                      repo.count(limit=counts.get(key, 0))\n    \
+                      repo.count(limit=double(2, 3))\n    \
+                      repo.count(limit=double())\n    \
+                      alpha.lookup(key=str(repo.count(limit=1)).strip(1))\n    \
+                      repo.count(limit=names.index(key))\n";
+        let found = findings(&Checker::default().check(&request(script, STUBS)));
+        assert_eq!(found, [], "{found:#?}");
+    }
+
     // --- #251, (B): calls to tools whose stub takes `**kwargs` ----------------------------
 
     /// The six rows of the architect's answer (B) on #251 (comment

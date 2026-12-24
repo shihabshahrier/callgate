@@ -97,5 +97,6 @@ mod time_source;
 mod tool_error_cuts;
 mod tools;
 mod typecheck;
+mod typecheck_valid;
 mod version;
 mod worker_paths;
