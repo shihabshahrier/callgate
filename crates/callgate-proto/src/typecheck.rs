@@ -494,6 +494,7 @@ mod tests {
             CheckerMessage::Checked {
                 findings: vec![finding(FindingKind::UnknownArgument)],
                 findings_total: 3,
+                left_out: Vec::new(),
             },
             CheckerMessage::Unchecked {
                 cause: Unchecked::Bounds,
@@ -541,6 +542,7 @@ mod tests {
             let message = CheckerMessage::Checked {
                 findings,
                 findings_total: total,
+                left_out: Vec::new(),
             };
             assert!(
                 matches!(roundtrip(&message), Err(ProtocolError::Malformed { .. })),
@@ -627,6 +629,7 @@ mod tests {
         CheckerMessage::Checked {
             findings,
             findings_total,
+            left_out: Vec::new(),
         }
     }
 
@@ -792,6 +795,7 @@ mod tests {
         let empty = CheckerMessage::Checked {
             findings: Vec::new(),
             findings_total: 3,
+            left_out: Vec::new(),
         };
         assert!(check_answer(&request(), &functions(), &empty).is_err());
     }

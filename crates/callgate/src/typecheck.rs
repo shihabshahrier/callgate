@@ -1610,6 +1610,7 @@ mod tests {
                 ..finding(1, FindingKind::PositionalArgument, None)
             }],
             findings_total: 1,
+            left_out: Vec::new(),
         }
         .encode()
         .expect("frame");

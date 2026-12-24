@@ -94,6 +94,7 @@ fuzz_target!(|data: &[u8]| {
             if let CheckerMessage::Checked {
                 findings,
                 findings_total,
+                ..
             } = &message
             {
                 assert!(!findings.is_empty() || *findings_total == 0);

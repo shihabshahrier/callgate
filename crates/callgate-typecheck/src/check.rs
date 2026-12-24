@@ -928,7 +928,8 @@ mod tests {
                 checker.check(&request(script, STUBS)),
                 CheckerMessage::Checked {
                     findings: Vec::new(),
-                    findings_total: 0
+                    findings_total: 0,
+                    left_out: Vec::new(),
                 },
                 "{script}"
             );
@@ -945,6 +946,7 @@ mod tests {
             CheckerMessage::Checked {
                 findings,
                 findings_total,
+                ..
             } => {
                 assert_eq!(findings.len(), MAX_FINDINGS);
                 assert_eq!(findings_total as usize, MAX_FINDINGS + 5);
@@ -1257,6 +1259,7 @@ mod tests {
             CheckerMessage::Checked {
                 findings,
                 findings_total,
+                ..
             } => {
                 assert_eq!(findings.len(), MAX_FINDINGS);
                 assert_eq!(findings_total as usize, MAX_FINDINGS * 3);
