@@ -57,6 +57,9 @@ pub(crate) const CHECKS_PER_PROCESS: u32 = 500;
 /// largest scripts needed 40 MB.
 pub(crate) const MEMORY_MARK_BYTES: u64 = 512 * 1024 * 1024;
 
+/// Starts in a row that fail before checks stop for a backoff.
+pub(crate) const FAILED_STARTS: u32 = 3;
+
 /// Unchecked scripts in one session before the log warns, once.
 const WARN_AFTER: u32 = 3;
 
@@ -83,6 +86,9 @@ pub(crate) enum Cause {
     Crash,
     /// The checker failed on it, for a reason of its own.
     Error,
+    /// Checkers failed to start [`FAILED_STARTS`] times in a row: none is
+    /// tried until the backoff passes.
+    Unavailable,
 }
 
 impl Cause {
@@ -92,6 +98,7 @@ impl Cause {
             Self::Timeout => "timeout",
             Self::Crash => "crash",
             Self::Error => "error",
+            Self::Unavailable => "unavailable",
         }
     }
 }
@@ -104,6 +111,16 @@ struct Process {
     /// Its working directory, removed when it goes.
     _scratch: ProgramDir,
     checks: u32,
+}
+
+/// The state of `serve`'s type check, as `doctor` and the log say it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum State {
+    /// Checkers start, or none was needed yet.
+    Up,
+    /// Checks stopped after [`FAILED_STARTS`] failed starts: `failed` in
+    /// a row so far, and no start is tried for `left` more.
+    BackingOff { failed: u32, left: Duration },
 }
 
 /// `serve`'s checkers.
@@ -126,6 +143,23 @@ impl TypeChecks {
     /// Checkers started from `program`, at most `size` checking at once.
     pub(crate) fn new(program: impl Into<PathBuf>, size: usize) -> Self {
         Self::with_wall(program, size, CHECK_WALL)
+    }
+
+    /// [`with_wall`](Self::with_wall), with `_first_backoff` after
+    /// [`FAILED_STARTS`] failed starts (C1 of the review of #251; its API
+    /// only so far).
+    pub(crate) fn with_limits(
+        program: impl Into<PathBuf>,
+        size: usize,
+        wall: Duration,
+        _first_backoff: Duration,
+    ) -> Self {
+        Self::with_wall(program, size, wall)
+    }
+
+    /// Where the type check stands now (C1; its API only so far).
+    pub(crate) fn state(&self) -> State {
+        State::Up
     }
 
     /// [`new`](Self::new), with `wall` for each check.
