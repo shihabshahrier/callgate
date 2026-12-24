@@ -25,7 +25,9 @@ pub const MAX_FINDINGS: usize = 200;
 pub const MAX_FINDINGS_COUNTED: u32 = 10_000;
 
 /// Longest name a finding holds (a tool, an argument, a type), in bytes: a
-/// stub's names are bounded well below this, and a script's are cut.
+/// stub's names are bounded well below this, and a longer name from a
+/// script comes as [`LONG_NAME`], never cut (C3 of the architect's review
+/// of #251).
 pub const MAX_NAME_BYTES: usize = 512;
 
 /// What a finding holds in place of a name over [`MAX_NAME_BYTES`] (C3 of

@@ -363,8 +363,10 @@ pub struct Detail {
     /// without its type check (EXE-005): `{"state": "unchecked", "cause"}`.
     pub type_check: Option<Value>,
     /// Its changes of state (APP-001, APP-006): each `run_state` record,
-    /// its time as RFC 3339. None for a run that never asked and had no
-    /// plan preview.
+    /// its time as RFC 3339. A script run's start with `analyzing`, its
+    /// plan and type check, with an approval channel or none (E2 of the
+    /// architect's review of #251); a one-call run that never asked has
+    /// none.
     pub states: Vec<Value>,
     /// The resubmissions that joined it while it waited (#341, criterion
     /// 7): each `{"at_ms", "conversation"}`, the conversation as the store
