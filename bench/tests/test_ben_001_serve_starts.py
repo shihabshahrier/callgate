@@ -47,7 +47,11 @@ def test_ben_001_each_serve_the_runner_starts_is_recorded_with_its_end(tmp_path:
     assert isinstance(serve["seen_ended_at"], float), serve
     assert serve["started_at"] <= serve["seen_ended_at"], serve
     # Its exit code or the signal that ended it, and what the client did to
-    # stop it, as observed: here only closed its input.
+    # stop it, as observed: here only closed its input, serve having
+    # `runner.SERVE_STOP_GRACE_S` to end once it does.
+    from callgate_bench import runner
+
+    assert runner.SERVE_STOP_GRACE_S >= 5.0
     assert (serve["exit_code"] is None) != (serve["signal"] is None), serve
     assert serve["stopped_by"] == "input_closed", serve
     assert serve["running"] is False, serve

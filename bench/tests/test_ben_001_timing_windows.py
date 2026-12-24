@@ -195,7 +195,7 @@ def test_ben_001_timing_only_c3_may_carry_a_whole_wait() -> None:
     validate_record(record)
     record["condition"] = "C2"
     record["efficiency"]["approval_wait_ms"] = None
-    with pytest.raises(ResultValidationError):
+    with pytest.raises(ResultValidationError, match="approval_wait_whole_ms"):
         validate_record(record)
 
 

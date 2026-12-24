@@ -114,6 +114,9 @@ def _round(directory: Path, fake: FakeProvider, judge_cap: float, name: str) -> 
         "conditions": ["C2"],
         "task_ids": [task.id for task in tasks],
         "run": RUN,
+        # Task by task, so the report counts what the stop cut (the
+        # tester's point on e31a6209).
+        "order": "task",
         "models": [
             {"provider": ANTHROPIC, "id": MODEL_IDS[ANTHROPIC], "base_url": fake.url(ANTHROPIC)}
         ],
@@ -268,7 +271,12 @@ def test_ben_001_a_judged_round_end_to_end(
     # The report reads the directory, regrade and all.
     reported = run_cli("report", out)
     assert reported.code == 0, reported.err
-    assert "livemcpbench" in reported.out, reported.out
+    # What the report says of the stop: A and B ran whole, C was cut in
+    # its attempt (`stopped_round`), and the budget cut D before it began.
+    assert (
+        "2 of 4 tasks complete; 1 cut by the budget before they started; 1 cut part-way"
+        " (0 attempts not run)"
+    ) in reported.out, reported.out
 
     # 4. The export cuts every harness_detail and keeps the judge fields.
     exported = tmp_path / "export"

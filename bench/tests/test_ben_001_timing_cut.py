@@ -29,11 +29,12 @@ from fakes import (
 
 TESTS = Path(__file__).resolve().parent
 TIMEOUT_S = 2.0
-# The tool outlasts the runner's timeout by less than the MCP client's
-# grace before it signals serve (2 s after closing its input), so serve
-# finishes the call and the run ends: its figure is measured (fix 1 of the
-# architect's read of 449a10ae).
-WAIT_S = 3.0
+# The tool outlasts the runner's timeout by a second, well within the time
+# the runner gives serve to end once its input closes
+# (`runner.SERVE_STOP_GRACE_S`), so serve finishes the call and the run
+# ends: its figure is measured (fix 1 of the read of 449a10ae, point 5 of
+# the delta read of 5a10fe8a).
+WAIT_S = TIMEOUT_S + 1.0
 
 
 def test_ben_001_timing_a_tool_call_the_runner_cut_is_no_disagreement(
@@ -41,6 +42,9 @@ def test_ben_001_timing_a_tool_call_the_runner_cut_is_no_disagreement(
 ) -> None:
     from callgate_bench import dogfood, runner
     from callgate_bench.dogfood import load_tasks
+
+    # Serve has at least three seconds after the tool's answer.
+    assert runner.SERVE_STOP_GRACE_S - (WAIT_S - TIMEOUT_S) >= 3.0
 
     servers = dogfood.servers()
     slow = [sys.executable, "-I", str(TESTS / "slow_server.py"), "--seconds", str(WAIT_S)]
