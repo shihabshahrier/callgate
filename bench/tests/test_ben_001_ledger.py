@@ -590,27 +590,28 @@ def test_ben_001_ledger_add_after_own_regrade_adds_nothing(
     results = judged_results(tmp_path, attempts=2)
     monkeypatch.setenv(KEY, CANARY_KEYS[ANTHROPIC])
     assert run_cli("ledger", "init").code == 0
+    from callgate_bench.config import load_config
+
     with FakeProvider(replay(*[Answer(FAILURE)] * 2)) as fake:
         path = of_round(results, regrade_round(tmp_path, fake))
+        # The records name the round the regrade runs under, as a run's do
+        # (the helper's records carry another test's round name), before it
+        # runs: what a run makes (the tester's nit on ff95f23c).
+        name = load_config(path).name
+        rows = [json.loads(line) for line in (results / "results.jsonl").read_text().splitlines()]
+        (results / "results.jsonl").write_text(
+            "".join(json.dumps({**row, "round": name}) + "\n" for row in rows)
+        )
+        judge = {"provider": ANTHROPIC, "id": MODEL_IDS[ANTHROPIC], "key": KEY}
+        (results / "manifest.json").write_text(
+            json.dumps({"round": name, "models": [judge], "judge": judge})
+        )
         # Totals beside the loopback round, so the regrade writes the ledger.
         (path.parent / "caps.toml").write_text(dump_toml({KEY: 100.0}))
         done = run_cli("regrade", "--results", results, path)
     assert done.code == 0, done.err
     lines = ledger_lines(home())
     assert len(lines) == 2 and all(line["cost_usd"] > 0 for line in lines), lines
-    # The records name the round the regrade ran under, as a run's do (the
-    # helper's records carry another test's round name).
-    from callgate_bench.config import load_config
-
-    name = load_config(path).name
-    rows = [json.loads(line) for line in (results / "results.jsonl").read_text().splitlines()]
-    (results / "results.jsonl").write_text(
-        "".join(json.dumps({**row, "round": name}) + "\n" for row in rows)
-    )
-    judge = {"provider": ANTHROPIC, "id": MODEL_IDS[ANTHROPIC], "key": KEY}
-    (results / "manifest.json").write_text(
-        json.dumps({"round": name, "models": [judge], "judge": judge})
-    )
 
     before = ledger_path(home()).read_bytes()
     again = run_bench("ledger", "add", "--from", results)
@@ -685,10 +686,13 @@ def test_ben_001_ledger_add_holds_a_stopped_runs_last_record_before_the_reruns_l
     _install(FIXTURES_481 / "rerun" / "spent.jsonl")
     stopped = results(FIXTURES_481 / "rerun" / "stopped")
     last = max((r for r in stopped if r["efficiency"]["cost_usd"]), key=lambda r: r["started_at"])
+    # The rerun's lines: from its first attempt's start on (the tester's nit
+    # on 47d5ce4c: read from the rerun's own records, not a literal).
+    rerun_start = min(r["started_at"] for r in results(FIXTURES_481 / "rerun" / "rerun"))
     later = [
         line
         for line in ledger_lines(home())
-        if line["time"] > last["started_at"] and line["time"][:19] > "2026-12-24T19:43:26"
+        if line["time"] > last["started_at"] and line["time"] >= rerun_start
     ]
     assert later, "the fixture has no line of the rerun after the stopped run"
     _refused_adding_nothing(FIXTURES_481 / "rerun" / "stopped", 2)
