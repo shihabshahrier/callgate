@@ -219,6 +219,28 @@ impl Setup {
     }
 }
 
+/// Every run of `setup`'s journal was type-checked: none has a
+/// `type_check` record, so a test that passes is not passing because the
+/// check was skipped (the delta read of #251: these pass with a dead
+/// checker too).
+fn no_script_went_unchecked(setup: &Setup) {
+    let list = setup.callgate(&["runs", "list", "--json", "--limit", "1000"]);
+    assert_eq!(list.code, Some(0), "runs list: {}", list.stderr);
+    let runs: Value = serde_json::from_str(&list.stdout).expect("runs list --json");
+    let runs = runs["runs"].as_array().expect("runs");
+    assert!(!runs.is_empty(), "no runs");
+    for run in runs {
+        let id = run["id"].as_str().expect("a run id");
+        let show = setup.callgate(&["runs", "show", id, "--json"]);
+        assert_eq!(show.code, Some(0), "runs show: {}", show.stderr);
+        let shown: Value = serde_json::from_str(&show.stdout).expect("runs show --json");
+        assert!(
+            shown["run"].get("type_check").is_none(),
+            "the check skipped a script: {shown:#}"
+        );
+    }
+}
+
 /// Each script's answer, in order, on one `serve`.
 async fn answers(setup: &Setup, scripts: &[&str]) -> Vec<callgate_testkit::model::Answer> {
     let (child, client) = setup.serve().await;
@@ -251,10 +273,16 @@ async fn typ_001_an_open_tool_with_properties_takes_its_names_and_any_other() {
     .await;
     assert!(!answers[0].failed(), "{}", text(&answers[0]));
     assert!(text(&answers[0]).contains("found"), "{}", text(&answers[0]));
-    for refused in &answers[1..] {
+    // Each refusal names its own finding (the delta read of #251).
+    for (refused, finding) in answers[1..].iter().zip([
+        "svc.search() takes keyword arguments only",
+        "svc.search() is missing its required argument \"q\"",
+    ]) {
         assert!(
-            refused.failed() && text(refused).starts_with("type_error:"),
-            "{}",
+            refused.failed()
+                && text(refused).starts_with("type_error:")
+                && text(refused).contains(finding),
+            "{finding}: {}",
             text(refused)
         );
     }
@@ -281,6 +309,7 @@ async fn typ_001_a_property_named_kwargs_leaves_the_others_to_kwargs_2() {
     for answer in &answers {
         assert!(!answer.failed(), "{}", text(answer));
     }
+    no_script_went_unchecked(&setup);
     assert_eq!(
         setup.calls_to("tag"),
         [
@@ -301,6 +330,7 @@ async fn typ_001_a_key_that_is_no_identifier_reaches_an_open_tool() {
     )
     .await;
     assert!(!answers[0].failed(), "{}", text(&answers[0]));
+    no_script_went_unchecked(&setup);
     assert_eq!(
         setup.calls_to("refund"),
         [json!({"pull-request": 1, "order": "o-1"})]
@@ -323,7 +353,9 @@ async fn typ_001_a_required_name_without_properties_is_a_parameter_and_the_rest_
     .await;
     assert!(!answers[0].failed(), "{}", text(&answers[0]));
     assert!(
-        answers[1].failed() && text(&answers[1]).starts_with("type_error:"),
+        answers[1].failed()
+            && text(&answers[1]).starts_with("type_error:")
+            && text(&answers[1]).contains("svc.lookup() is missing its required argument \"id\""),
         "{}",
         text(&answers[1])
     );
