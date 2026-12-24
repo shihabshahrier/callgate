@@ -1227,7 +1227,7 @@ mod tests {
 
     /// Starts that fail three times in a row stop the checks for a
     /// backoff: the fourth script tries no start, runs unchecked
-    /// (`unavailable`) at once, and `state()` says so. Once the backoff
+    /// (`unavailable`, `Checked::Paused`) at once, and `state()` says so. Once the backoff
     /// passes, one start is tried again; it fails, and the backoff doubles.
     #[cfg(target_os = "linux")]
     #[tokio::test]
@@ -1264,7 +1264,7 @@ mod tests {
             checks.state()
         );
         let (checked, took) = check_within(&checks, budget, Duration::from_secs(10)).await;
-        assert_eq!(checked, Checked::Unchecked(Cause::Unavailable));
+        assert!(matches!(checked, Checked::Paused(_)), "{checked:?}");
         assert!(took < Duration::from_millis(200), "{took:?}");
         assert_eq!(counted(), 3, "a start was tried during the backoff");
         tokio::time::sleep(Duration::from_millis(900)).await;
@@ -1272,7 +1272,7 @@ mod tests {
         assert_eq!(checked, Checked::Unchecked(Cause::Crash));
         assert_eq!(counted(), 4, "one start once the backoff passed");
         let (checked, _) = check_within(&checks, budget, Duration::from_secs(10)).await;
-        assert_eq!(checked, Checked::Unchecked(Cause::Unavailable));
+        assert!(matches!(checked, Checked::Paused(_)), "{checked:?}");
         match checks.state() {
             State::BackingOff { failed: 4, left } => {
                 assert!(left > Duration::from_millis(1000), "not doubled: {left:?}");
