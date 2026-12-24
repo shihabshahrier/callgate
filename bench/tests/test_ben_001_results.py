@@ -209,6 +209,8 @@ def test_ben_001_validate_record_accepts_direct_condition_record() -> None:
     record["journal"] = None
     record["routing"] = None
     record["server_calls"] = None
+    # No callgate in C1, so no callgate time (fix 2 of the review of #473).
+    record["efficiency"]["callgate_ms"] = None
     validate_record(record)
 
 
