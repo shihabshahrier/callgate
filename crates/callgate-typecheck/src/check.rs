@@ -23,13 +23,13 @@
 //!   type is what `ty` infers, which a script that runs can contradict, so it
 //!   is left to the host's schema check when the call is made.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use callgate_proto::prescan::{Bounds, prescan};
 use callgate_proto::python::{HOST_MODULE, READ_OUTPUT_LIMIT, StubSection, stub_sections};
 use callgate_proto::typecheck::{
     CheckRequest, CheckerMessage, Finding, FindingKind, LONG_NAME, MAX_CANDIDATES, MAX_EXPECTED,
-    MAX_FINDINGS, MAX_NAME_BYTES, Unchecked,
+    MAX_FINDINGS, MAX_FINDINGS_COUNTED, MAX_NAME_BYTES, Unchecked,
 };
 use monty_type_checking::{SourceFile, TypeCheckContext, TypeChecker};
 use monty_types::{ModuleStub, TypeCheckingConfig, TypeCheckingFormat};
@@ -133,23 +133,47 @@ impl Checker {
 struct Found {
     /// By line, rank and column, then in the order found.
     kept: BTreeMap<(u32, u8, u32, usize), Finding>,
-    /// What tells each finding apart, for the count: a finding ty reports
-    /// twice counts once.
-    seen: BTreeSet<(u32, u32, FindingKind, String, Option<String>)>,
+    /// A hash of what tells each finding apart, for the count: a finding
+    /// ty reports twice counts once. At most [`MAX_FINDINGS_COUNTED`], so
+    /// the count's memory is bounded too (D-4 of the delta read of #251).
+    seen: HashSet<u64>,
+    /// A distinct finding came past [`MAX_FINDINGS_COUNTED`]: the total is
+    /// "at least".
+    more: bool,
     order: usize,
+}
+
+/// What tells `finding` apart, hashed with fixed keys: its line, column,
+/// kind, tool and argument.
+fn identity_of(finding: &Finding) -> u64 {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut hasher = std::hash::DefaultHasher::new();
+    (
+        finding.line,
+        finding.column,
+        finding.kind,
+        &finding.tool,
+        &finding.argument,
+    )
+        .hash(&mut hasher);
+    hasher.finish()
 }
 
 impl Found {
     fn add(&mut self, finding: Finding) {
-        let identity = (
-            finding.line,
-            finding.column,
-            finding.kind,
-            finding.tool.clone(),
-            finding.argument.clone(),
-        );
-        if !self.seen.insert(identity) {
+        let identity = identity_of(&finding);
+        if self.seen.contains(&identity) {
             return;
+        }
+        if self.seen.len() < MAX_FINDINGS_COUNTED as usize {
+            self.seen.insert(identity);
+        } else {
+            // Past the bound it is counted as "more", and kept only if no
+            // finding kept is the same one.
+            self.more = true;
+            if self.kept.values().any(|kept| identity_of(kept) == identity) {
+                return;
+            }
         }
         let key = (finding.line, rank(finding.kind), finding.column, self.order);
         self.order += 1;
@@ -168,7 +192,9 @@ impl Found {
     /// checker left out (D-3 of the delta read of #251).
     fn answer(self, left_out: Vec<String>) -> CheckerMessage {
         CheckerMessage::Checked {
-            findings_total: u32::try_from(self.seen.len()).unwrap_or(u32::MAX),
+            findings_total: u32::try_from(self.seen.len())
+                .unwrap_or(u32::MAX)
+                .saturating_add(u32::from(self.more)),
             findings: self.kept.into_values().collect(),
             left_out,
         }

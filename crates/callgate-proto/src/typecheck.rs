@@ -133,6 +133,11 @@ impl CheckerMessage {
         if usize::try_from(*findings_total).unwrap_or(usize::MAX) < findings.len() {
             return bad("`findings_total` is less than the findings sent");
         }
+        // One more than the bound says "at least" (D-4 of the delta read
+        // of #251).
+        if *findings_total > MAX_FINDINGS_COUNTED.saturating_add(1) {
+            return bad("`findings_total` past the count's bound");
+        }
         for finding in findings {
             finding.check().map_err(|reason| ProtocolError::Malformed {
                 reason: reason.to_owned(),

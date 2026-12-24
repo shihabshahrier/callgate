@@ -813,6 +813,11 @@ pub(crate) fn type_error(
         "errors": [],
         "errors_total": total,
     });
+    // Past the checker's count bound the total is "at least" (D-4 of the
+    // delta read of #251).
+    if total > callgate_proto::typecheck::MAX_FINDINGS_COUNTED {
+        details["errors_total_at_least"] = json!(true);
+    }
     // As many errors as fit in the details' bound, in order.
     let mut errors = Vec::new();
     for (line, column, text) in &messages {
