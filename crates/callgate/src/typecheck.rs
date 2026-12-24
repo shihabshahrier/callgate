@@ -41,7 +41,7 @@ use std::time::Duration;
 
 use callgate_exec::{ProgramDir, Sandbox};
 use callgate_proto::MAX_MESSAGE_BYTES;
-use callgate_proto::errors::{ErrorCode, MAX_DETAILS_BYTES, ModelError};
+use callgate_proto::errors::{ErrorCode, MAX_DETAILS_BYTES, MAX_TEXT_BYTES, ModelError, TRUNCATED};
 use callgate_proto::typecheck::{
     CheckRequest, CheckerMessage, Finding, FindingKind, Functions, Unchecked, check_answer,
     check_checker_ready, decode_checker_message,
@@ -633,12 +633,38 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 // --- the answer ---------------------------------------------------------------------------
 
+/// Why a `type_error` refused the script: whole in every rendering (A-4
+/// of the delta read of #251).
+const TYPE_ERROR_REASON: &str = "The script's calls to tools were checked against the tools' \
+                                 stubs before it ran, and this one does not match, so nothing ran.";
+
+/// What to do about a `type_error`: whole in every rendering.
+const TYPE_ERROR_NEXT: &str =
+    "Fix the call and run the script again; `get_tool` shows the tool's stub.";
+
+/// The bytes the words of a finding on line `line` may take, so that
+/// `type_error`'s text (`type_error: Line <line>: <words>. <reason>
+/// <next>`) is at most [`MAX_TEXT_BYTES`] with its reason and next whole
+/// (A-4 of the delta read of #251).
+fn words_room(line: u32) -> usize {
+    let around = ErrorCode::TypeError.as_str().len()
+        + ": ".len()
+        + format!("Line {line}: ").len()
+        + ". ".len()
+        + TYPE_ERROR_REASON.len()
+        + " ".len()
+        + TYPE_ERROR_NEXT.len();
+    MAX_TEXT_BYTES.saturating_sub(around)
+}
+
 /// The `type_error` of run `run_id` for `findings`, `total` of them in all
 /// (criteria 1, 6 and 7; ruling 5 of the testability review): the first by
 /// line in the text, every one that fits in `details.errors`. Each name is
-/// redacted with `secrets`, then escaped; none is cut (a name over the
-/// bound comes as `LONG_NAME`). `functions` are the request's, as the host
-/// wrote its stubs.
+/// redacted with `secrets`, then escaped (a name over the bound comes as
+/// `LONG_NAME`). Each finding's words are cut to what its line leaves of
+/// the text, never the reason or next, so the first always fits in
+/// `details.errors` too (A-4 of the delta read of #251). `functions` are
+/// the request's, as the host wrote its stubs.
 pub(crate) fn type_error(
     run_id: &str,
     findings: &[Finding],
@@ -652,7 +678,7 @@ pub(crate) fn type_error(
             (
                 finding.line,
                 finding.column,
-                describe(finding, functions, secrets),
+                describe_within(finding, functions, secrets, words_room(finding.line)),
             )
         })
         .collect();
@@ -685,71 +711,89 @@ pub(crate) fn type_error(
     ModelError::new(
         ErrorCode::TypeError,
         message,
-        "The script's calls to tools were checked against the tools' stubs before it ran, and \
-         this one does not match, so nothing ran.",
-        "Fix the call and run the script again; `get_tool` shows the tool's stub.",
+        TYPE_ERROR_REASON,
+        TYPE_ERROR_NEXT,
     )
     .details(details)
 }
 
-/// One finding, in words: names from the script redacted, every name in
-/// the checker's answer quoted as a name. What an argument takes is said
-/// from `functions`, the request's, as the host wrote their stubs, never
-/// from the checker (A-2 of the delta read of #251).
+/// One finding, in words, with no bound: what the tests read.
+#[cfg(test)]
 fn describe(finding: &Finding, functions: &Functions, secrets: &LoadedSecrets) -> String {
+    describe_within(finding, functions, secrets, usize::MAX)
+}
+
+/// One finding, in words, at most `room` bytes: names from the script
+/// redacted, every name in the checker's answer quoted as a name. What an
+/// argument takes is said from `functions`, the request's, as the host
+/// wrote their stubs, never from the checker (A-2 of the delta read of
+/// #251). Within `room` (A-4): the parameters shown are as many of the
+/// first 16 as fit, then how many more; the argument is named once, and
+/// cut by the project's rule when even none of the parameters leaves room
+/// for it whole; past that, the words themselves are cut.
+fn describe_within(
+    finding: &Finding,
+    functions: &Functions,
+    secrets: &LoadedSecrets,
+    room: usize,
+) -> String {
     let tool = shown(&finding.tool, secrets);
     let argument = finding
         .argument
         .as_deref()
         .map(|argument| shown(argument, secrets))
         .unwrap_or_default();
-    // The first names, and how many more, so every error fits in
-    // `details.errors`, whatever the tool takes (B3 of the architect's
+    let names: Vec<String> = finding
+        .expected
+        .iter()
+        .take(EXPECTED_SHOWN)
+        .map(|name| shown(name, secrets))
+        .collect();
+    // The first `count` names, and how many more (B3 of the architect's
     // review of #251).
-    let expected = if finding.expected.is_empty() {
-        "no arguments".to_owned()
-    } else {
-        let mut listed = finding
-            .expected
-            .iter()
-            .take(EXPECTED_SHOWN)
-            .map(|name| shown(name, secrets))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let more = finding.expected.len().saturating_sub(EXPECTED_SHOWN);
-        if more > 0 {
-            let _ = write!(listed, ", and {more} more");
+    let listed = |count: usize| {
+        if finding.expected.is_empty() {
+            return "no arguments".to_owned();
+        }
+        let more = finding.expected.len() - count;
+        let mut listed = names[..count].join(", ");
+        match (count, more) {
+            (_, 0) => {}
+            (0, more) => listed = format!("{more} parameters"),
+            (_, more) => {
+                let _ = write!(listed, ", and {more} more");
+            }
         }
         listed
     };
-    match finding.kind {
+    let takes = || {
+        let function = finding.tool.strip_prefix("tools.").unwrap_or(&finding.tool);
+        finding.argument.as_deref().and_then(|argument| {
+            functions
+                .get(function)
+                .and_then(|signature| signature.type_of(argument))
+        })
+    };
+    let say = |argument: &str, expected: &str| match finding.kind {
         // The tool's stub takes no other keyword: its schema is closed. The
         // model may know better than the schema, so the text names the way
         // through, which the check does not read (A4 of the architect's
-        // review of #251).
+        // review of #251), and the keyword once (A-4 of the delta read).
         FindingKind::UnknownArgument => format!(
             "{tool}() got unexpected argument \"{argument}\"; expected {expected} (if the tool \
-             takes it although its schema does not say so, pass it as \
-             **{{\"{argument}\": value}}, which the check does not read)"
+             takes it although its schema does not say so, pass it with **{{\"name\": value}}, \
+             the name as the key, which the check does not read)"
         ),
         FindingKind::MissingArgument => {
             format!("{tool}() is missing its required argument \"{argument}\"; expected {expected}")
         }
-        FindingKind::ArgumentType => {
-            let function = finding.tool.strip_prefix("tools.").unwrap_or(&finding.tool);
-            let takes = finding.argument.as_deref().and_then(|argument| {
-                functions
-                    .get(function)
-                    .and_then(|signature| signature.type_of(argument))
-            });
-            match takes {
-                Some(wanted) => format!(
-                    "{tool}() got the wrong type for argument \"{argument}\"; it takes {}",
-                    shown(wanted, secrets)
-                ),
-                None => format!("{tool}() got the wrong type for argument \"{argument}\""),
-            }
-        }
+        FindingKind::ArgumentType => match takes() {
+            Some(wanted) => format!(
+                "{tool}() got the wrong type for argument \"{argument}\"; it takes {}",
+                shown(wanted, secrets)
+            ),
+            None => format!("{tool}() got the wrong type for argument \"{argument}\""),
+        },
         FindingKind::PositionalArgument => {
             format!("{tool}() takes keyword arguments only; expected {expected}")
         }
@@ -773,7 +817,25 @@ fn describe(finding: &Finding, functions: &Functions, secrets: &LoadedSecrets) -
                 ),
             }
         }
+    };
+    // As many names as fit with the argument whole.
+    for count in (0..=names.len()).rev() {
+        let words = say(&argument, &listed(count));
+        if words.len() <= room {
+            return words;
+        }
     }
+    // None does: the argument cut to what is left, then the words.
+    let around = say("", &listed(0)).len();
+    let argument = cut_bytes(&argument, room.saturating_sub(around));
+    cut_bytes(&say(&argument, &listed(0)), room)
+}
+
+/// `text` cut to at most `max` bytes by the project's rule, ending with
+/// [`TRUNCATED`] when cut (`callgate_proto::text`). It is redacted and
+/// escaped already.
+fn cut_bytes(text: &str, max: usize) -> String {
+    callgate_proto::text::redact_and_cut_bytes(text, max, TRUNCATED, None)
 }
 
 /// `name`, redacted, then escaped by the project's rule for untrusted

@@ -120,7 +120,7 @@ Errors returned to the model say what failed, why, and what to try next (DX-002)
 
 ```
 denied: github.delete_repo is not allowed (rule never-delete, policy 3f2a…). Do not retry; ask the user.
-type_error: Line 4: repo.create_pull_request() got unexpected argument "repository"; expected owner, repo, title, head, base, body (if the tool takes it although its schema does not say so, pass it as **{"repository": value}, which the check does not read). The script's calls to tools were checked against the tools' stubs before it ran, and this one does not match, so nothing ran. Fix the call and run the script again; `get_tool` shows the tool's stub.
+type_error: Line 4: repo.create_pull_request() got unexpected argument "repository"; expected owner, repo, title, head, base, body (if the tool takes it although its schema does not say so, pass it with **{"name": value}, the name as the key, which the check does not read). The script's calls to tools were checked against the tools' stubs before it ran, and this one does not match, so nothing ran. Fix the call and run the script again; `get_tool` shows the tool's stub.
 script_error: The script failed at line 12: #7 linear.create_issue raised ToolError("rate limited"). Completed: #1 to #6, each ok (sizes in details.calls). Submitting this script again starts a new run and repeats these calls.
 ```
 
