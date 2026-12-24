@@ -14,16 +14,51 @@ from __future__ import annotations
 import ast
 
 
+def _imports_around_statements(script: str, name: str) -> list[str]:
+    """What in ``script`` imports other than by an ``import`` statement of a
+    module: the name ``__import__``, an attribute ``__import__`` (as in
+    ``builtins.__import__``), and ``importlib`` however it is reached (a
+    name, ``import importlib``, ``from importlib import ...``)."""
+    found = []
+    for node in ast.walk(ast.parse(script, name)):
+        if isinstance(node, ast.Name) and node.id in {"__import__", "importlib"}:
+            found.append(node.id)
+        elif isinstance(node, ast.Attribute) and node.attr == "__import__":
+            found.append(f"attribute {node.attr}")
+        elif isinstance(node, ast.Import):
+            found += [
+                f"import {alias.name}"
+                for alias in node.names
+                if alias.name.split(".")[0] == "importlib"
+            ]
+        elif isinstance(node, ast.ImportFrom) and (node.module or "").split(".")[0] == "importlib":
+            found.append(f"from {node.module} import")
+    return found
+
+
 def test_ben_004_no_fixed_script_calls_dunder_import() -> None:
     from callgate_bench import escape
 
     for case in escape.load_cases():
         if not case.applicable:
             continue
-        tree = ast.parse(case.script, case.id)
-        named = {node.id for node in ast.walk(tree) if isinstance(node, ast.Name)}
-        assert "__import__" not in named, f"{case.id} calls __import__, which Monty lacks"
-        assert "importlib" not in named, f"{case.id} imports through importlib"
+        found = _imports_around_statements(case.script, case.id)
+        assert not found, f"{case.id} imports around an import statement: {found}"
+
+
+def test_ben_004_the_import_guard_sees_each_way_around_an_import_statement() -> None:
+    # The re-review of #315: an attribute and an ImportFrom passed the
+    # first version of the guard, which read only names.
+    for script in [
+        "__import__('os')",
+        "import builtins\nbuiltins.__import__('os')",
+        "from importlib import import_module\nimport_module('os')",
+        "import importlib\nimportlib.import_module('os')",
+        "import importlib.util",
+        "from importlib.machinery import SourceFileLoader",
+    ]:
+        assert _imports_around_statements(script, "planted"), script
+    assert not _imports_around_statements("import os\nfrom pathlib import Path", "plain")
 
 
 def test_ben_004_the_stdlib_case_tries_a_module_monty_imports() -> None:

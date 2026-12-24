@@ -412,73 +412,26 @@ pub fn check(root: &Path) -> ExitCode {
             && find_artifact(&wheels, ".tar.gz")
                 .is_some_and(|sdist| artifact_holds_license_files(root, Artifact::Sdist, &sdist)),
     );
-    let npm_root = npm_pack_files(&root.join(NPM_ROOT));
-    step("npm pack --dry-run (callgate)", npm_root.is_some());
-    step(
-        &format!("the npm package callgate holds {held}"),
-        npm_root.as_deref().is_some_and(|names| {
-            listing_holds_license_files(root, Artifact::Npm, "callgate", names)
-        }),
-    );
-    match host_platform() {
-        Some(platform) => {
-            let built = run(Command::new("cargo").current_dir(root).args([
-                "build",
-                "--release",
-                "--locked",
-                "-p",
-                "callgate-cli",
-                "-p",
-                "callgate-schema",
-            ]));
-            let binary = root.join("target/release").join(platform.exe);
-            // Test hooks (`CALLGATE_TEST_KEYCHAIN` and the like, #32) exist only
-            // in builds with the `test-hooks` feature, which a release never has.
-            let mut clean = built;
-            for name in [
-                platform.exe,
-                platform.worker,
-                platform.schema_worker,
-                platform.typecheck,
-            ] {
-                let path = root.join("target/release").join(name);
-                match fs::read(&path).map(|bytes| has_test_hooks(&bytes)) {
-                    Ok(true) => {
-                        eprintln!(
-                            "  {} contains `CALLGATE_TEST_`: a test hook is compiled in",
-                            path.display()
-                        );
-                        clean = false;
-                    }
-                    Err(error) => {
-                        eprintln!("  cannot read {}: {error}", path.display());
-                        clean = false;
-                    }
-                    Ok(false) => {}
-                }
-            }
-            step(
-                "release binaries have no test hooks (no `CALLGATE_TEST_` string)",
-                clean,
-            );
-            let out = scratch.join("npm").join(platform.name);
-            let written = built
-                && write_platform_package(root, platform, &binary, &out)
-                    .inspect_err(|error| eprintln!("  cannot write {}: {error}", out.display()))
-                    .is_ok();
-            let packed = if written { npm_pack_files(&out) } else { None };
-            step(
-                &format!("npm pack --dry-run ({})", platform.package()),
-                packed.is_some(),
-            );
-            step(
-                &format!("the npm package {} holds {held}", platform.package()),
-                packed.as_deref().is_some_and(|names| {
-                    listing_holds_license_files(root, Artifact::Npm, &platform.package(), names)
-                }),
-            );
-        }
-        None => println!("skip npm platform package: this machine is not one of the 0.0.1 targets"),
+    let build = || {
+        run(Command::new("cargo").current_dir(root).args([
+            "build",
+            "--release",
+            "--locked",
+            "-p",
+            "callgate-cli",
+            "-p",
+            "callgate-schema",
+        ]))
+    };
+    for (name, ok) in npm_steps(
+        root,
+        &held,
+        &scratch,
+        host_platform(),
+        build,
+        npm_pack_files,
+    ) {
+        step(&name, ok);
     }
 
     if failed.is_empty() {
@@ -821,6 +774,87 @@ fn notice_license_texts(notice: &str) -> Vec<String> {
         }
     }
     texts
+}
+
+/// The npm part of `cargo xtask package --check` (answer 2 on #315):
+/// `npm pack --dry-run` of the root package, then, on one of the 0.0.1
+/// targets, of `platform`'s package written from a release build, each
+/// followed by the check that its listing holds `held`. `build` makes the
+/// release binaries and `pack` lists a package's directory; `check` passes
+/// `cargo build --release` and [`npm_pack_files`]. Each step's name and
+/// whether it passed, in order.
+fn npm_steps(
+    root: &Path,
+    held: &str,
+    scratch: &Path,
+    platform: Option<&NpmPlatform>,
+    build: impl FnOnce() -> bool,
+    pack: impl Fn(&Path) -> Option<String>,
+) -> Vec<(String, bool)> {
+    let mut steps = Vec::new();
+    let npm_root = pack(&root.join(NPM_ROOT));
+    steps.push((
+        "npm pack --dry-run (callgate)".to_owned(),
+        npm_root.is_some(),
+    ));
+    steps.push((
+        format!("the npm package callgate holds {held}"),
+        npm_root.as_deref().is_some_and(|names| {
+            listing_holds_license_files(root, Artifact::Npm, "callgate", names)
+        }),
+    ));
+    let Some(platform) = platform else {
+        println!("skip npm platform package: this machine is not one of the 0.0.1 targets");
+        return steps;
+    };
+    let built = build();
+    let binary = root.join("target/release").join(platform.exe);
+    // Test hooks (`CALLGATE_TEST_KEYCHAIN` and the like, #32) exist only
+    // in builds with the `test-hooks` feature, which a release never has.
+    let mut clean = built;
+    for name in [
+        platform.exe,
+        platform.worker,
+        platform.schema_worker,
+        platform.typecheck,
+    ] {
+        let path = root.join("target/release").join(name);
+        match fs::read(&path).map(|bytes| has_test_hooks(&bytes)) {
+            Ok(true) => {
+                eprintln!(
+                    "  {} contains `CALLGATE_TEST_`: a test hook is compiled in",
+                    path.display()
+                );
+                clean = false;
+            }
+            Err(error) => {
+                eprintln!("  cannot read {}: {error}", path.display());
+                clean = false;
+            }
+            Ok(false) => {}
+        }
+    }
+    steps.push((
+        "release binaries have no test hooks (no `CALLGATE_TEST_` string)".to_owned(),
+        clean,
+    ));
+    let out = scratch.join("npm").join(platform.name);
+    let written = built
+        && write_platform_package(root, platform, &binary, &out)
+            .inspect_err(|error| eprintln!("  cannot write {}: {error}", out.display()))
+            .is_ok();
+    let packed = if written { pack(&out) } else { None };
+    steps.push((
+        format!("npm pack --dry-run ({})", platform.package()),
+        packed.is_some(),
+    ));
+    steps.push((
+        format!("the npm package {} holds {held}", platform.package()),
+        packed.as_deref().is_some_and(|names| {
+            listing_holds_license_files(root, Artifact::Npm, &platform.package(), names)
+        }),
+    ));
+    steps
 }
 
 /// The files an npm package holds, one path per line, from what
@@ -1810,6 +1844,95 @@ mod tests {
             fs::read_to_string(licensed.join("LICENSE")).expect("LICENSE"),
             "Apache License\n"
         );
+    }
+
+    /// The re-review of #315: `cargo xtask package --check` runs `npm pack
+    /// --dry-run` for the root package and for the platform package it
+    /// writes from the release build, and checks each listing for the
+    /// license files. A pack that fails fails its step and the check after
+    /// it.
+    #[test]
+    fn exe_005_package_check_packs_the_root_and_the_platform_npm_package() {
+        use std::cell::RefCell;
+
+        let root = tempfile::tempdir().expect("a temporary root");
+        let at = |path: &str| root.path().join(path);
+        fs::write(at("NOTICE"), "callgate\n").expect("NOTICE");
+        fs::create_dir_all(at(NPM_ROOT)).expect("the root package");
+        let release = at("target/release");
+        fs::create_dir_all(&release).expect("target/release");
+        let platform = &NPM_PLATFORMS[0];
+        let scratch = tempfile::tempdir().expect("a scratch directory");
+        let packed = RefCell::new(Vec::new());
+        let build = || {
+            for name in [
+                platform.exe,
+                platform.worker,
+                platform.schema_worker,
+                platform.typecheck,
+            ] {
+                fs::write(release.join(name), name).expect("a binary");
+            }
+            true
+        };
+        let pack = |dir: &Path| {
+            packed.borrow_mut().push(dir.to_path_buf());
+            Some("NOTICE\npackage.json\n".to_owned())
+        };
+        let steps = npm_steps(
+            root.path(),
+            "NOTICE",
+            scratch.path(),
+            Some(platform),
+            build,
+            pack,
+        );
+        let out = scratch.path().join("npm").join(platform.name);
+        assert_eq!(packed.take(), [at(NPM_ROOT), out.clone()]);
+        let names: Vec<&str> = steps.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "npm pack --dry-run (callgate)",
+                "the npm package callgate holds NOTICE",
+                "release binaries have no test hooks (no `CALLGATE_TEST_` string)",
+                &format!("npm pack --dry-run ({})", platform.package()),
+                &format!("the npm package {} holds NOTICE", platform.package()),
+            ]
+        );
+        assert!(steps.iter().all(|(_, ok)| *ok), "{steps:?}");
+        assert!(
+            out.join("NOTICE").is_file(),
+            "the platform package was written"
+        );
+
+        let _ = fs::remove_dir_all(&out);
+        let failed = npm_steps(
+            root.path(),
+            "NOTICE",
+            scratch.path(),
+            Some(platform),
+            || true,
+            |_: &Path| None,
+        );
+        let passed: Vec<bool> = failed.iter().map(|(_, ok)| *ok).collect();
+        assert_eq!(passed, [false, false, true, false, false], "{failed:?}");
+
+        // Off the 0.0.1 targets only the root package is packed.
+        let packed = RefCell::new(Vec::new());
+        let off = npm_steps(
+            root.path(),
+            "NOTICE",
+            scratch.path(),
+            None,
+            || panic!("nothing is built off the targets"),
+            |dir: &Path| {
+                packed.borrow_mut().push(dir.to_path_buf());
+                Some("NOTICE\n".to_owned())
+            },
+        );
+        assert_eq!(packed.take(), [at(NPM_ROOT)]);
+        assert_eq!(off.len(), 2, "{off:?}");
     }
 
     /// #315, answer 2: the root npm package's `package.json` lists `NOTICE`
