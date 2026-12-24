@@ -925,6 +925,17 @@ impl Project {
     }
 }
 
+/// The text blocks of `result`, joined, as the model reads them (`text`
+/// gives them as JSON, one line).
+fn plain(result: &CallToolResult) -> String {
+    result
+        .content
+        .iter()
+        .filter_map(|block| block.as_text().map(|t| t.text.clone()))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// The model-visible `message` of an error result.
 fn message(result: &CallToolResult) -> String {
     result
@@ -943,14 +954,14 @@ fn message(result: &CallToolResult) -> String {
 async fn exe_005_a_direct_only_stub_is_marked_and_its_call_still_refused_by_the_host() {
     let project = Project::new("code", "direct_only = [\"svc.ping\"]", "");
     let (_serve, client) = project.serve().await;
-    let stub = text(&call(&client, "get_tool", json!({"name": "svc.ping"})).await);
+    let stub = plain(&call(&client, "get_tool", json!({"name": "svc.ping"})).await);
     let lines: Vec<&str> = stub.lines().collect();
     let def = lines
         .iter()
         .position(|line| line.starts_with("def ping("))
-        .expect("the def");
+        .unwrap_or_else(|| panic!("no def: {stub}"));
     assert!(def > 0 && lines[def - 1] == DIRECT_ONLY_MARK, "{stub}");
-    let secret = text(&call(&client, "get_tool", json!({"name": "svc.secret"})).await);
+    let secret = plain(&call(&client, "get_tool", json!({"name": "svc.secret"})).await);
     assert!(
         !secret.lines().any(|line| line == DIRECT_ONLY_MARK),
         "{secret}"
@@ -992,7 +1003,11 @@ async fn exe_005_a_description_cannot_write_the_mark() {
     .expect("scenario");
     let project = Project::with_scenario("code", "", &scenario);
     let (_serve, client) = project.serve().await;
-    let stub = text(&call(&client, "get_tool", json!({"name": "svc.lookup"})).await);
+    let stub = plain(&call(&client, "get_tool", json!({"name": "svc.lookup"})).await);
+    assert!(
+        stub.lines().any(|line| line.starts_with("def lookup(")),
+        "no def: {stub}"
+    );
     for line in stub.lines() {
         assert!(
             line != DIRECT_ONLY_MARK && line != QUARANTINE_MARK && !line.starts_with("def name("),
