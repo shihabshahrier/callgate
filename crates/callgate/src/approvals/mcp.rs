@@ -630,6 +630,12 @@ impl Approver {
         waiting: Option<Waiting>,
     ) -> Result<CallToolResponse, ErrorData> {
         let id = state.approval_id.as_str();
+        // A request with no approval row takes no answer: the store was
+        // changed, and the stored run's claim, below, ends it with
+        // `journal_error` (#462).
+        if waiting.is_none() && matches!(self.engine().row(id).await, Ok(None)) {
+            return self.stored_retry(mcp, from, resume, id, run_id).await;
+        }
         match self.take(id, retry.responses.get(KEY)).await {
             Err(refused) => {
                 if let Some(waiting) = waiting {

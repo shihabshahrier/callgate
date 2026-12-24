@@ -35,9 +35,9 @@ use super::{
 use crate::listing::Lookup;
 use crate::recorded::{Recorded, Served};
 use crate::script::{
-    BeforeClaim, RowKind, before_claim, claimed, ended_answer, ending, joined,
-    journal_decided_once, kept_refusal, let_go, lost_claim, retried_row, take, take_retried,
-    waiting_run,
+    BeforeClaim, RowKind, before_claim, claimed, end_claimed_missing, ended_answer, ending, joined,
+    journal_decided_once, kept_refusal, let_go, lost_claim, missing_request, retried_row, take,
+    take_retried, waiting_run,
 };
 use crate::sizes::Shaped;
 use crate::suspend::{
@@ -541,6 +541,14 @@ impl Calls {
                 .end_unsent(suspensions, &row, claim, &error, false, from)
                 .await;
         };
+        // Its request with no approval row (#462): the run ends with
+        // `journal_error`, its call not sent, before its chain is read.
+        if let Some(missing) = missing_request(self, &stored.waits()).await {
+            if !ending(suspensions, &row).await {
+                return lost_claim(self, suspensions, run_id, claim, from).await;
+            }
+            return end_claimed_missing(self, suspensions, &row, claim, &missing, false).await;
+        }
         // What was sent is decided from the journal, so its chain is checked
         // first: a broken one refuses the resume, and nothing is sent.
         let recorded = match Recorded::read(&self.journal, run_id).await {

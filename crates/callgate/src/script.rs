@@ -65,9 +65,9 @@ use crate::recorded::{Recorded, Served};
 use crate::redaction::LoadedSecrets;
 use crate::sizes::json_len;
 use crate::suspend::{
-    AtStop, Kept, Open, RowHold, Snapshot, Stored, StoredCall, Suspend, Suspensions, Unopened,
-    Waits, pending_call, plan_waiting, resuming, resuming_call, state_unreadable,
-    store_unavailable, unknown_run, waiting_all,
+    AtStop, Kept, Open, REQUEST_MISSING, RowHold, Snapshot, Stored, StoredCall, Suspend,
+    Suspensions, Unopened, Waits, pending_call, plan_waiting, request_missing, resuming,
+    resuming_call, state_unreadable, store_unavailable, unknown_run, waiting_all,
 };
 
 /// The seed every script run's randomness starts from: `run_started`
@@ -1416,7 +1416,7 @@ impl Scripts {
                 .into_iter()
                 .map(|open| open.approval_id)
                 .find(|id| id != approval_id),
-            Standing::Refused(..) | Standing::Answered => None,
+            Standing::Refused(..) | Standing::Answered | Standing::Missing(_) => None,
         }
     }
 
@@ -1475,6 +1475,15 @@ impl Scripts {
                 return ended.answer;
             }
         };
+        // A request with no approval row (#462): the run ends with
+        // `journal_error`, nothing replayed, before its chain is read or
+        // its plan claimed.
+        if let Some(missing) = missing_request(calls, &stored.waits()).await {
+            if !ending(suspensions, &row).await {
+                return lost_claim(calls, suspensions, run_id, claim, from).await;
+            }
+            return end_claimed_missing(calls, suspensions, &row, claim, &missing, false).await;
+        }
         // A row stored before the pre-run window gets it now, before the
         // chain is read (finding 4 of the architect's read of #396 at
         // `178378a6`).
@@ -2656,10 +2665,18 @@ enum Standing {
     /// `.0`'s refusal, the first denial, else the first expiry (A3 and A8
     /// of the review of #280; K4 of the review of #285).
     Refused(String, Refusal),
-    /// None is open and one at least approved its call (or cannot be
-    /// read, which the replay answers as unavailable): it is replayed, each
-    /// call decided with its own request's answer.
+    /// None is open and one at least approved its call: it is replayed,
+    /// each call decided with its own request's answer.
     Answered,
+    /// Request `.0` has no row in the approvals store, which means the
+    /// store was changed (an outside edit, or a store partly restored), as
+    /// a request row of `suspended_requests` removed or changed does: the
+    /// run ends with `journal_error`, cause `request_missing`, nothing
+    /// replayed and nothing sent, whatever its other requests say (#462).
+    /// A resume, a join or a `requestState` retry claims it, and its
+    /// claimer ends it ([`end_claimed_missing`]); the sweep claims it to
+    /// end it ([`end_missing`]).
+    Missing(Waits),
 }
 
 /// What a `requestState` retry of request `approval_id` may act on in
@@ -2761,7 +2778,7 @@ pub(crate) async fn waiting_run(
             // the re-check of #368): the run ends, named, and the next
             // resubmission starts a run.
             Err(error) if error.is_undecodable() => {
-                return Err(unjoinable(calls, suspensions, &run_id, &error, one_call).await);
+                return Err(unjoinable(calls, suspensions, &run_id, &error, one_call, None).await);
             }
             Err(error) => return Err(unavailable(&error)),
         };
@@ -2811,6 +2828,7 @@ pub(crate) async fn waiting_run(
                         &run_id,
                         &"its request is not in the store",
                         one_call,
+                        Some(wait),
                     )
                     .await);
                 }
@@ -2976,19 +2994,25 @@ async fn sweep_pass(calls: &Calls, suspensions: &Suspensions, stopping: &AtomicB
             let Some(waits) = sealed_waits(suspensions, &row) else {
                 continue;
             };
-            if let Ok(Standing::Refused(approval_id, refusal)) =
-                standing(approver, &waits, now).await
-            {
-                end_refused(
-                    calls,
-                    suspensions,
-                    &row,
-                    &waits,
-                    &approval_id,
-                    refusal,
-                    false,
-                )
-                .await;
+            match standing(approver, &waits, now).await {
+                Ok(Standing::Refused(approval_id, refusal)) => {
+                    end_refused(
+                        calls,
+                        suspensions,
+                        &row,
+                        &waits,
+                        &approval_id,
+                        refusal,
+                        false,
+                    )
+                    .await;
+                }
+                // A request with no approval row (#462): the run ends, its
+                // end kept for the first caller.
+                Ok(Standing::Missing(missing)) => {
+                    end_missing(calls, suspensions, &row, &missing).await;
+                }
+                Ok(Standing::Open(_) | Standing::Answered) | Err(_) => {}
             }
         }
         if !full {
@@ -3135,7 +3159,9 @@ pub(crate) async fn retried_row(
             Ok(Standing::Open(open)) => return Some(Err(waiting_all(run_id, &open))),
             // A run some process may still run is neither ended nor claimed
             // here (F2 of the re-check of #291 at `fc0021d5`).
-            Ok(Standing::Refused(..) | Standing::Answered) if suspensions.may_run(&row, now) => {
+            Ok(Standing::Refused(..) | Standing::Answered | Standing::Missing(_))
+                if suspensions.may_run(&row, now) =>
+            {
                 return Some(Err(still_running(suspensions, &row, now)));
             }
             // Every request refused its call: the run ends, unreplayed (A3
@@ -3152,7 +3178,9 @@ pub(crate) async fn retried_row(
                     .await
                     .map(Err);
             }
-            Ok(Standing::Answered) => {}
+            // A request with no approval row: its claimer ends the run
+            // (#462).
+            Ok(Standing::Answered | Standing::Missing(_)) => {}
             // A request that cannot be read is no go-ahead (F7 of the
             // re-check of #285).
             Err(error) => {
@@ -3303,7 +3331,9 @@ pub(crate) async fn before_claim(
         // A run some process may still run is neither ended nor claimed
         // here (F2 of the re-check of #291 at `fc0021d5`): that run goes
         // on, or suspends and is resumed then.
-        Ok(Standing::Refused(..) | Standing::Answered) if suspensions.may_run(&row, now) => {
+        Ok(Standing::Refused(..) | Standing::Answered | Standing::Missing(_))
+            if suspensions.may_run(&row, now) =>
+        {
             BeforeClaim::Answer(still_running(suspensions, &row, now))
         }
         // A person denied its request, or it expired with nobody
@@ -3323,7 +3353,9 @@ pub(crate) async fn before_claim(
                     .unwrap_or_else(|| error_result(&unknown_run())),
             })
         }
-        Ok(Standing::Answered) => BeforeClaim::Claim {
+        // A request with no approval row: its claimer ends the run, nothing
+        // replayed (#462).
+        Ok(Standing::Answered | Standing::Missing(_)) => BeforeClaim::Claim {
             row,
             one_call: call.is_some(),
         },
@@ -3413,6 +3445,11 @@ pub(crate) async fn ended_answer(calls: &Calls, run_id: &str) -> Option<CallTool
         .iter()
         .rev()
         .find(|entry| entry.kind == callgate_journal::EntryKind::RunFinished)?;
+    // Ended because a request had no approval row (#462): its row went with
+    // the refusal its sweep kept, to the first caller.
+    if finished.data["cause"] == REQUEST_MISSING {
+        return Some(error_result(&request_missing(run_id)));
+    }
     let approval_id = finished.data["approval_id"].as_str().unwrap_or_default();
     // An approval nobody used in time is journaled as approved when the
     // run ends (F3 of the re-check of #285).
@@ -3561,13 +3598,16 @@ fn listing_text(count: usize) -> String {
 /// (its row does not decode, or its request is gone), as `resume_run`
 /// ends a stored run that does not open (N2 of the re-check of #368):
 /// `journal_error` naming the run, its end journaled and kept on its row,
-/// so the next resubmission does not find it and starts a run.
+/// so the next resubmission does not find it and starts a run. `missing`:
+/// the request with no approval row, whose cause, `request_missing`, the
+/// answer and the run's end name, at its call (#462).
 async fn unjoinable(
     calls: &Calls,
     suspensions: &Suspensions,
     run_id: &str,
     why: &(dyn std::fmt::Display + Sync),
     one_call: bool,
+    missing: Option<&Waits>,
 ) -> CallToolResult {
     // The run id is the clear script row's: one that is not a run id ends
     // nothing (a nit of the re-check of #368 at `4cf7ae16`).
@@ -3597,15 +3637,15 @@ async fn unjoinable(
         return error_result(&join_unavailable(one_call));
     }
     crate::approvals::terminal::hold_if_asked("claim_held").await;
-    let answer = error_result(&state_unreadable(run_id));
+    let (answer, at) = match missing {
+        Some(missing) => (
+            error_result(&request_missing(run_id)),
+            Some((missing.sequence, Some(REQUEST_MISSING.to_owned()))),
+        ),
+        None => (error_result(&state_unreadable(run_id)), None),
+    };
     let ended = calls
-        .stop_script(
-            run_id,
-            claim,
-            &answer,
-            ErrorCode::JournalError.as_str(),
-            None,
-        )
+        .stop_script(run_id, claim, &answer, ErrorCode::JournalError.as_str(), at)
         .await;
     suspensions
         .keep_answer(run_id, LOCAL_USER, &held, &ended.kept)
@@ -3688,6 +3728,7 @@ async fn standing(
     let mut expired = None;
     let mut unused = None;
     let mut answered = false;
+    let mut missing = None;
     for Waits {
         approval_id,
         sequence,
@@ -3695,7 +3736,11 @@ async fn standing(
     {
         let (approval_id, sequence) = (approval_id.as_str(), *sequence);
         let Some(request) = approver.engine().row(approval_id).await? else {
-            answered = true;
+            // No row: the store was changed (#462).
+            missing.get_or_insert_with(|| Waits {
+                approval_id: approval_id.to_owned(),
+                sequence,
+            });
             continue;
         };
         match refusal_of(&request, now_ms) {
@@ -3716,7 +3761,9 @@ async fn standing(
             None => answered = true,
         }
     }
-    Ok(if !open.is_empty() {
+    Ok(if let Some(missing) = missing {
+        Standing::Missing(missing)
+    } else if !open.is_empty() {
         Standing::Open(open)
     } else if answered {
         Standing::Answered
@@ -3779,6 +3826,117 @@ pub(crate) async fn approval_journaled(calls: &Calls) {
     }
     #[cfg(not(feature = "test-hooks"))]
     let _ = calls;
+}
+
+/// The first request of `waits` with no row in the approvals store
+/// (#462), in the order the stored run's sealed state lists them. A
+/// request that cannot be read is not one: its call is refused when it is
+/// decided, as any request that cannot be read.
+pub(crate) async fn missing_request(calls: &Calls, waits: &[Waits]) -> Option<Waits> {
+    let approver = calls.approver()?;
+    for wait in waits {
+        if let Ok(None) = approver.engine().row(&wait.approval_id).await {
+            return Some(wait.clone());
+        }
+    }
+    None
+}
+
+/// Ends stored run `row`, as its claim here returned it (`claim`, which
+/// the caller checked still holds the row), because request `missing`
+/// has no approval row (#462): the store was changed, so the run ends as a
+/// resubmission ends it, with `journal_error`, cause `request_missing` at
+/// the sequence of the call or plan that asked, nothing replayed and
+/// nothing sent. Nothing of the request is read or journaled: it has no
+/// row. Its end is kept on its row: as its final answer for a caller
+/// (`refused` false), or, for the sweep, which answers nobody, as a
+/// refusal kept for the first caller answered with it until `[taint]
+/// conversation_ttl`, as an expiry is. A run whose chain holds its end
+/// already (a claimer that journaled it stopped before it kept it) gets
+/// no second end (criterion 4 of #462), and that end is kept.
+pub(crate) async fn end_claimed_missing(
+    calls: &Calls,
+    suspensions: &Suspensions,
+    row: &SuspendedRow,
+    claim: Option<ClaimToken>,
+    missing: &Waits,
+    refused: bool,
+) -> CallToolResult {
+    let run_id = row.run_id.as_str();
+    let answer = error_result(&request_missing(run_id));
+    let ended_before = calls.journal().entries(run_id).await.is_ok_and(|entries| {
+        entries
+            .iter()
+            .any(|entry| entry.kind == callgate_journal::EntryKind::RunFinished)
+    });
+    let (answer, taint) = if ended_before {
+        calls.release(run_id, claim);
+        (answer, Vec::new())
+    } else {
+        let ended = calls
+            .stop_script(
+                run_id,
+                claim,
+                &answer,
+                ErrorCode::JournalError.as_str(),
+                Some((missing.sequence, Some(REQUEST_MISSING.to_owned()))),
+            )
+            .await;
+        (ended.answer, ended.kept.taint)
+    };
+    let kept = Kept {
+        answer: answer.clone(),
+        taint,
+        refused_until_ms: refused.then(|| {
+            suspensions
+                .now_ms()
+                .saturating_add(calls.conversation_ttl_ms())
+        }),
+    };
+    suspensions
+        .keep_answer(run_id, &row.user, &row.held(), &kept)
+        .await;
+    answer
+}
+
+/// Ends stored run `row`, whose request `missing` has no approval row
+/// (#462), for `serve`'s sweep: claims it, so one process ends it, as
+/// [`end_refused`] does, and ends it with [`end_claimed_missing`] under
+/// that claim, while it still holds the row, its end kept for the first
+/// caller. Nothing when another claimer took it first.
+async fn end_missing(
+    calls: &Calls,
+    suspensions: &Suspensions,
+    row: &SuspendedRow,
+    missing: &Waits,
+) {
+    let run_id = row.run_id.as_str();
+    // Marked before its claim, so a resume that finds the claim waits for
+    // this end, as for `end_refused`'s.
+    let _ending = suspensions.ending_here(run_id);
+    let taken = match suspensions.take_seen(run_id, &row.approval_id).await {
+        Ok(Some((taken, _))) => taken,
+        Ok(None) => return,
+        Err(error) => {
+            tracing::warn!(run_id, error = %error, "a stored run could not be claimed");
+            return;
+        }
+    };
+    let claim = Some(calls.take_claim(run_id));
+    tracing::warn!(
+        run_id,
+        approval_id = %missing.approval_id,
+        "a stored run's approval request is not in the store; the run ends"
+    );
+    if !ending(suspensions, &taken).await {
+        tracing::warn!(
+            run_id,
+            "another claim took the run before its end; it is not ended here"
+        );
+        calls.release(run_id, claim);
+        return;
+    }
+    end_claimed_missing(calls, suspensions, &taken, claim, missing, true).await;
 }
 
 /// Ends stored run `row`, whose every request refused its call (A3 and A8

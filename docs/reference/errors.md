@@ -212,6 +212,12 @@ A call made again in its conversation (a direct or passthrough call, #390), when
 journal_error: callgate could not read the stored runs of this conversation, so this call was not made: a run of it may be waiting already, and making it again could repeat what it did. The same call joins its waiting run once the store can be read. Try again later; if it keeps failing, tell the user the journal is unavailable.
 ```
 
+A stored run one of whose approval requests has no row in the approvals store (an outside edit, or a store partly restored) is not resumed (#462). `resume_run`, a `requestState` retry, the same script or call sent again and `serve`'s sweep all end it with `journal_error`, whatever its other requests say, and nothing is served or sent. `details` is `{"run_id", "cause": "request_missing"}`. The sweep answers nobody, so its end is kept for the first caller, as an expiry is:
+
+```text
+journal_error: callgate could not find an approval request of the stored run, so the run stopped. A stored run whose approval request is not in the store is never resumed, and none of its calls is sent. Tell the user an approval request of this run is missing from the store.
+```
+
 ### unknown_outcome
 
 A resumed run's call was sent before callgate stopped, and its result was never recorded (a crash in between). What the call did is unknown, so it is never sent again: the run stops, and `callgate runs show` marks the call `unknown` (JRN-004; data.md, "Idempotency"). `details` is `{"run_id", "seq", "tool"}`.

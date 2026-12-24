@@ -1740,6 +1740,24 @@ pub(crate) fn state_unreadable(run_id: &str) -> ModelError {
     .details(json!({"run_id": run_id}))
 }
 
+/// The cause a stored run whose request has no approval row ends with
+/// (#462), in its `run_finished` and in its answer's `details`.
+pub(crate) const REQUEST_MISSING: &str = "request_missing";
+
+/// `journal_error`, cause `request_missing`: a request the stored run
+/// waits on has no row in the approvals store (an outside edit, or a store
+/// partly restored), so the run is not resumed and nothing is sent (#462).
+pub(crate) fn request_missing(run_id: &str) -> ModelError {
+    ModelError::new(
+        ErrorCode::JournalError,
+        "callgate could not find an approval request of the stored run, so the run stopped.",
+        "A stored run whose approval request is not in the store is never resumed, and none \
+         of its calls is sent.",
+        "Tell the user an approval request of this run is missing from the store.",
+    )
+    .details(json!({"run_id": run_id, "cause": REQUEST_MISSING}))
+}
+
 /// `unknown_run`: `resume_run` got an id that is no run of this caller that
 /// waited for approval. One message for every case, so a refusal says
 /// nothing of whether a run exists (forward note 1 of the review of #242).
@@ -2290,6 +2308,20 @@ mod tests {
     use rmcp::model::ContentBlock;
 
     use super::*;
+
+    /// #462: a stored run whose request has no approval row ends with
+    /// errors.md's fourth `journal_error` example, to the byte, and its
+    /// cause in `details`.
+    #[test]
+    fn app_006_a_request_with_no_approval_row_is_errors_md_golden() {
+        let error = request_missing("run_01J9ZX4Q7R2M8N3P5T6V7W8X9Y");
+        eprintln!("GOLDEN journal_error (request missing)\n{}", error.text());
+        assert_eq!(error.text(), errors_md_example("journal_error", 4));
+        assert_eq!(
+            error.details_value().expect("details"),
+            &json!({"run_id": "run_01J9ZX4Q7R2M8N3P5T6V7W8X9Y", "cause": "request_missing"})
+        );
+    }
 
     /// F5 of the re-check of #285: a run waiting on several requests
     /// answers errors.md's second `approval_pending` example, to the byte.
