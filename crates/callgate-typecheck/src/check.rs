@@ -26,7 +26,9 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use callgate_proto::prescan::{Bounds, prescan};
-use callgate_proto::python::{HOST_MODULE, READ_OUTPUT_LIMIT, StubSection, stub_sections};
+use callgate_proto::python::{
+    HOST_MODULE, READ_OUTPUT_LIMIT, StubSection, line_starts, stub_sections,
+};
 use callgate_proto::typecheck::{
     CheckRequest, CheckerMessage, Finding, FindingKind, LONG_NAME, MAX_CANDIDATES, MAX_EXPECTED,
     MAX_FINDINGS, MAX_FINDINGS_COUNTED, MAX_NAME_BYTES, Unchecked,
@@ -642,18 +644,13 @@ struct Lines<'a> {
 
 impl<'a> Lines<'a> {
     /// Lines end at `\r\n`, a lone `\r` or `\n`, as Python's tokenizer, ty
-    /// and Monty count them (D4 of the architect's review of #251).
+    /// and Monty count them (D4 of the architect's review of #251), by the
+    /// rule the plan counts them with too (D-5 of its delta read).
     fn new(text: &'a str) -> Lines<'a> {
-        let mut starts = vec![0];
-        let bytes = text.as_bytes();
-        for (at, byte) in bytes.iter().enumerate() {
-            match byte {
-                b'\n' => starts.push(at + 1),
-                b'\r' if bytes.get(at + 1) != Some(&b'\n') => starts.push(at + 1),
-                _ => {}
-            }
+        Lines {
+            text,
+            starts: line_starts(text),
         }
-        Lines { text, starts }
     }
 
     /// The offset of 1-based `line` and `column` (in characters).

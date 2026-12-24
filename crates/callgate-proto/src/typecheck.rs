@@ -339,17 +339,7 @@ pub fn check_answer(
 /// architect's review of #251), and the text after the last end is one
 /// more.
 fn line_count(script: &str) -> usize {
-    let bytes = script.as_bytes();
-    let ends = bytes
-        .iter()
-        .enumerate()
-        .filter(|(at, byte)| match byte {
-            b'\n' => true,
-            b'\r' => bytes.get(at + 1) != Some(&b'\n'),
-            _ => false,
-        })
-        .count();
-    ends.saturating_add(1)
+    crate::python::line_starts(script).len()
 }
 
 /// Whether `name` is [`LONG_NAME`], the marker of a name over the bound

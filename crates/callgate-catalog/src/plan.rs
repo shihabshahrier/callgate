@@ -426,16 +426,13 @@ struct Lines<'s> {
 }
 
 impl<'s> Lines<'s> {
+    /// Lines end at `\r\n`, a lone `\r` or `\n`, by the one rule the type
+    /// check counts lines with too (D-5 of the delta read of #251).
     fn new(source: &'s str) -> Self {
-        let mut starts = vec![0];
-        starts.extend(
-            source
-                .bytes()
-                .enumerate()
-                .filter(|(_, b)| *b == b'\n')
-                .map(|(at, _)| at + 1),
-        );
-        Self { source, starts }
+        Self {
+            source,
+            starts: callgate_proto::python::line_starts(source),
+        }
     }
 
     /// The line and column of byte `offset`.
