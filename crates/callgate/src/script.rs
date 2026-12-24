@@ -534,13 +534,18 @@ impl Scripts {
                 Err(answer) => return answer,
             }
         } else {
-            // With no plan preview, checked before any worker runs it.
+            // With no plan preview, checked before any worker runs it, in
+            // `analyzing` as with a preview (criterion 8 of EXE-005; E2 of
+            // the architect's review of #251).
+            let journal = calls.journal();
+            journal.run_state(&run_id, RunStateKind::Analyzing).await;
             if let Err(error) = self.type_check(calls, &run_id, check.as_ref(), from).await {
                 let answer = error_result(&error);
                 return calls
                     .refuse_script(&run_id, stored.claim(), RunEnd::Failed, &answer)
                     .await;
             }
+            journal.run_state(&run_id, RunStateKind::Running).await;
             None
         };
         if let Some(snapshot) = &mut snapshot {
