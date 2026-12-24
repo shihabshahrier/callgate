@@ -153,6 +153,23 @@ fn steps(base: &str, head: &str, xtask: &str, bench: bool, zizmor_online: bool) 
             None,
             &[],
         ),
+        // `cargo fuzz build` resolves fuzz/Cargo.lock again when it no
+        // longer matches the manifests: a stale lock fails here first.
+        command(
+            "fuzz build: fuzz/Cargo.lock is current",
+            minutes(30),
+            "cargo",
+            &[
+                "tree",
+                "--locked",
+                "--manifest-path",
+                "fuzz/Cargo.toml",
+                "--depth",
+                "0",
+            ],
+            None,
+            &[],
+        ),
         // The nightly and cargo-fuzz are the box's (RUNNER_SETUP).
         command(
             "fuzz build: every fuzz target builds",
@@ -1057,6 +1074,23 @@ jobs:
             .find(|s| s.display.ends_with("fuzz build"))
             .expect("a fuzz build step");
         assert_eq!(build.display, format!("cargo +{pinned} fuzz build"));
+    }
+
+    /// TRU-003 (M1 of the architect's read of #315): a fuzz/Cargo.lock the
+    /// manifests no longer match fails before the fuzz build, which would
+    /// otherwise resolve it again.
+    #[test]
+    fn tru_003_a_stale_fuzz_lock_fails_before_the_fuzz_build() {
+        let steps = steps("<base>", "<head>", "xtask", true, true);
+        let at = |display: &str| {
+            steps
+                .iter()
+                .position(|s| s.display == display)
+                .unwrap_or_else(|| panic!("no step `{display}`"))
+        };
+        let locked = at("cargo tree --locked --manifest-path fuzz/Cargo.toml --depth 0");
+        let build = at("cargo +nightly-2026-10-31 fuzz build");
+        assert!(locked < build, "the lock is checked after the fuzz build");
     }
 
     #[test]

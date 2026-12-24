@@ -470,11 +470,12 @@ async fn exe_002_sandbox_a_script_cannot_reach_the_os_through_the_interpreter() 
 
 /// The top-level modules of CPython's standard library (3.12's
 /// `sys.stdlib_module_names`, without private ones, plus 3.14's
-/// `annotationlib`): what a script might try to import.
+/// `annotationlib` and `compression`, as Monty vendors 3.14's): what a
+/// script might try to import.
 const STDLIB_MODULES: &str = "\
      abc aifc annotationlib antigravity argparse array ast asyncio atexit audioop base64 bdb \
      binascii bisect builtins bz2 cProfile calendar cgi cgitb chunk cmath cmd code codecs \
-     codeop collections colorsys compileall concurrent configparser contextlib contextvars \
+     codeop collections colorsys compileall compression concurrent configparser contextlib contextvars \
      copy copyreg crypt csv ctypes curses dataclasses datetime dbm decimal difflib dis \
      doctest email encodings ensurepip enum errno faulthandler fcntl filecmp fileinput \
      fnmatch fractions ftplib functools gc genericpath getopt getpass gettext glob graphlib \
@@ -632,4 +633,122 @@ async fn exe_002_sandbox_the_modules_monty_1_7_added_work_and_stat_is_its_consta
             "True"
         ]
     );
+}
+
+/// Runs each of `scripts` in a fresh pool; each outcome.
+async fn outcomes(scripts: &[String]) -> Vec<callgate_exec::RunOutcome> {
+    use callgate_exec::{Executor, RunRequest, WorkerPool};
+
+    use crate::pool::RecordingHost;
+
+    let root = tempfile::tempdir().expect("scratch root");
+    let sandbox = Sandbox::new(worker_path()).scratch_root(root.path());
+    let pool = tokio::time::timeout(LIMIT, WorkerPool::start(sandbox, 1))
+        .await
+        .expect("the pool started in time")
+        .expect("the pool started");
+    let mut outcomes = Vec::new();
+    for (i, code) in scripts.iter().enumerate() {
+        let host = RecordingHost::default();
+        let request = RunRequest::new(format!("run-{i}"), Language::Python, code.as_str());
+        let outcome = tokio::time::timeout(LIMIT, pool.run(request, &host))
+            .await
+            .unwrap_or_else(|_| panic!("{code:?} hung"))
+            .unwrap_or_else(|error| panic!("{code:?} did not run: {error}"));
+        assert!(host.calls().is_empty(), "{code:?} called tools");
+        outcomes.push(outcome);
+    }
+    outcomes
+}
+
+#[tokio::test]
+async fn exe_002_sandbox_an_exclusive_creation_or_a_positioned_write_changes_no_file() {
+    // S2 (ii) of the architect's read of #315: Monty 1.7 added two OS
+    // calls, an exclusive creation (`CreateExclusive`) and a write at an
+    // offset (`WriteBytesAt`, a `write` after a `seek`). Neither is reachable
+    // through the worker: Monty 1.7's own `open` and `Path.open` refuse the
+    // `x` mode before any OS call (`file_mode.rs`), and a positioned write
+    // needs an open file, which the worker refuses at `open`. Each script
+    // fails for that reason, and no file is created or changed. The worker's
+    // answer to the two calls themselves is
+    // `exe_002_open_and_the_os_calls_monty_1_7_added_are_refused`.
+    const NO_X_MODE: &str = "exclusive creation mode is not supported";
+    const REFUSED: &str = "is not available: scripts have no files";
+    let files = tempfile::tempdir().expect("a directory");
+    let existing = files.path().join("existing.bin");
+    std::fs::write(&existing, b"abcdef").expect("a file");
+    let created = files.path().join("created.txt");
+    let (existing_text, created_text) = (
+        existing.display().to_string(),
+        created.display().to_string(),
+    );
+    let cases = [
+        (format!("open({created_text:?}, 'x')"), NO_X_MODE),
+        (
+            format!("from pathlib import Path\nPath({created_text:?}).open('x')"),
+            NO_X_MODE,
+        ),
+        (
+            format!(
+                "f = open({existing_text:?}, 'wb+')\nf.write(b'abc')\nf.seek(1)\nf.write(b'X')"
+            ),
+            REFUSED,
+        ),
+    ];
+    let scripts: Vec<String> = cases.iter().map(|(code, _)| code.clone()).collect();
+    for ((code, reason), outcome) in cases.iter().zip(outcomes(&scripts).await) {
+        match outcome {
+            callgate_exec::RunOutcome::Failed { message, .. } => assert!(
+                message.contains(reason),
+                "{code:?} failed for another reason than {reason:?}: {message}"
+            ),
+            other => panic!("{code:?} did not fail: {other:?}"),
+        }
+    }
+    assert!(!created.exists(), "a script created {created_text}");
+    assert_eq!(
+        std::fs::read(&existing).expect("the file"),
+        b"abcdef",
+        "a script changed {existing_text}"
+    );
+}
+
+#[tokio::test]
+async fn exe_002_sandbox_a_tool_functions_type_hints_are_empty_through_the_worker() {
+    // S2 (iii) of the architect's read of #315: `typing.get_type_hints()` of
+    // a tool function goes to the host (Monty 1.5 on), and the real worker
+    // answers `{}`: a tool's types are in its stub, which `get_tool` shows.
+    use callgate_exec::{Executor, RunOutcome, RunRequest, WorkerPool};
+
+    use crate::pool::RecordingHost;
+
+    let stubs = "# server: repo · 1 tool\n\
+                 \"\"\"Server `repo` is `repo` in scripts.\"\"\"\n\
+                 from typing import Any\n\n\n\
+                 def list_issues(*, owner: str) -> Any:\n    \"\"\"Lists issues.\"\"\"\n    ...\n";
+    let root = tempfile::tempdir().expect("scratch root");
+    let sandbox = Sandbox::new(worker_path()).scratch_root(root.path());
+    let pool = tokio::time::timeout(LIMIT, WorkerPool::start(sandbox, 1))
+        .await
+        .expect("the pool started in time")
+        .expect("the pool started");
+    let host = RecordingHost::default();
+    let request = RunRequest::new(
+        "run-hints",
+        Language::Python,
+        "import typing\nprint(typing.get_type_hints(repo.list_issues))\n",
+    )
+    .tools(
+        stubs,
+        [("repo.list_issues".to_owned(), "repo.list_issues".to_owned())],
+    );
+    let outcome = tokio::time::timeout(LIMIT, pool.run(request, &host))
+        .await
+        .expect("the run ended in time")
+        .expect("the run");
+    assert!(host.calls().is_empty(), "calls: {:?}", host.calls());
+    match outcome {
+        RunOutcome::Done { output, .. } => assert_eq!(output.trim(), "{}"),
+        other => panic!("get_type_hints did not run: {other:?}"),
+    }
 }

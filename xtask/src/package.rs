@@ -31,6 +31,10 @@ pub const PUBLISHED_CRATES: &[&str] = &[
     "callgate-cli",
 ];
 
+/// The root npm package's directory, which holds copies of the license
+/// files as each published crate does (answer 2 on #315).
+const NPM_ROOT: &str = "packaging/npm/callgate";
+
 /// The binaries every package holds, side by side (decision on #112; #347;
 /// the rulings on #228): `callgate-cli`'s `callgate`, `callgate-worker` and
 /// `callgate-typecheck`, and `callgate-schema`'s `callgate-schema-worker`.
@@ -145,7 +149,8 @@ impl NpmPlatform {
             "repository": { "type": "git", "url": format!("git+{REPOSITORY}.git") },
             "os": [self.os],
             "cpu": [self.cpu],
-            "files": ["bin/", "README.md"],
+            // npm adds LICENSE by itself, once there is one (O1).
+            "files": ["bin/", "README.md", "NOTICE", "licenses/"],
             "preferUnplugged": true,
             "publishConfig": { "access": "public" },
         })
@@ -210,8 +215,9 @@ pub fn root_manifest_problems(manifest: &Value) -> Vec<String> {
 }
 
 /// `cargo xtask npm-platform <name> <binary> <out-dir>`: writes the platform
-/// package for `name` with `binary` in it, ready for `npm pack`.
-pub fn npm_platform(name: &str, binary: &Path, out: &Path) -> ExitCode {
+/// package for `name` with `binary` in it, ready for `npm pack`, with the
+/// license files of the repository at `root` (ADR-020).
+pub fn npm_platform(root: &Path, name: &str, binary: &Path, out: &Path) -> ExitCode {
     let Some(platform) = NPM_PLATFORMS.iter().find(|p| p.name == name) else {
         let names: Vec<&str> = NPM_PLATFORMS.iter().map(|p| p.name).collect();
         eprintln!(
@@ -220,7 +226,7 @@ pub fn npm_platform(name: &str, binary: &Path, out: &Path) -> ExitCode {
         );
         return ExitCode::from(2);
     };
-    match write_platform_package(platform, binary, out) {
+    match write_platform_package(root, platform, binary, out) {
         Ok(()) => {
             println!("{} {VERSION} in {}", platform.package(), out.display());
             ExitCode::SUCCESS
@@ -232,10 +238,12 @@ pub fn npm_platform(name: &str, binary: &Path, out: &Path) -> ExitCode {
     }
 }
 
-/// Writes `platform`'s package into `out`: `binary` as its `callgate`, and
+/// Writes `platform`'s package into `out` with the license files of the
+/// repository at `root` (ADR-020): `binary` as its `callgate`, and
 /// the `callgate-worker` and `callgate-schema-worker` beside `binary` as its
 /// workers, and the `callgate-typecheck` beside it, all in `bin/`.
 fn write_platform_package(
+    root: &Path,
     platform: &NpmPlatform,
     binary: &Path,
     out: &Path,
@@ -258,6 +266,17 @@ fn write_platform_package(
             ));
         }
     }
+    // NOTICE, each license text it names, and LICENSE once the root has
+    // it (ADR-020; answer 2 on #315): all present, or there is no package.
+    let license_files = required_license_files(root);
+    for file in &license_files {
+        if !root.join(file).is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("{file} is not in the repository at {}", root.display()),
+            ));
+        }
+    }
     let bin = out.join("bin");
     fs::create_dir_all(&bin)?;
     for (source, name) in [
@@ -273,6 +292,13 @@ fn write_platform_package(
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&target, fs::Permissions::from_mode(0o755))?;
         }
+    }
+    for file in &license_files {
+        let target = out.join(file);
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::copy(root.join(file), target)?;
     }
     let mut manifest = serde_json::to_string_pretty(&platform.manifest())?;
     manifest.push('\n');
@@ -311,12 +337,12 @@ pub fn check(root: &Path) -> ExitCode {
     // #315, criterion 4: every artifact holds NOTICE, and LICENSE once the
     // root has it (the architect's ruling (b) on #315).
     let held = listed(&required_license_files(root));
-    let copies = crate_license_copy_problems(root);
+    let copies = license_copy_problems(root);
     for problem in &copies {
         eprintln!("  {problem}");
     }
     step(
-        &format!("each published crate holds a copy of {held}"),
+        &format!("each published crate and the npm package hold a copy of {held}"),
         copies.is_empty(),
     );
 
@@ -386,11 +412,13 @@ pub fn check(root: &Path) -> ExitCode {
             && find_artifact(&wheels, ".tar.gz")
                 .is_some_and(|sdist| artifact_holds_license_files(root, Artifact::Sdist, &sdist)),
     );
+    let npm_root = npm_pack_files(&root.join(NPM_ROOT));
+    step("npm pack --dry-run (callgate)", npm_root.is_some());
     step(
-        "npm pack --dry-run (callgate)",
-        run(Command::new(npm())
-            .current_dir(root.join("packaging/npm/callgate"))
-            .args(["pack", "--dry-run"])),
+        &format!("the npm package callgate holds {held}"),
+        npm_root.as_deref().is_some_and(|names| {
+            listing_holds_license_files(root, Artifact::Npm, "callgate", names)
+        }),
     );
     match host_platform() {
         Some(platform) => {
@@ -434,14 +462,20 @@ pub fn check(root: &Path) -> ExitCode {
                 clean,
             );
             let out = scratch.join("npm").join(platform.name);
-            let packed = built
-                && write_platform_package(platform, &binary, &out).is_ok()
-                && run(Command::new(npm())
-                    .current_dir(&out)
-                    .args(["pack", "--dry-run"]));
+            let written = built
+                && write_platform_package(root, platform, &binary, &out)
+                    .inspect_err(|error| eprintln!("  cannot write {}: {error}", out.display()))
+                    .is_ok();
+            let packed = if written { npm_pack_files(&out) } else { None };
             step(
                 &format!("npm pack --dry-run ({})", platform.package()),
-                packed,
+                packed.is_some(),
+            );
+            step(
+                &format!("the npm package {} holds {held}", platform.package()),
+                packed.as_deref().is_some_and(|names| {
+                    listing_holds_license_files(root, Artifact::Npm, &platform.package(), names)
+                }),
             );
         }
         None => println!("skip npm platform package: this machine is not one of the 0.0.1 targets"),
@@ -618,6 +652,10 @@ enum Artifact {
     /// An sdist from `maturin sdist`: under its one top directory, either
     /// there or beside the sdist's `pyproject.toml`.
     Sdist,
+    /// An npm package, as `npm pack --dry-run --json` lists it (paths from
+    /// the package's root): its license files at that root (answer 2 on
+    /// #315).
+    Npm,
 }
 
 /// Which of `LICENSE` and `NOTICE`, in that order, an artifact of `kind`
@@ -632,6 +670,15 @@ fn missing_license_files(kind: Artifact, names: &str) -> Vec<&'static str> {
         .into_iter()
         .filter(|file| missing.iter().any(|m| m == file))
         .collect()
+}
+
+/// The directory `path` holds `file` in (`""` at the artifact's root), or
+/// `None` when `path` is not `file` in some directory.
+fn directory_of<'a>(path: &'a str, file: &str) -> Option<&'a str> {
+    match path.strip_suffix(file)? {
+        "" => Some(""),
+        rest => rest.strip_suffix('/'),
+    }
 }
 
 /// Which of `wanted` (paths such as `NOTICE` or `licenses/MPL-2.0.txt`) an
@@ -651,6 +698,7 @@ fn missing_files(kind: Artifact, names: &str, wanted: &[String]) -> Vec<String> 
         Artifact::Wheel => dir.split_once('/').is_some_and(|(info, rest)| {
             top(info) && info.ends_with(".dist-info") && rest == "licenses"
         }),
+        Artifact::Npm => dir.is_empty(),
         Artifact::Sdist => {
             top(dir)
                 || paths
@@ -661,11 +709,9 @@ fn missing_files(kind: Artifact, names: &str, wanted: &[String]) -> Vec<String> 
     wanted
         .iter()
         .filter(|file| {
-            !paths.iter().any(|path| {
-                path.strip_suffix(file.as_str())
-                    .and_then(|dir| dir.strip_suffix('/'))
-                    .is_some_and(keeps)
-            })
+            !paths
+                .iter()
+                .any(|path| directory_of(path, file).is_some_and(keeps))
         })
         .cloned()
         .collect()
@@ -696,31 +742,6 @@ fn license_file_failures(root: &Path, kind: Artifact, names: &str) -> Vec<String
     missing_files(kind, names, &required_license_files(root))
 }
 
-/// Each published crate's directory must hold a copy of every file of
-/// [`required_license_files`], byte for byte, because `cargo package` takes
-/// only the crate's own directory and a Windows checkout does not keep a
-/// symlink. One line per copy that is missing or differs from the root's.
-fn crate_license_copy_problems(root: &Path) -> Vec<String> {
-    let mut problems = Vec::new();
-    for file in required_license_files(root) {
-        let Ok(original) = fs::read(root.join(&file)) else {
-            problems.push(format!("cannot read {file} at the repository root"));
-            continue;
-        };
-        for name in PUBLISHED_CRATES {
-            let copy = format!("crates/{name}/{file}");
-            match fs::read(root.join(&copy)) {
-                Ok(bytes) if bytes == original => {}
-                Ok(_) => problems.push(format!(
-                    "{copy} differs from {file}: copy {file} there again"
-                )),
-                Err(_) => problems.push(format!("{copy} is missing: copy {file} there")),
-            }
-        }
-    }
-    problems
-}
-
 /// `files` as a list in a sentence: `a`, `a and b`, `a, b and c`.
 fn listed(files: &[String]) -> String {
     match files {
@@ -734,12 +755,18 @@ fn listed(files: &[String]) -> String {
 /// [`required_license_files`] where its format keeps license files; names
 /// each one it lacks.
 fn artifact_holds_license_files(root: &Path, kind: Artifact, path: &Path) -> bool {
-    let Some(names) = list_archive(path) else {
-        return false;
-    };
-    let failures = license_file_failures(root, kind, &names);
+    list_archive(path).is_some_and(|names| {
+        listing_holds_license_files(root, kind, &path.display().to_string(), &names)
+    })
+}
+
+/// Whether the artifact `what`, whose file listing is `names`, holds every
+/// file of [`required_license_files`] where its format keeps license files;
+/// names each one it lacks.
+fn listing_holds_license_files(root: &Path, kind: Artifact, what: &str, names: &str) -> bool {
+    let failures = license_file_failures(root, kind, names);
     for file in &failures {
-        eprintln!("  {} has no {file}", path.display());
+        eprintln!("  {what} has no {file}");
     }
     failures.is_empty()
 }
@@ -794,6 +821,88 @@ fn notice_license_texts(notice: &str) -> Vec<String> {
         }
     }
     texts
+}
+
+/// The files an npm package holds, one path per line, from what
+/// `npm pack --dry-run --json` printed (`stdout`): each package's
+/// `files[].path`. `None` when it is not that JSON.
+fn npm_pack_listing(stdout: &str) -> Option<String> {
+    let packages: Value = serde_json::from_str(stdout).ok()?;
+    let mut listing = String::new();
+    for package in packages.as_array()? {
+        for file in package.get("files")?.as_array()? {
+            listing.push_str(file.get("path")?.as_str()?);
+            listing.push('\n');
+        }
+    }
+    Some(listing)
+}
+
+/// What `npm pack --dry-run --json` lists of the package in `dir`, one path
+/// per line; `None` (and why, on stderr) when it fails. Nothing is packed
+/// or published, and npm needs no network for it.
+fn npm_pack_files(dir: &Path) -> Option<String> {
+    let output = Command::new(npm())
+        .current_dir(dir)
+        .args(["pack", "--dry-run", "--json"])
+        .output();
+    let output = match output {
+        Ok(output) if output.status.success() => output,
+        Ok(output) => {
+            eprintln!(
+                "  npm pack --dry-run in {} failed ({}): {}",
+                dir.display(),
+                output.status,
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+            return None;
+        }
+        Err(error) => {
+            eprintln!("  cannot run npm in {}: {error}", dir.display());
+            return None;
+        }
+    };
+    let listing = npm_pack_listing(&String::from_utf8_lossy(&output.stdout));
+    if listing.is_none() {
+        eprintln!(
+            "  npm pack --dry-run --json in {} printed no file listing",
+            dir.display()
+        );
+    }
+    listing
+}
+
+/// Each place that must hold a copy of every file of
+/// [`required_license_files`], byte for byte: each published crate's
+/// directory and the root npm package's (answer 2 on #315). One line per
+/// copy that is missing or differs from the root's.
+fn license_copy_problems(root: &Path) -> Vec<String> {
+    let places = PUBLISHED_CRATES
+        .iter()
+        .map(|name| format!("crates/{name}"))
+        .chain([NPM_ROOT.to_owned()]);
+    let mut problems = Vec::new();
+    let required = required_license_files(root);
+    let mut originals = Vec::new();
+    for file in &required {
+        match fs::read(root.join(file)) {
+            Ok(original) => originals.push((file, original)),
+            Err(_) => problems.push(format!("cannot read {file} at the repository root")),
+        }
+    }
+    for place in places {
+        for (file, original) in &originals {
+            let copy = format!("{place}/{file}");
+            match fs::read(root.join(&copy)) {
+                Ok(bytes) if bytes == *original => {}
+                Ok(_) => problems.push(format!(
+                    "{copy} differs from {file}: copy {file} there again"
+                )),
+                Err(_) => problems.push(format!("{copy} is missing: copy {file} there")),
+            }
+        }
+    }
+    problems
 }
 
 /// The prefix of every test hook's variable name (#32).
@@ -925,16 +1034,19 @@ mod tests {
         let binary = dir.join("callgate-binary");
         fs::write(&binary, b"binary").expect("write");
         let platform = &NPM_PLATFORMS[0];
+        // The repository's own license files go into the package (ADR-020).
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
         // Without both workers and the type checker beside it, there is no
         // package (#347; the rulings on #228).
-        assert!(write_platform_package(platform, &binary, &dir.join("none")).is_err());
+        assert!(write_platform_package(&root, platform, &binary, &dir.join("none")).is_err());
         fs::write(dir.join(platform.worker), b"worker").expect("write");
-        assert!(write_platform_package(platform, &binary, &dir.join("none")).is_err());
+        assert!(write_platform_package(&root, platform, &binary, &dir.join("none")).is_err());
         fs::write(dir.join(platform.schema_worker), b"schema worker").expect("write");
-        assert!(write_platform_package(platform, &binary, &dir.join("none")).is_err());
+        assert!(write_platform_package(&root, platform, &binary, &dir.join("none")).is_err());
         fs::write(dir.join(platform.typecheck), b"typecheck").expect("write");
 
-        write_platform_package(platform, &binary, &dir.join("out")).expect("write the package");
+        write_platform_package(&root, platform, &binary, &dir.join("out"))
+            .expect("write the package");
         let worker = fs::read(dir.join("out/bin").join(platform.worker)).expect("the worker");
         assert_eq!(worker, b"worker");
         let schema_worker =
@@ -1255,7 +1367,7 @@ mod tests {
     // --- #315, criterion 4: what `check` fails on, by the root's LICENSE ---------------------
 
     /// Where each kind of artifact keeps its license files, for the tests below.
-    const KEPT_AT: [(Artifact, &str, &str); 3] = [
+    const KEPT_AT: [(Artifact, &str, &str); 4] = [
         (
             Artifact::Crate,
             "callgate-mcp-0.0.1/Cargo.toml\n",
@@ -1271,6 +1383,7 @@ mod tests {
             "callgate-0.0.1/pyproject.toml\n",
             "callgate-0.0.1/",
         ),
+        (Artifact::Npm, "package.json\nbin/callgate.js\n", ""),
     ];
 
     /// A listing of `base` and, where the kind keeps them, `files`.
@@ -1334,7 +1447,7 @@ mod tests {
     #[test]
     fn exe_005_each_published_crate_holds_the_root_license_files() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-        assert_eq!(crate_license_copy_problems(&root), Vec::<String>::new());
+        assert_eq!(license_copy_problems(&root), Vec::<String>::new());
     }
 
     /// The copy check itself, on a temporary root: a missing copy and a
@@ -1345,18 +1458,25 @@ mod tests {
         let root = tempfile::tempdir().expect("a temporary root");
         let at = |path: &str| root.path().join(path);
         fs::write(at("NOTICE"), "callgate 2\n").expect("NOTICE");
-        for name in PUBLISHED_CRATES {
-            fs::create_dir_all(at(&format!("crates/{name}"))).expect("a crate directory");
-            fs::write(at(&format!("crates/{name}/NOTICE")), "callgate 2\n").expect("a copy");
+        for dir in COPIES_IN {
+            fs::create_dir_all(at(dir)).expect("a crate or npm directory");
+            fs::write(at(&format!("{dir}/NOTICE")), "callgate 2\n").expect("a copy");
         }
-        assert_eq!(
-            crate_license_copy_problems(root.path()),
-            Vec::<String>::new()
+        assert_eq!(license_copy_problems(root.path()), Vec::<String>::new());
+
+        // The root npm package's copy too (answer 2 on #315).
+        fs::remove_file(at("packaging/npm/callgate/NOTICE")).expect("a copy removed");
+        let problems = license_copy_problems(root.path());
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(
+            problems[0].contains("packaging/npm/callgate/NOTICE"),
+            "{problems:?}"
         );
+        fs::write(at("packaging/npm/callgate/NOTICE"), "callgate 2\n").expect("a copy");
 
         fs::write(at("crates/callgate-mcp/NOTICE"), "callgate 1\n").expect("a stale copy");
         fs::remove_file(at("crates/callgate/NOTICE")).expect("a copy removed");
-        let problems = crate_license_copy_problems(root.path());
+        let problems = license_copy_problems(root.path());
         assert_eq!(problems.len(), 2, "{problems:?}");
         assert!(
             problems
@@ -1374,8 +1494,8 @@ mod tests {
         fs::write(at("crates/callgate-mcp/NOTICE"), "callgate 2\n").expect("a copy");
         fs::write(at("crates/callgate/NOTICE"), "callgate 2\n").expect("a copy");
         fs::write(at("LICENSE"), "Apache License\n").expect("LICENSE");
-        let problems = crate_license_copy_problems(root.path());
-        assert_eq!(problems.len(), PUBLISHED_CRATES.len(), "{problems:?}");
+        let problems = license_copy_problems(root.path());
+        assert_eq!(problems.len(), COPIES_IN.len(), "{problems:?}");
         assert!(
             problems.iter().all(|p| p.contains("/LICENSE")),
             "{problems:?}"
@@ -1472,19 +1592,16 @@ mod tests {
         fs::write(at("NOTICE"), notice).expect("NOTICE");
         fs::create_dir_all(at("licenses")).expect("licenses/");
         fs::write(at("licenses/A.txt"), "a 2\n").expect("a license text");
-        for name in PUBLISHED_CRATES {
-            fs::create_dir_all(at(&format!("crates/{name}/licenses"))).expect("a crate directory");
-            fs::write(at(&format!("crates/{name}/NOTICE")), notice).expect("a copy");
-            fs::write(at(&format!("crates/{name}/licenses/A.txt")), "a 2\n").expect("a copy");
+        for dir in COPIES_IN {
+            fs::create_dir_all(at(&format!("{dir}/licenses"))).expect("a crate or npm directory");
+            fs::write(at(&format!("{dir}/NOTICE")), notice).expect("a copy");
+            fs::write(at(&format!("{dir}/licenses/A.txt")), "a 2\n").expect("a copy");
         }
-        assert_eq!(
-            crate_license_copy_problems(root.path()),
-            Vec::<String>::new()
-        );
+        assert_eq!(license_copy_problems(root.path()), Vec::<String>::new());
 
         fs::write(at("crates/callgate-mcp/licenses/A.txt"), "a 1\n").expect("a stale copy");
         fs::remove_file(at("crates/callgate/licenses/A.txt")).expect("a copy removed");
-        let problems = crate_license_copy_problems(root.path());
+        let problems = license_copy_problems(root.path());
         assert_eq!(problems.len(), 2, "{problems:?}");
         assert!(
             problems
@@ -1500,12 +1617,220 @@ mod tests {
         );
 
         fs::remove_file(at("licenses/A.txt")).expect("the root's text removed");
-        let problems = crate_license_copy_problems(root.path());
+        let problems = license_copy_problems(root.path());
         assert!(
             problems
                 .iter()
                 .any(|p| p.contains("licenses/A.txt") && p.contains("repository root")),
             "{problems:?}"
         );
+    }
+
+    /// N2 of the architect's read of #315: the real root NOTICE, while
+    /// Cargo.lock has `monty` (whose embedded CPython modules are under the
+    /// PSF License Agreement), has its entry and names
+    /// `licenses/Python-2.0.1.txt`, and that file is at the root.
+    #[test]
+    fn exe_005_the_root_notice_names_the_python_license_while_monty_is_locked() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let lock = fs::read_to_string(root.join("Cargo.lock")).expect("Cargo.lock");
+        let monty = lock.contains("\nname = \"monty\"\n");
+        let notice = fs::read_to_string(root.join("NOTICE")).expect("NOTICE");
+        let texts = notice_license_texts(&notice);
+        assert_eq!(
+            texts.contains(&"licenses/Python-2.0.1.txt".to_owned()),
+            monty,
+            "Cargo.lock has monty: {monty}; NOTICE names {texts:?}"
+        );
+        if monty {
+            assert!(
+                notice.contains("Python-2.0.1 (PSF License Agreement), in the `monty` crate"),
+                "NOTICE has no entry for monty"
+            );
+            assert!(
+                root.join("licenses/Python-2.0.1.txt").is_file(),
+                "licenses/Python-2.0.1.txt is not at the root"
+            );
+        }
+        for text in &texts {
+            assert!(
+                root.join(text).is_file(),
+                "NOTICE names {text}, which is not at the root"
+            );
+        }
+    }
+
+    // --- #315, answer 2: the npm packages carry NOTICE and licenses/ too ---------------------
+
+    /// Every directory that holds copies of the root's license files, for
+    /// the copy tests: each published crate's and the root npm package's.
+    const COPIES_IN: [&str; 14] = [
+        "crates/callgate-proto",
+        "crates/callgate-confine",
+        "crates/callgate-policy",
+        "crates/callgate-gate",
+        "crates/callgate-journal",
+        "crates/callgate-catalog",
+        "crates/callgate-exec",
+        "crates/callgate-mcp",
+        "crates/callgate-secrets",
+        "crates/callgate-worker",
+        "crates/callgate-schema",
+        "crates/callgate",
+        "crates/callgate-cli",
+        "packaging/npm/callgate",
+    ];
+
+    /// The copy tests' list is the published crates' and the npm package's.
+    #[test]
+    fn exe_005_copies_are_in_each_published_crate_and_the_npm_package() {
+        let crates: Vec<String> = PUBLISHED_CRATES
+            .iter()
+            .map(|name| format!("crates/{name}"))
+            .collect();
+        assert_eq!(COPIES_IN[..crates.len()], crates[..]);
+        assert_eq!(COPIES_IN[crates.len()..], ["packaging/npm/callgate"]);
+    }
+
+    /// `npm pack --dry-run --json` lists each package's files by their path
+    /// from its root; anything else is no listing.
+    #[test]
+    fn exe_005_npm_pack_json_lists_the_package_files() {
+        let json = r#"[
+  {
+    "id": "callgate@0.0.1",
+    "name": "callgate",
+    "files": [
+      { "path": "NOTICE", "size": 10, "mode": 420 },
+      { "path": "licenses/Python-2.0.1.txt", "size": 10, "mode": 420 },
+      { "path": "package.json", "size": 10, "mode": 420 }
+    ],
+    "entryCount": 3
+  }
+]"#;
+        assert_eq!(
+            npm_pack_listing(json).as_deref(),
+            Some("NOTICE\nlicenses/Python-2.0.1.txt\npackage.json\n")
+        );
+        assert_eq!(npm_pack_listing("npm warn something\n"), None);
+        assert_eq!(npm_pack_listing("{}"), None);
+        assert_eq!(npm_pack_listing(r#"[{"files": [{"size": 1}]}]"#), None);
+    }
+
+    /// An npm package keeps its license files at its root: one under
+    /// `bin/`, or under a `package/` directory (the tarball's prefix, which
+    /// the JSON listing does not have), does not count.
+    #[test]
+    fn exe_005_an_npm_package_keeps_license_files_at_its_root() {
+        let wanted = ["NOTICE".to_owned(), "licenses/A.txt".to_owned()];
+        assert_eq!(
+            missing_files(
+                Artifact::Npm,
+                "package.json\nbin/NOTICE\npackage/NOTICE\nlicenses/A.txt\n",
+                &wanted
+            ),
+            ["NOTICE"]
+        );
+        assert_eq!(
+            missing_files(
+                Artifact::Npm,
+                "package.json\nNOTICE\nbin/licenses/A.txt\n",
+                &wanted
+            ),
+            ["licenses/A.txt"]
+        );
+        assert_eq!(
+            missing_files(Artifact::Npm, "NOTICE\nlicenses/A.txt\n", &wanted),
+            Vec::<String>::new()
+        );
+    }
+
+    /// #315, answer 2: a platform package carries the root's `NOTICE`, each
+    /// license text it names and, once the root has it, `LICENSE`, and its
+    /// `package.json` lists them; without a text `NOTICE` names there is no
+    /// package.
+    #[test]
+    fn exe_005_a_platform_package_carries_the_license_files() {
+        let root = tempfile::tempdir().expect("a temporary root");
+        let at = |path: &str| root.path().join(path);
+        let notice = "callgate\nLicense: licenses/A.txt\n";
+        fs::write(at("NOTICE"), notice).expect("NOTICE");
+        let bin = tempfile::tempdir().expect("a binary directory");
+        let platform = &NPM_PLATFORMS[0];
+        let binary = bin.path().join(platform.exe);
+        for name in [
+            platform.exe,
+            platform.worker,
+            platform.schema_worker,
+            platform.typecheck,
+        ] {
+            fs::write(bin.path().join(name), name).expect("a binary");
+        }
+        let out = tempfile::tempdir().expect("an output directory");
+        assert!(
+            write_platform_package(root.path(), platform, &binary, &out.path().join("none"))
+                .is_err(),
+            "licenses/A.txt is missing from the root"
+        );
+
+        fs::create_dir_all(at("licenses")).expect("licenses/");
+        fs::write(at("licenses/A.txt"), "a\n").expect("a license text");
+        let package = out.path().join("package");
+        write_platform_package(root.path(), platform, &binary, &package).expect("the package");
+        assert_eq!(
+            fs::read_to_string(package.join("NOTICE")).expect("NOTICE"),
+            notice
+        );
+        assert_eq!(
+            fs::read_to_string(package.join("licenses/A.txt")).expect("the license text"),
+            "a\n"
+        );
+        assert!(
+            !package.join("LICENSE").exists(),
+            "the root has no LICENSE yet"
+        );
+        let manifest: Value = serde_json::from_str(
+            &fs::read_to_string(package.join("package.json")).expect("package.json"),
+        )
+        .expect("JSON");
+        for file in ["NOTICE", "licenses/"] {
+            assert!(
+                manifest["files"]
+                    .as_array()
+                    .expect("files")
+                    .contains(&json!(file)),
+                "{file} in {manifest}"
+            );
+        }
+
+        fs::write(at("LICENSE"), "Apache License\n").expect("LICENSE");
+        let licensed = out.path().join("licensed");
+        write_platform_package(root.path(), platform, &binary, &licensed).expect("the package");
+        assert_eq!(
+            fs::read_to_string(licensed.join("LICENSE")).expect("LICENSE"),
+            "Apache License\n"
+        );
+    }
+
+    /// #315, answer 2: the root npm package's `package.json` lists `NOTICE`
+    /// and `licenses/`, which npm does not add by itself (it adds
+    /// `LICENSE`).
+    #[test]
+    fn exe_005_the_root_npm_package_lists_its_license_files() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let manifest: Value = serde_json::from_str(
+            &fs::read_to_string(root.join("packaging/npm/callgate/package.json"))
+                .expect("package.json"),
+        )
+        .expect("JSON");
+        for file in ["NOTICE", "licenses/"] {
+            assert!(
+                manifest["files"]
+                    .as_array()
+                    .expect("files")
+                    .contains(&json!(file)),
+                "{file} in {manifest}"
+            );
+        }
     }
 }

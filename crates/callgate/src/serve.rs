@@ -598,6 +598,7 @@ pub(crate) async fn open(
             loaded.approvals.timeout,
         )
         .clocked(clock.clone())
+        .conversation_ttl(loaded.conversation_ttl)
         .stopping_with(stopping.clone());
         let mut approver = Approver::new(Arc::new(engine), journal.clone());
         if let Some(resume_ring) = &resume_ring {
@@ -640,6 +641,11 @@ pub(crate) async fn open(
     );
 
     let listing_ttl_max = loaded.listing_ttl_max;
+    // A run grant lasts at most a run's wall time and one wait for a
+    // person (R6 of the re-check of #289).
+    let run_grant_lasts =
+        std::time::Duration::from_millis(crate::config::resolve(&loaded).script.wall_ms)
+            + loaded.approvals.timeout;
     let (servers, excluded) = admit(&loaded.server_lists, loaded.servers);
     let names = servers
         .iter()
@@ -649,6 +655,22 @@ pub(crate) async fn open(
     // Budgets count in the journal's store, at `serve`'s one clock (GAT-007;
     // #266): a decision's `at_ms` and a window's `resets_at_ms` agree.
     let ledger = crate::budgets::StoreLedger::new(store.clone(), clock.clone());
+    // Scoped grants (APP-004) are kept in the same store, so a conversation
+    // grant outlives a restart and applies on every replica.
+    let grants: Arc<dyn callgate_journal::GrantStore> = store.clone();
+    // The rows no grant needs any more (R6 of the re-check of #289):
+    // expired or not readable, from this or an earlier `serve`. A revoked
+    // row stays, granting nothing, until its own expiry, so its id is never
+    // made again (F1 of the review at `ad454994`). JRN-007's retention will
+    // sweep them too.
+    match grants
+        .sweep_grants(callgate_proto::clock::now_ms(clock.as_ref()))
+        .await
+    {
+        Ok(0) => {}
+        Ok(swept) => tracing::info!(swept, "removed grants that had ended"),
+        Err(error) => tracing::warn!(error = %error, "ended grants could not be removed"),
+    }
     // Conversation taint (GAT-005) is kept in the same store, so it outlives
     // a restart and every replica on the store shares it.
     let conversations: Arc<dyn Conversations> = store;
@@ -692,6 +714,7 @@ pub(crate) async fn open(
     .sizes(resolved.sizes)
     .excluding(excluded)
     .conversations(conversations, loaded.conversation_ttl, mac_key)
+    .grants(grants, run_grant_lasts)
     .denials_per_conversation(loaded.denials_per_conversation)
     // TYP-004: results teach the types of tools without an
     // `outputSchema`, kept in the journal's store by pin.

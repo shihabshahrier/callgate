@@ -243,7 +243,7 @@ Without `--json`: the run, its script (redacted), each call in order with its ar
 - `decision` is the call's last decision. When the call asked first, it also has `"asked": {"decision_id", "rules", "code"}`, from the ask's own decision record (#238 item 2).
 - A decision has `approval_id` or `grant_id` when an approval or a grant allowed it, and `budgets` when any budget applied, each `resets_at_ms` shown as `resets_at` in RFC 3339 UTC.
 - A result has `truncated` when the result was cut, and `replayed`, how many times it was served from the recorded results on a resume. A call found with no result on a resume has `"status": "unknown"` and `"error_code": "unknown_outcome"`. The text view shows such a result as `unknown (unknown_outcome)`, and adds `served <n> times from the record` to a result that was served.
-- `approvals` and `grants` list the run's `approval` and `grant` records, with times in RFC 3339 UTC (`at`, `expires_at`). `approvals_invalid` lists its `approval_invalid` records: an answer whose token authorized nothing, with its `reason`. Each of the three appears only when the run has such a record. The text view prints each approval on a line of its own: its id, kind, items, response, approver, channel and latency.
+- `approvals` and `grants` list the run's `approval` and `grant` records, with times in RFC 3339 UTC (`at`, `expires_at`). A revoked grant has `revoked`: `{"revoker", "at"}`, from its `grant_revoked` record, and the text view prints it under the grant. `runs show <grant id>` shows a revocation alone: `grant` and `revoked` lines, or with `--json` `{"grant_id", "revoked"}`. `approvals_invalid` lists its `approval_invalid` records: an answer whose token authorized nothing, with its `reason`. Each of the three appears only when the run has such a record. The text view prints each approval on a line of its own: its id, kind, items, response, approver, channel and latency.
 - `joined` lists the resubmissions of the run's script that joined it while it waited (#341): each `{"at_ms", "conversation", "count"}`, `count` 1 but on a run's last row, which counts every join past the first 100 (the text then says `(and N more)`), the conversation as the store keys it (its `mac:<hex>` when redaction changes the client's id). It appears only when the run was joined. The text view prints them on a `joined:` line, each as its time and conversation.
 - `run.type_check` appears only for a script that ran unchecked (EXE-005): `{"state": "unchecked", "cause", "at"}`, where `cause` is `bounds`, `timeout`, `crash` or `error` (data.md, "Phase 2 records"). The text view shows `type check: unchecked (<cause>)`. A script the type check refused has `run.code` `type_error`.
 - `runs list` gains no field.
@@ -310,7 +310,7 @@ Denies the pending request `ID`, and prints the id. For a call's request, the ca
 
 ### `callgate approvals watch [--config <FILE>] [--json]`
 
-Shows each new request as APP-003 renders it, every character the fail-safe rule does not show raw escaped (`\u{1b}`), and asks: approve, deny, grant for this run with the offered constraints, or skip. Until grants take effect (APP-004), a grant is accepted and approves only the call it answers. It reads its answers from stdin. When stdin ends it watches on: at the next request it shows, it finds no answer, exits `0` and leaves that request pending. Ctrl-C ends it as it ends any program in a terminal.
+Shows each new request as APP-003 renders it, every character the fail-safe rule does not show raw escaped (`\u{1b}`), with the grant each item offers (gate.md, "Grants"), and asks: approve, deny, grant with the first item's offered constraints, or skip. The grant is for its run, or, where the item does not offer one, as for a direct call, which is a run of its own, for its conversation; an item that offers no grant has no grant choice (F7 of the review of #289). It reads its answers from stdin. When stdin ends it watches on: at the next request it shows, it finds no answer, exits `0` and leaves that request pending. Ctrl-C ends it as it ends any program in a terminal.
 
 With `--json`, each new request is one line on stdout, the local callback's request body (interface.md, "Approval callback"), key for key: each item's `arguments` as a person is shown them, and its `arguments_json`, the arguments as JSON values for a program to decide from (#428). Answers are read from stdin, one per line, in the callback's answer form, and parsed exactly as the callback's are: at most 64 KiB, strictly, and held to the request. A line that is refused is written to stderr as `{"code", "message"}`, the request stays pending, and `watch` reads on.
 
@@ -335,6 +335,27 @@ On both failing ends, `io_error` and `interrupted`, the error document `{"error"
 | `interrupted` | 130, 143 | `watch --json`: Ctrl-C (130) or SIGTERM (143) stopped it |
 
 A malformed `ID` (anything but letters, digits and `_`) is a usage error, exit 2.
+
+## `callgate grants`
+
+Lists and revokes the scoped grants approvers gave (APP-004; gate.md, "Grants"). The grants are in the discovered config's `[journal] store`; `grants` never creates the store. A grant is made only by a person answering a request with one: no `grants` command makes one.
+
+### `callgate grants list [--config <FILE>] [--json]`
+
+Lists the grants live now, neither revoked nor expired, by id: each one's id, tool, constraints, scope, expiry and the rules it answers. Constraint values are untrusted text, escaped. With the approval key ring it checks each row's seal: a row that fails it (a writer to the store made or changed it) grants nothing, so it is listed apart, by id, as failing its seal, never as live. Without the ring it says on stderr that the seals were not checked (R7 of the re-check of #289). With `--json`, `{"grants": [{"grant_id", "tool", "scope", "constraints", "rules", "labels", "expires_at", "approver", "channel", "run_id", "approval_id"}], "invalid": [<id>…], "seals_checked": <bool>}`, `expires_at` in RFC 3339 UTC. A run grant also ends with its run and is then no longer listed.
+
+### `callgate grants revoke <ID> [--config <FILE>] [--json]`
+
+Revokes the live grant `ID` (`grt_…`) by the local user, and prints the id. It matches no later call, on any `serve` on the store. The row is checked, then sealed again under the approval key ring (`callgate.approval-key`), so a revocation cleared in the store does not bring the grant back. A row that fails its seal (a writer to the store made or changed it) is revoked in the store's index and not sealed again, and the command says so on stderr: such a row grants nothing anyway. Without the key ring (its secret cannot be read) the grant is revoked in the store's index alone, which already ends it, and the command says so: "revoked; not sealed, so a writer to the store could undo it: run it again with the key ring". Run again with the ring, it seals that row, and journals nothing more. The revoked row stays, granting nothing, until the grant's own expiry, so its id is never made again; the first `serve` to start after that removes it, and then `revoke` answers `unknown_grant`. A row that fails its seal (a writer to the store made or changed it, or its key has left the approval key ring) is named so. These notes warn about what was not done, so they print under `--quiet` too. The revocation is journaled as a `grant_revoked` record with its revoker, in a chain of its own keyed by the grant's id. With `--json`, `{"revoked": <the grant, as listed>, "seal": "sealed"}`, or `"forged"` for a row that failed its seal, or `"unsealed"` without the key ring.
+
+### Failures
+
+| Code | Exit | Meaning |
+|---|---|---|
+| `unknown_grant` | 1 | `revoke`: no live grant has the id: it never existed, was revoked, or expired |
+| `journal_missing` | 1 | The store does not exist; `serve` creates it |
+| `config_invalid` | 1 | The discovered config is not valid |
+| `io_error` | 1 | The store cannot be read or written, or the revocation could not be journaled (the grant is revoked) |
 
 ## `callgate tools`
 
@@ -480,11 +501,12 @@ rules   = ["no-public-after-untrusted", "publish"]   # optional: every matching 
 | `conversation_taint` | no | The source labels the conversation has returned to the model (`conv.seen`): the gate decides with them as `serve` does with the conversation's taint from the store (GAT-005) |
 | `over_budget` | no | The budgets that are spent, by `[[budget]]` id (GAT-007). One that applies to the call refuses an allow or an ask with `budget_exceeded`, before anyone is asked; its reason leaves out a rate's reset time, since a fixture has no clock. Every other budget has counted no call. An id that names no `[[budget]]` is refused |
 | `approved` | no | `true`: a person's approval of this exact call is at hand (APP-005). An `ask` becomes an `allow` (`allowed_by: "approval"`), decided by the gate's own answer to an approval of the call. Any other verdict is left as it is, and `explain` says the approval was not used |
+| `grants` | no | The scoped grants live for the call (APP-004), an array of `{tool, constraints, rules, labels}`: the tool, `server.tool`; the arguments it requires, a table of equalities on top-level arguments (none: any arguments); the ids of the rules whose ask it answers, each a `[[rule]]` id of the policy; and the labels of the call its approver saw (none: it covers only a call with no labels). The gate decides with them as `serve` does with the live grants in the store (gate.md, "Grants"): an `ask` becomes an `allow` (`allowed_by: "grant"`, `grant_id: "grt_fixture_<n>"` for the `n`th entry) when one names the tool, its constraints equal the call's arguments, every asking rule is among its rules, and every label of the call is among its labels. A deny is left as it is |
 
 - **Labels.** With `labels`, the call has exactly those. Without them, the tool's labels are resolved as the gate resolves them (gate.md, "Where labels come from"): the policy's most specific operator entry, else `annotations` when `trust_annotations` is `true`, else the pessimistic default; then each `[[label]]` entry with `when` whose condition holds for the arguments, or cannot be evaluated. Nothing is listed from a server. `labels` together with `annotations` or `trust_annotations` is refused.
 - **Taint** lists source labels only: `untrusted`, `private`, or a source `[label_kinds]` declares. A sink there is refused.
 - **`[fixture.expect]`**: `verdict` (`allow`, `ask` or `deny`), and, when given, `code`, the decision's code (`denied_by_rule`, `no_matching_rule`, `approval_unavailable`, `budget_exceeded`, …); `rule`, the deciding rule; and `rules`, every matching rule, in any order. A fixture passes when the verdict and each one given are the decision's. An ask keeps its verdict while it is enforced as a deny: with no approval channel, its code is `approval_unavailable`; with approvals in use (`[approvals] channels`), it has no code, since it would wait for a person.
-- **Facts only.** A fixture cannot set a clock or a random value, since the gate has neither: any key not listed here (`now`, `seed`) is refused. A budget not in `over_budget` has counted no call. `grants` joins the format with APP-004, and is refused until then.
+- **Facts only.** A fixture cannot set a clock or a random value, since the gate has neither: any key not listed here (`now`, `seed`) is refused. A budget not in `over_budget` has counted no call. A grant in `grants` has no expiry: it is live.
 - **Strict.** An unknown key, a repeated key, a value of the wrong type, a label the policy does not have, or a file over its bound is `fixture_invalid`, with the file, line and column.
 
 ### `callgate policy test <FIXTURES> [--config <FILE>] [--json]`
@@ -513,13 +535,13 @@ Shows why the gate decides one call as it does: the verdict and its code, the de
  "verdict": "ask", "code": "approval_unavailable", "rule": "no-public-after-untrusted",
  "reason": "This run read untrusted content and is about to publish.", "rules": ["no-public-after-untrusted", "publish"],
  "labels": [{"label": "public", "kind": "sink", "from": "fixture", "entry": null}, {"label": "write", "kind": "sink", "from": "fixture", "entry": null}],
- "run_taint": ["untrusted"], "run_calls": 0, "conversation_taint": [], "budgets": [], "allowed_by": null, "approved": null, "approval_id": null, "policy_hash": "<64 hex>"}
+ "run_taint": ["untrusted"], "run_calls": 0, "conversation_taint": [], "budgets": [], "allowed_by": null, "approved": null, "approval_id": null, "grant_id": null, "policy_hash": "<64 hex>"}
 ```
 
 - `from` is `fixture` for the call's own `labels`, else where the gate took the label from: `operator`, `annotations`, `default` or `when`. `entry` is the operator entry's pattern or the `when` entry's condition.
 - `code` is `null` for an allow, and for an ask that would wait for a person. `rule` is `null` when no rule decided: for an allow, `no_matching_rule` and `budget_exceeded`.
 - `budgets` lists each budget that applied, with its `limit`, its `count` (its limit when `over_budget` names it, else 0) and whether it is `spent`. Text output says a spent rate's reset time is not shown in fixtures.
-- `allowed_by` says what allowed an allow, as the decision record does (data.md): `"rule"` when the policy's rules allowed it, `"approval"` for an ask that `approved` allowed, else `null`. `approved` is `null` without the key, `{"used": true}` when it allowed an ask, and `{"used": false, "verdict": "<verdict>"}` when the verdict was not an ask. `approval_id` is the approval the deciding record carries: `"apr_fixture"` when `approved` allowed an ask (the record is the gate's own answer to it), else `null`. Text output shows it as an `approval:` row, after `approved:`, when there is one.
+- `allowed_by` says what allowed an allow, as the decision record does (data.md): `"rule"` when the policy's rules allowed it, `"approval"` for an ask that `approved` allowed, `"grant"` for one that a fixture's grant allowed, else `null`; `grant_id` is that grant's, `grt_fixture_<n>`, else `null`. `approved` is `null` without the key, `{"used": true}` when it allowed an ask, and `{"used": false, "verdict": "<verdict>"}` when the verdict was not an ask. `approval_id` is the approval the deciding record carries: `"apr_fixture"` when `approved` allowed an ask (the record is the gate's own answer to it), else `null`. Text output shows it as an `approval:` row, after `approved:`, when there is one.
 
 ### Failures
 

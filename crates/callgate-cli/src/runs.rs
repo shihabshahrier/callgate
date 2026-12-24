@@ -442,15 +442,36 @@ async fn show(reader: &Reader, args: &ArgMatches, output: Output) -> Result<(), 
             return Err(Failure::new(code::AMBIGUOUS_RUN, message));
         }
     };
-    let detail = runs::show(reader, &id, now_ms())
+    let Some(detail) = runs::show(reader, &id, now_ms())
         .await
         .map_err(|error| Failure::new(code::IO_ERROR, error.to_string()))?
-        .ok_or_else(|| {
-            Failure::new(
+    else {
+        // A grant's revocation is a chain of its own, keyed by the grant's
+        // id (F9 of the review of #289).
+        let revoked = runs::revocation(reader, &id)
+            .await
+            .map_err(|error| Failure::new(code::IO_ERROR, error.to_string()))?;
+        let Some(revoked) = revoked else {
+            return Err(Failure::new(
                 code::RUN_NOT_FOUND,
                 format!("run `{}` has no entries", escape::line(&id)),
-            )
-        })?;
+            ));
+        };
+        if output.json {
+            outln!(
+                "{}",
+                escape::json(&json!({"grant_id": id, "revoked": revoked}).to_string())
+            );
+        } else if !output.quiet {
+            outln!(
+                "grant    {}\nrevoked  by {} at {}",
+                escape::line(&id),
+                escape::line(revoked["revoker"].as_str().unwrap_or("-")),
+                escape::line(revoked["at"].as_str().unwrap_or("-")),
+            );
+        }
+        return Ok(());
+    };
     if output.json {
         outln!("{}", escape::json(&detail.json().to_string()));
     } else if !output.quiet {
@@ -629,6 +650,42 @@ fn show_text(detail: &Detail) -> String {
                 "  {}  an answer's token authorized nothing: {}",
                 field(invalid, "approval_id"),
                 field(invalid, "reason")
+            );
+        }
+    }
+    if !detail.grants.is_empty() || !detail.grants_invalid.is_empty() {
+        let _ = writeln!(out, "\ngrants:");
+        let field = |value: &Value, key: &str| escape::line(value[key].as_str().unwrap_or("-"));
+        for grant in &detail.grants {
+            let constraints = grant["constraints"]
+                .as_object()
+                .map_or_else(|| "any arguments".to_owned(), escape::constraints);
+            let _ = writeln!(
+                out,
+                "  {}  allow {} where {constraints}, for this {}, until {}, by {} via {}",
+                field(grant, "grant_id"),
+                field(grant, "tool"),
+                field(grant, "scope"),
+                grant["expires_at"]
+                    .as_str()
+                    .map_or_else(|| "the run's end".to_owned(), escape::line),
+                field(grant, "approver"),
+                field(grant, "channel"),
+            );
+            if grant["revoked"].is_object() {
+                let _ = writeln!(
+                    out,
+                    "    revoked by {} at {}",
+                    field(&grant["revoked"], "revoker"),
+                    field(&grant["revoked"], "at"),
+                );
+            }
+        }
+        for invalid in &detail.grants_invalid {
+            let _ = writeln!(
+                out,
+                "  {}  a grant row failed its seal and granted nothing",
+                field(invalid, "grant_id"),
             );
         }
     }

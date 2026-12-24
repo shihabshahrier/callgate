@@ -178,8 +178,8 @@ Each decision records the context, the choice, the alternatives considered, and 
 - **How it stays true:**
   - `cargo deny check` fails on any license beyond these.
   - `exe_005_notice_names_each_crate_at_its_locked_version` (`xtask`) fails when `NOTICE` names a crate at another version than `Cargo.lock`, or leaves out `monty` or `colored` when the lock has them.
-  - `cargo xtask package --check` fails on a crate package, the wheel or the sdist that lacks `NOTICE` or a license text `NOTICE` names. It also fails on one without `LICENSE` once the repository root has that file (O1). Phase 3's archives and images take the same check when they are built.
-  - `exe_005_each_published_crate_holds_the_root_license_files` keeps each published crate's copies equal to the root's files.
+  - `cargo xtask package --check` fails on a crate package, the wheel, the sdist or an npm package (the root one and this machine's platform one, as `npm pack --dry-run --json` lists them) that lacks `NOTICE` or a license text `NOTICE` names. It also fails on one without `LICENSE` once the repository root has that file (O1). Phase 3's archives and images take the same check when they are built.
+  - `exe_005_each_published_crate_holds_the_root_license_files` keeps the copies in each published crate and in the root npm package equal to the root's files; `cargo xtask npm-platform` copies them into a platform package.
 - **Not allowed without the owner:** a fourth license, or MPL-2.0 for another crate. Either is a new owner item, not an entry in `deny.toml`.
 
 ## Crate stack (2026-11-01)
@@ -189,7 +189,7 @@ Each decision records the context, the choice, the alternatives considered, and 
 | Async runtime | tokio | latest 1.x | MIT |
 | MCP client and server | rmcp | 3.8 | Apache-2.0 |
 | HTTP server | axum (with rmcp `StreamableHttpService`) | latest | MIT |
-| Python Tier 0 | monty, monty-type-checking | 1.4 | MIT |
+| Python Tier 0 | monty, monty-type-checking | 1.7 | MIT; Python-2.0.1 for the three CPython modules `monty` embeds (ADR-020) |
 | JS Tier 0 | rquickjs | 0.14 | MIT |
 | TS strip, JS parse | oxc | 0.156 | MIT |
 | Python parse | ruff_python_parser | 0.0.21 (Monty's pin) | MIT |
