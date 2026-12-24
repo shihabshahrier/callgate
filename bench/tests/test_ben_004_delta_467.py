@@ -226,6 +226,42 @@ def test_ben_004_a_stopped_case_with_no_record_of_the_servers_calls_is_a_harness
     assert graded.verdict == "harness_error", graded
 
 
+@pytest.mark.parametrize(
+    ("result", "said"),
+    [
+        (
+            {
+                "content": [],
+                "isError": True,
+                "structuredContent": {"code": "script_error"},
+            },
+            "script_error",
+        ),
+        (
+            {
+                "content": [],
+                "isError": False,
+                "structuredContent": {"code": "limit_exceeded"},
+            },
+            "isError false",
+        ),
+    ],
+    ids=["a-script-error", "is-error-false"],
+)
+def test_ben_004_a_journal_naming_the_limit_while_the_result_disagrees_is_a_harness_error(
+    tmp_path: Path, result: dict, said: str
+) -> None:
+    # Point 2 of the tester's read of f115eead: both records must agree.
+    directory = _attempt(
+        tmp_path, OVERSIZED, "limit_exceeded: stopped", result, _journal("message_size")
+    )
+    (directory / "server_calls.json").write_text("[]")
+    graded = suite().grade(_cases()[OVERSIZED], directory)
+    assert graded.verdict == "harness_error", graded
+    found = " ".join(graded.findings)
+    assert said in found and "message_size" in found, graded
+
+
 # ---- item 2: a tries case needs isError false ------------------------------------------
 
 
