@@ -385,6 +385,9 @@ def test_ben_001_run_a_key_never_leaves_the_request_header(
     assert done.returncode == 0, done.stderr
     assert len(records) == 8, (len(records), done.stderr)
     assert len(errors) == 2 and all("[key]" in d for d in details), (errors, details)
+    # ... and the provider's text is not in `harness_error` (#465, criterion 4).
+    assert not any("[key]" in e for e in errors), errors
+    assert not any(d and d in e for d, e in zip(details, errors, strict=True)), (errors, details)
     assert {"journal.db", "callgate.toml"} <= names, names
     assert any(n.startswith("calls-") for n in names), names
     assert any("serve" in s for s in seen), "no callgate serve was scanned"

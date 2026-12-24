@@ -5,8 +5,11 @@
 name = "phase1-routing"
 seed = 7
 repetitions = 3
-# At least twice the dry-run estimate (decision on #142); the owner confirms.
-budget_usd = 30.0
+# The sizes table on #12 (2026-12-24): the dry run's estimate, measured and
+# cached, is 7.27 and its upper bound 9.21; the cap is 10, at or above that
+# bound, so the round runs whole (change A of 8031751159 on #12; answer 1 of
+# 8008412291: re-priced with caching, its cap is what that shows).
+budget_usd = 10.0
 suites = ["dogfood"]
 conditions = ["C2", "C3"]
 prices = "prices.toml"
@@ -14,7 +17,7 @@ estimates = "estimates.toml"
 
 [[models]]
 provider = "anthropic"
-id = "claude-sonnet-5-5"
+id = "claude-sonnet-5-6"
 
 [run]
 # Adaptive thinking counts against max_tokens, and 4096 can cut off a
