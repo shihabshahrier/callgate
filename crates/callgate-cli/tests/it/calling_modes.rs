@@ -864,6 +864,10 @@ async fn exe_005_a_bare_name_hint_says_how_each_tool_can_be_called() {
         "",
     );
     let (_serve, client) = project.serve().await;
+    // As a client does first, so svc's listing is kept: a hint reads the
+    // kept listings only (A-3 of the delta read of #251).
+    let found = call(&client, "search_tools", json!({"query": "ping"})).await;
+    assert_ne!(found.is_error, Some(true), "{found:?}");
     for (bare, said) in [
         ("ping", "Call `svc.ping` with `call_tool`."),
         ("secret", "Call `svc.secret` from a script."),

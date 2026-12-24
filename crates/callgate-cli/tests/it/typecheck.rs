@@ -162,6 +162,22 @@ async fn call(client: &Client, tool: &str, arguments: Value) -> CallToolResult {
     .expect("a tool result, not a protocol error")
 }
 
+/// What a client does before it calls a tool: lists the servers' tools
+/// (`search_tools` in code mode, `tools/list` in passthrough), so their
+/// listings are kept. A bare name's hint reads the kept listings only and
+/// lists nothing (A-3 of the delta read of #251).
+async fn list_first(client: &Client, passthrough: bool) {
+    if passthrough {
+        tokio::time::timeout(LIMIT, client.list_all_tools())
+            .await
+            .expect("tools/list in time")
+            .expect("tools/list");
+    } else {
+        let found = call(client, "search_tools", json!({"query": "lookup"})).await;
+        assert_ne!(found.is_error, Some(true), "{found:?}");
+    }
+}
+
 async fn run(client: &Client, script: &str) -> CallToolResult {
     call(client, "execute_code", json!({"code": script})).await
 }
@@ -553,6 +569,7 @@ async fn exe_005_runtime_bare_name_error_names_the_namespaced_call() {
 async fn exe_005_bare_name_in_code_mode_names_the_namespaced_tool() {
     let project = Project::new("code");
     let (_serve, client) = project.serve().await;
+    list_first(&client, false).await;
     let result = call(
         &client,
         "call_tool",
@@ -576,6 +593,7 @@ async fn exe_005_bare_name_in_code_mode_names_the_namespaced_tool() {
 async fn exe_005_bare_name_offered_by_two_servers_lists_them() {
     let project = Project::new("code");
     let (_serve, client) = project.serve().await;
+    list_first(&client, false).await;
     let result = call(
         &client,
         "call_tool",
@@ -631,6 +649,7 @@ async fn exe_005_unknown_name_offered_by_none_is_unchanged() {
 async fn exe_005_bare_name_in_passthrough_names_the_server_tool_form() {
     let project = Project::new("passthrough");
     let (_serve, client) = project.serve().await;
+    list_first(&client, true).await;
     let result = call(
         &client,
         "list_issues",
