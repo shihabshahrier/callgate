@@ -701,6 +701,61 @@ impl WalIndex {
     }
 }
 
+/// What a failure of the restart test shows (#460): the wal-index
+/// header's counters and read marks (`journal.db-shm`, read through
+/// [`kept_open`], taking no lock), and the `-wal` header's checkpoint
+/// sequence and salts. `None` for a file, or a part, that is not there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code, reason = "read through Debug, in failure messages")]
+struct WalState {
+    /// `mxFrame` (bytes 16 to 19): the frames in the WAL.
+    mx_frame: Option<u32>,
+    /// `nBackfill` (bytes 96 to 99): the frames copied into `journal.db`.
+    backfill: Option<u32>,
+    /// `nBackfillAttempted` (bytes 128 to 131).
+    attempted: Option<u32>,
+    /// `aReadMark[0..5]` (bytes 100 to 119).
+    read_marks: Option<[u32; 5]>,
+    /// The `-wal` header's checkpoint sequence (bytes 12 to 15).
+    sequence: Option<u32>,
+    /// The `-wal` header's salts (bytes 16 to 23).
+    salts: Option<[u32; 2]>,
+}
+
+impl WalState {
+    fn read(setup: &Setup) -> Self {
+        use std::os::unix::fs::FileExt as _;
+        let mut header = [0u8; WalIndex::HEADER];
+        let shm =
+            kept_open(&setup.shm()).is_some_and(|shm| shm.read_exact_at(&mut header, 0).is_ok());
+        // The counters are in the host's byte order, as SQLite keeps them.
+        let word = |at: usize| {
+            u32::from_ne_bytes([header[at], header[at + 1], header[at + 2], header[at + 3]])
+        };
+        // `-wal` is read whole: SQLite takes no lock on it, so opening and
+        // closing it lets none go.
+        let wal = std::fs::read(setup.wal()).unwrap_or_default();
+        let big = |at: usize| {
+            wal.get(at..at + 4)
+                .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+        };
+        Self {
+            mx_frame: shm.then(|| word(16)),
+            backfill: shm.then(|| word(96)),
+            attempted: shm.then(|| word(128)),
+            read_marks: shm.then(|| std::array::from_fn(|i| word(100 + 4 * i))),
+            sequence: big(12),
+            salts: big(16).zip(big(20)).map(|(one, two)| [one, two]),
+        }
+    }
+
+    /// Every frame in the WAL is copied, and there is one: the state in
+    /// which a commit that finds no reader restarts the WAL.
+    fn all_copied(&self) -> bool {
+        matches!((self.mx_frame, self.backfill), (Some(frames), Some(copied)) if frames > 0 && copied == frames)
+    }
+}
+
 /// Every run's chain verifies, the store opened as a restarted `serve`
 /// opens it.
 async fn every_chain_verifies(journal: &Path, after: &str) {
@@ -757,19 +812,43 @@ async fn jrn_001_calls_are_answered_while_the_task_is_inside_a_checkpoint() {
 /// restarts the WAL itself (SQLite's own fallback) and is answered. Once
 /// the task goes on, nothing waits on the write turn: later calls are
 /// answered too.
+///
+/// The hold is the one after the cycle that copied the first call's
+/// frames (#460). The store's open arms the task too, so the `quiet` stage
+/// stands in for the quiet time: without it, the first trigger a second
+/// after the open could copy the open's frames and hold before the first
+/// call commits, and that call's commit would restart the WAL before
+/// `before` is read. The stage is released only once every record of the
+/// first call is committed (its run's, and its type sample, which
+/// `get_tool` waits for), so no commit comes between that cycle and the
+/// test's call.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn jrn_001_a_call_restarts_the_wal_itself_while_the_task_waits_to() {
     let setup = Setup::new();
-    let serve = setup.serve("serve", &["restart_write"]).await;
+    let serve = setup.serve("serve", &["quiet", "restart_write"]).await;
     note(&serve.client).await;
+    call(&serve.client, "get_tool", json!({"name": "svc.note"})).await;
+    finished_runs(&setup.journal(), 1).await;
+    setup.held("quiet").await;
+    setup.release("quiet");
     setup.held("restart_write").await;
 
+    let at_before = WalState::read(&setup);
+    assert!(
+        at_before.all_copied(),
+        "the task held before its restart write with the WAL not all copied: {at_before:?}; \
+         serve's log:\n{}",
+        std::fs::read_to_string(&serve.log).unwrap_or_default()
+    );
     let before = wal_checkpoint_sequence(&setup.wal()).expect("a WAL header");
     note(&serve.client).await;
+    let after = WalState::read(&setup);
     assert_eq!(
         wal_checkpoint_sequence(&setup.wal()),
         Some(before.wrapping_add(1)),
-        "the call's commit did not restart the WAL"
+        "the call's commit did not restart the WAL: at `before` {at_before:?}, after the \
+         call {after:?}; serve's log:\n{}",
+        std::fs::read_to_string(&serve.log).unwrap_or_default()
     );
 
     setup.release("restart_write");
