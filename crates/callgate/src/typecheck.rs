@@ -694,20 +694,13 @@ fn describe(finding: &Finding, secrets: &LoadedSecrets) -> String {
     }
 }
 
-/// `name`, redacted, with any control character escaped: a name from the
-/// script is the model's text.
+/// `name`, redacted, then escaped by the project's rule for untrusted
+/// text (`callgate_proto::text`; C2 of the review of #251): control,
+/// bidi, zero-width and other invisible characters, and a stack of marks,
+/// are written as escapes. A name from the script is the model's text,
+/// and the checker's answer is untrusted.
 fn shown(name: &str, secrets: &LoadedSecrets) -> String {
-    secrets
-        .text(name)
-        .chars()
-        .flat_map(|c| -> Vec<char> {
-            if c.is_control() {
-                c.escape_default().collect()
-            } else {
-                vec![c]
-            }
-        })
-        .collect()
+    callgate_proto::text::escape_untrusted(&secrets.text(name), false)
 }
 
 #[cfg(test)]

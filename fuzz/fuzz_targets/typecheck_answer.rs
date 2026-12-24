@@ -5,12 +5,47 @@
 //! byte stream decodes to messages that keep every bound, or to an error,
 //! without panics or allocating past 16 times its size plus 64 KiB,
 //! whatever a length prefix claims.
+//!
+//! C2 of the architect's review of #251: each decoded answer is also read
+//! against a fixed request (`check_answer`), without panics, and one it
+//! lets through holds only what the request can: lines of the script,
+//! tools of its stubs, their parameters, calls the script may make, and
+//! names of identifier shape.
 #![no_main]
 
+use std::sync::LazyLock;
+
 use callgate_proto::typecheck::{
-    CheckerMessage, MAX_CANDIDATES, MAX_FINDINGS, MAX_NAME_BYTES, decode_checker_message,
+    CheckRequest, CheckerMessage, FindingKind, Functions, MAX_CANDIDATES, MAX_FINDINGS,
+    MAX_NAME_BYTES, check_answer, decode_checker_message,
 };
 use libfuzzer_sys::fuzz_target;
+
+/// The request every answer is read against: three lines, two tools.
+static REQUEST: LazyLock<(CheckRequest, Functions)> = LazyLock::new(|| {
+    (
+        CheckRequest {
+            script: "a = repo.list_issues(owner=1)\nb = alpha.lookup()\nlookup(key=2)\n".into(),
+            stubs: String::new(),
+            callable: vec!["repo.list_issues".into(), "alpha.lookup".into()],
+        },
+        Functions::from([
+            (
+                "repo.list_issues".to_owned(),
+                vec!["owner".to_owned(), "repo".to_owned()],
+            ),
+            ("alpha.lookup".to_owned(), vec!["key".to_owned()]),
+        ]),
+    )
+});
+
+/// An identifier's shape, as the host reads one, written apart from
+/// `check_answer`'s.
+fn identifier(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with(|c: char| c.is_numeric())
+        && name.chars().all(|c| c == '_' || c.is_alphanumeric())
+}
 
 // Ruling 3 on #232: what one input may make the parser allocate.
 #[global_allocator]
@@ -34,6 +69,47 @@ fuzz_target!(|data: &[u8]| {
                 assert!(finding.line >= 1 && finding.column >= 1);
                 assert!(finding.tool.len() <= MAX_NAME_BYTES);
                 assert!(finding.candidates.len() <= MAX_CANDIDATES);
+            }
+        }
+        let (request, functions) = &*REQUEST;
+        if check_answer(request, functions, &message).is_ok() {
+            if let CheckerMessage::Checked {
+                findings,
+                findings_total,
+            } = &message
+            {
+                assert!(!findings.is_empty() || *findings_total == 0);
+                for finding in findings {
+                    assert!(finding.line <= 4, "line {}", finding.line);
+                    assert!(finding.argument.as_deref().is_none_or(identifier));
+                    match finding.kind {
+                        FindingKind::UnknownTool => {
+                            assert!(finding.tool.split('.').all(identifier));
+                            assert!(finding.expected.is_empty());
+                        }
+                        FindingKind::BareName => {
+                            assert!(identifier(&finding.tool));
+                            assert!(finding.expected.is_empty());
+                            assert!(
+                                finding
+                                    .candidates
+                                    .iter()
+                                    .all(|c| request.callable.contains(c))
+                            );
+                        }
+                        _ => {
+                            let tool = finding.tool.strip_prefix("tools.").unwrap_or(&finding.tool);
+                            let parameters = functions.get(tool).expect("a tool of the stubs");
+                            for name in &finding.expected {
+                                assert!(
+                                    parameters.contains(name)
+                                        || name.strip_prefix("**").is_some_and(identifier),
+                                    "{name}"
+                                );
+                            }
+                        }
+                    }
+                }
             }
         }
         rest = &rest[used..];

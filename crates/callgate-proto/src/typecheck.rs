@@ -127,15 +127,133 @@ impl CheckerMessage {
 /// A quarantined tool's function has none.
 pub type Functions = BTreeMap<String, Vec<String>>;
 
+/// The package a script may reach every server's module through
+/// (`tools.repo.list_issues`), as the worker binds it.
+const TOOLS_PACKAGE: &str = "tools";
+
 /// Whether `answer`, a checker's answer to `request` (whose stubs hold
-/// `functions`), fits it (C2 of the architect's review of #251; its API
-/// only so far: every answer fits).
+/// `functions`), fits it (C2 of the architect's review of #251). One
+/// checker serves every session for many checks, so a checker one script
+/// took over must not refuse another session's script with text of its
+/// choosing; the host has the request, so it reads the answer against it:
+///
+/// - `findings: []` with a total above 0 is no answer;
+/// - each finding's `line` is a line of the script (lines end at `\n`, as
+///   the checker counts them);
+/// - an unknown tool is `module.attribute` of identifier shape, with no
+///   expected names; a bare name is an identifier, and each candidate is a
+///   call the request lets the script make (`callable`);
+/// - any other finding names a function of the stubs (`module.function`,
+///   or through `tools.`), each expected name is one of its parameters or
+///   one `**` parameter of identifier shape, its argument is of identifier
+///   shape, and a missing argument is one of its parameters.
+///
+/// What the shape and bounds of each finding are is
+/// [`CheckerMessage::check`]'s, which decoding runs first.
 pub fn check_answer(
-    _request: &CheckRequest,
-    _functions: &Functions,
-    _answer: &CheckerMessage,
+    request: &CheckRequest,
+    functions: &Functions,
+    answer: &CheckerMessage,
 ) -> Result<(), ProtocolError> {
+    let CheckerMessage::Checked {
+        findings,
+        findings_total,
+    } = answer
+    else {
+        return Ok(());
+    };
+    let refused = |reason: &str| ProtocolError::Malformed {
+        reason: format!("the type checker's answer does not fit its request: {reason}"),
+    };
+    if findings.is_empty() && *findings_total > 0 {
+        return Err(refused("no findings, and a total above 0"));
+    }
+    let lines = request.script.matches('\n').count().saturating_add(1);
+    for finding in findings {
+        if usize::try_from(finding.line).unwrap_or(usize::MAX) > lines {
+            return Err(refused("a line past the script"));
+        }
+        if let Some(argument) = &finding.argument {
+            if !is_identifier(argument) {
+                return Err(refused("an argument that is no identifier"));
+            }
+        }
+        match finding.kind {
+            FindingKind::UnknownTool => {
+                let parts: Vec<&str> = finding.tool.split('.').collect();
+                let named = match parts.as_slice() {
+                    [module, attribute] => is_identifier(module) && is_identifier(attribute),
+                    [TOOLS_PACKAGE, module, attribute] => {
+                        is_identifier(module) && is_identifier(attribute)
+                    }
+                    _ => false,
+                };
+                if !named {
+                    return Err(refused("an unknown tool that is not `module.attribute`"));
+                }
+                if !finding.expected.is_empty() {
+                    return Err(refused("an unknown tool with parameters"));
+                }
+            }
+            FindingKind::BareName => {
+                if !is_identifier(&finding.tool) {
+                    return Err(refused("a bare name that is no identifier"));
+                }
+                if !finding.expected.is_empty() {
+                    return Err(refused("a bare name with parameters"));
+                }
+                if !finding
+                    .candidates
+                    .iter()
+                    .all(|candidate| request.callable.contains(candidate))
+                {
+                    return Err(refused("a candidate the script may not call"));
+                }
+            }
+            FindingKind::UnknownArgument
+            | FindingKind::MissingArgument
+            | FindingKind::ArgumentType
+            | FindingKind::PositionalArgument => {
+                let tool = finding.tool.strip_prefix("tools.").unwrap_or(&finding.tool);
+                let Some(parameters) = functions.get(tool) else {
+                    return Err(refused("a tool its stubs do not hold"));
+                };
+                let mut keywords = 0;
+                for name in &finding.expected {
+                    match name.strip_prefix("**") {
+                        Some(keyword) if is_identifier(keyword) => keywords += 1,
+                        Some(_) => return Err(refused("a `**` parameter that is no identifier")),
+                        None if parameters.contains(name) => {}
+                        None => return Err(refused("an expected name that is no parameter")),
+                    }
+                }
+                if keywords > 1 {
+                    return Err(refused("more than one `**` parameter"));
+                }
+                if finding.kind == FindingKind::MissingArgument
+                    && !finding
+                        .argument
+                        .as_ref()
+                        .is_some_and(|argument| parameters.contains(argument))
+                {
+                    return Err(refused("a missing argument that is no parameter"));
+                }
+            }
+        }
+    }
     Ok(())
+}
+
+/// Whether `name` has an identifier's shape: a letter or `_`, then
+/// letters, digits and `_`. Python allows more (its identifiers are
+/// Unicode's XID classes), but a letter here is `char::is_alphabetic`, so
+/// a format character, a bidi control or a mark never passes.
+fn is_identifier(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|first| first == '_' || first.is_alphabetic())
+        && chars.all(|c| c == '_' || c.is_alphanumeric())
 }
 
 /// Decodes one checker message from the start of `buf` (the host's side):
