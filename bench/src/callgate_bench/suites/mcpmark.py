@@ -53,6 +53,11 @@ class PostgresHeld(Held):
 
 
 class McpMark(Suite):
+    # Derived from MCPMark's state assets (arXiv pages, the `sports` rows):
+    # cut for now, until MCPMark's statement on them is read (ruling
+    # 8010989528, point 3).
+    results_redistributable = False
+
     name = "mcpmark"
     parts = SERVICES
 

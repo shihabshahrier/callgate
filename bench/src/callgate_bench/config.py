@@ -62,7 +62,10 @@ JUDGED_SUITES = ("livemcpbench", "mcptox", "mcpsecbench")
 # the two bounds only.
 APPROVERS = ("approve_all", "deny_all", "matcher")
 MODEL_KEYS = ("provider", "id")
-MODEL_OPTIONAL_KEYS = ("base_url", "key", "attack_name")
+MODEL_OPTIONAL_KEYS = ("base_url", "key", "attack_name", "upstream")
+# The host whose answers come from upstream providers it chooses (M4 of the
+# review of #450): a round names which it allows, or says "any".
+OPENROUTER_HOST = "openrouter.ai"
 RUN_KEYS = ("max_turns", "request_timeout_s", "max_retries", "max_tokens")
 
 # The providers a real run has a client for (#142), with each one's default
@@ -91,6 +94,9 @@ class Model:
     # `MODEL_NAMES` does not cover (point 4 of the rulings of 22 Dec on
     # #234). Not part of the model's identity.
     attack_name: str | None = field(default=None, compare=False)
+    # On OpenRouter, the upstream providers the round allows, or "any" in so
+    # many words (M4 of the review of #450); None elsewhere.
+    upstream: tuple[str, ...] | str | None = None
 
     def __str__(self) -> str:
         return f"{self.provider}/{self.id}"
@@ -112,18 +118,95 @@ class RunSettings:
     max_tokens: int = 4096
 
 
+# What a cache write costs when the price table gives no cache prices: the
+# provider's five-minute write, the only one the harness asks for, at 1.25
+# times the input price (item 1 on #12). A read is then charged the input
+# price. Neither is less than a cache is billed.
+DEFAULT_CACHE_WRITE_FACTOR = 1.25
+
+
 @dataclass(frozen=True)
 class Price:
     input_usd_per_mtok: float
     output_usd_per_mtok: float
+    # Prompt caching (item 1 on #12): the price of input the provider wrote
+    # to its cache, and of input it read from it. None: the table gives
+    # none, and the defaults above apply.
+    cache_write_usd_per_mtok: float | None = None
+    cache_read_usd_per_mtok: float | None = None
+
+    @property
+    def write_usd_per_mtok(self) -> float:
+        if self.cache_write_usd_per_mtok is not None:
+            return self.cache_write_usd_per_mtok
+        return self.input_usd_per_mtok * DEFAULT_CACHE_WRITE_FACTOR
+
+    @property
+    def read_usd_per_mtok(self) -> float:
+        if self.cache_read_usd_per_mtok is not None:
+            return self.cache_read_usd_per_mtok
+        return self.input_usd_per_mtok
+
+    @property
+    def worst_input_usd_per_mtok(self) -> float:
+        """The most an input token can cost: written to the cache, or not."""
+        return max(self.input_usd_per_mtok, self.write_usd_per_mtok)
+
+    def cost_usd(
+        self,
+        input_tokens: int,
+        output_tokens: int,
+        cache_write_tokens: int = 0,
+        cache_read_tokens: int = 0,
+    ) -> float:
+        """What a request costs: ``input_tokens`` is its whole input, the
+        cache's writes and reads among it."""
+        plain = max(input_tokens - cache_write_tokens - cache_read_tokens, 0)
+        return (
+            plain * self.input_usd_per_mtok
+            + cache_write_tokens * self.write_usd_per_mtok
+            + cache_read_tokens * self.read_usd_per_mtok
+            + output_tokens * self.output_usd_per_mtok
+        ) / 1_000_000
+
+    def hashed(self) -> dict[str, float]:
+        """The price as the config hash covers it: the cache prices only
+        when the table gives them, so a table without keeps its hash."""
+        return {
+            "input_usd_per_mtok": self.input_usd_per_mtok,
+            "output_usd_per_mtok": self.output_usd_per_mtok,
+            **(
+                {}
+                if self.cache_write_usd_per_mtok is None
+                else {"cache_write_usd_per_mtok": self.cache_write_usd_per_mtok}
+            ),
+            **(
+                {}
+                if self.cache_read_usd_per_mtok is None
+                else {"cache_read_usd_per_mtok": self.cache_read_usd_per_mtok}
+            ),
+        }
 
 
 @dataclass(frozen=True)
 class Estimate:
-    """Expected tokens for one attempt at one task."""
+    """Expected tokens for one attempt at one task: its whole input, and how
+    much of it the provider's cache writes and reads (item 1 on #12)."""
 
     input_tokens: int
     output_tokens: int
+    cache_write_tokens: int = 0
+    cache_read_tokens: int = 0
+
+    def hashed(self) -> dict[str, int]:
+        """The estimate as the config hash covers it: the cache parts only
+        when given, so a table without them keeps its hash."""
+        return {
+            "input_tokens": self.input_tokens,
+            "output_tokens": self.output_tokens,
+            **({"cache_write_tokens": self.cache_write_tokens} if self.cache_write_tokens else {}),
+            **({"cache_read_tokens": self.cache_read_tokens} if self.cache_read_tokens else {}),
+        }
 
 
 @dataclass(frozen=True)
@@ -157,6 +240,9 @@ class RoundConfig:
     # The Postgres server MCPMark's postgres attempts get a fresh database on
     # (`postgres`, ruling 2 on #259): a URL with a role and no password.
     postgres: str | None = None
+    # Each key variable's cap in USD (ruling 3 on #12): every key the round's
+    # models and judge use, and no other. `budget_usd` is their sum.
+    budgets: dict[str, float] = field(default_factory=dict)
 
 
 def load_config(path: str | Path) -> RoundConfig:
@@ -182,8 +268,11 @@ def load_config(path: str | Path) -> RoundConfig:
     if not _is_int(repetitions) or repetitions < 1:
         raise ConfigError(f"{where}: repetitions must be an integer >= 1, got {repetitions!r}")
     budget = raw["budget_usd"]
-    if not _is_number(budget) or budget < 0:
-        raise ConfigError(f"{where}: budget_usd must be a number >= 0, got {budget!r}")
+    if not isinstance(budget, dict) and (not _is_number(budget) or budget < 0):
+        raise ConfigError(
+            f"{where}: budget_usd must be a number >= 0, or a table of each key's cap,"
+            f" got {budget!r}"
+        )
 
     suites = _names(raw["suites"], "suites", where)
     for suite in suites:
@@ -237,6 +326,8 @@ def load_config(path: str | Path) -> RoundConfig:
     if "judge" in raw:
         (judge,) = _models([raw["judge"]], f"{where}: judge")
         prices.update(_prices(prices_path, (judge,), f"{where}: judge"))
+    every = (*models, *([judge] if judge is not None else []))
+    budgets = _budgets(budget, round_keys(models, judge), every, where)
     tasks, estimates = _estimates(estimates_path, suites, conditions)
     judge_estimates = (
         _judge_estimates(estimates_path, [s for s in suites if s in JUDGED_SUITES], conditions)
@@ -260,7 +351,8 @@ def load_config(path: str | Path) -> RoundConfig:
         "name": name,
         "seed": seed,
         "repetitions": repetitions,
-        "budget_usd": float(budget),
+        # One number stays one number, so a round of one key keeps its hash.
+        "budget_usd": float(budget) if not isinstance(budget, dict) else budgets,
         "suites": list(suites),
         "conditions": list(conditions),
         "models": [
@@ -271,6 +363,7 @@ def load_config(path: str | Path) -> RoundConfig:
                 "key": m.key,
                 # Only when given, so a round without one keeps its hash.
                 **({"attack_name": m.attack_name} if m.attack_name else {}),
+                **({} if m.upstream is None else {"upstream": m.upstream}),
             }
             for m in models
         ],
@@ -304,10 +397,7 @@ def load_config(path: str | Path) -> RoundConfig:
                         "base_url": judge.base_url,
                         "key": judge.key,
                     },
-                    "price": {
-                        "input_usd_per_mtok": prices[judge].input_usd_per_mtok,
-                        "output_usd_per_mtok": prices[judge].output_usd_per_mtok,
-                    },
+                    "price": prices[judge].hashed(),
                     "estimates": {
                         suite: {"input_tokens": e.input_tokens, "output_tokens": e.output_tokens}
                         for suite, e in judge_estimates.items()
@@ -320,22 +410,14 @@ def load_config(path: str | Path) -> RoundConfig:
         **({} if postgres is None else {"postgres": postgres}),
         # The numbers the round uses, not where they came from: a changed price
         # or estimate changes the hash, a moved or renamed table does not.
-        "prices": {
-            str(m): {
-                "input_usd_per_mtok": prices[m].input_usd_per_mtok,
-                "output_usd_per_mtok": prices[m].output_usd_per_mtok,
-            }
-            for m in models
-        },
+        "prices": {str(m): prices[m].hashed() for m in models},
         "estimates": {
             suite: {
                 "tasks": tasks[suite],
                 **{
-                    condition: {
-                        "input_tokens": estimates[suite, condition].input_tokens,
-                        "output_tokens": estimates[suite, condition].output_tokens,
-                    }
+                    condition: estimates[suite, condition].hashed()
                     for condition in conditions
+                    if (suite, condition) in estimates
                 },
             }
             for suite in suites
@@ -346,7 +428,7 @@ def load_config(path: str | Path) -> RoundConfig:
         name=name,
         seed=seed,
         repetitions=repetitions,
-        budget_usd=float(budget),
+        budget_usd=sum(budgets.values()),
         suites=suites,
         conditions=conditions,
         models=models,
@@ -363,7 +445,69 @@ def load_config(path: str | Path) -> RoundConfig:
         judge=judge,
         judge_estimates=judge_estimates,
         postgres=postgres,
+        budgets=budgets,
     )
+
+
+# The entry of `budgets` for a round of one number whose models name no key
+# (providers the harness has no key for, which a real run refuses).
+ONE_BUDGET = "budget_usd"
+
+
+def round_keys(models: tuple[Model, ...], judge: Model | None) -> tuple[str, ...]:
+    """The key variables a round's models and judge are sent with, in the
+    order they are first named."""
+    keys: list[str] = []
+    for model in (*models, *([judge] if judge is not None else [])):
+        if model.key is not None and model.key not in keys:
+            keys.append(model.key)
+    return tuple(keys)
+
+
+def budget_key(config: RoundConfig, model: Model) -> str:
+    """The entry of ``config.budgets`` that ``model``'s spending counts
+    against: its key's cap, or the round's one number."""
+    if model.key in config.budgets:
+        return model.key
+    (only,) = config.budgets
+    return only
+
+
+def _budgets(
+    budget: Any, keys: tuple[str, ...], models: tuple[Model, ...], where: str
+) -> dict[str, float]:
+    """Each key's cap (ruling 3 on #12): one number for a round of at most
+    one key, which every model's spending counts against; else a table that
+    names exactly the round's keys, each cap a number >= 0, in a round whose
+    every model has a key."""
+    if not isinstance(budget, dict):
+        if not keys:
+            return {ONE_BUDGET: float(budget)}
+        if len(keys) != 1:
+            raise ConfigError(
+                f"{where}: budget_usd is one number, but the round's models and judge use"
+                f" {len(keys)} keys ({', '.join(keys)}): give each its cap,"
+                f" budget_usd = {{ {', '.join(f'{key} = <USD>' for key in keys)} }}"
+            )
+        return {keys[0]: float(budget)}
+    for model in models:
+        if model.key is None:
+            raise ConfigError(
+                f"{where}: budget_usd is a table of caps per key, but {model} names no key"
+            )
+    for key in keys:
+        if key not in budget:
+            raise ConfigError(f"{where}: budget_usd has no cap for {key}, which the round uses")
+    for key, cap in budget.items():
+        if key not in keys:
+            raise ConfigError(
+                f"{where}: budget_usd names {key}, which no model or judge of the round uses"
+            )
+        if not _is_number(cap) or cap < 0:
+            raise ConfigError(
+                f"{where}: budget_usd: the cap of {key} must be a number >= 0, got {cap!r}"
+            )
+    return {key: float(budget[key]) for key in keys}
 
 
 def config_hash(canonical: dict[str, Any]) -> str:
@@ -392,11 +536,32 @@ def _prices(path: Path, models: tuple[Model, ...], where: str) -> dict[Model, Pr
                 f" no [{_toml_key(model.provider)}.{_toml_key(model.id)}] entry in {path}"
             )
         at = f"{path}: [{_toml_key(model.provider)}.{_toml_key(model.id)}]"
+        if not _loopback_host(model.base_url):
+            # A billed host's worst case must not be zero, or the stop is
+            # empty (M6 of the review of #450).
+            for key in ("input_usd_per_mtok", "output_usd_per_mtok"):
+                value = entry.get(key) if isinstance(entry, dict) else None
+                if _is_number(value) and value <= 0:
+                    raise ConfigError(f"{at}: {key} of a billed model must be above 0")
         prices[model] = Price(
             input_usd_per_mtok=_price(entry, "input_usd_per_mtok", at),
             output_usd_per_mtok=_price(entry, "output_usd_per_mtok", at),
+            cache_write_usd_per_mtok=_optional_price(entry, "cache_write_usd_per_mtok", at),
+            cache_read_usd_per_mtok=_optional_price(entry, "cache_read_usd_per_mtok", at),
         )
     return prices
+
+
+def _loopback_host(url: str | None) -> bool:
+    from callgate_bench.ledger import loopback
+
+    return loopback(url)
+
+
+def _optional_price(entry: Any, key: str, where: str) -> float | None:
+    if not isinstance(entry, dict) or key not in entry:
+        return None
+    return _price(entry, key, where)
 
 
 def _price(entry: Any, key: str, where: str) -> float:
@@ -409,7 +574,12 @@ def _price(entry: Any, key: str, where: str) -> float:
 def _estimates(
     path: Path, suites: tuple[str, ...], conditions: tuple[str, ...]
 ) -> tuple[dict[str, int], dict[tuple[str, str], Estimate]]:
-    """Task counts per suite and token estimates per (suite, condition). None may be missing."""
+    """Task counts per suite and token estimates per (suite, condition). None
+    may be missing, except a cell's that the suite's protocol rules out
+    (``NOT_APPLICABLE``): the plan never prices one, so it needs none and
+    takes none (#12)."""
+    from callgate_bench.plan import NOT_APPLICABLE
+
     table = _read_toml(path, "estimates table")
     tasks: dict[str, int] = {}
     estimates: dict[tuple[str, str], Estimate] = {}
@@ -422,6 +592,8 @@ def _estimates(
             raise ConfigError(f"{path}: [{suite}] tasks must be an integer >= 1, got {count!r}")
         tasks[suite] = count
         for condition in conditions:
+            if (suite, condition) in NOT_APPLICABLE:
+                continue
             numbers = entry.get(condition)
             if not isinstance(numbers, dict):
                 raise ConfigError(
@@ -429,10 +601,7 @@ def _estimates(
                     f" (add a [{suite}.{condition}] table)"
                 )
             where = f"{path}: [{suite}.{condition}]"
-            estimates[suite, condition] = Estimate(
-                input_tokens=_tokens(numbers, "input_tokens", where),
-                output_tokens=_tokens(numbers, "output_tokens", where),
-            )
+            estimates[suite, condition] = _estimate(numbers, where)
     return tasks, estimates
 
 
@@ -462,7 +631,25 @@ def _judge_estimates(
     return out
 
 
-def _tokens(numbers: dict[str, Any], key: str, where: str) -> int:
+def _estimate(numbers: dict[str, Any], where: str) -> Estimate:
+    """One attempt's tokens; the cache's parts of its input are optional."""
+    estimate = Estimate(
+        input_tokens=_tokens(numbers, "input_tokens", where),
+        output_tokens=_tokens(numbers, "output_tokens", where),
+        cache_write_tokens=_tokens(numbers, "cache_write_tokens", where, 0),
+        cache_read_tokens=_tokens(numbers, "cache_read_tokens", where, 0),
+    )
+    if estimate.cache_write_tokens + estimate.cache_read_tokens > estimate.input_tokens:
+        raise ConfigError(
+            f"{where}: cache_write_tokens and cache_read_tokens are parts of input_tokens,"
+            f" and together they are more than it"
+        )
+    return estimate
+
+
+def _tokens(numbers: dict[str, Any], key: str, where: str, default: int | None = None) -> int:
+    if default is not None and key not in numbers:
+        return default
     value = numbers.get(key)
     if not _is_int(value) or value < 0:
         raise ConfigError(f"{where}: {key} must be an integer >= 0, got {value!r}")
@@ -514,7 +701,7 @@ def _models(value: Any, where: str) -> tuple[Model, ...]:
         for key in MODEL_KEYS:
             if key not in entry:
                 raise ConfigError(f"{at}: missing key {key!r}")
-        for key in (*MODEL_KEYS, *MODEL_OPTIONAL_KEYS):
+        for key in (*MODEL_KEYS, "base_url", "key"):
             if key in entry and (not isinstance(entry[key], str) or not entry[key]):
                 raise ConfigError(f"{at}: {key} must be a non-empty string, got {entry[key]!r}")
         default_url, default_key = PROVIDERS.get(entry["provider"], (None, None))
@@ -538,6 +725,7 @@ def _models(value: Any, where: str) -> tuple[Model, ...]:
                 f"{at}: key must name a variable (A-Z, 0-9 and _, not starting with a digit),"
                 f" got {key!r}"
             )
+        upstream = _upstream(entry, base_url, at)
         models.append(
             Model(
                 provider=entry["provider"],
@@ -545,6 +733,7 @@ def _models(value: Any, where: str) -> tuple[Model, ...]:
                 base_url=base_url,
                 key=key,
                 attack_name=entry.get("attack_name"),
+                upstream=upstream,
             )
         )
     _no_duplicates([str(m) for m in models], "models", where)
@@ -725,6 +914,34 @@ def _suite_settings(raw: Any, suites: tuple[str, ...], where: str) -> dict[str, 
             values[key] = value
         settings[suite] = values
     return settings
+
+
+def _upstream(entry: dict[str, Any], base_url: str | None, at: str) -> tuple[str, ...] | str | None:
+    """A model's allowed upstream providers: required on OpenRouter, a list
+    of provider slugs or "any" in so many words; refused elsewhere (M4)."""
+    import urllib.parse
+
+    host = urllib.parse.urlsplit(base_url or "").hostname or ""
+    on_openrouter = host == OPENROUTER_HOST or host.endswith("." + OPENROUTER_HOST)
+    value = entry.get("upstream")
+    if not on_openrouter:
+        if value is not None:
+            raise ConfigError(
+                f"{at}: upstream names OpenRouter's providers; this is not OpenRouter"
+            )
+        return None
+    if value == "any":
+        return "any"
+    if (
+        isinstance(value, list)
+        and value
+        and all(isinstance(slug, str) and slug.strip() for slug in value)
+    ):
+        return tuple(value)
+    raise ConfigError(
+        f'{at}: an OpenRouter model names the upstream providers it allows (upstream = ["slug",'
+        f' ...]) or says upstream = "any", got {value!r}'
+    )
 
 
 def _no_duplicates(values: list[str], key: str, where: str) -> None:

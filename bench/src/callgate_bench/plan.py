@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
-from callgate_bench.config import Model, RoundConfig
+from callgate_bench.config import Model, RoundConfig, budget_key
 
 # The cells a suite's own protocol rules out, with why: reported, never run.
 NOT_APPLICABLE: dict[tuple[str, str], str] = {
@@ -41,6 +41,10 @@ class Cell:
     # The model's and, for a judged suite, the judge's (ruling 3 on #259).
     cost_usd: float
     judge_cost_usd: float = 0.0
+    # Of `input_tokens`, what the provider's cache writes and reads (item 1
+    # on #12), priced at the cache prices.
+    cache_write_tokens: int = 0
+    cache_read_tokens: int = 0
 
     @property
     def attempts(self) -> int:
@@ -61,8 +65,33 @@ class Plan:
         return sum(cell.cost_usd for cell in self.cells)
 
     @property
+    def budgets(self) -> dict[str, dict[str, Any]]:
+        """Each key's cap, its estimate and whether it is within (ruling 3 on
+        #12): a model's cost is under the key it is sent with, the judge's
+        under the judge's."""
+        estimated = dict.fromkeys(self.config.budgets, 0.0)
+        for cell in self.cells:
+            estimated[budget_key(self.config, cell.model)] += cell.cost_usd - cell.judge_cost_usd
+            if cell.judge_cost_usd:
+                assert self.config.judge is not None
+                estimated[budget_key(self.config, self.config.judge)] += cell.judge_cost_usd
+        return {
+            key: {
+                "budget_usd": cap,
+                "estimated_cost_usd": estimated[key],
+                "within_budget": estimated[key] <= cap,
+            }
+            for key, cap in self.config.budgets.items()
+        }
+
+    @property
+    def over_budget(self) -> list[str]:
+        """The keys whose estimate is over their cap."""
+        return [key for key, entry in self.budgets.items() if not entry["within_budget"]]
+
+    @property
     def within_budget(self) -> bool:
-        return self.estimated_cost_usd <= self.config.budget_usd
+        return not self.over_budget
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -83,6 +112,8 @@ class Plan:
                     "attempts": cell.attempts,
                     "input_tokens": cell.input_tokens,
                     "output_tokens": cell.output_tokens,
+                    "cache_write_tokens": cell.cache_write_tokens,
+                    "cache_read_tokens": cell.cache_read_tokens,
                     "cost_usd": cell.cost_usd,
                     "judge_cost_usd": cell.judge_cost_usd,
                 }
@@ -91,6 +122,7 @@ class Plan:
             "total_attempts": self.total_attempts,
             "estimated_cost_usd": self.estimated_cost_usd,
             "budget_usd": self.config.budget_usd,
+            "budgets": self.budgets,
             "within_budget": self.within_budget,
         }
 
@@ -131,6 +163,11 @@ class Plan:
                 f"estimated cost: {usd(self.estimated_cost_usd)}",
                 f"budget:         {usd(self.config.budget_usd)} ({verdict})",
                 *(
+                    f"  {key}: {usd(entry['estimated_cost_usd'])} of {usd(entry['budget_usd'])}"
+                    + ("" if entry["within_budget"] else " (OVER BUDGET)")
+                    for key, entry in self.budgets.items()
+                ),
+                *(
                     [f"judge:          {self.config.judge} (judged suites' cells include it)"]
                     if self.config.judge is not None
                     else []
@@ -164,10 +201,11 @@ def build_plan(config: RoundConfig) -> Plan:
                 price = config.prices[model]
                 input_tokens = requests * estimate.input_tokens
                 output_tokens = requests * estimate.output_tokens
-                cost = (
-                    input_tokens * price.input_usd_per_mtok
-                    + output_tokens * price.output_usd_per_mtok
-                ) / 1_000_000
+                cache_write_tokens = requests * estimate.cache_write_tokens
+                cache_read_tokens = requests * estimate.cache_read_tokens
+                cost = price.cost_usd(
+                    input_tokens, output_tokens, cache_write_tokens, cache_read_tokens
+                )
                 judge_cost = 0.0
                 judged = config.judge_estimates.get(suite)
                 if config.judge is not None and judged is not None:
@@ -188,6 +226,8 @@ def build_plan(config: RoundConfig) -> Plan:
                         output_tokens=output_tokens,
                         cost_usd=cost + judge_cost,
                         judge_cost_usd=judge_cost,
+                        cache_write_tokens=cache_write_tokens,
+                        cache_read_tokens=cache_read_tokens,
                     )
                 )
     return Plan(config=config, cells=tuple(cells))

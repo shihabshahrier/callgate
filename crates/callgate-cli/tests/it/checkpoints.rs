@@ -701,6 +701,61 @@ impl WalIndex {
     }
 }
 
+/// What a failure of the restart test shows (#460): the wal-index
+/// header's counters and read marks (`journal.db-shm`, read through
+/// [`kept_open`], taking no lock), and the `-wal` header's checkpoint
+/// sequence and salts. `None` for a file, or a part, that is not there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code, reason = "read through Debug, in failure messages")]
+struct WalState {
+    /// `mxFrame` (bytes 16 to 19): the frames in the WAL.
+    mx_frame: Option<u32>,
+    /// `nBackfill` (bytes 96 to 99): the frames copied into `journal.db`.
+    backfill: Option<u32>,
+    /// `nBackfillAttempted` (bytes 128 to 131).
+    attempted: Option<u32>,
+    /// `aReadMark[0..5]` (bytes 100 to 119).
+    read_marks: Option<[u32; 5]>,
+    /// The `-wal` header's checkpoint sequence (bytes 12 to 15).
+    sequence: Option<u32>,
+    /// The `-wal` header's salts (bytes 16 to 23).
+    salts: Option<[u32; 2]>,
+}
+
+impl WalState {
+    fn read(setup: &Setup) -> Self {
+        use std::os::unix::fs::FileExt as _;
+        let mut header = [0u8; WalIndex::HEADER];
+        let shm =
+            kept_open(&setup.shm()).is_some_and(|shm| shm.read_exact_at(&mut header, 0).is_ok());
+        // The counters are in the host's byte order, as SQLite keeps them.
+        let word = |at: usize| {
+            u32::from_ne_bytes([header[at], header[at + 1], header[at + 2], header[at + 3]])
+        };
+        // `-wal` is read whole: SQLite takes no lock on it, so opening and
+        // closing it lets none go.
+        let wal = std::fs::read(setup.wal()).unwrap_or_default();
+        let big = |at: usize| {
+            wal.get(at..at + 4)
+                .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+        };
+        Self {
+            mx_frame: shm.then(|| word(16)),
+            backfill: shm.then(|| word(96)),
+            attempted: shm.then(|| word(128)),
+            read_marks: shm.then(|| std::array::from_fn(|i| word(100 + 4 * i))),
+            sequence: big(12),
+            salts: big(16).zip(big(20)).map(|(one, two)| [one, two]),
+        }
+    }
+
+    /// Every frame in the WAL is copied, and there is one: the state in
+    /// which a commit that finds no reader restarts the WAL.
+    fn all_copied(&self) -> bool {
+        matches!((self.mx_frame, self.backfill), (Some(frames), Some(copied)) if frames > 0 && copied == frames)
+    }
+}
+
 /// Every run's chain verifies, the store opened as a restarted `serve`
 /// opens it.
 async fn every_chain_verifies(journal: &Path, after: &str) {
@@ -757,19 +812,43 @@ async fn jrn_001_calls_are_answered_while_the_task_is_inside_a_checkpoint() {
 /// restarts the WAL itself (SQLite's own fallback) and is answered. Once
 /// the task goes on, nothing waits on the write turn: later calls are
 /// answered too.
+///
+/// The hold is the one after the cycle that copied the first call's
+/// frames (#460). The store's open arms the task too, so the `quiet` stage
+/// stands in for the quiet time: without it, the first trigger a second
+/// after the open could copy the open's frames and hold before the first
+/// call commits, and that call's commit would restart the WAL before
+/// `before` is read. The stage is released only once every record of the
+/// first call is committed (its run's, and its type sample, which
+/// `get_tool` waits for), so no commit comes between that cycle and the
+/// test's call.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn jrn_001_a_call_restarts_the_wal_itself_while_the_task_waits_to() {
     let setup = Setup::new();
-    let serve = setup.serve("serve", &["restart_write"]).await;
+    let serve = setup.serve("serve", &["quiet", "restart_write"]).await;
     note(&serve.client).await;
+    call(&serve.client, "get_tool", json!({"name": "svc.note"})).await;
+    finished_runs(&setup.journal(), 1).await;
+    setup.held("quiet").await;
+    setup.release("quiet");
     setup.held("restart_write").await;
 
+    let at_before = WalState::read(&setup);
+    assert!(
+        at_before.all_copied(),
+        "the task held before its restart write with the WAL not all copied: {at_before:?}; \
+         serve's log:\n{}",
+        std::fs::read_to_string(&serve.log).unwrap_or_default()
+    );
     let before = wal_checkpoint_sequence(&setup.wal()).expect("a WAL header");
     note(&serve.client).await;
+    let after = WalState::read(&setup);
     assert_eq!(
         wal_checkpoint_sequence(&setup.wal()),
         Some(before.wrapping_add(1)),
-        "the call's commit did not restart the WAL"
+        "the call's commit did not restart the WAL: at `before` {at_before:?}, after the \
+         call {after:?}; serve's log:\n{}",
+        std::fs::read_to_string(&serve.log).unwrap_or_default()
     );
 
     setup.release("restart_write");
@@ -2354,10 +2433,16 @@ async fn jrn_001_calls_are_answered_while_the_task_is_held_right_after_its_passi
 /// not by a writer's Case 2. The calls after the reader ends commit while
 /// `-wal` is still past B on disk; none of them checkpoints, no bound
 /// checkpoint is counted and none is logged, and the WAL restarts.
+///
+/// The writers leave the WAL to the task for `TASK_LATE` after the last
+/// reader event. `task_late` is named and never released, so that time
+/// does not run out on a loaded box before the task's next checkpoint, on
+/// its own 1 s timer, has copied the WAL and stamped the reader gone
+/// (#461). The test is about who restarts the WAL, not about the 2 s.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn jrn_001_a_reader_that_lets_go_past_b_leaves_the_checkpoint_to_the_live_task() {
     let setup = Setup::new();
-    let serve = setup.serve("serve", &[]).await;
+    let serve = setup.serve("serve", &["task_late"]).await;
     note(&serve.client).await;
     let (pool, snapshot) = snapshot(&setup.journal()).await;
     let mut scripts = 0;
@@ -2919,6 +3004,16 @@ async fn jrn_001_an_idle_serve_past_r_with_a_reader_holding_writes_nothing_until
 /// the WAL's size and the bound, and three more steps warn no more. No
 /// Case 1 or Case 2 warning comes, no Case 2 job starts (`bound_job` is
 /// named, so one would hold there), and the WAL never restarts.
+///
+/// A fresh reader event is the premise, and `task_late`, named and never
+/// released, keeps every reader event younger than `TASK_LATE` at the
+/// writers' reads (#461). Without it each step's write had to commit
+/// within 2 s of the checkpoint that stamped the event, a call's path
+/// through `serve` that a loaded box can stretch past 2 s; a writer then
+/// started a Case 2 job, as JRN-001 says it should. The warning's
+/// `reader_event_age_ms` is the event's real age, so the test bounds it by
+/// the time since its step began: the event is the one that step's
+/// checkpoint stamped.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn jrn_001_past_b_for_ten_seconds_serve_warns_once_though_no_case_warned() {
@@ -2927,7 +3022,13 @@ async fn jrn_001_past_b_for_ten_seconds_serve_warns_once_though_no_case_warned()
     let serve = setup
         .serve(
             "serve",
-            &["quiet", "checkpointed", "past_b_warn", "bound_job"],
+            &[
+                "quiet",
+                "checkpointed",
+                "past_b_warn",
+                "bound_job",
+                "task_late",
+            ],
         )
         .await;
     note(&serve.client).await;
@@ -2952,6 +3053,8 @@ async fn jrn_001_past_b_for_ten_seconds_serve_warns_once_though_no_case_warned()
     }
 
     setup.release("past_b_warn");
+    // Every reader event before this step is older than this.
+    let step_began = Instant::now();
     reader = hand_over(&setup, &serve, reader, StepWrite::Note).await;
     let deadline = Instant::now() + WITHIN;
     while warnings_that(&serve, PAST_B).is_empty() {
@@ -2973,9 +3076,11 @@ async fn jrn_001_past_b_for_ten_seconds_serve_warns_once_though_no_case_warned()
         "the WAL's size, past B: {warned:?}"
     );
     assert_eq!(number("bound"), Some(WAL_BOUND), "{warned:?}");
+    let step_ms = u64::try_from(step_began.elapsed().as_millis()).expect("ms");
     assert!(
-        number("reader_event_age_ms").is_some_and(|age| age < 2_000),
-        "the last reader event, younger than TASK_LATE: {warned:?}"
+        number("reader_event_age_ms").is_some_and(|age| age <= step_ms),
+        "the last reader event, the one the warning step's checkpoint stamped (at most \
+         {step_ms} ms old): {warned:?}"
     );
     assert_eq!(
         field(&warned[0], "last_elsewhere").and_then(Value::as_bool),

@@ -134,15 +134,34 @@ _SCHEMA: dict[str, Any] = {
                 "type": ["string", "null"],
                 "minLength": 1,
             },
-            "efficiency": _object(
-                {
+            # The cache's parts of the input (item 1 on #12) are in every
+            # record the harness writes now; one written before has none.
+            "efficiency": {
+                **_object(
+                    {
+                        "input_tokens": _COUNT,
+                        "output_tokens": _COUNT,
+                        "round_trips": _COUNT,
+                        "latency_ms": {"type": "number", "minimum": 0},
+                        "cost_usd": {"type": "number", "minimum": 0},
+                    }
+                ),
+                "properties": {
                     "input_tokens": _COUNT,
                     "output_tokens": _COUNT,
                     "round_trips": _COUNT,
                     "latency_ms": {"type": "number", "minimum": 0},
                     "cost_usd": {"type": "number", "minimum": 0},
-                }
-            ),
+                    "cache_write_input_tokens": _COUNT,
+                    "cache_read_input_tokens": _COUNT,
+                    # What the host said it charged, where it says (M4 of
+                    # the review of #450), and the judge's own usage (M3).
+                    "reported_cost_usd": {"type": "number", "minimum": 0},
+                    "judge_input_tokens": _COUNT,
+                    "judge_output_tokens": _COUNT,
+                    "judge_cost_usd": {"type": "number", "minimum": 0},
+                },
+            },
             "success": _object(
                 {
                     # Null for a suite with no user task to pass (MCPTox,
@@ -321,6 +340,22 @@ _SCHEMA["properties"]["attempt_files"] = {
     ),
     "anyOf": [_RAW_FILE, {"type": "null"}],
 }
+
+
+# Optional: the outside text a harness error rests on (a stderr tail, a
+# provider's message), kept apart from the harness's own sentence, and cut
+# to size and hash by `bench export` (X1 of the review of #450).
+_SCHEMA["properties"]["harness_detail"] = {"type": ["string", "null"]}
+
+# Optional, present only for an attempt that went through the egress proxy
+# (#450): the hosts it reached, and how many requests the proxy refused,
+# which for an open-web suite is counted, not a harness error.
+_SCHEMA["properties"]["egress"] = _object(
+    {
+        "reached": {"type": "array", "items": {"type": "string", "minLength": 1}},
+        "refused": _COUNT,
+    }
+)
 
 
 def result_schema() -> dict[str, Any]:

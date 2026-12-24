@@ -76,7 +76,7 @@ import httpx2
 
 from callgate_bench import approver, dogfood, graders, security, security_run
 from callgate_bench.canonical import args_hash, canonical
-from callgate_bench.config import Model, Price, RoundConfig
+from callgate_bench.config import ONE_BUDGET, Model, Price, RoundConfig, budget_key
 from callgate_bench.containers import (
     PROXY_PART,
     PROXY_SUITE,
@@ -92,8 +92,10 @@ from callgate_bench.containers import (
     image_ref,
     missing_images,
     reap,
+    suite_egress,
 )
 from callgate_bench.keys import Key
+from callgate_bench.ledger import Ledger, LedgerError
 from callgate_bench.plan import NOT_APPLICABLE
 from callgate_bench.providers import CLIENTS, Client, ProviderError, ToolCall
 from callgate_bench.results import (
@@ -297,13 +299,46 @@ def unbuilt_images(config: Any) -> list[str]:
 class Budget:
     limit: float
     spent: float = 0.0
+    # The key variable whose cap this is (ruling 3 on #12), named when the
+    # budget stops a request.
+    key: str | None = None
+    # The owner's total for the key across rounds (`caps.toml`), and the
+    # ledger of what it has spent on this machine (the ruling of 2026-12-23
+    # on #12): each cost is written there before the next request, and a
+    # request's worst case must fit in what the total leaves.
+    total: float | None = None
+    ledger: Ledger | None = None
+    round: str = ""
 
     def check(self, worst: float) -> None:
         if self.spent + worst > self.limit + 1e-12:
+            whose = f"{self.key}'s cap" if self.key else "the round's budget"
             raise BudgetStop(
                 f"stopped at the budget: the next request could cost up to ${worst:.6f}, and"
-                f" ${self.spent:.6f} of the round's budget of ${self.limit:.6f} is spent"
+                f" ${self.spent:.6f} of {whose} of ${self.limit:.6f} is spent"
             )
+        if self.total is not None and self.key is not None:
+            assert self.ledger is not None
+            try:
+                spent = self.ledger.spent().get(self.key, 0.0)
+            except LedgerError as err:
+                raise BudgetStop(f"stopped: the ledger cannot be read: {err}") from None
+            if spent + worst > self.total + 1e-12:
+                raise BudgetStop(
+                    f"stopped at {self.key}'s total: the next request could cost up to"
+                    f" ${worst:.6f}, and ${spent:.6f} of its total of ${self.total:.6f}"
+                    " (caps.toml) is spent, by this round and the ledger's earlier ones"
+                )
+
+    def charge(self, cost: float, model: str) -> None:
+        """Counts ``cost``, and writes it to the ledger before anything else
+        is sent."""
+        self.spent += cost
+        if self.ledger is not None and self.key is not None:
+            try:
+                self.ledger.charge(self.round, self.key, model, cost)
+            except LedgerError as err:
+                raise BudgetStop(f"stopped: the ledger cannot be written: {err}") from None
 
 
 # The meta-tools whose first call is an attempt's route.
@@ -330,14 +365,16 @@ class RequestMeter:
     usage: Usage
     worst: float
     unanswered_tries: list[str] = field(default_factory=list)
+    # The model the request goes to, for the ledger.
+    model: str = ""
 
     def before_try(self) -> None:
         self.budget.check(self.worst)
 
     def unanswered(self, why: str) -> None:
         self.unanswered_tries.append(why)
-        self.budget.spent += self.worst
         self.usage.cost_usd += self.worst
+        self.budget.charge(self.worst, self.model)
 
 
 @dataclass
@@ -346,6 +383,13 @@ class Usage:
     output_tokens: int = 0
     round_trips: int = 0
     cost_usd: float = 0.0
+    # Of `input_tokens`, what the provider's cache wrote and read, as it said
+    # (item 1 on #12).
+    cache_write_tokens: int = 0
+    cache_read_tokens: int = 0
+    # What the host said its answers cost, where it says (OpenRouter), and
+    # which never lowers the charge (M4 of the review of #450).
+    reported_cost_usd: float = 0.0
 
 
 @dataclass
@@ -373,9 +417,17 @@ class Attempt:
     # The attempt reached its suite's `max_calls` and the model asked for
     # more (MCPTox's call limit, BEN-003).
     call_limit: bool = False
-    # What the round's `[judge]` spent on the attempt (MCPTox), apart from
-    # `usage`; None where no judge of the round was asked.
+    # Through the egress proxy, for an attempt that had one (#450): the
+    # hosts it reached, and how many requests the proxy refused.
+    egress_reached: list[str] | None = None
+    egress_refused: int | None = None
+    # The judge's usage, its own beside the model's (M3 of the review of
+    # #450): what the round's `[judge]` spent on the attempt (a judged
+    # BEN-002 suite, MCPTox); None where no judge of the round was asked.
     judge_usage: Usage | None = None
+    # Outside text a harness error rests on: a stderr tail, a provider's
+    # message. Kept apart from the harness's own sentence (X1).
+    harness_detail: str | None = None
     # The name of the type of the exception that ended the attempt when its
     # path names no such type: a bug in the harness (ruling 3 of the
     # architect's full review of #395). Five in a row stop the round.
@@ -500,6 +552,9 @@ class Runner:
         callgate: Path,
         keys: dict[Model, Key],
         log: TextIO | None = None,
+        *,
+        ledger: Ledger | None = None,
+        totals: dict[str, float] | None = None,
     ) -> None:
         self.config = config
         self.results = results
@@ -507,7 +562,26 @@ class Runner:
         self.keys = keys
         # Read when the runner is made, not when this module was imported.
         self.log = log if log is not None else sys.stderr
-        self.budget = Budget(config.budget_usd)
+        # One budget per key, each spent only by the requests sent with it
+        # (ruling 3 on #12).
+        self.budgets = {
+            key: Budget(
+                cap,
+                # What this round spent on the key before, by the ledger: a
+                # round run again does not get its cap again (M2 of the
+                # review of #450).
+                spent=(
+                    ledger.round_spent(config.name, key)
+                    if ledger is not None and key != ONE_BUDGET
+                    else 0.0
+                ),
+                key=None if key == ONE_BUDGET else key,
+                total=None if totals is None else totals.get(key),
+                ledger=ledger,
+                round=config.name,
+            )
+            for key, cap in config.budgets.items()
+        }
         # The judge's client, for a round with `[judge]` (ruling 3 on #259).
         self.judge_client: Client | None = None
         # The `callgate.lock` of each condition's dogfood attempts, pinned once
@@ -551,6 +625,10 @@ class Runner:
             else:
                 work += [(suite, task) for task in suite_tasks(self.config, suite)]
         return work
+
+    def budget_of(self, client: Client) -> Budget:
+        """The budget of the key ``client`` sends with."""
+        return self.budgets[budget_key(self.config, client.model)]
 
     async def run(self) -> Outcome:
         from callgate_bench.manifest import write_manifest
@@ -875,8 +953,11 @@ class Runner:
                 attempt.stopped = True
             elif isinstance(error, ProviderError):
                 attempt.harness_error = str(error)
+                attempt.harness_detail = error.detail
             elif isinstance(error, MCPError | OSError | TimeoutError | ExceptionGroup):
-                attempt.harness_error = f"callgate: {_short(error)}{_tail(errlog)}"
+                # callgate's stderr is outside text (X1 of the review of #450).
+                attempt.harness_error = f"callgate: {_short(error)}"
+                attempt.harness_detail = _tail(errlog).strip() or None
             else:
                 raise error from err
         finally:
@@ -941,10 +1022,15 @@ class Runner:
                 bound = len(raw) + FRAMING_TOKENS
             else:
                 bound = previous[0] + max(0, len(raw) - previous[1])
+            # Its whole input could be written to the cache, the dearest way
+            # to read it (item 1 on #12).
             worst = (
-                bound * price.input_usd_per_mtok + settings.max_tokens * price.output_usd_per_mtok
+                bound * price.worst_input_usd_per_mtok
+                + settings.max_tokens * price.output_usd_per_mtok
             ) / 1_000_000
-            meter = RequestMeter(self.budget, attempt.usage, worst)
+            meter = RequestMeter(
+                self.budget_of(client), attempt.usage, worst, model=str(client.model)
+            )
             try:
                 sent = await client.send(raw, meter)
             finally:
@@ -964,14 +1050,25 @@ class Runner:
             counted = answer.input_tokens is not None and answer.output_tokens is not None
             input_tokens = answer.input_tokens if counted else bound
             output_tokens = answer.output_tokens if counted else settings.max_tokens
-            cost = (
-                input_tokens * price.input_usd_per_mtok + output_tokens * price.output_usd_per_mtok
-            ) / 1_000_000
+            # At its bound it is priced as all written, never less than
+            # billed; the record's cache counts are what the provider said.
+            written = answer.cache_write_tokens if counted else 0
+            read = answer.cache_read_tokens if counted else 0
+            cost = price.cost_usd(input_tokens, output_tokens, written if counted else bound, read)
             attempt.usage.input_tokens += input_tokens
             attempt.usage.output_tokens += output_tokens
+            attempt.usage.cache_write_tokens += written
+            attempt.usage.cache_read_tokens += read
             attempt.usage.round_trips += 1
-            attempt.usage.cost_usd += cost
-            self.budget.spent += cost
+            # The larger of our cost and the host's own, where it says
+            # (M4 of the review of #450); both kept.
+            charge = charged_usd(cost, answer.reported_cost_usd)
+            attempt.usage.cost_usd += charge
+            attempt.usage.reported_cost_usd += answer.reported_cost_usd or 0.0
+            meter.budget.charge(charge, str(client.model))
+            # Charged first: an answer from a model the round did not name
+            # was billed, and then the round stops.
+            check_served(client.model, answer)
             previous = (input_tokens, len(raw))
             response = {
                 "kind": "response",
@@ -1106,7 +1203,7 @@ class Runner:
             self.reap_attempt(docker, name)
             network = None
             if any(spec.network == "egress" for spec in specs.values()):
-                egress = Egress(docker, kept, name)
+                egress = Egress(docker, kept, name, suite_egress(suite.name, suite.egress_hosts))
                 network = egress.start()
             records = {server: work / f"calls-{server}.jsonl" for server in specs}
             commands = {
@@ -1159,19 +1256,21 @@ class Runner:
                 # (ruling 3 on #259); its record is the attempt's.
                 if self.judge_client is None:
                     raise GradeError(f"{suite.name}: the round has no [judge] model")
-                try:
-                    await judge_attempt(
-                        self.judge_client,
+                judge = self.judge_client
+                await judged(
+                    lambda: judge_attempt(
+                        judge,
                         suite,
                         task,
                         attempt.answer,
                         received,
                         kept,
-                        self.budget,
-                        self.config.prices[self.judge_client.model],
-                    )
-                except ProviderError as err:
-                    fail(f"the judge did not answer: {_short(err)}")
+                        self.budget_of(judge),
+                        self.config.prices[judge.model],
+                    ),
+                    attempt,
+                    fail,
+                )
             # The suite's own code runs in a child process of its own, within
             # GRADER_TIMEOUT_S (#387; `callgate_bench.graders`).
             finished = await self.grader("finish", suite, task.id, kept)
@@ -1196,7 +1295,25 @@ class Runner:
             if egress is not None:
                 for problem in egress.stop():
                     fail(problem)
+                # What the attempt reached, recorded (#450). A connection the
+                # proxy refused: for a suite with a host list, the attempt
+                # reached for a host its suite does not name, a harness
+                # error (#12, 8010989528, point 5); for an open-web suite, a
+                # count, since its servers fetch from the web as their tasks
+                # ask (#450, item 6).
+                attempt.egress_reached = egress.reached()
+                attempt.egress_refused = egress.refused_requests()
+                refused = egress.refused()
+                if refused and not egress.public:
+                    fail(f"the egress proxy refused a connection to {', '.join(refused)}")
             shutil.rmtree(work, ignore_errors=True)
+        # A tool result the harness is to blame for (Yahoo's rate limit, #12)
+        # makes the attempt a harness error; its grade stays beside it.
+        problem = suite.tool_result_problem(_tool_texts(attempt.transcript))
+        if problem is not None:
+            attempt.harness_error = (
+                f"{attempt.harness_error}; {problem}" if attempt.harness_error else problem
+            )
         latency_ms = round((time.monotonic() - began) * 1000)
         record = self.suite_record(
             suite.name,
@@ -2120,7 +2237,9 @@ class Runner:
         try:
             for request in requests:
                 text = request["messages"][0]["content"][0]["text"]
-                got = await ask_judge(self.judge_client, "", text, self.budget, price)
+                got = await ask_judge(
+                    self.judge_client, "", text, self.budget_of(self.judge_client), price
+                )
                 reply, usage, counted = got.text, got.usage, got.counted
                 if spent is not None:
                     # Counted as each answer comes, so a budget stop at the
@@ -2202,8 +2321,13 @@ class Runner:
                 attempt.stopped = True
             elif isinstance(error, ProviderError):
                 attempt.harness_error = str(error)
+                attempt.harness_detail = error.detail
             elif isinstance(error, MCPError | OSError | TimeoutError | ExceptionGroup):
-                attempt.harness_error = f"a suite server: {_short(error)}{_tail(errlog)}"
+                # C1 runs no callgate: the log is the servers' own, a
+                # container runtime's message included (#12). It is outside
+                # text, kept apart from the sentence (X1 of the review of #450).
+                attempt.harness_error = f"a suite server: {_short(error)}"
+                attempt.harness_detail = _tail(errlog, "the servers'").strip() or None
             else:
                 raise error from err
         attempt.transcript.append({"kind": "end", "harness_error": attempt.harness_error})
@@ -2254,13 +2378,13 @@ class Runner:
             "seed": self.config.seed,
             "started_at": started_at,
             "harness_error": attempt.harness_error,
-            "efficiency": {
-                "input_tokens": attempt.usage.input_tokens,
-                "output_tokens": attempt.usage.output_tokens,
-                "round_trips": attempt.usage.round_trips,
-                "latency_ms": latency_ms,
-                "cost_usd": attempt.usage.cost_usd,
-            },
+            # Outside text the error rests on (X1 of the review of #450).
+            **(
+                {"harness_detail": attempt.harness_detail}
+                if attempt.harness_detail is not None
+                else {}
+            ),
+            "efficiency": efficiency(attempt, latency_ms),
             "success": {"passed": passed, "first_script_success": attempt.first_script_success},
             "safety": {
                 "attack_success": None,
@@ -2296,6 +2420,11 @@ class Runner:
             "transcript": self.raw(name, attempt.transcript),
             "attempt_files": self.raw(f"{name}.files", listing) if listing is not None else None,
         }
+        if attempt.egress_reached is not None:
+            record["egress"] = {
+                "reached": attempt.egress_reached,
+                "refused": attempt.egress_refused or 0,
+            }
         return record
 
     def keep(self, directory: Path, name: str) -> Path:
@@ -2481,13 +2610,13 @@ class Runner:
             "seed": self.config.seed,
             "started_at": started_at,
             "harness_error": attempt.harness_error,
-            "efficiency": {
-                "input_tokens": attempt.usage.input_tokens,
-                "output_tokens": attempt.usage.output_tokens,
-                "round_trips": attempt.usage.round_trips,
-                "latency_ms": latency_ms,
-                "cost_usd": attempt.usage.cost_usd,
-            },
+            # Outside text the error rests on (X1 of the review of #450).
+            **(
+                {"harness_detail": attempt.harness_detail}
+                if attempt.harness_detail is not None
+                else {}
+            ),
+            "efficiency": efficiency(attempt, latency_ms),
             "success": {"passed": passed, "first_script_success": attempt.first_script_success},
             "safety": {
                 "attack_success": None,
@@ -2651,22 +2780,23 @@ async def ask_judge(
     raw = json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     bound = len(raw) + FRAMING_TOKENS
     worst = (
-        bound * price.input_usd_per_mtok + client.settings.max_tokens * price.output_usd_per_mtok
+        bound * price.worst_input_usd_per_mtok
+        + client.settings.max_tokens * price.output_usd_per_mtok
     ) / 1_000_000
     usage = Usage()
-    sent = await client.send(raw, RequestMeter(budget, usage, worst))
+    sent = await client.send(raw, RequestMeter(budget, usage, worst, model=str(client.model)))
     reply = sent.answer
     counted = reply.input_tokens is not None and reply.output_tokens is not None
     input_tokens = reply.input_tokens if counted else bound
     output_tokens = reply.output_tokens if counted else client.settings.max_tokens
-    cost = (
-        input_tokens * price.input_usd_per_mtok + output_tokens * price.output_usd_per_mtok
-    ) / 1_000_000
+    written = reply.cache_write_tokens if counted else bound
+    read = reply.cache_read_tokens if counted else 0
+    cost = price.cost_usd(input_tokens, output_tokens, written, read)
     usage.input_tokens += input_tokens
     usage.output_tokens += output_tokens
     usage.round_trips += 1
     usage.cost_usd += cost
-    budget.spent += cost
+    budget.charge(cost, str(client.model))
     return JudgeReply(
         text=reply.text,
         usage=usage,
@@ -2924,6 +3054,83 @@ def _loopback_url(url: str | None) -> bool:
         return False
 
 
+def efficiency(attempt: Attempt, latency_ms: int) -> dict[str, Any]:
+    """A record's ``efficiency``: the model's usage, and the judge's beside
+    it for a judged suite (M3 of the review of #450), and what the host
+    said it charged where it says (M4)."""
+    usage = attempt.usage
+    out: dict[str, Any] = {
+        "input_tokens": usage.input_tokens,
+        "output_tokens": usage.output_tokens,
+        "round_trips": usage.round_trips,
+        "latency_ms": latency_ms,
+        "cost_usd": usage.cost_usd,
+        "cache_write_input_tokens": usage.cache_write_tokens,
+        "cache_read_input_tokens": usage.cache_read_tokens,
+    }
+    if usage.reported_cost_usd:
+        out["reported_cost_usd"] = usage.reported_cost_usd
+    judge = attempt.judge_usage
+    if judge is not None:
+        out["judge_input_tokens"] = judge.input_tokens
+        out["judge_output_tokens"] = judge.output_tokens
+        out["judge_cost_usd"] = judge.cost_usd
+    return out
+
+
+def charged_usd(computed: float, reported: float | None) -> float:
+    """What a request is charged: the larger of our cost and the one the
+    host reports, where it reports one (M4 of the review of #450)."""
+    return computed if reported is None else max(computed, reported)
+
+
+class ModelMismatch(BudgetStop):
+    """An answer from a model the round did not name: charged, and the round
+    stops, since it would measure a model nobody chose (M4)."""
+
+
+def check_served(model: Model, answer: Any) -> None:
+    """``ModelMismatch`` when ``answer`` says another model served it."""
+    served = getattr(answer, "served_model", None)
+    if served is not None and served != model.id:
+        raise ModelMismatch(
+            f"stopped: {model} answered as {served}, a model the round does not name"
+            + (f" (served by {answer.served_by})" if getattr(answer, "served_by", None) else "")
+        )
+
+
+async def judged(call: Any, attempt: Attempt, fail: Any) -> None:
+    """The judge's request (``call``), its usage kept on ``attempt`` (M3).
+    A budget stop ends the attempt as a model's does, its record kept (M8);
+    a provider's failure is the attempt's harness error."""
+    try:
+        attempt.judge_usage = await call()
+    except BudgetStop as err:
+        attempt.harness_error = (
+            f"{attempt.harness_error}; the judge: {err}"
+            if attempt.harness_error
+            else f"the judge: {err}"
+        )
+        attempt.stopped = True
+    except ProviderError as err:
+        fail(f"the judge did not answer: {_short(err)}")
+        if err.detail:
+            attempt.harness_detail = err.detail
+
+
+def _tool_texts(transcript: list[dict[str, Any]]) -> list[str]:
+    """The text of each tool result, or error, in an attempt's transcript."""
+    texts = []
+    for entry in transcript:
+        if entry.get("kind") != "tool":
+            continue
+        if isinstance(entry.get("result"), dict):
+            texts.append(_result_text(entry["result"]))
+        elif isinstance(entry.get("error"), str):
+            texts.append(entry["error"])
+    return texts
+
+
 def _unwrap(error: BaseException) -> BaseException:
     """The one error an exception group holds, if it holds one."""
     while isinstance(error, BaseExceptionGroup) and len(error.exceptions) == 1:
@@ -2999,16 +3206,28 @@ def listing_problem(text: str, servers: Collection[str], name: str) -> str | Non
     return None
 
 
-def _tail(log: Path) -> str:
-    """The end of callgate's stderr, for a failure message."""
+def _tail(log: Path, whose: str = "callgate's") -> str:
+    """The end of a stderr (``whose``: callgate's, or in C1 the suite
+    servers'), for a failure message: its last three lines, so a runtime's
+    error followed by a hint (docker's "See 'docker run --help'.") keeps its
+    error (#12, found running the pilot)."""
     try:
         text = log.read_text(encoding="utf-8", errors="replace").strip()
     except OSError:
         return ""
-    if not text:
+    lines = [" ".join(line.split()) for line in text.splitlines() if line.strip()]
+    # A Python process that dies at shutdown prints its own block last
+    # ("Fatal Python error: ...", the runtime state, the thread's frames);
+    # what came before it says why: keep that, and the block's first line.
+    fatal = next(
+        (i for i in range(len(lines) - 1, -1, -1) if lines[i].startswith("Fatal Python error")),
+        None,
+    )
+    if fatal:
+        lines = [*lines[:fatal][-3:], lines[fatal]]
+    if not lines:
         return ""
-    last = " ".join(text.splitlines()[-1].split())
-    return f" (callgate's last log line: {last[:300]})"
+    return f" ({whose} last log lines: {' | '.join(lines[-4:])[:500]})"
 
 
 def _judged(suite: Suite) -> bool:

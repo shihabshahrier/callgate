@@ -111,7 +111,30 @@ def manifest(
             if callgate_sha256
             else {}
         ),
-        "models": [{"provider": m.provider, "id": m.id} for m in config.models],
+        # The key variable each model is sent with (never the key), so
+        # `bench ledger add --from` charges its records to the right total.
+        "models": [
+            {
+                "provider": m.provider,
+                "id": m.id,
+                **({"key": m.key} if m.key else {}),
+                # On OpenRouter, the upstream providers allowed (M4).
+                **({"upstream": m.upstream} if m.upstream is not None else {}),
+            }
+            for m in config.models
+        ],
+        # The judge and its key, so `ledger add --from` charges it (M3).
+        **(
+            {}
+            if config.judge is None
+            else {
+                "judge": {
+                    "provider": config.judge.provider,
+                    "id": config.judge.id,
+                    **({"key": config.judge.key} if config.judge.key else {}),
+                }
+            }
+        ),
         "suites": suite_versions(config.suites),
         "conditions": list(config.conditions),
         "repetitions": config.repetitions,
