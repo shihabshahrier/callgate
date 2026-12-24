@@ -2121,50 +2121,105 @@ mod tests {
         );
     }
 
-    /// EXE-005 (C1 of the architect's review of #251): when `serve`'s
-    /// latest script ran unchecked because the type checker failed to start
-    /// again and again (`unavailable`, its backoff), the sandbox check warns
-    /// and says so, with the fix. A later script that was checked, or one
-    /// unchecked for another cause, says nothing; a one-call run is no
-    /// script, and does not count.
+    /// EXE-005 (C1 of the architect's review of #251; A-7 of its delta
+    /// read, the architect's ruling 8043458653): `doctor` reports the pause
+    /// the newest `unavailable` record holds, and no more. While its
+    /// `until_ms` is ahead of `doctor`'s clock, checks are paused until
+    /// then, after its failures, for its reason; once it has passed, they
+    /// were paused until then and no script has been checked since. It
+    /// does not say `serve` waits, nor that checks work. A later script
+    /// that was checked ends the report; one unchecked for another cause
+    /// does not; a one-call run is no script, and does not count.
     #[tokio::test]
     async fn exe_005_doctor_says_when_serves_type_check_backs_off() {
+        use callgate_journal::{PauseReason, PauseSeen, TypeCheckPause};
         let dir = tempfile::tempdir().expect("dir");
         let loaded = stranded_config(dir.path(), "");
         // No journal yet: nothing to say.
-        assert_eq!(type_check_backoff(&loaded).await, None);
+        assert_eq!(type_check_pause(&loaded).await, None);
         started(
             dir.path(),
             callgate_journal::RunRecord::new("run_1", "python").mode("code"),
         )
         .await;
-        type_check_skipped(dir.path(), "run_1", "unavailable").await;
+        type_check_paused(
+            dir.path(),
+            "run_1",
+            TypeCheckPause {
+                failures: 3,
+                reason: PauseReason::StartFailed,
+                left_ms: 10_000,
+            },
+        )
+        .await;
         started(
             dir.path(),
             callgate_journal::RunRecord::without_script("run_direct").mode("direct"),
         )
         .await;
-        let backoff = type_check_backoff(&loaded)
-            .await
-            .expect("the backoff is seen");
-        assert_eq!(backoff.run_id, "run_1");
+        let pause = type_check_pause(&loaded).await.expect("the pause is seen");
+        assert_eq!(pause.run_id, "run_1");
+        assert_eq!(pause.failures, Some(3));
+        assert_eq!(pause.reason.as_deref(), Some("start_failed"));
+        assert!(!pause.checked_since);
+        let until = pause.until_ms.expect("until_ms");
+        let until_text = crate::runs::rfc3339(until).expect("a time");
 
+        // Before `until_ms`: paused, with the record's failures and reason.
         let mut check = Check::new("sandbox", Status::Ok, "a worker started in 5 ms")
             .details(json!({"worker": "/bin/callgate-worker"}));
-        warn_type_check_backoff(&mut check, &backoff);
+        warn_type_check_pause(&mut check, &pause, until - 1);
         assert_eq!(check.status, Status::Warn);
         assert_eq!(
             check.message,
-            "a worker started in 5 ms; serve's latest script (run_1) ran unchecked: the type \
-             checker failed to start again and again, and serve waits before it tries again"
+            format!(
+                "a worker started in 5 ms; serve's type check: checks are paused until \
+                 {until_text} after 3 failures (start_failed)"
+            )
         );
         let fix = check.fix.as_deref().expect("a fix");
         assert!(fix.contains("serve's log"), "{fix}");
+        assert!(
+            !fix.contains("tries again") && !fix.contains("waits"),
+            "{fix}"
+        );
         assert_eq!(check.details["type_check_backoff_run"], "run_1");
+        assert_eq!(
+            check.details["type_check_pause"],
+            json!({"failures": 3, "reason": "start_failed", "until_ms": until})
+        );
+
+        // After it: they were paused, and no script has been checked since.
+        let mut later = Check::new("sandbox", Status::Ok, "a worker started in 5 ms");
+        warn_type_check_pause(&mut later, &pause, until + 1);
+        assert_eq!(later.status, Status::Warn);
+        assert_eq!(
+            later.message,
+            format!(
+                "a worker started in 5 ms; serve's type check: checks were paused until \
+                 {until_text}; no script has been checked since"
+            )
+        );
+
+        // A record from before the pause was recorded supports less.
+        let bare = PauseSeen {
+            run_id: "run_0".into(),
+            failures: None,
+            reason: None,
+            until_ms: None,
+            checked_since: false,
+        };
+        let mut old = Check::new("sandbox", Status::Ok, "a worker started in 5 ms");
+        warn_type_check_pause(&mut old, &bare, until);
+        assert_eq!(
+            old.message,
+            "a worker started in 5 ms; serve's type check: checks were paused; no script has \
+             been checked since"
+        );
 
         // A failure stays one.
         let mut failed = Check::new("sandbox", Status::Fail, "no Landlock").fix("use Linux 5.13");
-        warn_type_check_backoff(&mut failed, &backoff);
+        warn_type_check_pause(&mut failed, &pause, until - 1);
         assert_eq!(failed.status, Status::Fail);
         assert!(
             failed
@@ -2174,21 +2229,39 @@ mod tests {
                 .starts_with("use Linux 5.13; ")
         );
 
-        // Another cause is not the backoff.
+        // A script unchecked for another cause ends nothing: none has been
+        // checked since.
         started(
             dir.path(),
             callgate_journal::RunRecord::new("run_2", "python").mode("code"),
         )
         .await;
         type_check_skipped(dir.path(), "run_2", "timeout").await;
-        assert_eq!(type_check_backoff(&loaded).await, None);
-        // A script checked after it: nothing to say either.
+        assert_eq!(
+            type_check_pause(&loaded).await.map(|pause| pause.run_id),
+            Some("run_1".to_owned())
+        );
+        // A script checked after it ends the report.
         started(
             dir.path(),
             callgate_journal::RunRecord::new("run_3", "python").mode("code"),
         )
         .await;
-        assert_eq!(type_check_backoff(&loaded).await, None);
+        assert_eq!(type_check_pause(&loaded).await, None);
+    }
+
+    /// Journals that run `run_id`'s script ran unchecked while checks were
+    /// paused, with `pause`.
+    async fn type_check_paused(dir: &Path, run_id: &str, pause: callgate_journal::TypeCheckPause) {
+        let store = SqliteStore::open(dir.join("journal.db"))
+            .await
+            .expect("journal");
+        let journal = callgate_journal::Journal::new(
+            std::sync::Arc::new(store),
+            callgate_journal::JournalConfig::default(),
+        );
+        journal.type_check_paused(run_id, pause).await;
+        journal.flush().await.expect("flushed");
     }
 
     /// Journals that run `run_id`'s script ran unchecked, for `cause`.
