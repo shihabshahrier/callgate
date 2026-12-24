@@ -1698,7 +1698,7 @@ mod tests {
 
     /// Every directory that holds copies of the root's license files, for
     /// the copy tests: each published crate's and the root npm package's.
-    const COPIES_IN: [&str; 14] = [
+    const COPIES_IN: [&str; 15] = [
         "crates/callgate-proto",
         "crates/callgate-confine",
         "crates/callgate-policy",
@@ -1710,6 +1710,7 @@ mod tests {
         "crates/callgate-secrets",
         "crates/callgate-worker",
         "crates/callgate-schema",
+        "crates/callgate-typecheck",
         "crates/callgate",
         "crates/callgate-cli",
         "packaging/npm/callgate",
