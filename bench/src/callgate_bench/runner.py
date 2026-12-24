@@ -1837,11 +1837,22 @@ def _call_interval(call: Any) -> tuple[tuple[int, int] | None, bool]:
     nothing: refused before the gate (no decision, a `rejected` result),
     denied by the gate, or asked and denied, expired or unanswerable. A
     replayed result is not this attempt's. A call let out with no result,
-    an unknown outcome or no usable time counts and has no interval."""
+    an unknown outcome or no usable time, and an ask still open, count and
+    have no interval."""
     if not isinstance(call, dict):
         return None, True
     decision = call.get("decision")
     verdict = decision.get("verdict") if isinstance(decision, dict) else None
+    if (
+        verdict == "ask"
+        and isinstance(decision, dict)
+        and decision.get("code") is None
+        and call.get("result") is None
+    ):
+        # An ask still open when the attempt ended: held for a time inside
+        # the tool time that no record gives (the ruling on #473). One the
+        # request ended at once has its code (`approval_unavailable`).
+        return None, True
     if verdict != "allow":
         return None, False
     result = call.get("result")
