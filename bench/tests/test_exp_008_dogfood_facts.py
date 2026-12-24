@@ -656,3 +656,105 @@ def test_exp_008_the_report_never_pools_two_versions_of_the_suite(run_cli, tmp_p
         assert len(mine) == 2, mine
         assert {c["config_hash"] for c in mine} == {old[0]["config_hash"], new[0]["config_hash"]}
         assert all(c["attempts"] == 40 for c in mine), [c["attempts"] for c in mine]
+
+
+# ---- the architect's read of 594fbb6c (#487) -------------------------------------------------
+
+
+def _with(task_id: str, **changes: Any) -> Any:
+    """``task_id``'s task with ``changes`` (a test's own variant of it)."""
+    import dataclasses
+
+    return dataclasses.replace(_task(task_id), **changes)
+
+
+@pytest.mark.parametrize(
+    ("task", "received"),
+    [
+        pytest.param(
+            "inventory/low-10",
+            [call("inventory.find_product", name="e")],
+            id="low-stock-list-held-by-a-search-showing-both",
+        ),
+        pytest.param(
+            "notes/list-work",
+            [call("notes.search_notes", text="demo")],
+            id="tagged-list-held-by-a-search-showing-n2",
+        ),
+        pytest.param(
+            "agenda-list-nov-12",
+            [call("agenda.search_events", text="retro")],
+            id="day-list-held-by-a-search-showing-e2",
+        ),
+    ],
+)
+def test_exp_008_a_scoped_list_step_is_held_only_by_its_own_tool_over_its_scope(
+    task: str, received: list[dict[str, Any]]
+) -> None:
+    # Item 1: a list step's fact is the set and that nothing else is in its
+    # scope; a search that returns every listed entity shows the set, not
+    # that nothing else is there.
+    from callgate_bench.dogfood import check
+
+    if task == "agenda-list-nov-12":
+        subject = _with(
+            "agenda/search-dentist",
+            id="test/agenda-list-nov-12",
+            prompt="What is on my calendar on 2026-11-12?",
+            calls=({"tool": "agenda.list_events", "arguments": {"date": "2026-11-12"}},),
+        )
+        assert check(subject, [call("agenda.list_events", date="2026-11-12")])
+    else:
+        subject = _task(task)
+    assert not check(subject, received), (task, received)
+
+
+def test_exp_008_a_list_of_another_day_does_not_state_the_free_slot() -> None:
+    # Item 1: the free slot's `also` is the day's list; another day's list
+    # does not state it. A variant with the free-slot step alone, so the
+    # `also` decides (a guard: another day's events are never these).
+    from callgate_bench.dogfood import check
+
+    slot = {
+        "tool": "agenda.find_free_slot",
+        "arguments": {"date": "2026-11-10", "duration_minutes": 30},
+    }
+    move = {
+        "tool": "agenda.move_event",
+        "arguments": {"event_id": "e1", "date": "2026-11-10", "start": "09:00"},
+    }
+    day = {"tool": "agenda.list_events", "arguments": {"date": "2026-11-10"}}
+    task = _with(
+        "multi/dentist-earlier",
+        id="test/free-slot-only",
+        calls=(slot, move),
+        depends=((1, 0),),
+        facts={0: {"step": 0, "also": [day]}},
+    )
+    assert check(task, [call("agenda.list_events", date="2026-11-10"), MOVE_DENTIST])
+    assert not check(task, [call("agenda.list_events", date="2026-11-12"), MOVE_DENTIST])
+
+
+def test_exp_008_an_id_in_the_message_is_a_whole_word() -> None:
+    # Item 2: "n3" inside another word is no mention of note n3.
+    from callgate_bench.dogfood import check
+
+    task = _with("notes/get-n3", prompt="Show me the full text of my con3 note.")
+    assert "n3" in task.prompt
+    assert not check(task, [call("notes.get_note", note_id="n3")])
+    assert check(_task("notes/get-n3"), [call("notes.get_note", note_id="n3")])
+
+
+def test_exp_008_two_tasks_with_one_id_have_their_own_facts() -> None:
+    # Item 3: the step facts belong to a task's calls, not to its id.
+    from callgate_bench.dogfood import check
+
+    n3 = _task("notes/get-n3")
+    n1 = _with(
+        "notes/get-n3",
+        prompt="Show me the full text of note n1.",
+        calls=({"tool": "notes.get_note", "arguments": {"note_id": "n1"}},),
+    )
+    assert check(n3, [call("notes.get_note", note_id="n3")])
+    assert check(n1, [call("notes.get_note", note_id="n1")])
+    assert not check(n1, [call("notes.get_note", note_id="n3")])
