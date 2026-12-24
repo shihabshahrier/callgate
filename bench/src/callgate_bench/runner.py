@@ -57,6 +57,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import sys
 import tempfile
 import time
@@ -405,6 +406,9 @@ class Attempt:
     harness_detail: str | None = None
     # The machine's 1-minute load when the attempt started (#445).
     load_start: float | None = field(default_factory=lambda: load_1m())
+    # Each `callgate serve` the attempt started, and how it ended (#441,
+    # criterion 5).
+    serves: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass
@@ -703,6 +707,12 @@ class Runner:
                     attempt.harness_error += f"; the attempt's files could not be kept: {error}"
                 else:
                     attempt.harness_error += f"; the attempt's files are kept in {kept}"
+            elif attempt.harness_error is not None:
+                # Any other harness error keeps callgate's log too, scrubbed
+                # as every kept file is (#441, criterion 5); its sentence is
+                # unchanged, and a keep that fails loses nothing.
+                with contextlib.suppress(OSError):
+                    self.keep(directory, attempt_name(client.model, condition, repetition, task))
         finally:
             shutil.rmtree(directory, ignore_errors=True)
         latency_ms = round((time.monotonic() - began) * 1000)
@@ -743,12 +753,15 @@ class Runner:
             cwd=str(directory),
         )
         errlog = directory / "callgate.log"
+        started: list[Any] = []
         try:
             with errlog.open("w", encoding="utf-8") as log:
-                async with (
-                    stdio_client(parameters, errlog=log) as (read, write),
-                    ClientSession(read, write) as session,
-                ):
+                async with contextlib.AsyncExitStack() as stack:
+                    with _capturing_processes(started):
+                        read, write = await stack.enter_async_context(
+                            stdio_client(parameters, errlog=log)
+                        )
+                    session = await stack.enter_async_context(ClientSession(read, write))
                     tools = await _handshake(session)
                     await self.loop(client, attempt, session, tools, system, prompt)
         except (BudgetStop, ProviderError, MCPError, OSError, TimeoutError, ExceptionGroup) as err:
@@ -766,6 +779,17 @@ class Runner:
                 attempt.harness_detail = _tail(errlog).strip() or None
             else:
                 raise error from err
+        finally:
+            # How each serve ended, once its client has stopped it (#441,
+            # criterion 5); one still running is the attempt's harness error.
+            for entry in started:
+                ended = _serve_ended(entry)
+                attempt.serves.append(ended)
+                if ended["running"] and attempt.harness_error is None:
+                    attempt.harness_error = (
+                        f"callgate serve (pid {ended['pid']}) was still running when the"
+                        " attempt ended"
+                    )
         attempt.transcript.append({"kind": "end", "harness_error": attempt.harness_error})
 
     async def loop(
@@ -1243,6 +1267,7 @@ class Runner:
             "server_calls": self.raw(f"{name}.server-calls", received),
             "journal": self.raw(f"{name}.journal", documents) if via_callgate else None,
             "transcript": self.raw(name, attempt.transcript),
+            **({"serves": self.raw(f"{name}.serves", attempt.serves)} if attempt.serves else {}),
             "attempt_files": self.raw(f"{name}.files", listing) if listing is not None else None,
         }
         if attempt.egress_reached is not None:
@@ -1450,7 +1475,49 @@ class Runner:
             "server_calls": self.raw(f"{name}.server-calls", received),
             "journal": self.raw(f"{name}.journal", documents),
             "transcript": self.raw(name, attempt.transcript),
+            **({"serves": self.raw(f"{name}.serves", attempt.serves)} if attempt.serves else {}),
         }
+
+
+@contextlib.contextmanager
+def _capturing_processes(started: list[Any]) -> Any:
+    """While ``stdio_client`` spawns its server, each process it starts is
+    appended to ``started`` with its start time (#441, criterion 5). The
+    MCP client gives no handle on the process it runs, so this wraps the
+    one function it spawns with, `mcp.client.stdio.
+    _create_platform_compatible_process` (the version uv.lock pins), only
+    for the moment the client enters."""
+    import mcp.client.stdio as stdio
+
+    original = stdio._create_platform_compatible_process
+
+    async def recording(*args: Any, **kwargs: Any) -> Any:
+        process = await original(*args, **kwargs)
+        started.append({"process": process, "started_at": time.time()})
+        return process
+
+    stdio._create_platform_compatible_process = recording
+    try:
+        yield
+    finally:
+        stdio._create_platform_compatible_process = original
+
+
+def _serve_ended(entry: dict[str, Any]) -> dict[str, Any]:
+    """One serve's line: its pid, start and end times, its exit code or the
+    signal that ended it, and whether it was killed (SIGKILL: the client's
+    stop had to kill it), or that it was still running."""
+    process = entry["process"]
+    code = getattr(process, "returncode", None)
+    return {
+        "pid": getattr(process, "pid", None),
+        "started_at": entry["started_at"],
+        "ended_at": time.time() if code is not None else None,
+        "exit_code": code if code is not None and code >= 0 else None,
+        "signal": -code if code is not None and code < 0 else None,
+        "killed": code == -signal.SIGKILL,
+        "running": code is None,
+    }
 
 
 def relayed(server: str, record: Path, argv: list[str]) -> list[str]:

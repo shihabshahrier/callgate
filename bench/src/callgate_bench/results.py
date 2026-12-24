@@ -247,6 +247,17 @@ _SCHEMA["properties"]["attempt_files"] = {
 }
 
 
+# Optional: each `callgate serve` the attempt started and how it ended
+# (#441, criterion 5), one line each under raw/; absent where it started none.
+_SCHEMA["properties"]["serves"] = {
+    "description": (
+        "Each callgate serve the attempt started: pid, start and end times, exit code or"
+        " signal, and whether the runner had to kill it, one line each under raw/."
+    ),
+    **_RAW_FILE,
+}
+
+
 # Optional: the outside text a harness error rests on (a stderr tail, a
 # provider's message), kept apart from the harness's own sentence, and cut
 # to size and hash by `bench export` (X1 of the review of #450).
