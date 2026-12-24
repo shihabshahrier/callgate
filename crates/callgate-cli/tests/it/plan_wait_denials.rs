@@ -88,6 +88,9 @@ fn svc() -> Scenario {
 struct Setup {
     dir: tempfile::TempDir,
     svc: StdioMock,
+    /// The test clock's file, when `serve` and the terminal channel run on
+    /// it (`CALLGATE_TEST_CLOCK`).
+    clock: Option<String>,
 }
 
 impl Setup {
@@ -96,13 +99,20 @@ impl Setup {
     /// channel, for a person's `approvals approve` and `deny`. Requests
     /// last an hour: none expires in a test.
     fn new() -> Setup {
+        Setup::with("1h", "0s", false)
+    }
+
+    /// As [`new`](Self::new), with requests that last `timeout`, a short
+    /// wait of `short_wait`, and, with `clock`, `serve` and the terminal
+    /// channel on the test clock, at its time 0 ([`set_clock`]).
+    fn with(timeout: &str, short_wait: &str, clock: bool) -> Setup {
         let dir = tempfile::tempdir().expect("dir");
         let scenario = svc();
         let mock = StdioMock::new(&scenario);
         let config = format!(
             "version = 1\n\n[expose]\nmode = \"code\"\n\n[journal]\nstore = {journal:?}\n\n\
              [secrets]\nbackend = \"env\"\n\n[approvals]\nchannels = [\"mcp\", \"terminal\"]\n\
-             short_wait = \"0s\"\ntimeout = \"1h\"\n\n\
+             short_wait = {short_wait:?}\ntimeout = {timeout:?}\n\n\
              [server.svc]\ncommand = {command:?}\nargs = {args:?}\n\n{POLICY}",
             journal = format!("sqlite:{}", dir.path().join("journal.db").display()),
             command = mock.program().display().to_string(),
@@ -116,7 +126,26 @@ impl Setup {
         )
         .expect("write the lock");
         std::fs::create_dir(dir.path().join("hold")).expect("the hold's dir");
-        Setup { dir, svc: mock }
+        let clock = clock.then(|| {
+            let file = dir.path().join("clock");
+            set_clock(&file, 0);
+            file.display().to_string()
+        });
+        Setup {
+            dir,
+            svc: mock,
+            clock,
+        }
+    }
+
+    /// The keys `serve` and the terminal channel need, and the test clock
+    /// when the setup runs on it.
+    fn env(&self) -> Vec<(&str, &str)> {
+        let mut env = Keys::env();
+        if let Some(clock) = &self.clock {
+            env.push(("CALLGATE_TEST_CLOCK", clock.as_str()));
+        }
+        env
     }
 
     fn path(&self) -> &Path {
@@ -149,6 +178,11 @@ impl Setup {
     /// `callgate serve --stdio`, holding at `stage` when one is named, for
     /// a 2026-07-28 client that answers `input_required`.
     async fn serve(&self, stage: Option<&str>) -> (Child, Client) {
+        self.serve_env(stage, &[]).await
+    }
+
+    /// [`serve`](Self::serve), with `extra` in its environment.
+    async fn serve_env(&self, stage: Option<&str>, extra: &[(&str, &str)]) -> (Child, Client) {
         let mut command = Command::new(env!("CARGO_BIN_EXE_callgate"));
         command
             .args(["serve", "--stdio"])
@@ -168,7 +202,7 @@ impl Setup {
                 format!("hold:{stage}:{}", self.hold().display()),
             );
         }
-        for (key, value) in Keys::env() {
+        for (key, value) in self.env().into_iter().chain(extra.iter().copied()) {
             command.env(key, value);
         }
         let mut child = command.spawn().expect("start callgate serve");
@@ -193,7 +227,7 @@ impl Setup {
 
     /// `callgate <args>` on this setup: the terminal channel's commands.
     fn callgate(&self, args: &[&str]) -> crate::support::Run {
-        crate::support::callgate_with_env(self.path(), self.path(), &Keys::env(), args)
+        crate::support::callgate_with_env(self.path(), self.path(), &self.env(), args)
     }
 
     /// A person's `approvals <verdict> <approval_id>` (`approve`, `deny`).
@@ -220,21 +254,22 @@ impl Setup {
             .expect("open the store")
     }
 
-    /// `SELECT` `query`'s one number.
-    async fn number(&self, query: &'static str) -> i64 {
-        let pool = self.store(true).await;
-        let n: i64 = sqlx::query_scalar(query)
-            .fetch_one(&pool)
-            .await
-            .unwrap_or_else(|e| panic!("{query}: {e}"));
-        pool.close().await;
-        n
+    /// The denials counted in [`CONVERSATION`] (APP-008).
+    async fn denials(&self) -> i64 {
+        self.denials_in(CONVERSATION).await
     }
 
-    /// The denials counted, in every conversation (APP-008).
-    async fn denials(&self) -> i64 {
-        self.number("SELECT COALESCE(SUM(denials), 0) FROM conversations")
+    /// The denials counted in `conversation`, read by its key, so a count
+    /// or a reset under another key is seen (the review of #444).
+    async fn denials_in(&self, conversation: &str) -> i64 {
+        let pool = self.store(true).await;
+        let n: Option<i64> = sqlx::query_scalar("SELECT denials FROM conversations WHERE key = ?1")
+            .bind(conversation)
+            .fetch_optional(&pool)
             .await
+            .unwrap_or_else(|e| panic!("the denials of {conversation}: {e}"));
+        pool.close().await;
+        n.unwrap_or(0)
     }
 
     /// Runs `statement` on the store with `binds`: how many rows it changed.
@@ -358,6 +393,19 @@ fn stage_file(stage: &str, what: &str) -> String {
     } else {
         format!("{stage}-{what}")
     }
+}
+
+/// Writes `seconds` past the test clock's time 0, 2031-05-06T07:08:09Z,
+/// to `file`, as `denial_escalation.rs` does.
+fn set_clock(file: &Path, seconds: u64) {
+    let total = 7 * 3600 + 8 * 60 + 9 + seconds;
+    let at = format!(
+        "2031-05-06T{:02}:{:02}:{:02}Z",
+        total / 3600,
+        total % 3600 / 60,
+        total % 60
+    );
+    std::fs::write(file, at).expect("write the clock");
 }
 
 /// `tool` with `arguments`, in [`CONVERSATION`].
@@ -623,9 +671,10 @@ async fn app_008_a_denial_a_stopped_retry_counted_is_not_counted_again_by_resume
     let ended = resume_run(&client, &run).await;
     stop(child, client).await;
     assert_eq!(
-        at_stop.0,
-        (1, 0, 0),
-        "at `approval_journaled`: the record stored, the run not ended"
+        at_stop,
+        ((1, 0, 0), 1),
+        "at `approval_journaled`: the record stored and counted by the stopped claimer, the run \
+         not ended"
     );
     denied(&ended, "resume_run of the run claimed again");
     assert_eq!(
@@ -633,12 +682,7 @@ async fn app_008_a_denial_a_stopped_retry_counted_is_not_counted_again_by_resume
         (1, 0, 1),
         "the denial's record, and the run's end, not once"
     );
-    assert_eq!(
-        setup.denials().await,
-        1,
-        "the denial was not counted once (the stopped claimer had counted {})",
-        at_stop.1
-    );
+    assert_eq!(setup.denials().await, 1, "the denial was not counted once");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -666,9 +710,10 @@ async fn app_008_a_denial_a_stopped_resume_counted_is_not_counted_again_by_the_n
     let ended = resume_run(&client, &run).await;
     stop(child, client).await;
     assert_eq!(
-        at_stop.0,
-        (1, 0, 0),
-        "at `approval_journaled`: the record stored, the run not ended"
+        at_stop,
+        ((1, 0, 0), 1),
+        "at `approval_journaled`: the record stored and counted by the stopped claimer, the run \
+         not ended"
     );
     denied(&ended, "resume_run of the run claimed again");
     assert_eq!(
@@ -676,12 +721,7 @@ async fn app_008_a_denial_a_stopped_resume_counted_is_not_counted_again_by_the_n
         (1, 0, 1),
         "the denial's record, and the run's end, not once"
     );
-    assert_eq!(
-        setup.denials().await,
-        1,
-        "the denial was not counted once (the stopped claimer had counted {})",
-        at_stop.1
-    );
+    assert_eq!(setup.denials().await, 1, "the denial was not counted once");
 }
 
 // --- a broken seal counts nothing --------------------------------------------------------
