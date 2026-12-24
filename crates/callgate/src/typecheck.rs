@@ -637,16 +637,24 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// (criteria 1, 6 and 7; ruling 5 of the testability review): the first by
 /// line in the text, every one that fits in `details.errors`. Each name is
 /// redacted with `secrets`, then escaped; none is cut (a name over the
-/// bound comes as `LONG_NAME`).
+/// bound comes as `LONG_NAME`). `functions` are the request's, as the host
+/// wrote its stubs.
 pub(crate) fn type_error(
     run_id: &str,
     findings: &[Finding],
     total: u32,
+    functions: &Functions,
     secrets: &LoadedSecrets,
 ) -> ModelError {
     let messages: Vec<(u32, u32, String)> = findings
         .iter()
-        .map(|finding| (finding.line, finding.column, describe(finding, secrets)))
+        .map(|finding| {
+            (
+                finding.line,
+                finding.column,
+                describe(finding, functions, secrets),
+            )
+        })
         .collect();
     let (message, first) = match messages.first() {
         Some((line, column, text)) => (format!("Line {line}: {text}."), Some((*line, *column))),
@@ -685,8 +693,10 @@ pub(crate) fn type_error(
 }
 
 /// One finding, in words: names from the script redacted, every name in
-/// the checker's answer quoted as a name.
-fn describe(finding: &Finding, secrets: &LoadedSecrets) -> String {
+/// the checker's answer quoted as a name. `functions` are the request's.
+fn describe(finding: &Finding, functions: &Functions, secrets: &LoadedSecrets) -> String {
+    // Read from A-2's fix, the next commit but one.
+    let _ = functions;
     let tool = shown(&finding.tool, secrets);
     let argument = finding
         .argument

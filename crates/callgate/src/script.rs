@@ -1085,9 +1085,13 @@ impl Scripts {
         let budget = Duration::from_millis(self.limits.wall_ms);
         match checks.check(request, budget).await {
             Checked::Clean => Ok(()),
-            Checked::Refused { findings, total } => {
-                Err(type_error(run_id, &findings, total, calls.secrets()))
-            }
+            Checked::Refused { findings, total } => Err(type_error(
+                run_id,
+                &findings,
+                total,
+                &request.functions,
+                calls.secrets(),
+            )),
             Checked::Unchecked(cause) => {
                 calls.type_check_skipped(run_id, cause.as_str()).await;
                 checks.note_unchecked(&Scope::of(from), cause);
