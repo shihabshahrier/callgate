@@ -598,17 +598,18 @@ def test_ben_001_ledger_add_after_own_regrade_adds_nothing(
     assert done.code == 0, done.err
     lines = ledger_lines(home())
     assert len(lines) == 2 and all(line["cost_usd"] > 0 for line in lines), lines
+    # The records name the round the regrade ran under, as a run's do (the
+    # helper's records carry another test's round name).
+    from callgate_bench.config import load_config
+
+    name = load_config(path).name
+    rows = [json.loads(line) for line in (results / "results.jsonl").read_text().splitlines()]
+    (results / "results.jsonl").write_text(
+        "".join(json.dumps({**row, "round": name}) + "\n" for row in rows)
+    )
     judge = {"provider": ANTHROPIC, "id": MODEL_IDS[ANTHROPIC], "key": KEY}
     (results / "manifest.json").write_text(
-        json.dumps(
-            {
-                "round": json.loads((results / "results.jsonl").read_text().splitlines()[0])[
-                    "round"
-                ],
-                "models": [judge],
-                "judge": judge,
-            }
-        )
+        json.dumps({"round": name, "models": [judge], "judge": judge})
     )
 
     before = ledger_path(home()).read_bytes()
