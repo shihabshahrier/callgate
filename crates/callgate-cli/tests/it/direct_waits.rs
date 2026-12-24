@@ -2699,6 +2699,12 @@ async fn app_006_n8_a_claimer_that_lost_its_claim_journals_no_end(#[case] kind: 
 /// ends `server_unavailable`, cause `not_sent_in_time`, and that end is
 /// journaled once and kept on its row, so the next claimer answers it and
 /// sends nothing.
+///
+/// Condition 1 of answer (i) on item 2 of #396, its negative: only a send
+/// the dispatcher refused with cause `stopping` gives its spend back.
+/// `not_sent_in_time` is the dispatcher's refusal too, after the spend and
+/// before any byte is written to the server, and its spend is kept: the
+/// request's item stays spent by the resume's own decision.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_002_n1_a_call_not_sent_in_time_keeps_its_end_for_the_next_claimer() {
     let setup = Setup::new("code", "0s");
@@ -2740,6 +2746,30 @@ async fn app_002_n1_a_call_not_sent_in_time_keeps_its_end_for_the_next_claimer()
     assert_eq!(ends.len(), 1, "{ends:?}");
     assert_eq!(ends[0]["state"], "failed", "{ends:?}");
     assert_eq!(setup.called("refund"), 0, "the call was sent past its time");
+    // Not `stopping`: the spend is not given back. The item is spent once,
+    // under the decision whose `ask` the approval answers, right before
+    // the resume's `allow`.
+    let spends = spends_of(setup.path(), &id).await;
+    assert_eq!(
+        spends.len(),
+        1,
+        "a send refused with not_sent_in_time gave its spend back: {spends:?}"
+    );
+    let decisions = of_kind(setup.path(), &run, callgate_journal::EntryKind::Decision).await;
+    let allows: Vec<usize> = decisions
+        .iter()
+        .enumerate()
+        .filter(|(_, d)| d["tool"] == "svc.refund" && d["verdict"] == "allow")
+        .map(|(at, _)| at)
+        .collect();
+    assert_eq!(allows.len(), 1, "the call's decisions: {decisions:#?}");
+    let asked = &decisions[allows[0] - 1];
+    assert_eq!(asked["verdict"], "ask", "{decisions:#?}");
+    assert_eq!(
+        spends[0].1.as_deref(),
+        asked["decision_id"].as_str(),
+        "the item is not spent by the resume's decision: {decisions:#?}"
+    );
 }
 
 /// Ruling 4 on B1 of the architect's review of #396 at `34b9457c`: a
