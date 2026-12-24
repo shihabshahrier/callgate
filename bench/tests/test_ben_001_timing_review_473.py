@@ -120,3 +120,104 @@ def test_ben_001_timing_an_allowed_call_with_no_result_gives_null(condition: str
     documents = [_document([_call(1, 1300, 300), allowed], [_approval(3000, 500)])]
     own, waited = callgate_time(5000, condition, documents)
     assert own is None, (own, waited)
+
+
+# ---- the tester's points 2 to 5 on 4b774ad6, as the architect took them ----------------------
+
+
+def test_ben_001_binaries_that_agree_are_not_refused_for_disagreeing(
+    run_cli, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Point 2's control: the same three hand-built ELFs, all release. The
+    # run still stops (they cannot serve), but not on their profiles.
+    directory = tmp_path / "bin"
+    for name in BINARIES:
+        _elf(directory / name, RELEASE)
+    monkeypatch.setenv("CALLGATE_BIN", str(directory / "callgate"))
+    path = _round(tmp_path / "round", "http://127.0.0.1:9")
+    done = run_cli("run", "--results", tmp_path / "out", path)
+    assert "built differently" not in done.err, done.err
+
+
+@pytest.mark.parametrize(
+    ("sections", "given", "recorded"),
+    [
+        (DEBUG, None, "debug"),
+        (RELEASE, None, "release"),
+        (RELEASE, "release", "release"),
+        (DEBUG, "debug", "debug"),
+    ],
+    ids=["debug-shown", "release-shown", "release-given", "debug-given"],
+)
+def test_ben_001_the_manifests_profile_is_what_was_given_or_shown(
+    tmp_path: Path, sections: tuple[str, ...], given: str | None, recorded: str
+) -> None:
+    # Point 3: the manifest's value is a function of the binaries and the
+    # flag, tested on hand-built ELFs of both profiles.
+    from callgate_bench.binaries import run_profile
+
+    directory = tmp_path / "bin"
+    for name in BINARIES:
+        _elf(directory / name, sections)
+    assert run_profile(directory / "callgate", given) == recorded
+
+
+def test_ben_001_a_debug_set_under_target_release_reads_debug(tmp_path: Path) -> None:
+    # Point 4, the mirror: the sections win over the path both ways.
+    directory = tmp_path / "target" / "release"
+    for name in BINARIES:
+        _elf(directory / name, DEBUG)
+    assert profile_of(directory / "callgate") == "debug"
+
+
+def test_ben_001_timing_an_allowed_call_with_no_result_leaves_no_wait_either() -> None:
+    # Point 5: the part of a wait no call covers is not known either.
+    from callgate_bench.runner import callgate_time
+
+    allowed = _call(2, 0, 0)
+    allowed["result"] = None
+    documents = [_document([_call(1, 1300, 300), allowed], [_approval(3000, 500)])]
+    assert callgate_time(5000, "C3", documents) == (None, None)
+
+
+# ---- a call never sent adds no interval (the ruling on #473, 8036686950) ------------------
+
+RUNS_SHOW = Path(__file__).parent / "fixtures" / "runs-show"
+
+
+def _real(name: str) -> dict:
+    """A `runs show --json` document of a real run (fixtures/runs-show)."""
+    return json.loads((RUNS_SHOW / f"{name}.json").read_text())
+
+
+def test_ben_001_timing_a_call_refused_before_the_gate_adds_nothing() -> None:
+    # `runs show` gives it no decision and a `rejected` result with no
+    # duration (runs.rs, `call_view`): never sent.
+    from callgate_bench.runner import callgate_time
+
+    rejected = _call(2, 1500, 0)
+    rejected["decision"] = None
+    rejected["result"].update(
+        status="rejected", size=None, result_hash=None, duration_ms=None, error_code="unknown_tool"
+    )
+    documents = [_document([_call(1, 1300, 300), rejected])]
+    assert callgate_time(400, "C2", documents) == (100, None)
+
+
+@pytest.mark.parametrize(
+    ("name", "waited"),
+    [("denied", 234), ("expired", 2002), ("unavailable", 0)],
+)
+def test_ben_001_timing_an_ask_a_person_denied_expired_or_none_could_answer_adds_no_call(
+    name: str, waited: int
+) -> None:
+    # Real documents: the asked call has `result: null` and a last decision
+    # that is not `allow`; its approval's own wait still counts.
+    from callgate_bench.runner import callgate_time
+
+    document = _real(name)
+    (asked,) = document["calls"]
+    assert asked["result"] is None and asked["decision"]["verdict"] != "allow", asked
+    documents = [_document([_call(1, 1300, 300)]), document]
+    tool_ms = 300 + waited + 100
+    assert callgate_time(tool_ms, "C3", documents) == (100, waited)
