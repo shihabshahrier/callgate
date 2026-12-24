@@ -44,7 +44,7 @@ use callgate_proto::typecheck::{
 };
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-use tokio::process::{Child, ChildStdin, ChildStdout};
+use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 use tokio::time::Instant;
 
@@ -77,6 +77,10 @@ pub(crate) const CHECKS_PER_PROCESS: u32 = 500;
 /// (Linux; elsewhere only [`CHECKS_PER_PROCESS`] applies). The spike's
 /// largest scripts needed 40 MB.
 pub(crate) const MEMORY_MARK_BYTES: u64 = 512 * 1024 * 1024;
+
+/// The most of a checker's stderr kept, its last bytes: what a start that
+/// fails says why with (D1 of the architect's review of #251).
+const STDERR_TAIL_BYTES: usize = 2048;
 
 /// Starts in a row that fail before checks stop for a backoff.
 pub(crate) const FAILED_STARTS: u32 = 3;
@@ -426,11 +430,33 @@ impl TypeChecks {
             return Err("the type checker's pipes were not set up".into());
         };
         // Its stderr is its own: a confinement failure is all it writes.
-        drop(child.stderr.take());
-        let ready = tokio::time::timeout(READY_LIMIT, read_message(&mut stdout))
-            .await
-            .map_err(|_| format!("it was not ready within {READY_LIMIT:?}"))??;
-        check_checker_ready(&ready).map_err(|error| error.to_string())?;
+        // It is read to its end, and its last bytes are kept, so a start
+        // that fails says why (D1 of the architect's review of #251).
+        let tail = tokio::spawn(stderr_tail(child.stderr.take()));
+        let ready = match tokio::time::timeout(READY_LIMIT, read_message(&mut stdout)).await {
+            Ok(Ok(ready)) => check_checker_ready(&ready).map_err(|error| error.to_string()),
+            Ok(Err(error)) => Err(error),
+            Err(_) => Err(format!("it was not ready within {READY_LIMIT:?}")),
+        };
+        if let Err(reason) = ready {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            let said = tokio::time::timeout(Duration::from_secs(1), tail)
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default();
+            let said = String::from_utf8_lossy(&said);
+            let said = said.trim();
+            return Err(if said.is_empty() {
+                reason
+            } else {
+                format!(
+                    "{reason}; its stderr ends: {}",
+                    callgate_proto::text::escape_untrusted(said, false)
+                )
+            });
+        }
         Ok(Process {
             child,
             stdin,
@@ -541,6 +567,25 @@ async fn read_message(stdout: &mut ChildStdout) -> Result<CheckerMessage, String
     match decode_checker_message(&frame).map_err(|error| error.to_string())? {
         Some((message, used)) if used == frame.len() => Ok(message),
         _ => Err("an incomplete frame".into()),
+    }
+}
+
+/// `stderr` read to its end, and its last [`STDERR_TAIL_BYTES`] bytes.
+async fn stderr_tail(stderr: Option<ChildStderr>) -> Vec<u8> {
+    let Some(mut stderr) = stderr else {
+        return Vec::new();
+    };
+    let mut tail = Vec::new();
+    let mut buffer = [0u8; 1024];
+    loop {
+        match stderr.read(&mut buffer).await {
+            Ok(0) | Err(_) => return tail,
+            Ok(read) => {
+                tail.extend_from_slice(&buffer[..read]);
+                let over = tail.len().saturating_sub(STDERR_TAIL_BYTES);
+                tail.drain(..over);
+            }
+        }
     }
 }
 

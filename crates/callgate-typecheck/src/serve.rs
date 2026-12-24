@@ -1,5 +1,6 @@
-//! The checker's side of its protocol (`callgate_proto::typecheck`): warm
-//! up, confine, say `ready`, then one answer per request until stdin ends.
+//! The checker's side of its protocol (`callgate_proto::typecheck`):
+//! confine, warm up, say `ready`, then one answer per request until stdin
+//! ends.
 
 use std::fmt;
 use std::io::{self, Read as _, Write as _};
@@ -45,18 +46,22 @@ impl From<ProtocolError> for Fatal {
 }
 
 pub(crate) fn main() -> ExitCode {
-    // The checker's first database, and its built-in typeshed, before the
-    // sandbox: the first script is checked as fast as the next ones.
+    // Confined first, before anything else runs (D1 of the architect's
+    // review of #251): seccomp, `no_new_privs` and Landlock apply per
+    // thread, and the confinement allows no new thread, so a thread started
+    // before it would stay unconfined for the checker's whole life.
+    if let Err(error) = callgate_confine::confine(crate::LIMITS) {
+        eprintln!("callgate-typecheck: {error}");
+        return ExitCode::from(EXIT_CONFINE);
+    }
+    // Then the checker's first database and its built-in typeshed, before
+    // `ready`: the first script is checked as fast as the next ones.
     let mut checker = Checker::default();
     let _ = checker.check(&CheckRequest {
         script: "x = 1\n".into(),
         stubs: String::new(),
         callable: Vec::new(),
     });
-    if let Err(error) = callgate_confine::confine(crate::LIMITS) {
-        eprintln!("callgate-typecheck: {error}");
-        return ExitCode::from(EXIT_CONFINE);
-    }
     match serve(&mut checker) {
         Ok(()) => ExitCode::SUCCESS,
         Err(fatal) => {
