@@ -125,7 +125,9 @@ def calls(log: Path) -> list[list[str]]:
 def test_ben_002_the_proxy_refuses_private_ranges_and_other_ports() -> None:
     from callgate_bench.containers import squid_config
 
-    config = squid_config(["203.0.113.7/32", "172.17.0.0/16"])
+    # With a host list: with none the configuration allows nothing at all
+    # (the default deny, #450), so there is no allow line to order against.
+    config = squid_config(["203.0.113.7/32", "172.17.0.0/16"], ("example.org",))
     lines = config.splitlines()
     refused = next(line for line in lines if line.startswith("acl refused_dst dst "))
     ranges = refused.split()[3:]
