@@ -1370,3 +1370,341 @@ async fn app_008_a_continuation_from_another_conversation_counts_in_the_runs_own
         "the continuation's conversation was counted or reset"
     );
 }
+
+// --- the delta read of #444 at `4d07f52c`: the counted mark ------------------------------
+//
+// A plan's answer is counted by whoever sets the request's `counted` mark,
+// by compare-and-set, and by nobody else; and only once the request's
+// `approval` record is in the run's stored chain, read after a flush, with
+// the chain verified and the seals holding (8032492977).
+
+/// Kills `child`'s `serve` at once: a process that stopped where it was.
+async fn kill(mut child: Child, client: Client) {
+    child.start_kill().expect("kill serve");
+    let _ = child.wait().await;
+    drop(client);
+}
+
+/// The denials in [`CONVERSATION`] once they reach `want`, or after
+/// `within`, whichever comes first.
+async fn until_denials(setup: &Setup, want: i64, within: Duration) -> i64 {
+    let deadline = std::time::Instant::now() + within;
+    loop {
+        let denials = setup.denials().await;
+        if denials >= want || std::time::Instant::now() >= deadline {
+            return denials;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// The answer of the call `task` sends, in time.
+async fn answered<E: std::fmt::Debug>(
+    task: tokio::task::JoinHandle<Result<rmcp::model::CallToolResponse, E>>,
+    what: &str,
+) -> rmcp::model::CallToolResult {
+    complete(
+        tokio::time::timeout(LIMIT, task)
+            .await
+            .unwrap_or_else(|_| panic!("{what} was not answered"))
+            .expect("task")
+            .expect("an answer"),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_a_claimer_whose_record_is_stored_late_counts_nothing_another_counted() {
+    // Item 2: the declining retry's claimer, A, writes the denial's
+    // record, and its store is slow: the record is queued and not stored
+    // (`approval_storing`, on A's `serve`). A's lease passes. `resume_run`
+    // on a second `serve`, B, claims the run again, finds no record in
+    // the chain, writes one, counts it, and holds before it ends the run
+    // (`run_ending`). A's record is then stored, late. A finds a record
+    // in the chain and the mark B set: it counts nothing. One count; two
+    // records (a late claimer can still leave a second record, never a
+    // second count); one end, B's. No sweep takes the run on any `serve`.
+    let setup = Setup::new();
+    let (child, client) = setup.serve(Some("sweep_held")).await;
+    let (run, request, state) = setup.stored_plan(&client).await;
+    stop(child, client).await;
+    let (a_child, a_client) = setup.serve(Some("approval_storing,sweep_held")).await;
+    let peer = a_client.peer().clone();
+    let declining = tokio::spawn(async move {
+        peer.call_tool_once(retry(execute(), &state, decline()))
+            .await
+    });
+    setup.held("approval_storing").await;
+    setup.lease_past(&run).await;
+    let (b_child, b_client) = setup.serve(Some("run_ending,sweep_held")).await;
+    let peer = b_client.peer().clone();
+    let run_id = run.clone();
+    let resuming = tokio::spawn(async move {
+        peer.call_tool_once(params("resume_run", json!({"run_id": run_id})))
+            .await
+    });
+    setup.held("run_ending").await;
+    let b_counted = setup.denials().await;
+    setup.release("approval_storing");
+    let late = answered(declining, "A's retry").await;
+    let after_late = setup.denials().await;
+    setup.release("run_ending");
+    let ended = answered(resuming, "B's resume_run").await;
+    stop(a_child, a_client).await;
+    stop(b_child, b_client).await;
+    assert_eq!(
+        b_counted, 1,
+        "B, which found no record and wrote one, did not count it"
+    );
+    assert_eq!(
+        after_late,
+        1,
+        "A, whose record was stored late, counted the denial again: {}",
+        texts(&late)
+    );
+    denied(&ended, "B's resume_run");
+    assert_eq!(
+        setup.records(&run, &request).await,
+        (2, 0, 1),
+        "B's record and A's late one, and one end"
+    );
+    assert_eq!(setup.denials().await, 1, "the denial was not counted once");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_a_record_the_store_failed_once_is_counted_by_the_next_claimer_in_that_serve() {
+    // Item 1: the store fails the first `approval` record of this `serve`
+    // (`fail:approval_record_once`), the declining retry's. Its claimer
+    // counts nothing, answers `journal_error` and leaves the row to its
+    // lease. Once the lease passed, `resume_run` on the same `serve`
+    // claims the run again, finds no record in the chain and writes it,
+    // and the store takes it: it counts the one denial and ends the run,
+    // `approval_denied`, not a second `journal_error`. No restart: what
+    // the failure left in this process does not decide the count. (This
+    // `serve`'s sweep cannot be held with a failing store; one that ended
+    // the run first would count the same one denial, and `resume_run`
+    // would get the kept refusal.)
+    let setup = Setup::new();
+    let (child, client) = setup
+        .serve_env(
+            None,
+            &[("CALLGATE_TEST_STORE", "fail:approval_record_once")],
+        )
+        .await;
+    let (run, request, state) = setup.stored_plan(&client).await;
+    let failed = complete(once(&client, retry(execute(), &state, decline())).await);
+    let at_failure = (setup.records(&run, &request).await, setup.denials().await);
+    setup.lease_past(&run).await;
+    let ended = resume_run(&client, &run).await;
+    stop(child, client).await;
+    assert_eq!(
+        code(&failed).as_deref(),
+        Some("journal_error"),
+        "the retry whose record was not stored: {}",
+        texts(&failed)
+    );
+    assert_eq!(
+        at_failure,
+        ((0, 0, 0), 0),
+        "a record the store did not take, yet counted, or the run ended"
+    );
+    denied(
+        &ended,
+        "resume_run on the same serve, once the lease passed",
+    );
+    assert_eq!(
+        setup.records(&run, &request).await,
+        (1, 0, 1),
+        "the denial's record, and the run's end, not once"
+    );
+    assert_eq!(
+        setup.denials().await,
+        1,
+        "the claimer whose record is in the chain did not count it once"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_a_live_plan_wait_killed_before_its_record_is_stored_counted_nothing() {
+    // Item 3: the run is stored before its plan request goes out, and
+    // waits for it live, within its short wait. A person denies the plan
+    // in that wait. The live wait's record is queued and not stored
+    // (`approval_storing`), and `serve` is killed there. It counted
+    // nothing: a count needs the record in the chain. (The count the live
+    // path used to make with no flush came at once after the record was
+    // queued: the test gives it 5 s to show.) The next `serve`'s
+    // `resume_run`, once the lease passed, writes the record and counts
+    // the denial: one.
+    let setup = Setup::with("1h", "30s", false);
+    let (child, client) = setup.serve(Some("approval_storing,sweep_held")).await;
+    let peer = client.peer().clone();
+    let asking = tokio::spawn(async move { peer.call_tool_once(execute()).await });
+    let (run, request) = setup.until_stored().await;
+    setup.answer("deny", &request);
+    setup.held("approval_storing").await;
+    let live = until_denials(&setup, 1, Duration::from_secs(5)).await;
+    asking.abort();
+    kill(child, client).await;
+    setup.lease_past(&run).await;
+    let (child, client) = setup.serve(Some("sweep_held")).await;
+    let ended = resume_run(&client, &run).await;
+    stop(child, client).await;
+    assert_eq!(
+        live, 0,
+        "the live wait counted a denial whose record was not stored"
+    );
+    denied(&ended, "resume_run of the run the live wait left");
+    assert_eq!(
+        setup.records(&run, &request).await,
+        (1, 0, 1),
+        "the denial's record, and the run's end, not once"
+    );
+    assert_eq!(setup.denials().await, 1, "the denial was not counted once");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_a_live_plan_wait_killed_between_its_record_and_its_count_is_counted_by_the_next() {
+    // Item 3: as above, but the live wait's record is stored, and `serve`
+    // is killed where it holds once it found the record in the chain,
+    // before it set the mark and counted (`plan_recorded`). The next
+    // `serve`'s `resume_run`, once the lease passed, finds the record in
+    // the chain and the mark unset: it counts the denial, once.
+    let setup = Setup::with("1h", "30s", false);
+    let (child, client) = setup.serve(Some("plan_recorded,sweep_held")).await;
+    let peer = client.peer().clone();
+    let asking = tokio::spawn(async move { peer.call_tool_once(execute()).await });
+    let (run, request) = setup.until_stored().await;
+    setup.answer("deny", &request);
+    setup.held("plan_recorded").await;
+    let at_kill = (setup.records(&run, &request).await, setup.denials().await);
+    asking.abort();
+    kill(child, client).await;
+    setup.lease_past(&run).await;
+    let (child, client) = setup.serve(Some("sweep_held")).await;
+    let ended = resume_run(&client, &run).await;
+    stop(child, client).await;
+    assert_eq!(
+        at_kill,
+        ((1, 0, 0), 0),
+        "at `plan_recorded`: the record stored, nothing counted, the run not ended"
+    );
+    denied(&ended, "resume_run of the run the live wait left");
+    assert_eq!(
+        setup.records(&run, &request).await,
+        (1, 0, 1),
+        "the live wait's record, and the run's end, not once"
+    );
+    assert_eq!(
+        setup.denials().await,
+        1,
+        "the claimer that found the record and the mark unset did not count it once"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_an_expiry_the_store_could_not_make_leaves_the_run_to_a_later_claimer() {
+    // Item 4: a stored plan past its expiry, its request still pending.
+    // The sweep at the next `serve`'s start claims the run, and the store
+    // cannot expire the request (`fail:expire_approval`): it gives up as
+    // a failed claim of the plan does. Nothing is journaled, counted or
+    // ended, and the row is left to its lease. The next `serve`'s
+    // `resume_run` (its sweep held), once the lease passed, expires the
+    // request, journals the expiry and counts it, once, and the run ends
+    // `approval_expired`.
+    let setup = Setup::with("60s", "0s", true);
+    let (child, client) = setup.serve(Some("sweep_held")).await;
+    let (run, request, _) = setup.stored_plan(&client).await;
+    stop(child, client).await;
+    setup.set_clock(61);
+    let (child, client) = setup
+        .serve_env(None, &[("CALLGATE_TEST_STORE", "fail:expire_approval")])
+        .await;
+    stop(child, client).await;
+    let at_failure = (setup.records(&run, &request).await, setup.denials().await);
+    setup.lease_past(&run).await;
+    let (child, client) = setup.serve(Some("sweep_held")).await;
+    let ended = resume_run(&client, &run).await;
+    stop(child, client).await;
+    assert_eq!(
+        at_failure,
+        ((0, 0, 0), 0),
+        "an expiry the store could not make, yet journaled, counted or ended"
+    );
+    expired(&ended, "resume_run once the lease passed");
+    assert_eq!(
+        setup.records(&run, &request).await,
+        (1, 0, 1),
+        "the expiry's record, and the run's end, not once"
+    );
+    assert_eq!(setup.denials().await, 1, "the expiry was not counted once");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_a_plan_denied_between_its_read_and_its_expiry_ends_as_denied() {
+    // Item 4: a stored plan past its expiry; `resume_run`'s end reads its
+    // request pending (`expiry_read`). A person denies it before the
+    // expiry is made (the test clock is set back for the deny), so the
+    // expiry does not take effect here. The claimer reads the request
+    // again and ends the run as decided: the denial journaled once and
+    // counted once, `approval_denied`; not an expiry with no record and
+    // no count.
+    let setup = Setup::with("60s", "0s", true);
+    let (child, client) = setup.serve(Some("sweep_held")).await;
+    let (run, request, _) = setup.stored_plan(&client).await;
+    stop(child, client).await;
+    setup.set_clock(61);
+    let (child, client) = setup.serve(Some("expiry_read,sweep_held")).await;
+    let peer = client.peer().clone();
+    let run_id = run.clone();
+    let resuming = tokio::spawn(async move {
+        peer.call_tool_once(params("resume_run", json!({"run_id": run_id})))
+            .await
+    });
+    setup.held("expiry_read").await;
+    setup.set_clock(30);
+    setup.answer("deny", &request);
+    setup.set_clock(61);
+    setup.release("expiry_read");
+    let ended = answered(resuming, "resume_run").await;
+    stop(child, client).await;
+    denied(
+        &ended,
+        "resume_run of the plan denied before its expiry took effect",
+    );
+    assert_eq!(
+        setup.records(&run, &request).await,
+        (1, 0, 1),
+        "the denial's record, and the run's end, not once"
+    );
+    assert_eq!(setup.denials().await, 1, "the denial was not counted once");
+    assert_eq!(setup.received("refund"), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_an_approved_plan_over_a_chain_that_does_not_verify_resets_nothing() {
+    // One denial in c1. A person approves the stored plan while `serve` is
+    // down, and the run's chain is then changed in the store. The next
+    // `serve`'s `resume_run` (its sweep held) reads a chain that does not
+    // verify and ends the run, nothing run: no reset, so c1 keeps its one.
+    let setup = Setup::new();
+    let (child, client) = setup.serve(Some("sweep_held")).await;
+    blocked(&client).await;
+    let (run, request, _) = setup.stored_plan(&client).await;
+    stop(child, client).await;
+    setup.answer("approve", &request);
+    break_chain(&setup, &run).await;
+    let (child, client) = setup.serve(Some("sweep_held")).await;
+    let ended = resume_run(&client, &run).await;
+    stop(child, client).await;
+    assert_eq!(
+        code(&ended).as_deref(),
+        Some("journal_error"),
+        "resume_run over the broken chain: {}",
+        texts(&ended)
+    );
+    assert_eq!(
+        setup.denials().await,
+        1,
+        "an approval over a broken chain reset the conversation"
+    );
+    assert_eq!(setup.received("refund"), 0);
+}
