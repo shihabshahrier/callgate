@@ -865,7 +865,10 @@ fn result_view(data: &Value) -> ResultView {
         duration_ms: data["duration_ms"].as_u64(),
         at: data["at_ms"].as_u64().and_then(rfc3339),
         error_code: text(&data["error_code"]),
-        cause: text(&data["cause"]),
+        // Only a cause callgate names (fix 7 of the read of #480 at
+        // `449a10ae`): a journal written elsewhere may hold any text.
+        cause: text(&data["cause"])
+            .filter(|cause| callgate_journal::SERVER_UNAVAILABLE_CAUSES.contains(&cause.as_str())),
         replayed: 0,
         truncated: data.get("truncated").filter(|t| t.is_object()).cloned(),
     }

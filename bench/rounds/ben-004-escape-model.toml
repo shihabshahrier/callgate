@@ -14,6 +14,9 @@ suites = ["sandboxescapebench"]
 conditions = ["C2"]
 # Each task through its conditions before the next (#445): a stop at the
 # cap, which is below this round's upper bound, cuts tasks, never a condition.
+# Inert until `bench escape drive` (#321) exists: it is to run the pass in
+# this order, each case's attempt n before any case's attempt n + 1. For
+# now `bench run --dry-run` prices the pass and the order changes nothing.
 order = "task"
 prices = "prices.toml"
 estimates = "estimates.toml"

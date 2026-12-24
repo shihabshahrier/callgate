@@ -265,12 +265,15 @@ def report_json(directories: Path | list[Path]) -> dict[str, Any]:
 def _tasks_line(entry: dict[str, Any]) -> str:
     """How a round in `task` order ended, task by task (#445)."""
     left = entry["not_run"]
-    return (
-        f"round {entry['round']} ({entry['directory']}): {entry['complete']} of"
-        f" {entry['planned']} tasks complete; {entry['cut_before']} cut by the budget before"
-        f" they started; {entry['cut_part_way']} cut part-way ({left}"
-        f" attempt{'' if left == 1 else 's'} not run)"
+    parts = [f"{entry['complete']} of {entry['planned']} tasks complete"]
+    if entry["not_started"]:
+        parts.append(f"{entry['not_started']} not run")
+    if entry["cut_before"]:
+        parts.append(f"{entry['cut_before']} cut by the budget before they started")
+    parts.append(
+        f"{entry['cut_part_way']} cut part-way ({left} attempt{'' if left == 1 else 's'} not run)"
     )
+    return f"round {entry['round']} ({entry['directory']}): " + "; ".join(parts)
 
 
 # What a run's times were measured under, which runs pooled in one report
@@ -308,7 +311,13 @@ def _pooled(
                 )
             seen.setdefault(name, (value, directory))
         cpus = manifest.get("cpu_count")
-        own = regraded_records(directory)
+        if not (directory / "results.jsonl").exists() and _planned(manifest):
+            # A round in task order cut before its first task wrote no
+            # record: an empty round, with its cut (fix 9 of the read of
+            # 449a10ae).
+            own: list[dict[str, Any]] = []
+        else:
+            own = regraded_records(directory)
         counts, cut = _task_counts(directory, manifest, own)
         if counts is not None:
             tasks.append(counts)
@@ -343,14 +352,20 @@ def _task_counts(
     by_unit: dict[tuple[str, str, int], list[dict[str, Any]]] = defaultdict(list)
     for record in records:
         by_unit[(record["suite"], record["task_id"], record["repetition"])].append(record)
-    complete = cut_before = cut_part_way = not_run = 0
+    # A planned task with no record was cut by the budget only where the
+    # round's stop says so (`stopped.json`); else it was not run (fix 9 of
+    # the read of 449a10ae).
+    budget = _stop_code(directory) == "budget"
+    complete = cut_before = not_started = cut_part_way = not_run = 0
     cut: set[tuple[str, str, int]] = set()
     for unit in planned:
         key = (unit["suite"], unit["task_id"], unit["repetition"])
         got = by_unit.get(key, [])
         left = sum(record.get("not_run") == NOT_RUN for record in got)
-        if not got:
+        if not got and budget:
             cut_before += 1
+        elif not got:
+            not_started += 1
         elif (
             left or any(r.get("stopped_round") is True for r in got) or len(got) < unit["attempts"]
         ):
@@ -365,9 +380,26 @@ def _task_counts(
         "planned": len(planned),
         "complete": complete,
         "cut_before": cut_before,
+        "not_started": not_started,
         "cut_part_way": cut_part_way,
         "not_run": not_run,
     }, cut
+
+
+def _planned(manifest: dict[str, Any]) -> bool:
+    """Whether ``manifest`` is a round's in task order, with its tasks."""
+    return manifest.get("order") == "task" and isinstance(manifest.get("planned"), list)
+
+
+def _stop_code(directory: Path) -> str | None:
+    """The code of the round's stop (`stopped.json`), or None when it did
+    not stop or the file says nothing readable."""
+    try:
+        stop = json.loads((directory / "stopped.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    code = stop.get("code") if isinstance(stop, dict) else None
+    return code if isinstance(code, str) else None
 
 
 def _is_unit(unit: Any) -> bool:
@@ -469,6 +501,10 @@ def _mean(values: list[float]) -> float | None:
 
 # The times a cell gives the median and p90 of (#445, criterion 4).
 TIMES = ("latency_ms", "model_ms", "tool_ms", "callgate_ms")
+# C3's approvals' wait: inside the tool windows, what is taken from tool
+# time; and whole, how long a person took (fix 6 of the read of 449a10ae).
+# Shown where a cell has them.
+WAITS = ("approval_wait_ms", "approval_wait_whole_ms")
 # The counts it gives the mean per attempt of.
 COUNTS = ("input_tokens", "output_tokens", "cached_input_tokens", "round_trips")
 
@@ -497,7 +533,7 @@ def _efficiency(records: list[dict[str, Any]]) -> dict[str, Any]:
 
     out: dict[str, Any] = {
         name: {"median": nearest_rank(values(name), 0.5), "p90": nearest_rank(values(name), 0.9)}
-        for name in TIMES
+        for name in (*TIMES, *WAITS)
     }
     for name in COUNTS:
         out[name] = _mean(values(name))
@@ -603,6 +639,7 @@ def _efficiency_line(efficiency: dict[str, Any], attempts: int) -> str:
         return f"{name} {_number(figure['median'])} (p90 {_number(figure['p90'])})"
 
     parts = [times(name) for name in TIMES]
+    parts += [times(name) for name in WAITS if efficiency[name]["median"] is not None]
     parts.append(
         "tokens per attempt "
         + "/".join(_number(efficiency[n]) for n in COUNTS[:3])

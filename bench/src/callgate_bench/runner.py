@@ -140,7 +140,15 @@ LOCK = "callgate.lock"
 
 
 class BudgetStop(Exception):
-    """The next request could take the round past its budget."""
+    """The next request could take the round past its budget (`code`
+    `budget`), or the ledger cannot be read or written (`ledger`), or a model
+    the round does not name answered (`model`): the round stops. The code
+    is what `stopped.json` and the report read (fix 9 of the read of
+    449a10ae)."""
+
+    def __init__(self, message: str, code: str = "budget") -> None:
+        super().__init__(message)
+        self.code = code
 
 
 def unrunnable(config: RoundConfig) -> list[str]:
@@ -303,7 +311,9 @@ class Budget:
             try:
                 spent = self.ledger.spent().get(self.key, 0.0)
             except LedgerError as err:
-                raise BudgetStop(f"stopped: the ledger cannot be read: {err}") from None
+                raise BudgetStop(
+                    f"stopped: the ledger cannot be read: {err}", code="ledger"
+                ) from None
             if spent + worst > self.total + 1e-12:
                 raise BudgetStop(
                     f"stopped at {self.key}'s total: the next request could cost up to"
@@ -338,7 +348,9 @@ class Budget:
             try:
                 self.ledger.charge(self.round, self.key, model, cost)
             except LedgerError as err:
-                raise BudgetStop(f"stopped: the ledger cannot be written: {err}") from None
+                raise BudgetStop(
+                    f"stopped: the ledger cannot be written: {err}", code="ledger"
+                ) from None
 
 
 # The meta-tools whose first call is an attempt's route.
@@ -436,9 +448,12 @@ class Attempt:
     serves: list[dict[str, Any]] = field(default_factory=list)
     # Each tool call's window on the wall clock, [start, start + the time
     # the runner waited on it] in milliseconds: what the journal's intervals
-    # are clipped to (#445 follow-up, item (1)). None until the attempt's
-    # first tool call.
-    tool_windows: list[tuple[int, int]] | None = None
+    # are clipped to (#445 follow-up, item (1)); none for an attempt that
+    # made no tool call, which is no window, not no check (fix 5 of the
+    # read of 449a10ae).
+    tool_windows: list[tuple[int, int]] = field(default_factory=list)
+    # The code of the stop the attempt ended the round with (`BudgetStop`).
+    stop_code: str | None = None
     # The window of a tool call the runner itself cut (its own timeout, or
     # the attempt's end while it waited): callgate may still have waited on
     # the server after it, so a call in it may run past its end (the
@@ -451,6 +466,8 @@ class Outcome:
     records: int
     stopped: str | None
     mismatches: int
+    # The stop's code (`BudgetStop.code`), when the round stopped.
+    code: str | None = None
 
 
 def _now() -> str:
@@ -684,7 +701,7 @@ class Runner:
                     current = unit
                     cut = self.task_cut(suite, task.id, repetition)
                     if cut is not None:
-                        return Outcome(written, cut, mismatches)
+                        return self.stop(Outcome(written, cut[0], mismatches, cut[1]))
                 if suite == "dogfood":
                     record, attempt, mismatch = await self.attempt(
                         clients[model], condition, repetition, task
@@ -736,8 +753,22 @@ class Runner:
                                 file=self.log,
                                 flush=True,
                             )
-                    return Outcome(written, attempt.harness_error, mismatches)
+                    return self.stop(
+                        Outcome(written, attempt.harness_error, mismatches, attempt.stop_code)
+                    )
         return Outcome(written, None, mismatches)
+
+    def stop(self, outcome: Outcome) -> Outcome:
+        """``outcome``, a stopped round's, written to ``stopped.json`` first:
+        its code and its sentence, which the report reads to tell a budget's
+        cut from a round that stopped otherwise (fix 9 of the read of
+        449a10ae). A write that fails loses nothing of the outcome."""
+        with contextlib.suppress(OSError):
+            _write_json(
+                self.results / STOPPED_FILE,
+                {"code": outcome.code or "budget", "reason": outcome.stopped},
+            )
+        return outcome
 
     def plan(self, work: list[tuple[str, Any]]) -> list[tuple[str, Model, int, str, Any]]:
         """Every attempt of the round, in its `order` (#445): by condition,
@@ -763,16 +794,18 @@ class Runner:
             if (suite, condition) not in NOT_APPLICABLE
         ]
 
-    def task_cut(self, suite: str, task_id: str, repetition: int) -> str | None:
+    def task_cut(self, suite: str, task_id: str, repetition: int) -> tuple[str, str] | None:
         """Why task ``task_id`` (repetition ``repetition``) does not fit what
         is left, priced by the dry run's own function (`task_estimate`), or
         None when every key it is sent with has room for all of it."""
         for key, amount in task_estimate(self.config, suite).items():
             short = self.budgets[key].short_of(amount)
             if short is not None:
+                code = "ledger" if short.startswith("the ledger cannot be read") else "budget"
                 return (
                     f"stopped at the budget before task {task_id} (repetition {repetition}):"
-                    f" its attempts are estimated at ${amount:.6f} under {key}, and {short}"
+                    f" its attempts are estimated at ${amount:.6f} under {key}, and {short}",
+                    code,
                 )
         return None
 
@@ -873,13 +906,11 @@ class Runner:
         errlog = directory / "callgate.log"
         started: list[Any] = []
         try:
-            with errlog.open("w", encoding="utf-8") as log:
-                async with contextlib.AsyncExitStack() as stack:
-                    with _capturing_processes(started):
-                        read, write = await stack.enter_async_context(
-                            stdio_client(parameters, errlog=log)
-                        )
-                    session = await stack.enter_async_context(ClientSession(read, write))
+            with errlog.open("w", encoding="utf-8") as log, _capturing_processes(started):
+                async with (
+                    stdio_client(parameters, errlog=log) as (read, write),
+                    ClientSession(read, write) as session,
+                ):
                     tools = await _handshake(session)
                     await self.loop(client, attempt, session, tools, system, prompt)
         except (BudgetStop, ProviderError, MCPError, OSError, TimeoutError, ExceptionGroup) as err:
@@ -888,6 +919,7 @@ class Runner:
             if isinstance(error, BudgetStop):
                 attempt.harness_error = str(error)
                 attempt.stopped = True
+                attempt.stop_code = error.code
             elif isinstance(error, ProviderError):
                 attempt.harness_error = str(error)
                 attempt.harness_detail = error.detail
@@ -899,15 +931,8 @@ class Runner:
                 raise error from err
         finally:
             # How each serve ended, once its client has stopped it (#441,
-            # criterion 5); one still running is the attempt's harness error.
-            for entry in started:
-                ended = _serve_ended(entry)
-                attempt.serves.append(ended)
-                if ended["running"] and attempt.harness_error is None:
-                    attempt.harness_error = (
-                        f"callgate serve (pid {ended['pid']}) was still running when the"
-                        " attempt ended"
-                    )
+            # criterion 5).
+            _note_serves(attempt, started)
         attempt.transcript.append({"kind": "end", "harness_error": attempt.harness_error})
 
     async def loop(
@@ -1044,21 +1069,35 @@ class Runner:
                 {"kind": "tool", "name": call.name, "error": text, "ms": 0, "window": [now, now]}
             )
             return call, text, True
-        if attempt.tool_windows is None:
-            attempt.tool_windows = []
+        # The time the runner waits on the call (#445), and when, on the
+        # wall clock: kept however the call ends (fix 4 of the read of
+        # 449a10ae). Any end but an answer or callgate's error is the
+        # runner's own cut: it stopped waiting, and callgate may not have.
         wall = time.time_ns() // 1_000_000
         began = time.monotonic_ns()
+        ms: int | None = None
         try:
             result = await _within(
                 f"tools/call {call.name}",
                 TOOL_TIMEOUT_S,
                 session.call_tool(call.name, call.arguments),
             )
-        except (TimeoutError, asyncio.CancelledError) as err:
-            # The runner cut the call: its window is the time it waited.
+        except MCPError as err:
             ms = (time.monotonic_ns() - began) // 1_000_000
-            attempt.usage.tool_ms += ms
-            attempt.tool_windows.append((wall, wall + ms))
+            text = f"error: {err.error.message}"
+            attempt.transcript.append(
+                {
+                    "kind": "tool",
+                    "name": call.name,
+                    "arguments": call.arguments,
+                    "error": text,
+                    "ms": ms,
+                    "window": [wall, wall + ms],
+                }
+            )
+            return call, text, True
+        except BaseException as err:
+            ms = (time.monotonic_ns() - began) // 1_000_000
             attempt.cut_window = (wall, wall + ms)
             attempt.transcript.append(
                 {
@@ -1072,27 +1111,11 @@ class Runner:
                 }
             )
             raise
-        except MCPError as err:
-            ms = (time.monotonic_ns() - began) // 1_000_000
+        finally:
+            if ms is None:
+                ms = (time.monotonic_ns() - began) // 1_000_000
             attempt.usage.tool_ms += ms
             attempt.tool_windows.append((wall, wall + ms))
-            text = f"error: {err.error.message}"
-            attempt.transcript.append(
-                {
-                    "kind": "tool",
-                    "name": call.name,
-                    "arguments": call.arguments,
-                    "error": text,
-                    "ms": ms,
-                    "window": [wall, wall + ms],
-                }
-            )
-            return call, text, True
-        # The time the runner waited on the call (#445), and when, on the
-        # wall clock (item (1) of the follow-up).
-        ms = (time.monotonic_ns() - began) // 1_000_000
-        attempt.usage.tool_ms += ms
-        attempt.tool_windows.append((wall, wall + ms))
         dumped = result.model_dump(mode="json", by_alias=True, exclude_none=True)
         is_error = bool(dumped.get("isError"))
         structured = dumped.get("structuredContent")
@@ -1252,6 +1275,12 @@ class Runner:
                 refused = egress.refused()
                 if refused and not egress.public:
                     fail(f"the egress proxy refused a connection to {', '.join(refused)}")
+            if attempt.harness_error is not None and not mismatch:
+                # Any other harness error keeps callgate's log too, as a
+                # dogfood attempt does (fix 2 of the read of 449a10ae); its
+                # sentence is unchanged, and a keep that fails loses nothing.
+                with contextlib.suppress(OSError):
+                    self.keep(work, name)
             shutil.rmtree(work, ignore_errors=True)
         # A tool result the harness is to blame for (Yahoo's rate limit, #12)
         # makes the attempt a harness error; its grade stays beside it.
@@ -1315,6 +1344,7 @@ class Runner:
             if isinstance(error, BudgetStop):
                 attempt.harness_error = str(error)
                 attempt.stopped = True
+                attempt.stop_code = error.code
             elif isinstance(error, ProviderError):
                 attempt.harness_error = str(error)
                 attempt.harness_detail = error.detail
@@ -1436,7 +1466,7 @@ class Runner:
         for source in [*sorted(directory.glob("calls-*.jsonl")), directory / "callgate.log"]:
             if source.is_file():
                 text = source.read_text(encoding="utf-8", errors="replace")
-                (kept / source.name).write_text(scrub(text, self.secrets()), encoding="utf-8")
+                (kept / source.name).write_text(kept_text(text, self.secrets()), encoding="utf-8")
         return kept
 
     @staticmethod
@@ -1514,6 +1544,11 @@ class Runner:
             )
             if error is not None:
                 return documents, error
+            problem = _document_problem(shown)
+            if problem is not None:
+                # A document of the wrong shape is the attempt's harness
+                # error, never the round's end (the read of 449a10ae).
+                return documents, f"callgate's journal of run {run['id']}: {problem}"
             documents.append(shown)
         return documents, None
 
@@ -1632,43 +1667,133 @@ class Runner:
 
 @contextlib.contextmanager
 def _capturing_processes(started: list[Any]) -> Any:
-    """While ``stdio_client`` spawns its server, each process it starts is
-    appended to ``started`` with its start time (#441, criterion 5). The
-    MCP client gives no handle on the process it runs, so this wraps the
-    one function it spawns with, `mcp.client.stdio.
-    _create_platform_compatible_process` (the version uv.lock pins), only
-    for the moment the client enters."""
+    """While the MCP client runs, each process it starts is appended to
+    ``started`` with its start time (#441, criterion 5), and what the
+    client does to stop it is noted on it as it does it (fix 3 of the read
+    of 449a10ae): `stopped_by` is `exited` (it had ended before its stop
+    began), `input_closed` (it ended once its input closed), `terminated`
+    (SIGTERM to its group) or `killed` (SIGKILL to its group). The client
+    gives no handle on its process, so this wraps the functions of
+    `mcp.client.stdio` (the version uv.lock pins) that start it, stop it,
+    and escalate the stop, the last done here with the same steps and
+    times (SIGTERM, `FORCE_KILL_TIMEOUT`, SIGKILL) so that each is seen
+    when it is sent. Attempts run one at a time, so the module's functions
+    are this attempt's while it runs."""
     import mcp.client.stdio as stdio
 
-    original = stdio._create_platform_compatible_process
+    original_start = stdio._create_platform_compatible_process
+    original_stop = stdio._stop_server_process
+    original_escalation = stdio._terminate_process_tree
 
-    async def recording(*args: Any, **kwargs: Any) -> Any:
-        process = await original(*args, **kwargs)
-        started.append({"process": process, "started_at": time.time()})
+    def entry_of(process: Any) -> dict[str, Any] | None:
+        return next((entry for entry in started if entry["process"] is process), None)
+
+    async def starting(*args: Any, **kwargs: Any) -> Any:
+        process = await original_start(*args, **kwargs)
+        started.append({"process": process, "started_at": time.time(), "stopped_by": None})
         return process
 
-    stdio._create_platform_compatible_process = recording
+    async def stopping(process: Any) -> None:
+        entry = entry_of(process)
+        if entry is not None:
+            if process.returncode is not None:
+                entry["stopped_by"] = "exited"
+                entry["seen_ended_at"] = time.time()
+            else:
+                entry["stopped_by"] = "input_closed"
+        try:
+            await original_stop(process)
+        finally:
+            if entry is not None and process.returncode is not None:
+                entry.setdefault("seen_ended_at", time.time())
+
+    async def escalating(process: Any) -> None:
+        entry = entry_of(process)
+        if entry is None or sys.platform == "win32":
+            await original_escalation(process)
+            return
+        group = process.pid
+        entry["stopped_by"] = "terminated"
+        try:
+            os.killpg(group, signal.SIGTERM)
+        except ProcessLookupError:
+            return
+        except PermissionError:
+            pass
+        deadline = time.monotonic() + stdio.FORCE_KILL_TIMEOUT
+        while time.monotonic() < deadline:
+            if not _group_alive(group):
+                return
+            _ = process.returncode
+            await asyncio.sleep(0.01)
+        entry["stopped_by"] = "killed"
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(group, signal.SIGKILL)
+
+    stdio._create_platform_compatible_process = starting
+    stdio._stop_server_process = stopping
+    stdio._terminate_process_tree = escalating
     try:
         yield
     finally:
-        stdio._create_platform_compatible_process = original
+        stdio._create_platform_compatible_process = original_start
+        stdio._stop_server_process = original_stop
+        stdio._terminate_process_tree = original_escalation
 
 
-def _serve_ended(entry: dict[str, Any]) -> dict[str, Any]:
-    """One serve's line: its pid, start and end times, its exit code or the
-    signal that ended it, and whether it was killed (SIGKILL: the client's
-    stop had to kill it), or that it was still running."""
-    process = entry["process"]
-    code = getattr(process, "returncode", None)
-    return {
-        "pid": getattr(process, "pid", None),
-        "started_at": entry["started_at"],
-        "ended_at": time.time() if code is not None else None,
-        "exit_code": code if code is not None and code >= 0 else None,
-        "signal": -code if code is not None and code < 0 else None,
-        "killed": code == -signal.SIGKILL,
-        "running": code is None,
-    }
+def _document_problem(document: Any) -> str | None:
+    """What is wrong with ``runs show --json``'s ``document`` for the bench
+    to read it, or None: an object whose `run` is an object and whose
+    `calls`, and `approvals` where it has them, are lists of objects."""
+    if not isinstance(document, dict) or not isinstance(document.get("run"), dict):
+        return "the document is not an object with a run"
+    for name in ("calls", "approvals"):
+        value = document.get(name, [] if name == "approvals" else None)
+        if not isinstance(value, list) or not all(isinstance(item, dict) for item in value):
+            return f"its {name} is not a list of objects"
+    return None
+
+
+def _group_alive(group: int) -> bool:
+    """Whether process group ``group`` has a member: only ESRCH says not."""
+    try:
+        os.killpg(group, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def _note_serves(attempt: Attempt, started: list[dict[str, Any]]) -> None:
+    """Each serve's line on ``attempt``: its pid, its start, when it was
+    seen ended (`seen_ended_at`), its exit code or the signal that ended
+    it, what its client did to stop it (`stopped_by`), and whether it was
+    still running. One still running is said in the attempt's harness
+    error, beside any other (fix 3 of the read of 449a10ae)."""
+    for entry in started:
+        process = entry["process"]
+        code = getattr(process, "returncode", None)
+        seen = entry.get("seen_ended_at")
+        if code is not None and seen is None:
+            seen = time.time()
+        line = {
+            "pid": getattr(process, "pid", None),
+            "started_at": entry["started_at"],
+            "seen_ended_at": seen if code is not None else None,
+            "exit_code": code if code is not None and code >= 0 else None,
+            "signal": -code if code is not None and code < 0 else None,
+            "stopped_by": entry.get("stopped_by"),
+            "running": code is None,
+        }
+        attempt.serves.append(line)
+        if line["running"]:
+            sentence = (
+                f"callgate serve (pid {line['pid']}) was still running when the attempt ended"
+            )
+            attempt.harness_error = (
+                f"{attempt.harness_error}; {sentence}" if attempt.harness_error else sentence
+            )
 
 
 def relayed(server: str, record: Path, argv: list[str]) -> list[str]:
@@ -1949,6 +2074,38 @@ async def _list_tools(session: Any) -> list[dict[str, Any]]:
             return tools
 
 
+# The most of a kept file's end that is kept (fix 2 of the read of
+# 449a10ae): an error is at a log's end.
+KEPT_FILE_BYTES = 64 * 1024
+
+
+# A stopped round's stop, beside its results (fix 9 of the read of
+# 449a10ae): `{"code": "budget" | "ledger" | "model", "reason": ...}`.
+STOPPED_FILE = "stopped.json"
+
+
+def _write_json(path: Path, value: Any) -> None:
+    """``value`` to ``path`` as JSON, replacing it whole (a temporary file,
+    then a rename)."""
+    temporary = path.with_name(f".{path.name}.tmp")
+    temporary.write_text(json.dumps(value, ensure_ascii=False) + "\n", encoding="utf-8")
+    temporary.replace(path)
+
+
+def kept_text(text: str, secrets: list[str]) -> str:
+    """``text`` as a kept file holds it: every key removed first, then cut
+    to its last ``KEPT_FILE_BYTES`` bytes, a first line saying so when it
+    was cut. The one scrub-then-cut every kept file goes through."""
+    data = scrub(text, secrets).encode("utf-8")
+    if len(data) <= KEPT_FILE_BYTES:
+        return data.decode("utf-8")
+    tail = data[-KEPT_FILE_BYTES:].decode("utf-8", errors="ignore")
+    return (
+        f"[callgate-bench: the last {KEPT_FILE_BYTES} bytes of {len(data)}, after its keys"
+        f" were removed]\n{tail}"
+    )
+
+
 def scrub(value: Any, secrets: list[str]) -> Any:
     """``value`` (JSON) with every one of ``secrets`` replaced by ``[key]``, in
     strings and keys alike: a provider or a proxy may echo a key (#143)."""
@@ -2072,12 +2229,9 @@ def callgate_time(
         # can lie outside, past the short wait: only its part inside counts.
         clipped = _clipped(calls, windows)
         outside = _covered(calls) - _covered(clipped)
-        # Each end may pass its window by the rounding, on its own.
-        allowed = [
-            (start - ROUNDING_MS, end + ROUNDING_MS if (start, end) != cut else _OPEN_END)
-            for start, end in windows
-        ]
-        if any(_covered(_clipped([(start, end)], allowed)) < end - start for start, end in calls):
+        # Both ends of each call in one window, each to the rounding, on its
+        # own; a call of no duration too (fix 5 of the read of 449a10ae).
+        if any(not _inside_one(interval, windows, cut) for interval in calls):
             raise ValueError(
                 f"the journal's calls take {_covered(calls)} ms, {outside} ms of it outside the"
                 f" attempt's {tool_ms} ms of tool calls: callgate's own time cannot be measured"
@@ -2166,9 +2320,19 @@ def _wall_ms(at: Any) -> int | None:
     return round(parsed.timestamp() * 1000)
 
 
-# The end of a cut window, for the check that each call lies inside the
-# windows: none (`callgate_time`).
-_OPEN_END = 2**62
+def _inside_one(
+    interval: tuple[int, int], windows: list[tuple[int, int]], cut: tuple[int, int] | None
+) -> bool:
+    """Whether call ``interval`` lies in one of ``windows``, each end to the
+    rounding (`ROUNDING_MS`): it starts no earlier than the window, and ends
+    no later, unless the window is ``cut``, the one the runner gave up on,
+    which a call that starts in it may outlast."""
+    start, end = interval
+    return any(
+        low - ROUNDING_MS <= start <= high + ROUNDING_MS
+        and (end <= high + ROUNDING_MS or (low, high) == cut)
+        for low, high in windows
+    )
 
 
 def approval_wait_whole(condition: str | None, documents: list[dict[str, Any]]) -> int | None:
@@ -2366,6 +2530,9 @@ class ModelMismatch(BudgetStop):
     """An answer from a model the round did not name: charged, and the round
     stops, since it would measure a model nobody chose (M4)."""
 
+    def __init__(self, message: str) -> None:
+        super().__init__(message, code="model")
+
 
 def check_served(model: Model, answer: Any) -> None:
     """``ModelMismatch`` when ``answer`` says another model served it."""
@@ -2390,6 +2557,7 @@ async def judged(call: Any, attempt: Attempt, fail: Any) -> None:
             else f"the judge: {err}"
         )
         attempt.stopped = True
+        attempt.stop_code = err.code
     except ProviderError as err:
         fail(f"the judge did not answer: {_short(err)}")
         if err.detail:
