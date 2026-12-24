@@ -23,6 +23,15 @@
 //!   unknown, and it is never sent again. The run stops with
 //!   `unknown_outcome`, naming the call, and a `result` record with status
 //!   `unknown` marks it for `callgate runs show`.
+//! - **Allowed, and refused because callgate was stopping** (its result
+//!   `failed`, `server_unavailable`, cause `stopping`): nothing was written
+//!   to the server, since the dispatcher refuses with `stopping` before a
+//!   request has a handle (`Connection::peer`). The `allow` is read as not
+//!   sent, so a one-call run's next claimer decides the call again and
+//!   sends it once (item 2 of the architect's read of #396 at `e838de3c`,
+//!   answer (a)); a later `allow` is sent again. Only that cause: any other,
+//!   no cause (an older journal), or no result reads as sent. A script's
+//!   call there has its outcome recorded, which is served first.
 //! - **Not recorded, not sent, and journaled** (the call that asked before
 //!   the run was suspended): it is decided again only as that same call;
 //!   another call there stops the run with `replay_diverged`, and nothing
@@ -58,12 +67,26 @@ use serde_json::{Value, json};
 pub(crate) fn outcome_value(outcome: &ToolOutcome) -> Option<Value> {
     match outcome {
         ToolOutcome::Result(value) => Some(json!({"result": value})),
-        ToolOutcome::Error(error) => Some(json!({"error": error.structured()})),
+        // A call that ended its run (APP-008) is recorded with the error
+        // that ended it, `too_many_denials`, which [`outcome_of`] reads
+        // back as the end: a replay (JRN-005) ends at the same call.
+        ToolOutcome::Error(error) | ToolOutcome::End(error) => {
+            Some(json!({"error": error.structured()}))
+        }
         _ => None,
     }
 }
 
-/// The outcome `value` records ([`outcome_value`]), if it is one.
+/// The recorded value of a call whose refusal ended a stored run (APP-006,
+/// APP-008; F4 of the design review of #291): its error, marked as the end,
+/// so a replay ([`outcome_of`]) ends the run at that call, as the resume
+/// that found it refused did, and its script never sees it.
+pub(crate) fn ending_value(error: &ModelError) -> Value {
+    json!({"error": error.structured(), "ends": true})
+}
+
+/// The outcome `value` records ([`outcome_value`], [`ending_value`]), if it
+/// is one.
 pub(crate) fn outcome_of(value: &Value) -> Option<ToolOutcome> {
     if let Some(result) = value.get("result") {
         return Some(ToolOutcome::Result(result.clone()));
@@ -74,6 +97,11 @@ pub(crate) fn outcome_of(value: &Value) -> Option<ToolOutcome> {
     let mut shown = ModelError::new(code, text("message")?, text("reason")?, text("next")?);
     if let Some(details) = error.get("details") {
         shown = shown.details(details.clone());
+    }
+    // Only the host ends a run with `too_many_denials` (APP-008); no call
+    // returns it. A stored run's refusal is marked as its end.
+    if code == ErrorCode::TooManyDenials || value["ends"] == json!(true) {
+        return Some(ToolOutcome::End(shown));
     }
     Some(ToolOutcome::Error(shown))
 }
@@ -99,10 +127,43 @@ pub(crate) struct Recorded {
     taint: Vec<(usize, Taint)>,
     /// Per sequence, the position in the journal of its first decision.
     decided_at: BTreeMap<u64, usize>,
+    /// The requests whose `approval` record the chain holds (H of the
+    /// architect's read of #419's `c361954f`).
+    approvals: BTreeSet<String>,
 }
 
 /// The function a script reads its kept outputs with.
 const READ_OUTPUT: &str = "callgate.read_output";
+
+/// Run `run_id`'s entries, once its chain verifies; else the reason.
+async fn verified(journal: &Journal, run_id: &str) -> Result<Vec<Entry>, String> {
+    journal
+        .entries(run_id)
+        .await
+        .map_err(|error| error.to_string())
+        .and_then(|entries| {
+            verify_chain(&entries)
+                .map(|()| entries)
+                .map_err(|error| error.to_string())
+        })
+}
+
+/// The requests whose `approval` record run `run_id`'s chain holds, once
+/// the chain verifies (H of the architect's read of #419's `c361954f`): a
+/// claimer that stopped after it claimed a run may or may not have got its
+/// records stored. `Err` with the reason when the journal cannot be read or
+/// does not verify; nothing is journaled here.
+pub(crate) async fn approvals_recorded(
+    journal: &Journal,
+    run_id: &str,
+) -> Result<BTreeSet<String>, String> {
+    Ok(verified(journal, run_id)
+        .await?
+        .iter()
+        .filter(|entry| entry.kind == EntryKind::Approval)
+        .filter_map(|entry| entry.data["approval_id"].as_str().map(str::to_owned))
+        .collect())
+}
 
 /// How [`Recorded::serve`] answers a call.
 #[derive(Debug)]
@@ -125,22 +186,12 @@ impl Recorded {
     /// that code. (A chain cut at its end still verifies; threat-model B5
     /// records it, and APP-007's receipts close it.)
     pub(crate) async fn read(journal: &Journal, run_id: &str) -> Result<Self, ModelError> {
-        let checked = journal
-            .entries(run_id)
-            .await
-            .map_err(|error| error.to_string())
-            .and_then(|entries| {
-                verify_chain(&entries)
-                    .map(|()| entries)
-                    .map_err(|error| error.to_string())
-            });
-        let entries = match checked {
+        let entries = match verified(journal, run_id).await {
             Ok(entries) => entries,
+            // The run's end is its caller's, once it checked that its claim
+            // still holds the row ([`refuse`](Self::refuse)).
             Err(error) => {
                 tracing::warn!(run_id = %run_id, error = %error, "a run's journal does not verify; it is not resumed");
-                journal
-                    .run_finished(RunFinished::new(run_id, RunEnd::Failed).code("journal_error"))
-                    .await;
                 return Err(unresumable(run_id));
             }
         };
@@ -150,12 +201,18 @@ impl Recorded {
         let mut sizes = BTreeMap::new();
         let mut decided_at = BTreeMap::new();
         let mut taint: Vec<(usize, Taint)> = Vec::new();
+        let mut approvals = BTreeSet::new();
         let mut add = |at: usize, label: &str, tool: &str, run_id: Option<&str>| {
             if !taint.iter().any(|(_, had)| had.label == label) {
                 taint.push((at, Taint::call(label, tool, run_id.map(str::to_owned))));
             }
         };
         for (at, entry) in entries.into_iter().enumerate() {
+            if entry.kind == EntryKind::Approval
+                && let Some(approval_id) = entry.data["approval_id"].as_str()
+            {
+                approvals.insert(approval_id.to_owned());
+            }
             let Some(seq) = entry.data["sequence"].as_u64() else {
                 continue;
             };
@@ -184,6 +241,13 @@ impl Recorded {
                     }
                 }
                 EntryKind::Result => {
+                    // Refused because callgate was stopping: nothing was
+                    // written to the server, so the `allow` before it was
+                    // not sent (answer (a) on item 2 of #396). Only that
+                    // cause; a later `allow` is sent again.
+                    if refused_stopping(&entry.data) {
+                        sent.remove(&seq);
+                    }
                     // A result the script got counts toward the run's
                     // results (DAT-002); a failure, an abandoned or unknown
                     // call does not, as in the live run.
@@ -212,7 +276,14 @@ impl Recorded {
             sizes,
             taint,
             decided_at,
+            approvals,
         })
+    }
+
+    /// Whether the run's chain holds an `approval` record of request
+    /// `approval_id` (H of the architect's read of #419's `c361954f`).
+    pub(crate) fn holds_approval(&self, approval_id: &str) -> bool {
+        self.approvals.contains(approval_id)
     }
 
     /// The size of call `seq`'s result as its record holds it, when the
@@ -360,6 +431,15 @@ impl Recorded {
     }
 }
 
+/// Whether result entry `data` is a call refused because callgate was
+/// stopping: `failed`, `server_unavailable`, cause `stopping` (data.md,
+/// "Idempotency"). Nothing was written to the server.
+fn refused_stopping(data: &Value) -> bool {
+    data["status"] == "failed"
+        && data["error_code"] == "server_unavailable"
+        && data["cause"] == "stopping"
+}
+
 /// `unknown_outcome`: call `seq` to `tool` was sent and its result never
 /// recorded.
 fn unknown_outcome(run_id: &str, seq: u64, tool: &str) -> ModelError {
@@ -401,6 +481,17 @@ fn unresumable(run_id: &str) -> ModelError {
 }
 
 impl Recorded {
+    /// Ends run `run_id`, whose journal [`read`](Self::read) refused, with
+    /// `journal_error`. Its caller journals it once it checked that its
+    /// claim still holds the row, as every claimer checks right before it
+    /// journals an end (N8 of the architect's review of #396 at
+    /// `7f02e192`).
+    pub(crate) async fn refuse(journal: &Journal, run_id: &str) {
+        journal
+            .run_finished(RunFinished::new(run_id, RunEnd::Failed).code("journal_error"))
+            .await;
+    }
+
     /// The run stopped at call `seq`, the call that asked, which the
     /// replay ended before it reached (E2 of the re-review of #280): a
     /// divergence, never a success, since the approved call was never made.
@@ -674,6 +765,146 @@ mod tests {
         assert!(results[0].get("size").is_none() && results[0].get("result_hash").is_none());
     }
 
+    /// Call `seq` to `tool` with `arguments`, journaled and allowed, its
+    /// result journaled as `failed` with `code` and `cause`, as
+    /// `Calls::call` writes a refused send; no outcome recorded, as for a
+    /// one-call run.
+    async fn refused(
+        journal: &Journal,
+        gate: &Gate,
+        seq: u64,
+        arguments: &Value,
+        code: &str,
+        cause: Option<&str>,
+    ) {
+        sent(journal, gate, seq, TOOL, arguments, None).await;
+        let mut record =
+            ResultRecord::new(RUN, seq, CallStatus::Failed, json!({})).error_code(code);
+        if let Some(cause) = cause {
+            record = record.cause(cause);
+        }
+        journal.result(record).await;
+    }
+
+    /// Condition 2 of the architect's answer (a) on item 2 of #396: an
+    /// `allow` whose result is `failed`, `server_unavailable`, cause
+    /// `stopping` reads as not sent, so the call is decided again and sent.
+    /// Any other cause, no cause (an older journal) and no result read as
+    /// sent, as before: the run stops with `unknown_outcome`.
+    #[tokio::test]
+    async fn app_002_i2_only_a_stopping_refusal_reads_as_not_sent() {
+        let args = json!({"owner": "acme"});
+        // Each case: its name, its result's code and cause (none: no
+        // result), and whether the call is sent again.
+        type Case<'a> = (&'a str, Option<(&'a str, Option<&'a str>)>, bool);
+        let cases: [Case; 5] = [
+            (
+                "stopping",
+                Some(("server_unavailable", Some("stopping"))),
+                true,
+            ),
+            (
+                "not_sent_in_time",
+                Some(("server_unavailable", Some("not_sent_in_time"))),
+                false,
+            ),
+            ("no cause", Some(("server_unavailable", None)), false),
+            ("timeout", Some(("timeout", Some("stopping"))), false),
+            ("no result", None, false),
+        ];
+        for (name, result, resent) in cases {
+            let (journal, gate) = journal();
+            match result {
+                Some((code, cause)) => refused(&journal, &gate, 1, &args, code, cause).await,
+                None => sent(&journal, &gate, 1, TOOL, &args, None).await,
+            }
+            let served = recorded(&journal)
+                .await
+                .serve(&journal, 1, TOOL, &args)
+                .await;
+            if resent {
+                assert!(matches!(served, Served::Send), "{name}: {served:?}");
+            } else {
+                stopped(served, ErrorCode::UnknownOutcome);
+            }
+        }
+    }
+
+    /// Condition 4 of the same answer: once the call refused with
+    /// `stopping` is decided again and allowed, that `allow` is sent: a
+    /// third claimer that finds no outcome after it never sends it again.
+    #[tokio::test]
+    async fn app_002_i2_an_allow_after_a_stopping_refusal_is_sent() {
+        let (journal, gate) = journal();
+        let args = json!({"owner": "acme"});
+        refused(
+            &journal,
+            &gate,
+            1,
+            &args,
+            "server_unavailable",
+            Some("stopping"),
+        )
+        .await;
+        // Decided again, as a resume decides it (its call record re-admitted,
+        // not written again), allowed, and sent: its result never recorded.
+        journal
+            .readmit(CallRecord::new(RUN, 1, TOOL, args.clone()))
+            .await;
+        let state = RunState::new(RUN);
+        let decided = gate
+            .check(&Call::new(TOOL, args.clone()).sequence(1), &state)
+            .await;
+        assert!(matches!(decided, Outcome::Allowed(_)), "{decided:?}");
+        let served = recorded(&journal)
+            .await
+            .serve(&journal, 1, TOOL, &args)
+            .await;
+        stopped(served, ErrorCode::UnknownOutcome);
+    }
+
+    /// Condition 5 of the same answer: a script is unchanged. Its call over
+    /// the same pair (an `allow`, then `failed` with cause `stopping`) has
+    /// its outcome recorded, the refusal the script saw, which is served
+    /// byte for byte; nothing is sent again.
+    #[tokio::test]
+    async fn app_002_i2_a_scripts_stopping_refusal_is_served_as_recorded() {
+        let (journal, gate) = journal();
+        let args = json!({"owner": "acme"});
+        refused(
+            &journal,
+            &gate,
+            1,
+            &args,
+            "server_unavailable",
+            Some("stopping"),
+        )
+        .await;
+        let error = ModelError::new(
+            ErrorCode::ServerUnavailable,
+            "The call to `repo.list_issues` was not made: callgate is stopping.",
+            "Its servers are stopped, so nothing was sent.",
+            "Try again once callgate is running again.",
+        )
+        .details(json!({"server": "repo", "cause": "stopping"}));
+        let outcome = ToolOutcome::Error(error.clone());
+        journal
+            .record_outcome(RUN, 1, outcome_value(&outcome).expect("recordable"))
+            .await;
+        let served = recorded(&journal)
+            .await
+            .serve(&journal, 1, TOOL, &args)
+            .await;
+        match served {
+            Served::Answer(ToolOutcome::Error(served)) => {
+                assert_eq!(served.text(), error.text());
+                assert_eq!(served.details_value(), error.details_value());
+            }
+            other => panic!("the script's refusal was not served: {other:?}"),
+        }
+        assert_eq!(entries_of(&journal, EntryKind::Replayed).await.len(), 1);
+    }
+
     /// Finding 1 of the review of #242: two identical calls in flight (as
     /// EXE-006's `asyncio.gather` makes them) whose verdicts differ. Each
     /// decision is written at its own call's sequence, so the call that
@@ -878,12 +1109,34 @@ mod tests {
             let stored = store.inner.entries(RUN).await.expect("entries");
             assert!(stored.iter().position(first) < Some(stored.len() - 1));
 
+            let before = store.inner.entries(RUN).await.expect("entries").len();
             let refused = Recorded::read(&journal, RUN)
                 .await
                 .expect_err("a broken chain is not resumed");
             assert_eq!(refused.code(), ErrorCode::JournalError, "{what}");
+            // `read` alone journals nothing: a claimer whose claim no longer
+            // holds must leave the run as it is (N8 of the architect's review
+            // of #396 at `7f02e192`; the tester's part (a), 7991748260).
+            journal.flush().await.expect("stored");
+            let read_only = store.inner.entries(RUN).await.expect("entries");
+            assert_eq!(
+                read_only.len(),
+                before,
+                "{what}: `read` journaled something"
+            );
+            assert!(
+                !read_only.iter().any(|e| e.kind == EntryKind::RunFinished),
+                "{what}: `read` journaled the end"
+            );
+            // Its claimer journals the end, once its claim holds.
+            Recorded::refuse(&journal, RUN).await;
             journal.flush().await.expect("stored");
             let entries = store.inner.entries(RUN).await.expect("entries");
+            let ends: Vec<_> = entries
+                .iter()
+                .filter(|e| e.kind == EntryKind::RunFinished)
+                .collect();
+            assert_eq!(ends.len(), 1, "{what}: {ends:?}");
             let end = entries.last().expect("an entry");
             assert_eq!(end.kind, EntryKind::RunFinished, "{what}");
             assert_eq!(end.data["code"], "journal_error", "{what}");

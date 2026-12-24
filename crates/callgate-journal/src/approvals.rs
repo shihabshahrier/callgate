@@ -7,7 +7,7 @@
 //! The store keeps what the engine (`callgate`'s approvals) tells it and
 //! checks nothing about tokens: binding and verifying are the engine's.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 
 use async_trait::async_trait;
 use serde_json::{Map, Value, json};
@@ -204,10 +204,46 @@ pub trait ApprovalStore: Send + Sync {
     async fn decide_approval(&self, decided: &ApprovalRow, now_ms: u64)
     -> Result<bool, StoreError>;
 
-    /// Marks item `item` of the approved request `approval_id` used:
-    /// `true` the first time, `false` when it was used already or the
-    /// request is not approved.
-    async fn spend_approval(&self, approval_id: &str, item: u32) -> Result<bool, StoreError>;
+    /// Marks item `item` of the approved request `approval_id` used, by
+    /// the decision `spender` names when it is given: `true` the first
+    /// time, `false` when it was used already or the request is not
+    /// approved. The spender is kept with the spend, so only it can give
+    /// the spend back ([`unspend_approval`](Self::unspend_approval)).
+    async fn spend_approval(
+        &self,
+        approval_id: &str,
+        item: u32,
+        spender: Option<&str>,
+    ) -> Result<bool, StoreError>;
+
+    /// Gives back the spend of item `item` of request `approval_id` that
+    /// decision `spender` made, by compare-and-set: `true` when this gave
+    /// it back, so the item is unused again. Refused, and nothing changed:
+    /// an item spent by another decision or with no spender kept, an
+    /// unspent item, and a spend given back already. Only the decision
+    /// that spent it gives it back, and only when its own send was refused
+    /// with cause `stopping` before any byte was written (the architect's
+    /// answer (i) on item 2 of #396); never from a reading of the journal.
+    async fn unspend_approval(
+        &self,
+        approval_id: &str,
+        item: u32,
+        spender: &str,
+    ) -> Result<bool, StoreError>;
+
+    /// Whether item `item` of request `approval_id` was used already
+    /// ([`spend_approval`](Self::spend_approval)). Read only: an approved
+    /// plan's site that a rule keeps from answering a call is not spent by
+    /// it, but the call's decision says whether it was (APP-001).
+    async fn approval_spent(&self, approval_id: &str, item: u32) -> Result<bool, StoreError>;
+
+    /// Claims decided request `approval_id` once, as `claim`, by
+    /// compare-and-set, whatever its answer: `true` for the first claim, and
+    /// `false` for any later one or while it is pending (APP-001: a plan's
+    /// run goes on once, where its script waits or for a retry on another
+    /// `serve`). A claim is kept beside the spends, under a number no item
+    /// has.
+    async fn claim_approval(&self, approval_id: &str, claim: u32) -> Result<bool, StoreError>;
 
     /// Request `approval_id`, if it is still pending at its expiry, `now_ms`
     /// or before, made expired by compare-and-set and returned as stored
@@ -224,13 +260,37 @@ pub trait ApprovalStore: Send + Sync {
     /// when it was made, then its id): what `callgate approvals list`
     /// shows (APP-005).
     async fn pending_approvals(&self, now_ms: u64) -> Result<Vec<ApprovalRow>, StoreError>;
+
+    /// Counts a failure of `channel` for request `approval_id` (APP-005,
+    /// #350), at once: only while the request is pending, and while the
+    /// channel's count is under `cap`. The new count when it was counted,
+    /// so its `approval_delivery_failed` record is written; `None` when it
+    /// was not. Kept in the store, beside the request's row, so a restart
+    /// does not reset it, and apart from the row, so a decision written
+    /// from a copy of the row read earlier does not lose it.
+    async fn note_delivery_failure(
+        &self,
+        approval_id: &str,
+        channel: &str,
+        cap: u32,
+    ) -> Result<Option<u32>, StoreError>;
+
+    /// Request `approval_id`'s counted failures, by channel (empty when
+    /// none): the closing `approval` record's `delivery_failures`.
+    async fn delivery_failures(
+        &self,
+        approval_id: &str,
+    ) -> Result<BTreeMap<String, u32>, StoreError>;
 }
 
 /// The approval rows of a [`MemoryStore`].
 #[derive(Debug, Default)]
 pub(crate) struct MemoryApprovals {
-    rows: HashMap<String, ApprovalRow>,
-    spent: HashSet<(String, u32)>,
+    pub(crate) rows: HashMap<String, ApprovalRow>,
+    /// Each spend (and plan claim), with the decision that made it, when
+    /// it is known.
+    spent: HashMap<(String, u32), Option<String>>,
+    failures: BTreeMap<(String, String), u32>,
 }
 
 #[async_trait]
@@ -266,13 +326,59 @@ impl ApprovalStore for MemoryStore {
         }
     }
 
-    async fn spend_approval(&self, approval_id: &str, item: u32) -> Result<bool, StoreError> {
+    async fn spend_approval(
+        &self,
+        approval_id: &str,
+        item: u32,
+        spender: Option<&str>,
+    ) -> Result<bool, StoreError> {
         let mut approvals = self.approvals();
         let approved = approvals
             .rows
             .get(approval_id)
             .is_some_and(|row| row.state == ApprovalState::Approved);
-        Ok(approved && approvals.spent.insert((approval_id.to_owned(), item)))
+        let key = (approval_id.to_owned(), item);
+        if !approved || approvals.spent.contains_key(&key) {
+            return Ok(false);
+        }
+        approvals.spent.insert(key, spender.map(str::to_owned));
+        Ok(true)
+    }
+
+    async fn unspend_approval(
+        &self,
+        approval_id: &str,
+        item: u32,
+        spender: &str,
+    ) -> Result<bool, StoreError> {
+        let mut approvals = self.approvals();
+        let key = (approval_id.to_owned(), item);
+        if approvals.spent.get(&key).and_then(Option::as_deref) != Some(spender) {
+            return Ok(false);
+        }
+        approvals.spent.remove(&key);
+        Ok(true)
+    }
+
+    async fn approval_spent(&self, approval_id: &str, item: u32) -> Result<bool, StoreError> {
+        Ok(self
+            .approvals()
+            .spent
+            .contains_key(&(approval_id.to_owned(), item)))
+    }
+
+    async fn claim_approval(&self, approval_id: &str, claim: u32) -> Result<bool, StoreError> {
+        let mut approvals = self.approvals();
+        let decided = approvals
+            .rows
+            .get(approval_id)
+            .is_some_and(|row| row.state != ApprovalState::Pending);
+        let key = (approval_id.to_owned(), claim);
+        if !decided || approvals.spent.contains_key(&key) {
+            return Ok(false);
+        }
+        approvals.spent.insert(key, None);
+        Ok(true)
     }
 
     async fn expire_approval(
@@ -303,9 +409,56 @@ impl ApprovalStore for MemoryStore {
         pending.sort_by(|a, b| (a.created_ms, &a.approval_id).cmp(&(b.created_ms, &b.approval_id)));
         Ok(pending)
     }
+
+    async fn note_delivery_failure(
+        &self,
+        approval_id: &str,
+        channel: &str,
+        cap: u32,
+    ) -> Result<Option<u32>, StoreError> {
+        let mut approvals = self.approvals();
+        let pending = approvals
+            .rows
+            .get(approval_id)
+            .is_some_and(|row| row.state == ApprovalState::Pending);
+        if !pending {
+            return Ok(None);
+        }
+        let count = approvals
+            .failures
+            .entry((approval_id.to_owned(), channel.to_owned()))
+            .or_insert(0);
+        if *count >= cap {
+            return Ok(None);
+        }
+        *count += 1;
+        Ok(Some(*count))
+    }
+
+    async fn delivery_failures(
+        &self,
+        approval_id: &str,
+    ) -> Result<BTreeMap<String, u32>, StoreError> {
+        Ok(self
+            .approvals()
+            .failures
+            .iter()
+            .filter(|((id, _), _)| id == approval_id)
+            .map(|((_, channel), count)| (channel.clone(), *count))
+            .collect())
+    }
 }
 
 /// The approval tables, created with the journal's (`SqliteStore::open`).
+/// The columns added to `approval_spends` since it was made, each with the
+/// statement that adds it to a table made before them: a spend from then
+/// names no decision, so it is never given back (answer (i) on item 2 of
+/// #396).
+pub(crate) const ADDED: &[(&str, &str)] = &[(
+    "decision_id",
+    "ALTER TABLE approval_spends ADD COLUMN decision_id TEXT",
+)];
+
 pub(crate) const SCHEMA: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS approvals (
         approval_id   TEXT    NOT NULL PRIMARY KEY,
@@ -313,12 +466,45 @@ pub(crate) const SCHEMA: &[&str] = &[
         expires_at_ms INTEGER NOT NULL,
         data          TEXT    NOT NULL
     )",
+    // `decision_id`: the decision that spent the item, so that it alone can
+    // give the spend back (answer (i) on item 2 of #396); NULL for a plan's
+    // claim and for a spend made before the column (never given back).
     "CREATE TABLE IF NOT EXISTS approval_spends (
         approval_id TEXT    NOT NULL,
         item        INTEGER NOT NULL,
+        decision_id TEXT,
         PRIMARY KEY (approval_id, item)
     )",
+    // A request's channel failures, counted (APP-005, #350): beside its
+    // row, so a restart keeps them, and apart from it, so a decision
+    // written from an earlier copy of the row does not lose them.
+    "CREATE TABLE IF NOT EXISTS approval_failures (
+        approval_id TEXT    NOT NULL,
+        channel     TEXT    NOT NULL,
+        count       INTEGER NOT NULL,
+        PRIMARY KEY (approval_id, channel)
+    )",
 ];
+
+/// Inserts request `row` on `connection`, in its transaction when it has
+/// one: a stored run's requests go in with the run (N1 of the re-check of
+/// #368).
+pub(crate) async fn insert_approval_on(
+    connection: &mut sqlx::SqliteConnection,
+    row: &ApprovalRow,
+) -> Result<(), StoreError> {
+    sqlx::query(
+        "INSERT INTO approvals (approval_id, state, expires_at_ms, data) VALUES (?1, ?2, ?3, ?4)",
+    )
+    .bind(&row.approval_id)
+    .bind(row.state.as_str())
+    .bind(millis(row.expires_at_ms)?)
+    .bind(row.to_json())
+    .execute(&mut *connection)
+    .await
+    .map_err(sql)?;
+    Ok(())
+}
 
 fn millis(ms: u64) -> Result<i64, StoreError> {
     i64::try_from(ms).map_err(|_| StoreError::new("a time past what SQLite holds"))
@@ -327,17 +513,9 @@ fn millis(ms: u64) -> Result<i64, StoreError> {
 #[async_trait]
 impl ApprovalStore for SqliteStore {
     async fn insert_approval(&self, row: &ApprovalRow) -> Result<(), StoreError> {
-        sqlx::query(
-            "INSERT INTO approvals (approval_id, state, expires_at_ms, data) VALUES (?1, ?2, ?3, ?4)",
-        )
-        .bind(&row.approval_id)
-        .bind(row.state.as_str())
-        .bind(millis(row.expires_at_ms)?)
-        .bind(row.to_json())
-        .execute(self.pool())
-        .await
-        .map_err(sql)?;
-        Ok(())
+        let _turn = self.write_turn().await?;
+        let mut connection = self.pool().acquire().await.map_err(sql)?;
+        insert_approval_on(&mut connection, row).await
     }
 
     async fn approval(&self, approval_id: &str) -> Result<Option<ApprovalRow>, StoreError> {
@@ -355,6 +533,7 @@ impl ApprovalStore for SqliteStore {
         decided: &ApprovalRow,
         now_ms: u64,
     ) -> Result<bool, StoreError> {
+        let _turn = self.write_turn().await?;
         let done = sqlx::query(
             "UPDATE approvals SET state = ?1, data = ?2
              WHERE approval_id = ?3 AND state = 'pending' AND expires_at_ms > ?4",
@@ -369,17 +548,77 @@ impl ApprovalStore for SqliteStore {
         Ok(done.rows_affected() == 1)
     }
 
-    async fn spend_approval(&self, approval_id: &str, item: u32) -> Result<bool, StoreError> {
+    async fn spend_approval(
+        &self,
+        approval_id: &str,
+        item: u32,
+        spender: Option<&str>,
+    ) -> Result<bool, StoreError> {
+        let _turn = self.write_turn().await?;
         // One statement: the insert happens only for an approved request,
         // and the primary key lets exactly one spend of an item through.
         let done = sqlx::query(
-            "INSERT INTO approval_spends (approval_id, item)
-             SELECT ?1, ?2 WHERE EXISTS
+            "INSERT INTO approval_spends (approval_id, item, decision_id)
+             SELECT ?1, ?2, ?3 WHERE EXISTS
                  (SELECT 1 FROM approvals WHERE approval_id = ?1 AND state = 'approved')
              ON CONFLICT DO NOTHING",
         )
         .bind(approval_id)
         .bind(i64::from(item))
+        .bind(spender)
+        .execute(self.pool())
+        .await
+        .map_err(sql)?;
+        Ok(done.rows_affected() == 1)
+    }
+
+    async fn unspend_approval(
+        &self,
+        approval_id: &str,
+        item: u32,
+        spender: &str,
+    ) -> Result<bool, StoreError> {
+        let _turn = self.write_turn().await?;
+        // One statement, by compare-and-set on the spender: a spend with no
+        // spender kept, or another's, is never given back.
+        let done = sqlx::query(
+            "DELETE FROM approval_spends
+             WHERE approval_id = ?1 AND item = ?2 AND decision_id = ?3",
+        )
+        .bind(approval_id)
+        .bind(i64::from(item))
+        .bind(spender)
+        .execute(self.pool())
+        .await
+        .map_err(sql)?;
+        Ok(done.rows_affected() == 1)
+    }
+
+    async fn approval_spent(&self, approval_id: &str, item: u32) -> Result<bool, StoreError> {
+        let row = sqlx::query("SELECT 1 FROM approval_spends WHERE approval_id = ?1 AND item = ?2")
+            .bind(approval_id)
+            .bind(i64::from(item))
+            .fetch_optional(self.pool())
+            .await
+            .map_err(sql)?;
+        Ok(row.is_some())
+    }
+
+    async fn claim_approval(&self, approval_id: &str, claim: u32) -> Result<bool, StoreError> {
+        // A write, so it takes this process's write turn as a spend does
+        // (#373): a plan's claim never sleeps in SQLite's busy handler
+        // behind another write of this `serve`.
+        let _turn = self.write_turn().await?;
+        // As a spend, in one statement, for a request in any state but
+        // pending.
+        let done = sqlx::query(
+            "INSERT INTO approval_spends (approval_id, item)
+             SELECT ?1, ?2 WHERE EXISTS
+                 (SELECT 1 FROM approvals WHERE approval_id = ?1 AND state != 'pending')
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(approval_id)
+        .bind(i64::from(claim))
         .execute(self.pool())
         .await
         .map_err(sql)?;
@@ -391,7 +630,17 @@ impl ApprovalStore for SqliteStore {
         approval_id: &str,
         now_ms: u64,
     ) -> Result<Option<ApprovalRow>, StoreError> {
-        let mut transaction = self.pool().begin().await.map_err(sql)?;
+        let _turn = self.write_turn().await?;
+        // `BEGIN IMMEDIATE` takes the write lock before the read. A deferred
+        // transaction that reads first cannot take it after another
+        // connection writes meanwhile (`SQLITE_BUSY`, which the busy
+        // timeout does not wait out), so of many requests expiring at once
+        // some were left pending (found by #350's 20 sessions).
+        let mut transaction = self
+            .pool()
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(sql)?;
         let due = sqlx::query(
             "SELECT data FROM approvals
              WHERE approval_id = ?1 AND state = 'pending' AND expires_at_ms <= ?2",
@@ -435,5 +684,303 @@ impl ApprovalStore for SqliteStore {
             .collect::<Result<Vec<_>, StoreError>>()?;
         pending.sort_by(|a, b| (a.created_ms, &a.approval_id).cmp(&(b.created_ms, &b.approval_id)));
         Ok(pending)
+    }
+
+    async fn note_delivery_failure(
+        &self,
+        approval_id: &str,
+        channel: &str,
+        cap: u32,
+    ) -> Result<Option<u32>, StoreError> {
+        let _turn = self.write_turn().await?;
+        // One statement: counted only for a pending request, and only under
+        // the cap; a count at the cap is left as it is and nothing returns.
+        let counted = sqlx::query(
+            "INSERT INTO approval_failures (approval_id, channel, count)
+             SELECT ?1, ?2, 1 WHERE ?3 > 0 AND EXISTS
+                 (SELECT 1 FROM approvals WHERE approval_id = ?1 AND state = 'pending')
+             ON CONFLICT (approval_id, channel) DO UPDATE SET count = count + 1
+                 WHERE count < ?3
+             RETURNING count",
+        )
+        .bind(approval_id)
+        .bind(channel)
+        .bind(i64::from(cap))
+        .fetch_optional(self.pool())
+        .await
+        .map_err(sql)?;
+        Ok(counted.map(|row| u32::try_from(row.get::<i64, _>("count")).unwrap_or(u32::MAX)))
+    }
+
+    async fn delivery_failures(
+        &self,
+        approval_id: &str,
+    ) -> Result<BTreeMap<String, u32>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT channel, count FROM approval_failures WHERE approval_id = ?1 ORDER BY channel",
+        )
+        .bind(approval_id)
+        .fetch_all(self.pool())
+        .await
+        .map_err(sql)?;
+        Ok(rows
+            .iter()
+            .map(|row| {
+                (
+                    row.get::<String, _>("channel"),
+                    u32::try_from(row.get::<i64, _>("count")).unwrap_or(u32::MAX),
+                )
+            })
+            .collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn approved(id: &str) -> ApprovalRow {
+        ApprovalRow {
+            approval_id: id.to_owned(),
+            run_id: "run_1".to_owned(),
+            user: "local".to_owned(),
+            kind: "call".to_owned(),
+            text: "Approval needed".to_owned(),
+            created_ms: 0,
+            expires_at_ms: 10_000,
+            items: vec![ApprovalItem {
+                item: 1,
+                tool: "svc.refund".to_owned(),
+                args: String::new(),
+                seal: String::new(),
+                detail: json!({}),
+            }],
+            state: ApprovalState::Pending,
+            tokens: BTreeMap::new(),
+            approver: None,
+            channel: None,
+            decided_ms: None,
+        }
+    }
+
+    /// Stores request `id`, approved.
+    async fn approve(store: &dyn ApprovalStore, id: &str) {
+        let row = approved(id);
+        store.insert_approval(&row).await.expect("insert");
+        let mut decided = row.clone();
+        decided.state = ApprovalState::Approved;
+        decided.decided_ms = Some(1_000);
+        assert!(
+            store
+                .decide_approval(&decided, 1_000)
+                .await
+                .expect("decide")
+        );
+    }
+
+    /// Answer (i) on item 2 of #396, condition 2: a spend is given back by
+    /// compare-and-set on the decision that made it, and by no other.
+    /// Spent by this decision: given back, the item unused, and the next
+    /// decision spends it as any call does. Spent by another decision, an
+    /// unspent item and a second give-back: each refused, nothing changed.
+    /// A spend that names no decision (a plan's site, a plan's claim) is
+    /// never given back.
+    async fn a_spend_is_given_back_only_by_its_spender(store: &dyn ApprovalStore, name: &str) {
+        // Case 1: spent by this decision.
+        approve(store, "apr_1").await;
+        assert!(
+            store
+                .spend_approval("apr_1", 1, Some("dec_a_1"))
+                .await
+                .expect("spend"),
+            "{name}: the first spend"
+        );
+        assert!(
+            store
+                .unspend_approval("apr_1", 1, "dec_a_1")
+                .await
+                .expect("give back"),
+            "{name}: case 1, its spender gives it back"
+        );
+        assert!(
+            !store.approval_spent("apr_1", 1).await.expect("read"),
+            "{name}: case 1, the item is unused again"
+        );
+        assert!(
+            store
+                .spend_approval("apr_1", 1, Some("dec_b_1"))
+                .await
+                .expect("spend"),
+            "{name}: case 1, the next decision spends it"
+        );
+        assert!(
+            !store
+                .spend_approval("apr_1", 1, Some("dec_c_1"))
+                .await
+                .expect("spend"),
+            "{name}: case 1, and it is spent once more only"
+        );
+
+        // Case 4: a second give-back, with the item spent again by another
+        // decision since the first, is refused, and the spend stays.
+        assert!(
+            !store
+                .unspend_approval("apr_1", 1, "dec_a_1")
+                .await
+                .expect("give back"),
+            "{name}: case 4, a second give-back"
+        );
+        assert!(
+            store.approval_spent("apr_1", 1).await.expect("read"),
+            "{name}: case 4, the item stays spent"
+        );
+
+        // Case 2: spent by another decision. Refused, and that decision's
+        // spend is still its own.
+        assert!(
+            !store
+                .unspend_approval("apr_1", 1, "dec_c_1")
+                .await
+                .expect("give back"),
+            "{name}: case 2, another decision's spend"
+        );
+        assert!(
+            store.approval_spent("apr_1", 1).await.expect("read"),
+            "{name}: case 2, the item stays spent"
+        );
+        assert!(
+            store
+                .unspend_approval("apr_1", 1, "dec_b_1")
+                .await
+                .expect("give back"),
+            "{name}: case 2, the spend is unchanged: its own spender still gives it back"
+        );
+
+        // Case 4 again, with the item left unused: a second give-back by
+        // its spender is refused, and spends nothing.
+        assert!(
+            !store
+                .unspend_approval("apr_1", 1, "dec_b_1")
+                .await
+                .expect("give back"),
+            "{name}: case 4, a second give-back of an unused item"
+        );
+        assert!(
+            !store.approval_spent("apr_1", 1).await.expect("read"),
+            "{name}: case 4, the item stays unused"
+        );
+
+        // Case 3: an item never spent, and a request never stored.
+        approve(store, "apr_2").await;
+        assert!(
+            !store
+                .unspend_approval("apr_2", 1, "dec_a_1")
+                .await
+                .expect("give back"),
+            "{name}: case 3, an unspent item"
+        );
+        assert!(
+            !store.approval_spent("apr_2", 1).await.expect("read"),
+            "{name}: case 3, the item stays unused"
+        );
+        assert!(
+            !store
+                .unspend_approval("apr_none", 1, "dec_a_1")
+                .await
+                .expect("give back"),
+            "{name}: case 3, no request"
+        );
+
+        // A spend that names no decision, and a plan's claim, are never
+        // given back, whatever the decision named.
+        assert!(store.spend_approval("apr_2", 1, None).await.expect("spend"));
+        assert!(
+            store
+                .claim_approval("apr_2", u32::MAX)
+                .await
+                .expect("claim"),
+            "{name}: the plan's claim"
+        );
+        for (item, what) in [(1, "a spend with no spender"), (u32::MAX, "a plan's claim")] {
+            assert!(
+                !store
+                    .unspend_approval("apr_2", item, "dec_a_1")
+                    .await
+                    .expect("give back"),
+                "{name}: {what}"
+            );
+            assert!(
+                store.approval_spent("apr_2", item).await.expect("read"),
+                "{name}: {what} stays"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn app_002_i2_a_spend_is_given_back_only_by_its_spender_in_memory() {
+        a_spend_is_given_back_only_by_its_spender(&MemoryStore::new(), "memory").await;
+    }
+
+    #[tokio::test]
+    async fn app_002_i2_a_spend_is_given_back_only_by_its_spender_in_sqlite() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let store = SqliteStore::open(dir.path().join("journal.db"))
+            .await
+            .expect("a SQLite store");
+        a_spend_is_given_back_only_by_its_spender(&store, "sqlite").await;
+    }
+
+    /// A store whose `approval_spends` was made before `decision_id`: the
+    /// column is added when the store opens, and a spend from then, which
+    /// names no decision, is never given back.
+    #[tokio::test]
+    async fn app_002_i2_a_spend_from_before_the_spender_column_is_never_given_back() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let path = dir.path().join("journal.db");
+        {
+            let store = SqliteStore::open(&path).await.expect("a SQLite store");
+            approve(&store, "apr_1").await;
+            let pool = store.pool();
+            sqlx::query("DROP TABLE approval_spends")
+                .execute(pool)
+                .await
+                .expect("drop");
+            sqlx::query(
+                "CREATE TABLE approval_spends (
+                     approval_id TEXT    NOT NULL,
+                     item        INTEGER NOT NULL,
+                     PRIMARY KEY (approval_id, item)
+                 )",
+            )
+            .execute(pool)
+            .await
+            .expect("the table as it was");
+            sqlx::query("INSERT INTO approval_spends (approval_id, item) VALUES ('apr_1', 1)")
+                .execute(pool)
+                .await
+                .expect("a spend from then");
+        }
+        let store = SqliteStore::open(&path).await.expect("opened again");
+        assert!(store.approval_spent("apr_1", 1).await.expect("read"));
+        for spender in ["dec_a_1", ""] {
+            assert!(
+                !store
+                    .unspend_approval("apr_1", 1, spender)
+                    .await
+                    .expect("give back"),
+                "a spend from before the column, given back as `{spender}`"
+            );
+        }
+        assert!(
+            store.approval_spent("apr_1", 1).await.expect("read"),
+            "the spend from then stays"
+        );
+        assert!(
+            !store
+                .spend_approval("apr_1", 1, Some("dec_a_1"))
+                .await
+                .expect("spend"),
+            "and the item is not spent twice"
+        );
     }
 }

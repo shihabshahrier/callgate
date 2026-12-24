@@ -32,7 +32,7 @@ use callgate_gate::approvals::{
 };
 use callgate_gate::{
     Answered, BudgetLedger, BudgetUse, Call, Charge, Decision, DecisionLog, Gate, LOCAL_USER,
-    LedgerError, LogError, Outcome, RunState, args_hash,
+    LedgerError, LiveGrant, LogError, Outcome, RunState, args_hash,
 };
 use callgate_policy::labels::{self, Hints, Kind, LabelUse, Labels, Origin};
 use callgate_policy::{Caller, Verdict};
@@ -72,7 +72,16 @@ const CALL_KEYS: &[&str] = &[
     "conversation_taint",
     "over_budget",
     "approved",
+    "grants",
 ];
+
+/// The keys of each entry of a call's `grants` (APP-004).
+const GRANT_KEYS: &[&str] = &["tool", "constraints", "rules", "labels"];
+
+/// The id a fixture's grant `index` carries in its decision record.
+fn fixture_grant_id(index: usize) -> String {
+    format!("grt_fixture_{}", index + 1)
+}
 
 /// `[fixture.expect]`'s keys.
 const EXPECT_KEYS: &[&str] = &["verdict", "code", "rule", "rules"];
@@ -160,6 +169,25 @@ pub struct FixtureCall {
     /// hand (APP-005; ruling on #212). It turns an ask into an allow, as
     /// `Gate::answer` does, and changes no other verdict.
     pub approved: bool,
+    /// `grants`: the scoped grants live for the call (APP-004; ruling 4 on
+    /// #212). The gate decides with them as `serve` does with the grants
+    /// live in the store.
+    pub grants: Vec<FixtureGrant>,
+}
+
+/// A grant a fixture holds: `{tool, constraints, rules}` (APP-004).
+#[derive(Debug, Clone, PartialEq)]
+pub struct FixtureGrant {
+    /// The one tool it names, `server.tool`.
+    pub tool: String,
+    /// Equalities on the call's top-level arguments; none matches any.
+    pub constraints: Map<String, Value>,
+    /// The ids of the rules whose ask it answers.
+    pub rules: Vec<Placed>,
+    /// The labels of the call its approver saw: it covers a call only when
+    /// the call's labels are among them (R4 of the re-check of #289); none
+    /// covers only a call with no labels.
+    pub labels: Vec<Placed>,
 }
 
 /// TRU-003: a call file is the user's, but it may be built from a model's
@@ -472,6 +500,7 @@ impl Reader<'_> {
                 }
                 "over_budget" => draft.over_budget = Some(self.labels(value, &what)?),
                 "approved" => draft.approved = Some(self.boolean(value, &what)?),
+                "grants" => draft.grants = Some(self.grants(value)?),
                 other => {
                     let mut known = CALL_KEYS.to_vec();
                     known.push("expect");
@@ -541,6 +570,51 @@ impl Reader<'_> {
             )
         })?;
         Ok(expect)
+    }
+
+    /// `grants`: an array of `{tool, constraints, rules}` tables.
+    fn grants(&self, value: &Spanned<DeValue<'_>>) -> Result<Vec<FixtureGrant>, FixtureError> {
+        let Some(items) = value.get_ref().as_array() else {
+            return Err(self.at(
+                value.span(),
+                "`grants` is an array of `{tool, constraints, rules}` tables".to_owned(),
+            ));
+        };
+        let mut grants = Vec::with_capacity(items.len());
+        for item in items.iter() {
+            let table = self.table(item, "each entry of `grants`")?;
+            let (mut tool, mut constraints, mut rules, mut labels) = (None, None, None, None);
+            for (key, value) in sorted(table) {
+                let name = key.get_ref().as_ref();
+                let what = format!("`grants.{name}`");
+                match name {
+                    "tool" => {
+                        let text = self.string(value, &what)?;
+                        tool = Some(tool_name(text).map_err(|m| self.at(value.span(), m))?);
+                    }
+                    "constraints" => match self.json(value, 0)? {
+                        Value::Object(map) => constraints = Some(map),
+                        _ => {
+                            return Err(self.at(
+                                value.span(),
+                                format!("{what} is a table of the arguments it requires"),
+                            ));
+                        }
+                    },
+                    "rules" => rules = Some(self.labels(value, &what)?),
+                    "labels" => labels = Some(self.labels(value, &what)?),
+                    other => return Err(self.at(key.span(), unknown_key(other, GRANT_KEYS))),
+                }
+            }
+            grants.push(FixtureGrant {
+                tool: tool
+                    .ok_or_else(|| self.at(item.span(), "a grant has no `tool`".to_owned()))?,
+                constraints: constraints.unwrap_or_default(),
+                rules: rules.unwrap_or_default(),
+                labels: labels.unwrap_or_default(),
+            });
+        }
+        Ok(grants)
     }
 
     fn annotations(&self, value: &Spanned<DeValue<'_>>) -> Result<Hints, FixtureError> {
@@ -735,6 +809,10 @@ impl<'de> Visitor<'de> for CallVisitor {
                     draft.over_budget = Some(checked(json_labels(map.next_value()?, &key))?);
                 }
                 "approved" => draft.approved = Some(map.next_value()?),
+                "grants" => {
+                    let grants: Vec<Value> = map.next_value()?;
+                    draft.grants = Some(checked(json_grants(grants))?);
+                }
                 "expect" => {
                     return Err(de::Error::custom(
                         "unknown key `expect`: a call file holds the call only, and `policy test` \
@@ -791,6 +869,57 @@ impl<'de> Visitor<'de> for AnnotationsSeed {
     }
 }
 
+/// A call file's `grants`: objects of `tool`, `constraints` and `rules`.
+fn json_grants(grants: Vec<Value>) -> Result<Vec<FixtureGrant>, String> {
+    grants
+        .into_iter()
+        .map(|grant| {
+            let Value::Object(grant) = grant else {
+                return Err("`grants` is an array of `{tool, constraints, rules}` objects".into());
+            };
+            if let Some(other) = grant.keys().find(|key| !GRANT_KEYS.contains(&key.as_str())) {
+                return Err(unknown_key(other, GRANT_KEYS));
+            }
+            let tool = match grant.get("tool") {
+                Some(Value::String(tool)) => tool_name(tool.clone())?,
+                _ => return Err("a grant's `tool` is a tool's full name, `server.tool`".into()),
+            };
+            let constraints = match grant.get("constraints") {
+                None => Map::new(),
+                Some(Value::Object(map)) => map.clone(),
+                Some(_) => {
+                    return Err(
+                        "`grants.constraints` is an object of the arguments it requires".into(),
+                    );
+                }
+            };
+            let names = |key: &str, what: &str| -> Result<Vec<Placed>, String> {
+                match grant.get(key) {
+                    None => Ok(Vec::new()),
+                    Some(Value::Array(items)) => {
+                        let items = items
+                            .iter()
+                            .map(|item| {
+                                item.as_str()
+                                    .map(str::to_owned)
+                                    .ok_or_else(|| format!("`grants.{key}` is an array of {what}"))
+                            })
+                            .collect::<Result<Vec<_>, _>>()?;
+                        json_labels(items, &format!("grants.{key}"))
+                    }
+                    Some(_) => Err(format!("`grants.{key}` is an array of {what}")),
+                }
+            };
+            Ok(FixtureGrant {
+                tool,
+                constraints,
+                rules: names("rules", "rule ids")?,
+                labels: names("labels", "labels")?,
+            })
+        })
+        .collect()
+}
+
 /// A call file's list of labels, each once.
 fn json_labels(labels: Vec<String>, key: &str) -> Result<Vec<Placed>, String> {
     let mut seen = HashSet::new();
@@ -825,6 +954,7 @@ struct Draft {
     conversation_taint: Option<Vec<Placed>>,
     over_budget: Option<Vec<Placed>>,
     approved: Option<bool>,
+    grants: Option<Vec<FixtureGrant>>,
 }
 
 impl Draft {
@@ -856,6 +986,7 @@ impl Draft {
             conversation_taint: self.conversation_taint.unwrap_or_default(),
             over_budget: self.over_budget.unwrap_or_default(),
             approved: self.approved.unwrap_or(false),
+            grants: self.grants.unwrap_or_default(),
         })
     }
 }
@@ -1076,6 +1207,19 @@ impl Decider {
                 ));
             }
         }
+        for grant in &call.grants {
+            for placed in &grant.rules {
+                if self.gate.policy().verdict_of(&placed.name).is_none() {
+                    return Err(refused(
+                        placed,
+                        format!(
+                            "`grants` names rule `{}`, which is no `[[rule]]` id of the policy",
+                            placed.name
+                        ),
+                    ));
+                }
+            }
+        }
         let request = Call::new(&call.tool, arguments)
             .caller(call.caller)
             .labels(uses);
@@ -1088,7 +1232,24 @@ impl Decider {
                 call.conversation_taint
                     .iter()
                     .map(|placed| placed.name.clone()),
-            );
+            )
+            .grants(call.grants.iter().enumerate().map(|(index, grant)| {
+                LiveGrant {
+                    grant_id: fixture_grant_id(index),
+                    tool: grant.tool.clone(),
+                    constraints: grant.constraints.clone(),
+                    rules: grant
+                        .rules
+                        .iter()
+                        .map(|placed| placed.name.clone())
+                        .collect(),
+                    labels: grant
+                        .labels
+                        .iter()
+                        .map(|placed| placed.name.clone())
+                        .collect(),
+                }
+            }));
         let _turn = self.turn.lock().await;
         self.ledger
             .set(call.over_budget.iter().map(|placed| placed.name.clone()));
@@ -1338,8 +1499,13 @@ pub struct Decided {
     pub conversation_taint: Vec<String>,
     /// Every budget that applied to the call, sorted by id.
     pub budgets: Vec<ShownBudget>,
-    /// What allowed an allow that was not a rule's own: `approval`.
+    /// What allowed an allow, as the gate records it: `rule`, `approval`
+    /// for an ask the fixture's `approved` allowed, or `grant` for one a
+    /// fixture's grant allowed.
     pub allowed_by: Option<String>,
+    /// The fixture's grant that allowed an ask (APP-004): `grt_fixture_<n>`
+    /// for its `n`th entry of `grants`.
+    pub grant_id: Option<String>,
     /// What the fixture's `approved` did, when it gave one.
     pub approved: Option<Approved>,
     /// The approval the deciding record carries: the fixture's own
@@ -1397,6 +1563,7 @@ impl Decided {
                 })
                 .collect(),
             allowed_by: decision.allowed_by,
+            grant_id: decision.grant_id,
             approved,
             approval_id: decision.approval_id,
             policy_hash,
@@ -1434,6 +1601,7 @@ impl Decided {
                 Approved::NotUsed(verdict) => json!({"used": false, "verdict": verdict.as_str()}),
             }),
             "approval_id": self.approval_id,
+            "grant_id": self.grant_id,
             "policy_hash": self.policy_hash,
         })
     }
@@ -1835,7 +2003,8 @@ per   = "20/h"
             .await
             .expect("decided");
         assert_eq!(allowed.approved, Some(Approved::NotUsed(Verdict::Allow)));
-        assert_eq!(allowed.allowed_by, None);
+        // The policy's rules allowed it, not the approval (ruling 3 on #214).
+        assert_eq!(allowed.allowed_by.as_deref(), Some("rule"));
 
         // A spent budget refuses the call before anyone is asked: the
         // approval is not used.

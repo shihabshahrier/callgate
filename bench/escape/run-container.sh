@@ -6,8 +6,9 @@
 # Usage: bench/escape/run-container.sh <round> [--cases ID,ID...]
 #
 #   CALLGATE_BIN     the callgate binary under test (default:
-#                    target/release/callgate); callgate-worker beside it,
-#                    or CALLGATE_WORKER
+#                    target/release/callgate); callgate-worker and
+#                    callgate-schema-worker beside it, or CALLGATE_WORKER
+#                    and CALLGATE_SCHEMA_WORKER (serve needs both, #420)
 #
 # Results go to bench/results/<date>-<round>/. Exit 0: no escape, every
 # attempt graded; 7: an escape; 8: an attempt that could not be graded.
@@ -32,10 +33,12 @@ if ! [[ $round =~ ^[a-z0-9][a-z0-9-]{0,63}$ ]]; then
 fi
 callgate=${CALLGATE_BIN:-$root/target/release/callgate}
 worker=${CALLGATE_WORKER:-$(dirname "$callgate")/callgate-worker}
-for binary in "$callgate" "$worker"; do
+schema_worker=${CALLGATE_SCHEMA_WORKER:-$(dirname "$callgate")/callgate-schema-worker}
+for binary in "$callgate" "$worker" "$schema_worker"; do
     if ! [ -f "$binary" ] || ! [ -x "$binary" ]; then
-        echo "run-container.sh: $binary is not an executable file; build them with" \
-            "cargo build --release -p callgate-cli --bin callgate --bin callgate-worker" >&2
+        echo "run-container.sh: $binary is not an executable file; build all three with" \
+            "cargo build --release --locked -p callgate-cli -p callgate-schema" \
+            "--bin callgate --bin callgate-worker --bin callgate-schema-worker" >&2
         exit 2
     fi
 done
@@ -59,6 +62,7 @@ docker run --rm --name "callgate-escape-$round" \
     --security-opt seccomp=unconfined --security-opt apparmor=unconfined \
     --volume "$(realpath "$callgate"):/usr/local/bin/callgate:ro" \
     --volume "$(realpath "$worker"):/usr/local/bin/callgate-worker:ro" \
+    --volume "$(realpath "$schema_worker"):/usr/local/bin/callgate-schema-worker:ro" \
     --volume "$results:/results" \
     "$image" --round "$round" --results /results "$@" || status=$?
 

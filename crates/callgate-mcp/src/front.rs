@@ -241,6 +241,46 @@ pub struct Retry {
 /// taken.
 pub type InputSender = tokio::sync::watch::Sender<Option<rmcp::model::InputRequiredResult>>;
 
+/// Where a waiting call says that it gave up waiting for an approval
+/// request, its run stored waiting on it: the requests' ids (#431). A note
+/// means the call's answer is `approval_pending` for that request, its run
+/// stored and not ended. The call notes them; the `requestState` retry that
+/// finds the call kept reads them once the call has ended, and goes on with
+/// the stored run rather than with the call's own answer. A call that went
+/// on with its run, or that answers with its run's end, keeps its answer.
+#[derive(Clone, Debug, Default)]
+pub struct StoredWaits(Arc<std::sync::Mutex<Vec<String>>>);
+
+impl StoredWaits {
+    /// The call's run was stored waiting on request `approval_id`.
+    pub fn note(&self, approval_id: &str) {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(approval_id.to_owned());
+    }
+
+    /// The call answers with its run's end, after all: it takes back every
+    /// note, so its answer stands for the retry that finds it (A of the
+    /// rulings on the tester's list for #431).
+    pub fn ended(&self) {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
+
+    /// Whether the call noted that its run was stored waiting on request
+    /// `approval_id`.
+    pub fn on(&self, approval_id: &str) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .any(|noted| noted == approval_id)
+    }
+}
+
 /// What the front end knows about who sent a call.
 #[derive(Clone, Default)]
 pub struct CallContext {
@@ -252,10 +292,15 @@ pub struct CallContext {
     ask: Option<ClientAsk>,
     retry: Option<Retry>,
     input: Option<InputSender>,
+    /// Where the call says its run was stored waiting (#431).
+    stored_waits: Option<StoredWaits>,
     /// The client's span (`_meta.traceparent`), parsed strictly (JRN-006).
     trace: Option<callgate_proto::trace::SpanContext>,
     /// The conversation the request belongs to (GAT-005).
     conversation: Option<Conversation>,
+    /// Cancelled when the call has ended for its client: the client
+    /// cancelled it, its session ended, or callgate is stopping (#350).
+    ended: Option<CancellationToken>,
 }
 
 impl fmt::Debug for CallContext {
@@ -414,6 +459,23 @@ impl CallContext {
         self.ask.as_ref()
     }
 
+    /// A call whose end for its client `ended` says: rmcp cancels it when
+    /// the client cancels the call (`notifications/cancelled`), when the
+    /// session ends, and when the server stops, and also once the call
+    /// has answered. It never ends the call itself (#350).
+    pub fn with_ended(mut self, ended: CancellationToken) -> Self {
+        self.ended = Some(ended);
+        self
+    }
+
+    /// Resolves once the call has ended for its client (see
+    /// [`with_ended`](Self::with_ended)); `None` when nothing says.
+    pub fn ended(&self) -> Option<std::pin::Pin<Box<dyn Future<Output = ()> + Send>>> {
+        self.ended
+            .clone()
+            .map(|ended| Box::pin(ended.cancelled_owned()) as _)
+    }
+
     /// A call that retries one that returned `input_required`.
     pub fn with_retry(mut self, retry: Retry) -> Self {
         self.retry = Some(retry);
@@ -434,6 +496,19 @@ impl CallContext {
     /// Where the call hands an input request, when it can make one.
     pub fn input(&self) -> Option<&InputSender> {
         self.input.as_ref()
+    }
+
+    /// A call that says in `waits` when it gives up waiting with its run
+    /// stored (#431).
+    pub fn with_stored_waits(mut self, waits: StoredWaits) -> Self {
+        self.stored_waits = Some(waits);
+        self
+    }
+
+    /// Where the call says its run was stored waiting, when someone reads
+    /// it.
+    pub fn stored_waits(&self) -> Option<&StoredWaits> {
+        self.stored_waits.as_ref()
     }
 
     /// A call whose client sent `traceparent` in its `_meta` (JRN-006): kept
@@ -915,6 +990,7 @@ impl ServerHandler for FrontEnd {
         // (APP-005), by one rule for every transport and revision (#301).
         let peer_info = context.peer.peer_info();
         let client = resolve_client(peer_info.as_deref(), &context.meta);
+        from = from.with_ended(context.ct.clone());
         if let Some(name) = &client.name {
             from = from.with_client(name);
         }

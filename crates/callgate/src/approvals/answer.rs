@@ -5,9 +5,9 @@
 //! strictly ([`AnswerForm::parse`]): at most [`MAX_ANSWER_BYTES`], JSON
 //! objects with no key repeated at any depth and only the keys the form
 //! has, each of its type. Then the answer is held to the request it answers
-//! ([`AnswerForm::check`]): a grant names an item that asked, at most once,
-//! constrains only keys the request offered, and expires within its scope's
-//! cap. Anything else refuses the whole answer with `invalid_answer`, and
+//! ([`AnswerForm::check`]): a grant names an item that asked and offers a
+//! grant, at most once, takes a scope the item offers, constrains only
+//! keys the request offered, and expires within its scope's cap. Anything else refuses the whole answer with `invalid_answer`, and
 //! the request stays pending.
 //!
 //! A grant constrains by key (finding 6 of the architect's review of
@@ -26,9 +26,11 @@ use serde_json::{Map, Value};
 /// The longest answer read, in bytes (interface.md: 64 KiB).
 pub const MAX_ANSWER_BYTES: usize = 64 * 1024;
 
-/// The most grant entries one answer carries: a plan's `sites_shown` cap
-/// (ruling of 2026-11-09 on #217).
-pub const MAX_GRANTS: usize = 100;
+/// The most grant entries one answer carries: one for every site a plan's
+/// request can show and offer a grant on, its bound sites and its listed
+/// ones (G5 of the review of `8d148ea7` on #289).
+pub const MAX_GRANTS: usize =
+    callgate_gate::approvals::MAX_BOUND_SITES + callgate_gate::approvals::MAX_LISTED_SITES;
 
 /// The cap of a `conversation` grant: `[taint] conversation_ttl`'s default.
 /// The key has no effect until GAT-005 (Phase 2), and the cap follows it
@@ -40,7 +42,7 @@ const MAX_ID_CHARS: usize = 64;
 
 /// The longest a `run` grant may last: a grant ends with its run anyway,
 /// and no run lasts longer than callgate's longest timeout.
-const RUN_CAP: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+pub(crate) const RUN_CAP: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
 /// How long a grant lasts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -283,16 +285,26 @@ impl AnswerForm {
                     grant.item
                 )));
             }
-            let offered = offer(&item.detail);
+            // An item offers a grant only for scopes that can cover a later
+            // call, and none when what it shows and what it would grant
+            // differ (F5 to F7 of the review of #289).
+            let Some(offered) = offer(&item.detail) else {
+                return Err(AnswerRefused::new(format!(
+                    "item {} offers no grant",
+                    grant.item
+                )));
+            };
+            if !scopes(&item.detail).contains(&grant.scope) {
+                return Err(AnswerRefused::new(format!(
+                    "item {} offers no grant of that scope",
+                    grant.item
+                )));
+            }
             // By key: the value is the call's own (finding 6).
-            if grant
-                .constraints
-                .keys()
-                .any(|key| !offered.contains_key(key))
-            {
+            if granted_constraints(&item.detail, &offered, &grant.constraints).is_err() {
                 // The key is the approver's: not quoted.
                 return Err(AnswerRefused::new(format!(
-                    "a constraint of item {}'s grant was not offered",
+                    "item {}'s grant names constraints it was not offered as they are",
                     grant.item
                 )));
             }
@@ -311,27 +323,134 @@ impl AnswerForm {
     }
 }
 
-/// The constraints a request item offers (APP-004), from the item's
-/// `detail`: an equality on each top-level argument whose value is a
-/// string, a number or a boolean, with the call's value. An argument the
-/// host's redaction touched (`detail.redacted`) is offered to no one,
-/// whatever its shown value looks like: nobody can see it (finding 6 of
-/// the review of #273).
-pub fn offer(detail: &Value) -> Map<String, Value> {
-    let Some(arguments) = detail["arguments"].as_object() else {
-        return Map::new();
-    };
-    let redacted: BTreeSet<&str> = detail["redacted"]
-        .as_array()
-        .map(|keys| keys.iter().filter_map(Value::as_str).collect())
-        .unwrap_or_default();
-    arguments
-        .iter()
-        .filter(|(key, value)| {
-            !redacted.contains(key.as_str())
-                && matches!(value, Value::String(_) | Value::Number(_) | Value::Bool(_))
+/// The constraints a grant of the item with `detail` keeps, from what the
+/// answer named (`named`, by key) and what the item `offered`: each value is
+/// the call's own (finding 6 of the review of #273). A plan's item takes its
+/// whole offer or none (G2 of the review of `8d148ea7` on #289), so an
+/// answer that names nothing takes the whole offer, and one that names keys
+/// must name exactly the offered ones (item 4 of the review of `2d47678b`).
+/// Another item keeps the named keys, each of which must be offered. `Err`
+/// when the answer names what was not offered as it is.
+pub(crate) fn granted_constraints(
+    detail: &Value,
+    offered: &Map<String, Value>,
+    named: &Map<String, Value>,
+) -> Result<Map<String, Value>, ()> {
+    if detail["plan"].is_object() {
+        let whole = named.is_empty()
+            || (named.len() == offered.len() && named.keys().all(|key| offered.contains_key(key)));
+        return if whole { Ok(offered.clone()) } else { Err(()) };
+    }
+    named
+        .keys()
+        .map(|key| {
+            offered
+                .get(key)
+                .map(|value| (key.clone(), value.clone()))
+                .ok_or(())
         })
-        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect()
+}
+
+/// A text that is not the item numbers of items that offer a grant
+/// ([`item_numbers`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NotItemNumbers;
+
+/// The item numbers a grant names (`2,5`), as the request's message labels
+/// them (items 1 and 6 of the review of `2d47678b` on #289): digits only,
+/// without a leading zero, each one of `offering`, none twice, joined by
+/// `,`. The one parser of them, for the MCP form's `items` and the
+/// terminal's prompt. `Err` for anything else.
+pub fn item_numbers(text: &str, offering: &[u32]) -> Result<Vec<u32>, NotItemNumbers> {
+    let mut numbers: Vec<u32> = Vec::new();
+    for part in text.split(',') {
+        let canonical = !part.is_empty()
+            && part.len() <= 9
+            && part.bytes().all(|byte| byte.is_ascii_digit())
+            && !(part.len() > 1 && part.starts_with('0'));
+        if !canonical {
+            return Err(NotItemNumbers);
+        }
+        let number: u32 = part.parse().map_err(|_| NotItemNumbers)?;
+        if !offering.contains(&number) || numbers.contains(&number) {
+            return Err(NotItemNumbers);
+        }
+        numbers.push(number);
+    }
+    Ok(numbers)
+}
+
+/// The constraints a request item offers a grant on (APP-004), from the
+/// item's `detail`, or `None` when it offers no grant: no scope can cover a
+/// later call (`detail.scopes`, F1 and F7 of the review of #289), or two of
+/// its keys read the same (F6). Else an equality on each shown top-level
+/// argument whose value is a string, a number or a boolean shown whole,
+/// with the call's value, at most [`MAX_SHOWN_ARGUMENTS`] (F5;
+/// [`offer_constraints`]). An argument the host's redaction touched
+/// (`detail.redacted`) is offered to no one, whatever its shown value looks
+/// like: nobody can see it (finding 6 of the review of #273). Nor is a
+/// plan site's dynamic argument (`detail.dynamic`, APP-001), whose shown
+/// value is its expression's text. A plan's site offers none at all when
+/// its offer is not shown whole ([`offer_shown_whole`]; G2 and G3 of the
+/// review of `8d148ea7` on #289).
+///
+/// [`offer_shown_whole`]: callgate_gate::approvals::offer_shown_whole
+/// [`MAX_SHOWN_ARGUMENTS`]: callgate_gate::approvals::MAX_SHOWN_ARGUMENTS
+/// [`offer_constraints`]: callgate_gate::approvals::offer_constraints
+pub fn offer(detail: &Value) -> Option<Map<String, Value>> {
+    // An item whose offer the request left out to stay under the
+    // callback's limit (item 3 of the review of `2d47678b` on #289).
+    if scopes(detail).is_empty() || detail["offer_left_out"] == Value::Bool(true) {
+        return None;
+    }
+    let redacted: HashSet<&str> = ["redacted", "dynamic"]
+        .iter()
+        .filter_map(|key| detail[*key].as_array())
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    let offered = callgate_gate::approvals::offer_constraints(&detail["arguments"], &redacted)?;
+    // A plan's site offers a grant only when its offer is shown whole (G2
+    // and G3 of the review of `8d148ea7`), a literal the line would cut
+    // included (the architect's answer 1 on #289, 15:30): the text, the
+    // body and this check all read this one answer.
+    if detail["plan"].is_object()
+        && (!callgate_gate::approvals::offer_shown_whole(&offered)
+            || callgate_gate::approvals::offer_leaves_cut(&detail["arguments"], &redacted))
+    {
+        return None;
+    }
+    Some(offered)
+}
+
+/// The scopes a grant of a request item is offered in: its [`scopes`] when
+/// it [`offer`]s a grant at all, else none. Every form of the request (the
+/// callback's body, the MCP form, the terminal's text) shows these, so no
+/// form offers a grant the engine would refuse (the tester's finding at
+/// `27bc922d` on #289: two keys that read the same offer no grant, and the
+/// body still gave their scopes).
+pub fn offered_scopes(detail: &Value) -> Vec<Scope> {
+    if offer(detail).is_none() {
+        return Vec::new();
+    }
+    scopes(detail)
+}
+
+/// The scopes a request item's grant may take (`detail.scopes`, F1 and F7
+/// of the review of #289): `run` for a script's call, `conversation` for a
+/// call whose run has a conversation of its own. An item kept with none
+/// offers no grant.
+pub fn scopes(detail: &Value) -> Vec<Scope> {
+    detail["scopes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|scope| match scope.as_str() {
+            Some("run") => Some(Scope::Run),
+            Some("conversation") => Some(Scope::Conversation),
+            _ => None,
+        })
         .collect()
 }
 
@@ -475,7 +594,7 @@ mod tests {
                 tool: "svc.refund".into(),
                 args: String::new(),
                 seal: String::new(),
-                detail: json!({"verdict": "ask", "redacted": ["token"], "arguments": {
+                detail: json!({"verdict": "ask", "scopes": ["run", "conversation"], "redacted": ["token"], "arguments": {
                     "order": "o-1", "n": 2, "token": "[REDACTED:tok]", "nested": {"a": 1}}}),
             }],
             state: ApprovalState::Pending,
@@ -491,6 +610,59 @@ mod tests {
     }
 
     const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+
+    /// Items 1 and 6 of the architect's review of `2d47678b` on #289: one
+    /// parser of the item numbers a grant names, for the MCP form's `items`
+    /// and the terminal's prompt. A number is written as the message labels
+    /// it: digits only, no leading zero, each an item that offers a grant,
+    /// none twice, joined by `,`.
+    #[test]
+    fn app_004_item_numbers_are_parsed_strictly() {
+        let offering = [2, 3, 5];
+        for (text, expected) in [
+            ("3", Some(vec![3])),
+            ("2,5", Some(vec![2, 5])),
+            ("5,2,3", Some(vec![5, 2, 3])),
+            ("03", None),
+            ("0", None),
+            ("1", None),
+            ("4", None),
+            ("", None),
+            ("3,", None),
+            (",3", None),
+            ("3,,5", None),
+            (" 3", None),
+            ("3 ", None),
+            ("3, 5", None),
+            ("3,3", None),
+            ("+3", None),
+            ("-3", None),
+            ("3.0", None),
+            ("x", None),
+            ("\u{663}", None),
+            ("1234567890", None),
+            ("99999999999999999999", None),
+        ] {
+            assert_eq!(item_numbers(text, &offering).ok(), expected, "{text:?}");
+        }
+    }
+
+    /// G5 of the architect's review of `8d148ea7` on #289: an answer may
+    /// grant every site a plan can show (its bound and its listed sites), and
+    /// no more.
+    #[test]
+    fn app_004_an_answer_holds_a_grant_for_every_site_a_plan_shows() {
+        use callgate_gate::approvals::{MAX_BOUND_SITES, MAX_LISTED_SITES};
+        assert_eq!(MAX_GRANTS, MAX_BOUND_SITES + MAX_LISTED_SITES);
+        let answer = |entries: usize| {
+            let grants: Vec<Value> = (1..=entries)
+                .map(|item| json!({"item": item, "scope": "run", "constraints": {}}))
+                .collect();
+            parsed(json!({"id": "apr_1", "answer": "approve", "grants": grants}))
+        };
+        assert!(answer(MAX_GRANTS).is_ok(), "an entry for every site");
+        assert!(answer(MAX_GRANTS + 1).is_err(), "one entry past it");
+    }
 
     #[test]
     fn app_005_the_answer_forms_parse() {
@@ -554,7 +726,7 @@ mod tests {
             let refused = parsed(bad.clone()).expect_err(&bad.to_string());
             assert_eq!(refused.code(), "invalid_answer");
         }
-        let many: Vec<Value> = (1..=101)
+        let many: Vec<Value> = (1..=MAX_GRANTS + 1)
             .map(|item| json!({"item": item, "scope": "run"}))
             .collect();
         assert!(parsed(json!({"id": "apr_1", "answer": "approve", "grants": many})).is_err());
@@ -598,31 +770,48 @@ mod tests {
     fn asking(order: &str) -> ApprovalRow {
         let mut row = row();
         row.expires_at_ms = u64::MAX;
-        row.items[0].detail = json!({"verdict": "ask", "arguments": {"order": order}});
+        row.items[0].detail = json!({"verdict": "ask", "scopes": ["run", "conversation"], "arguments": {"order": order}});
         row
     }
 
     /// Finding 6 of the architect's review of #273: `offer` shows each value
-    /// escaped and cut, as the request's text does. A grant that keeps an
-    /// offered constraint exactly as shown (what the interactive `watch`'s
-    /// grant, or a receiver, sends back) is taken, for a value with a
-    /// newline and for one over 200 characters: a grant constrains by key,
-    /// and the value it keeps is the call's raw value.
+    /// escaped, as the request's text does. A grant that keeps an offered
+    /// constraint exactly as shown (what the interactive `watch`'s grant, or
+    /// a receiver, sends back) is taken, for a value with a newline: a grant
+    /// constrains by key, and the value it keeps is the call's raw value.
+    ///
+    /// Item 8 of the architect's review of `2d47678b` on #289: a value over
+    /// 200 characters, which the line shows cut, is no longer offered, and a
+    /// grant that names it is refused (nobody consents to a constraint they
+    /// did not see whole).
     #[test]
     fn app_005_a_grant_of_what_offer_shows_is_taken() {
-        for order in ["o-1\nsecond line".to_owned(), "x".repeat(300)] {
-            let row = asking(&order);
-            let body = crate::approvals::body::request_body(&row);
-            let shown = body["items"][0]["offer"].clone();
-            assert!(shown.get("order").is_some(), "not offered: {body}");
-            for constraints in [shown, json!({"order": order})] {
-                let answer = json!({"id": "apr_1", "answer": "grant", "item": 1,
-                                    "scope": "run", "constraints": constraints});
-                let form = AnswerForm::from_value(&answer).expect("parses");
-                let checked = form.check(&row, CONVERSATION_TTL);
-                assert!(checked.is_ok(), "{constraints}: {checked:?}");
-            }
+        let order = "o-1\nsecond line".to_owned();
+        let row = asking(&order);
+        let body = crate::approvals::body::request_body(&row);
+        let shown = body["items"][0]["offer"].clone();
+        assert!(shown.get("order").is_some(), "not offered: {body}");
+        for constraints in [shown, json!({"order": order})] {
+            let answer = json!({"id": "apr_1", "answer": "grant", "item": 1,
+                                "scope": "run", "constraints": constraints});
+            let form = AnswerForm::from_value(&answer).expect("parses");
+            let checked = form.check(&row, CONVERSATION_TTL);
+            assert!(checked.is_ok(), "{constraints}: {checked:?}");
         }
+        let long = "x".repeat(300);
+        let row = asking(&long);
+        let body = crate::approvals::body::request_body(&row);
+        assert!(
+            body["items"][0]["offer"].get("order").is_none(),
+            "offered: {body}"
+        );
+        let answer = json!({"id": "apr_1", "answer": "grant", "item": 1,
+                            "scope": "run", "constraints": {"order": long}});
+        let form = AnswerForm::from_value(&answer).expect("parses");
+        assert!(
+            form.check(&row, CONVERSATION_TTL).is_err(),
+            "a cut value was granted"
+        );
     }
 
     /// Finding 7 of the architect's review of #273: a repeated key is

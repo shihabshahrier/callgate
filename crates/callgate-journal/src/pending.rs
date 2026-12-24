@@ -91,6 +91,9 @@ impl PendingTool {
 #[derive(Debug)]
 pub struct PendingTools {
     inner: Inner,
+    /// The write turn of the store on the same file, when `serve` shares
+    /// it ([`taking_turns`](Self::taking_turns)).
+    turn: Option<crate::store::WriteTurn>,
 }
 
 #[derive(Debug)]
@@ -108,18 +111,42 @@ impl PendingTools {
     pub fn memory() -> Self {
         PendingTools {
             inner: Inner::Memory(Mutex::new(BTreeMap::new())),
+            turn: None,
         }
     }
 
     /// The pending tools in the store at `path`, which is created if it does
     /// not exist (its directory must).
     pub async fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
-        crate::store::private_store(path.as_ref())?;
-        crate::store::create_private(path.as_ref())?;
+        Self::open_as(path.as_ref(), false).await
+    }
+
+    /// The pending tools in the store at `path` that `serve` opened as
+    /// `store` ([`SqliteStore::open_serving`](crate::SqliteStore::open_serving)):
+    /// their connection is set as the store's are, so it never checkpoints
+    /// in its own commit (#378), and their writes take the store's write
+    /// turn ([`taking_turns`](Self::taking_turns)).
+    pub async fn open_serving(
+        path: impl AsRef<Path>,
+        store: &crate::SqliteStore,
+    ) -> Result<Self, StoreError> {
+        Ok(Self::open_as(path.as_ref(), true)
+            .await?
+            .taking_turns(store))
+    }
+
+    async fn open_as(path: &Path, serving: bool) -> Result<Self, StoreError> {
+        crate::store::private_store(path)?;
+        crate::store::create_private(path)?;
         let options = SqliteConnectOptions::new()
-            .filename(path.as_ref())
+            .filename(path)
             .create_if_missing(true)
             .journal_mode(SqliteJournalMode::Wal);
+        let options = if serving {
+            crate::store::serving_options(options)
+        } else {
+            options
+        };
         let pool = SqlitePoolOptions::new()
             .max_connections(1)
             .connect_with(options)
@@ -128,7 +155,26 @@ impl PendingTools {
         sqlx::query(SCHEMA).execute(&pool).await.map_err(sql)?;
         Ok(PendingTools {
             inner: Inner::Sqlite(pool),
+            turn: None,
         })
+    }
+
+    /// These pending tools, their writes taking `store`'s write turn (#373;
+    /// S4 of the design review of #376): `store` is open on the same file,
+    /// so the process's writers take turns there, not in SQLite's busy
+    /// handler.
+    #[must_use]
+    pub fn taking_turns(mut self, store: &crate::SqliteStore) -> Self {
+        self.turn = Some(store.turn());
+        self
+    }
+
+    /// The write turn, when one is shared.
+    async fn write_turn(&self) -> Result<Option<crate::store::Turn<'_>>, StoreError> {
+        match &self.turn {
+            Some(turn) => Ok(Some(turn.take().await?)),
+            None => Ok(None),
+        }
     }
 
     /// Replaces `server`'s pending tools with `tools`, as its latest listing
@@ -144,6 +190,7 @@ impl PendingTools {
                 Ok(())
             }
             Inner::Sqlite(pool) => {
+                let _turn = self.write_turn().await?;
                 let mut transaction = pool.begin().await.map_err(sql)?;
                 sqlx::query("DELETE FROM pending_tools WHERE server = ?")
                     .bind(server)
@@ -210,6 +257,7 @@ impl PendingTools {
                 Ok(())
             }
             Inner::Sqlite(pool) => {
+                let _turn = self.write_turn().await?;
                 sqlx::query("DELETE FROM pending_tools WHERE server = ? AND tool = ?")
                     .bind(server)
                     .bind(tool)
@@ -335,5 +383,56 @@ mod tests {
         first.close().await;
         let second = PendingTools::open(&path).await.expect("opens");
         assert_eq!(second.all().await.expect("reads"), [changed("a", "t")]);
+    }
+
+    /// `PRAGMA wal_autocheckpoint` on a connection of `pool`'s.
+    async fn autocheckpoint(connection: &mut sqlx::SqliteConnection) -> i64 {
+        sqlx::query_scalar("PRAGMA wal_autocheckpoint")
+            .fetch_one(connection)
+            .await
+            .expect("the pragma")
+    }
+
+    /// #378, criterion 7: the pending tools `serve` opens on its store
+    /// (taking the store's turns) run no checkpoint in a commit either: its
+    /// connection reports `wal_autocheckpoint = 0`, and so does one its
+    /// pool opens again. `callgate tools` opens them alone, and keeps
+    /// SQLite's default.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn jrn_001_the_pending_tools_serve_holds_never_checkpoint_in_a_commit() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("journal.db");
+        let store = crate::SqliteStore::open_serving(&path, crate::Durability::Process)
+            .await
+            .expect("open as serve does");
+        let pending = PendingTools::open_serving(&path, &store)
+            .await
+            .expect("opens as serve does");
+        let Inner::Sqlite(pool) = &pending.inner else {
+            panic!("pending tools in a store")
+        };
+        let mut first = pool.acquire().await.expect("a connection");
+        assert_eq!(autocheckpoint(&mut first).await, 0, "serve's pending tools");
+        drop(first.detach());
+        let mut again = pool.acquire().await.expect("a reopened connection");
+        assert_eq!(
+            autocheckpoint(&mut again).await,
+            0,
+            "a connection serve's pending tools opened again"
+        );
+        drop(again);
+
+        let alone = PendingTools::open(&path).await.expect("opens");
+        let Inner::Sqlite(pool) = &alone.inner else {
+            panic!("pending tools in a store")
+        };
+        let mut connection = pool.acquire().await.expect("a connection");
+        assert_eq!(
+            autocheckpoint(&mut connection).await,
+            1000,
+            "`callgate tools` keeps SQLite's default"
+        );
+        drop(connection);
+        crate::Store::close(&store).await;
     }
 }

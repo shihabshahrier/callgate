@@ -17,11 +17,11 @@ use std::time::Duration;
 use callgate_proto::Language;
 use callgate_proto::text::Redact;
 use serde_json::Value;
-use tempfile::TempDir;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::task::JoinHandle;
 
+use crate::scratch::WorkerDir;
 use crate::{ExecError, WorkerChannel};
 
 /// How long a worker may take to confine itself and say `ready`.
@@ -79,7 +79,10 @@ impl Sandbox {
     }
 
     /// Where each worker's fresh working directory is made (the system's
-    /// temporary directory by default). It is removed when the worker stops.
+    /// temporary directory by default): in this process's home under it,
+    /// `callgate-serve-*`, which [`crate::release_scratch`] removes, or the
+    /// next process's sweep when this one is killed (EXE-003, #422). A
+    /// worker's directory is removed when the worker stops.
     #[must_use]
     pub fn scratch_root(mut self, dir: impl AsRef<Path>) -> Self {
         self.scratch_root = dir.as_ref().to_path_buf();
@@ -110,20 +113,14 @@ impl Sandbox {
 
     /// A worker, started, confined and ready.
     pub(crate) async fn spawn(&self) -> Result<Worker, ExecError> {
-        let scratch = self.scratch()?;
-        let mut command = self.command(scratch.path())?;
-        command.stdin(Stdio::piped());
-        let mut child = command
-            .spawn()
-            .map_err(|e| start_error(&format!("spawn: {e}")))?;
-        let stderr = Arc::new(Mutex::new(Tail::default()));
-        let mut drain = child
-            .stderr
-            .take()
-            .map(|pipe| tokio::spawn(keep_tail(pipe, stderr.clone())));
-        let (Some(stdout), Some(stdin)) = (child.stdout.take(), child.stdin.take()) else {
-            return Err(start_error("the worker's pipes were not set up"));
-        };
+        let Started {
+            mut child,
+            stdout,
+            stdin,
+            scratch,
+            stderr,
+            mut drain,
+        } = self.start()?;
         let ready =
             tokio::time::timeout(READY_LIMIT, WorkerChannel::handshake(stdout, stdin)).await;
         match ready {
@@ -153,20 +150,92 @@ impl Sandbox {
         }
     }
 
-    /// A fresh working directory under the scratch root, owner-only. The
-    /// root is resolved first (#144): Seatbelt matches canonical paths, and
-    /// `$TMPDIR` on macOS is under `/var`, a link to `/private/var`.
-    fn scratch(&self) -> Result<TempDir, ExecError> {
+    /// The binary started, with its pipes and the task keeping the end of
+    /// its stderr, before any handshake: what both kinds of worker share.
+    fn start(&self) -> Result<Started, ExecError> {
+        let scratch = self.scratch()?;
+        let mut command = self.command(scratch.path())?;
+        command.stdin(Stdio::piped());
+        let mut child = command
+            .spawn()
+            .map_err(|e| start_error(&format!("spawn: {e}")))?;
+        let stderr = Arc::new(Mutex::new(Tail::default()));
+        let drain = child
+            .stderr
+            .take()
+            .map(|pipe| tokio::spawn(keep_tail(pipe, stderr.clone())));
+        let (Some(stdout), Some(stdin)) = (child.stdout.take(), child.stdin.take()) else {
+            return Err(start_error("the worker's pipes were not set up"));
+        };
+        Ok(Started {
+            child,
+            stdout,
+            stdin,
+            scratch,
+            stderr,
+            drain,
+        })
+    }
+
+    /// A schema worker (#347, ADR-019), started from this sandbox's binary
+    /// exactly as a script's worker is, confined and `ready`.
+    pub(crate) async fn spawn_schema(&self) -> Result<crate::schema_pool::SchemaWorker, ExecError> {
+        // Before the process exists: its age bounds its CPU time (F5).
+        let started = std::time::Instant::now();
+        let Started {
+            mut child,
+            stdout,
+            stdin,
+            scratch,
+            stderr,
+            mut drain,
+        } = self.start()?;
+        let ready = tokio::time::timeout(
+            READY_LIMIT,
+            crate::schema_pool::SchemaChannel::handshake(stdout, stdin),
+        )
+        .await;
+        match ready {
+            Ok(Ok((_, version))) if crate::schema_pool::version_refused(&version).is_some() => {
+                let reason = crate::schema_pool::version_refused(&version).unwrap_or_default();
+                Err(start_error(&reason))
+            }
+            Ok(Ok((channel, _))) => Ok(crate::schema_pool::SchemaWorker {
+                started,
+                process: Process {
+                    child,
+                    _scratch: scratch,
+                    _drain: drain,
+                },
+                channel,
+            }),
+            Ok(Err(ExecError::Closed | ExecError::Truncated { .. })) => {
+                let status = child.wait().await.ok();
+                let tail = drained_tail(&stderr, &mut drain, self.redact.as_deref()).await;
+                Err(start_error(&match status {
+                    Some(status) => format!("it exited ({status}) before it was ready: {tail}"),
+                    None => format!("it exited before it was ready: {tail}"),
+                }))
+            }
+            Ok(Err(error)) => Err(error),
+            Err(_) => Err(start_error(&format!(
+                "it was not ready within {READY_LIMIT:?}"
+            ))),
+        }
+    }
+
+    /// A fresh working directory under the scratch root, owner-only, in this
+    /// process's home there (`scratch.rs`). The root is resolved first
+    /// (#144): Seatbelt matches canonical paths, and `$TMPDIR` on macOS is
+    /// under `/var`, a link to `/private/var`.
+    fn scratch(&self) -> Result<WorkerDir, ExecError> {
         let root = canonical(&self.scratch_root, "the scratch directory's root")?;
-        tempfile::Builder::new()
-            .prefix("callgate-worker-")
-            .tempdir_in(&root)
-            .map_err(|e| {
-                start_error(&format!(
-                    "no scratch directory under {}: {e}",
-                    self.scratch_root.display()
-                ))
-            })
+        crate::scratch::worker_dir(&root).map_err(|e| {
+            start_error(&format!(
+                "no scratch directory under {}: {e}",
+                self.scratch_root.display()
+            ))
+        })
     }
 
     /// The command that starts a worker in `scratch`, before its arguments.
@@ -428,12 +497,68 @@ fn tail_text(tail: &Mutex<Tail>, redact: Option<&dyn Redact>) -> String {
     }
 }
 
+/// A worker binary started, before its handshake.
+struct Started {
+    child: Child,
+    stdout: ChildStdout,
+    stdin: ChildStdin,
+    scratch: WorkerDir,
+    stderr: Arc<Mutex<Tail>>,
+    drain: Option<JoinHandle<()>>,
+}
+
+/// A started schema worker's process: what the pool kills, measures and
+/// quotes. Dropping it kills the process and removes its scratch
+/// directory.
+pub(crate) struct Process {
+    child: Child,
+    _scratch: WorkerDir,
+    /// The task reading its stderr, so a child that writes much never
+    /// blocks on the pipe; what it wrote is never used (a hostile library
+    /// chooses it).
+    _drain: Option<JoinHandle<()>>,
+}
+
+impl fmt::Debug for Process {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Process")
+            .field("child", &self.child)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Process {
+    /// How the process ended (waits briefly for the exit to be reported).
+    pub(crate) async fn exit_status(&mut self) -> Option<ExitStatus> {
+        tokio::time::timeout(Duration::from_secs(2), self.child.wait())
+            .await
+            .ok()
+            .and_then(Result::ok)
+    }
+
+    /// Ends the process now.
+    pub(crate) async fn kill(&mut self) {
+        let _ = self.child.kill().await;
+    }
+
+    /// Lets it use `budget` more CPU time, from now, as
+    /// [`Worker::limit_cpu`] does a script's worker (Linux only).
+    pub(crate) fn limit_cpu(&self, budget: Duration) -> std::io::Result<()> {
+        limit_cpu_of(&self.child, budget)
+    }
+
+    /// Whether the process is still running.
+    pub(crate) fn is_alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+}
+
 /// A started, ready worker. Dropping it kills the process and removes its
 /// scratch directory.
 pub(crate) struct Worker {
     child: Child,
     pub(crate) channel: WorkerChannel<ChildStdout, ChildStdin>,
-    _scratch: TempDir,
+    _scratch: WorkerDir,
     stderr: Arc<Mutex<Tail>>,
     /// The task reading `stderr`, until it has been waited for.
     drain: Option<JoinHandle<()>>,
@@ -478,37 +603,44 @@ impl Worker {
     /// rounded up to whole seconds (the limit's unit). Past it the kernel
     /// sends `SIGXCPU`, which ends the worker. Linux only; elsewhere wall time
     /// bounds a run.
-    #[cfg(target_os = "linux")]
     pub(crate) fn limit_cpu(&self, budget: Duration) -> std::io::Result<()> {
-        use rustix::process::{Pid, Resource, Rlimit, prlimit};
-
-        let id = self
-            .child
-            .id()
-            .ok_or_else(|| std::io::Error::other("the worker has exited"))?;
-        let used = cpu_used(id)?;
-        let hard = cpu_hard_limit(id)?;
-        let soft = (used + budget).as_secs_f64().ceil();
-        // Seconds, never above the hard limit the worker set (if any).
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let soft = hard.map_or(soft as u64, |hard| (soft as u64).min(hard));
-        let pid = Pid::from_raw(i32::try_from(id).map_err(std::io::Error::other)?)
-            .ok_or_else(|| std::io::Error::other("no worker pid"))?;
-        prlimit(
-            Some(pid),
-            Resource::Cpu,
-            Rlimit {
-                current: Some(soft),
-                maximum: hard,
-            },
-        )?;
-        Ok(())
+        limit_cpu_of(&self.child, budget)
     }
+}
 
-    #[cfg(not(target_os = "linux"))]
-    pub(crate) fn limit_cpu(&self, _budget: Duration) -> std::io::Result<()> {
-        Ok(())
-    }
+/// Lets `child` use `budget` more CPU time, from now: its `RLIMIT_CPU` soft
+/// limit becomes what it has used, plus `budget`, rounded up to whole
+/// seconds (the limit's unit). Past it the kernel sends `SIGXCPU`, which
+/// ends it. Linux only; elsewhere wall time bounds the work.
+#[cfg(target_os = "linux")]
+fn limit_cpu_of(child: &Child, budget: Duration) -> std::io::Result<()> {
+    use rustix::process::{Pid, Resource, Rlimit, prlimit};
+
+    let id = child
+        .id()
+        .ok_or_else(|| std::io::Error::other("the worker has exited"))?;
+    let used = cpu_used(id)?;
+    let hard = cpu_hard_limit(id)?;
+    let soft = (used + budget).as_secs_f64().ceil();
+    // Seconds, never above the hard limit the worker set (if any).
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let soft = hard.map_or(soft as u64, |hard| (soft as u64).min(hard));
+    let pid = Pid::from_raw(i32::try_from(id).map_err(std::io::Error::other)?)
+        .ok_or_else(|| std::io::Error::other("no worker pid"))?;
+    prlimit(
+        Some(pid),
+        Resource::Cpu,
+        Rlimit {
+            current: Some(soft),
+            maximum: hard,
+        },
+    )?;
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn limit_cpu_of(_child: &Child, _budget: Duration) -> std::io::Result<()> {
+    Ok(())
 }
 
 /// The CPU time process `pid` has used (user and system), from

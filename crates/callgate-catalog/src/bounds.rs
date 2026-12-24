@@ -18,6 +18,23 @@
 //! (`SCHEMA_STACK_BYTES`), and validation is bounded by the value's depth
 //! times this count (`MAX_VALIDATION_COST`).
 //!
+//! Two blind counts follow, for what the library compiles at a cost per
+//! item rather than per node (#340, the architect's ruling of 05:06). Each
+//! reads no structure, so a string where no schema keyword is counts too,
+//! which errs the safe way:
+//! - **patterns:** every string under a key named `pattern`, and every key
+//!   of an object under a key named `patternProperties`; at most
+//!   [`MAX_SCHEMA_PATTERNS`]. Each compiles within 256 KiB
+//!   ([`callgate_schema::MAX_PATTERN_BYTES`]), so the worst schema within
+//!   both bounds compiles in about 0.3 s and 125 MiB;
+//! - **embedded ids:** every string under a key named `$id` or `id`; at
+//!   most [`MAX_SCHEMA_IDS`]. The library resolves them in time and memory
+//!   quadratic in their number. A property named `id` has an object under
+//!   it, so it is not one.
+//!
+//! A schema past either is refused with a reason a server author can act
+//! on, before the schema worker (#347) would be killed on it.
+//!
 //! An alias loop (`d0 = {"$ref": d1}`, `d1 = {"$ref": d0}`) is not refused
 //! on its own: `jsonschema` compiles it to a schema that accepts anything,
 //! and it cannot crash. The nesting depth is serde_json's limit on what
@@ -30,12 +47,24 @@ use serde_json::Value;
 /// Most objects and arrays a schema may hold, the root included.
 pub const MAX_SCHEMA_CONTAINERS: usize = 4_096;
 
+/// Most patterns a schema may hold: `pattern` strings and
+/// `patternProperties` keys, wherever they are (#340).
+pub const MAX_SCHEMA_PATTERNS: usize = 256;
+
+/// Most embedded ids a schema may hold: `$id` and `id` strings, wherever
+/// they are (#340).
+pub const MAX_SCHEMA_IDS: usize = 256;
+
 /// The bound a schema passed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OverBound {
     /// It holds more than [`MAX_SCHEMA_CONTAINERS`] objects and arrays:
     /// how many were counted before the count stopped, one past the bound.
     Containers(usize),
+    /// It holds more than [`MAX_SCHEMA_PATTERNS`] patterns: how many.
+    Patterns(usize),
+    /// It holds more than [`MAX_SCHEMA_IDS`] embedded ids: how many.
+    Ids(usize),
 }
 
 impl fmt::Display for OverBound {
@@ -46,6 +75,16 @@ impl fmt::Display for OverBound {
                 "it holds more than {MAX_SCHEMA_CONTAINERS} objects and arrays, the most \
                  callgate compiles"
             ),
+            Self::Patterns(count) => write!(
+                f,
+                "it holds {count} patterns (`pattern` strings and `patternProperties` keys, \
+                 wherever they are), more than the {MAX_SCHEMA_PATTERNS} callgate compiles"
+            ),
+            Self::Ids(count) => write!(
+                f,
+                "it holds {count} embedded ids (`$id` and `id` strings, wherever they are), \
+                 more than the {MAX_SCHEMA_IDS} callgate compiles"
+            ),
         }
     }
 }
@@ -54,13 +93,52 @@ impl fmt::Display for OverBound {
 // through compiling and checking too (R6 of the review of #338).
 impl callgate_proto::UntrustedParser for OverBound {}
 
-/// Whether `schema` is within [`MAX_SCHEMA_CONTAINERS`]: one pass, without
-/// recursion, that stops once the bound is passed.
+/// Whether `schema` is within [`MAX_SCHEMA_CONTAINERS`], then within
+/// [`MAX_SCHEMA_PATTERNS`] and [`MAX_SCHEMA_IDS`]: passes without
+/// recursion, the first stopping once its bound is passed, so the second
+/// walks at most that many containers.
 pub fn check_bounds(schema: &Value) -> Result<(), OverBound> {
     match count_containers(schema, MAX_SCHEMA_CONTAINERS) {
-        count if count > MAX_SCHEMA_CONTAINERS => Err(OverBound::Containers(count)),
-        _ => Ok(()),
+        count if count > MAX_SCHEMA_CONTAINERS => return Err(OverBound::Containers(count)),
+        _ => {}
     }
+    let (patterns, ids) = count_patterns_and_ids(schema);
+    if patterns > MAX_SCHEMA_PATTERNS {
+        return Err(OverBound::Patterns(patterns));
+    }
+    if ids > MAX_SCHEMA_IDS {
+        return Err(OverBound::Ids(ids));
+    }
+    Ok(())
+}
+
+/// The patterns and the embedded ids in `value`, counted reading no
+/// structure (#340): every string under a key `pattern`, every key of an
+/// object under a key `patternProperties`, and every string under a key
+/// `$id` or `id`, wherever they are.
+pub(crate) fn count_patterns_and_ids(value: &Value) -> (usize, usize) {
+    let (mut patterns, mut ids) = (0, 0);
+    let mut pending = vec![value];
+    while let Some(value) = pending.pop() {
+        match value {
+            Value::Object(map) => {
+                for (key, inner) in map {
+                    match (key.as_str(), inner) {
+                        ("pattern", Value::String(_)) => patterns += 1,
+                        ("patternProperties", Value::Object(keys)) => patterns += keys.len(),
+                        ("$id" | "id", Value::String(_)) => ids += 1,
+                        _ => {}
+                    }
+                }
+                pending.extend(map.values().filter(|v| v.is_object() || v.is_array()));
+            }
+            Value::Array(items) => {
+                pending.extend(items.iter().filter(|v| v.is_object() || v.is_array()));
+            }
+            _ => {}
+        }
+    }
+    (patterns, ids)
 }
 
 /// The objects and arrays in `value`, itself included, counted until the

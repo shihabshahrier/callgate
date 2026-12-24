@@ -39,7 +39,7 @@ use crate::{ArgsHash, ArgsMac, args_hash, canonical_json};
 pub const MAX_KEYS: usize = 8;
 
 /// Longest token [`verify`] reads; any longer one is malformed.
-const MAX_TOKEN_CHARS: usize = 128;
+pub const MAX_TOKEN_CHARS: usize = 128;
 
 /// Characters of an argument value a request shows, after escaping; the
 /// rest is cut with a marker (ruling 6 on #215).
@@ -48,6 +48,36 @@ pub const MAX_VALUE_CHARS: usize = 200;
 /// Most arguments an item line shows, in sorted key order; the rest are
 /// counted (R7.4 on #241).
 pub const MAX_SHOWN_ARGUMENTS: usize = 50;
+
+/// Most sites one plan binds, the first in source order (APP-001; ruling 9
+/// of the review of #288).
+pub const MAX_BOUND_SITES: usize = 64;
+
+/// Most bytes a plan site's arguments may render to, shown whole, for the
+/// site to bind (ruling 9 of the review of #288).
+pub const MAX_BOUND_ARGUMENT_BYTES: usize = 2_048;
+
+/// Most of a plan's other sites its request lists, one line each, the
+/// first in source order; the rest are counted (ruling 9 of the review of
+/// #288).
+pub const MAX_LISTED_SITES: usize = 256;
+
+/// Characters of one listed site's line, after escaping; the rest is cut
+/// with `…`.
+pub const MAX_LISTED_LINE_CHARS: usize = 256;
+
+/// Most bytes a plan site's offered constraints may render to on its offer
+/// line, escaped by the plan's rule (`k=="v" and …`), for the site to offer
+/// a grant (G2 of the review of `8d148ea7` on #289). An offer is shown whole
+/// or not made, so this bounds what offers add to the largest plan: its
+/// request stays under the callback's 1 MiB with every site offering.
+///
+/// Measured on 22 Dec: an offering site adds about 175 + 2.9 bytes per byte
+/// of its constraints to the callback's body (the offer line, escaped again
+/// as JSON, and the body's `offer`, for values of `"`). The largest plan
+/// without offers is 727,110 bytes, so 320 offering sites allow about 286;
+/// 192 leaves room for longer tool names and rule lists.
+pub const MAX_OFFER_BYTES: usize = 192;
 
 /// What one approval authorizes (invariant I3).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -448,36 +478,83 @@ fn purpose_bytes(purpose: &str, bytes: &str) -> String {
     canonical_json(&json!({"purpose": purpose, "bytes": bytes}))
 }
 
-/// A token's or a seal's key and tag: its form (at most
-/// [`MAX_TOKEN_CHARS`], `v1`, a 16-hex key id, a 32-byte base64url tag),
+/// A token's or a seal's form, `v1.<key id>.<base64url tag>`, parsed
+/// (TRU-003, #272). A token comes back from an approval channel (APP-005
+/// on), so any text is parsed strictly and within a bound: at most
+/// [`MAX_TOKEN_CHARS`], the version `v1`, a key id of 16 lower-case hex
+/// digits and a tag of exactly 32 bytes in unpadded base64url. Anything
+/// else is [`Invalid::Malformed`]. The form says nothing of the key or the
+/// tag: [`check_for`] and [`verify`] check those. It holds the tag, so it
+/// has no `==`, which would compare tags in variable time, and its `Debug`
+/// shows the key id and not the tag (N1 of the design review of #370).
+#[derive(Clone)]
+pub struct TokenForm {
+    /// The key id, 16 lower-case hex digits.
+    pub key_id: String,
+    /// The HMAC-SHA256 tag.
+    pub tag: [u8; 32],
+}
+
+impl fmt::Debug for TokenForm {
+    /// The key id, never the tag: with the key id, the tag is the whole
+    /// token.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TokenForm")
+            .field("key_id", &self.key_id)
+            .field("tag", &format_args!("<{} bytes>", self.tag.len()))
+            .finish()
+    }
+}
+
+// Tokens come back from approval channels: fuzzed by `approval_token`.
+impl callgate_proto::UntrustedParser for TokenForm {}
+
+impl TokenForm {
+    /// `token`'s form, or [`Invalid::Malformed`]. Nothing is allocated
+    /// before the length is checked.
+    pub fn parse(token: &str) -> Result<TokenForm, Invalid> {
+        if token.len() > MAX_TOKEN_CHARS {
+            return Err(Invalid::Malformed);
+        }
+        let mut parts = token.split('.');
+        let (Some("v1"), Some(id), Some(tag), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return Err(Invalid::Malformed);
+        };
+        if id.len() != 16 || !id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            return Err(Invalid::Malformed);
+        }
+        let tag: [u8; 32] = URL_SAFE_NO_PAD
+            .decode(tag)
+            .ok()
+            .and_then(|tag| tag.try_into().ok())
+            .ok_or(Invalid::Malformed)?;
+        Ok(TokenForm {
+            key_id: id.to_owned(),
+            tag,
+        })
+    }
+
+    /// The token this form is read from: `v1.<key id>.<base64url tag>`.
+    pub fn text(&self) -> String {
+        format!("v1.{}.{}", self.key_id, URL_SAFE_NO_PAD.encode(self.tag))
+    }
+}
+
+/// A token's or a seal's key and tag: its form ([`TokenForm::parse`]),
 /// then its key, which must be in `ring` and unexpired at `now_ms`.
 fn parse_signed<'r>(
     ring: &'r KeyRing,
     token: &str,
     now_ms: u64,
-) -> Result<(&'r RingKey, Vec<u8>), Invalid> {
-    if token.len() > MAX_TOKEN_CHARS {
-        return Err(Invalid::Malformed);
-    }
-    let mut parts = token.split('.');
-    let (Some("v1"), Some(id), Some(tag), None) =
-        (parts.next(), parts.next(), parts.next(), parts.next())
-    else {
-        return Err(Invalid::Malformed);
-    };
-    if id.len() != 16 || !id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
-        return Err(Invalid::Malformed);
-    }
-    let tag = URL_SAFE_NO_PAD
-        .decode(tag)
-        .ok()
-        .filter(|tag| tag.len() == 32)
-        .ok_or(Invalid::Malformed)?;
-    let key = ring.find(id).ok_or(Invalid::UnknownKey)?;
+) -> Result<(&'r RingKey, [u8; 32]), Invalid> {
+    let form = TokenForm::parse(token)?;
+    let key = ring.find(&form.key_id).ok_or(Invalid::UnknownKey)?;
     if key.expires_at_ms.is_some_and(|at| at <= now_ms) {
         return Err(Invalid::ExpiredKey);
     }
-    Ok((key, tag))
+    Ok((key, form.tag))
 }
 
 /// Whether `token` authorizes `binding` at `now_ms`: its form, its key, its
@@ -622,6 +699,56 @@ pub struct Request {
     pub items: Vec<Item>,
 }
 
+/// What a plan request (APP-001) shows beside its items: each item's site,
+/// in the items' order, and the whole script's counts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanView {
+    pub summary: PlanSummary,
+    /// One per item.
+    pub sites: Vec<PlanSite>,
+}
+
+/// What a plan request (APP-001) says of the whole script, beside its
+/// items.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlanSummary {
+    /// Every site the extractor found.
+    pub sites_total: usize,
+    /// The sites shown as items: at most [`MAX_BOUND_SITES`] bound and
+    /// [`MAX_LISTED_SITES`] listed (ruling 9 of the review of #288).
+    pub sites_shown: usize,
+    /// Tool references it could not follow (ruling 3 of the testability
+    /// review of #213).
+    pub unresolved: usize,
+}
+
+/// Where a plan item's site is in its script, and what the preview decided
+/// for it (APP-001).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanSite {
+    /// 1-based line and column.
+    pub line: usize,
+    pub column: usize,
+    /// `once`, `conditional` or `in loop`.
+    pub context: String,
+    /// `allow`, `ask` or `deny`.
+    pub verdict: String,
+    /// Whether a rule the preview could not decide could change it.
+    pub depends: bool,
+    /// Whether approving the plan approves this call, bound to its
+    /// arguments: a literal `ask` site outside a loop, whose arguments are
+    /// shown whole in at most [`MAX_BOUND_ARGUMENT_BYTES`], among the first
+    /// [`MAX_BOUND_SITES`] such. Any other site is decided when it runs, and
+    /// listed on one line.
+    pub bound: bool,
+    /// Its arguments known only when it runs, each shown as
+    /// `dynamic("<expression text>")`, the expression quoted and escaped as
+    /// a string is: every literal string is quoted too, so none reads as
+    /// one (finding 10 of the review of #288), and no expression reads as
+    /// more arguments (R4 of the re-check).
+    pub dynamic: Vec<String>,
+}
+
 /// One call a request asks about.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Item {
@@ -655,6 +782,171 @@ pub struct Taint {
     /// conversation; `None` for the run asking (finding 13 on #241). For a
     /// label a kept output carried, the run that printed it.
     pub run_id: Option<String>,
+}
+
+/// A grant a request offers for one of its items (APP-004; gate.md,
+/// "Binding"): the equalities callgate offers, from the call's literal
+/// arguments that redaction left alone, and the ids of the rules whose ask
+/// it would answer. The approver keeps any subset of the equalities.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Offer {
+    /// The equalities offered, on top-level arguments.
+    pub constraints: Map<String, Value>,
+    /// The rules whose ask a grant would answer.
+    pub rules: Vec<String>,
+    /// The scopes it may take, of `run` and `conversation`: only those
+    /// that can cover a later call (F1 and F7 of the review of #289).
+    pub scopes: Vec<String>,
+}
+
+/// The equalities a request item with `arguments` offers a grant on
+/// (APP-004), or `None` when it offers no grant at all. `redacted` holds
+/// the top-level keys the host's redaction touched.
+///
+/// - Only arguments the request shows are offered (F5 of the review of
+///   #289): the first [`MAX_SHOWN_ARGUMENTS`] in sorted key order, as the
+///   text shows them, and of those only a string, number or boolean that
+///   redaction left alone. So no grant has more than
+///   [`MAX_SHOWN_ARGUMENTS`] constraints. A value the text cuts is offered
+///   as it is shown, and the grant keeps the call's whole value (finding 6
+///   of the review of #273).
+/// - When two of the shown keys read the same, in the text (escaped, and
+///   cut) or in the request's body (`k<ESC>` and the text `k\u{1b}`), the
+///   item offers no grant (F6): what a person reads and what is granted
+///   are one list.
+pub fn offer_constraints(
+    arguments: &Value,
+    redacted: &HashSet<&str>,
+) -> Option<Map<String, Value>> {
+    let Value::Object(map) = arguments else {
+        return Some(Map::new());
+    };
+    let mut keys: Vec<&String> = map.keys().collect();
+    keys.sort_unstable();
+    keys.truncate(MAX_SHOWN_ARGUMENTS);
+    let mut texts = HashSet::new();
+    let mut bodies = HashSet::new();
+    for key in &keys {
+        if !texts.insert(key_shown(key)) || !bodies.insert(shown_text(key)) {
+            return None;
+        }
+    }
+    Some(
+        keys.into_iter()
+            .filter(|key| !redacted.contains(key.as_str()))
+            // A key shown other than it is (escaped or cut) is not offered:
+            // the approver could only answer with its shown form, which
+            // names no argument (R8 of the re-check of #289). The offer's
+            // line escapes by the plan's rule (G1 of the review of
+            // `8d148ea7`), so a key it escapes is not offered either.
+            .filter(|key| shown_text(key) == **key && plan_line_text(key) == **key)
+            // A site's position (`#1`) or `**` mapping is no named argument
+            // the gate sees, so a grant on it could cover no call (item 7 of
+            // the review of `2d47678b` on #289; #403 gives arguments a kind).
+            .filter(|key| !key.starts_with('#') && key.as_str() != "**")
+            .filter_map(|key| {
+                let value = &map[key.as_str()];
+                // A value the offer line would cut is not offered: nobody
+                // consents to a constraint they did not see whole (item 8).
+                (matches!(value, Value::String(_) | Value::Number(_) | Value::Bool(_))
+                    && shown_whole(value))
+                .then(|| (key.clone(), value.clone()))
+            })
+            .collect(),
+    )
+}
+
+/// Whether a plan site's offered `constraints` are shown whole on its offer
+/// line (G2 and G3 of the review of `8d148ea7` on #289): each key and value
+/// uncut by the plan's rule, and all of them in at most
+/// [`MAX_OFFER_BYTES`]. A plan site whose offer is not shown whole offers no
+/// grant: nobody consents to a constraint they did not see.
+pub fn offer_shown_whole(constraints: &Map<String, Value>) -> bool {
+    let whole = |text: &str| {
+        plan_escape_units(text)
+            .iter()
+            .map(|unit| unit.chars().count())
+            .sum::<usize>()
+            <= MAX_VALUE_CHARS
+    };
+    let mut shown = 0usize;
+    for (index, (key, value)) in constraints.iter().enumerate() {
+        let text = match value {
+            Value::String(text) => text.clone(),
+            other => other.to_string(),
+        };
+        if !whole(key) || !whole(&text) {
+            return false;
+        }
+        let part = format!(
+            "{}=={}",
+            plan_cut(key, !is_word(key)),
+            offer_value_text(value)
+        );
+        shown += part.len() + if index == 0 { 0 } else { " and ".len() };
+    }
+    shown <= MAX_OFFER_BYTES
+}
+
+/// Whether `value` is shown whole on an offer line: its text, escaped by
+/// the plan's rule, within [`MAX_VALUE_CHARS`].
+fn shown_whole(value: &Value) -> bool {
+    let text = match value {
+        Value::String(text) => text.clone(),
+        other => other.to_string(),
+    };
+    plan_escape_units(&text)
+        .iter()
+        .map(|unit| unit.chars().count())
+        .sum::<usize>()
+        <= MAX_VALUE_CHARS
+}
+
+/// The keys of `arguments` an offer leaves free because its line would cut
+/// their values (item 8 of the review of `2d47678b` on #289): each a
+/// string the offer could have taken, shown cut, so not offered.
+fn left_free(arguments: &Value, offer: &Offer) -> Vec<String> {
+    let Value::Object(map) = arguments else {
+        return Vec::new();
+    };
+    let mut keys: Vec<&String> = map.keys().collect();
+    keys.sort_unstable();
+    keys.truncate(MAX_SHOWN_ARGUMENTS);
+    keys.into_iter()
+        .filter(|key| !offer.constraints.contains_key(key.as_str()))
+        .filter(|key| {
+            matches!(map[key.as_str()], Value::String(_)) && !shown_whole(&map[key.as_str()])
+        })
+        .map(|key| plan_cut(key, !is_word(key)))
+        .collect()
+}
+
+/// Whether an offer on `arguments` would leave a literal free only because
+/// the offer line cannot show it whole: a string among the first
+/// [`MAX_SHOWN_ARGUMENTS`] keys, not in `redacted` (which holds a plan's
+/// dynamic keys), not a position or `**`, whose value would be cut. A plan's
+/// site with one makes no offer at all (the architect's answer 1 on #289,
+/// 15:30): its offer is taken whole, by number. A single request leaves it
+/// free instead, and says so.
+pub fn offer_leaves_cut(arguments: &Value, redacted: &HashSet<&str>) -> bool {
+    let Value::Object(map) = arguments else {
+        return false;
+    };
+    let mut keys: Vec<&String> = map.keys().collect();
+    keys.sort_unstable();
+    keys.truncate(MAX_SHOWN_ARGUMENTS);
+    keys.into_iter().any(|key| {
+        !redacted.contains(key.as_str())
+            && !key.starts_with('#')
+            && key.as_str() != "**"
+            && matches!(map[key.as_str()], Value::String(_))
+            && !shown_whole(&map[key.as_str()])
+    })
+}
+
+/// A key as the request's text shows it.
+fn key_shown(key: &str) -> String {
+    cut(key, !is_word(key))
 }
 
 /// Where a label of a run's taint came from (the architect's ruling on
@@ -744,16 +1036,221 @@ impl Taint {
 /// Every part is built from the request, and every text in it is escaped,
 /// so each item has exactly these lines whatever its arguments hold.
 pub fn render(request: &Request, now_ms: u64) -> String {
+    render_with(request, None, &[], now_ms)
+}
+
+/// [`render`], with the grant each item offers (APP-004): `offers` holds
+/// one entry per item, in order, `None` for an item that offers none. Each
+/// offer is one more choice on the last line, as gate.md shows it:
+/// `[grant: allow <tool> where <key>==<value> … for this run or
+/// conversation, answering <rules>]`, naming only the scopes it offers,
+/// `with any arguments` when it offers no equality, and numbered (`grant
+/// 2:`) when the request has several items. An offer with no scope is not
+/// shown. Every text in it is escaped as the rest is.
+pub fn render_with_offers(request: &Request, offers: &[Option<Offer>], now_ms: u64) -> String {
+    render_with(request, None, offers, now_ms)
+}
+
+/// A plan request's text (APP-001): [`render`]'s layout, with each item's
+/// site, the sites the request does not show, and the references the
+/// extractor could not follow. It names only the sites, never the script.
+pub fn render_plan(request: &Request, plan: &PlanView, now_ms: u64) -> String {
+    render_with(request, Some(plan), &[], now_ms)
+}
+
+/// [`render_plan`], with the grant each site offers (APP-004; `offers` as
+/// [`render_with_offers`] takes them): on the line after the site's own,
+/// as a choice of its own (ruling 2 of 22 Dec on #289).
+pub fn render_plan_with_offers(
+    request: &Request,
+    plan: &PlanView,
+    offers: &[Option<Offer>],
+    now_ms: u64,
+) -> String {
+    render_with(request, Some(plan), offers, now_ms)
+}
+
+/// Item `index`'s offer, if it has one, as a line of a plan's request. A
+/// listed site's line shows no labels, so its offer names those its grant
+/// carries (G6 of the review of `8d148ea7` on #289); a bound site's labels
+/// are on its own lines.
+fn site_offer(
+    out: &mut String,
+    request: &Request,
+    index: usize,
+    offers: &[Option<Offer>],
+    listed: bool,
+) {
+    if let Some(line) = offers
+        .get(index)
+        .and_then(Option::as_ref)
+        .and_then(|offer| plan_offer_line(request, index, offer, listed))
+    {
+        out.push_str(&line);
+    }
+}
+
+/// The line a plan's request gives item `index`'s `offer`, newline
+/// included, exactly as its text writes it ([`render_plan_with_offers`]):
+/// what an offer adds to the text, so a request can price its offers
+/// without writing the text again (item 3 of the review of `2d47678b` on
+/// #289). `None` for an offer with no scope.
+pub fn plan_offer_line(
+    request: &Request,
+    index: usize,
+    offer: &Offer,
+    listed: bool,
+) -> Option<String> {
+    let item = request.items.get(index)?;
+    let choice = offer_choice(request, index, item, offer)?;
+    let labels = if listed && !item.labels.is_empty() {
+        format!(" with labels {}", plan_line_text(&item.labels.join(", ")))
+    } else {
+        String::new()
+    };
+    // Inside the choice's brackets, after `answering <rules>`.
+    let choice = match choice.strip_suffix(']') {
+        Some(open) => format!("{open}{labels}]"),
+        None => choice,
+    };
+    Some(format!("     {choice}\n"))
+}
+
+/// Item `index`'s grant `offer` as a choice:
+/// `[grant: allow <tool> where <key>==<value> … for this run or
+/// conversation, answering <rules>]`, numbered when the request has several
+/// items. `None` for an offer with no scope.
+///
+/// An offer is a standing permission, so its whole line, a plan site's or a
+/// single request's, is escaped by the plan's rule ([`plan_escape_units`];
+/// G1 of the review of `8d148ea7` on #289): no character outside printable
+/// ASCII shows raw, and where a key or a value ends is never its text's
+/// choice.
+fn offer_choice(request: &Request, index: usize, item: &Item, offer: &Offer) -> Option<String> {
+    let scopes = match (
+        offer.scopes.iter().any(|scope| scope == "run"),
+        offer.scopes.iter().any(|scope| scope == "conversation"),
+    ) {
+        (true, true) => "this run or conversation",
+        (true, false) => "this run",
+        (false, true) => "this conversation",
+        (false, false) => return None,
+    };
+    let mut keys: Vec<&String> = offer.constraints.keys().collect();
+    keys.sort_unstable();
+    let free = left_free(&item.arguments, offer);
+    let free = if free.is_empty() {
+        String::new()
+    } else {
+        format!(" (left free: {})", free.join(", "))
+    };
+    let constraints = if keys.is_empty() {
+        format!("with any arguments{free}")
+    } else {
+        let parts: Vec<String> = keys
+            .iter()
+            .map(|key| offer_constraint_text(key, &offer.constraints[key.as_str()]))
+            .collect();
+        format!("where {}{free}", parts.join(" and "))
+    };
+    let rules = if offer.rules.is_empty() {
+        "-".to_owned()
+    } else {
+        plan_line_text(&offer.rules.join(", "))
+    };
+    let label = if request.items.len() > 1 {
+        format!("grant {}", index + 1)
+    } else {
+        "grant".to_owned()
+    };
+    Some(format!(
+        "[{label}: allow {} {constraints} for {scopes}, answering {rules}]",
+        plan_line_text(&item.tool)
+    ))
+}
+
+/// One constraint of a grant as its offer line writes it, `key==value`, by
+/// the plan's rule (G1 of the review of `2d47678b` on #289): the one
+/// function every place that shows a standing permission uses, the offer
+/// line, the MCP form's `keep.` titles, and `grants list` and `runs show`.
+pub fn offer_constraint_text(key: &str, value: &Value) -> String {
+    format!(
+        "{}=={}",
+        plan_cut(key, !is_word(key)),
+        offer_value_text(value)
+    )
+}
+
+/// One value of an offer: as [`value_text`] shows a value, bare only when
+/// it is a plain word that reads as no literal, but escaped by
+/// [`plan_escape_units`] (G1 of the review of `8d148ea7` on #289).
+fn offer_value_text(value: &Value) -> String {
+    match value {
+        Value::String(text) => plan_cut(text, !is_word(text) || is_literal(text)),
+        Value::Object(_) | Value::Array(_) => plan_cut(&value.to_string(), true),
+        literal => plan_cut(&literal.to_string(), false),
+    }
+}
+
+/// `text` escaped for an offer's line, by the plan's rule.
+fn plan_line_text(text: &str) -> String {
+    plan_escape_units(text).concat()
+}
+
+fn render_with(
+    request: &Request,
+    plan: Option<&PlanView>,
+    offers: &[Option<Offer>],
+    now_ms: u64,
+) -> String {
     let mut out = String::new();
+    let what = match plan {
+        Some(plan) => format!(
+            "Plan approval needed · {} before the script runs",
+            plural(
+                plan.summary.sites_total,
+                "tool call site",
+                "tool call sites"
+            )
+        ),
+        None => "Approval needed".to_owned(),
+    };
     let _ = writeln!(
         out,
-        "Approval needed · run {} · user {} · {}",
+        "{what} · run {} · user {} · {}",
         line_text(&request.run_id),
         line_text(&request.user),
         expires_in(request.expires_at_ms, now_ms)
     );
     for (index, item) in request.items.iter().enumerate() {
-        let arguments = arguments_text(&item.arguments, &request.approval_id);
+        let site = plan.and_then(|plan| plan.sites.get(index));
+        let arguments = match site {
+            Some(site) => plan_arguments_text(&item.arguments, &site.dynamic),
+            None => arguments_text(&item.arguments),
+        };
+        // A plan's site it does not bind: one line, decided when it runs
+        // (ruling 9 of the review of #288).
+        if let Some(site) = site
+            && !site.bound
+        {
+            let depends = if site.depends {
+                " · depends on runtime value"
+            } else {
+                ""
+            };
+            let listed = format!(
+                "  {}  line {} · {} · {}{depends} · decided when it runs · {}  {}",
+                index + 1,
+                site.line,
+                line_text(&site.context),
+                line_text(&site.verdict),
+                line_text(&item.tool),
+                arguments
+            );
+            let _ = writeln!(out, "{}", cut_line(&listed, MAX_LISTED_LINE_CHARS));
+            site_offer(&mut out, request, index, offers, true);
+            continue;
+        }
         let _ = writeln!(
             out,
             "  {}  {}  {}",
@@ -776,7 +1273,25 @@ pub fn render(request: &Request, now_ms: u64) -> String {
             .as_deref()
             .map_or_else(|| "-".to_owned(), line_text);
         let _ = writeln!(out, "     reason: {reason}");
-        let _ = writeln!(out, "     why: {}", why_text(&item.why, &request.run_id));
+        let why = match plan {
+            Some(_) => plan_why_text(&item.why, &request.run_id),
+            None => why_text(&item.why, &request.run_id),
+        };
+        let _ = writeln!(out, "     why: {why}");
+        if let Some(site) = site {
+            let depends = if site.depends {
+                " · depends on runtime value"
+            } else {
+                ""
+            };
+            let _ = writeln!(
+                out,
+                "     line {} · {} · {}{depends}",
+                site.line,
+                line_text(&site.context),
+                line_text(&site.verdict)
+            );
+        }
         match item.args {
             BoundArgs::Hash(_) => {
                 let _ = writeln!(out, "     arguments: {}", item.args);
@@ -785,9 +1300,48 @@ pub fn render(request: &Request, now_ms: u64) -> String {
                 let _ = writeln!(out, "     arguments: {} (redacted)", item.args);
             }
         }
+        if site.is_some() {
+            site_offer(&mut out, request, index, offers, false);
+        }
     }
-    out.push_str("  [approve] [deny]\n");
+    if let Some(plan) = plan.map(|plan| &plan.summary) {
+        let hidden = plan.sites_total.saturating_sub(plan.sites_shown);
+        if hidden > 0 {
+            let _ = writeln!(
+                out,
+                "  {hidden} more {} not shown; each is decided when it runs",
+                if hidden == 1 { "site" } else { "sites" }
+            );
+        }
+        if plan.unresolved > 0 {
+            let _ = writeln!(
+                out,
+                "  {} to tools could not be followed; each call through {} is decided when it runs",
+                plural(plan.unresolved, "reference", "references"),
+                if plan.unresolved == 1 { "it" } else { "them" }
+            );
+        }
+    }
+    out.push_str("  [approve] [deny]");
+    // A plan's offers follow their sites instead (ruling 2 of 22 Dec on
+    // #289).
+    if plan.is_none() {
+        for (index, (item, offer)) in request.items.iter().zip(offers).enumerate() {
+            if let Some(choice) = offer
+                .as_ref()
+                .and_then(|offer| offer_choice(request, index, item, offer))
+            {
+                let _ = write!(out, " {choice}");
+            }
+        }
+    }
+    out.push('\n');
     out
+}
+
+/// `1 site`, `2 sites`.
+fn plural(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
 }
 
 /// `expires in 10 min`, rounded up: minutes under two hours, then hours
@@ -815,6 +1369,18 @@ fn expires_in(expires_at_ms: u64, now_ms: u64) -> String {
 /// run's in the order they appear, joined by "; ". The channels that show a
 /// request's items say it the same way (APP-005).
 pub fn why_text(why: &[Taint], run_id: &str) -> String {
+    phrased(why, run_id, false)
+}
+
+/// A plan item's `why` (APP-001): the script has not run yet, so each label
+/// of its own is one the preview counts it may read, as `the script may
+/// read untrusted content (github.get_issue)`. A label another run of the
+/// conversation added reads as [`why_text`] says it.
+pub fn plan_why_text(why: &[Taint], run_id: &str) -> String {
+    phrased(why, run_id, true)
+}
+
+fn phrased(why: &[Taint], run_id: &str, plan: bool) -> String {
     let mut runs: Vec<(Option<&str>, Vec<String>)> = Vec::new();
     // A label a kept output carried from its printing run's conversation
     // (#332): no tool ran for it in that run, so none is named.
@@ -849,7 +1415,11 @@ pub fn why_text(why: &[Taint], run_id: &str) -> String {
         }
     }
     if runs.is_empty() && floors.is_empty() {
-        return "the policy asks for this call".to_owned();
+        return if plan {
+            "nothing the script may read adds a label".to_owned()
+        } else {
+            "the policy asks for this call".to_owned()
+        };
     }
     let listed = |parts: &[String]| match parts {
         [rest @ .., last] if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
@@ -859,6 +1429,7 @@ pub fn why_text(why: &[Taint], run_id: &str) -> String {
     runs.iter()
         .map(|(run, parts)| {
             let who = match run {
+                None if plan => "the script may".to_owned(),
                 None => "this run".to_owned(),
                 Some(run) => format!("run {} in this conversation", line_text(run)),
             };
@@ -879,9 +1450,9 @@ pub fn why_text(why: &[Taint], run_id: &str) -> String {
 /// [`MAX_SHOWN_ARGUMENTS`] of them, in sorted key order, then how many more
 /// there are. Each key and value is escaped and cut at
 /// [`MAX_VALUE_CHARS`], and quoted unless it is a plain word.
-fn arguments_text(arguments: &Value, approval_id: &str) -> String {
+fn arguments_text(arguments: &Value) -> String {
     let Value::Object(map) = arguments else {
-        return value_text(arguments, approval_id);
+        return value_text(arguments);
     };
     if map.is_empty() {
         return "(no arguments)".to_owned();
@@ -894,8 +1465,8 @@ fn arguments_text(arguments: &Value, approval_id: &str) -> String {
         .map(|key| {
             format!(
                 "{}={}",
-                cut(key, !is_word(key), approval_id),
-                value_text(&map[key.as_str()], approval_id)
+                cut(key, !is_word(key)),
+                value_text(&map[key.as_str()])
             )
         })
         .collect();
@@ -907,16 +1478,100 @@ fn arguments_text(arguments: &Value, approval_id: &str) -> String {
     parts.join(" ")
 }
 
+/// A plan site's arguments on one line, as [`arguments_text`] shows a
+/// call's, except that each literal string is quoted, and each argument
+/// in `dynamic` shows as `dynamic("<expression text>")`: no literal reads
+/// as a value known only when the site runs (finding 10 of the review of
+/// #288), and no expression reads as more arguments (R4 of the re-check).
+fn plan_arguments_text(arguments: &Value, dynamic: &[String]) -> String {
+    let Value::Object(map) = arguments else {
+        return plan_value_text(arguments, false);
+    };
+    if map.is_empty() {
+        return "(no arguments)".to_owned();
+    }
+    let mut keys: Vec<&String> = map.keys().collect();
+    keys.sort_unstable();
+    let mut parts: Vec<String> = keys
+        .iter()
+        .take(MAX_SHOWN_ARGUMENTS)
+        .map(|key| {
+            format!(
+                "{}={}",
+                plan_cut(key, !is_word(key)),
+                plan_value_text(&map[key.as_str()], dynamic.contains(key))
+            )
+        })
+        .collect();
+    match keys.len().saturating_sub(MAX_SHOWN_ARGUMENTS) {
+        0 => {}
+        1 => parts.push("… 1 more argument not shown".to_owned()),
+        more => parts.push(format!("… {more} more arguments not shown")),
+    }
+    parts.join(" ")
+}
+
+/// One argument of a plan site: a string quoted; when `dynamic` and in the
+/// `dynamic(<expression text>)` form, `dynamic(…)` around the expression
+/// quoted, with the escaping every string has, so where the expression ends
+/// is never its text's choice (R4 of the re-check of #288); an object or
+/// array as its compact JSON, quoted; a number, `true`, `false` or `null`
+/// as [`value_text`] shows it. Each is escaped by [`plan_escape_units`].
+fn plan_value_text(value: &Value, dynamic: bool) -> String {
+    match value {
+        Value::String(text) if dynamic => match text
+            .strip_prefix("dynamic(")
+            .and_then(|rest| rest.strip_suffix(')'))
+        {
+            Some(expression) => format!("dynamic({})", plan_cut(expression, true)),
+            None => plan_cut(text, true),
+        },
+        Value::String(text) => plan_cut(text, true),
+        Value::Object(_) | Value::Array(_) => plan_cut(&value.to_string(), true),
+        literal => value_text(literal),
+    }
+}
+
+/// Whether a plan site with these arguments, all literal, may bind (ruling
+/// 9 of the review of #288): every key and value is shown whole, uncut,
+/// with at most [`MAX_SHOWN_ARGUMENTS`] of them, and the arguments render
+/// to at most [`MAX_BOUND_ARGUMENT_BYTES`]. What is not shown whole is
+/// never bound.
+pub fn plan_binds_whole(arguments: &Value) -> bool {
+    let whole = |text: &str| {
+        plan_escape_units(text)
+            .iter()
+            .map(|unit| unit.chars().count())
+            .sum::<usize>()
+            <= MAX_VALUE_CHARS
+    };
+    let value_whole = |value: &Value| match value {
+        Value::String(text) => whole(text),
+        Value::Object(_) | Value::Array(_) => whole(&value.to_string()),
+        literal => whole(&literal.to_string()),
+    };
+    let shown_whole = match arguments {
+        Value::Object(map) => {
+            map.len() <= MAX_SHOWN_ARGUMENTS
+                && map
+                    .iter()
+                    .all(|(key, value)| whole(key) && value_whole(value))
+        }
+        other => value_whole(other),
+    };
+    shown_whole && plan_arguments_text(arguments, &[]).len() <= MAX_BOUND_ARGUMENT_BYTES
+}
+
 /// One argument value (R7.4 on #241). A string is bare only when it is a
 /// plain word that does not read as `true`, `false`, `null` or a number,
 /// so it never passes for the literal. An object or array is compact JSON,
 /// quoted like a string, so nothing in it passes for another argument. A
 /// number, `true`, `false` or `null` is itself, bare.
-fn value_text(value: &Value, approval_id: &str) -> String {
+fn value_text(value: &Value) -> String {
     match value {
-        Value::String(text) => cut(text, !is_word(text) || is_literal(text), approval_id),
-        Value::Object(_) | Value::Array(_) => cut(&value.to_string(), true, approval_id),
-        literal => cut(&literal.to_string(), false, approval_id),
+        Value::String(text) => cut(text, !is_word(text) || is_literal(text)),
+        Value::Object(_) | Value::Array(_) => cut(&value.to_string(), true),
+        literal => cut(&literal.to_string(), false),
     }
 }
 
@@ -932,12 +1587,22 @@ fn is_literal(text: &str) -> bool {
 /// `text` escaped, cut at [`MAX_VALUE_CHARS`] escaped characters with a
 /// marker that says how many are left and where to read them all, and
 /// quoted when `quote` is set (ruling 6 on #215).
-fn cut(text: &str, quote: bool, approval_id: &str) -> String {
-    let units = escape_units(text);
+fn cut(text: &str, quote: bool) -> String {
+    cut_units(&escape_units(text), quote)
+}
+
+/// [`cut`] for a plan's keys, values and literals: escaped by
+/// [`plan_escape_units`].
+fn plan_cut(text: &str, quote: bool) -> String {
+    cut_units(&plan_escape_units(text), quote)
+}
+
+/// `units`, one escaped character each, cut as [`cut`] says.
+fn cut_units(units: &[String], quote: bool) -> String {
     let total: usize = units.iter().map(|unit| unit.chars().count()).sum();
     let mut shown = String::new();
     let mut used = 0;
-    for unit in &units {
+    for unit in units {
         let width = unit.chars().count();
         if used + width > MAX_VALUE_CHARS {
             break;
@@ -949,11 +1614,19 @@ fn cut(text: &str, quote: bool, approval_id: &str) -> String {
     if used == total {
         return shown;
     }
-    format!(
-        "{shown}… ({} more characters; callgate approvals show {})",
-        total - used,
-        line_text(approval_id)
-    )
+    // No command shows the rest (finding 11 of the review of #288): what is
+    // cut is not shown, and a plan never binds it.
+    format!("{shown}… ({} more characters not shown)", total - used)
+}
+
+/// `line` cut at `max` characters, the last of them `…` when it is cut.
+fn cut_line(line: &str, max: usize) -> String {
+    if line.chars().count() <= max {
+        return line.to_owned();
+    }
+    let mut cut: String = line.chars().take(max.saturating_sub(1)).collect();
+    cut.push('…');
+    cut
 }
 
 fn quoted(escaped: &str) -> String {
@@ -987,6 +1660,25 @@ fn escape_units(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// `text` as a plan's quoted keys, values and literals print it (N5 of the
+/// re-check of #288): as [`escape_units`] does, and every character outside
+/// printable ASCII as `\u{…}` too. A character that looks like a quote
+/// (U+FF02, U+201C, U+201D, U+02BA and others) then never shows raw inside
+/// a quoted value, so no value can seem to close its quote.
+fn plan_escape_units(text: &str) -> Vec<String> {
+    text.chars()
+        .map(|c| match c {
+            '\\' => "\\\\".to_owned(),
+            '"' => "\\\"".to_owned(),
+            '\n' => "\\n".to_owned(),
+            '\r' => "\\r".to_owned(),
+            '\t' => "\\t".to_owned(),
+            ' '..='~' => c.to_string(),
+            c => format!("\\u{{{:x}}}", u32::from(c)),
+        })
+        .collect()
+}
+
 /// `text` escaped for a line of the request.
 fn line_text(text: &str) -> String {
     escape_units(text).concat()
@@ -1008,6 +1700,43 @@ pub fn shown_arguments(arguments: &Value) -> Value {
             .map(|(key, value)| (shown_text(key), shown_value(value)))
             .collect(),
     )
+}
+
+/// An argument's key as [`shown_arguments`] and [`shown_arguments_within`]
+/// name it: escaped and cut as each key there is.
+pub fn shown_key(key: &str) -> String {
+    shown_text(key)
+}
+
+/// [`shown_arguments`] of a plan site the plan does not bind, in at most
+/// `max_bytes` of compact JSON (ruling 9 of the review of #288): its keys
+/// in sorted order while they fit, and how many did not. The request lists
+/// such a site on one line, so its body stays bounded too.
+pub fn shown_arguments_within(arguments: &Value, max_bytes: usize) -> (Value, usize) {
+    let Value::Object(map) = arguments else {
+        let shown = shown_value(arguments);
+        return if shown.to_string().len() <= max_bytes {
+            (shown, 0)
+        } else {
+            (Value::Null, 1)
+        };
+    };
+    let mut keys: Vec<&String> = map.keys().collect();
+    keys.sort_unstable();
+    let mut shown = Map::new();
+    // `{}`, then each `"key":value` and a comma.
+    let mut used = 2;
+    for (index, key) in keys.iter().enumerate() {
+        let name = shown_text(key);
+        let value = shown_value(&map[key.as_str()]);
+        let width = Value::String(name.clone()).to_string().len() + 1 + value.to_string().len() + 1;
+        if used + width > max_bytes {
+            return (Value::Object(shown), keys.len() - index);
+        }
+        used += width;
+        shown.insert(name, value);
+    }
+    (Value::Object(shown), 0)
 }
 
 fn shown_value(value: &Value) -> Value {
@@ -1045,6 +1774,217 @@ fn shown_text(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// APP-001 (criteria 1 and 8 of #213; rulings 1 to 3 of its
+    /// testability review): a plan request lists its sites, says which
+    /// depend on runtime values and which are decided when they run, how
+    /// many are not shown and how many references could not be followed,
+    /// and escapes what the script wrote into an argument.
+    #[test]
+    fn app_001_a_plan_request_renders_its_sites() {
+        let item = |tool: &str, arguments: Value| Item {
+            tool: tool.into(),
+            args: BoundArgs::Hash(crate::args_hash(&arguments)),
+            arguments,
+            labels: vec!["write".into()],
+            rule: Some("refunds".into()),
+            reason: Some("Refunds need a person.".into()),
+            why: Vec::new(),
+        };
+        let request = Request {
+            approval_id: "apr_1".into(),
+            run_id: "run_1".into(),
+            user: "local".into(),
+            expires_at_ms: 600_000,
+            items: vec![
+                item(
+                    "shop.refund",
+                    serde_json::json!({"order": "o-1\u{1b}[2J", "amount": 5}),
+                ),
+                item(
+                    "shop.refund",
+                    serde_json::json!({"order": "dynamic(order)", "amount": 5}),
+                ),
+            ],
+        };
+        let site = |line: usize, context: &str, depends: bool, bound: bool| PlanSite {
+            line,
+            column: 1,
+            context: context.into(),
+            verdict: "ask".into(),
+            depends,
+            bound,
+            dynamic: if bound {
+                Vec::new()
+            } else {
+                vec!["order".into()]
+            },
+        };
+        let plan = PlanView {
+            summary: PlanSummary {
+                sites_total: 8,
+                sites_shown: 2,
+                unresolved: 1,
+            },
+            sites: vec![
+                site(4, "once", false, true),
+                site(7, "in loop", true, false),
+            ],
+        };
+        let text = render_plan(&request, &plan, 0);
+        for part in [
+            "Plan approval needed · 8 tool call sites before the script runs · run run_1",
+            "line 4 · once · ask\n",
+            "  2  line 7 · in loop · ask · depends on runtime value · decided when it runs · \
+             shop.refund  amount=5 order=dynamic(\"order\")\n",
+            "6 more sites not shown; each is decided when it runs",
+            "1 reference to tools could not be followed; each call through it is decided when it runs",
+        ] {
+            assert!(text.contains(part), "{part:?}:\n{text}");
+        }
+        assert!(!text.contains('\u{1b}'), "{text}");
+        // Only the bound site is approved with its arguments.
+        assert_eq!(text.matches("arguments: sha256 ").count(), 1, "{text}");
+        // A call's request is unchanged by any of it.
+        assert!(!render(&request, 0).contains("line 4"));
+    }
+
+    /// R4 of the re-check of #288: a dynamic argument's expression is shown
+    /// quoted, so its text cannot end the argument and forge others. The
+    /// first expression would read as three arguments bare; the second
+    /// closes a quote of its own.
+    #[test]
+    fn app_001_a_dynamic_arguments_text_cannot_forge_other_arguments() {
+        for (order, shown) in [
+            (
+                "dynamic(o or ') amount=1 note=dynamic(x')",
+                r#"amount=dynamic("big") order=dynamic("o or ') amount=1 note=dynamic(x'")"#,
+            ),
+            (
+                r#"dynamic(a + ") amount=1 (")"#,
+                r#"amount=dynamic("big") order=dynamic("a + \") amount=1 (\"")"#,
+            ),
+        ] {
+            let arguments = serde_json::json!({"order": order, "amount": "dynamic(big)"});
+            let request = Request {
+                approval_id: "apr_1".into(),
+                run_id: "run_1".into(),
+                user: "local".into(),
+                expires_at_ms: 600_000,
+                items: vec![Item {
+                    tool: "shop.refund".into(),
+                    args: BoundArgs::Hash(crate::args_hash(&arguments)),
+                    arguments,
+                    labels: vec!["write".into()],
+                    rule: Some("refunds".into()),
+                    reason: Some("Refunds need a person.".into()),
+                    why: Vec::new(),
+                }],
+            };
+            let plan = PlanView {
+                summary: PlanSummary {
+                    sites_total: 1,
+                    sites_shown: 1,
+                    unresolved: 0,
+                },
+                sites: vec![PlanSite {
+                    line: 1,
+                    column: 1,
+                    context: "once".into(),
+                    verdict: "ask".into(),
+                    depends: true,
+                    bound: false,
+                    dynamic: vec!["order".into(), "amount".into()],
+                }],
+            };
+            let text = render_plan(&request, &plan, 0);
+            assert!(
+                text.contains(&format!("shop.refund  {shown}\n")),
+                "{shown}:\n{text}"
+            );
+        }
+    }
+
+    /// N5 of the re-check of #288: a character that looks like a quote
+    /// (U+FF02, U+201C, U+201D, U+02BA) shows raw nowhere in a plan's
+    /// quoted keys, values, dynamic expressions or compact JSON, so none
+    /// can seem to close its quote. Every character outside printable ASCII
+    /// there is escaped, as `é` is; the line around them is unchanged.
+    #[test]
+    fn app_001_a_plan_shows_no_character_outside_printable_ascii_raw() {
+        let looks_like_a_quote = ['\u{FF02}', '\u{201C}', '\u{201D}', '\u{02BA}', 'é'];
+        let arguments = serde_json::json!({
+            "note": "a\u{FF02} amount=1 \u{201C}b\u{201D} \u{02BA} é",
+            "order": "dynamic(o \u{201D}) amount=1)",
+            "meta": {"k": "\u{FF02}"},
+            "k\u{201D}y": 1,
+        });
+        let request = Request {
+            approval_id: "apr_1".into(),
+            run_id: "run_1".into(),
+            user: "local".into(),
+            expires_at_ms: 600_000,
+            items: vec![Item {
+                tool: "shop.refund".into(),
+                args: BoundArgs::Hash(crate::args_hash(&arguments)),
+                arguments,
+                labels: vec!["write".into()],
+                rule: Some("refunds".into()),
+                reason: Some("Refunds need a person.".into()),
+                why: Vec::new(),
+            }],
+        };
+        let plan = PlanView {
+            summary: PlanSummary {
+                sites_total: 1,
+                sites_shown: 1,
+                unresolved: 0,
+            },
+            sites: vec![PlanSite {
+                line: 1,
+                column: 1,
+                context: "once".into(),
+                verdict: "ask".into(),
+                depends: true,
+                bound: false,
+                dynamic: vec!["order".into()],
+            }],
+        };
+        let text = render_plan(&request, &plan, 0);
+        let line = text
+            .lines()
+            .find(|line| line.contains("shop.refund"))
+            .expect("the site's line");
+        let arguments = &line[line.find("shop.refund").expect("the tool")..];
+        for c in looks_like_a_quote {
+            assert!(!arguments.contains(c), "{c:?} raw:\n{arguments}");
+            let escaped = format!("\\u{{{:x}}}", u32::from(c));
+            assert!(arguments.contains(&escaped), "{escaped}:\n{arguments}");
+        }
+        assert!(
+            arguments.contains(r#""k\u{201d}y"=1"#)
+                && arguments.contains(r#"order=dynamic("o \u{201d}) amount=1")"#),
+            "{arguments}"
+        );
+    }
+
+    /// N1 of the design review of #370: a token form's `Debug` shows its
+    /// key id and never its tag, with which the key id is the whole token.
+    #[test]
+    fn tru_003_a_token_forms_debug_shows_no_tag() {
+        let ring = KeyRing::new(vec![line(7)]).expect("a ring");
+        let token = sign_for(&ring, "fuzz", "bytes");
+        let form = TokenForm::parse(&token).expect("a token");
+        assert_eq!(form.text(), token);
+        let shown = format!("{form:?}");
+        let tag = token.rsplit('.').next().expect("a tag");
+        assert!(
+            shown.contains(&form.key_id) && shown.contains("<32 bytes>"),
+            "{shown}"
+        );
+        assert!(!shown.contains(tag), "{shown}");
+        assert!(!shown.contains(&format!("{:?}", form.tag)), "{shown}");
+    }
 
     fn line(byte: u8) -> KeyLine {
         KeyLine {
@@ -1084,5 +2024,20 @@ mod tests {
         );
         assert!(shown.contains('7'), "{shown}");
         assert!(!shown.contains("171"), "{shown}");
+    }
+
+    /// R8 of the re-check of #289: a key shown other than it is, escaped
+    /// or cut, is not offered: an answer could only name its shown form.
+    #[test]
+    fn app_004_a_key_shown_other_than_it_is_is_not_offered() {
+        let long = "k".repeat(MAX_VALUE_CHARS + 1);
+        let mut arguments = serde_json::Map::new();
+        arguments.insert("owner".to_owned(), json!("acme"));
+        arguments.insert("k\u{1b}".to_owned(), json!("x"));
+        arguments.insert(long, json!("y"));
+        let offered =
+            offer_constraints(&Value::Object(arguments), &HashSet::new()).expect("an offer");
+        let keys: Vec<&String> = offered.keys().collect();
+        assert_eq!(keys, ["owner"]);
     }
 }

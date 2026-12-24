@@ -64,6 +64,7 @@ mod approvals;
 mod codes;
 mod doctor;
 mod escape;
+mod grants;
 mod init;
 mod logs;
 mod output;
@@ -261,6 +262,7 @@ fn cli() -> Command {
         .subcommand(runs::command())
         .subcommand(replay::command())
         .subcommand(approvals::command())
+        .subcommand(grants::command())
         .subcommand(tools::command())
         .subcommand(policy::command())
         .subcommand(
@@ -300,7 +302,19 @@ fn cli() -> Command {
         )
 }
 
+/// A backstop (EXE-003, #422): when `main` returns while something still
+/// holds a worker's directory, such as a task the runtime's background
+/// shutdown leaves running, the process's scratch homes are removed anyway.
+struct ReleaseScratch;
+
+impl Drop for ReleaseScratch {
+    fn drop(&mut self) {
+        callgate::release_scratch();
+    }
+}
+
 fn main() -> ExitCode {
+    let _scratch = ReleaseScratch;
     // A panic's message is redacted of the secrets loaded (#43).
     panic::install();
     // Help, `--version` and usage errors go through `output` too, so a
@@ -366,6 +380,7 @@ fn main() -> ExitCode {
         Some(("runs", args)) => runs::run(args, output),
         Some(("replay", args)) => replay::run(args, output),
         Some(("approvals", args)) => approvals::run(args, output),
+        Some(("grants", args)) => grants::run(args, output),
         Some(("tools", args)) => tools::run(args, output),
         Some(("policy", args)) => policy::run(args, output),
         Some(("init", args)) => init::run(
@@ -701,11 +716,14 @@ fn serve(
             // flight get their answers if they finish within rmcp's 2 s
             // drain (when the client leaves instead, rmcp gives them up to
             // 5 s). Then `service.stop` ends the servers, which are in
-            // process groups of their own, and flushes the journal.
+            // process groups of their own, and flushes the journal. The
+            // service is told first, so the calls it cancels are not taken
+            // for clients that went away (#350).
             None => {
                 front
                     .serve_stdio_until(async {
                         stop_signal().await;
+                        service.begin_stop();
                     })
                     .await
             }
@@ -714,6 +732,7 @@ fn serve(
                     outln!("listening {}", server.url());
                     let _ = io::stdout().flush();
                     stop_signal().await;
+                    service.begin_stop();
                     server.shutdown().await
                 }
                 Err(err) => Err(err),

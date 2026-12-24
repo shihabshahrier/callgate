@@ -24,8 +24,12 @@
 
 use std::path::Path;
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 
+use callgate_journal::{
+    ApprovalInvalid, DeliveryFailed, EntryKind, Journal, JournalConfig, SqliteStore, verify_chain,
+};
 use callgate_testkit::stdio::{Scenario, StdioMock};
 use callgate_testkit::{Client, Revision};
 use rmcp::RoleClient;
@@ -113,6 +117,7 @@ impl Setup {
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
             .env("HOME", dir)
+            .env("TMPDIR", dir)
             .env("XDG_CONFIG_HOME", dir.join(".config"))
             .env("XDG_DATA_HOME", dir.join(".local/share"))
             .env("CALLGATE_SECRET_CALLGATE_RESULT_KEY", RESULT_KEY)
@@ -978,6 +983,40 @@ async fn jrn_005_a_call_past_the_recorded_ones_is_a_divergence() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_005_a_divergence_after_served_calls_of_a_batch_is_reported_at_once() {
+    // N4 of the re-check of #291 at `7030a333`: a batch whose first call
+    // the record serves and whose second diverges. What was gathered
+    // before the divergence is delivered first, so the worker is not left
+    // waiting for its lower-`seq` result until its wall time (60 s here):
+    // the divergence is reported within seconds, at call 2.
+    let setup = Setup::new("code", true, "wall_ms = 60000", "");
+    let (run_id, output) = record(
+        &setup,
+        "import asyncio\nprint(await asyncio.gather(svc.fetch(q='one'), svc.fetch(q='two')))\n",
+    )
+    .await;
+    let call = |seq: u64, q: &str| {
+        json!({"seq": seq, "tool": "svc.fetch", "arguments": {"q": q},
+               "position": {"line": 2, "column": 1}})
+    };
+    let fake = worker(
+        setup.path(),
+        &[json!({"type": "calls", "calls": [call(1, "one"), call(2, "three")]})],
+        &output,
+    );
+    let begun = std::time::Instant::now();
+    let (code, document, said) =
+        replay_json(&setup, &[("CALLGATE_WORKER", fake.as_str())], &run_id);
+    let took = begun.elapsed();
+    assert_eq!(code, Some(1), "{said}");
+    assert_eq!(document["divergence"]["sequence"], 2, "{said}");
+    assert!(
+        took < std::time::Duration::from_secs(20),
+        "the divergence took {took:?}: {said}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn jrn_005_recorded_calls_in_another_order_are_a_divergence() {
     let setup = Setup::new("code", true, "", "");
     let (run_id, output) = record(
@@ -1287,4 +1326,123 @@ async fn jrn_005_a_prefix_of_two_runs_is_ambiguous_and_an_unknown_one_is_not_fou
     let (code, document, said) = replay_json(&setup, &[], "run_01ZZZZZZZZZZZZZZZZZZZZZZZZ");
     assert_eq!(code, Some(1), "{said}");
     assert_eq!(document["error"]["code"], "run_not_found", "{said}");
+}
+
+// --- #393: an entry stored after `run_finished` -----------------------------------------------
+
+/// `callgate <args> --json` in `setup`'s directory: its one document.
+fn shown(setup: &Setup, args: &[&str]) -> Value {
+    let run = callgate_with_env(setup.path(), setup.path(), &[], args);
+    assert_eq!(
+        run.code,
+        Some(0),
+        "{args:?}: {}\n{}",
+        run.stdout,
+        run.stderr
+    );
+    json_of(&run)
+}
+
+/// Run `run_id` as `runs list --json` lists it.
+fn listed(setup: &Setup, run_id: &str) -> Value {
+    let document = shown(setup, &["runs", "list", "--json"]);
+    document["runs"]
+        .as_array()
+        .and_then(|runs| runs.iter().find(|run| run["id"] == run_id))
+        .cloned()
+        .unwrap_or_else(|| panic!("{run_id} is not listed: {document}"))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_001_an_entry_stored_after_run_finished_leaves_the_run_as_it_ended() {
+    // Item 2 of the architect's review of #394. With two `serve` processes
+    // on one store, a record one of them writes for a run the other has
+    // since ended is built on the stored head (#393), so it is stored after
+    // the run's `run_finished`: an `approval_delivery_failed` whose check
+    // raced the end, or a late answer's `approval_invalid`. Every reader
+    // finds the run's end by its kind, never as the last entry:
+    // - `runs list` and `runs show` show the run as it ended, unchanged;
+    //   `runs show` lists the `approval_invalid` with the run's others;
+    // - the chain verifies;
+    // - `callgate replay` gives the same document as before the two
+    //   records, matched, and serves nothing from them: no server starts.
+    let setup = Setup::new("code", true, "", "");
+    let (run_id, output) = record(&setup, SCRIPT).await;
+    let list_before = listed(&setup, &run_id);
+    assert_eq!(list_before["status"], "ok", "{list_before}");
+    let show_before = shown(&setup, &["runs", "show", &run_id, "--json"]);
+    let (code, replay_before, text) = replay_json(&setup, &[], &run_id);
+    assert_eq!(code, Some(0), "{text}");
+
+    // Another process's journal on the same store, after the run ended: it
+    // holds no head of the run, so it reads the stored one. It is dated by
+    // the system clock, as `serve`'s is, so its records are dated after the
+    // run's end, as they are when they race it.
+    let store = SqliteStore::open(&setup.path().join("journal.db"))
+        .await
+        .expect("open the store");
+    let other = Journal::new(
+        Arc::new(store),
+        JournalConfig::default().clock(Arc::new(callgate::clock::SystemClock)),
+    );
+    other
+        .approval_delivery_failed(DeliveryFailed {
+            run_id: run_id.clone(),
+            approval_id: "apr_393".into(),
+            channel: "callback".into(),
+            error: "status 500".into(),
+            capped: false,
+        })
+        .await;
+    other
+        .approval_invalid(ApprovalInvalid {
+            run_id: run_id.clone(),
+            approval_id: "apr_393".into(),
+            reason: "wrong_binding".into(),
+        })
+        .await;
+    other.flush().await.expect("both records are stored");
+    other.close().await.expect("the store closes");
+
+    let entries: Vec<_> = journal_entries(setup.path())
+        .await
+        .into_iter()
+        .filter(|entry| entry.run_id == run_id)
+        .collect();
+    let last: Vec<EntryKind> = entries.iter().rev().take(3).map(|e| e.kind).collect();
+    assert_eq!(
+        last,
+        [
+            EntryKind::ApprovalInvalid,
+            EntryKind::ApprovalDeliveryFailed,
+            EntryKind::RunFinished
+        ],
+        "the two records follow the run's end"
+    );
+    verify_chain(&entries).expect("the chain verifies");
+
+    assert_eq!(listed(&setup, &run_id), list_before, "runs list");
+    let show_after = shown(&setup, &["runs", "show", &run_id, "--json"]);
+    for part in ["run", "calls", "output"] {
+        assert_eq!(show_after[part], show_before[part], "runs show: {part}");
+    }
+    let invalid = &show_after["approvals_invalid"];
+    assert_eq!(
+        invalid.as_array().map(Vec::len),
+        Some(1),
+        "runs show: {show_after}"
+    );
+    assert_eq!(invalid[0]["reason"], "wrong_binding", "{show_after}");
+
+    let requests = setup.svc_requests();
+    let (code, replay_after, text) = replay_json(&setup, &[], &run_id);
+    assert_eq!(code, Some(0), "{text}");
+    assert_eq!(replay_after, replay_before, "callgate replay");
+    assert_eq!(replay_after["matched"], json!(true), "{replay_after}");
+    assert_eq!(replay_after["output"], json!(output), "{replay_after}");
+    assert_eq!(
+        setup.svc_requests(),
+        requests,
+        "a server was started or called"
+    );
 }

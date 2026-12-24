@@ -21,7 +21,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use callgate_catalog::{
-    Detail, MAX_RESULTS, Normalized, Note, ObservedType, normalize_redacted, python_tool_stub_with,
+    Detail, MAX_RESULTS, Normalized, Note, ObservedType, normalize_redacted, python_tool_stub_named,
 };
 use callgate_journal::SecretValues;
 use callgate_mcp::{CallContext, Surface, error_result};
@@ -35,7 +35,8 @@ use serde_json::{Value, json};
 
 use crate::approvals::{Replay, Resume};
 use crate::calls::{
-    Calls, dispatch_error, not_allowed, not_listed, quarantined_tool, quotable, unknown_tool,
+    Calls, Retried, Shaper, dispatch_error, not_allowed, not_listed, quarantined_tool, quotable,
+    unknown_tool,
 };
 use crate::listing::Lookup;
 use crate::outputs::Scope;
@@ -151,11 +152,14 @@ impl CodeMode {
                 NEXT,
             ));
         };
-        match self.calls.lookup(server, tool).await {
+        match self.calls.lookup_shown(server, tool).await {
             // The stub is written from the redacted tool (CRD-003). It
             // states the calling mode of the tool's real name (EXP-004), and
-            // its header carries the lock's hash (CON-004).
-            Ok(Lookup::Offered(found, _)) => {
+            // its header carries the lock's hash (CON-004). The tool comes
+            // with its name in its server's one naming, from the listing the
+            // lookup used (#404, item 2 of the review of #416): one listing
+            // per request (CON-005), named once.
+            Ok((Lookup::Offered(found, _), shown)) => {
                 // TYP-004: a tool without an `outputSchema` shows the type
                 // its results gave, marked as observed.
                 let observed = self
@@ -163,13 +167,34 @@ impl CodeMode {
                     .observed(&found, &format!("{server}.{tool}"))
                     .await;
                 let note = with_observed(self.calls.note(server, tool), observed);
-                match self.calls.secrets().tools(vec![found]).pop() {
-                    Some(shown) => Ok(text_result(python_tool_stub_with(
+                let stub = shown.and_then(|(shown, function)| {
+                    python_tool_stub_named(
                         server,
                         &shown,
+                        &function,
                         note.as_ref(),
                         self.calls.lock_hash().as_deref(),
-                    ))),
+                    )
+                    .ok()
+                    .map(|stub| (shown, stub))
+                });
+                match stub {
+                    Some((shown, stub)) => {
+                        // A tool whose schema is too large to describe
+                        // (TYP-001, #349): its stub is `Any` and says to see
+                        // `get_tool`, so `get_tool` shows the schemas
+                        // themselves too, as listed and redacted. The stub's
+                        // own walk says so (F3 of the design review of #353).
+                        if stub.over_budget {
+                            return Ok(CallToolResult::success(vec![
+                                ContentBlock::text(stub.text),
+                                ContentBlock::text(schemas_shown(&shown)),
+                            ]));
+                        }
+                        Ok(text_result(stub.text))
+                    }
+                    // Redaction left it unusable, or its name was refused:
+                    // it is never named some other way.
                     None => Err(unknown_tool(
                         name,
                         &format!("Server `{server}` lists `{tool}`, but it cannot be shown."),
@@ -177,8 +202,10 @@ impl CodeMode {
                     )),
                 }
             }
-            Ok(Lookup::Quarantined(changed)) => Err(quarantined_tool(server, tool, &changed)),
-            Ok(Lookup::NotListed) => Err(unknown_tool(name, &not_listed(name, server, tool), NEXT)),
+            Ok((Lookup::Quarantined(changed), _)) => Err(quarantined_tool(server, tool, &changed)),
+            Ok((Lookup::NotListed, _)) => {
+                Err(unknown_tool(name, &not_listed(name, server, tool), NEXT))
+            }
             Err(error) => Err(dispatch_error(name, &error)),
         }
     }
@@ -223,16 +250,6 @@ impl CodeMode {
         // code-only tool before the gate. Only a tool the server lists gets
         // there, so a name made up under a code-only pattern stays
         // `unknown_tool`.
-        let output_schema = found
-            .output_schema
-            .as_ref()
-            .map(|schema| Value::Object((**schema).clone()));
-        let secrets = calls.secrets();
-        // DAT-002: past `result_kb`, the rest is kept for a later script of
-        // the session, as EXE-004 keeps a script's output.
-        let max = calls.size_limits().result_bytes();
-        let outputs = self.scripts.outputs();
-        let scope = Scope::of(from);
         // Code mode forwards no server's progress (decision on #19).
         calls
             .run(
@@ -243,15 +260,7 @@ impl CodeMode {
                 call_arguments,
                 from,
                 None,
-                |run_id, result| {
-                    // A kept result carries its run's taint, this call's
-                    // labels, and its conversation's floor, to a script that
-                    // reads it (GAT-004; #332).
-                    let taint = calls.output_why(run_id);
-                    let keep: Keep<'_> =
-                        Box::new(move |text| outputs.store(scope, run_id, text, &taint));
-                    normalized(name, &result, output_schema.as_ref(), secrets, max, keep)
-                },
+                self,
             )
             .await
     }
@@ -259,7 +268,7 @@ impl CodeMode {
     /// A script's run belongs to its request's conversation, which the
     /// client names, never the model (ruling 1 on #209).
     async fn execute_code(&self, code: &str, from: &CallContext) -> CallToolResult {
-        self.scripts.run(&self.calls, code, from).await
+        self.scripts.run(&self.calls, code, from, self).await
     }
 
     /// `server.tool`, split at the first dot, when the server is known.
@@ -293,17 +302,75 @@ impl Surface for CodeMode {
         from: &CallContext,
     ) -> Result<CallToolResponse, ErrorData> {
         // A call can wait for its client's answer to an approval (APP-005).
-        match self.calls.approver() {
+        let answer = match self.calls.approver() {
             Some(approver) => {
+                // The call's script, which a plan's `requestState` retry
+                // must be (criterion 8b of #397).
+                let script = match from.retry() {
+                    Some(_) => {
+                        let arguments = request.arguments.clone().unwrap_or_default();
+                        match MetaToolCall::parse(request.name.as_ref(), &arguments) {
+                            Ok(MetaToolCall::ExecuteCode { code }) => Some(code.to_owned()),
+                            _ => None,
+                        }
+                    }
+                    None => None,
+                };
                 let mode = self.clone();
+                let retried = from.retry().map(|_| request.clone());
                 approver
-                    .respond(from, Some(self), &*self.calls, move |from| async move {
-                        Ok(mode.answer(request, &from).await)
-                    })
+                    .respond(
+                        from,
+                        script.as_deref(),
+                        retried.as_ref(),
+                        Some(self),
+                        &*self.calls,
+                        move |from| async move { Ok(mode.answer(request, &from).await) },
+                    )
                     .await
             }
             None => Ok(self.answer(request, from).await.into()),
-        }
+        };
+        crate::approvals::terminal::write_held_if_asked(&self.calls).await;
+        answer
+    }
+}
+
+/// A direct call's result as code mode shows it (TYP-003): normalized,
+/// redacted, and past `result_kb` cut, the rest kept for a later script of
+/// the session, as EXE-004 keeps a script's output (DAT-002). A stored
+/// one-call run's result is shown so when code mode resumes it (#390).
+impl Shaper for CodeMode {
+    fn shape(
+        &self,
+        calls: &Calls,
+        run_id: &str,
+        name: &str,
+        _tool: &Tool,
+        result: CallToolResult,
+        from: &CallContext,
+    ) -> Shaped {
+        // Its `structuredContent` was vetted against the tool's output
+        // schema as it came back (`Calls::vetted`, #347), so the shape
+        // needs no schema of its own.
+        let outputs = self.scripts.outputs();
+        let scope = Scope::of(from);
+        // A kept result carries its run's taint, this call's labels, and
+        // its conversation's floor, to a script that reads it (GAT-004;
+        // #332).
+        let taint = calls.output_why(run_id);
+        let keep: Keep<'_> = Box::new(move |text| outputs.store(scope, run_id, text, &taint));
+        normalized(
+            name,
+            &result,
+            calls.secrets(),
+            calls.size_limits().result_bytes(),
+            keep,
+        )
+    }
+
+    fn offers_resume_run(&self) -> bool {
+        self.scripts.resumes()
     }
 }
 
@@ -311,19 +378,63 @@ impl Surface for CodeMode {
 /// replay's answer is redacted as every answer of code mode is.
 #[async_trait]
 impl Resume for CodeMode {
+    /// A one-call run's state opens only `call_tool` of its own call (N7 of
+    /// the architect's review of #396 at `7f02e192`), and a script's only
+    /// `execute_code` of its own script (N13 of the review at `34b9457c`).
+    async fn refused(
+        &self,
+        run_id: &str,
+        approval_id: &str,
+        retried: &CallToolRequestParams,
+    ) -> Option<CallToolResult> {
+        let arguments = retried.arguments.clone().unwrap_or_default();
+        let parsed = MetaToolCall::parse(retried.name.as_ref(), &arguments);
+        let called;
+        let retried = match &parsed {
+            Ok(MetaToolCall::CallTool { tool, arguments }) => {
+                called = Value::Object(arguments.cloned().unwrap_or_default());
+                Retried::Call(tool, &called)
+            }
+            Ok(MetaToolCall::ExecuteCode { code }) => Retried::Script(code),
+            _ => Retried::Other,
+        };
+        self.calls
+            .retry_refused(run_id, approval_id, retried, true)
+            .await
+    }
+
     async fn next_open(&self, run_id: &str, approval_id: &str) -> Option<String> {
         self.scripts
             .next_open(&self.calls, run_id, approval_id)
             .await
     }
 
+    async fn stores(&self, run_id: &str) -> Result<bool, CallToolResult> {
+        self.scripts.stores(run_id).await
+    }
+
     async fn claim(&self, run_id: &str, approval_id: &str) -> Option<Replay> {
+        // A run task from before the claim to the replay's end; none starts
+        // once `serve`'s stop has begun, and nothing is claimed then (#383,
+        // criterion 7).
+        let Some(task) = self.scripts.begin_task(run_id) else {
+            return Some(Box::new(|_from: CallContext| {
+                Box::pin(async {
+                    error_result(&crate::script::stopping(crate::script::Stopped::Resume))
+                })
+            }));
+        };
         let claimed = self.scripts.claim(&self.calls, run_id, approval_id).await?;
         let mode = self.clone();
         Some(Box::new(move |from: CallContext| {
             Box::pin(async move {
+                let _task = task;
                 let answer = match claimed {
-                    Ok(claimed) => mode.scripts.replay(&mode.calls, claimed, &from).await,
+                    Ok(claimed) => {
+                        mode.scripts
+                            .replay(&mode.calls, claimed, &from, &mode)
+                            .await
+                    }
                     Err(answer) => answer,
                 };
                 mode.calls.secrets().result(answer)
@@ -359,8 +470,11 @@ impl CodeMode {
                 "Runs here never wait for a person: no approval channel is configured.",
                 NEXT,
             )),
-            Ok(MetaToolCall::ResumeRun { run_id }) => {
-                Ok(self.scripts.resume(&self.calls, run_id, from).await)
+            Ok(MetaToolCall::ResumeRun {
+                run_id: Some(run_id),
+            }) => Ok(self.scripts.resume(&self.calls, run_id, from, self).await),
+            Ok(MetaToolCall::ResumeRun { run_id: None }) => {
+                Ok(self.scripts.list(&self.calls, from).await)
             }
         };
         // Whatever the answer (search results, stubs, a tool's result or an
@@ -381,6 +495,43 @@ fn with_observed(note: Option<Note>, observed: Option<ObservedType>) -> Option<N
     }
 }
 
+/// The schemas of `tool` as callgate shows it (redacted): what `get_tool`
+/// adds for a tool whose stub could not describe them (#349). Each is one
+/// line of [`ascii_json`], after a label of callgate's own; the tool's
+/// name, the server's text, is not repeated here.
+fn schemas_shown(tool: &rmcp::model::Tool) -> String {
+    let mut text = format!(
+        "Its schemas, as its server lists them:\n\ninputSchema:\n{}",
+        ascii_json(&*tool.input_schema)
+    );
+    if let Some(output) = &tool.output_schema {
+        text.push_str(&format!("\n\noutputSchema:\n{}", ascii_json(&**output)));
+    }
+    text
+}
+
+/// `value` as compact JSON in ASCII: every character outside U+0020 to
+/// U+007E is written as `\uXXXX`, a surrogate pair above U+FFFF (F2 of the
+/// design review of #353). It shows all of a server's text and loses none,
+/// with no control, invisible or bidi character left raw, and is at most
+/// six times the compact JSON that `tool_schema_kb` bounds. JSON allows
+/// such characters only inside strings, where the escape means the same.
+fn ascii_json(value: &impl serde::Serialize) -> String {
+    let compact = serde_json::to_string(value).unwrap_or_default();
+    let mut out = String::with_capacity(compact.len());
+    for c in compact.chars() {
+        if (' '..='~').contains(&c) {
+            out.push(c);
+        } else {
+            let mut units = [0u16; 2];
+            for unit in c.encode_utf16(&mut units) {
+                out.push_str(&format!("\\u{unit:04x}"));
+            }
+        }
+    }
+    out
+}
+
 /// A result with one text block.
 fn text_result(text: String) -> CallToolResult {
     CallToolResult::success(vec![ContentBlock::text(text)])
@@ -395,12 +546,13 @@ fn text_result(text: String) -> CallToolResult {
 fn normalized(
     name: &str,
     result: &CallToolResult,
-    output_schema: Option<&Value>,
     secrets: &LoadedSecrets,
     max: usize,
     keep: Keep<'_>,
 ) -> Shaped {
-    match normalize_redacted(result, output_schema, Some(secrets)) {
+    // Its `structuredContent` was vetted against the tool's output schema
+    // as it came back (`Calls::vetted`, #347).
+    match normalize_redacted(result, Some(secrets)) {
         // The value goes through the shared, number-aware redaction before
         // it becomes text, as a script's does (B1 of the architect's review
         // of #293); then the text pass, which finds a secret's digits as
@@ -462,7 +614,7 @@ pub enum MetaToolCall<'a> {
     /// `resume_run` (APP-006).
     ResumeRun {
         /// The run, as `execute_code`'s answer named it.
-        run_id: &'a str,
+        run_id: Option<&'a str>,
     },
 }
 
@@ -533,9 +685,8 @@ impl<'a> MetaToolCall<'a> {
             }
             RESUME_RUN => {
                 let args = Args::of(RESUME_RUN, arguments, &["run_id"])?;
-                let run_id = args
-                    .string("run_id")?
-                    .ok_or_else(|| args.missing("run_id"))?;
+                // With none, the conversation's runs are listed (#341).
+                let run_id = args.string("run_id")?;
                 Ok(Self::ResumeRun { run_id })
             }
             other => Err(unknown_tool(
@@ -640,16 +791,16 @@ pub(crate) fn resume_run_tool() -> Tool {
             the request is answered. If it is still waiting, you get `approval_pending` again and \
             nothing is sent; this tool never approves anything. Once it is answered, the script runs on, \
             and you get what `execute_code` gives for a finished script; calls it made before \
-            are not made again.",
+            are not made again. Without a `run_id`, it lists this conversation's runs that wait \
+            for approval or have a kept answer.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "run_id": {
                     "type": "string",
-                    "description": "The run, as `execute_code`'s answer named it."
+                    "description": "The run, as `execute_code`'s answer named it. Leave it out to list this conversation's runs."
                 }
             },
-            "required": ["run_id"],
             "additionalProperties": false
         }
     }))
@@ -827,6 +978,35 @@ pub(crate) fn meta_tools() -> Vec<Tool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// F2 of the design review of #353: `get_tool`'s schema block is
+    /// compact JSON in ASCII. Every character outside U+0020 to U+007E is
+    /// `\uXXXX`, a surrogate pair above U+FFFF, and the text parses back to
+    /// the value it shows, on one line.
+    #[test]
+    fn typ_001_ascii_json_escapes_everything_outside_printable_ascii() {
+        let text = "a\u{7f}b\u{85}c\u{200b}d\u{202e}e\u{e0041}f\"g\\h\ni\u{e9}";
+        let value = json!({"description": text, text: {"enum": [text]}});
+        let shown = ascii_json(&value);
+        assert!(
+            shown.chars().all(|c| (' '..='~').contains(&c)),
+            "a raw character: {shown:?}"
+        );
+        for escaped in [
+            "\\u007f",
+            "\\u0085",
+            "\\u200b",
+            "\\u202e",
+            "\\udb40\\udc41",
+            "\\u00e9",
+            "\\n",
+        ] {
+            assert!(shown.contains(escaped), "{escaped} is not in {shown}");
+        }
+        let back: Value = serde_json::from_str(&shown).expect("JSON");
+        assert_eq!(back, value);
+        assert!(!shown.contains('\n'));
+    }
 
     #[test]
     fn exp_002_the_meta_tools_are_valid_tools() {

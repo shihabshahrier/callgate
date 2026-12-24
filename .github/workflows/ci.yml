@@ -1,13 +1,18 @@
 # CI for pull requests and main. Rules: docs/engineering/testing.md (CI pipelines)
 # and docs/engineering/release.md (CI and supply-chain rules): actions pinned by
 # commit SHA, no permissions by default, no pull_request_target or workflow_run.
+# Which runs survive (#352): a newer push to a pull request cancels its older
+# run, and so does merging or closing it; main finishes the run in progress and
+# keeps only its newest waiting run; each dispatch runs on its own.
 name: ci
 
 on:
   # Draft pull requests do not run CI (the box runs the same checks locally);
   # CI runs when a PR is opened ready, marked ready, or pushed to while ready.
+  # `closed` (merged or closed) starts a run whose every job is skipped: it
+  # only joins the PR's concurrency group, which cancels the PR's older run.
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
+    types: [opened, synchronize, reopened, ready_for_review, closed]
   push:
     branches: [main]
   # Linux jobs run on the self-hosted runner on the dev box (label letx-devbox,
@@ -26,10 +31,13 @@ on:
 
 permissions: {}
 
-# A newer push to a pull request cancels its older run. Other events are keyed on
-# the commit, so every main commit gets its own run.
+# A pull request's runs share one group, which cancels the run in progress: a
+# newer push, or the PR being merged or closed, ends its older run. Pushes to
+# main share one group that cancels nothing in progress: a run that started
+# finishes, and a newer commit takes the place of an older one still waiting
+# (GitHub keeps one pending run per group). A dispatch is keyed on its commit.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.sha }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event_name == 'push' && github.ref || github.event.pull_request.number || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -38,7 +46,7 @@ env:
 
 jobs:
   fmt:
-    if: github.event_name != 'pull_request' || (!github.event.pull_request.draft && github.event.pull_request.user.login != 'dependabot[bot]' && !startsWith(github.head_ref, 'dependabot/') && github.event.pull_request.head.repo.full_name == github.repository)
+    if: github.event.action != 'closed' && (github.event_name != 'pull_request' || (!github.event.pull_request.draft && github.event.pull_request.user.login != 'dependabot[bot]' && !startsWith(github.head_ref, 'dependabot/') && github.event.pull_request.head.repo.full_name == github.repository))
     name: fmt
     runs-on: [self-hosted, letx-devbox]
     timeout-minutes: 10
@@ -53,7 +61,7 @@ jobs:
       - run: cargo fmt --all --check
 
   clippy:
-    if: github.event_name != 'pull_request' || (!github.event.pull_request.draft && github.event.pull_request.user.login != 'dependabot[bot]' && !startsWith(github.head_ref, 'dependabot/') && github.event.pull_request.head.repo.full_name == github.repository)
+    if: github.event.action != 'closed' && (github.event_name != 'pull_request' || (!github.event.pull_request.draft && github.event.pull_request.user.login != 'dependabot[bot]' && !startsWith(github.head_ref, 'dependabot/') && github.event.pull_request.head.repo.full_name == github.repository))
     name: clippy
     runs-on: [self-hosted, letx-devbox]
     timeout-minutes: 30
@@ -78,7 +86,7 @@ jobs:
   # TRU-003: every fuzz target builds, on the nightly that nightly.yml fuzzes
   # with (the fuzz crate is outside the workspace, so no other job builds it).
   fuzz-build:
-    if: github.event_name != 'pull_request' || (!github.event.pull_request.draft && github.event.pull_request.user.login != 'dependabot[bot]' && !startsWith(github.head_ref, 'dependabot/') && github.event.pull_request.head.repo.full_name == github.repository)
+    if: github.event.action != 'closed' && (github.event_name != 'pull_request' || (!github.event.pull_request.draft && github.event.pull_request.user.login != 'dependabot[bot]' && !startsWith(github.head_ref, 'dependabot/') && github.event.pull_request.head.repo.full_name == github.repository))
     name: fuzz build
     runs-on: [self-hosted, letx-devbox]
     timeout-minutes: 30
@@ -92,11 +100,16 @@ jobs:
         run: |
           rustup toolchain install nightly-2026-10-31 --profile minimal
           cargo +nightly-2026-10-31 install --locked cargo-fuzz@0.13.2
+      # `cargo fuzz build` resolves fuzz/Cargo.lock again when it no longer
+      # matches the manifests, so a stale lock would pass unseen: this fails
+      # on one first (TRU-003).
+      - name: Check that fuzz/Cargo.lock is current
+        run: cargo tree --locked --manifest-path fuzz/Cargo.toml --depth 0
       - name: Build every fuzz target
         run: cargo +nightly-2026-10-31 fuzz build
 
   test:
-    if: github.event_name != 'pull_request' || (!github.event.pull_request.draft && github.event.pull_request.user.login != 'dependabot[bot]' && !startsWith(github.head_ref, 'dependabot/') && github.event.pull_request.head.repo.full_name == github.repository)
+    if: github.event.action != 'closed' && (github.event_name != 'pull_request' || (!github.event.pull_request.draft && github.event.pull_request.user.login != 'dependabot[bot]' && !startsWith(github.head_ref, 'dependabot/') && github.event.pull_request.head.repo.full_name == github.repository))
     name: test (${{ matrix.os }})
     # macOS and Windows only on a manual dispatch with `platforms: all` while the repository is private.
     strategy:
@@ -117,7 +130,7 @@ jobs:
       - name: Persistent target directory (box runner)
         if: runner.environment == 'self-hosted'
         run: .github/scripts/ci-target.sh
-      - uses: taiki-e/install-action@5488ac5a951645ce95062214902ac4b6bc1a1037 # v2.87.32
+      - uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
         with:
           # nextest 0.9.150 needs install-action >= v2.87.33 (2026-10-28), inside
           # the 7-day cooldown until 2026-11-04; see testing.md, tool versions.
@@ -160,7 +173,7 @@ jobs:
         run: cargo nextest run -p callgate-secrets --run-ignored only -E 'test(real_keychain)'
 
   deny:
-    if: github.event_name != 'pull_request' || (!github.event.pull_request.draft && github.event.pull_request.user.login != 'dependabot[bot]' && !startsWith(github.head_ref, 'dependabot/') && github.event.pull_request.head.repo.full_name == github.repository)
+    if: github.event.action != 'closed' && (github.event_name != 'pull_request' || (!github.event.pull_request.draft && github.event.pull_request.user.login != 'dependabot[bot]' && !startsWith(github.head_ref, 'dependabot/') && github.event.pull_request.head.repo.full_name == github.repository))
     name: cargo-deny
     runs-on: [self-hosted, letx-devbox]
     timeout-minutes: 10
@@ -176,7 +189,7 @@ jobs:
       - name: Persistent target directory (box runner)
         if: runner.environment == 'self-hosted'
         run: .github/scripts/ci-target.sh
-      - uses: taiki-e/install-action@5488ac5a951645ce95062214902ac4b6bc1a1037 # v2.87.32
+      - uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
         with:
           tool: cargo-deny@0.20.2
           fallback: none
@@ -184,6 +197,8 @@ jobs:
       - run: cargo deny --locked check bans licenses sources
       # ADR-006: the worker depends only on its allowlist (decision on #112).
       - run: cargo xtask worker-deps
+      # ADR-019: only the schema worker links jsonschema (#347).
+      - run: cargo xtask schema-deps
 
   # #343: a new RUSTSEC advisory or a yanked crate is an upstream event. On a
   # pull request it fails this job only when the pull request changes a
@@ -191,7 +206,7 @@ jobs:
   # annotation, since the pull request neither caused it nor can fix it. On a
   # push to main (no base) every finding fails.
   advisories:
-    if: github.event_name != 'pull_request' || (!github.event.pull_request.draft && github.event.pull_request.user.login != 'dependabot[bot]' && !startsWith(github.head_ref, 'dependabot/') && github.event.pull_request.head.repo.full_name == github.repository)
+    if: github.event.action != 'closed' && (github.event_name != 'pull_request' || (!github.event.pull_request.draft && github.event.pull_request.user.login != 'dependabot[bot]' && !startsWith(github.head_ref, 'dependabot/') && github.event.pull_request.head.repo.full_name == github.repository))
     name: advisories
     runs-on: [self-hosted, letx-devbox]
     timeout-minutes: 10
@@ -209,7 +224,7 @@ jobs:
       - name: Persistent target directory (box runner)
         if: runner.environment == 'self-hosted'
         run: .github/scripts/ci-target.sh
-      - uses: taiki-e/install-action@5488ac5a951645ce95062214902ac4b6bc1a1037 # v2.87.32
+      - uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
         with:
           tool: cargo-deny@0.20.2
           fallback: none
@@ -219,11 +234,13 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
 
   bench:
-    if: github.event_name != 'pull_request' || (!github.event.pull_request.draft && github.event.pull_request.user.login != 'dependabot[bot]' && !startsWith(github.head_ref, 'dependabot/') && github.event.pull_request.head.repo.full_name == github.repository)
+    if: github.event.action != 'closed' && (github.event_name != 'pull_request' || (!github.event.pull_request.draft && github.event.pull_request.user.login != 'dependabot[bot]' && !startsWith(github.head_ref, 'dependabot/') && github.event.pull_request.head.repo.full_name == github.repository))
     name: bench
     runs-on: [self-hosted, letx-devbox]
-    # The real-run tests (#142) start a callgate for each attempt.
-    timeout-minutes: 30
+    # The real-run tests (#142) start a callgate for each attempt. The
+    # exp_008 dogfood test alone may take up to 1,760 s (#364), so the job's
+    # own limit is above it; fewer starts per attempt is #379.
+    timeout-minutes: 60
     permissions:
       contents: read
     # The benchmark harness (bench/, BEN-001) lands in its own pull request;
@@ -243,8 +260,8 @@ jobs:
       # without CALLGATE_BIN instead of skipping.
       - name: Build callgate for the real-run tests
         if: hashFiles('bench/uv.lock') != ''
-        run: cargo build --locked -p callgate-cli --bin callgate --bin callgate-worker
-      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
+        run: cargo build --locked -p callgate-cli -p callgate-schema --bin callgate --bin callgate-worker --bin callgate-schema-worker
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         if: hashFiles('bench/uv.lock') != ''
         with:
           version: "0.13.0"
@@ -266,7 +283,7 @@ jobs:
         run: cargo xtask protected-diff --cases 100000 --seed 309
 
   conformance:
-    if: github.event_name != 'pull_request' || (!github.event.pull_request.draft && github.event.pull_request.user.login != 'dependabot[bot]' && !startsWith(github.head_ref, 'dependabot/') && github.event.pull_request.head.repo.full_name == github.repository)
+    if: github.event.action != 'closed' && (github.event_name != 'pull_request' || (!github.event.pull_request.draft && github.event.pull_request.user.login != 'dependabot[bot]' && !startsWith(github.head_ref, 'dependabot/') && github.event.pull_request.head.repo.full_name == github.repository))
     name: conformance
     runs-on: [self-hosted, letx-devbox]
     # The harness conformance suite (BEN-005, #236): each self-test runs the
@@ -278,7 +295,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: "0.13.0"
           enable-cache: false
@@ -289,7 +306,7 @@ jobs:
         run: uvx ruff@0.14.0 check conformance
 
   zizmor:
-    if: github.event_name != 'pull_request' || (!github.event.pull_request.draft && github.event.pull_request.user.login != 'dependabot[bot]' && !startsWith(github.head_ref, 'dependabot/') && github.event.pull_request.head.repo.full_name == github.repository)
+    if: github.event.action != 'closed' && (github.event_name != 'pull_request' || (!github.event.pull_request.draft && github.event.pull_request.user.login != 'dependabot[bot]' && !startsWith(github.head_ref, 'dependabot/') && github.event.pull_request.head.repo.full_name == github.repository))
     name: zizmor
     runs-on: [self-hosted, letx-devbox]
     timeout-minutes: 10
@@ -309,7 +326,7 @@ jobs:
   dco:
     name: dco
     # Dependabot cannot sign off; its pull requests change only lockfiles and pins.
-    if: (github.event_name == 'pull_request' && github.event.pull_request.user.login != 'dependabot[bot]') && github.event_name != 'pull_request' || (!github.event.pull_request.draft && github.event.pull_request.user.login != 'dependabot[bot]' && !startsWith(github.head_ref, 'dependabot/') && github.event.pull_request.head.repo.full_name == github.repository)
+    if: github.event.action != 'closed' && ((github.event_name == 'pull_request' && github.event.pull_request.user.login != 'dependabot[bot]') && github.event_name != 'pull_request' || (!github.event.pull_request.draft && github.event.pull_request.user.login != 'dependabot[bot]' && !startsWith(github.head_ref, 'dependabot/') && github.event.pull_request.head.repo.full_name == github.repository))
     runs-on: [self-hosted, letx-devbox]
     timeout-minutes: 5
     permissions:
@@ -341,7 +358,7 @@ jobs:
   # Changelog fragments (changelog.d/README.md; workflow.md, "Definition of done").
   changelog:
     name: changelog
-    if: (github.event_name == 'pull_request' || github.event_name == 'push') && github.event_name != 'pull_request' || (!github.event.pull_request.draft && github.event.pull_request.user.login != 'dependabot[bot]' && !startsWith(github.head_ref, 'dependabot/') && github.event.pull_request.head.repo.full_name == github.repository)
+    if: github.event.action != 'closed' && ((github.event_name == 'pull_request' || github.event_name == 'push') && github.event_name != 'pull_request' || (!github.event.pull_request.draft && github.event.pull_request.user.login != 'dependabot[bot]' && !startsWith(github.head_ref, 'dependabot/') && github.event.pull_request.head.repo.full_name == github.repository))
     runs-on: [self-hosted, letx-devbox]
     timeout-minutes: 15
     permissions:

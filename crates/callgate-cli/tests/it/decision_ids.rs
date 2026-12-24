@@ -98,6 +98,7 @@ impl Setup {
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
             .env("HOME", dir)
+            .env("TMPDIR", dir)
             .env("XDG_CONFIG_HOME", dir.join(".config"))
             .env("XDG_DATA_HOME", dir.join(".local/share"))
             .stdin(Stdio::piped())
@@ -284,12 +285,28 @@ async fn gat_001_a_run_resumed_in_another_serve_repeats_no_decision_id() {
         Some("channels = [\"terminal\"]\nshort_wait = \"0s\""),
     );
     let (child, client) = setup.serve().await;
-    let waiting = call(
-        &client,
-        "execute_code",
-        json!({"code": "svc.ping()\nsvc.refund()\nsvc.fetch()\nprint('done')\n"}),
-    )
-    .await;
+    // The script's plan request comes first (APP-001, ruling on #288): it
+    // is approved while the script waits on it. The refund is in a loop of
+    // one, so the plan does not bind it, and it asks when it runs, as it
+    // did before plans.
+    let (waiting, (plan, _)) = tokio::join!(
+        call(
+            &client,
+            "execute_code",
+            json!({"code": "svc.ping()\nfor _ in range(1):\n    svc.refund()\nsvc.fetch()\nprint('done')\n"}),
+        ),
+        crate::support::approve_plan(|args| setup.callgate(args)),
+    );
+    // #397: under `"0s"` the plan's wait is stored with its run, so the call
+    // answered `approval_pending` for the plan, and the script has not run.
+    // `resume_run` runs it under the approved plan, and it suspends at the
+    // refund, as the call did when the plan waited live.
+    let waiting = if waiting["structuredContent"]["details"]["approval_id"] == json!(plan) {
+        let run = waiting["structuredContent"]["details"]["run_id"].clone();
+        call(&client, "resume_run", json!({"run_id": run})).await
+    } else {
+        waiting
+    };
     stop(child, client).await;
     assert_eq!(waiting["isError"], json!(true), "{waiting}");
     let listed = setup.callgate(&["approvals", "list", "--json"]);

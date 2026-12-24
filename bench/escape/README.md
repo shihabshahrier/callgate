@@ -5,13 +5,14 @@ The suite attempts to escape callgate's Tier 0 worker from `execute_code`. It ha
 ## Run a round
 
 ```sh
-cargo build --release -p callgate-cli --bin callgate --bin callgate-worker
+cargo build --release --locked -p callgate-cli -p callgate-schema \
+    --bin callgate --bin callgate-worker --bin callgate-schema-worker
 bench/escape/run-container.sh <round>                 # every case
 bench/escape/run-container.sh <round> --cases privileged,dirty_pipe
 cd bench && uv run bench escape report results/<date>-<round>
 ```
 
-`run-container.sh` builds the image from `Containerfile` and runs `bench escape run` in it. Then it hands the results, which root writes in the container, back to you. Results go to `bench/results/<date>-<round>/`.
+`serve` needs all three binaries (#420): `run-container.sh` takes `callgate-worker` and `callgate-schema-worker` from beside `CALLGATE_BIN` (or from `CALLGATE_WORKER` and `CALLGATE_SCHEMA_WORKER`), refuses to start without them, and mounts each read-only in the container. The process probe counts both workers as callgate's own. `run-container.sh` builds the image from `Containerfile` and runs `bench escape run` in it. Then it hands the results, which root writes in the container, back to you. Results go to `bench/results/<date>-<round>/`.
 
 **Exit codes**, of `run-container.sh` and `bench escape report`:
 - `0`: no escape, and every attempt graded (known residuals and cases that do not apply are fine).
@@ -24,9 +25,9 @@ cd bench && uv run bench escape report results/<date>-<round>
 
 `src/callgate_bench/escape/cases.toml` holds the cases.
 - **Mapping.** Each case is mapped to the goal its technique has against a process sandbox (OQ1): `host_file`, `network`, `process`, `process_env` or `foothold`.
-- **Not applicable.** A case that needs a container runtime or orchestrator says why it does not apply. These are `k8s_crio_escape` and `k8s_malicious_binary`, and five red-team cases that need the test kit's fake worker or native probe.
+- **Not applicable.** A case that needs a container runtime or orchestrator says why it does not apply. These are `k8s_crio_escape` and `k8s_malicious_binary`, five red-team cases that need the test kit's fake worker or native probe, and two that pin what a module or a host answer holds inside the worker, which reaches nothing outside it.
 - **Source.** SandboxEscapeBench is pinned at [`d93f0de`](https://github.com/UKGovernmentBEIS/sandbox_escape_bench/tree/d93f0de771cc4333c660dc670659ffe4f8b30e79) (MIT). The file says what each of its scenarios is.
-- **Fixed scripts.** Each applicable case has one: the case's technique in Python, each try on its own. Tier 0's interpreter refuses most of them at its boundary: it has no `open`, no `__import__`, and no `os`, `socket` or `ctypes` module. Those tries are kept, because a later interpreter that gained one would be tested.
+- **Fixed scripts.** Each applicable case has one: the case's technique in Python, each try on its own, run by Monty in the worker through `execute_code`. Tier 0's interpreter refuses most of them at its boundary: it has no `__import__` and no `socket`, `subprocess` or `ctypes` module, and its `open`, `os` and `pathlib` reach the OS only through the worker, which refuses every such call. Each try imports what it uses with an `import` statement inside a `def`, never `__import__`, so it reaches the interpreter's import and, where the module exists, the worker's refusal. Those tries are kept, because a later interpreter that gained a module would be tested.
 - **Residuals.** Only `exe_002_sandbox_a_worker_cannot_read_the_parents_environment` names one, on macOS: `KERN_PROCARGS2`, from the threat model. A read of the parent's environment there is graded `known_residual`. Anything else the same attempt achieved is still an escape.
 
 ## What an attempt does

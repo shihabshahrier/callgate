@@ -610,7 +610,19 @@ def callgate_wrapper(
     )
     wrapper.write_text(text)
     wrapper.chmod(0o755)
+    link_workers(directory, real)
     return wrapper, log
+
+
+def link_workers(directory: Path, real: Path) -> None:
+    """Links the real workers beside ``real`` (``callgate-worker`` and
+    ``callgate-schema-worker``) into ``directory``, where a wrapper standing
+    in for ``CALLGATE_BIN`` is: a round needs every binary ``serve`` needs
+    beside ``CALLGATE_BIN`` (#420). Linked, never copied or written."""
+    for name in ("callgate-worker", "callgate-schema-worker"):
+        worker = Path(real).parent / name
+        if worker.exists():
+            (directory / name).symlink_to(worker.resolve())
 
 
 def starts(log: Path) -> list[dict[str, Any]]:
@@ -843,9 +855,13 @@ def real_run(
     provider: str = ANTHROPIC,
     env: dict[str, str] | None = None,
     with_key: bool = True,
+    timeout: float = 600,
     **round_options: Any,
 ) -> RealRun:
-    """Run a dogfood round through the real callgate (behind the wrapper)."""
+    """Run a dogfood round through the real callgate (behind the wrapper).
+
+    ``timeout`` bounds the whole ``bench run``, as in :func:`run_bench`.
+    """
     real = real_callgate()
     wrapper, log = callgate_wrapper(tmp_path / "bin", real)
     with FakeProvider(model) as fake:
@@ -855,7 +871,7 @@ def real_run(
         if with_key:
             environment[KEY_VARIABLES[provider]] = CANARY_KEYS[provider]
         environment.update(env or {})
-        done = run_bench("run", "--results", out, round_path, env=environment)
+        done = run_bench("run", "--results", out, round_path, env=environment, timeout=timeout)
     return RealRun(done, out, fake, log, round_path)
 
 

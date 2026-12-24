@@ -25,6 +25,19 @@ use serde_json::{Map, Value};
 /// Deepest schema nesting turned into types; anything deeper is `Any`.
 pub const MAX_DEPTH: usize = 16;
 
+/// Most nodes the generator enters for one tool's stub, its input and
+/// output schemas together, whatever led to each (TYP-001, #349). The
+/// generator follows every `allOf` member and `$ref` again at each level,
+/// so a small schema can ask for `fan^depth` visits; past the budget it
+/// stops, and the tool's stub is the one a refused schema gets: no
+/// parameters, `Any`, and [`TOO_LARGE`] in its docstring.
+pub const MAX_STUB_VISITS: usize = 65_536;
+
+/// What the docstring of a tool over [`MAX_STUB_VISITS`] says: callgate's
+/// own words, no server text.
+const TOO_LARGE: &str =
+    "Its schema is too large to describe; see `get_tool` for the schema itself.";
+
 /// Longest description kept in a function's or class's docstring, in
 /// characters.
 const MAX_DOC_CHARS: usize = 500;
@@ -121,17 +134,223 @@ pub fn python_stub_with(
     notes: &[Option<Note>],
     lock: Option<&str>,
 ) -> String {
-    let mut module = Module::default();
-    for name in IMPORTS {
-        module.taken.insert((*name).to_owned());
+    module_stub(server, tools, notes, lock).0.text
+}
+
+/// A tool's parameters as its stub names them (#399): for each, its name in
+/// the stub and the tool's property it is, in the stub's order. A property
+/// that is not an identifier, or is a Python keyword, has a name of its own
+/// (interface.md, "names"); the others keep theirs. One to one. A stub
+/// with no parameters (none in the schema, or a schema refused or over
+/// [`MAX_STUB_VISITS`]) has none.
+pub type Parameters = Vec<(String, String)>;
+
+/// A server's module stub, and the table its walk named each tool's
+/// parameters by.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModuleStub {
+    /// The stub, as [`python_stub_with`] writes it.
+    pub text: String,
+    /// For each tool, in order, its function's name in the stub and its
+    /// [`Parameters`]: named by the walk that wrote the `def`, never paired
+    /// by position (item 1 of the review of `ca192107` on #401).
+    pub parameters: Vec<(String, Parameters)>,
+}
+
+/// [`python_stub_with`], and each tool's [`Parameters`] from the same walk,
+/// so the map back to property names is the stub's own (#399): what the
+/// host maps a script call's keywords with.
+pub fn python_module_stub(
+    server: &str,
+    tools: &[Tool],
+    notes: &[Option<Note>],
+    lock: Option<&str>,
+) -> ModuleStub {
+    let (stub, parameters) = module_stub(server, tools, notes, lock);
+    ModuleStub {
+        text: stub.text,
+        parameters,
     }
+}
+
+/// [`python_module_stub`], its `tools` named `names` (one each, in order),
+/// and `reserved` taken by nothing it writes (#404): the server's one
+/// naming, [`python_functions`] over the tools it lists that have a pin,
+/// the offered and the changed, so a changed tool's bare `def`, which the
+/// caller writes under its reserved name, never shadows an offered tool.
+///
+/// The names are written into the module as they are, so each is checked
+/// first: `names` has one name for each tool, and every name, in `names`
+/// then `reserved`, is an identifier (`identifier(name) == name`), and is
+/// neither an import nor a name before it. Otherwise nothing is written.
+pub fn python_module_stub_named(
+    server: &str,
+    tools: &[Tool],
+    names: &[String],
+    reserved: &[String],
+    notes: &[Option<Note>],
+    lock: Option<&str>,
+) -> Result<ModuleStub, NameError> {
+    let (stub, parameters) = module_stub_named(server, tools, names, reserved, notes, lock)?;
+    Ok(ModuleStub {
+        text: stub.text,
+        parameters,
+    })
+}
+
+/// [`python_tool_stub_checked`], the tool's function named `name`: its name
+/// in its server's one naming (#404), as `get_tool`, `search_tools` and
+/// `callgate tools show` show it. `name` is checked as
+/// [`python_module_stub_named`] checks its names.
+pub fn python_tool_stub_named(
+    server: &str,
+    tool: &Tool,
+    name: &str,
+    note: Option<&Note>,
+    lock: Option<&str>,
+) -> Result<ToolStub, NameError> {
+    module_stub_named(
+        server,
+        std::slice::from_ref(tool),
+        &[name.to_owned()],
+        &[],
+        &[note.cloned()],
+        lock,
+    )
+    .map(|(stub, _)| stub)
+}
+
+/// Why names given to [`python_module_stub_named`] were refused (#404):
+/// nothing was written. Its text names no name, since a name refused may
+/// hold anything a server listed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NameError {
+    /// `names` does not have one name for each tool.
+    Count {
+        /// How many tools there are.
+        tools: usize,
+        /// How many names were given.
+        names: usize,
+    },
+    /// The name at `index`, counted over `names` then `reserved`, is not an
+    /// identifier.
+    NotAnIdentifier {
+        /// Its place.
+        index: usize,
+    },
+    /// The name at `index` is an import's or one given before it.
+    Taken {
+        /// Its place.
+        index: usize,
+    },
+}
+
+impl std::fmt::Display for NameError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            NameError::Count { tools, names } => {
+                write!(f, "{names} function names were given for {tools} tools")
+            }
+            NameError::NotAnIdentifier { index } => {
+                write!(f, "function name {index} is not a Python identifier")
+            }
+            NameError::Taken { index } => {
+                write!(f, "function name {index} is taken already")
+            }
+        }
+    }
+}
+
+impl std::error::Error for NameError {}
+
+/// A module whose taken names are its imports' and `names`', each checked
+/// ([`python_module_stub_named`]).
+fn checked_module<'n>(names: impl Iterator<Item = &'n String>) -> Result<Module, NameError> {
+    let mut module = Module::with_imports();
+    for (index, name) in names.enumerate() {
+        if identifier(name) != *name {
+            return Err(NameError::NotAnIdentifier { index });
+        }
+        if !name_is_free(&mut module.taken, name) {
+            return Err(NameError::Taken { index });
+        }
+    }
+    Ok(module)
+}
+
+/// One tool's stub, and whether its schemas were over [`MAX_STUB_VISITS`],
+/// so that it is the stub a refused schema gets (#349). One walk decides
+/// both (F3 of the design review of #353).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolStub {
+    /// The stub, as [`python_tool_stub_with`] writes it.
+    pub text: String,
+    /// Whether the tool's schemas were over the budget.
+    pub over_budget: bool,
+}
+
+/// [`python_tool_stub_with`], with whether the tool went over the stub
+/// budget: what `get_tool` needs to show the schemas themselves.
+pub fn python_tool_stub_checked(
+    server: &str,
+    tool: &Tool,
+    note: Option<&Note>,
+    lock: Option<&str>,
+) -> ToolStub {
+    module_stub(server, std::slice::from_ref(tool), &[note.cloned()], lock).0
+}
+
+/// The module stub of [`python_stub_with`]; `over_budget` when any of its
+/// tools was over the budget. With it, each tool's [`Parameters`]. The
+/// tools are named among themselves.
+fn module_stub(
+    server: &str,
+    tools: &[Tool],
+    notes: &[Option<Note>],
+    lock: Option<&str>,
+) -> (ToolStub, Vec<(String, Parameters)>) {
+    let mut module = Module::with_imports();
     let names = claim_all(
         tools.iter().map(|tool| tool.name.as_ref()),
         &mut module.taken,
     );
+    write_module(module, server, tools, &names, notes, lock)
+}
+
+/// [`module_stub`], its tools named `names`, and `reserved` taken by
+/// nothing it writes: the server's one naming (#404), each name checked
+/// first ([`python_module_stub_named`]).
+fn module_stub_named(
+    server: &str,
+    tools: &[Tool],
+    names: &[String],
+    reserved: &[String],
+    notes: &[Option<Note>],
+    lock: Option<&str>,
+) -> Result<(ToolStub, Vec<(String, Parameters)>), NameError> {
+    if tools.len() != names.len() {
+        return Err(NameError::Count {
+            tools: tools.len(),
+            names: names.len(),
+        });
+    }
+    let module = checked_module(names.iter().chain(reserved))?;
+    Ok(write_module(module, server, tools, names, notes, lock))
+}
+
+/// The module of `tools`, named `names` (one each, already taken in
+/// `module`), written.
+fn write_module(
+    mut module: Module,
+    server: &str,
+    tools: &[Tool],
+    names: &[String],
+    notes: &[Option<Note>],
+    lock: Option<&str>,
+) -> (ToolStub, Vec<(String, Parameters)>) {
     let functions: Vec<Function> = tools
         .iter()
-        .zip(&names)
+        .zip(names)
         .enumerate()
         .map(|(i, (tool, name))| {
             let note = notes.get(i).and_then(Option::as_ref);
@@ -162,23 +381,56 @@ pub fn python_stub_with(
         out.push_str("\n\n");
         out.push_str(&class.render());
     }
+    let over_budget = functions.iter().any(|function| function.over_budget);
+    let mut parameters = Vec::with_capacity(functions.len());
     for function in functions {
         out.push_str("\n\n");
         out.push_str(&function.render());
+        parameters.push((function.name, function.names));
     }
-    out
+    (
+        ToolStub {
+            text: out,
+            over_budget,
+        },
+        parameters,
+    )
 }
 
 /// One tool as one line of Python (DIS-002's `signature` detail): its
 /// stub's signature, `...`, and a comment with `server.tool`, the first
 /// sentence of its description and its note's tag.
+#[cfg(test)]
 pub(crate) fn python_signature(server: &str, tool: &Tool, note: Option<&Note>) -> String {
-    let mut module = Module::default();
-    for name in IMPORTS {
-        module.taken.insert((*name).to_owned());
-    }
-    let name = claim_all(std::iter::once(tool.name.as_ref()), &mut module.taken).remove(0);
-    let function = module.function(server, tool, &name, note);
+    let mut taken: HashSet<String> = IMPORTS.iter().map(|name| (*name).to_owned()).collect();
+    let name = claim_all(std::iter::once(tool.name.as_ref()), &mut taken).remove(0);
+    let mut module = Module::with_imports();
+    module.taken.insert(name.clone());
+    signature_line(module, server, tool, &name, note)
+}
+
+/// [`python_signature`], the function named `name`: its name in its
+/// server's one naming (#404), checked as [`python_module_stub_named`]
+/// checks its names.
+pub(crate) fn python_signature_named(
+    server: &str,
+    tool: &Tool,
+    name: &str,
+    note: Option<&Note>,
+) -> Result<String, NameError> {
+    let module = checked_module(std::iter::once(&name.to_owned()))?;
+    Ok(signature_line(module, server, tool, name, note))
+}
+
+/// The signature line of `tool`, named `name` (taken in `module`).
+fn signature_line(
+    mut module: Module,
+    server: &str,
+    tool: &Tool,
+    name: &str,
+    note: Option<&Note>,
+) -> String {
+    let function = module.function(server, tool, name, note);
     let mut line = format!(
         "{}: ...  # {}.{}",
         function.head(),
@@ -212,8 +464,24 @@ pub(crate) fn python_signature(server: &str, tool: &Tool, note: Option<&Note>) -
 /// script calls each tool by, as `<server's identifier>.<name>` (the
 /// executor maps them back to the tools, runtime.md).
 pub fn python_functions(tools: &[Tool]) -> Vec<String> {
-    let mut taken: HashSet<String> = IMPORTS.iter().map(|name| (*name).to_owned()).collect();
-    claim_all(tools.iter().map(|tool| tool.name.as_ref()), &mut taken)
+    function_names(tools.iter().map(|tool| tool.name.as_ref()))
+}
+
+/// [`python_functions`] of tools named `names`.
+pub(crate) fn function_names<'n>(names: impl Iterator<Item = &'n str>) -> Vec<String> {
+    claim_all(names, &mut taken_by_imports())
+}
+
+/// The names a module's imports take.
+pub(crate) fn taken_by_imports() -> HashSet<String> {
+    IMPORTS.iter().map(|name| (*name).to_owned()).collect()
+}
+
+/// Whether `name`, given for a function, is an identifier
+/// (`identifier(name) == name`) not in `taken`; it is taken when it is
+/// (#404, item 5 of the review of #416).
+pub(crate) fn name_is_free(taken: &mut HashSet<String>, name: &str) -> bool {
+    identifier(name) == name && taken.insert(name.to_owned())
 }
 
 /// The stub of one tool, for `get_tool`: the module of `server` with only
@@ -319,8 +587,14 @@ impl Ty {
 struct Function {
     name: String,
     params: Vec<String>,
+    /// Each parameter's name in the stub and the property it is, in the
+    /// stub's order (#399): [`Parameters`].
+    names: Parameters,
     returns: String,
     doc: String,
+    /// Its schemas were over [`MAX_STUB_VISITS`], so it is the stub a
+    /// refused schema gets (#349).
+    over_budget: bool,
 }
 
 impl Function {
@@ -430,6 +704,12 @@ struct Module {
     classes: Vec<Class>,
     /// Module-level names in use: imports, functions and classes.
     taken: HashSet<String>,
+    /// The names the tool being written has claimed in `taken`, in order:
+    /// what a walk stopped at the budget gives back (#349, F1 of the
+    /// design review of #353). Never a copy of `taken`.
+    claimed: Vec<String>,
+    /// Nodes entered for the tool being written (#349).
+    visits: usize,
 }
 
 /// Where a schema's local `$ref`s point: its root's `$defs` (or
@@ -463,8 +743,62 @@ impl<'a> Root<'a> {
 }
 
 impl Module {
-    /// The stub of one tool, named `name`, with `note` in its docstring.
+    /// An empty module, the names its imports bind taken.
+    fn with_imports() -> Module {
+        let mut module = Module::default();
+        for name in IMPORTS {
+            module.taken.insert((*name).to_owned());
+        }
+        module
+    }
+
+    /// Counts a node the generator enters: whether the tool's walk is still
+    /// within [`MAX_STUB_VISITS`].
+    fn enter(&mut self) -> bool {
+        self.visits = self.visits.saturating_add(1);
+        self.visits <= MAX_STUB_VISITS
+    }
+
+    /// The stub of one tool, named `name`, with `note` in its docstring:
+    /// written within [`MAX_STUB_VISITS`], or, past it, the stub a refused
+    /// schema gets, with nothing the stopped walk made kept (#349).
+    ///
+    /// The stopped walk's classes are dropped, and only the names it
+    /// claimed are given back: the cost is the walk's, not the module's.
     fn function(&mut self, server: &str, tool: &Tool, name: &str, note: Option<&Note>) -> Function {
+        let classes = self.classes.len();
+        self.claimed.clear();
+        self.visits = 0;
+        let function = self.walked(server, tool, name, note);
+        if self.visits <= MAX_STUB_VISITS {
+            return function;
+        }
+        self.classes.truncate(classes);
+        for claimed in self.claimed.drain(..) {
+            self.taken.remove(&claimed);
+        }
+        Function {
+            name: name.to_owned(),
+            params: Vec::new(),
+            names: Vec::new(),
+            returns: Ty::Any.render(),
+            doc: tool_doc(server, tool, name, note, Some(TOO_LARGE)),
+            over_budget: true,
+        }
+    }
+
+    /// Takes `name` at module level, if it is free: whether it was.
+    fn claim(&mut self, name: &str) -> bool {
+        if self.taken.insert(name.to_owned()) {
+            self.claimed.push(name.to_owned());
+            true
+        } else {
+            false
+        }
+    }
+
+    /// The stub of one tool, its schemas walked ([`function`](Self::function)).
+    fn walked(&mut self, server: &str, tool: &Tool, name: &str, note: Option<&Note>) -> Function {
         let input = Value::Object((*tool.input_schema).clone());
         // A schema over the bound is refused (R5 of the review of #338): no
         // parameter is read from it, and the docstring says why.
@@ -568,24 +902,7 @@ impl Module {
             }
         }
 
-        let mut doc = tool
-            .description
-            .as_deref()
-            .map(|text| cut(&clean(first_paragraph(text)), MAX_DOC_CHARS))
-            .filter(|text| !text.is_empty())
-            .unwrap_or_else(|| "No description.".to_owned());
-        doc.push_str(&format!(
-            "\n\nCalls `{}.{}`.",
-            clean(server),
-            clean(&tool.name)
-        ));
-        if name != tool.name.as_ref() {
-            doc.push_str(&format!(" Tool `{}` is `{name}` here.", clean(&tool.name)));
-        }
-        if let Some(note) = note.filter(|note| !note.sentence.is_empty()) {
-            doc.push_str("\n\n");
-            doc.push_str(&clean(&note.sentence));
-        }
+        let mut doc = tool_doc(server, tool, name, note, None);
         if let Some(sentence) = observed_sentence {
             doc.push_str("\n\n");
             doc.push_str(&sentence);
@@ -612,15 +929,17 @@ impl Module {
         Function {
             name: name.to_owned(),
             params,
+            names: identifiers.into_iter().zip(order).collect(),
             returns: returns.render(),
             doc,
+            over_budget: false,
         }
     }
 
     /// The type of `schema`, at `depth`. `hint` names a class made for it
     /// when the schema has no `title`.
     fn ty(&mut self, schema: &Value, root: &mut Root<'_>, hint: &str, depth: usize) -> Ty {
-        if depth > MAX_DEPTH {
+        if !self.enter() || depth > MAX_DEPTH {
             return Ty::Any;
         }
         let Some(object) = schema.as_object() else {
@@ -659,17 +978,36 @@ impl Module {
             return self.ty(&Value::Object(base), root, hint, depth);
         }
         if let Some(Value::Array(types)) = object.get("type") {
-            let parts: Vec<Ty> = types
-                .iter()
-                .map(|kind| {
-                    let mut single = object.clone();
-                    single.insert("type".into(), kind.clone());
-                    self.ty(&Value::Object(single), root, hint, depth)
-                })
-                .collect();
+            // Each listed kind is a node of its own, read from this schema
+            // as it is: never a copy of the schema per kind, which made a
+            // long list cost its length squared (#349). Past the budget the
+            // walk stops.
+            let mut parts = Vec::with_capacity(types.len());
+            for kind in types {
+                if !self.enter() {
+                    parts.push(Ty::Any);
+                    break;
+                }
+                parts.push(self.kinded(schema, object, Some(kind.as_str()), root, hint, depth));
+            }
             return Ty::union(parts);
         }
         let kind = object.get("type").map(|kind| kind.as_str());
+        self.kinded(schema, object, kind, root, hint, depth)
+    }
+
+    /// The type of `schema` (`object`) read as having `kind` (`None`: no
+    /// `type`; `Some(None)`: a `type` that is not a string), its `$ref`,
+    /// `const`, `enum` and `type` list already read ([`ty`](Self::ty)).
+    fn kinded(
+        &mut self,
+        schema: &Value,
+        object: &Map<String, Value>,
+        kind: Option<Option<&str>>,
+        root: &mut Root<'_>,
+        hint: &str,
+        depth: usize,
+    ) -> Ty {
         let has_properties = object
             .get("properties")
             .and_then(Value::as_object)
@@ -788,7 +1126,7 @@ impl Module {
         required: &mut Vec<String>,
         depth: usize,
     ) {
-        if depth > MAX_DEPTH {
+        if !self.enter() || depth > MAX_DEPTH {
             return;
         }
         let Some(object) = schema.as_object() else {
@@ -897,7 +1235,7 @@ impl Module {
                 Some(_) => continue,
                 None if self.taken.contains(&candidate) => continue,
                 None => {
-                    self.taken.insert(candidate.clone());
+                    self.claim(&candidate);
                     return candidate;
                 }
             }
@@ -954,12 +1292,59 @@ impl Module {
             } else {
                 format!("{base}_{n}")
             };
-            if self.taken.insert(candidate.clone()) {
+            if self.claim(&candidate) {
                 return candidate;
             }
         }
         unreachable!("some suffix is free")
     }
+}
+
+/// The start of a tool's docstring: its description, what it calls, its
+/// name here when it differs, its note's sentence, and `extra`, a sentence
+/// of callgate's own.
+fn tool_doc(
+    server: &str,
+    tool: &Tool,
+    name: &str,
+    note: Option<&Note>,
+    extra: Option<&str>,
+) -> String {
+    let mut doc = tool
+        .description
+        .as_deref()
+        .map(|text| cut(&clean(first_paragraph(text)), MAX_DOC_CHARS))
+        .filter(|text| !text.is_empty())
+        .unwrap_or_else(|| "No description.".to_owned());
+    doc.push_str(&format!(
+        "\n\nCalls `{}.{}`.",
+        clean(server),
+        clean(&tool.name)
+    ));
+    if name != tool.name.as_ref() {
+        doc.push_str(&format!(" Tool `{}` is `{name}` here.", clean(&tool.name)));
+    }
+    if let Some(note) = note.filter(|note| !note.sentence.is_empty()) {
+        doc.push_str("\n\n");
+        doc.push_str(&clean(&note.sentence));
+    }
+    if let Some(extra) = extra {
+        doc.push_str("\n\n");
+        doc.push_str(extra);
+    }
+    doc
+}
+
+/// How many nodes the stub generator enters for `tool`'s stub, its input
+/// and output schemas together ([`MAX_STUB_VISITS`]; #349). A count past
+/// the budget means the stub is the one a refused schema gets. For tests
+/// and diagnostics: the walk stops soon after the budget, so this costs at
+/// most about the budget.
+pub fn stub_visits(tool: &Tool) -> usize {
+    let mut module = Module::with_imports();
+    let name = claim_all(std::iter::once(tool.name.as_ref()), &mut module.taken).remove(0);
+    module.function("svc", tool, &name, None);
+    module.visits
 }
 
 /// The class docstring of an object schema: its description, else nothing.
@@ -1090,7 +1475,12 @@ fn is_identifier(name: &str) -> bool {
 
 /// Identifiers for `names`, unique among themselves and `taken` (which they
 /// join). Names that are already identifiers keep them; the others are
-/// mapped, and a collision gets `_2`, `_3`, …
+/// mapped, and a collision gets `_2`, `_3`, … Each is an identifier of at
+/// most [`MAX_IDENTIFIER_CHARS`] (`identifier(name) == name`): a suffix
+/// cuts the end of a long base. The probe is linear (item 4 of the review
+/// of #416): the next suffix to try is kept for each base, so names a
+/// server lists that all map to one identifier cost one probe each, plus
+/// one for each name taken under that base, not one for each name before.
 fn claim_all<'n>(names: impl Iterator<Item = &'n str>, taken: &mut HashSet<String>) -> Vec<String> {
     let names: Vec<&str> = names.collect();
     let mut out: Vec<Option<String>> = vec![None; names.len()];
@@ -1099,26 +1489,39 @@ fn claim_all<'n>(names: impl Iterator<Item = &'n str>, taken: &mut HashSet<Strin
             out[index] = Some((*name).to_owned());
         }
     }
+    // Under each base, every suffix below its next one is taken: `taken`
+    // only grows, so the first free suffix from there is the first free
+    // one from `_2`.
+    let mut next: HashMap<String, usize> = HashMap::new();
     for (index, name) in names.iter().enumerate() {
         if out[index].is_some() {
             continue;
         }
         let base = identifier(name);
-        let mut n = 1;
+        let n = next.entry(base.clone()).or_insert(1);
         let claimed = loop {
-            let candidate = if n == 1 {
-                base.clone()
-            } else {
-                format!("{base}_{n}")
-            };
+            let candidate = suffixed(&base, *n);
+            *n += 1;
             if taken.insert(candidate.clone()) {
                 break candidate;
             }
-            n += 1;
         };
         out[index] = Some(claimed);
     }
     out.into_iter().flatten().collect()
+}
+
+/// `base`, an identifier, with suffix `_n` (none for 1), its end cut so it
+/// stays within [`MAX_IDENTIFIER_CHARS`]. It ends with a digit, so it is
+/// never a keyword, and it starts as `base` does.
+fn suffixed(base: &str, n: usize) -> String {
+    if n == 1 {
+        return base.to_owned();
+    }
+    let suffix = format!("_{n}");
+    let keep = MAX_IDENTIFIER_CHARS.saturating_sub(suffix.len()).max(1);
+    // `base` is ASCII, so any byte is a character boundary.
+    format!("{}{suffix}", &base[..base.len().min(keep)])
 }
 
 /// A class name from `text`: its ASCII letters and digits, each word

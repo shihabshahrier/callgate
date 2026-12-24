@@ -99,6 +99,10 @@ pub fn run_with_env(
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("NO_COLOR", "1")
         .env("HOME", home)
+        // The scratch root of the workers it starts: the test's own
+        // directory, so a run the test kills leaves nothing outside it
+        // (EXE-003, #422). Every test's own spawn sets it the same way.
+        .env("TMPDIR", home)
         .env("USERPROFILE", home)
         .env("XDG_CONFIG_HOME", home.join(".config"))
         .env("XDG_DATA_HOME", home.join(".local/share"));
@@ -313,4 +317,40 @@ pub async fn journal_entries(dir: &Path) -> Vec<callgate_journal::Entry> {
         entries.extend(store.entries(&id).await.expect("a run's entries"));
     }
     entries
+}
+
+/// APP-001 (ruling on #288): approves the plan request a script raises
+/// before it runs, through `callgate approvals`, once it is pending, and
+/// gives its id and its run's id. `callgate` runs a `callgate` command in
+/// the test's project, with its keys. Waits up to 30 s.
+pub async fn approve_plan(callgate: impl Fn(&[&str]) -> Run) -> (String, String) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let listed = callgate(&["approvals", "list", "--json"]);
+        assert_eq!(listed.code, Some(0), "approvals list: {}", listed.stderr);
+        let pending: serde_json::Value =
+            serde_json::from_str(&listed.stdout).expect("approvals list --json");
+        let plan = pending
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|request| request["kind"] == "plan");
+        if let Some(plan) = plan {
+            let id = plan["id"].as_str().expect("id").to_owned();
+            let run_id = plan["run_id"].as_str().expect("run_id").to_owned();
+            let approved = callgate(&["approvals", "approve", &id]);
+            assert_eq!(
+                approved.code,
+                Some(0),
+                "approve the plan: {}",
+                approved.stderr
+            );
+            return (id, run_id);
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no plan request: {pending}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }

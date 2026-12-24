@@ -48,12 +48,14 @@ command = "cargo build --quiet --locked -p callgate-testkit --bin mock-mcp-serve
 filter = "rdeps(callgate-testkit)"
 setup = "mock-server"
 
-# Builds `callgate-worker` before the tests of any crate that starts workers
-# (EXE-002), for the same reasons: no test runs cargo, none starts a stale
-# worker (`worker_path` in crates/callgate-exec/tests/it/support.rs). The
-# binary is `callgate-cli`'s, beside `callgate` (#112).
+# Builds `callgate-worker` and `callgate-schema-worker` before the tests of any
+# crate that starts workers (EXE-002, #347), for the same reasons: no test runs
+# cargo, none starts a stale worker (`worker_path` and `schema_worker_path` in
+# crates/callgate-exec/tests/it/support.rs). The script worker is
+# `callgate-cli`'s, beside `callgate` (#112); the schema worker is
+# `callgate-schema`'s, the only crate that links `jsonschema`.
 [scripts.setup.worker]
-command = "cargo build --quiet --locked -p callgate-cli --bin callgate-worker"
+command = "cargo build --quiet --locked -p callgate-cli -p callgate-schema --bin callgate-worker --bin callgate-schema-worker"
 
 [[profile.default.scripts]]
 filter = "rdeps(callgate-exec)"
