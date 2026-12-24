@@ -6,9 +6,10 @@ the test runs, which makes the task's reference calls in order. The scripts
 run through a real ``callgate serve`` from ``CALLGATE_BIN`` against the
 dogfood fixture servers as they are served, every call allowed, so each is
 checked against the servers' real schemas, not a copy. None may be a
-``type_error``, and the journal must show that every one was checked: a
-script the check skipped (no ``callgate-typecheck`` beside the binary, a
-crash, a timeout) would otherwise pass without being read.
+``type_error``, each must run without an error, and the journal must show
+that every one was checked: a script the check skipped (no
+``callgate-typecheck`` beside the binary, a crash, a timeout) would
+otherwise pass without being read.
 
 The model-written scripts of the next paid routing round join the corpus in
 #471. The Phase 1 end-to-end scripts are checked in the Rust suite
@@ -113,6 +114,16 @@ def test_exe_005_every_dogfood_task_script_passes_the_type_check(tmp_path: Path)
             text = "".join(block.get("text", "") for block in answer.get("content", []))
             refused.append(f"{task_id}:\n{script}=> {text}")
     assert not refused, "false refusals:\n\n" + "\n\n".join(refused)
+
+    # Each script ran to its end without an error (`isError` false): one
+    # that failed for any other reason is no `type_error` either (the delta
+    # read of #251).
+    failed = []
+    for (task_id, script), answer in zip(scripts, answers, strict=True):
+        if answer.get("isError"):
+            text = "".join(block.get("text", "") for block in answer.get("content", []))
+            failed.append(f"{task_id}:\n{script}=> {text}")
+    assert not failed, "scripts that failed:\n\n" + "\n\n".join(failed)
 
     # Every script was read by the checker: a run left unchecked has a
     # `type_check` record with its cause (`runs show --json`).
