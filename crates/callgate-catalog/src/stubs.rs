@@ -47,7 +47,9 @@ const KWARGS: &str = "kwargs";
 /// merged `properties` (A3 of the architect's review of #251): a tool
 /// whose input schema has one at its top level takes `**kwargs: Any`,
 /// since the check cannot tell which names the server takes. When in
-/// doubt, open.
+/// doubt, open. `dependencies` is draft-07's spelling of both
+/// `dependentSchemas` and `dependentRequired` (A-6 of the delta read of
+/// #251); `dependentRequired` alone admits no name.
 const ADMITS_MORE: &[&str] = &[
     "anyOf",
     "oneOf",
@@ -57,16 +59,19 @@ const ADMITS_MORE: &[&str] = &[
     "then",
     "else",
     "dependentSchemas",
+    "dependencies",
     "unevaluatedProperties",
 ];
 
 /// What an input schema's merged top level says of the names it does not
 /// declare (A3 of the architect's review of #251): read with its declared
 /// parameters, from its own keys and those of a local `$ref` and each
-/// `allOf` member.
+/// `allOf` member. A part the merge cannot read, a `$ref` it does not
+/// follow or a member past [`MAX_DEPTH`], admits more (A-6 of the delta
+/// read of #251).
 #[derive(Default)]
 struct Undeclared {
-    /// One of [`ADMITS_MORE`] is there.
+    /// One of [`ADMITS_MORE`] is there, or a part was not read.
     admits_more: bool,
     /// Each `additionalProperties` found, the schema's own first.
     additional: Vec<Value>,
@@ -1301,6 +1306,9 @@ impl Module {
         depth: usize,
     ) {
         if !self.enter() || depth > MAX_DEPTH {
+            // Not read: it may declare names the stub cannot see (A-6 of
+            // the delta read of #251).
+            undeclared.admits_more = true;
             return;
         }
         let Some(object) = schema.as_object() else {
@@ -1315,13 +1323,19 @@ impl Module {
         if let Some(additional) = object.get("additionalProperties") {
             undeclared.additional.push(additional.clone());
         }
-        if let Some(key) = object
-            .get("$ref")
-            .and_then(Value::as_str)
-            .and_then(local_def)
-            && let Some(def) = root.defs.and_then(|defs| defs.get(&key)).cloned()
-        {
-            self.collect_parts(&def, root, properties, required, undeclared, depth + 1);
+        if let Some(reference) = object.get("$ref") {
+            let def = reference
+                .as_str()
+                .and_then(local_def)
+                .and_then(|key| root.defs.and_then(|defs| defs.get(&key)).cloned());
+            match def {
+                Some(def) => {
+                    self.collect_parts(&def, root, properties, required, undeclared, depth + 1);
+                }
+                // A remote `$ref`, one to no definition, or to one that is
+                // not there: what it declares is not known (A-6).
+                None => undeclared.admits_more = true,
+            }
         }
         if let Some(members) = object.get("allOf").and_then(Value::as_array) {
             for member in members {
