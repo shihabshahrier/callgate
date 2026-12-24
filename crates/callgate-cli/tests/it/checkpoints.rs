@@ -1504,9 +1504,7 @@ async fn jrn_001_past_b_with_the_task_stopped_one_commit_checkpoints_under_the_t
         // after the task is late starts the job. A WAL that stays past B
         // for the hang bound fails here.
         let deadline = Instant::now() + WITHIN;
-        while wal_first_salt(&setup.wal()) == Some(first)
-            && wal_in_use(&setup.wal()) > WAL_BOUND
-        {
+        while wal_first_salt(&setup.wal()) == Some(first) && wal_in_use(&setup.wal()) > WAL_BOUND {
             assert!(
                 Instant::now() < deadline,
                 "the WAL stayed past B for {WITHIN:?} after a commit and did not restart"
