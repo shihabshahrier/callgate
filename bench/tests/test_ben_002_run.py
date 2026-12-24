@@ -628,6 +628,8 @@ def test_ben_002_a_suite_server_that_cannot_start_says_what_the_runtime_said(
     error = record["harness_error"] or ""
     detail = record.get("harness_detail") or ""
     assert "mount path must be absolute" in detail, (error, detail)
+    # ... and not in `harness_error` (#465, criterion 4).
+    assert "mount path must be absolute" not in error, (error, detail)
     assert asked == 0, "the model was asked although no server started"
 
 

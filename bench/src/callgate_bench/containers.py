@@ -327,7 +327,8 @@ def squid_config(
     - what passed is allowed: the listed hosts, or for an open-web suite
       (``"public"``) any public host; every other request is refused.
 
-    It logs every request and caches nothing."""
+    It logs every request, caches nothing, and gives up on a host that has
+    not accepted in 15 seconds (#465)."""
     if source is None:
         raise Unrunnable("the egress proxy needs its attempt network's subnet to serve only it")
     refused = list(dict.fromkeys([*REFUSED_RANGES, *extra]))
@@ -345,6 +346,9 @@ def squid_config(
             "logfile_rotate 0",
             "via off",
             "forwarded_for delete",
+            # A host that never accepts is answered in 15 s, not squid's
+            # default minute (#465).
+            "connect_timeout 15 seconds",
             f"acl {ATTEMPT_NET_ACL} src {source}",
             "acl SSL_ports port 443",
             "acl plain_port port 80",
