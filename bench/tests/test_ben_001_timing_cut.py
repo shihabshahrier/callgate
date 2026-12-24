@@ -29,6 +29,11 @@ from fakes import (
 
 TESTS = Path(__file__).resolve().parent
 TIMEOUT_S = 2.0
+# The tool outlasts the runner's timeout by less than the MCP client's
+# grace before it signals serve (2 s after closing its input), so serve
+# finishes the call and the run ends: its figure is measured (fix 1 of the
+# architect's read of 449a10ae).
+WAIT_S = 3.0
 
 
 def test_ben_001_timing_a_tool_call_the_runner_cut_is_no_disagreement(
@@ -38,7 +43,7 @@ def test_ben_001_timing_a_tool_call_the_runner_cut_is_no_disagreement(
     from callgate_bench.dogfood import load_tasks
 
     servers = dogfood.servers()
-    slow = [sys.executable, "-I", str(TESTS / "slow_server.py")]
+    slow = [sys.executable, "-I", str(TESTS / "slow_server.py"), "--seconds", str(WAIT_S)]
     monkeypatch.setattr(dogfood, "servers", lambda: {**servers, "slow": slow})
     monkeypatch.setattr(runner, "TOOL_TIMEOUT_S", TIMEOUT_S)
     wrapper, _ = callgate_wrapper(tmp_path / "bin", real_callgate())
@@ -70,9 +75,16 @@ def test_ben_001_timing_a_tool_call_the_runner_cut_is_no_disagreement(
     assert tool["cut"] is True, tool
     assert end - start == tool["ms"] >= TIMEOUT_S * 1000, tool
     assert efficiency["tool_ms"] == tool["ms"], efficiency
-    # Callgate's time: null here, since the MCP client stopped serve while
-    # it still waited on the server, so the run never ended (a run that has
-    # not ended gives no figure); were it measured, within the tool time.
-    # The clip of a call past the cut window: test_ben_001_timing_windows.
+    # The journal's call ran past the window the runner cut: callgate kept
+    # waiting on the server after the runner gave up. That is the cut rule's
+    # case, and it is no disagreement.
+    from callgate_bench.runner import _wall_ms
+
+    (document,) = RealRun(done, out, fake, tmp_path / "bin", path).raw(record["journal"])
+    assert document["run"]["state"] == "done", document["run"]
+    (made,) = document["calls"]
+    ended = _wall_ms(made["result"]["at"])
+    assert ended > end + 500, (made["result"], tool["window"])
+    # Callgate's time is measured, the call counted only inside the window.
     own = efficiency["callgate_ms"]
-    assert own is None or 0 <= own <= efficiency["tool_ms"], efficiency
+    assert isinstance(own, int) and 0 <= own <= efficiency["tool_ms"], efficiency

@@ -169,8 +169,20 @@ def test_ben_001_not_run_takes_only_its_code() -> None:
 # ---- the report ----------------------------------------------------------------------------
 
 
-def _directory(tmp_path: Path, units: list[str], records: list[dict[str, Any]]) -> Path:
+def _directory(
+    tmp_path: Path,
+    units: list[str],
+    records: list[dict[str, Any]],
+    stopped: str | None = "budget",
+) -> Path:
+    """A results directory of ``records``, its manifest planning ``units``
+    in task order, and, with ``stopped``, the round's stop as the runner
+    writes it (`stopped.json`, fix 9 of the read of 449a10ae)."""
     tmp_path.mkdir(parents=True, exist_ok=True)
+    if stopped is not None:
+        (tmp_path / "stopped.json").write_text(
+            json.dumps({"code": stopped, "reason": f"stopped ({stopped})"})
+        )
     manifest = {
         "round": "order-task-test",
         "order": "task",
@@ -232,6 +244,7 @@ def test_ben_001_the_report_counts_complete_and_cut_tasks(run_cli, tmp_path: Pat
         "planned": 4,
         "complete": 1,
         "cut_before": 2,
+        "not_started": 0,
         "cut_part_way": 1,
         "not_run": 1,
     }, tasks

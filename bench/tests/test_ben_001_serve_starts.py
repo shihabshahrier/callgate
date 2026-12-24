@@ -43,13 +43,15 @@ def test_ben_001_each_serve_the_runner_starts_is_recorded_with_its_end(tmp_path:
     (serve,) = _serves(run, record)
     assert isinstance(serve["pid"], int) and serve["pid"] > 0, serve
     assert isinstance(serve["started_at"], float), serve
-    assert isinstance(serve["ended_at"], float), serve
-    assert serve["started_at"] <= serve["ended_at"], serve
-    # It ended by itself once its client went (stdin closed), or by the
-    # stop's signal; either way the runner says which, and whether it had
-    # to kill it.
+    # The time the runner saw it ended (fix 3 of the read of 449a10ae).
+    assert isinstance(serve["seen_ended_at"], float), serve
+    assert serve["started_at"] <= serve["seen_ended_at"], serve
+    # Its exit code or the signal that ended it, and what the client did to
+    # stop it, as observed: here only closed its input.
     assert (serve["exit_code"] is None) != (serve["signal"] is None), serve
-    assert serve["killed"] in (True, False), serve
+    assert serve["stopped_by"] == "input_closed", serve
+    assert serve["running"] is False, serve
+    assert "killed" not in serve and "ended_at" not in serve, serve
 
 
 def test_ben_001_serves_log_is_kept_on_every_harness_error(tmp_path: Path) -> None:
@@ -70,3 +72,4 @@ def test_ben_001_serves_log_is_kept_on_every_harness_error(tmp_path: Path) -> No
     assert record["harness_error"] is not None, record
     kept = list((run.out / "kept").glob("*/callgate.log"))
     assert kept, f"no callgate.log kept: {sorted(p.name for p in run.out.rglob('*'))}"
+
