@@ -394,3 +394,16 @@ def test_ben_001_the_round_helper_writes_its_order(tmp_path: Path) -> None:
     config = load_config(path)
     assert config.order == "task"
     assert config.estimates["dogfood", "C2"].input_tokens == 7
+
+
+def test_ben_001_an_export_takes_an_attempt_not_run_without_a_transcript(
+    run_cli, tmp_path: Path
+) -> None:
+    # An attempt not run has no transcript to export; its record goes as it is.
+    record = _not_run(_attempt("t1", "C2", False))
+    directory = _directory(tmp_path / "r", ["t1"], [record])
+    exported = tmp_path / "export"
+    done = run_cli("export", directory, exported)
+    assert done.code == 0, done.err
+    lines = (exported / "results.jsonl").read_text().splitlines()
+    assert [json.loads(line)["not_run"] for line in lines] == [NOT_RUN], lines
