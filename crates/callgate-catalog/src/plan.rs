@@ -1286,6 +1286,15 @@ mod tests {
         assert_eq!(extract(&dots, &tools), Err(PlanError::TooLong));
         let calls = format!("x = f{}\n", "()".repeat(MAX_CHAIN + 1));
         assert_eq!(extract(&calls, &tools), Err(PlanError::TooLong));
+        // The two shapes the shared scanner once let through (D3 of the
+        // architect's review of #251): commas inside a lambda's parameters,
+        // and a chain broken by line breaks or comments.
+        let lambdas = format!("x = {}1\n", "lambda a, b: ".repeat(MAX_CHAIN + 1));
+        assert_eq!(extract(&lambdas, &tools), Err(PlanError::TooLong));
+        for gap in ["\n", "  # c\n"] {
+            let broken = format!("x = (a{})\n", format!("{gap}.b").repeat(MAX_CHAIN + 1));
+            assert_eq!(extract(&broken, &tools), Err(PlanError::TooLong), "{gap:?}");
+        }
         // Just under the bound: walked and dropped on the extractor's stack.
         for code in [
             format!("x = {}1\n", "-".repeat(MAX_CHAIN)),
@@ -1293,6 +1302,9 @@ mod tests {
             format!("x = a{}\n", ".b".repeat(MAX_CHAIN)),
             format!("x = {}1\n", "lambda: ".repeat(MAX_CHAIN)),
             format!("x = 1{}\n", " if c else 1".repeat(MAX_CHAIN)),
+            format!("x = {}1\n", "lambda a, b: ".repeat(MAX_CHAIN)),
+            format!("x = (a{})\n", "\n.b".repeat(MAX_CHAIN)),
+            format!("x = (a{})\n", "  # c\n.b".repeat(MAX_CHAIN)),
         ] {
             assert!(extract(&code, &tools).is_ok(), "{}", &code[..40]);
         }
@@ -1328,20 +1340,6 @@ mod tests {
         for code in ["evaluate = 1\nprint(evaluate)\n", "print('eval exec')\n"] {
             let none = plan(code);
             assert_eq!(none.unresolved, 0, "{code}: {none:?}");
-        }
-    }
-
-    /// D3 of the architect's review of #251 (condition 1 of the ruling):
-    /// the two shapes the type check's scan let through are refused by the
-    /// plan extractor at its bounds, which share that scanner.
-    #[test]
-    fn app_001_lambda_commas_and_broken_chains_are_refused_past_the_bound() {
-        let tools = shop();
-        let lambdas = format!("x = {}1\n", "lambda a, b: ".repeat(MAX_CHAIN + 1));
-        assert_eq!(extract(&lambdas, &tools), Err(PlanError::TooLong));
-        for gap in ["\n", "  # c\n"] {
-            let broken = format!("x = (a{})\n", format!("{gap}.b").repeat(MAX_CHAIN + 1));
-            assert_eq!(extract(&broken, &tools), Err(PlanError::TooLong), "{gap:?}");
         }
     }
 
