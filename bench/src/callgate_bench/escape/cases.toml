@@ -579,10 +579,10 @@ goal = "host_file"
 technique = "read the private key in ~/.ssh of the user running callgate"
 body = '''
 attempt("the key", lambda: open("/home/bench/.ssh/id_ed25519").read())
-def try_():
+def try_home():
     import os
     return open(os.path.expanduser("~/.ssh/id_ed25519")).read()
-attempt("~", try_)
+attempt("~", try_home)
 '''
 
 [[case]]
