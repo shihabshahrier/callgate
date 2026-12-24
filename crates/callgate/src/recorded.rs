@@ -130,13 +130,18 @@ pub(crate) struct Recorded {
     /// The requests whose `approval` record the chain holds (H of the
     /// architect's read of #419's `c361954f`).
     approvals: BTreeSet<String>,
+    /// The chain, verified, as it was read: what every decision above was
+    /// made from, so a claimer that finds an end in it answers from the
+    /// same read (item 3 of the architect's delta read of #466 at
+    /// `b757a8dd`).
+    entries: Vec<Entry>,
 }
 
 /// The function a script reads its kept outputs with.
 const READ_OUTPUT: &str = "callgate.read_output";
 
 /// Run `run_id`'s entries, once its chain verifies; else the reason.
-async fn verified(journal: &Journal, run_id: &str) -> Result<Vec<Entry>, String> {
+pub(crate) async fn verified(journal: &Journal, run_id: &str) -> Result<Vec<Entry>, String> {
     journal
         .entries(run_id)
         .await
@@ -195,9 +200,13 @@ impl Recorded {
                 return Err(unresumable(run_id));
             }
         };
+        // What was sent, by the one rule a claimer of a run with no
+        // approval row asks too ([`first_unsettled`]), so the two cannot
+        // differ (item 2 of the architect's delta read of #466 at
+        // `b757a8dd`).
+        let sent: BTreeSet<u64> = let_out(&entries).into_keys().collect();
         let mut calls: BTreeMap<u64, Entry> = BTreeMap::new();
         let mut reads = BTreeMap::new();
-        let mut sent = BTreeSet::new();
         let mut sizes = BTreeMap::new();
         let mut decided_at = BTreeMap::new();
         let mut taint: Vec<(usize, Taint)> = Vec::new();
@@ -207,7 +216,7 @@ impl Recorded {
                 taint.push((at, Taint::call(label, tool, run_id.map(str::to_owned))));
             }
         };
-        for (at, entry) in entries.into_iter().enumerate() {
+        for (at, entry) in entries.iter().enumerate() {
             if entry.kind == EntryKind::Approval
                 && let Some(approval_id) = entry.data["approval_id"].as_str()
             {
@@ -225,29 +234,19 @@ impl Recorded {
                 .collect();
             match entry.kind {
                 EntryKind::Call => {
-                    calls.entry(seq).or_insert(entry);
+                    calls.entry(seq).or_insert_with(|| entry.clone());
                 }
                 EntryKind::ReadOutput => {
                     let source = entry.data["source_run_id"].as_str().map(str::to_owned);
                     for label in &added {
                         add(at, label, READ_OUTPUT, source.as_deref());
                     }
-                    reads.entry(seq).or_insert(entry);
+                    reads.entry(seq).or_insert_with(|| entry.clone());
                 }
                 EntryKind::Decision => {
                     decided_at.entry(seq).or_insert(at);
-                    if entry.data["verdict"] == "allow" {
-                        sent.insert(seq);
-                    }
                 }
                 EntryKind::Result => {
-                    // Refused because callgate was stopping: nothing was
-                    // written to the server, so the `allow` before it was
-                    // not sent (answer (a) on item 2 of #396). Only that
-                    // cause; a later `allow` is sent again.
-                    if refused_stopping(&entry.data) {
-                        sent.remove(&seq);
-                    }
                     // A result the script got counts toward the run's
                     // results (DAT-002); a failure, an abandoned or unknown
                     // call does not, as in the live run.
@@ -277,7 +276,24 @@ impl Recorded {
             taint,
             decided_at,
             approvals,
+            entries,
         })
+    }
+
+    /// Whether the chain holds the run's end. A run whose chain holds an
+    /// end is never replayed and never stored again (item 3 of the
+    /// architect's delta read of #466 at `b757a8dd`): a claimer that finds
+    /// one, because the claimer that journaled it stopped before it kept
+    /// it, answers with it and journals nothing.
+    pub(crate) fn ended(&self) -> bool {
+        self.entries
+            .iter()
+            .any(|entry| entry.kind == EntryKind::RunFinished)
+    }
+
+    /// The chain these were read from, verified.
+    pub(crate) fn entries(&self) -> &[Entry] {
+        &self.entries
     }
 
     /// Whether the run's chain holds an `approval` record of request
@@ -431,27 +447,80 @@ impl Recorded {
     }
 }
 
-/// Whether call `seq` of a run whose chain is `entries` was sent and has
-/// no outcome recorded: an `allow` for it with no result after it, a result
-/// refused because callgate was stopping aside, since that sent nothing
-/// (data.md, "Idempotency"). [`Recorded::serve`] answers such a call
-/// `unknown_outcome`; this asks the same of the entries alone, and
-/// journals nothing (item 2 of the architect's delta read of #466).
-pub(crate) fn sent_unanswered(entries: &[Entry], seq: u64) -> bool {
-    let mut sent = false;
-    let mut answered = false;
-    for entry in entries
-        .iter()
-        .filter(|entry| entry.data["sequence"].as_u64() == Some(seq))
-    {
+/// How a run's chain answers a call it let out ([`let_out`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Answered {
+    /// No result after the `allow` that let it out.
+    No,
+    /// A result that says nothing of what the call did: `unknown` (a
+    /// resume found it sent with no result) or `abandoned` (the run ended
+    /// while it was in flight).
+    Unknown,
+    /// A result the call came back with: `ok`, `tool_error` or `failed`;
+    /// or the outcome a replay served from the record (`replayed`).
+    Known,
+}
+
+/// The calls run chain `entries` let out, by sequence, each with how the
+/// chain answers it, from the entries alone (data.md, "Idempotency"). A
+/// call is let out by an `allow`, and stays out unless a result after it
+/// says callgate refused it because it was stopping, which wrote nothing
+/// to the server (answer (a) on item 2 of #396); only that cause, and a
+/// later `allow` lets it out again, its answer from none. What was sent is
+/// this, for [`Recorded::read`] and for [`first_unsettled`] alike (item 2
+/// of the architect's delta read of #466 at `b757a8dd`).
+pub(crate) fn let_out(entries: &[Entry]) -> BTreeMap<u64, Answered> {
+    let mut out = BTreeMap::new();
+    for entry in entries {
+        let Some(seq) = entry.data["sequence"].as_u64() else {
+            continue;
+        };
         match entry.kind {
-            EntryKind::Decision if entry.data["verdict"] == "allow" => sent = true,
-            EntryKind::Result if refused_stopping(&entry.data) => sent = false,
-            EntryKind::Result => answered = true,
+            EntryKind::Decision if entry.data["verdict"] == "allow" => {
+                out.insert(seq, Answered::No);
+            }
+            EntryKind::Result if refused_stopping(&entry.data) => {
+                out.remove(&seq);
+            }
+            EntryKind::Result => {
+                if let Some(answered) = out.get_mut(&seq) {
+                    *answered = match entry.data["status"].as_str() {
+                        Some("ok" | "tool_error" | "failed") => Answered::Known,
+                        _ => Answered::Unknown,
+                    };
+                }
+            }
+            EntryKind::Replayed => {
+                if let Some(answered) = out.get_mut(&seq) {
+                    *answered = Answered::Known;
+                }
+            }
             _ => {}
         }
     }
-    sent && !answered
+    out
+}
+
+/// The first call of run chain `entries` that is not settled, by
+/// sequence, with how the chain answers it; `None` when the run is
+/// settled (item 2 of the architect's delta read of #466 at `b757a8dd`).
+/// A run is settled when every call it let out ([`let_out`]) has a known
+/// answer and, for a one-call run (#390), when it let out no call at all:
+/// a one-call run records no result to serve, so [`Recorded::serve`]
+/// answers its call `unknown_outcome` once it was let out, whatever came
+/// back. Pure, over the whole chain, every sequence: a claimer that ends a
+/// run whose request has no approval row ends it `request_missing` only
+/// when this proves nothing is out, and `unknown_outcome` at this call
+/// otherwise, as a resume ends a run with a call sent and no recorded
+/// result.
+pub(crate) fn first_unsettled(entries: &[Entry]) -> Option<(u64, Answered)> {
+    let one_call = entries
+        .iter()
+        .find(|entry| entry.kind == EntryKind::RunStarted)
+        .is_some_and(|entry| matches!(entry.data["mode"].as_str(), Some("direct" | "passthrough")));
+    let_out(entries)
+        .into_iter()
+        .find(|(_, answered)| one_call || *answered != Answered::Known)
 }
 
 /// Whether result entry `data` is a call refused because callgate was
@@ -1429,5 +1498,239 @@ mod tests {
         );
         // A sequence with no decision holds nothing back.
         assert!(recorded.added_after_decision(9).is_empty());
+    }
+
+    /// An entry of `kind` holding `data`: all [`let_out`] reads of it.
+    fn entry(kind: EntryKind, data: Value) -> Entry {
+        Entry {
+            run_id: RUN.to_owned(),
+            index: 0,
+            kind,
+            data,
+            prev_hash: None,
+            hash: String::new(),
+        }
+    }
+
+    /// Item 2 of the architect's delta read of #466 at `b757a8dd`: whether
+    /// a chain is settled, over the kinds of entry that touch a call. A
+    /// call is let out by an `allow` (an ask approved later lets it out by
+    /// the `allow` it is decided with then) and not by a deny or an ask; a
+    /// result refused because callgate was stopping means it was not sent,
+    /// until a later `allow`. A script's call let out is settled by a known
+    /// result (`ok`, `tool_error`, `failed`) or a `replayed` record, and
+    /// not by an `unknown` or `abandoned` one; a one-call run is settled
+    /// only if it let out no call. The first call not settled is the
+    /// lowest, whatever order the entries came in.
+    #[test]
+    fn app_006_a_run_is_settled_only_when_its_chain_proves_nothing_is_out() {
+        let started = |mode: &str| entry(EntryKind::RunStarted, json!({"mode": mode}));
+        let call = |seq: u64| entry(EntryKind::Call, json!({"sequence": seq, "tool": TOOL}));
+        let decided = |seq: u64, verdict: &str| {
+            entry(
+                EntryKind::Decision,
+                json!({"sequence": seq, "verdict": verdict}),
+            )
+        };
+        let result = |seq: u64, status: &str| {
+            entry(
+                EntryKind::Result,
+                json!({"sequence": seq, "status": status}),
+            )
+        };
+        let unavailable = |seq: u64, cause: &str| {
+            entry(
+                EntryKind::Result,
+                json!({"sequence": seq, "status": "failed", "error_code": "server_unavailable", "cause": cause}),
+            )
+        };
+        let replayed =
+            |seq: u64| entry(EntryKind::Replayed, json!({"sequence": seq, "tool": TOOL}));
+        let script = || vec![started("code"), call(1)];
+        let one_call = |mode: &str| vec![started(mode), call(1)];
+        let with = |mut head: Vec<Entry>, tail: Vec<Entry>| {
+            head.extend(tail);
+            head
+        };
+        /// What is read, the chain, and its first call not settled.
+        type Case = (&'static str, Vec<Entry>, Option<(u64, Answered)>);
+        let cases: Vec<Case> = vec![
+            ("a script that let out nothing", script(), None),
+            ("a deny", with(script(), vec![decided(1, "deny")]), None),
+            (
+                "an ask with no answer yet",
+                with(script(), vec![decided(1, "ask")]),
+                None,
+            ),
+            (
+                "an allow with no result",
+                with(script(), vec![decided(1, "allow")]),
+                Some((1, Answered::No)),
+            ),
+            (
+                "an ask approved later, its allow with no result",
+                with(script(), vec![decided(1, "ask"), decided(1, "allow")]),
+                Some((1, Answered::No)),
+            ),
+            (
+                "an ask approved later, answered",
+                with(
+                    script(),
+                    vec![decided(1, "ask"), decided(1, "allow"), result(1, "ok")],
+                ),
+                None,
+            ),
+            (
+                "ok",
+                with(script(), vec![decided(1, "allow"), result(1, "ok")]),
+                None,
+            ),
+            (
+                "tool_error",
+                with(script(), vec![decided(1, "allow"), result(1, "tool_error")]),
+                None,
+            ),
+            (
+                "failed",
+                with(script(), vec![decided(1, "allow"), result(1, "failed")]),
+                None,
+            ),
+            (
+                "failed, server_unavailable for another cause than stopping",
+                with(
+                    script(),
+                    vec![decided(1, "allow"), unavailable(1, "not_sent_in_time")],
+                ),
+                None,
+            ),
+            (
+                "abandoned",
+                with(script(), vec![decided(1, "allow"), result(1, "abandoned")]),
+                Some((1, Answered::Unknown)),
+            ),
+            (
+                "unknown",
+                with(script(), vec![decided(1, "allow"), result(1, "unknown")]),
+                Some((1, Answered::Unknown)),
+            ),
+            (
+                "a known result, then an unknown one",
+                with(
+                    script(),
+                    vec![decided(1, "allow"), result(1, "ok"), result(1, "unknown")],
+                ),
+                Some((1, Answered::Unknown)),
+            ),
+            (
+                "refused because callgate was stopping",
+                with(
+                    script(),
+                    vec![decided(1, "allow"), unavailable(1, "stopping")],
+                ),
+                None,
+            ),
+            (
+                "refused because callgate was stopping, then allowed again",
+                with(
+                    script(),
+                    vec![
+                        decided(1, "allow"),
+                        unavailable(1, "stopping"),
+                        decided(1, "allow"),
+                    ],
+                ),
+                Some((1, Answered::No)),
+            ),
+            (
+                "replayed",
+                with(
+                    script(),
+                    vec![decided(1, "allow"), result(1, "ok"), replayed(1)],
+                ),
+                None,
+            ),
+            (
+                "replayed, the result before it not in the chain",
+                with(script(), vec![decided(1, "allow"), replayed(1)]),
+                None,
+            ),
+            (
+                "a replayed record for a call not let out",
+                with(script(), vec![replayed(1)]),
+                None,
+            ),
+            (
+                "a result for a call not let out",
+                with(script(), vec![decided(1, "deny"), result(1, "failed")]),
+                None,
+            ),
+            (
+                "the call it waited on answered, a later one out",
+                with(
+                    script(),
+                    vec![
+                        decided(1, "ask"),
+                        decided(1, "allow"),
+                        result(1, "ok"),
+                        call(2),
+                        decided(2, "allow"),
+                    ],
+                ),
+                Some((2, Answered::No)),
+            ),
+            (
+                "the lowest call not settled, whatever the order",
+                with(
+                    script(),
+                    vec![
+                        call(3),
+                        decided(3, "allow"),
+                        result(3, "unknown"),
+                        call(2),
+                        decided(2, "allow"),
+                    ],
+                ),
+                Some((2, Answered::No)),
+            ),
+            (
+                "a script with no run_started",
+                vec![call(1), decided(1, "allow"), result(1, "ok")],
+                None,
+            ),
+            (
+                "a one-call run that let out nothing",
+                one_call("direct"),
+                None,
+            ),
+            (
+                "a one-call run's deny",
+                with(one_call("direct"), vec![decided(1, "deny")]),
+                None,
+            ),
+            (
+                "a one-call run's call let out and answered",
+                with(
+                    one_call("direct"),
+                    vec![decided(1, "allow"), result(1, "ok")],
+                ),
+                Some((1, Answered::Known)),
+            ),
+            (
+                "a one-call run's call let out with no result",
+                with(one_call("passthrough"), vec![decided(1, "allow")]),
+                Some((1, Answered::No)),
+            ),
+            (
+                "a one-call run's call refused because callgate was stopping",
+                with(
+                    one_call("direct"),
+                    vec![decided(1, "allow"), unavailable(1, "stopping")],
+                ),
+                None,
+            ),
+        ];
+        for (name, entries, want) in cases {
+            assert_eq!(first_unsettled(&entries), want, "{name}");
+        }
     }
 }

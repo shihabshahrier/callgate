@@ -95,6 +95,15 @@ pub struct ApprovalRow {
     pub channel: Option<String>,
     /// When it was decided, or expired.
     pub decided_ms: Option<u64>,
+    /// Closed, not expired: stored `expired` by
+    /// [`ApprovalStore::close_approval`] for a run that ended with no
+    /// decision on it (item 1 of the architect's delta read of #466 at
+    /// `b757a8dd`). Set by the same compare-and-set as its state, so a
+    /// closed request is told from one that expired with nobody answering
+    /// by the row alone: no path journals an `approval` record for it or
+    /// counts it as a denial. `false` for every other row, and for a row
+    /// stored before the mark.
+    pub closed: bool,
 }
 
 impl ApprovalRow {
@@ -131,6 +140,7 @@ impl ApprovalRow {
             "approver": self.approver,
             "channel": self.channel,
             "decided_ms": self.decided_ms,
+            "closed": self.closed,
         })
         .to_string()
     }
@@ -185,6 +195,12 @@ impl ApprovalRow {
             approver: optional("approver"),
             channel: optional("channel"),
             decided_ms: value["decided_ms"].as_u64(),
+            // A row stored before the mark is not closed. A mark that is
+            // there and not a boolean does not parse.
+            closed: match &value["closed"] {
+                Value::Null => false,
+                closed => closed.as_bool().ok_or_else(bad)?,
+            },
         })
     }
 }
@@ -257,7 +273,8 @@ pub trait ApprovalStore: Send + Sync {
     ) -> Result<Option<ApprovalRow>, StoreError>;
 
     /// Request `approval_id`, if it is still pending, made expired at
-    /// `now_ms` by compare-and-set whatever its expiry, and returned as
+    /// `now_ms` by compare-and-set whatever its expiry, and marked
+    /// [`closed`](ApprovalRow::closed) by the same write, and returned as
     /// stored now. A decided request is left as it is: `None`. For a run
     /// that ended with no decision on it, under that run's claim (#462): its
     /// other requests can do nothing, so no person is shown them.
@@ -419,6 +436,7 @@ impl ApprovalStore for MemoryStore {
             (row.state == ApprovalState::Pending).then(|| {
                 row.state = ApprovalState::Expired;
                 row.decided_ms = Some(now_ms);
+                row.closed = true;
                 row.clone()
             })
         }))
@@ -721,6 +739,7 @@ impl ApprovalStore for SqliteStore {
         let mut row = ApprovalRow::from_json(&pending.get::<String, _>("data"))?;
         row.state = ApprovalState::Expired;
         row.decided_ms = Some(now_ms);
+        row.closed = true;
         let done = sqlx::query(
             "UPDATE approvals SET state = 'expired', data = ?1
              WHERE approval_id = ?2 AND state = 'pending'",
@@ -825,6 +844,7 @@ mod tests {
             approver: None,
             channel: None,
             decided_ms: None,
+            closed: false,
         }
     }
 
@@ -1037,6 +1057,84 @@ mod tests {
             .await
             .expect("a SQLite store");
         closes_only_a_pending_request(&store, "sqlite").await;
+    }
+
+    /// Item 1 of the architect's delta read of #466 at `b757a8dd`: closing
+    /// is a stored fact. The request `close_approval` closes carries the
+    /// mark, as returned and as stored, set by the same write as its
+    /// state; a request that expired with nobody answering, one decided,
+    /// and one still pending do not.
+    async fn marks_only_a_closed_request(store: &dyn ApprovalStore, name: &str) {
+        let mut open = approved("apr_open");
+        open.expires_at_ms = 1_000_000;
+        store.insert_approval(&open).await.expect("insert");
+        let mut due = approved("apr_due");
+        due.expires_at_ms = 1_000;
+        store.insert_approval(&due).await.expect("insert");
+        let mut waiting = approved("apr_waiting");
+        waiting.expires_at_ms = 1_000_000;
+        store.insert_approval(&waiting).await.expect("insert");
+        approve(store, "apr_done").await;
+        let closed = store
+            .close_approval("apr_open", 2_000)
+            .await
+            .expect("close")
+            .unwrap_or_else(|| panic!("{name}: a pending request is closed"));
+        assert!(closed.closed, "{name}: the closed request, as returned");
+        let expired = store
+            .expire_approval("apr_due", 2_000)
+            .await
+            .expect("expire")
+            .unwrap_or_else(|| panic!("{name}: a request past its expiry expires"));
+        assert_eq!(expired.state, ApprovalState::Expired, "{name}");
+        assert!(!expired.closed, "{name}: an expired request, as returned");
+        for (id, want) in [
+            ("apr_open", true),
+            ("apr_due", false),
+            ("apr_waiting", false),
+            ("apr_done", false),
+        ] {
+            let stored = store
+                .approval(id)
+                .await
+                .expect("read")
+                .unwrap_or_else(|| panic!("{name}: no {id}"));
+            assert_eq!(stored.closed, want, "{name}: {id}, as stored");
+        }
+    }
+
+    #[tokio::test]
+    async fn app_006_only_a_closed_request_carries_the_closed_mark() {
+        marks_only_a_closed_request(&MemoryStore::new(), "memory").await;
+        let dir = tempfile::tempdir().expect("a directory");
+        let store = SqliteStore::open(dir.path().join("journal.db"))
+            .await
+            .expect("a SQLite store");
+        marks_only_a_closed_request(&store, "sqlite").await;
+    }
+
+    /// A row stored before the mark has no `closed` key: it reads as not
+    /// closed. A mark that is not a boolean does not parse, as any other
+    /// field of the wrong type does not.
+    #[test]
+    fn app_006_a_row_from_before_the_closed_mark_reads_as_not_closed() {
+        let row = approved("apr_old");
+        let mut value: Value = serde_json::from_str(&row.to_json()).expect("json");
+        assert_eq!(value["closed"], json!(false), "the mark is written");
+        value.as_object_mut().expect("an object").remove("closed");
+        let old = ApprovalRow::from_json(&value.to_string()).expect("an old row parses");
+        assert_eq!(old, row, "an old row reads as not closed");
+        value["closed"] = json!(true);
+        assert!(
+            ApprovalRow::from_json(&value.to_string())
+                .expect("parses")
+                .closed
+        );
+        value["closed"] = json!("yes");
+        assert!(
+            ApprovalRow::from_json(&value.to_string()).is_err(),
+            "a mark that is not a boolean parsed"
+        );
     }
 
     #[tokio::test]

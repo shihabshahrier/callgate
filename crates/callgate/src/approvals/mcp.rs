@@ -555,19 +555,25 @@ impl Approver {
         // expired. In every other case the join decides first, and a call
         // it withholds is put back: a kept call's own result is never given
         // unjoined (item 1 of the delta read of #466).
+        //
+        // The row is read once (`gone`), here, and `resume()` takes that
+        // reading: a second read there could find a row this one did not,
+        // or the other way round, and so take a path the join did not
+        // decide for (item 6 of the delta read of #466 at `b757a8dd`).
+        // With no call kept here, `gone` is whether the request has no row.
         let running = waiting.as_ref().is_some_and(Waiting::running);
         let resumes = state.run_id.is_some()
             && resume.is_some()
             && !running
             && (!state.plan || stored_plan)
             && state.expires_at_ms > now;
-        let missing = resumes
+        let gone = resumes
             && waiting
                 .as_ref()
-                .is_some_and(|waiting| waiting.stored.on(&id))
+                .is_none_or(|waiting| waiting.stored.on(&id))
             && matches!(self.engine().row(&id).await, Ok(None));
         if waiting.is_some()
-            && !missing
+            && !gone
             && let Err(withheld) = self.joined(&id, from, joins).await
         {
             if let Some(waiting) = waiting {
@@ -585,7 +591,7 @@ impl Approver {
             && state.expires_at_ms > now
         {
             return self
-                .resume(mcp, retry, from, resume, &state, run_id, waiting)
+                .resume(mcp, retry, from, resume, &state, run_id, waiting, gone)
                 .await;
         }
         if state.expires_at_ms <= now {
@@ -638,7 +644,9 @@ impl Approver {
     /// claimed once and replayed. A run claimed already (a second retry
     /// with the same state, or a `resume_run`) gives the call's result
     /// while it is kept here, and how the request was decided otherwise:
-    /// nothing is replayed or sent again.
+    /// nothing is replayed or sent again. `gone` is `retry`'s one reading
+    /// of the request's row: no row, and no call kept here, or one that is
+    /// still the stored one (item 6 of the delta read of #466).
     #[allow(clippy::too_many_arguments)]
     async fn resume(
         self: &Arc<Self>,
@@ -649,6 +657,7 @@ impl Approver {
         state: &RequestState,
         run_id: &str,
         waiting: Option<Waiting>,
+        gone: bool,
     ) -> Result<CallToolResponse, ErrorData> {
         let id = state.approval_id.as_str();
         // A request with no approval row takes no answer: the store was
@@ -657,9 +666,7 @@ impl Approver {
         // is still the stored one (`retry` joins first for any other): it is
         // dropped, and its `approval_pending` is no answer to give (item 1
         // of the review of #466). A call that went on is not dropped here.
-        if waiting.as_ref().is_none_or(|waiting| waiting.stored.on(id))
-            && matches!(self.engine().row(id).await, Ok(None))
-        {
+        if gone {
             drop(waiting);
             return self.stored_retry(mcp, from, resume, id, run_id).await;
         }
@@ -1595,6 +1602,7 @@ mod tests {
             approver: None,
             channel: None,
             decided_ms: None,
+            closed: false,
         }
     }
 

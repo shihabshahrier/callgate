@@ -1597,6 +1597,20 @@ impl Scripts {
                 return kept.answer;
             }
         };
+        // Ended already: nothing is replayed (item 3 of the architect's
+        // delta read of #466 at `b757a8dd`).
+        if recorded.ended() {
+            return found_end(
+                calls,
+                suspensions,
+                &row,
+                claim,
+                recorded.entries(),
+                None,
+                None,
+            )
+            .await;
+        }
         calls
             .resume_script(
                 run_id,
@@ -1808,6 +1822,20 @@ impl Scripts {
                 return kept.answer;
             }
         };
+        // Ended already: nothing runs and the plan is not claimed (item 3
+        // of the architect's delta read of #466 at `b757a8dd`).
+        if recorded.ended() {
+            return found_end(
+                calls,
+                suspensions,
+                row,
+                claim,
+                recorded.entries(),
+                None,
+                None,
+            )
+            .await;
+        }
         // The run belongs to the conversation it started in and to the one
         // that continues it (GAT-005), from the floor it kept: an end here
         // reaches both.
@@ -2747,6 +2775,8 @@ enum Standing {
     /// a request row of `suspended_requests` removed or changed does: the
     /// run ends with `journal_error`, cause `request_missing`, nothing
     /// replayed and nothing sent, whatever its other requests say (#462).
+    /// Or, with no such request, request `.0` is closed: an earlier
+    /// claimer began that end ([`missing_request`]).
     /// A resume, a join or a `requestState` retry claims it, and its
     /// claimer ends it ([`end_claimed_missing`]); the sweep claims it to
     /// end it ([`end_missing`]).
@@ -3807,6 +3837,7 @@ async fn standing(
     let mut unused = None;
     let mut answered = false;
     let mut missing = None;
+    let mut closed = None;
     for Waits {
         approval_id,
         sequence,
@@ -3821,6 +3852,16 @@ async fn standing(
             });
             continue;
         };
+        // Closed by a claimer that began to end the run because a request
+        // had no row: never a refusal, and the run ends as that claimer
+        // began to end it ([`missing_request`]).
+        if request.closed {
+            closed.get_or_insert_with(|| Waits {
+                approval_id: approval_id.to_owned(),
+                sequence,
+            });
+            continue;
+        }
         match refusal_of(&request, now_ms) {
             Some(Refusal::Denied) => {
                 denied.get_or_insert_with(|| approval_id.to_owned());
@@ -3839,7 +3880,7 @@ async fn standing(
             None => answered = true,
         }
     }
-    Ok(if let Some(missing) = missing {
+    Ok(if let Some(missing) = missing.or(closed) {
         Standing::Missing(missing)
     } else if !open.is_empty() {
         Standing::Open(open)
@@ -3906,6 +3947,57 @@ pub(crate) async fn approval_journaled(calls: &Calls) {
     let _ = calls;
 }
 
+/// The answer of a claimer of stored run `row`, as its claim returned it,
+/// whose chain, `entries`, read and verified under that claim, holds the
+/// run's end: the claimer that journaled the end stopped before it kept it
+/// on the row or removed the row. A run whose chain holds an end is never
+/// replayed and never stored again (item 3 of the architect's delta read
+/// of #466 at `b757a8dd`): every claimer (a script's replay, a plan's
+/// continuation, a one-call run's send, an end for a request with no
+/// approval row) asks this of the chain it decides from, before anything
+/// is replayed, sent or journaled, and the journal's writer drops a
+/// `run_state` queued after a run's `run_finished`. The claimer journals
+/// nothing, no second end and no record of any other kind, and lets go of
+/// what this process keeps for the run under `claim`. An end of a kind the
+/// journal can give again (`approval_denied`, `approval_expired`,
+/// `request_missing`; [`ended_answer_in`]) is kept on the row as its
+/// answer, for the sweep as a refusal kept until `refused_until_ms`; for
+/// any other end the row is removed, as [`end_refused`] removes it, and
+/// the answer is `unknown_run`, as a resume of a run with no row gets it;
+/// unless the claimer passes `otherwise`, the answer it gives instead,
+/// kept on the row: a one-call run's claimer whose chain says its call was
+/// let out answers `unknown_outcome`, so the caller is not told there is no
+/// run and led to make a call again that was sent.
+pub(crate) async fn found_end(
+    calls: &Calls,
+    suspensions: &Suspensions,
+    row: &SuspendedRow,
+    claim: Option<ClaimToken>,
+    entries: &[callgate_journal::Entry],
+    refused_until_ms: Option<u64>,
+    otherwise: Option<CallToolResult>,
+) -> CallToolResult {
+    let run_id = row.run_id.as_str();
+    tracing::warn!(
+        run_id,
+        "a claimed run's chain holds its end; nothing is replayed or journaled"
+    );
+    let_go(calls, run_id, claim);
+    let Some(answer) = ended_answer_in(run_id, entries).or(otherwise) else {
+        suspensions.remove(run_id).await;
+        return error_result(&unknown_run());
+    };
+    let kept = Kept {
+        answer: answer.clone(),
+        taint: Vec::new(),
+        refused_until_ms,
+    };
+    suspensions
+        .keep_answer(run_id, &row.user, &row.held(), &kept)
+        .await;
+    answer
+}
+
 /// The test stage `outcome_journaled` (test-hooks builds only; item 2 of
 /// the architect's delta read of #466 at `b757a8dd`): a claimer that ends
 /// a stored run whose request has no approval row `unknown_outcome` holds
@@ -3924,9 +4016,16 @@ async fn outcome_journaled(calls: &Calls, run_id: &str) {
 }
 
 /// The first request of `waits` with no row in the approvals store
-/// (#462), in the order the stored run's sealed state lists them. A
-/// request that cannot be read is an error (item 4 of the review of #466):
-/// no go-ahead for the run, and no reason to end it, so its claimer sends
+/// (#462), in the order the stored run's sealed state lists them; else the
+/// first one [closed](callgate_journal::ApprovalRow::closed). A request is
+/// closed only by a claimer that ends its run because another request has
+/// no row ([`settle_others`]), so a closed request means that end was
+/// begun: the run ends the same way, and the closed request is never read
+/// as one that expired (item 1 of the architect's delta read of #466 at
+/// `b757a8dd`). One with no row comes first, so every claimer of the run
+/// ends it at the same request while that row is still gone. A request
+/// that cannot be read is an error (item 4 of the review of #466): no
+/// go-ahead for the run, and no reason to end it, so its claimer sends
 /// nothing and gives the run back ([`unread_request`]).
 pub(crate) async fn missing_request(
     calls: &Calls,
@@ -3935,12 +4034,17 @@ pub(crate) async fn missing_request(
     let Some(approver) = calls.approver() else {
         return Ok(None);
     };
+    let mut closed = None;
     for wait in waits {
-        if approver.engine().row(&wait.approval_id).await?.is_none() {
-            return Ok(Some(wait.clone()));
+        match approver.engine().row(&wait.approval_id).await? {
+            None => return Ok(Some(wait.clone())),
+            Some(request) if request.closed => {
+                closed.get_or_insert_with(|| wait.clone());
+            }
+            Some(_) => {}
         }
     }
-    Ok(None)
+    Ok(closed)
 }
 
 /// The answer of a claimer of stored run `row`, as its claim returned it,
@@ -3985,41 +4089,43 @@ pub(crate) async fn unread_request(
 /// plan that asked, nothing replayed and none of its remaining calls sent.
 /// Nothing of the request is read or journaled: it has no row.
 ///
-/// The run's chain is read once, and what it says comes first, in this
-/// order (item 2 of the architect's delta read of #466):
+/// The run's chain is read once, verified (item 5 of the architect's delta
+/// read of #466 at `b757a8dd`), and what it says comes first, in this
+/// order; the requests are settled from the same read:
 ///
-/// - an end after the chain's last suspension (a claimer that journaled it
-///   stopped before it kept it) is the run's end: no second end, and
-///   nothing journaled (criterion 4 of #462; item 7 of the review of #466).
-///   An end of a kind the journal can give again (`approval_denied`,
-///   `approval_expired`, `request_missing`; [`ended_answer_in`]) is kept on
-///   the row as its answer. For any other end the row is removed, as
-///   [`end_refused`] removes it, and a resume answers from the journal. An
-///   end before the last suspension is from before the run was stored
-///   again, and is not this wait's;
-/// - a call the run waits on that the chain says was sent and has no
-///   outcome (an earlier claimer sent it) ends the run `unknown_outcome` at
-///   that call, as a sent call with no recorded result ends everywhere
-///   else (item 8 of the review of #466, and its ruling for scripts): never
-///   `request_missing`, which would hide that a call went out and may have
-///   taken effect. That is asked of the entries alone, with no write.
+/// - an end in the chain is the run's end ([`found_end`]; item 3): no
+///   second end, and nothing journaled (criterion 4 of #462; item 7 of the
+///   review of #466);
+/// - a run that is not settled ([`crate::recorded::first_unsettled`];
+///   item 2), because a call it let out has no known result, or because
+///   it is a one-call run that let its call out, ends `unknown_outcome` at
+///   the lowest such call, as a sent call with no recorded result ends
+///   everywhere else (item 8 of the review of #466, and its ruling for
+///   scripts): never `request_missing`, which would hide that a call went
+///   out and may have taken effect. An `unknown` result is journaled for
+///   that call unless the chain holds a result for it already. That is
+///   asked of the entries alone, by the rule a resume reads what was sent
+///   with.
 ///
-/// Either end settles the run's other requests ([`settle_others`]): one
-/// still pending is closed, stored expired, with no `approval` record and
-/// no denial counted (item 5 of the review of #466); one a person decided
+/// The end it journals settles the run's other requests
+/// ([`settle_others`]): one still pending is closed, stored expired and
+/// marked closed, with no `approval` record and no denial counted (item 5
+/// of the review of #466; item 1 of the delta read at `b757a8dd`); one a person decided
 /// keeps its `approval` record, journaled once, and a refused one counts
 /// its denial once the end is stored, as [`end_refused`] counts it (item 5
 /// of the delta read). The claim is checked again right before the end is
 /// journaled: a claim another claimer took by then ends nothing, and the
 /// answer is `None`, for the caller to answer as a claimer that lost its
-/// claim does; its claim here is not let go.
+/// claim does; its claim here is not let go. A claim of this process that
+/// a newer one replaced (`stale_claim`) has its end refused: it counts no
+/// denial and keeps no answer (item 4 of the delta read at `b757a8dd`).
 ///
 /// Its end is stored first (`flush_run`, for this run's records alone) and
 /// kept on its row only then (item 3): as its final answer for a caller
 /// (`refused` false), or, for the sweep, which answers nobody, as a
 /// refusal kept for the first caller answered with it until `[taint]
-/// conversation_ttl`, as an expiry is. A chain that cannot be read ends
-/// nothing and answers `store_unavailable`; an end that is not stored keeps
+/// conversation_ttl`, as an expiry is. A chain that cannot be read or does
+/// not verify ends nothing and answers `store_unavailable`; an end that is not stored keeps
 /// nothing. Either way the row stays claimed, as a claimer that stopped
 /// leaves it, so the next claimer reads it as claimed before; with
 /// `retry_now`, which a caller that took the row itself passes, its lease
@@ -4038,13 +4144,16 @@ pub(crate) async fn end_claimed_missing(
 ) -> Option<CallToolResult> {
     let run_id = row.run_id.as_str();
     let held = row.held();
-    let entries = match calls.journal().entries(run_id).await {
+    // Verified, as every other read of a chain a decision is made from
+    // (item 5 of the architect's delta read of #466 at `b757a8dd`): what
+    // ended and what was sent are decided from it.
+    let entries = match crate::recorded::verified(calls.journal(), run_id).await {
         Ok(entries) => entries,
         Err(error) => {
             tracing::warn!(
                 run_id,
                 error = %error,
-                "a stored run's chain cannot be read; it is not ended, and its row stays claimed for the next claimer"
+                "a stored run's chain cannot be read or does not verify; it is not ended, and its row stays claimed for the next claimer"
             );
             let_go(calls, run_id, claim);
             if retry_now {
@@ -4058,43 +4167,36 @@ pub(crate) async fn end_claimed_missing(
             .now_ms()
             .saturating_add(calls.conversation_ttl_ms())
     });
-    let end = entries
+    // An end in the chain is the run's: a claimer that journaled it stopped
+    // before it kept it ([`found_end`]; item 3 of the delta read at
+    // `b757a8dd`).
+    if entries
         .iter()
-        .rposition(|entry| entry.kind == callgate_journal::EntryKind::RunFinished);
-    let suspended = entries.iter().rposition(|entry| {
-        entry.kind == callgate_journal::EntryKind::RunState
-            && entry.data["state"] == RunStateKind::Suspended.as_str()
-    });
-    if let Some(end) = end
-        && suspended.is_none_or(|stored| end > stored)
+        .any(|entry| entry.kind == callgate_journal::EntryKind::RunFinished)
     {
-        let_go(calls, run_id, claim);
-        let Some(answer) = ended_answer_in(run_id, &entries) else {
-            suspensions.remove(run_id).await;
-            return Some(ended_run_answer(calls, run_id).await);
-        };
-        let kept = Kept {
-            answer: answer.clone(),
-            taint: Vec::new(),
-            refused_until_ms,
-        };
-        suspensions
-            .keep_answer(run_id, &row.user, &held, &kept)
-            .await;
-        return Some(answer);
+        return Some(
+            found_end(
+                calls,
+                suspensions,
+                row,
+                claim,
+                &entries,
+                refused_until_ms,
+                None,
+            )
+            .await,
+        );
     }
     let stored = suspensions.open(row).ok();
-    let sent = waits
-        .iter()
-        .map(|wait| wait.sequence)
-        .filter(|seq| crate::recorded::sent_unanswered(&entries, *seq))
-        .min();
-    let (error, code, at) = match sent {
-        Some(seq) => {
+    // Settled, or the first call that is not (item 2 of the delta read at
+    // `b757a8dd`): the one rule a resume asks too.
+    let unsettled = crate::recorded::first_unsettled(&entries);
+    let (error, code, at) = match unsettled {
+        Some((seq, _)) => {
             tracing::warn!(
                 run_id,
                 seq,
-                "a stored run's call was sent and has no result, and its approval request is not in the store; the run ends unknown_outcome"
+                "a stored run let out a call with no known outcome, and its approval request is not in the store; the run ends unknown_outcome"
             );
             let error = match stored
                 .as_ref()
@@ -4119,7 +4221,7 @@ pub(crate) async fn end_claimed_missing(
             tracing::warn!(
                 run_id,
                 approval_id = %missing.approval_id,
-                "a stored run's approval request is not in the store; the run ends"
+                "a stored run's approval request is not in the store, or an earlier end closed it; the run ends"
             );
             (
                 request_missing(run_id),
@@ -4128,8 +4230,15 @@ pub(crate) async fn end_claimed_missing(
             )
         }
     };
+    // The requests whose `approval` record the chain holds, from the chain
+    // read above: the decision and the settling read the chain once.
+    let recorded: BTreeSet<String> = entries
+        .iter()
+        .filter(|entry| entry.kind == callgate_journal::EntryKind::Approval)
+        .filter_map(|entry| entry.data["approval_id"].as_str().map(str::to_owned))
+        .collect();
     let plan = stored.as_ref().is_some_and(|stored| stored.plan);
-    let refused_tools = settle_others(calls, run_id, waits, missing, plan).await;
+    let refused_tools = settle_others(calls, run_id, waits, missing, plan, &recorded).await;
     // Its earlier claimer may hold the row again by now: this claimer then
     // ends nothing (item 6 of the delta read of #466), as `end_refused`
     // checks right before its end.
@@ -4140,7 +4249,10 @@ pub(crate) async fn end_claimed_missing(
         );
         return None;
     }
-    if let Some(seq) = sent {
+    // Its result, unless the chain has one already: an `unknown` one an
+    // earlier claimer journaled before it stopped, or the result of a
+    // one-call run's call, which records none to serve.
+    if let Some((seq, crate::recorded::Answered::No)) = unsettled {
         calls
             .journal()
             .result(callgate_journal::ResultRecord::unknown_outcome(run_id, seq))
@@ -4148,9 +4260,17 @@ pub(crate) async fn end_claimed_missing(
         outcome_journaled(calls, run_id).await;
     }
     let answer = error_result(&error);
-    let ended = calls
-        .stop_script(run_id, claim, &answer, code.as_str(), Some(at))
-        .await;
+    let ended = match calls
+        .try_stop_script(run_id, claim, &answer, code.as_str(), Some(at))
+        .await
+    {
+        Ok(ended) => ended,
+        // A newer claim of this process runs the run (`stale_claim`): this
+        // claimer journaled no end, so it counts no denial and keeps no
+        // answer; the newer claimer ends the run (item 4 of the delta read
+        // at `b757a8dd`).
+        Err(withheld) => return Some(withheld.answer),
+    };
     if let Err(error) = calls.journal().flush_run(run_id).await {
         tracing::warn!(
             run_id,
@@ -4181,10 +4301,15 @@ pub(crate) async fn end_claimed_missing(
 
 /// Settles each request of `waits` but `missing`, for run `run_id` that
 /// ends because `missing` has no approval row, under its claim. A request
-/// still pending is closed, stored expired, with no `approval` record
-/// (item 5 of the review of #466): no decision ended the run, and an
-/// answer to it would run nothing. One that cannot be closed is logged,
-/// and stays as it is. A request already decided keeps its decision in the
+/// still pending is closed, stored expired and marked
+/// [closed](callgate_journal::ApprovalRow::closed), with no `approval`
+/// record (item 5 of the review of #466): no decision ended the run, and
+/// an answer to it would run nothing. One that cannot be closed is logged,
+/// and stays as it is. One an earlier claimer closed, whose end was not
+/// stored (its flush failed, it stopped, or it lost its claim, all after
+/// this), is left as it is: closing is a stored fact, so it is journaled
+/// and counted by no path (item 1 of the delta read of #466 at
+/// `b757a8dd`). A request already decided keeps its decision in the
 /// journal: its `approval` record is journaled once, whatever an earlier
 /// claimer journaled, as [`end_refused`] journals it (item 5 of the delta
 /// read of #466). The tools a denied or expired request refused, which
@@ -4196,6 +4321,7 @@ async fn settle_others(
     waits: &[Waits],
     missing: &Waits,
     plan: bool,
+    recorded: &BTreeSet<String>,
 ) -> Vec<String> {
     let mut refused_tools = Vec::new();
     let Some(approver) = calls.approver() else {
@@ -4210,14 +4336,15 @@ async fn settle_others(
     if others.is_empty() {
         return refused_tools;
     }
-    let recorded = crate::recorded::approvals_recorded(calls.journal(), run_id).await;
-    let holds = |id: &str| match &recorded {
-        Ok(ids) => Ok(ids.contains(id)),
-        Err(error) => Err(error.clone()),
-    };
+    let holds = |id: &str| Ok(recorded.contains(id));
     for wait in others {
         let id = wait.approval_id.as_str();
         match engine.row(id).await {
+            // Closed by an earlier claimer of this end, whose end was not
+            // stored (its flush failed, it stopped, or it lost its claim):
+            // still no decision, so no record and no denial (item 1 of the
+            // delta read at `b757a8dd`).
+            Ok(Some(request)) if request.closed => {}
             Ok(Some(request)) if request.state == ApprovalState::Pending => {
                 if let Err(error) = engine.close(id, now).await {
                     tracing::warn!(
@@ -4444,6 +4571,12 @@ async fn end_refused(
                 }
             };
             match engine.row(id).await {
+                // Closed: no decision was made on it, so it is journaled
+                // and counted by no path (item 1 of the delta read of #466
+                // at `b757a8dd`). A run with a closed request ends
+                // `request_missing` ([`standing`]), so none is found here
+                // but by a store changed meanwhile.
+                Ok(Some(request)) if request.closed => {}
                 // Past its expiry, a plan's retry is answered how its
                 // request ended, and never runs the script: it needs no
                 // claim.
@@ -7420,6 +7553,7 @@ mod tests {
                 approver: None,
                 channel: None,
                 decided_ms: None,
+                closed: false,
             },
         )
         .await
@@ -7543,6 +7677,7 @@ mod tests {
                 approver: decided.then(|| "terminal".into()),
                 channel: decided.then(|| "terminal".into()),
                 decided_ms: decided.then_some(now),
+                closed: false,
             }
         };
         for n in 0..1_000 {
@@ -7960,6 +8095,7 @@ mod tests {
                 approver: Some("terminal".into()),
                 channel: Some("terminal".into()),
                 decided_ms: Some(now),
+                closed: false,
             })
             .await
             .expect("stored");
@@ -8164,6 +8300,7 @@ mod tests {
                 approver: Some("terminal".into()),
                 channel: Some("terminal".into()),
                 decided_ms: Some(now),
+                closed: false,
             })
             .await
             .expect("stored");
@@ -8583,6 +8720,7 @@ mod tests {
                 approver: Some("terminal".into()),
                 channel: Some("terminal".into()),
                 decided_ms: Some(now),
+                closed: false,
             })
             .await
             .expect("stored");
@@ -8852,6 +8990,7 @@ mod tests {
                     approver: None,
                     channel: None,
                     decided_ms: None,
+                    closed: false,
                 },
             )
             .await
@@ -9024,7 +9163,14 @@ mod tests {
                 },
             ];
             for pass in ["the first claimer", "the next claimer"] {
-                let refused = settle_others(&calls, run_id, &waits, &missing, false).await;
+                // What the chain holds, as each claimer reads it under its
+                // own claim.
+                journal.flush_run(run_id).await.expect("flushed");
+                let recorded = crate::recorded::approvals_recorded(&journal, run_id)
+                    .await
+                    .expect("the chain");
+                let refused =
+                    settle_others(&calls, run_id, &waits, &missing, false, &recorded).await;
                 assert!(
                     refused.is_empty(),
                     "{name}, {pass}: the closed request counts a denial of {refused:?}"
@@ -10267,6 +10413,7 @@ mod tests {
                 approver: Some("terminal".into()),
                 channel: Some("terminal".into()),
                 decided_ms: Some(now),
+                closed: false,
             })
             .await
             .expect("stored");

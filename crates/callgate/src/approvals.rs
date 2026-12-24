@@ -711,11 +711,17 @@ impl Approvals {
     /// Journals the `approval` record of `row`, decided: the wait of the
     /// call that asked does, once, in its own process, whichever channel or
     /// process answered (finding 4 of the review of #273). A request whose
-    /// seals do not verify is journaled as `approval_invalid` instead.
+    /// seals do not verify is journaled as `approval_invalid` instead. A
+    /// [closed](ApprovalRow::closed) request is journaled by no path: no
+    /// decision was made on it (item 1 of the architect's delta read of
+    /// #466 at `b757a8dd`).
     pub(crate) async fn journal_decided(&self, row: &ApprovalRow, now_ms: u64) {
         let Some(journal) = &self.journal else {
             return;
         };
+        if row.closed {
+            return;
+        }
         if let Ok(bindings) = self.sealed(row, now_ms).await {
             let at = row.decided_ms.unwrap_or(now_ms);
             let failures = self.failures(&row.approval_id).await;
@@ -1229,6 +1235,7 @@ impl Approvals {
             approver: None,
             channel: None,
             decided_ms: None,
+            closed: false,
         };
         for (index, ((asked, detail), args)) in items.iter().zip(details).zip(args).enumerate() {
             let item = u32::try_from(index + 1).unwrap_or(u32::MAX);
@@ -1802,8 +1809,10 @@ impl Approvals {
     }
 
     /// Request `approval_id`, if it is still pending, closed: stored
-    /// expired at `now_ms`, whatever its expiry, with no `approval` record
-    /// (item 5 of the review of #466). Only for a request of a run that
+    /// expired at `now_ms`, whatever its expiry, and marked
+    /// [closed](ApprovalRow::closed) by the same write, with no `approval`
+    /// record (item 5 of the review of #466; item 1 of the delta read at
+    /// `b757a8dd`). Only for a request of a run that
     /// ended under its claimer's claim with no decision on this request,
     /// such as a run whose other request has no approval row: nobody is
     /// shown a request that can do nothing. `true` when it was closed.

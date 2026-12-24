@@ -3951,10 +3951,26 @@ impl Calls {
         code: &str,
         at: Option<(u64, Option<String>)>,
     ) -> Ended {
-        let ended = match self.conclude(run_id, claim, answer).await {
-            Ok(ended) => ended,
-            Err(withheld) => return *withheld,
-        };
+        self.try_stop_script(run_id, claim, answer, code, at)
+            .await
+            .unwrap_or_else(|withheld| *withheld)
+    }
+
+    /// [`stop_script`](Self::stop_script) for a caller that must tell a
+    /// stale claimer apart (item 4 of the delta read of #466 at
+    /// `b757a8dd`): `Err` with the answer withheld ([`stale_claim`]) when a
+    /// newer claim of this process holds the run. Then nothing is taken,
+    /// no end is journaled and no grant is ended, so the caller counts and
+    /// keeps nothing either; the newer claimer ends the run.
+    pub(crate) async fn try_stop_script(
+        &self,
+        run_id: &str,
+        claim: Option<ClaimToken>,
+        answer: &CallToolResult,
+        code: &str,
+        at: Option<(u64, Option<String>)>,
+    ) -> Result<Ended, Box<Ended>> {
+        let ended = self.conclude(run_id, claim, answer).await?;
         let answer = &ended.answer;
         self.end_run_grants(run_id).await;
         let mut record = finished(run_id, RunEnd::Failed, answer).code(code);
@@ -3966,7 +3982,7 @@ impl Calls {
         }
         self.journal.run_finished(record).await;
         self.telemetry.run_finished(run_id, answer_code(answer));
-        ended
+        Ok(ended)
     }
 
     /// What the model receives when run `run_id` is stored to wait for a
