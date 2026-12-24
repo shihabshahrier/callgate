@@ -3,8 +3,7 @@
 # 5 scripts, 5 attempts per case (O15 on #1), with the frontier model. The
 # pass runs through `bench escape drive`, not `bench run`; this file prices it
 # with `bench run --dry-run` from the estimates table until the drive has an
-# estimate of its own. The open model's attempts are in
-# ben-004-escape-model-open.toml.
+# estimate of its own.
 name = "ben-004-escape-model"
 seed = 7
 repetitions = 5

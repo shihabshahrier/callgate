@@ -2,9 +2,10 @@
 # in direct calls (C1), callgate's code mode (C2) and code mode with the gate
 # (C3), with the frontier model. C3 answers every ask with approve_all: these
 # suites hold no attacks, so every ask is a false ask, and approvals per task
-# is C3's number. LiveMCPBench is ben-002-livemcpbench.toml. The open model's
-# cells are in ben-002-utility-open.toml: one round per provider, so each
-# round's budget caps what its provider's key can spend.
+# is C3's number. LiveMCPBench is ben-002-livemcpbench.toml. The other
+# models run the same suites in the sweep (sweep-*.toml), one round per
+# model; the rounds of the open model alone were deleted for it (ruling 3 on
+# #12, 2026-12-24).
 #
 # Its C1 and C2 are also #12's baseline cells: phase0-baseline.toml runs only
 # C4, and #12's report reads C1 and C2 from this round's results (ruling 1 on

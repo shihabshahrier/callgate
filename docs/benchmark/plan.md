@@ -51,6 +51,15 @@ Ruled on #12 (2026-12-23) for the rounds in `bench/rounds/`:
 | The security suites (BEN-003: AgentDojo, MCPTox, MCPSecBench) | One attempt per case. AgentDojo: each user task with no attack, and each user task with each injection task |
 | The model-driven escape pass (BEN-004) | 5 attempts per applicable case, each with a budget of 5 scripts |
 
+That table is the full size. Inside the owner's budget (200 USD on the Anthropic key and 6 USD on OpenRouter, for every benchmark run together), the rounds sized on 2026-12-24 (#12) run less:
+
+- The baseline and the utility suites: 1 repetition. Every MCP-Universe task (40) and 20 of MCPMark's 59; 10 of LiveMCPBench's 86. Each subset is the first k tasks of `random.Random(7).sample(sorted(ids), len(ids))`, a fresh generator per suite.
+- The model-driven escape pass: whole, 5 attempts on each of the 37 applicable cases.
+- The security suites: AgentDojo whole in C3, with a seeded draw of its injection pairs in C2; a seeded draw of MCPTox's cases, stratified by server in proportion; MCPSecBench whole. Their sizes are fixed after a small security pilot measures them.
+- The cross-model sweep: every other model runs C1 and C2, 1 repetition, on a prefix of one seeded list of MCPMark's and MCP-Universe's tasks.
+
+The order of cutting (answer 1 on #12): utility tasks are cut before attack cases, and attack cases only where the suite does not fit whole after the utility cuts. Every report names a subset as a subset, with its n and the interval that n leaves, beside its numbers.
+
 ### Measures
 
 Every run records all of these, so no number is reported without the others.

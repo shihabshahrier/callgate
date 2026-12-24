@@ -2,9 +2,7 @@
 # code mode with the gate (C3), with the frontier model. It has no C1 (ruling
 # 2 on #259), and is a round of its own because the loader asks for an
 # estimate of every suite in every condition of a round, a C1 that is never
-# run included (reported on #12). The open model's cells are in
-# ben-002-livemcpbench-open.toml, with the same judge, so the two rounds'
-# numbers compare.
+# run included (reported on #12).
 name = "ben-002-livemcpbench"
 seed = 7
 repetitions = 1

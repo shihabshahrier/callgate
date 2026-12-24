@@ -4,9 +4,7 @@
 #
 # This round runs C4 only. C1 and C2 are measured once, in ben-002-utility.toml
 # (same suites, tasks, seed and repetitions), and #12's report reads them from
-# that round's results directory (ruling 1 on #12, 8007998876). The open
-# model's C1 and C2 come from ben-002-utility-open.toml the same way. It has no
-# C4 cell, so it has no baseline round of its own.
+# that round's results directory (ruling 1 on #12, 8007998876).
 #
 # C4 is Anthropic's programmatic tool calling (ruling on #12). Its runner is
 # #442: until it exists a real run refuses this round (exit 4), and the

@@ -27,9 +27,10 @@ COMMITTED = sorted(p for p in ROUNDS.glob("*.toml") if p.name not in TABLES)
 
 def test_ben_002_the_rounds_of_12_are_committed() -> None:
     names = {p.stem for p in COMMITTED}
-    for stem in ("ben-002-utility", "ben-002-livemcpbench", "ben-004-escape-model"):
-        assert {stem, f"{stem}-open"} <= names, names
+    assert {"ben-002-utility", "ben-002-livemcpbench", "ben-004-escape-model"} <= names, names
     assert {"phase0-baseline", "pilot-anthropic", "pilot-anthropic-opus"} <= names, names
+    # The sweep replaced the rounds of the open model alone (ruling 3 on #12).
+    assert not any(name.endswith("-open") for name in names), names
 
 
 def test_ben_002_the_baseline_runs_only_c4_and_reads_c1_c2_from_utility() -> None:
