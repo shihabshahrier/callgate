@@ -6992,6 +6992,9 @@ mod tests {
         let claim = Some(calls.take_claim("run_r3"));
         calls.suspend_script("run_r3", claim, &answer).await;
         assert_eq!(live().await, 1, "stored to wait, the run's grant went");
+        // Its resume claims it again, as a claimer of its row does: the
+        // store left nothing of it held here (#396).
+        let claim = Some(calls.take_claim("run_r3"));
         calls
             .finish_script("run_r3", claim, RunEnd::Done, &answer, None, None, None)
             .await;
@@ -7499,8 +7502,10 @@ mod tests {
             ("another", named("chat-other"), vec!["run"]),
             ("its own", named("chat-s3"), vec!["run", "conversation"]),
         ] {
-            // As another `serve` finds it: nothing of the run held here.
+            // As another `serve` finds it: nothing of the run held here,
+            // its claim included (#396).
             lock(&calls.run_conversations).remove(&run);
+            lock(&calls.claims).remove(&run);
             calls.join_planned(&run, &from).await.expect("joined");
             assert_eq!(calls.grant_scopes(&run), scopes, "a request naming {case}");
         }
