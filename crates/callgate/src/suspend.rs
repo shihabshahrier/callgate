@@ -896,10 +896,13 @@ impl Suspensions {
     }
 
     /// Whether the claim `held` still holds run `run_id`'s row (rule 3 of
-    /// B of the architect's review of #396): within its lease no other
-    /// claim can take the row; past it, the row says, as it is read now. A
-    /// row that cannot be read is taken as held: the end is journaled, and
-    /// keeping it compares the claim.
+    /// B of the architect's review of #396), as the row says when it is
+    /// read now: its claimer and lease are the claim's, it is taken, and it
+    /// keeps no answer. Within its lease another claim takes the row only
+    /// after this claim gave it back (`give_back` or `end_lease`), which
+    /// its own claimer does; past its lease, any claim may. A row that
+    /// cannot be read is taken as held: the end is journaled, and keeping
+    /// it compares the claim.
     ///
     /// The check is by clock and the answer's write after it is by
     /// compare-and-set, so a claimer that stalls between the two, past its
@@ -985,7 +988,9 @@ impl Suspensions {
     /// with the window: a format update of an older row, once, and not a
     /// renewal. A row with the window is returned as it is; so is one
     /// whose claim is no longer this claimer's, or when the store fails:
-    /// its start-by instant is then its claim's time, so it starts no run.
+    /// its start-by instant is then its claim's time, so it starts its run
+    /// only if a worker is free at once (in the claim's own millisecond;
+    /// the old lease still covers such a run).
     pub(crate) async fn with_window(
         &self,
         mut row: SuspendedRow,

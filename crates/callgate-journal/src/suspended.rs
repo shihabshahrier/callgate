@@ -221,8 +221,12 @@ pub struct SuspendedRow {
     /// Who claimed it last, when it is claimed.
     pub claimer: Option<String>,
     /// Until when the last claim holds, in milliseconds since 1970: its
-    /// time, plus `wall_ms`, plus [`LEASE_GRACE_MS`]; 0 unclaimed. A row
-    /// claimed with no answer kept and past its lease is claimed again.
+    /// time, plus `wall_ms`, plus [`LEASE_GRACE_MS`]. 0 when no claim
+    /// holds it: never claimed, given back untaken
+    /// ([`SuspendedStore::give_back`]), or given back by its claimer with
+    /// the row still taken ([`SuspendedStore::end_lease`], the given-back
+    /// pair `taken = 1`, lease 0). A row claimed with no answer kept and
+    /// past its lease is claimed again, at once when its lease is 0.
     pub lease_until_ms: u64,
     /// Until when the process that stored it may still be running its run,
     /// in milliseconds since 1970: the run's wall-time deadline plus
@@ -258,11 +262,14 @@ impl SuspendedRow {
 /// the claim set them. Every claim of a row sets a later lease than the
 /// one before it, so the two name one claim, even of two claimers in one
 /// process: a row is claimed again only once that lease passed, or once
-/// its claimer gave it back ([`SuspendedStore::give_back`]), which a
-/// one-call run's claimer does only past its time to send, so the next
-/// claim starts at least that long after it and, for the same wall-time
-/// limit, sets a later lease (N4 of that review, and its review at
-/// `34b9457c`).
+/// its claimer gave it back. A one-call run's claimer gives it back
+/// untaken ([`SuspendedStore::give_back`]) past its time to send, or once
+/// callgate stops before its call is sent; a script's claimer ends its
+/// lease with the row still taken ([`SuspendedStore::end_lease`]) when no
+/// worker was free by its start-by instant. Each does so only after its
+/// claim's own time, so the next claim starts later and, for the same
+/// wall-time limit, sets a later lease (N4 of that review, and its review
+/// at `34b9457c`; finding 1 of the read at `178378a6`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Held {
     /// The claiming process, as it names itself.

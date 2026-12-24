@@ -370,6 +370,12 @@ impl Drop for PooledWorker {
         state.metrics.starting += 1;
         drop(state);
         let inner = self.inner.clone();
+        // The guard is made inside the task: `Starting` borrows the `Inner`
+        // the task owns, so it cannot be made before the `spawn` without an
+        // owned form. Only a runtime shutting down drops a spawned task
+        // before its first poll, and then it leaves this count with the
+        // pool it belongs to (small item of the architect's read of #396 at
+        // `e838de3c`).
         runtime.spawn(async move {
             if let Ok(worker) = inner.start_worker(Starting::counted(&inner)).await {
                 inner.state().idle.push_back(worker);

@@ -631,6 +631,10 @@ impl Scripts {
         // starts as every claimer of a script row does: only by its
         // start-by instant, so its wall-time kill ends it within its lease
         // (finding 2 of the architect's read of #396 at `178378a6`).
+        // A held claim always has a snapshot: `stored` gets a claim only
+        // once the run's row is stored, and a row is stored from the
+        // snapshot. The `_` arm is a run that keeps no row (the tester's
+        // note on #396).
         let start_by = match (self.suspensions.as_deref(), stored.held(), &snapshot) {
             (Some(suspensions), Some(held), Some(snapshot)) => Some((
                 suspensions,
@@ -670,13 +674,23 @@ impl Scripts {
                     // No worker by then: it gives its row back as a resume's
                     // claimer does, with the same `run_resuming` (no new
                     // text).
+                    // Marked as run by no process first, while its claim
+                    // still holds the row: once its lease is ended another
+                    // process may claim it and store it again, and a later
+                    // `not_running` would clear that process's
+                    // `live_until_ms` (small item of the architect's read of
+                    // #396 at `e838de3c`).
                     Ok(None) => {
                         drop(host);
-                        let answer =
-                            not_started_here(calls, suspensions, &run_id, &stored, lease_until_ms)
-                                .await;
                         self.stopped_running(calls, &run_id, &stored, running).await;
-                        return answer;
+                        return not_started_here(
+                            calls,
+                            suspensions,
+                            &run_id,
+                            &stored,
+                            lease_until_ms,
+                        )
+                        .await;
                     }
                     Err(error) => Err(error),
                 }
