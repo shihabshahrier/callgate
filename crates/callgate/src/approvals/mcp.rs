@@ -873,6 +873,8 @@ impl Approver {
                     // on with the stored run, as a retry of an ended call
                     // does.
                     lock(&mcp.waiting).insert(bound.approval_id.to_owned(), waiting);
+                    // Calls no longer kept go as one is added.
+                    mcp.sweep(self.engine().now_ms());
                     let retry_after_ms =
                         u64::try_from(suspending_wait.as_millis()).unwrap_or(u64::MAX);
                     let still = if bound.script {
@@ -1210,7 +1212,6 @@ impl Approver {
     }
 }
 
-/// What became of a client's answer.
 /// A retry's call, whose wait is bounded once it is suspending (#429).
 struct Suspending<'a> {
     /// The request the retry answered: the call is kept under it.
@@ -1231,6 +1232,7 @@ enum Driven {
     Bounded(CallToolResponse),
 }
 
+/// What became of a client's answer.
 enum Took {
     /// It decided the request.
     Stored,
