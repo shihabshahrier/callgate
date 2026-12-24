@@ -414,7 +414,10 @@ def _efficiency(records: list[dict[str, Any]]) -> dict[str, Any]:
     out["cost_per_attempt"] = _mean(costs)
     out["cost_per_success"] = sum(costs) / successes if successes and costs else None
     out["vs_c1"] = None
-    out["loaded"] = any(r.get("_loaded") is True for r in records)
+    # How many of its attempts ran above the CPU count, not only whether
+    # one did: on a busy box most will (item 4 of the review of #473).
+    out["loaded_attempts"] = sum(r.get("_loaded") is True for r in records)
+    out["loaded"] = out["loaded_attempts"] > 0
     return out
 
 
@@ -491,11 +494,11 @@ def _success_report(config_hash: str, records: list[dict[str, Any]]) -> list[str
         if cell.get("regrade_incomplete"):
             line += f"; regrade incomplete ({cell['regrade_incomplete']})"
         out.append(line)
-        out.append(_efficiency_line(cell["efficiency"]))
+        out.append(_efficiency_line(cell["efficiency"], cell["attempts"]))
     return out
 
 
-def _efficiency_line(efficiency: dict[str, Any]) -> str:
+def _efficiency_line(efficiency: dict[str, Any], attempts: int) -> str:
     """A cell's efficiency, as the line under its success (#445)."""
 
     def times(name: str) -> str:
@@ -517,7 +520,9 @@ def _efficiency_line(efficiency: dict[str, Any]) -> str:
             "vs C1 " + ", ".join(f"{name} x{_number(value)}" for name, value in against.items())
         )
     if efficiency["loaded"]:
-        parts.append("ran above the CPU count")
+        parts.append(
+            f"{efficiency['loaded_attempts']} of {attempts} attempts ran above the CPU count"
+        )
     return "    efficiency: " + "; ".join(parts)
 
 
