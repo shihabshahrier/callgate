@@ -26,6 +26,19 @@ pub const READ_OUTPUT_LIMIT: u64 = 64 * 1024;
 /// the race fixes on #291).
 pub const READ_OUTPUT_HANDLE_BYTES: usize = 128;
 
+/// The line of a run's stubs directly above the `def` of a tool a script
+/// cannot call, since the operator made it direct only (EXP-004). The stub
+/// writer writes it, and the worker's hint for a bare name leaves such a
+/// function out; nothing else reads it (B2 of the architect's review of
+/// #251, and the ruling on it). It counts only as the whole line, at column
+/// 0, directly above a column-0 `def`.
+pub const DIRECT_ONLY_MARK: &str = "# Direct only: call it with `call_tool`, not from a script.";
+
+/// The line of a run's stubs directly above the bare `def` of a changed
+/// tool (CON-004), read as [`DIRECT_ONLY_MARK`] is.
+pub const QUARANTINE_MARK: &str =
+    "# Quarantined until an operator accepts it: every call is refused.";
+
 /// Python's keywords (soft keywords such as `type` and `match` are valid
 /// names), and `__debug__`, which is no keyword but can be neither assigned
 /// nor a parameter or a class field ("cannot assign to __debug__"; H3 in

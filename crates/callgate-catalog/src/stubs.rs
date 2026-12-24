@@ -113,6 +113,10 @@ pub struct Note {
     /// The tool's return type as observed from its results (TYP-004), for a
     /// tool without an `outputSchema`: a declared one always wins.
     pub observed: Option<ObservedType>,
+    /// A script cannot call the tool (EXP-004's direct only): the stub
+    /// writer puts `callgate_proto::python::DIRECT_ONLY_MARK` on the line
+    /// directly above its `def` (B2 of the architect's review of #251).
+    pub direct_only: bool,
 }
 
 /// A return type observed from a tool's results (TYP-004): what the stub
