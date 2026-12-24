@@ -50,3 +50,23 @@ def test_ben_001_each_serve_the_runner_starts_is_recorded_with_its_end(tmp_path:
     # to kill it.
     assert (serve["exit_code"] is None) != (serve["signal"] is None), serve
     assert serve["killed"] in (True, False), serve
+
+
+def test_ben_001_serves_log_is_kept_on_every_harness_error(tmp_path: Path) -> None:
+    # A provider's 400 is a harness error with no I1 mismatch; callgate's
+    # log is kept beside the records all the same, scrubbed (the
+    # architect's answer on #441).
+    from fakes import Status, real_run
+    from test_ben_001_timing import _single_tasks
+
+    tasks = _single_tasks(1)
+    run = real_run(
+        tmp_path,
+        lambda talk: Status("bad_request"),
+        conditions=("C2",),
+        task_ids=[t.id for t in tasks],
+    )
+    (record,) = run.records()
+    assert record["harness_error"] is not None, record
+    kept = list((run.out / "kept").glob("*/callgate.log"))
+    assert kept, f"no callgate.log kept: {sorted(p.name for p in run.out.rglob('*'))}"
