@@ -569,14 +569,31 @@ mod tests {
         }
     }
 
+    /// `(name, annotation)` pairs of a signature.
+    fn typed(parameters: &[(&str, &str)]) -> Vec<(String, String)> {
+        parameters
+            .iter()
+            .map(|(name, annotation)| ((*name).to_owned(), (*annotation).to_owned()))
+            .collect()
+    }
+
     fn functions() -> Functions {
         Functions::from([
             (
                 "repo.list_issues".to_owned(),
-                vec!["owner".to_owned(), "repo".to_owned()],
+                Signature {
+                    parameters: typed(&[("owner", "str"), ("repo", "str")]),
+                    keywords: Some(("kwargs".to_owned(), "Any".to_owned())),
+                },
             ),
-            ("alpha.lookup".to_owned(), vec!["key".to_owned()]),
-            ("alpha.held".to_owned(), Vec::new()),
+            (
+                "alpha.lookup".to_owned(),
+                Signature {
+                    parameters: typed(&[("key", "str")]),
+                    keywords: None,
+                },
+            ),
+            ("alpha.held".to_owned(), Signature::default()),
         ])
     }
 

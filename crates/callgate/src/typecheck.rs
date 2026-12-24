@@ -1210,7 +1210,10 @@ mod tests {
             },
             functions: Functions::from([(
                 "repo.create_pull_request".to_owned(),
-                vec!["owner".to_owned()],
+                callgate_proto::typecheck::Signature {
+                    parameters: vec![("owner".to_owned(), "str".to_owned())],
+                    keywords: None,
+                },
             )]),
         };
         assert_eq!(

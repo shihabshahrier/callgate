@@ -17,7 +17,7 @@ use std::sync::LazyLock;
 
 use callgate_proto::typecheck::{
     CheckRequest, CheckerMessage, FindingKind, Functions, LONG_NAME, MAX_CANDIDATES, MAX_FINDINGS,
-    MAX_NAME_BYTES, check_answer, decode_checker_message,
+    MAX_NAME_BYTES, Signature, check_answer, decode_checker_message,
 };
 use libfuzzer_sys::fuzz_target;
 
@@ -32,9 +32,21 @@ static REQUEST: LazyLock<(CheckRequest, Functions)> = LazyLock::new(|| {
         Functions::from([
             (
                 "repo.list_issues".to_owned(),
-                vec!["owner".to_owned(), "repo".to_owned()],
+                Signature {
+                    parameters: vec![
+                        ("owner".to_owned(), "str".to_owned()),
+                        ("repo".to_owned(), "str".to_owned()),
+                    ],
+                    keywords: Some(("kwargs".to_owned(), "Any".to_owned())),
+                },
             ),
-            ("alpha.lookup".to_owned(), vec!["key".to_owned()]),
+            (
+                "alpha.lookup".to_owned(),
+                Signature {
+                    parameters: vec![("key".to_owned(), "str".to_owned())],
+                    keywords: None,
+                },
+            ),
         ]),
     )
 });
@@ -107,11 +119,11 @@ fuzz_target!(|data: &[u8]| {
                         }
                         _ => {
                             let tool = finding.tool.strip_prefix("tools.").unwrap_or(&finding.tool);
-                            let parameters = functions.get(tool).expect("a tool of the stubs");
+                            let signature = functions.get(tool).expect("a tool of the stubs");
                             for expected in &finding.expected {
                                 assert!(
                                     expected == LONG_NAME
-                                        || parameters.contains(expected)
+                                        || signature.has(expected)
                                         || expected.strip_prefix("**").is_some_and(identifier),
                                     "{expected}"
                                 );
