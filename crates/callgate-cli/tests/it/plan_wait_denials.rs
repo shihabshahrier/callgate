@@ -138,6 +138,12 @@ impl Setup {
         }
     }
 
+    /// Moves the test clock to `seconds` past its time 0.
+    fn set_clock(&self, seconds: u64) {
+        let file = self.clock.as_deref().expect("a setup on the test clock");
+        set_clock(Path::new(file), seconds);
+    }
+
     /// The keys `serve` and the terminal channel need, and the test clock
     /// when the setup runs on it.
     fn env(&self) -> Vec<(&str, &str)> {
@@ -351,6 +357,31 @@ impl Setup {
         )
         .await;
         (run_id, approval_id, state)
+    }
+
+    /// Waits up to 20 s for the one run the store holds, as it is stored
+    /// before its request goes out, whether or not it is free: the run and
+    /// its request.
+    async fn until_stored(&self) -> (String, String) {
+        let pool = self.store(true).await;
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        let row = loop {
+            let row: Option<(String, String)> =
+                sqlx::query_as("SELECT run_id, approval_id FROM suspended")
+                    .fetch_optional(&pool)
+                    .await
+                    .expect("read the stored runs");
+            if let Some(row) = row {
+                break row;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "no run was stored in 20 s"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        pool.close().await;
+        row
     }
 
     /// Request `approval_id`'s `approval` and `approval_invalid` records in
@@ -763,4 +794,487 @@ async fn app_008_a_denied_plan_whose_seal_is_broken_counts_nothing() {
     assert_eq!(after_end, 0, "the broken seal's refusal was counted");
     assert_eq!(setup.denials().await, 1, "the later denial did not count");
     assert_eq!(setup.received("refund"), 0);
+}
+
+// --- the review of #444 at `022c7594`: F1 to F4 and the gaps -----------------------------
+
+/// `tool` with `arguments`, in `conversation`.
+fn params_in(conversation: &str, tool: &str, arguments: Value) -> CallToolRequestParams {
+    let mut params = CallToolRequestParams::new(tool.to_owned())
+        .with_arguments(crate::approval_mcp::object(arguments));
+    let mut meta = serde_json::Map::new();
+    meta.insert("io.callgate/conversation".to_owned(), json!(conversation));
+    params.meta = Some(RequestMetaObject(MetaObject::from(meta)));
+    params
+}
+
+/// The direct call of `svc.blocked` in `conversation`: one denial there.
+async fn blocked_in(client: &Client, conversation: &str) {
+    let call = params_in(
+        conversation,
+        "call_tool",
+        json!({"tool": "svc.blocked", "arguments": {}}),
+    );
+    let answer = complete(once(client, call).await);
+    assert_eq!(
+        code(&answer).as_deref(),
+        Some("denied"),
+        "{}",
+        texts(&answer)
+    );
+}
+
+/// The refusal `what` was answered: `approval_expired`.
+fn expired(answer: &rmcp::model::CallToolResult, what: &str) {
+    assert_eq!(
+        code(answer).as_deref(),
+        Some("approval_expired"),
+        "{what}: {}",
+        texts(answer)
+    );
+}
+
+/// Waits up to `within` for run `run_id`'s `run_finished` in the journal.
+async fn until_finished(setup: &Setup, run_id: &str, within: Duration) {
+    use callgate_journal::EntryKind;
+    let deadline = std::time::Instant::now() + within;
+    loop {
+        let entries = crate::support::journal_entries(setup.path()).await;
+        if entries
+            .iter()
+            .any(|e| e.run_id == run_id && e.kind == EntryKind::RunFinished)
+        {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "run {run_id} did not finish in {within:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// Changes run `run_id`'s first journal entry in the store, as the H tests
+/// of #419 do (`resubmission.rs`): its trigger dropped first, as anyone
+/// who can write the file can.
+async fn break_chain(setup: &Setup, run_id: &str) {
+    setup
+        .edit("DROP TRIGGER IF EXISTS journal_entries_no_update", &[])
+        .await;
+    let changed = setup
+        .edit(
+            "UPDATE journal_entries SET data = json_set(data, '$.changed', 1) \
+             WHERE run_id = ?1 AND idx = 0",
+            &[run_id],
+        )
+        .await;
+    assert_eq!(changed, 1, "run {run_id} has no first entry");
+}
+
+// F1: the record is stored first, then counted.
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_a_claimer_killed_between_its_stored_record_and_its_count_loses_that_count() {
+    // F1 of the review of #444: a claimer counts a plan's answer only once
+    // its record is stored. The declining retry's claimer is killed where
+    // it holds once the denial's record is stored and before it counts
+    // (`plan_recorded`). The next `serve`'s `resume_run` claims the run
+    // again, finds the record in the chain and counts nothing: the one
+    // count lost is the window data.md accepts, never a doubled one. A
+    // later denial still counts.
+    let setup = Setup::new();
+    let (child, client) = setup.serve(Some("plan_recorded")).await;
+    let (run, request, state) = setup.stored_plan(&client).await;
+    setup.stopped_claimer(&run, None).await;
+    killed_at(
+        &setup,
+        "plan_recorded",
+        child,
+        client,
+        retry(execute(), &state, decline()),
+    )
+    .await;
+    let at_kill = (setup.records(&run, &request).await, setup.denials().await);
+    setup.lease_past(&run).await;
+    let (child, client) = setup.serve(None).await;
+    let ended = resume_run(&client, &run).await;
+    let after_end = setup.denials().await;
+    blocked(&client).await;
+    stop(child, client).await;
+    assert_eq!(
+        at_kill,
+        ((1, 0, 0), 0),
+        "at `plan_recorded`: the record stored, nothing counted, the run not ended"
+    );
+    denied(&ended, "resume_run of the run claimed again");
+    assert_eq!(
+        setup.records(&run, &request).await,
+        (1, 0, 1),
+        "the denial's record, and the run's end, not once"
+    );
+    assert_eq!(after_end, 0, "the claimer that found the record counted it");
+    assert_eq!(setup.denials().await, 1, "the later denial did not count");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_a_plan_record_the_store_did_not_take_counts_nothing_until_a_claimer_stores_it() {
+    // F1: the claimer that ends the declined plan's run writes the denial's
+    // record, and the store does not take it (`fail:approval_record`). It
+    // counts nothing and does not end the run: its records are not all
+    // stored, so the row stays to its lease. Once the lease passed,
+    // `resume_run` on the next `serve` claims the run again, finds no
+    // record, writes it and counts the one denial.
+    let setup = Setup::new();
+    let (child, client) = setup
+        .serve_env(None, &[("CALLGATE_TEST_STORE", "fail:approval_record")])
+        .await;
+    let (run, request, state) = setup.stored_plan(&client).await;
+    let failed = complete(once(&client, retry(execute(), &state, decline())).await);
+    stop(child, client).await;
+    let at_failure = (setup.records(&run, &request).await, setup.denials().await);
+    assert_ne!(
+        code(&failed).as_deref(),
+        Some("approval_denied"),
+        "the retry whose record was not stored was answered as an ended run: {}",
+        texts(&failed)
+    );
+    assert_eq!(
+        at_failure,
+        ((0, 0, 0), 0),
+        "a record the store did not take, yet counted, or the run ended"
+    );
+    setup.lease_past(&run).await;
+    let (child, client) = setup.serve(None).await;
+    let ended = resume_run(&client, &run).await;
+    stop(child, client).await;
+    denied(&ended, "resume_run of the run claimed again");
+    assert_eq!(
+        setup.records(&run, &request).await,
+        (1, 0, 1),
+        "the denial's record, and the run's end, not once"
+    );
+    assert_eq!(
+        setup.denials().await,
+        1,
+        "the claimer that stored the record did not count it once"
+    );
+}
+
+// F2: an approval `end_refused` journals resets the run's own conversation.
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_an_approval_left_unused_resets_the_conversation_the_run_started_in_only() {
+    // F2: one denial in c1 and one in c2. A script in c1 waits for its plan,
+    // stored; a person approves it, and nobody resumes the run before the
+    // request's expiry. The sweep ends the run `approval_expired`
+    // (`end_refused`, the approval unused), writes the approval's record,
+    // and resets the conversation the run started in, by its sealed state:
+    // c1 counts none, c2 keeps its one. An approval the person gave
+    // resets, used or not (ruling 2 on #219).
+    let setup = Setup::with("60s", "0s", true);
+    let (child, client) = setup.serve(None).await;
+    blocked_in(&client, CONVERSATION).await;
+    blocked_in(&client, "c2").await;
+    let (run, request, _) = setup.stored_plan(&client).await;
+    setup.answer("approve", &request);
+    setup.set_clock(61);
+    until_finished(&setup, &run, Duration::from_secs(60)).await;
+    stop(child, client).await;
+    assert_eq!(
+        setup.records(&run, &request).await,
+        (1, 0, 1),
+        "the approval's record, and the run's end, not once"
+    );
+    assert_eq!(
+        setup.denials_in(CONVERSATION).await,
+        0,
+        "the unused approval did not reset the run's conversation"
+    );
+    assert_eq!(
+        setup.denials_in("c2").await,
+        1,
+        "the unused approval reset another conversation"
+    );
+    assert_eq!(setup.received("refund"), 0);
+}
+
+// F3: the retry goes round again whenever the lease is newer.
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_a_retry_whose_second_read_found_an_end_that_then_finished_answers_that_end() {
+    // F3: as `app_008_a_retry_waits_for_the_sweep_its_decline_woke_which_
+    // counts_once`, but the sweep's end finishes between the retry's second
+    // read of the run and its check of the end under way here
+    // (`ending_peeked`). The row it read is stale: claimed under the
+    // sweep's newer lease, with no answer. The retry reads the run again,
+    // and is answered with the refusal the sweep kept, not `run_resuming`.
+    let setup = Setup::new();
+    let (child, client) = setup
+        .serve(Some("claim_reread,end_begin,end_refused,ending_peeked"))
+        .await;
+    let (run, request, state) = setup.stored_plan(&client).await;
+    setup.stopped_claimer(&run, None).await;
+    let peer = client.peer().clone();
+    let declining = tokio::spawn(async move {
+        peer.call_tool_once(retry(execute(), &state, decline()))
+            .await
+    });
+    setup.held("end_begin").await;
+    setup.held("claim_reread").await;
+    setup.release("end_begin");
+    setup.held("end_refused").await;
+    setup.release("claim_reread");
+    setup.held("ending_peeked").await;
+    setup.release("end_refused");
+    until_finished(&setup, &run, Duration::from_secs(20)).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    setup.release("ending_peeked");
+    let ended = complete(
+        tokio::time::timeout(LIMIT, declining)
+            .await
+            .expect("the retry was not answered")
+            .expect("task")
+            .expect("an answer"),
+    );
+    stop(child, client).await;
+    denied(&ended, "the retry whose second read was stale");
+    assert_eq!(
+        setup.records(&run, &request).await,
+        (1, 0, 1),
+        "the denial's record, and the run's end, not once"
+    );
+    assert_eq!(setup.denials().await, 1, "the denial was not counted once");
+}
+
+// F4: an expiry counts once, by whoever's expiry took effect.
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_a_plan_whose_live_wait_expired_its_request_counts_once() {
+    // F4: the run is stored before its plan request goes out, and waits for
+    // it live within its short wait (5 s), under its own process: no other
+    // claimer or sweep may take it then. The request expires within that
+    // wait, so the live wait's expiry is the one that takes effect. The
+    // run ends `approval_expired`, its expiry journaled once, and it counts
+    // one denial.
+    let setup = Setup::with("60s", "5s", true);
+    let (child, client) = setup.serve(None).await;
+    let peer = client.peer().clone();
+    let asking = tokio::spawn(async move { peer.call_tool_once(execute()).await });
+    let (run, request) = setup.until_stored().await;
+    setup.set_clock(61);
+    tokio::time::timeout(LIMIT, asking)
+        .await
+        .expect("the script was not answered")
+        .expect("task")
+        .expect("an answer");
+    until_finished(&setup, &run, Duration::from_secs(60)).await;
+    stop(child, client).await;
+    assert_eq!(
+        setup.records(&run, &request).await,
+        (1, 0, 1),
+        "the expiry's record, and the run's end, not once"
+    );
+    assert_eq!(
+        setup.denials().await,
+        1,
+        "the expiry the live wait took was not counted once"
+    );
+    assert_eq!(setup.received("refund"), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_a_pending_plan_past_its_expiry_claimed_again_ends_as_an_expiry() {
+    // F4: a claimer took the stored run and stopped before it claimed the
+    // plan; the plan's request is still pending past its expiry. The
+    // client's retry claims the run again. It ends as an expiry does:
+    // `approval_expired`, the expiry journaled once and counted once, not
+    // `approval_unavailable` with no record and no count.
+    let setup = Setup::with("60s", "0s", true);
+    let (child, client) = setup.serve(None).await;
+    let (run, request, state) = setup.stored_plan(&client).await;
+    setup.stopped_claimer(&run, None).await;
+    setup.set_clock(61);
+    let ended = complete(once(&client, retry(execute(), &state, approve())).await);
+    stop(child, client).await;
+    expired(&ended, "the retry of the plan past its expiry");
+    assert_eq!(
+        setup.records(&run, &request).await,
+        (1, 0, 1),
+        "the expiry's record, and the run's end, not once"
+    );
+    assert_eq!(setup.denials().await, 1, "the expiry was not counted once");
+    assert_eq!(setup.received("refund"), 0);
+}
+
+// The gaps the review names.
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_a_stored_plans_expiry_counts_once() {
+    // A stored plan left to expire: the sweep ends the run within a minute
+    // of the expiry, `approval_expired`, and counts one denial at the
+    // expiry's record. The first `resume_run` after is answered with the
+    // kept refusal, and counts nothing more.
+    let setup = Setup::with("60s", "0s", true);
+    let (child, client) = setup.serve(None).await;
+    let (run, request, _) = setup.stored_plan(&client).await;
+    setup.set_clock(61);
+    until_finished(&setup, &run, Duration::from_secs(60)).await;
+    let swept = setup.denials().await;
+    let answered = resume_run(&client, &run).await;
+    stop(child, client).await;
+    expired(&answered, "resume_run after the sweep");
+    assert_eq!(
+        setup.records(&run, &request).await,
+        (1, 0, 1),
+        "the expiry's record, and the run's end, not once"
+    );
+    assert_eq!(swept, 1, "the sweep did not count the expiry once");
+    assert_eq!(
+        setup.denials().await,
+        1,
+        "resume_run counted the expiry again"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_a_denied_plan_over_a_chain_that_does_not_verify_counts_nothing() {
+    // A person denies the stored plan while `serve` is down, and the run's
+    // chain is then changed in the store. The next continuation reads a
+    // chain that does not verify and ends the run there, nothing run: that
+    // is no person's answer it can stand on, so nothing is counted. A later
+    // denial still counts.
+    let setup = Setup::new();
+    let (child, client) = setup.serve(None).await;
+    let (run, request, _) = setup.stored_plan(&client).await;
+    stop(child, client).await;
+    setup.answer("deny", &request);
+    break_chain(&setup, &run).await;
+    let (child, client) = setup.serve(None).await;
+    let ended = resume_run(&client, &run).await;
+    let after_end = setup.denials().await;
+    blocked(&client).await;
+    stop(child, client).await;
+    assert!(code(&ended).is_some(), "the run went on: {}", texts(&ended));
+    assert_eq!(after_end, 0, "a denial over a broken chain was counted");
+    assert_eq!(setup.denials().await, 1, "the later denial did not count");
+    assert_eq!(setup.received("refund"), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_a_sweep_that_ends_a_denied_plan_with_no_caller_counts_once() {
+    // A person denies the stored plan, and nobody continues the run. The
+    // sweep ends it, answering nobody: it writes the denial's record and
+    // counts it, once. The first `resume_run` after is answered with the
+    // kept refusal, and counts nothing more.
+    let setup = Setup::new();
+    let (child, client) = setup.serve(None).await;
+    let (run, request, _) = setup.stored_plan(&client).await;
+    setup.answer("deny", &request);
+    until_finished(&setup, &run, Duration::from_secs(60)).await;
+    let swept = setup.denials().await;
+    let answered = resume_run(&client, &run).await;
+    stop(child, client).await;
+    denied(&answered, "resume_run after the sweep");
+    assert_eq!(
+        setup.records(&run, &request).await,
+        (1, 0, 1),
+        "the denial's record, and the run's end, not once"
+    );
+    assert_eq!(swept, 1, "the sweep did not count the denial once");
+    assert_eq!(
+        setup.denials().await,
+        1,
+        "resume_run counted the denial again"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_the_identical_script_sent_again_counts_a_denied_plan_once() {
+    // A person denies the stored plan. The identical script, sent again,
+    // joins the stored run and ends it with the denial: one record, one
+    // denial.
+    let setup = Setup::new();
+    let (child, client) = setup.serve(None).await;
+    let (run, request, _) = setup.stored_plan(&client).await;
+    stop(child, client).await;
+    setup.answer("deny", &request);
+    let (child, client) = setup.serve(None).await;
+    let ended = complete(once(&client, execute()).await);
+    stop(child, client).await;
+    denied(&ended, "the identical script sent again");
+    assert_eq!(
+        setup.records(&run, &request).await,
+        (1, 0, 1),
+        "the denial's record, and the run's end, not once"
+    );
+    assert_eq!(setup.denials().await, 1, "the denial was not counted once");
+    assert_eq!(setup.received("refund"), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_a_denied_stored_plan_ended_by_end_refused_counts_exactly_one() {
+    // Hazard 2 of the review of #444: `end_refused` counts a plan's denial
+    // at its record and never again at `run_finished`. A person denies the
+    // stored plan; `resume_run` ends the run (`end_refused`, answering):
+    // exactly one denial.
+    let setup = Setup::new();
+    let (child, client) = setup.serve(None).await;
+    let (run, request, _) = setup.stored_plan(&client).await;
+    setup.answer("deny", &request);
+    let ended = resume_run(&client, &run).await;
+    stop(child, client).await;
+    denied(&ended, "resume_run of the denied plan");
+    assert_eq!(
+        setup.records(&run, &request).await,
+        (1, 0, 1),
+        "the denial's record, and the run's end, not once"
+    );
+    assert_eq!(
+        setup.denials().await,
+        1,
+        "the denial was not counted exactly once"
+    );
+}
+
+#[rstest::rstest]
+#[case::denied("deny")]
+#[case::approved("approve")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_a_continuation_from_another_conversation_counts_in_the_runs_own(
+    #[case] verdict: &str,
+) {
+    // The script starts in c1 and its plan waits, stored; one denial in c1
+    // and one in c2 first. A person answers the plan, and `resume_run`
+    // comes from c2. The count and the reset land on the conversation the
+    // run started in: a denial adds one to c1, an approval resets c1, and
+    // c2 keeps its one either way.
+    let setup = Setup::new();
+    let (child, client) = setup.serve(None).await;
+    blocked_in(&client, CONVERSATION).await;
+    blocked_in(&client, "c2").await;
+    let (run, request, _) = setup.stored_plan(&client).await;
+    setup.answer(verdict, &request);
+    let answer = complete(
+        once(
+            &client,
+            params_in("c2", "resume_run", json!({"run_id": run})),
+        )
+        .await,
+    );
+    stop(child, client).await;
+    let (c1, c2) = (
+        setup.denials_in(CONVERSATION).await,
+        setup.denials_in("c2").await,
+    );
+    if verdict == "deny" {
+        denied(&answer, "resume_run from c2");
+        assert_eq!(c1, 2, "the denial did not count in the run's conversation");
+    } else {
+        refunded(&answer, "resume_run from c2");
+        assert_eq!(c1, 0, "the approval did not reset the run's conversation");
+    }
+    assert_eq!(
+        c2, 1,
+        "the continuation's conversation was counted or reset"
+    );
 }
