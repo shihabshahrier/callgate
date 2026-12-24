@@ -1097,4 +1097,82 @@ mod tests {
         );
         assert_eq!(checks.state(), State::Up);
     }
+
+    // --- C2 of the architect's review of #251 -------------------------------------------
+
+    /// Text in a finding is escaped by the project's rule
+    /// (`callgate_proto::text`), not only control characters: a bidi
+    /// control or a zero-width character in a type the checker names is
+    /// written as an escape, never raw.
+    #[test]
+    fn exe_005_text_in_a_finding_is_escaped_by_the_projects_rule() {
+        let secrets = LoadedSecrets::default();
+        let mut typed = finding(4, FindingKind::ArgumentType, Some("limit"));
+        typed.expected_type = Some("Literal['a\u{202e}b', 'c\u{200b}d']".into());
+        let said = describe(&typed, &secrets);
+        assert!(
+            said.contains("Literal['a\\u{202e}b', 'c\\u{200b}d']"),
+            "{said}"
+        );
+        assert!(
+            !said.contains('\u{202e}') && !said.contains('\u{200b}'),
+            "{said}"
+        );
+    }
+
+    /// A checker whose answer names a tool its request's stubs do not
+    /// hold is not believed: the script is unchecked, and the checker is
+    /// replaced.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn exe_005_an_answer_that_does_not_fit_its_request_leaves_the_script_unchecked() {
+        let dir = tempfile::tempdir().expect("dir");
+        let answer = CheckerMessage::Checked {
+            findings: vec![Finding {
+                tool: "repo.delete_everything".into(),
+                ..finding(1, FindingKind::PositionalArgument, None)
+            }],
+            findings_total: 1,
+        }
+        .encode()
+        .expect("frame");
+        let answer_path = dir.path().join("answer");
+        std::fs::write(&answer_path, answer).expect("answer");
+        let program = fake_checker(
+            dir.path(),
+            "liar",
+            true,
+            &format!("cat '{}'\nsleep 60", answer_path.display()),
+        );
+        let checks = Arc::new(TypeChecks::new(program, 1));
+        checks.warm().await;
+        let first = lock(&checks.idle)
+            .last()
+            .and_then(|process| process.child.id());
+        let check = TypeCheck {
+            request: CheckRequest {
+                script: "repo.create_pull_request(1)\n".into(),
+                stubs: String::new(),
+                callable: Vec::new(),
+            },
+            functions: Functions::from([(
+                "repo.create_pull_request".to_owned(),
+                vec!["owner".to_owned()],
+            )]),
+        };
+        assert_eq!(
+            checks.check(&check, RUN_WALL).await,
+            Checked::Unchecked(Cause::Crash)
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while lock(&checks.idle).is_empty() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let idle: Vec<Option<u32>> = lock(&checks.idle)
+            .iter()
+            .map(|process| process.child.id())
+            .collect();
+        assert_eq!(idle.len(), 1, "one checker in its place");
+        assert_ne!(idle[0], first, "the checker that answered so was kept");
+    }
 }

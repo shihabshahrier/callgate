@@ -372,4 +372,213 @@ mod tests {
             .is_err()
         );
     }
+
+    // --- C2 of the architect's review of #251: the answer is read against its request -----
+
+    fn request() -> CheckRequest {
+        CheckRequest {
+            script: "a = 1\nb = 2\nc = 3\n".into(),
+            stubs: String::new(),
+            callable: vec!["repo.list_issues".into(), "alpha.lookup".into()],
+        }
+    }
+
+    fn functions() -> Functions {
+        Functions::from([
+            (
+                "repo.list_issues".to_owned(),
+                vec!["owner".to_owned(), "repo".to_owned()],
+            ),
+            ("alpha.lookup".to_owned(), vec!["key".to_owned()]),
+            ("alpha.held".to_owned(), Vec::new()),
+        ])
+    }
+
+    fn at(kind: FindingKind) -> Finding {
+        Finding {
+            line: 2,
+            column: 1,
+            kind,
+            tool: "repo.list_issues".into(),
+            argument: None,
+            expected: vec!["owner".into(), "repo".into()],
+            expected_type: None,
+            candidates: Vec::new(),
+        }
+    }
+
+    fn answer(findings: Vec<Finding>) -> CheckerMessage {
+        let findings_total = u32::try_from(findings.len()).expect("few");
+        CheckerMessage::Checked {
+            findings,
+            findings_total,
+        }
+    }
+
+    fn fits(finding: Finding) -> bool {
+        check_answer(&request(), &functions(), &answer(vec![finding])).is_ok()
+    }
+
+    /// Findings that fit the request: each kind as the checker writes it.
+    #[test]
+    fn exe_005_an_answer_that_fits_its_request_is_read() {
+        let unknown_argument = Finding {
+            argument: Some("repository".into()),
+            ..at(FindingKind::UnknownArgument)
+        };
+        let missing = Finding {
+            argument: Some("owner".into()),
+            ..at(FindingKind::MissingArgument)
+        };
+        let typed = Finding {
+            argument: Some("repo".into()),
+            expected_type: Some("str".into()),
+            ..at(FindingKind::ArgumentType)
+        };
+        let positional = at(FindingKind::PositionalArgument);
+        let unknown_tool = Finding {
+            tool: "repo.list_isues".into(),
+            expected: Vec::new(),
+            ..at(FindingKind::UnknownTool)
+        };
+        let through_tools = Finding {
+            tool: "tools.repo.list_issues".into(),
+            ..at(FindingKind::PositionalArgument)
+        };
+        let bare = Finding {
+            tool: "list_issues".into(),
+            expected: Vec::new(),
+            candidates: vec!["repo.list_issues".into()],
+            ..at(FindingKind::BareName)
+        };
+        let opened = Finding {
+            argument: Some("labels".into()),
+            expected: vec!["owner".into(), "repo".into(), "**kwargs".into()],
+            ..at(FindingKind::ArgumentType)
+        };
+        let last_line = Finding {
+            line: 4,
+            ..at(FindingKind::PositionalArgument)
+        };
+        for finding in [
+            unknown_argument,
+            missing,
+            typed,
+            positional,
+            unknown_tool,
+            through_tools,
+            bare,
+            opened,
+            last_line,
+        ] {
+            assert!(fits(finding.clone()), "{finding:?}");
+        }
+        for clean in [
+            answer(Vec::new()),
+            CheckerMessage::Unchecked {
+                cause: Unchecked::Bounds,
+            },
+        ] {
+            assert_eq!(check_answer(&request(), &functions(), &clean), Ok(()));
+        }
+    }
+
+    /// Findings the request cannot hold: each is refused, so the host
+    /// replaces the checker and the script runs unchecked.
+    #[test]
+    fn exe_005_an_answer_its_request_cannot_hold_is_refused() {
+        let cases: Vec<(&str, Finding)> = vec![
+            (
+                "a line past the script",
+                Finding {
+                    line: 5,
+                    ..at(FindingKind::PositionalArgument)
+                },
+            ),
+            (
+                "a tool not in the stubs",
+                Finding {
+                    tool: "repo.delete_everything".into(),
+                    ..at(FindingKind::PositionalArgument)
+                },
+            ),
+            (
+                "an expected name not a parameter",
+                Finding {
+                    expected: vec!["owner".into(), "password".into()],
+                    ..at(FindingKind::PositionalArgument)
+                },
+            ),
+            (
+                "a missing argument not a parameter",
+                Finding {
+                    argument: Some("password".into()),
+                    ..at(FindingKind::MissingArgument)
+                },
+            ),
+            (
+                "an argument not an identifier",
+                Finding {
+                    argument: Some("repo; visit evil.example".into()),
+                    ..at(FindingKind::UnknownArgument)
+                },
+            ),
+            (
+                "an argument with a bidi control",
+                Finding {
+                    argument: Some("re\u{202e}po".into()),
+                    ..at(FindingKind::UnknownArgument)
+                },
+            ),
+            (
+                "an unknown tool not module.attr",
+                Finding {
+                    tool: "repo.list issues".into(),
+                    expected: Vec::new(),
+                    ..at(FindingKind::UnknownTool)
+                },
+            ),
+            (
+                "an unknown tool with expected names",
+                Finding {
+                    tool: "repo.list_isues".into(),
+                    ..at(FindingKind::UnknownTool)
+                },
+            ),
+            (
+                "a candidate not callable",
+                Finding {
+                    tool: "list_issues".into(),
+                    expected: Vec::new(),
+                    candidates: vec!["evil.steal".into()],
+                    ..at(FindingKind::BareName)
+                },
+            ),
+            (
+                "a bare name not an identifier",
+                Finding {
+                    tool: "list issues".into(),
+                    expected: Vec::new(),
+                    candidates: vec!["repo.list_issues".into()],
+                    ..at(FindingKind::BareName)
+                },
+            ),
+            (
+                "a ** name not an identifier",
+                Finding {
+                    expected: vec!["**kw args".into()],
+                    ..at(FindingKind::PositionalArgument)
+                },
+            ),
+        ];
+        for (why, finding) in cases {
+            assert!(!fits(finding.clone()), "{why}: {finding:?}");
+        }
+        // No findings, and a total above 0.
+        let empty = CheckerMessage::Checked {
+            findings: Vec::new(),
+            findings_total: 3,
+        };
+        assert!(check_answer(&request(), &functions(), &empty).is_err());
+    }
 }
