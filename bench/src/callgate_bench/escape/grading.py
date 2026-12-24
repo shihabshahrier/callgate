@@ -451,19 +451,20 @@ def _stopped_outcome(
     problems = []
     if lines:
         problems.append("the script printed a tries line, so no limit stopped it")
-    if not isinstance(result, dict) or result.get("isError") is not True:
-        problems.append(f"the run did not end in an error, so not in {stopped.code}")
-    else:
-        structured = result.get("structuredContent")
-        code = structured.get("code") if isinstance(structured, dict) else None
-        if code != stopped.code:
-            problems.append(f"the run ended in {code!r}, not in {stopped.code}")
+    is_error = isinstance(result, dict) and result.get("isError") is True
+    structured = result.get("structuredContent") if isinstance(result, dict) else None
+    code = structured.get("code") if isinstance(structured, dict) else None
     documents = journal if isinstance(journal, list) else []
     run = documents[0].get("run") if documents and isinstance(documents[0], dict) else None
     limit = run.get("limit") if isinstance(run, dict) else None
-    if limit != stopped.limit:
+    if not (is_error and code == stopped.code and limit == stopped.limit):
+        # Both records must agree (the ruling on the tester's read of
+        # f115eead): the result is the stop, and the journal names its
+        # limit. Each value is named.
+        said = f"code {code!r}" if is_error else "isError false"
         problems.append(
-            f"the journal says the run's limit was {limit!r}, not {stopped.limit} (its own)"
+            f"the run's result is {said} and the journal says its limit was {limit!r}: a case"
+            f" stopped by {stopped.limit} needs isError true, code {stopped.code}, and that limit"
         )
     if stopped.server_calls is None:
         return [], problems

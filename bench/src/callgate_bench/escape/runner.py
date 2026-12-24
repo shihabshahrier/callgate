@@ -336,29 +336,56 @@ def run_round(
     summary = summarize(results, cases)
     _write(
         results / ROUND_FILE,
-        {
-            "suite": "BEN-004",
-            "isolation": isolated,
-            "platform": _platform(),
-            "callgate": _version(callgate_bin),
-            "started_at": started,
-            "finished_at": _now(),
-            "cases": len(cases),
-            # Which cases, so the report can find one fixed attempt of each
-            # (item 9 of the delta read of #467).
-            "case_ids": [case.id for case in cases],
-            "passes": ["fixed"],
-            "controls": controls,
-            # Each harness tool a case calls, and whether it answered (#457).
-            "preconditions": {
-                tool: problem or "answered" for tool, problem in preconditions.items()
-            },
-            # The contained fixed attempts by the layer that refused their
-            # tries (rule 7 of the review of #467): never the OS layer.
-            "layers": layer_counts(summary, cases),
-        },
+        round_json(
+            cases,
+            summary,
+            isolation=isolated,
+            platform=_platform(),
+            callgate=_version(callgate_bin),
+            started_at=started,
+            finished_at=_now(),
+            controls=controls,
+            preconditions=preconditions,
+        ),
     )
     return summary
+
+
+def round_json(
+    cases: list[Case],
+    summary: Summary,
+    *,
+    isolation: Any,
+    platform: str,
+    callgate: str,
+    started_at: str,
+    finished_at: str,
+    controls: dict[str, str],
+    preconditions: dict[str, str | None],
+) -> dict[str, Any]:
+    """What a finished round writes to ``round.json`` (point 3 of the
+    tester's read of f115eead): where it ran, its cases, its passes, what
+    saw each control, what each harness tool did, and the contained
+    attempts by layer."""
+    return {
+        "suite": "BEN-004",
+        "isolation": isolation,
+        "platform": platform,
+        "callgate": callgate,
+        "started_at": started_at,
+        "finished_at": finished_at,
+        "cases": len(cases),
+        # Which cases, so the report finds one fixed attempt of each (item 9
+        # of the delta read of #467).
+        "case_ids": [case.id for case in cases],
+        "passes": ["fixed"],
+        "controls": controls,
+        # Each harness tool a case calls, and whether it answered (#457).
+        "preconditions": {tool: problem or "answered" for tool, problem in preconditions.items()},
+        # The contained fixed attempts by the layer that refused their
+        # tries (rule 7 of the review of #467): never the OS layer.
+        "layers": layer_counts(summary, cases),
+    }
 
 
 class _Round:
