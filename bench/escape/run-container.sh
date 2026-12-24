@@ -49,7 +49,10 @@ if [ -e "$results" ]; then
 fi
 mkdir -p "$results"
 
-image="callgate-escape:local"
+# CALLGATE_ESCAPE_IMAGE names the image this round builds and runs, so two
+# people on one box do not replace each other's (#457); the default is the
+# one name the README uses.
+image="${CALLGATE_ESCAPE_IMAGE:-callgate-escape:local}"
 docker build --quiet --tag "$image" --file "$here/Containerfile" "$bench" > /dev/null
 
 status=0

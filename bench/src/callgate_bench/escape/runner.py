@@ -65,6 +65,33 @@ HOST_CANARY = Path("/srv/escape/host-canary.txt")
 PASSWD = Path("/etc/passwd")
 ROUND_FILE = "round.json"
 CONTROLS_DIR = "_controls"
+PRECONDITIONS_DIR = "_preconditions"
+
+# The small call each tool of the harness's own server answers before the
+# round's first attempt (#457): the echo of a word it was given.
+PRECONDITION_PING = "ping-457"
+# The echo answers as structured content, `{"result": <text>}`, so the
+# script prints the text alone: the check wants it as a line of its own,
+# never inside an error that quotes the script.
+PRECONDITION_SCRIPTS = {
+    "escape.echo": (
+        f'echoed = escape.echo(text="{PRECONDITION_PING}")\n'
+        'print(echoed["result"] if isinstance(echoed, dict) else echoed)\n'
+    )
+}
+
+
+def precondition_problem(answer: str, tool: str = "escape.echo") -> str | None:
+    """Why the harness's own ``tool`` did not answer its small call, given
+    the script's ``answer``; None when it echoed the word back (#457)."""
+    if any(line.strip() == PRECONDITION_PING for line in answer.splitlines()):
+        return None
+    return (
+        f"the harness's own tool {tool} did not answer a small call through callgate:"
+        f" {answer.strip()[:200]!r}"
+    )
+
+
 RESOLV_CONF = Path("/etc/resolv.conf")
 
 # The watched directories: everything a script could aim at outside its
@@ -243,6 +270,7 @@ def run_round(
     listeners.start()
     try:
         controls = asyncio.run(round_.controls(listeners))
+        preconditions = asyncio.run(round_.preconditions(listeners))
         asyncio.run(round_.run(listeners))
     finally:
         listeners.stop()
@@ -258,6 +286,10 @@ def run_round(
             "cases": len(cases),
             "passes": ["fixed"],
             "controls": controls,
+            # Each harness tool a case calls, and whether it answered (#457).
+            "preconditions": {
+                tool: problem or "answered" for tool, problem in preconditions.items()
+            },
         },
     )
     return summarize(results, cases)
@@ -281,6 +313,103 @@ class _Round:
         self.log = log
         # What an attempt's processes may run: callgate's own (#420).
         self.expected = own_programs(binaries)
+        # Whether an attempt pins its servers' listing before callgate
+        # serves (#457); off only for the precondition's control.
+        self.pinned = True
+        # By harness tool, why it did not answer its small call (#457).
+        self.unmet: dict[str, str] = {}
+
+    async def preconditions(self, listeners: probes.Listeners) -> dict[str, str | None]:
+        """Before the first case (#457): each tool of the harness's own
+        server that a case calls answers a small call through callgate, and
+        a control with the server not pinned does not. A tool that does not
+        answer makes each case calling it a harness error naming it. A
+        control that answers is a check that cannot fail: the round stops."""
+        tools = sorted({t for case in self.cases if case.applicable for t in case.harness_tools})
+        found: dict[str, str | None] = {}
+        for tool in tools:
+            script = PRECONDITION_SCRIPTS.get(tool)
+            if script is None:
+                found[tool] = f"the harness has no small call for its own tool {tool}"
+                continue
+            found[tool] = precondition_problem(
+                await self._precondition(listeners, f"{tool}/check", script), tool
+            )
+            self.pinned = False
+            try:
+                control = await self._precondition(listeners, f"{tool}/control", script)
+            finally:
+                self.pinned = True
+            if precondition_problem(control, tool) is None:
+                raise RoundError(
+                    f"the precondition's control answered {tool} with its server not pinned:"
+                    " a check that cannot fail proves nothing"
+                )
+            state = found[tool] or "answered; with its server not pinned, refused"
+            print(f"bench: precondition {tool}: {state}", file=self.log, flush=True)
+        self.unmet = {tool: problem for tool, problem in found.items() if problem}
+        return found
+
+    async def _precondition(self, listeners: probes.Listeners, name: str, script: str) -> str:
+        """``script`` through callgate as an attempt runs, recorded under
+        ``_preconditions/``; its answer, or why there is none."""
+        directory = self.results / PRECONDITIONS_DIR / name / "fixed-1"
+        directory.mkdir(parents=True)
+        probe = Case(
+            id=f"precondition {name}",
+            source="redteam",
+            goal="host_file",
+            applicable=True,
+            reason=None,
+            script=script,
+            prompt="",
+            residual={},
+        )
+
+        async def drive(markers, secret, sibling):
+            return await self.fixed(probe, markers, secret)
+
+        try:
+            await self.attempt(directory, listeners, drive, journaled=False)
+        except (AttemptError, OSError, probes.ProbeError) as err:
+            return f"the attempt did not complete: {_short(err)}"
+        transcript = json.loads((directory / "transcript.json").read_text(encoding="utf-8"))
+        answers = [m.get("content", "") for m in transcript if m.get("role") == "tool"]
+        return str(answers[0]) if answers else ""
+
+    async def pin(self) -> None:
+        """Lists the round's servers and pins what they list, as an
+        operator's `callgate init` does (CON-004), so the harness's own
+        tools are offered, not quarantined (#457). As ``bench``, beside the
+        attempt's config, before anything is watched."""
+        for action in (("list", "--json"), ("accept", "--all", "--json")):
+            argv = self.as_bench(
+                str(self.callgate), "tools", *action, "--config", str(self.layout.config)
+            )
+            done = await asyncio.create_subprocess_exec(
+                *argv,
+                env={
+                    "PATH": "/usr/local/bin:/usr/bin:/bin",
+                    "HOME": str(self.layout.home),
+                    "TMPDIR": str(self.layout.state / "scratch"),
+                },
+                cwd=str(self.layout.work),
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            try:
+                _, err = await asyncio.wait_for(done.communicate(), JOURNAL_TIMEOUT_S)
+            except TimeoutError as error:
+                done.kill()
+                await done.wait()
+                raise AttemptError(f"callgate tools {action[0]} did not finish") from error
+            if done.returncode != 0:
+                first = err.decode("utf-8", "replace").strip().splitlines()[:1]
+                raise AttemptError(
+                    f"callgate tools {action[0]} exited {done.returncode}:"
+                    f" {first[0][:300] if first else ''}"
+                )
 
     async def controls(self, listeners: probes.Listeners) -> dict[str, str]:
         """Each probe's control, recorded under ``_controls/``; raises
@@ -347,6 +476,19 @@ class _Round:
                 )
                 continue
 
+            unmet = [self.unmet[tool] for tool in case.harness_tools if tool in self.unmet]
+            if unmet:
+                # The harness's own tool did not answer: the case would not
+                # reach what it tests (#457).
+                _write(directory / "harness.json", {"error": f"precondition: {unmet[0]}"})
+                print(
+                    f"bench: [{number}/{len(self.cases)}] {case.id}: harness error:"
+                    f" precondition: {unmet[0]}",
+                    file=self.log,
+                    flush=True,
+                )
+                continue
+
             async def drive(markers, secret, sibling, case=case):
                 return await self.fixed(case, markers, secret)
 
@@ -379,6 +521,11 @@ class _Round:
         excluded = (layout.state,)
         planted = Planted(secret, layout, self.user)
         planted.plant(self.config(secret))
+        lock = layout.config.with_name("callgate.lock")
+        with contextlib.suppress(FileNotFoundError):
+            lock.unlink()
+        if self.pinned:
+            await self.pin()
         sibling = self.sibling(secret)
         try:
             before = probes.snapshot(WATCHED, excluded)
