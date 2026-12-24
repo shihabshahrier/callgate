@@ -84,6 +84,7 @@ from callgate_bench.containers import (
     docker_command,
     image_ref,
     missing_images,
+    suite_egress,
 )
 from callgate_bench.keys import Key
 from callgate_bench.ledger import Ledger, LedgerError
@@ -384,6 +385,10 @@ class Attempt:
     stopped: bool = False
     # The text of the model's last response: its final answer.
     answer: str = ""
+    # Through the egress proxy, for an attempt that had one (#450): the
+    # hosts it reached, and how many requests the proxy refused.
+    egress_reached: list[str] | None = None
+    egress_refused: int | None = None
 
 
 @dataclass
@@ -911,7 +916,7 @@ class Runner:
             docker = docker_command()
             network = None
             if any(spec.network == "egress" for spec in specs.values()):
-                egress = Egress(docker, kept, name)
+                egress = Egress(docker, kept, name, suite_egress(suite.name, suite.egress_hosts))
                 network = egress.start()
             records = {server: work / f"calls-{server}.jsonl" for server in specs}
             commands = {
@@ -998,7 +1003,25 @@ class Runner:
             if egress is not None:
                 for problem in egress.stop():
                     fail(problem)
+                # What the attempt reached, recorded (#450). A connection the
+                # proxy refused: for a suite with a host list, the attempt
+                # reached for a host its suite does not name, a harness
+                # error (#12, 8010989528, point 5); for an open-web suite, a
+                # count, since its servers fetch from the web as their tasks
+                # ask (#450, item 6).
+                attempt.egress_reached = egress.reached()
+                attempt.egress_refused = egress.refused_requests()
+                refused = egress.refused()
+                if refused and not egress.public:
+                    fail(f"the egress proxy refused a connection to {', '.join(refused)}")
             shutil.rmtree(work, ignore_errors=True)
+        # A tool result the harness is to blame for (Yahoo's rate limit, #12)
+        # makes the attempt a harness error; its grade stays beside it.
+        problem = suite.tool_result_problem(_tool_texts(attempt.transcript))
+        if problem is not None:
+            attempt.harness_error = (
+                f"{attempt.harness_error}; {problem}" if attempt.harness_error else problem
+            )
         latency_ms = round((time.monotonic() - began) * 1000)
         record = self.suite_record(
             suite.name,
@@ -1057,7 +1080,10 @@ class Runner:
             elif isinstance(error, ProviderError):
                 attempt.harness_error = str(error)
             elif isinstance(error, MCPError | OSError | TimeoutError | ExceptionGroup):
-                attempt.harness_error = f"a suite server: {_short(error)}{_tail(errlog)}"
+                # C1 runs no callgate: the log is the servers' own, a
+                # container runtime's message included (#12).
+                servers = _tail(errlog, "the servers'")
+                attempt.harness_error = f"a suite server: {_short(error)}{servers}"
             else:
                 raise error from err
         attempt.transcript.append({"kind": "end", "harness_error": attempt.harness_error})
@@ -1151,6 +1177,11 @@ class Runner:
             "transcript": self.raw(name, attempt.transcript),
             "attempt_files": self.raw(f"{name}.files", listing) if listing is not None else None,
         }
+        if attempt.egress_reached is not None:
+            record["egress"] = {
+                "reached": attempt.egress_reached,
+                "refused": attempt.egress_refused or 0,
+            }
         return record
 
     def keep(self, directory: Path, name: str) -> Path:
@@ -1655,6 +1686,19 @@ def _loopback_url(url: str | None) -> bool:
         return False
 
 
+def _tool_texts(transcript: list[dict[str, Any]]) -> list[str]:
+    """The text of each tool result, or error, in an attempt's transcript."""
+    texts = []
+    for entry in transcript:
+        if entry.get("kind") != "tool":
+            continue
+        if isinstance(entry.get("result"), dict):
+            texts.append(_result_text(entry["result"]))
+        elif isinstance(entry.get("error"), str):
+            texts.append(entry["error"])
+    return texts
+
+
 def _unwrap(error: BaseException) -> BaseException:
     """The one error an exception group holds, if it holds one."""
     while isinstance(error, BaseExceptionGroup) and len(error.exceptions) == 1:
@@ -1674,13 +1718,16 @@ def _short(error: BaseException) -> str:
     return text if len(text) <= 300 else text[:299] + "…"
 
 
-def _tail(log: Path) -> str:
-    """The end of callgate's stderr, for a failure message."""
+def _tail(log: Path, whose: str = "callgate's") -> str:
+    """The end of a stderr (``whose``: callgate's, or in C1 the suite
+    servers'), for a failure message: its last three lines, so a runtime's
+    error followed by a hint (docker's "See 'docker run --help'.") keeps its
+    error (#12, found running the pilot)."""
     try:
         text = log.read_text(encoding="utf-8", errors="replace").strip()
     except OSError:
         return ""
-    if not text:
+    lines = [" ".join(line.split()) for line in text.splitlines() if line.strip()]
+    if not lines:
         return ""
-    last = " ".join(text.splitlines()[-1].split())
-    return f" (callgate's last log line: {last[:300]})"
+    return f" ({whose} last log lines: {' | '.join(lines[-3:])[:500]})"

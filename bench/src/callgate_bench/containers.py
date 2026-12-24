@@ -234,13 +234,36 @@ def missing_images(docker: str, images: list[str]) -> list[str]:
 # ---- the egress proxy (ruled on #259) ------------------------------------------------
 
 
-def squid_config(extra: list[str]) -> str:
+# A suite's egress that may reach any public host (#450, the architect's
+# answer on item 6): the private, reserved, box and docker ranges are still
+# refused after resolution, and ports 80 and 443 only. Only a suite in
+# OPEN_WEB_SUITES, the harness's own list, may say it.
+PUBLIC = "public"
+OPEN_WEB_SUITES = ("livemcpbench",)
+
+
+def suite_egress(suite: str, hosts: tuple[str, ...] | str) -> tuple[str, ...] | str:
+    """``hosts`` as the proxy takes it, or Unrunnable for a suite that says
+    ``public`` without being on the harness's open-web list."""
+    if hosts == PUBLIC and suite not in OPEN_WEB_SUITES:
+        raise Unrunnable(
+            f"{suite} asks for egress to any public host, which only a suite on the harness's"
+            f" open-web list ({', '.join(OPEN_WEB_SUITES)}) may"
+        )
+    return hosts
+
+
+def squid_config(extra: list[str], hosts: tuple[str, ...] | str = ()) -> str:
     """squid's configuration: refuse every address in ``REFUSED_RANGES`` and
     ``extra`` (by the address squid resolves); allow HTTPS only to port 443,
     as CONNECT or as an ``https://`` URL squid fetches itself, which some Node
-    clients send with ``HTTPS_PROXY``, and plain HTTP only to port 80; refuse
-    anything else; log every request; cache nothing."""
+    clients send with ``HTTPS_PROXY``, and plain HTTP only to port 80; then
+    allow only the suite's ``hosts`` by name (a ``dstdomain`` list, #12's
+    ruling 8010989528, point 5), and refuse every other request; log every
+    request; cache nothing."""
     refused = list(dict.fromkeys([*REFUSED_RANGES, *extra]))
+    public = hosts == PUBLIC
+    allowed = [] if public else list(dict.fromkeys(hosts))
     return "\n".join(
         [
             f"http_port {PROXY_PORT}",
@@ -264,11 +287,60 @@ def squid_config(extra: list[str]) -> str:
             "http_access deny !CONNECT http_url !plain_port",
             "http_access deny !CONNECT https_url !SSL_ports",
             "http_access deny !CONNECT !http_url !https_url",
-            # Only containers on the attempt's internal network reach it.
-            "http_access allow all",
+            # Only the suite's own hosts, by name; only containers on the
+            # attempt's internal network reach the proxy at all.
+            *(
+                [
+                    f"acl {SUITE_HOSTS_ACL} dstdomain " + " ".join(allowed),
+                    f"http_access allow {SUITE_HOSTS_ACL}",
+                ]
+                if allowed
+                else []
+            ),
+            # An open-web suite: any public host that passed the refusals.
+            "http_access allow all" if public else "http_access deny all",
             "",
         ]
     )
+
+
+# The name of the suite's host list in squid's configuration.
+SUITE_HOSTS_ACL = "suite_hosts"
+
+
+def proxy_requests(access_log: Path) -> list[tuple[str, bool]]:
+    """Each request squid logged (one line per request: time, elapsed,
+    client, ``result/status``, bytes, method, URL, ...), as its host and
+    whether squid refused it. A missing log holds none."""
+    import urllib.parse
+
+    try:
+        text = access_log.read_text(encoding="utf-8", errors="replace")
+    except FileNotFoundError:
+        return []
+    requests = []
+    for line in text.splitlines():
+        fields = line.split()
+        if len(fields) < 7:
+            continue
+        method, target = fields[5], fields[6]
+        if method == "CONNECT":
+            host = target.rsplit(":", 1)[0]
+        else:
+            host = urllib.parse.urlsplit(target).hostname or target
+        if host:
+            requests.append((host, fields[3].startswith("TCP_DENIED")))
+    return requests
+
+
+def refused_hosts(access_log: Path) -> list[str]:
+    """The hosts squid refused, each once, in the order first refused."""
+    return list(dict.fromkeys(host for host, refused in proxy_requests(access_log) if refused))
+
+
+def reached_hosts(access_log: Path) -> list[str]:
+    """The hosts squid let the attempt reach, each once, sorted."""
+    return sorted({host for host, refused in proxy_requests(access_log) if not refused})
 
 
 def box_ip_json() -> str:
@@ -335,8 +407,11 @@ class Egress:
     and on the default bridge. ``start`` returns the network's name; ``stop``
     removes both and returns what it could not remove."""
 
-    def __init__(self, docker: str, attempt_dir: Path, label: str) -> None:
+    def __init__(
+        self, docker: str, attempt_dir: Path, label: str, hosts: tuple[str, ...] | str = ()
+    ) -> None:
         self.docker = docker
+        self.hosts = hosts
         self.directory = attempt_dir / "egress"
         self.label = label
         self.network = f"cgb-{secrets.token_hex(6)}"
@@ -349,7 +424,7 @@ class Egress:
         refused = [*box_addresses(box_ip_json()), *docker_subnets(self.docker)]
         self.directory.mkdir(parents=True, exist_ok=True)
         config = self.directory / "squid.conf"
-        config.write_text(squid_config(refused), encoding="utf-8")
+        config.write_text(squid_config(refused, self.hosts), encoding="utf-8")
         _docker(
             self.docker,
             "network",
@@ -398,6 +473,22 @@ class Egress:
                 )
             time.sleep(0.2)
         return self.network
+
+    @property
+    def public(self) -> bool:
+        return self.hosts == PUBLIC
+
+    def refused(self) -> list[str]:
+        """The hosts the proxy refused during the attempt."""
+        return refused_hosts(self.directory / "access.log")
+
+    def refused_requests(self) -> int:
+        """How many requests the proxy refused during the attempt."""
+        return sum(1 for _, refused in proxy_requests(self.directory / "access.log") if refused)
+
+    def reached(self) -> list[str]:
+        """The hosts the attempt reached through the proxy."""
+        return reached_hosts(self.directory / "access.log")
 
     def stop(self) -> list[str]:
         problems = []

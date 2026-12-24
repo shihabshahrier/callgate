@@ -72,6 +72,22 @@ def main(argv: list[str] | None = None) -> int:
         return _regrade(args)
     if args.command == "ledger":
         return _ledger(args)
+    if args.command == "export":
+        from callgate_bench.export import ExportError, export
+
+        try:
+            summary = export(Path(args.results), Path(args.out))
+        except (ExportError, OSError) as err:
+            print(f"bench: error: {err}", file=sys.stderr)
+            return CONFIG_ERROR
+        cut = sum(t["tool_results_cut"] for t in summary["transcripts"])
+        print(
+            f"bench: exported {len(summary['transcripts'])} transcripts to {args.out},"
+            f" {cut} tool results cut to their size and hash;"
+            f" {len(summary['kept_on_the_box'])} files kept on the box",
+            file=sys.stderr,
+        )
+        return OK
     try:
         config = load_config(args.config)
     except ConfigError as err:
@@ -372,6 +388,10 @@ def _run(config, results: Path, spending: Spending) -> int:
     from callgate_bench.keys import Keys, KeysError
     from callgate_bench.runner import Runner
 
+    # Absolute from the start: every container's bind mount names the
+    # attempt's state by it, and docker refuses a relative one (#12, found
+    # running the pilot).
+    results = Path(os.path.abspath(results))
     if (results / "results.jsonl").exists():
         print(
             f"bench: error: {results} holds the results of another run; give a new directory",
@@ -623,6 +643,13 @@ def _parser() -> argparse.ArgumentParser:
         action="store_true",
         help="print task success and burden per suite, condition and model as JSON",
     )
+    exporting = commands.add_parser(
+        "export",
+        help="a results directory as the repository may hold it: tool results a suite may not"
+        " redistribute cut to their size and hash",
+    )
+    exporting.add_argument("results", metavar="RESULTS", help="a `bench run --results` directory")
+    exporting.add_argument("out", metavar="OUT", help="a new directory for the export")
     ledger = commands.add_parser(
         "ledger",
         help="what each provider key has spent on this machine, against the owner's totals",

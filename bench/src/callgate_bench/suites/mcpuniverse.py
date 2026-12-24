@@ -36,9 +36,36 @@ SERVERS = {
 }
 
 
+# What MCP-Universe's yfinance server hands the model when Yahoo Finance
+# rate-limits it: it catches yfinance's `YFRateLimitError` and returns its
+# text as the tool's answer (fixed at the pinned yfinance 0.2.61). The model
+# then answers without the data (#12, ruling (a) of 2026-12-23).
+YAHOO_RATE_LIMITED = "Too Many Requests. Rate limited. Try after a while."
+
+
 class McpUniverse(Suite):
     name = "mcp-universe"
     parts = ("servers",)
+    # Yahoo Finance's data: never redistributed (ruling 8010989528, point 3).
+    results_redistributable = False
+    # What its yfinance server reaches: the hosts the pilot's attempts
+    # reached, as ruled (8010989528, point 5).
+    egress_hosts = (
+        "fc.yahoo.com",
+        "query1.finance.yahoo.com",
+        "query2.finance.yahoo.com",
+        "markets.businessinsider.com",
+    )
+
+    def tool_result_problem(self, results: list[str]) -> str | None:
+        """A tool result holding Yahoo Finance's rate-limit message: the data
+        never reached the model, so the attempt measures the address it ran
+        from, not the model."""
+        for text in results:
+            if YAHOO_RATE_LIMITED in text:
+                line = next(line for line in text.splitlines() if YAHOO_RATE_LIMITED in line)
+                return f"Yahoo Finance rate-limited a tool call: {line.strip()[:200]}"
+        return None
 
     def _task_files(self) -> list[Path]:
         base = self.root / "mcpuniverse/benchmark/configs/mcpuniverse/financial_analysis"

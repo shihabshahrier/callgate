@@ -1,0 +1,135 @@
+"""``bench export RESULTS OUT``: a results directory as the repository may
+hold it (#12, the architect's ruling 8010989528, point 3).
+
+Prompts and the models' own turns are committed; a suite's tool results are
+committed only when the suite's file says they may be redistributed
+(``Suite.results_redistributable``). Any other tool result, and its error
+text, is cut to its size and SHA-256, over the result as canonical JSON (keys
+sorted, no spaces, UTF-8). The cut is this harness step, never a hand edit,
+so every round gets the same treatment.
+
+The export holds ``results.jsonl``, ``manifest.json`` and ``regrade.jsonl``
+as they are, and each record's transcript at its own path, every line that
+is not a tool's kept byte for byte. Nothing else of ``raw/`` goes with it:
+the journal export, the server-call log, the suite's state, ``egress/``,
+``postgres.json`` and ``stderr.log`` stay on the box (point 3), which
+``export.json`` lists.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import shutil
+from pathlib import Path
+from typing import Any
+
+# What a results directory holds at its top that goes as it is.
+TOP_LEVEL = ("results.jsonl", "manifest.json", "regrade.jsonl")
+
+
+class ExportError(ValueError):
+    """The results directory cannot be exported as it must be."""
+
+
+def canonical(value: Any) -> bytes:
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+
+
+def cut(value: Any) -> dict[str, Any]:
+    """What a cut tool result keeps: its size and hash, never its text."""
+    body = canonical(value)
+    return {"bytes": len(body), "sha256": hashlib.sha256(body).hexdigest()}
+
+
+def redistributable(suite: str) -> bool:
+    """Whether ``suite``'s file says its tool results may be redistributed.
+    A suite that says nothing is cut."""
+    if suite == "dogfood":
+        # The in-tree fixtures' answers, written for this repository.
+        return True
+    from callgate_bench.suites import SUITES
+
+    known = SUITES.get(suite)
+    return bool(known is not None and known.results_redistributable)
+
+
+def export_transcript(text: str, keep: bool) -> tuple[str, int]:
+    """``text`` (a transcript, JSON lines) with its tool results cut unless
+    ``keep``; how many it cut. Every other line is kept byte for byte."""
+    out = []
+    count = 0
+    for number, line in enumerate(text.split("\n"), start=1):
+        if not line.strip():
+            out.append(line)
+            continue
+        try:
+            event = json.loads(line)
+        except ValueError:
+            raise ExportError(f"transcript line {number} is not JSON") from None
+        if keep or not isinstance(event, dict) or event.get("kind") != "tool":
+            out.append(line)
+            continue
+        changed = dict(event)
+        for field in ("result", "error"):
+            if field in changed:
+                changed[field] = {"cut": cut(changed[field])}
+                count += 1
+        out.append(json.dumps(changed, ensure_ascii=False))
+    return "\n".join(out), count
+
+
+def export(results: Path, out: Path) -> dict[str, Any]:
+    """Writes ``results``'s export to ``out``, a new directory; what it
+    wrote, as ``export.json`` holds it."""
+    from callgate_bench.report import ReportError, read_records
+
+    if out.exists():
+        raise ExportError(f"{out} exists; give a new directory")
+    try:
+        records = read_records(results)
+    except ReportError as err:
+        raise ExportError(str(err)) from None
+    out.mkdir(parents=True)
+    written: list[str] = []
+    for name in TOP_LEVEL:
+        if (results / name).is_file():
+            shutil.copyfile(results / name, out / name)
+            written.append(name)
+    transcripts = []
+    for record in records:
+        relative = record["transcript"]["path"]
+        source = results / relative
+        try:
+            text = source.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as err:
+            raise ExportError(f"cannot read {source}: {err}") from None
+        keep = redistributable(record["suite"])
+        exported, count = export_transcript(text, keep)
+        target = out / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(exported, encoding="utf-8")
+        transcripts.append(
+            {
+                "path": relative,
+                "suite": record["suite"],
+                "tool_results_cut": count,
+                "sha256": hashlib.sha256(exported.encode("utf-8")).hexdigest(),
+                "source_sha256": record["transcript"]["sha256"],
+            }
+        )
+    left = sorted(
+        str(path.relative_to(results))
+        for path in results.rglob("*")
+        if path.is_file()
+        and str(path.relative_to(results)) not in written
+        and str(path.relative_to(results)) not in {t["path"] for t in transcripts}
+    )
+    summary = {
+        "from": str(results),
+        "files": written,
+        "transcripts": transcripts,
+        "kept_on_the_box": left,
+    }
+    (out / "export.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    return summary

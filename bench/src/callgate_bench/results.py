@@ -214,6 +214,17 @@ _SCHEMA["properties"]["attempt_files"] = {
 }
 
 
+# Optional, present only for an attempt that went through the egress proxy
+# (#450): the hosts it reached, and how many requests the proxy refused,
+# which for an open-web suite is counted, not a harness error.
+_SCHEMA["properties"]["egress"] = _object(
+    {
+        "reached": {"type": "array", "items": {"type": "string", "minLength": 1}},
+        "refused": _COUNT,
+    }
+)
+
+
 def result_schema() -> dict[str, Any]:
     """Return the JSON Schema (draft 2020-12) for one result record."""
     return copy.deepcopy(_SCHEMA)
