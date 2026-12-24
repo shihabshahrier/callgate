@@ -711,3 +711,19 @@ def test_ben_001_ledger_add_check_says_what_it_would_add_and_writes_nothing() ->
     assert nothing.code != 0, nothing.out
     assert ledger_path(home()).read_bytes() == before
     assert _names_count(nothing.err, 3), nothing.err
+
+
+def test_ben_001_ledger_add_refuses_a_regrade_line_with_no_attempt_or_previous(
+    tmp_path: Path,
+) -> None:
+    # The architect's read of #484: a regrade's cost is known by the attempt
+    # it judged and the judge record it moved aside; a line that names
+    # neither cannot be counted once, so the add is refused, naming it, and
+    # the ledger is unchanged.
+    rerun = _results_481(tmp_path / "rerun-round", RERUN_481)
+    with (rerun / "regrade.jsonl").open("w") as out:
+        out.write(json.dumps({"attempt": "dogfood-t1-C2", "cost_usd": 0.05}) + "\n")
+    added = run_bench("ledger", "add", "--from", rerun)
+    assert added.code != 0, added.err
+    assert "regrade.jsonl" in added.err and "line 1" in added.err, added.err
+    assert not ledger_path(home()).exists() or not ledger_lines(home())
