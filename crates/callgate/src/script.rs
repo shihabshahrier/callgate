@@ -3906,6 +3906,23 @@ pub(crate) async fn approval_journaled(calls: &Calls) {
     let _ = calls;
 }
 
+/// The test stage `outcome_journaled` (test-hooks builds only; item 2 of
+/// the architect's delta read of #466 at `b757a8dd`): a claimer that ends
+/// a stored run whose request has no approval row `unknown_outcome` holds
+/// here once the `unknown` result it journaled is in the store, before the
+/// run's end, so a test can stop its claimer there. Without the feature it
+/// does nothing, and waits for no store.
+async fn outcome_journaled(calls: &Calls, run_id: &str) {
+    #[cfg(feature = "test-hooks")]
+    {
+        if calls.journal().flush_run(run_id).await.is_ok() {
+            crate::approvals::terminal::hold_if_asked("outcome_journaled").await;
+        }
+    }
+    #[cfg(not(feature = "test-hooks"))]
+    let _ = (calls, run_id);
+}
+
 /// The first request of `waits` with no row in the approvals store
 /// (#462), in the order the stored run's sealed state lists them. A
 /// request that cannot be read is an error (item 4 of the review of #466):
@@ -4128,6 +4145,7 @@ pub(crate) async fn end_claimed_missing(
             .journal()
             .result(callgate_journal::ResultRecord::unknown_outcome(run_id, seq))
             .await;
+        outcome_journaled(calls, run_id).await;
     }
     let answer = error_result(&error);
     let ended = calls
