@@ -825,4 +825,200 @@ mod tests {
         assert_eq!(found.len(), 1, "{found:?}");
         assert_eq!(found[0].2, "list_issues");
     }
+
+    // --- #251, (B): calls to tools whose stub takes `**kwargs` ----------------------------
+
+    /// The six rows of the architect's answer (B) on #251 (comment
+    /// 8012359249), as the stub generator writes them: no `properties` and
+    /// not closed; `additionalProperties: int`; closed; declared parameters
+    /// and `additionalProperties: true`; declared parameters only; a stub
+    /// the bound or the visit budget cut.
+    const ROWS: &str = "# server: svc · 6 tools\n\
+                        \"\"\"Server `svc` is `svc` in scripts.\"\"\"\n\
+                        from typing import Any\n\n\
+                        def open_any(**kwargs: Any) -> Any: ...\n\
+                        def typed(**kwargs: int) -> Any: ...\n\
+                        def closed() -> Any: ...\n\
+                        def more(*, key: str, **kwargs: Any) -> Any: ...\n\
+                        def strict(*, key: str) -> Any: ...\n\
+                        def cut(**kwargs: Any) -> Any: ...\n";
+
+    /// The findings at each call of `script`, one call per line, against
+    /// [`ROWS`]: `(line, kind, argument)`.
+    fn verdicts(script: &str) -> Vec<(u32, FindingKind, Option<String>)> {
+        let request = CheckRequest {
+            script: script.to_owned(),
+            stubs: ROWS.to_owned(),
+            callable: [
+                "svc.open_any",
+                "svc.typed",
+                "svc.closed",
+                "svc.more",
+                "svc.strict",
+                "svc.cut",
+            ]
+            .map(String::from)
+            .to_vec(),
+        };
+        findings(&Checker::default().check(&request))
+            .into_iter()
+            .map(|(line, kind, _, argument)| (line, kind, argument))
+            .collect()
+    }
+
+    /// The findings of `script` against [`ROWS`], whole.
+    fn row_findings(script: &str) -> Vec<Finding> {
+        let request = CheckRequest {
+            script: script.to_owned(),
+            stubs: ROWS.to_owned(),
+            callable: ["svc.open_any", "svc.typed", "svc.more", "svc.strict"]
+                .map(String::from)
+                .to_vec(),
+        };
+        match Checker::default().check(&request) {
+            CheckerMessage::Checked { findings, .. } => findings,
+            other => panic!("not checked: {other:?}"),
+        }
+    }
+
+    /// What a finding says the tool takes, and the argument's type.
+    fn expected(finding: &Finding) -> (Vec<&str>, Option<&str>) {
+        (
+            finding.expected.iter().map(String::as_str).collect(),
+            finding.expected_type.as_deref(),
+        )
+    }
+
+    fn at(line: u32, kind: FindingKind, argument: &str) -> (u32, FindingKind, Option<String>) {
+        (
+            line,
+            kind,
+            Some(argument.to_owned()).filter(|a| !a.is_empty()),
+        )
+    }
+
+    /// Row 1: any keyword is taken; a positional argument still refuses.
+    #[test]
+    fn exe_005_an_open_tool_takes_any_keyword_and_no_positional_argument() {
+        let found = verdicts(
+            "svc.open_any(order='o-' + '1', n=3)\n\
+             svc.open_any(anything=None)\n\
+             svc.open_any('o-1')\n",
+        );
+        assert_eq!(
+            found.iter().map(|f| (f.0, f.1)).collect::<Vec<_>>(),
+            [(3, FindingKind::PositionalArgument)],
+            "{found:?}"
+        );
+        // What the finding says the tool takes is its stub's `**kwargs`,
+        // not "no arguments".
+        let whole = row_findings("svc.open_any('o-1')\n");
+        assert_eq!(whole.len(), 1, "{whole:?}");
+        assert_eq!(expected(&whole[0]), (vec!["**kwargs"], None));
+    }
+
+    /// Row 2: each keyword is checked against the `**kwargs` type.
+    #[test]
+    fn exe_005_typed_keywords_are_checked_against_their_type() {
+        let found = verdicts(
+            "svc.typed(n=3, m=4)\n\
+             svc.typed(n='three')\n\
+             svc.typed(3)\n",
+        );
+        assert_eq!(
+            found.iter().map(|f| (f.0, f.1)).collect::<Vec<_>>(),
+            [
+                (2, FindingKind::ArgumentType),
+                (3, FindingKind::PositionalArgument)
+            ],
+            "{found:?}"
+        );
+        assert_eq!(found[0], at(2, FindingKind::ArgumentType, "n"));
+        // The keyword's type is the `**kwargs` annotation.
+        let whole = row_findings("svc.typed(n='three')\n");
+        assert_eq!(whole.len(), 1, "{whole:?}");
+        assert_eq!(expected(&whole[0]), (vec!["**kwargs"], Some("int")));
+    }
+
+    /// Row 3: a closed tool without properties takes no argument.
+    #[test]
+    fn exe_005_a_closed_tool_without_properties_takes_no_argument() {
+        let found = verdicts(
+            "svc.closed()\n\
+             svc.closed(order='o-1')\n\
+             svc.closed('o-1')\n",
+        );
+        assert_eq!(
+            found.iter().map(|f| (f.0, f.1)).collect::<Vec<_>>(),
+            [
+                (2, FindingKind::UnknownArgument),
+                (3, FindingKind::PositionalArgument)
+            ],
+            "{found:?}"
+        );
+        assert_eq!(found[0], at(2, FindingKind::UnknownArgument, "order"));
+    }
+
+    /// Row 4: declared parameters and more keywords. A misspelt declared
+    /// name is one of the keywords, so only the missing required one
+    /// refuses.
+    #[test]
+    fn exe_005_declared_parameters_with_more_keywords() {
+        let found = verdicts(
+            "svc.more(key='k', extra=1)\n\
+             svc.more(kye='k')\n\
+             svc.more('k')\n",
+        );
+        assert_eq!(
+            found.iter().map(|f| (f.0, f.1)).collect::<Vec<_>>(),
+            [
+                (2, FindingKind::MissingArgument),
+                (3, FindingKind::PositionalArgument),
+                (3, FindingKind::MissingArgument)
+            ],
+            "{found:?}"
+        );
+        assert_eq!(found[0], at(2, FindingKind::MissingArgument, "key"));
+        let whole = row_findings("svc.more(kye='k')\n");
+        assert_eq!(whole.len(), 1, "{whole:?}");
+        assert_eq!(expected(&whole[0]), (vec!["key", "**kwargs"], None));
+    }
+
+    /// Row 5: declared parameters only. A misspelt name and an extra one
+    /// refuse.
+    #[test]
+    fn exe_005_declared_parameters_only() {
+        let found = verdicts(
+            "svc.strict(key='k')\n\
+             svc.strict(kye='k')\n\
+             svc.strict(key='k', extra=1)\n\
+             svc.strict('k')\n",
+        );
+        assert_eq!(
+            found.iter().map(|f| (f.0, f.1)).collect::<Vec<_>>(),
+            [
+                (2, FindingKind::UnknownArgument),
+                (2, FindingKind::MissingArgument),
+                (3, FindingKind::UnknownArgument),
+                (4, FindingKind::PositionalArgument),
+                (4, FindingKind::MissingArgument)
+            ],
+            "{found:?}"
+        );
+        assert_eq!(found[0], at(2, FindingKind::UnknownArgument, "kye"));
+        assert_eq!(found[2], at(3, FindingKind::UnknownArgument, "extra"));
+        let whole = row_findings("svc.strict(kye='k')\n");
+        assert_eq!(expected(&whole[0]), (vec!["key"], None));
+    }
+
+    /// Row 6: a cut stub takes any keyword, as row 1.
+    #[test]
+    fn exe_005_a_cut_tool_takes_any_keyword_and_no_positional_argument() {
+        let found = verdicts("svc.cut(p={'deep_field': 'x'})\nsvc.cut(1)\n");
+        assert_eq!(
+            found.iter().map(|f| (f.0, f.1)).collect::<Vec<_>>(),
+            [(2, FindingKind::PositionalArgument)],
+            "{found:?}"
+        );
+    }
 }

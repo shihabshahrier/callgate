@@ -47,6 +47,7 @@ mod meta_tools;
 mod model_errors;
 mod numeric_secrets;
 mod observed_types;
+mod open_schemas;
 mod open_world;
 mod output;
 mod parallel_calls;
