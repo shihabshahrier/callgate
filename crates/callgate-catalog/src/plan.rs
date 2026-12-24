@@ -52,6 +52,10 @@ pub const MAX_NODES: usize = 1_000_000;
 pub const MAX_CHAIN: usize = 10_000;
 /// The stack of the thread a script is parsed, walked and dropped on.
 pub const STACK_BYTES: usize = 64 * 1024 * 1024;
+/// Deepest syntax tree the extractor walks, as
+/// [`callgate_proto::tree::measure`] counts it (#486): room for the chain
+/// bound twice over and ten nodes for each level of nesting.
+pub const MAX_DEPTH: usize = 22_000;
 /// Most characters of an expression a dynamic argument shows. The request
 /// cuts it there once the text is redacted, so a cut never leaves part of
 /// a secret (finding 3 of the review of #288).
@@ -222,6 +226,11 @@ impl std::error::Error for PlanError {}
 /// dropped on a thread of its own with a [`STACK_BYTES`] stack.
 pub fn extract(source: &str, tools: &Tools) -> Result<Plan, PlanError> {
     prescan(source)?;
+    on_plan_thread(source, tools)
+}
+
+/// [`extract_here`] on the extractor's own thread, past the scan.
+fn on_plan_thread(source: &str, tools: &Tools) -> Result<Plan, PlanError> {
     std::thread::scope(|scope| {
         std::thread::Builder::new()
             .name("callgate-plan".into())
