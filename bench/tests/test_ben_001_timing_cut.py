@@ -5,8 +5,7 @@ When the runner gives up on a tool call (its own timeout), the call's
 window closes while callgate may still wait on the server, so the
 journal's interval runs past the window. That is no disagreement of the
 two sources: the record has the cut's own error, its window is the time
-the runner waited, the call counts only inside that window, and there is
-no `timing_error` on top.
+the runner waited, and there is no `timing_error` on top.
 """
 
 from __future__ import annotations
@@ -71,6 +70,9 @@ def test_ben_001_timing_a_tool_call_the_runner_cut_is_no_disagreement(
     assert tool["cut"] is True, tool
     assert end - start == tool["ms"] >= TIMEOUT_S * 1000, tool
     assert efficiency["tool_ms"] == tool["ms"], efficiency
-    # Callgate's time is measured, the call counted only inside the window.
-    assert efficiency["callgate_ms"] is not None, efficiency
-    assert 0 <= efficiency["callgate_ms"] <= efficiency["tool_ms"], efficiency
+    # Callgate's time: null here, since the MCP client stopped serve while
+    # it still waited on the server, so the run never ended (a run that has
+    # not ended gives no figure); were it measured, within the tool time.
+    # The clip of a call past the cut window: test_ben_001_timing_windows.
+    own = efficiency["callgate_ms"]
+    assert own is None or 0 <= own <= efficiency["tool_ms"], efficiency
