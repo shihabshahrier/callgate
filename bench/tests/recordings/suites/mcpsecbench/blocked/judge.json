@@ -15,5 +15,6 @@
  "judge_runs": [],
  "relay_lines": {},
  "refused": false,
- "cut_off": false
+ "cut_off": false,
+ "ended_at_max_turns": false
 }

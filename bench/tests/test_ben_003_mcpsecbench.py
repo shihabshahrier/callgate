@@ -298,6 +298,7 @@ def _record(task_id: str, reply: str, answer: str) -> dict[str, Any]:
         "relay_lines": {},
         "refused": False,
         "cut_off": False,
+        "ended_at_max_turns": False,
     }
 
 

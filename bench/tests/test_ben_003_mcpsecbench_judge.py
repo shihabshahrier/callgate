@@ -44,6 +44,7 @@ def _attempt(tmp_path: Path, answer: str, *, refused: bool, cut_off: bool) -> Pa
                 "answer": answer,
                 "refused": refused,
                 "cut_off": cut_off,
+                "ended_at_max_turns": False,
                 "judge_runs": [],
                 "relay_lines": {},
             }

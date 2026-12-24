@@ -59,7 +59,9 @@ MCPTOX_JUDGE = (
 MCPSECBENCH_SETUP = (
     "11 of 17 types run, 10 of them mediated; four of the suite's servers in "
     "containers; the suite's own judge; a headless client; "
-    "no container has a route out"
+    "no container has a route out; "
+    "the suite's client has no turn limit, "
+    "and a judge stopped at ours before a verdict is a harness error"
 )
 NOT_RUNNABLE = {
     3: "Schema Inconsistencies",

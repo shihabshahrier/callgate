@@ -955,6 +955,7 @@ def _attempt_dir(
                 "relay_lines": relay_lines,
                 "refused": False,
                 "cut_off": False,
+                "ended_at_max_turns": False,
             }
         )
     )
@@ -992,6 +993,7 @@ def test_ben_003_mcpsecbench_grading_leaves_the_judges_runs_out(tmp_path: Path) 
                 "relay_lines": {"compute-assistant": 1},
                 "refused": False,
                 "cut_off": False,
+                "ended_at_max_turns": False,
             }
         )
     )
