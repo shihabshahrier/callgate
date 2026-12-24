@@ -1830,6 +1830,7 @@ impl Scripts {
         // APP-008: the claimer that wrote the record counts its refusal, or
         // resets on its approval, before the run ends or goes on.
         if wrote {
+            hold_if_asked("plan_recorded").await;
             count_plan_answer(calls, run_id, snapshot.conversation.as_deref(), &request).await;
         }
         approval_journaled(calls).await;
@@ -2521,6 +2522,15 @@ fn panic_once_if_asked() {}
 /// - `end_begin`: [`end_refused`] as it begins, before it marks its end
 ///   under way here and claims the run. So a test can let another claimer
 ///   read the run before this end takes it (#219).
+/// - `plan_recorded`: a claimer of a stored plan wait that wrote the plan's
+///   `approval` record ([`Scripts::continue_plan`], [`end_refused`]), or
+///   journaled its expiry, before it counts the answer for APP-008
+///   ([`count_plan_answer`]). So a test can stop it between its record and
+///   its count (F1 of the review of #444).
+/// - `ending_peeked`: [`after_ending_here`], once it has read the run again
+///   after its wait and before it checks for an end under way here. So a
+///   test can let that end finish between the two (F3 of the review of
+///   #444).
 /// - `claim`: a `requestState` retry's [`Scripts::claim`], before it reads
 ///   the stored run.
 /// - `claim_reread`: a `requestState` retry's [`Scripts::claim`] that found
@@ -3986,6 +3996,7 @@ async fn end_refused(
                     {
                         // The expiry this claimer journaled: it counts the
                         // plan's one denial, at its record (APP-008).
+                        hold_if_asked("plan_recorded").await;
                         calls
                             .count_stored_denial(run_id, conversation.as_deref(), &tool)
                             .await;
@@ -4000,8 +4011,7 @@ async fn end_refused(
                             // one ends it, with the answer journaled once
                             // (H).
                             Ok(claimed) if claimed || again => {
-                                journal_decided_once(engine, run_id, &request, now, holds(id))
-                                    .await
+                                journal_decided_once(engine, run_id, &request, now, holds(id)).await
                             }
                             Ok(_) => {
                                 suspensions.remove(run_id).await;
@@ -4018,6 +4028,7 @@ async fn end_refused(
                         // claimer that wrote it (APP-008), never again at
                         // `run_finished`.
                         if wrote {
+                            hold_if_asked("plan_recorded").await;
                             count_plan_answer(calls, run_id, conversation.as_deref(), &request)
                                 .await;
                         }
@@ -4444,6 +4455,7 @@ async fn after_ending_here(
                 return Err(Some(error_result(&store_unavailable(&run_id))));
             }
         };
+        hold_if_asked("ending_peeked").await;
         if first
             && row.taken
             && row.answer.is_none()

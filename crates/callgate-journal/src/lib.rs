@@ -1435,6 +1435,16 @@ enum Body {
 /// Where the writer reports whether a decision was stored, or why not.
 type Stored = oneshot::Sender<Result<(), String>>;
 
+/// `CALLGATE_TEST_STORE=fail:approval_record` (test-hooks builds only; F1
+/// of the review of #444): every `approval` record fails its store, as a
+/// store error would, so its run is not writable and
+/// [`Journal::flush_run`] says so. The record is not stored.
+#[cfg(feature = "test-hooks")]
+fn fails_approval_records() -> bool {
+    std::env::var("CALLGATE_TEST_STORE")
+        .is_ok_and(|value| value.split(',').any(|item| item == "fail:approval_record"))
+}
+
 /// Marks run `run_id` not writable, with `message` for the next `flush`:
 /// no audit, no action.
 fn fail_run(shared: &Shared, run_id: &str, message: &str) {
@@ -1607,6 +1617,15 @@ impl Journal {
     /// wait for the store; waits only while the queue is full.
     pub async fn approval(&self, record: ApprovalRecord) {
         let run_id = record.run_id.clone();
+        #[cfg(feature = "test-hooks")]
+        if fails_approval_records() {
+            fail_run(
+                &self.shared,
+                &run_id,
+                "the store did not take an approval record (CALLGATE_TEST_STORE)",
+            );
+            return;
+        }
         self.enqueue(run_id, Body::Approval(Box::new(record))).await;
     }
 

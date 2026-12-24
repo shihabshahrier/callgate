@@ -22,6 +22,10 @@ use callgate_journal::{ConversationRead, Conversations, StoreError};
 /// The variable that names the operations to fail.
 const VARIABLE: &str = "CALLGATE_TEST_STORE";
 
+/// The operations the journal's own hook fails (`callgate-journal`), which
+/// this one leaves to it: `approval_record` (F1 of the review of #444).
+const JOURNAL_OPERATIONS: &[&str] = &["approval_record"];
+
 /// The operations this hook can fail.
 const OPERATIONS: &[&str] = &[
     "touch_conversation",
@@ -47,6 +51,7 @@ pub(crate) fn from_env(store: Arc<dyn Conversations>) -> Arc<dyn Conversations> 
             Some(operation) if OPERATIONS.contains(&operation) => {
                 failing.push(operation.to_owned())
             }
+            Some(operation) if JOURNAL_OPERATIONS.contains(&operation) => {}
             _ => tracing::warn!(
                 item = %item,
                 "{VARIABLE}: not `fail:<operation>` with an operation this hook can fail",
