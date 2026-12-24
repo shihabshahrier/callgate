@@ -1434,8 +1434,10 @@ enum Body {
     Grant(Box<GrantRecord>),
     GrantRevoked(GrantRevoked),
     GrantInvalid(GrantInvalid),
-    /// A script left unchecked, with why (EXE-005).
-    Unchecked(&'static str),
+    /// A script left unchecked, with why (EXE-005), and the pause it was
+    /// refused a check in, when checks were paused (A-7 of the delta read
+    /// of #251).
+    Unchecked(&'static str, Option<TypeCheckPause>),
 }
 
 /// Where the writer reports whether a decision was stored, or why not.
@@ -1685,7 +1687,7 @@ impl Journal {
     /// `error` or `unavailable`. Does not wait for the store; waits only while the queue
     /// is full.
     pub async fn type_check_skipped(&self, run_id: &str, cause: &'static str) {
-        self.enqueue(run_id.to_owned(), Body::Unchecked(cause))
+        self.enqueue(run_id.to_owned(), Body::Unchecked(cause, None))
             .await;
     }
 
@@ -1696,9 +1698,11 @@ impl Journal {
     /// `until_ms`, the record's own `at_ms` plus what the pause had left.
     /// Does not wait for the store; waits only while the queue is full.
     pub async fn type_check_paused(&self, run_id: &str, pause: TypeCheckPause) {
-        let _ = pause;
-        self.enqueue(run_id.to_owned(), Body::Unchecked("unavailable"))
-            .await;
+        self.enqueue(
+            run_id.to_owned(),
+            Body::Unchecked("unavailable", Some(pause)),
+        )
+        .await;
     }
 
     /// Records a failed delivery of an approval request. Does not wait for
@@ -2749,9 +2753,19 @@ impl Writer {
                 },
                 None,
             ),
-            Body::Unchecked(cause) => (
+            Body::Unchecked(cause, pause) => (
                 EntryKind::TypeCheck,
-                json!({"state": "unchecked", "cause": cause, "at_ms": at_ms}),
+                {
+                    let mut data = json!({"state": "unchecked", "cause": cause, "at_ms": at_ms});
+                    // The pause as it was, its end by the record's own
+                    // clock (the architect's ruling 8043458653).
+                    if let Some(pause) = pause {
+                        data["failures"] = json!(pause.failures);
+                        data["reason"] = json!(pause.reason.as_str());
+                        data["until_ms"] = json!(at_ms.saturating_add(pause.left_ms));
+                    }
+                    data
+                },
                 None,
             ),
             // A row of `results`: `write` stores it before it gets here.

@@ -799,7 +799,7 @@ fn detail(summary: Summary, entries: &[Entry], unknown: usize) -> Detail {
 
 /// A record's data with each `<name>_ms` time as an RFC 3339 `<name>`, as
 /// `runs show` shows times: `at_ms` as `at`, `expires_at_ms` as
-/// `expires_at`.
+/// `expires_at`, and a type check pause's `until_ms` as `until`.
 fn with_times(data: &Value) -> Value {
     let Value::Object(fields) = data else {
         return data.clone();
@@ -807,7 +807,9 @@ fn with_times(data: &Value) -> Value {
     let mut shown = Map::new();
     for (key, value) in fields {
         match (key.strip_suffix("_ms"), value.as_u64()) {
-            (Some(name), Some(ms)) if matches!(name, "at" | "expires_at") => {
+            // `until_ms`: when a type check pause was to end (A-7 of the
+            // delta read of #251, the ruling 8043458653).
+            (Some(name), Some(ms)) if matches!(name, "at" | "expires_at" | "until") => {
                 shown.insert(name.to_owned(), json!(rfc3339(ms)));
             }
             // A run grant has no expiry: it ends with its run (APP-004).

@@ -43,7 +43,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use callgate_exec::{ProgramDir, Sandbox};
-use callgate_journal::TypeCheckPause;
+use callgate_journal::{PauseReason, TypeCheckPause};
 use callgate_proto::MAX_MESSAGE_BYTES;
 use callgate_proto::errors::{ErrorCode, MAX_DETAILS_BYTES, MAX_TEXT_BYTES, ModelError, TRUNCATED};
 use callgate_proto::typecheck::{
@@ -184,6 +184,24 @@ struct Starts {
     until: Option<Instant>,
     /// The one check tried after a window is running: no other is let in.
     trying: bool,
+    /// Why the latest window began: the failure that began it.
+    reason: PauseReason,
+}
+
+impl Starts {
+    /// The pause as it is at `now`, for the record of a script refused a
+    /// check (the architect's ruling 8043458653 on A-7): the failures in a
+    /// row, why, and what the window has left (none once it has passed).
+    fn pause(&self, now: Instant) -> TypeCheckPause {
+        let left = self
+            .until
+            .map_or(Duration::ZERO, |until| until.saturating_duration_since(now));
+        TypeCheckPause {
+            failures: self.failed,
+            reason: self.reason,
+            left_ms: u64::try_from(left.as_millis()).unwrap_or(u64::MAX),
+        }
+    }
 }
 
 /// The one check tried after a backoff's window (A-7): no other check is
@@ -254,6 +272,7 @@ impl TypeChecks {
                 backoff: first_backoff,
                 until: None,
                 trying: false,
+                reason: PauseReason::StartFailed,
             }),
             unchecked: Mutex::new(HashMap::new()),
         }
@@ -287,8 +306,9 @@ impl TypeChecks {
     /// script is unchecked (`timeout`), and the run goes on.
     pub(crate) async fn check(self: &Arc<Self>, check: &TypeCheck, budget: Duration) -> Checked {
         let deadline = Instant::now() + budget.min(self.wall);
-        let Ok(trial) = self.admit() else {
-            return Checked::Unchecked(Cause::Unavailable);
+        let trial = match self.admit() {
+            Ok(trial) => trial,
+            Err(pause) => return Checked::Paused(pause),
         };
         let permit =
             match tokio::time::timeout_at(deadline, self.permits.clone().acquire_owned()).await {
@@ -315,7 +335,7 @@ impl TypeChecks {
             self.answered();
         } else if checked == Checked::Unchecked(Cause::Timeout) {
             // It ended by its budget: a failure, as a failed start is (A-7).
-            self.failed("a check ran out of its budget");
+            self.failed("a check ran out of its budget", PauseReason::Budget);
         }
         drop(trial);
         match kept {
@@ -334,16 +354,18 @@ impl TypeChecks {
     }
 
     /// Whether a check may go on now (A-7 of the delta read of #251):
-    /// `Err` while a backoff's window lasts, or while the one check tried
-    /// after it runs; `Ok(Some(trial))` for that one check.
-    fn admit(&self) -> Result<Option<Trial<'_>>, ()> {
+    /// `Err` with the pause as it is while a backoff's window lasts, or
+    /// while the one check tried after it runs; `Ok(Some(trial))` for that
+    /// one check.
+    fn admit(&self) -> Result<Option<Trial<'_>>, TypeCheckPause> {
         let mut starts = lock(&self.starts);
+        let now = Instant::now();
         if starts.trying {
-            return Err(());
+            return Err(starts.pause(now));
         }
         match starts.until {
             None => Ok(None),
-            Some(until) if Instant::now() < until => Err(()),
+            Some(until) if now < until => Err(starts.pause(now)),
             Some(_) => {
                 starts.trying = true;
                 Ok(Some(Trial(self)))
@@ -359,10 +381,11 @@ impl TypeChecks {
     }
 
     /// One failure more in a row, a start that failed or a check that
-    /// ended by its budget (A-7): the [`FAILED_STARTS`]th, or any after it
-    /// once the window has passed, begins a window of the next backoff,
-    /// which doubles. A failure within a window does not lengthen it.
-    fn failed(&self, why: &str) {
+    /// ended by its budget (A-7), for `reason`: the [`FAILED_STARTS`]th, or
+    /// any after it once the window has passed, begins a window of the next
+    /// backoff, which doubles, and names its reason. A failure within a
+    /// window does not lengthen it.
+    fn failed(&self, why: &str, reason: PauseReason) {
         let mut starts = lock(&self.starts);
         starts.failed = starts.failed.saturating_add(1);
         let now = Instant::now();
@@ -379,6 +402,7 @@ impl TypeChecks {
             }
             starts.until = Some(now + starts.backoff);
             starts.backoff = (starts.backoff * 2).min(BACKOFF_MOST);
+            starts.reason = reason;
         }
     }
 
@@ -394,6 +418,7 @@ impl TypeChecks {
             backoff: self.first_backoff,
             until: None,
             trying: starts.trying,
+            reason: starts.reason,
         };
     }
 
@@ -456,7 +481,10 @@ impl TypeChecks {
                 }
             }
             // Why it failed goes with the warning when checks stop (D1).
-            Err(error) => self.failed(&format!("a start failed: {error}")),
+            Err(error) => self.failed(
+                &format!("a start failed: {error}"),
+                PauseReason::StartFailed,
+            ),
         }
         started
     }

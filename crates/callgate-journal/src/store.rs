@@ -1650,33 +1650,42 @@ impl JournalReader {
     /// checks were paused (`unavailable`), with the pause it carries, and
     /// whether a script run started after it was checked: one whose run
     /// has no `type_check` record (A-7 of the delta read of #251, the
-    /// architect's ruling 8043458653). A one-call run is no script run.
+    /// architect's ruling 8043458653), which a script refused before its
+    /// check (by its plan) is too, so the report errs towards ending. A
+    /// one-call run is no script run.
     /// `None` when the journal holds no such record.
     pub async fn latest_type_check_pause(&self) -> Result<Option<PauseSeen>, StoreError> {
-        Ok(None)
-    }
-
-    /// The newest script run's id, and the cause its `type_check` record
-    /// gives when its script ran unchecked (EXE-005): `doctor` reads
-    /// `serve`'s type check state from it (C1 of the architect's review of
-    /// #251). A one-call run, whose `run_started` names mode `direct` or
-    /// `passthrough`, is no script run. `None` when the journal holds no
-    /// script run.
-    pub async fn latest_script_type_check(
-        &self,
-    ) -> Result<Option<(String, Option<String>)>, StoreError> {
-        sqlx::query_as(
-            "SELECT r.run_id,
-                    (SELECT json_extract(t.data, '$.cause') FROM journal_entries AS t
-                     WHERE t.run_id = r.run_id AND t.kind = 'type_check' LIMIT 1)
-             FROM journal_entries AS r
-             WHERE r.kind = 'run_started'
-               AND COALESCE(json_extract(r.data, '$.mode'), '') NOT IN ('direct', 'passthrough')
-             ORDER BY r.rowid DESC LIMIT 1",
+        let row: Option<(String, Option<i64>, Option<String>, Option<i64>, i64)> = sqlx::query_as(
+            "SELECT t.run_id,
+                        json_extract(t.data, '$.failures'),
+                        json_extract(t.data, '$.reason'),
+                        json_extract(t.data, '$.until_ms'),
+                        EXISTS (SELECT 1 FROM journal_entries AS r
+                                WHERE r.kind = 'run_started' AND r.rowid > t.rowid
+                                  AND COALESCE(json_extract(r.data, '$.mode'), '')
+                                      NOT IN ('direct', 'passthrough')
+                                  AND NOT EXISTS (SELECT 1 FROM journal_entries AS u
+                                                  WHERE u.run_id = r.run_id
+                                                    AND u.kind = 'type_check'))
+                 FROM journal_entries AS t
+                 WHERE t.kind = 'type_check'
+                   AND json_extract(t.data, '$.cause') = 'unavailable'
+                 ORDER BY t.rowid DESC LIMIT 1",
         )
         .fetch_optional(&self.pool)
         .await
-        .map_err(sql)
+        .map_err(sql)?;
+        Ok(
+            row.map(|(run_id, failures, reason, until_ms, checked)| PauseSeen {
+                run_id,
+                failures: failures.and_then(|n| u64::try_from(n).ok()),
+                // A closed list: anything else is not shown.
+                reason: reason
+                    .filter(|reason| matches!(reason.as_str(), "start_failed" | "budget")),
+                until_ms: until_ms.and_then(|n| u64::try_from(n).ok()),
+                checked_since: checked != 0,
+            }),
+        )
     }
 
     /// [`suspended_runs`](Self::suspended_runs), counting only script runs

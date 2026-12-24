@@ -161,9 +161,11 @@ pub async fn checks(flag: Option<&Path>, cwd: &Path, timeout: Duration) -> Vec<C
     checks.push(sandbox);
     match config {
         Config::Loaded { loaded } => {
-            // `serve`'s type check backing off (C1 of the review of #251).
-            if let Some(backoff) = type_check_backoff(&loaded).await {
-                warn_type_check_backoff(&mut checks[1], &backoff);
+            // `serve`'s type checks paused (C1 of the review of #251; A-7
+            // of its delta read, the ruling 8043458653).
+            if let Some(pause) = type_check_pause(&loaded).await {
+                let now = crate::clock::now_ms(crate::clock::from_env().as_ref());
+                warn_type_check_pause(&mut checks[1], &pause, now);
             }
             // Runs left suspended with nothing to resume them (Q4 on #280).
             if let Some(stranded) = stranded_runs(&loaded).await {
@@ -393,33 +395,6 @@ fn warn_interrupted(check: &mut Check, count: u64) {
     }
 }
 
-/// `serve`'s type check backing off, as the journal shows it (EXE-005, C1
-/// of the architect's review of #251): its latest script ran unchecked,
-/// `unavailable`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct TypeCheckBackoff {
-    /// That script's run.
-    run_id: String,
-}
-
-/// The backoff, when the journal shows one: `serve`'s latest script ran
-/// unchecked because the type checker failed to start again and again.
-/// `None` otherwise, or when the journal does not exist yet or cannot be
-/// read, which `serve` reports itself.
-async fn type_check_backoff(loaded: &Loaded) -> Option<TypeCheckBackoff> {
-    let path = loaded.journal.path.as_deref()?;
-    if !path.exists() {
-        return None;
-    }
-    let reader = callgate_journal::JournalReader::open(path).await.ok()?;
-    match reader.latest_script_type_check().await.ok()?? {
-        (run_id, Some(cause)) if cause == crate::typecheck::Cause::Unavailable.as_str() => {
-            Some(TypeCheckBackoff { run_id })
-        }
-        _ => None,
-    }
-}
-
 /// The newest pause of `serve`'s type checks the journal records, while
 /// no script has been checked since (A-7 of the delta read of #251, the
 /// architect's ruling 8043458653). `None` otherwise, or when the journal
@@ -430,7 +405,11 @@ async fn type_check_pause(loaded: &Loaded) -> Option<callgate_journal::PauseSeen
         return None;
     }
     let reader = callgate_journal::JournalReader::open(path).await.ok()?;
-    reader.latest_type_check_pause().await.ok()?
+    reader
+        .latest_type_check_pause()
+        .await
+        .ok()?
+        .filter(|pause| !pause.checked_since)
 }
 
 /// Notes `pause` on `check`, the sandbox check, at `now_ms` by the host's
@@ -438,29 +417,44 @@ async fn type_check_pause(loaded: &Loaded) -> Option<callgate_journal::PauseSeen
 /// 8043458653). A warning, unless it fails already, with the fix, and the
 /// pause in `details`.
 fn warn_type_check_pause(check: &mut Check, pause: &callgate_journal::PauseSeen, now_ms: u64) {
-    let _ = (check, pause, now_ms);
-}
-
-/// Notes `backoff` on `check`, the sandbox check: a warning, unless it
-/// fails already, with the fix, and the run in `details`.
-fn warn_type_check_backoff(check: &mut Check, backoff: &TypeCheckBackoff) {
-    let _ = write!(
-        check.message,
-        "; serve's latest script ({}) ran unchecked: the type checker failed to start again \
-         and again, and serve waits before it tries again",
-        backoff.run_id
-    );
+    let until = pause
+        .until_ms
+        .and_then(|ms| crate::runs::rfc3339(ms).map(|at| (ms, at)));
+    let said = match until {
+        Some((ms, at)) if now_ms < ms => {
+            let mut said = format!("checks are paused until {at}");
+            if let Some(failures) = pause.failures {
+                let _ = write!(said, " after {failures} failures");
+            }
+            if let Some(reason) = &pause.reason {
+                let _ = write!(said, " ({reason})");
+            }
+            said
+        }
+        Some((_, at)) => format!("checks were paused until {at}; no script has been checked since"),
+        None => "checks were paused; no script has been checked since".to_owned(),
+    };
+    let _ = write!(check.message, "; serve's type check: {said}");
     if check.status == Status::Ok {
         check.status = Status::Warn;
     }
-    let fix = "serve's log (its stderr) says why the type checker did not start; once that is \
-               fixed, serve tries again within 5 minutes, or at once when it restarts";
+    let fix = "serve's log (its stderr) says why checks were paused: starts of the type checker \
+               that failed, with why, or checks that ran out of their budget; meanwhile scripts \
+               run unchecked, and the gate still checks every call";
     check.fix = Some(match check.fix.take() {
         Some(earlier) => format!("{earlier}; {fix}"),
         None => fix.to_owned(),
     });
     if let Value::Object(details) = &mut check.details {
-        details.insert("type_check_backoff_run".into(), json!(backoff.run_id));
+        details.insert("type_check_backoff_run".into(), json!(pause.run_id));
+        details.insert(
+            "type_check_pause".into(),
+            json!({
+                "failures": pause.failures,
+                "reason": pause.reason,
+                "until_ms": pause.until_ms,
+            }),
+        );
     }
 }
 
