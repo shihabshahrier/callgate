@@ -935,8 +935,8 @@ impl Listings {
             for function in &held_names {
                 functions.insert(format!("{module}.{function}"), Vec::new());
                 stubs.push_str(&format!(
-                    "\n# Quarantined until an operator accepts it: every call is refused.\n\
-                     def {function}(**arguments) -> Any: ...\n"
+                    "\n{}\ndef {function}(**arguments) -> Any: ...\n",
+                    callgate_proto::python::QUARANTINE_MARK
                 ));
             }
         }

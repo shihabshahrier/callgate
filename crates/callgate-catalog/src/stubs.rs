@@ -642,6 +642,9 @@ struct Function {
     /// Its schemas were over [`MAX_STUB_VISITS`], so it is the stub a
     /// refused schema gets (#349).
     over_budget: bool,
+    /// A script cannot call it ([`Note::direct_only`]): its `def` has
+    /// `DIRECT_ONLY_MARK` on the line directly above.
+    direct_only: bool,
 }
 
 impl Function {
@@ -671,7 +674,10 @@ impl Function {
     }
 
     /// The function with its docstring; one part per line when the
-    /// signature is longer than [`MAX_LINE`].
+    /// signature is longer than [`MAX_LINE`]. A direct-only tool's `def`
+    /// has `DIRECT_ONLY_MARK` on the line directly above it, at column 0,
+    /// where nothing of a server's text can be (B2 of the architect's
+    /// review of #251).
     fn render(&self) -> String {
         let one_line = format!("{}:", self.head());
         let parts = self.parts();
@@ -685,8 +691,13 @@ impl Function {
             lines.push_str(&format!(") -> {}:", self.returns));
             lines
         };
+        let mark = if self.direct_only {
+            format!("{}\n", callgate_proto::python::DIRECT_ONLY_MARK)
+        } else {
+            String::new()
+        };
         format!(
-            "{signature}\n    \"\"\"{}\"\"\"\n    ...\n",
+            "{mark}{signature}\n    \"\"\"{}\"\"\"\n    ...\n",
             docstring_body(&self.doc, "    ")
         )
     }
@@ -846,6 +857,7 @@ impl Module {
             // the architect's answer (B) on #251).
             kwargs: Some(format!("{KWARGS}: {}", Ty::Any.render())),
             over_budget: true,
+            direct_only: note.is_some_and(|note| note.direct_only),
         }
     }
 
@@ -1046,6 +1058,7 @@ impl Module {
             doc,
             kwargs: kwargs.map(|ty| format!("{kwargs_name}: {}", ty.render())),
             over_budget: false,
+            direct_only: note.is_some_and(|note| note.direct_only),
         }
     }
 

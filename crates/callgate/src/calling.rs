@@ -64,7 +64,9 @@ impl CallingMode {
             sentence: sentence.to_owned(),
             tag: tag.to_owned(),
             observed: None,
-            direct_only: false,
+            // The stub's mark, which the worker's hint reads (B2 of the
+            // architect's review of #251).
+            direct_only: matches!(self, CallingMode::DirectOnly),
         })
     }
 }

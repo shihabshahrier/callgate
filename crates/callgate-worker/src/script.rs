@@ -31,7 +31,8 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use callgate_proto::python::{
-    HOST_MODULE, READ_OUTPUT, READ_OUTPUT_HANDLE_BYTES, READ_OUTPUT_LIMIT, identifier,
+    DIRECT_ONLY_MARK, HOST_MODULE, QUARANTINE_MARK, READ_OUTPUT, READ_OUTPUT_HANDLE_BYTES,
+    READ_OUTPUT_LIMIT, identifier,
 };
 use callgate_proto::{
     CallErrorKind, CallOutcome, FailureKind, HostMessage, LimitKind, Limits, MAX_CALLS_IN_FLIGHT,
@@ -773,15 +774,24 @@ struct Modules {
     modules: BTreeMap<String, BTreeSet<String>>,
     /// The module names, in the order the stubs declare them.
     order: Vec<String>,
+    /// For each module, its functions a script cannot call: their `def` has
+    /// [`DIRECT_ONLY_MARK`] or [`QUARANTINE_MARK`] on the line directly
+    /// above. The hint for a bare name leaves them out, and nothing else
+    /// reads this: a call to one still goes to the host, which refuses it
+    /// (B2 of the architect's review of #251, and the ruling on it).
+    marked: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl Modules {
     /// The modules in `stubs`: each starts at a `# server: <name> · …` line,
-    /// and its functions are its top-level `def <name>(` lines.
+    /// and its functions are its top-level `def <name>(` lines. A mark counts
+    /// only as the whole line, at column 0, directly above such a line.
     fn parse(stubs: &str) -> Modules {
         let mut modules: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut marked: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         let mut order = Vec::new();
         let mut current: Option<String> = None;
+        let mut above: Option<&str> = None;
         for line in stubs.lines() {
             if let Some(header) = line.strip_prefix("# server: ") {
                 let server = header.split(" · ").next().unwrap_or(header).trim();
@@ -801,13 +811,27 @@ impl Modules {
                         .entry(module.clone())
                         .or_default()
                         .insert(function.to_owned());
+                    if above
+                        .is_some_and(|above| above == DIRECT_ONLY_MARK || above == QUARANTINE_MARK)
+                    {
+                        marked
+                            .entry(module.clone())
+                            .or_default()
+                            .insert(function.to_owned());
+                    }
                 }
             }
+            above = Some(line);
         }
         // The name is callgate's own module (`callgate check` refuses such a
         // server); no stub takes it.
         modules.remove(HOST_MODULE);
-        Modules { modules, order }
+        marked.remove(HOST_MODULE);
+        Modules {
+            modules,
+            order,
+            marked,
+        }
     }
 
     /// What a script that called the bare name `name` meant: `; call it as
@@ -828,8 +852,9 @@ impl Modules {
         }
     }
 
-    /// The modules that have a function `name`, for a bare name a script
-    /// called: in stub order, at most five; none for a name with a module.
+    /// The modules that have a function `name` a script can call, for a
+    /// bare name a script called: in stub order, at most five; none for a
+    /// name with a module. A marked function is left out.
     fn with_function(&self, name: &str) -> Vec<&str> {
         if name.contains('.') {
             return Vec::new();
@@ -840,6 +865,10 @@ impl Modules {
                 self.modules
                     .get(module.as_str())
                     .is_some_and(|functions| functions.contains(name))
+                    && !self
+                        .marked
+                        .get(module.as_str())
+                        .is_some_and(|functions| functions.contains(name))
             })
             .take(5)
             .map(String::as_str)
@@ -1385,8 +1414,6 @@ def get_customer(*, id: str) -> Any: ...
     }
 
     // --- B2 of the architect's review of #251: the stubs say it (the ruling on it)
-
-    use callgate_proto::python::{DIRECT_ONLY_MARK, QUARANTINE_MARK};
 
     /// Stubs with a function of each kind: two marked direct only, one
     /// quarantined, and one owner of `lookup` that a script can call.
