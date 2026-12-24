@@ -16,7 +16,7 @@
 use std::sync::LazyLock;
 
 use callgate_proto::typecheck::{
-    CheckRequest, CheckerMessage, FindingKind, Functions, MAX_CANDIDATES, MAX_FINDINGS,
+    CheckRequest, CheckerMessage, FindingKind, Functions, LONG_NAME, MAX_CANDIDATES, MAX_FINDINGS,
     MAX_NAME_BYTES, check_answer, decode_checker_message,
 };
 use libfuzzer_sys::fuzz_target;
@@ -45,6 +45,11 @@ fn identifier(name: &str) -> bool {
     !name.is_empty()
         && !name.starts_with(|c: char| c.is_numeric())
         && name.chars().all(|c| c == '_' || c.is_alphanumeric())
+}
+
+/// An identifier, or the marker of a name over the bound (C3).
+fn name(name: &str) -> bool {
+    name == LONG_NAME || identifier(name)
 }
 
 // Ruling 3 on #232: what one input may make the parser allocate.
@@ -81,30 +86,34 @@ fuzz_target!(|data: &[u8]| {
                 assert!(!findings.is_empty() || *findings_total == 0);
                 for finding in findings {
                     assert!(finding.line <= 4, "line {}", finding.line);
-                    assert!(finding.argument.as_deref().is_none_or(identifier));
+                    assert!(finding.argument.as_deref().is_none_or(name));
                     match finding.kind {
                         FindingKind::UnknownTool => {
-                            assert!(finding.tool.split('.').all(identifier));
+                            assert!(
+                                finding.tool == LONG_NAME
+                                    || finding.tool.split('.').all(identifier)
+                            );
                             assert!(finding.expected.is_empty());
                         }
                         FindingKind::BareName => {
-                            assert!(identifier(&finding.tool));
+                            assert!(name(&finding.tool));
                             assert!(finding.expected.is_empty());
                             assert!(
                                 finding
                                     .candidates
                                     .iter()
-                                    .all(|c| request.callable.contains(c))
+                                    .all(|c| c == LONG_NAME || request.callable.contains(c))
                             );
                         }
                         _ => {
                             let tool = finding.tool.strip_prefix("tools.").unwrap_or(&finding.tool);
                             let parameters = functions.get(tool).expect("a tool of the stubs");
-                            for name in &finding.expected {
+                            for expected in &finding.expected {
                                 assert!(
-                                    parameters.contains(name)
-                                        || name.strip_prefix("**").is_some_and(identifier),
-                                    "{name}"
+                                    expected == LONG_NAME
+                                        || parameters.contains(expected)
+                                        || expected.strip_prefix("**").is_some_and(identifier),
+                                    "{expected}"
                                 );
                             }
                         }

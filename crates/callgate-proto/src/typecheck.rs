@@ -144,8 +144,10 @@ const TOOLS_PACKAGE: &str = "tools";
 /// choosing; the host has the request, so it reads the answer against it:
 ///
 /// - `findings: []` with a total above 0 is no answer;
-/// - each finding's `line` is a line of the script (lines end at `\n`, as
-///   the checker counts them);
+/// - each finding's `line` is a line of the script (lines end at `\r\n`,
+///   a lone `\r` or `\n`, as the checker, ty and Monty count them);
+/// - [`LONG_NAME`], the marker of a name over the bound, may stand where a
+///   name of the script or of the request would;
 /// - an unknown tool is `module.attribute` of identifier shape, with no
 ///   expected names; a bare name is an identifier, and each candidate is a
 ///   call the request lets the script make (`callable`);
@@ -174,26 +176,27 @@ pub fn check_answer(
     if findings.is_empty() && *findings_total > 0 {
         return Err(refused("no findings, and a total above 0"));
     }
-    let lines = request.script.matches('\n').count().saturating_add(1);
+    let lines = line_count(&request.script);
     for finding in findings {
         if usize::try_from(finding.line).unwrap_or(usize::MAX) > lines {
             return Err(refused("a line past the script"));
         }
         if let Some(argument) = &finding.argument {
-            if !is_identifier(argument) {
+            if !is_name(argument) {
                 return Err(refused("an argument that is no identifier"));
             }
         }
         match finding.kind {
             FindingKind::UnknownTool => {
                 let parts: Vec<&str> = finding.tool.split('.').collect();
-                let named = match parts.as_slice() {
-                    [module, attribute] => is_identifier(module) && is_identifier(attribute),
-                    [TOOLS_PACKAGE, module, attribute] => {
-                        is_identifier(module) && is_identifier(attribute)
-                    }
-                    _ => false,
-                };
+                let named = finding.tool == LONG_NAME
+                    || match parts.as_slice() {
+                        [module, attribute] => is_identifier(module) && is_identifier(attribute),
+                        [TOOLS_PACKAGE, module, attribute] => {
+                            is_identifier(module) && is_identifier(attribute)
+                        }
+                        _ => false,
+                    };
                 if !named {
                     return Err(refused("an unknown tool that is not `module.attribute`"));
                 }
@@ -202,7 +205,7 @@ pub fn check_answer(
                 }
             }
             FindingKind::BareName => {
-                if !is_identifier(&finding.tool) {
+                if !is_name(&finding.tool) {
                     return Err(refused("a bare name that is no identifier"));
                 }
                 if !finding.expected.is_empty() {
@@ -211,7 +214,7 @@ pub fn check_answer(
                 if !finding
                     .candidates
                     .iter()
-                    .all(|candidate| request.callable.contains(candidate))
+                    .all(|candidate| candidate == LONG_NAME || request.callable.contains(candidate))
                 {
                     return Err(refused("a candidate the script may not call"));
                 }
@@ -229,7 +232,7 @@ pub fn check_answer(
                     match name.strip_prefix("**") {
                         Some(keyword) if is_identifier(keyword) => keywords += 1,
                         Some(_) => return Err(refused("a `**` parameter that is no identifier")),
-                        None if parameters.contains(name) => {}
+                        None if name == LONG_NAME || parameters.contains(name) => {}
                         None => return Err(refused("an expected name that is no parameter")),
                     }
                 }
@@ -237,10 +240,9 @@ pub fn check_answer(
                     return Err(refused("more than one `**` parameter"));
                 }
                 if finding.kind == FindingKind::MissingArgument
-                    && !finding
-                        .argument
-                        .as_ref()
-                        .is_some_and(|argument| parameters.contains(argument))
+                    && !finding.argument.as_ref().is_some_and(|argument| {
+                        argument == LONG_NAME || parameters.contains(argument)
+                    })
                 {
                     return Err(refused("a missing argument that is no parameter"));
                 }
@@ -248,6 +250,30 @@ pub fn check_answer(
         }
     }
     Ok(())
+}
+
+/// The lines of `script`, as Python's tokenizer, ty, Monty and the checker
+/// count them: each ends at `\r\n`, a lone `\r` or `\n` (D4 of the
+/// architect's review of #251), and the text after the last end is one
+/// more.
+fn line_count(script: &str) -> usize {
+    let bytes = script.as_bytes();
+    let ends = bytes
+        .iter()
+        .enumerate()
+        .filter(|(at, byte)| match byte {
+            b'\n' => true,
+            b'\r' => bytes.get(at + 1) != Some(&b'\n'),
+            _ => false,
+        })
+        .count();
+    ends.saturating_add(1)
+}
+
+/// Whether `name` is [`LONG_NAME`], the marker of a name over the bound
+/// (C3), or has an identifier's shape.
+fn is_name(name: &str) -> bool {
+    name == LONG_NAME || is_identifier(name)
 }
 
 /// Whether `name` has an identifier's shape: a letter or `_`, then
@@ -359,7 +385,9 @@ impl Finding {
 }
 
 /// What is wrong at a tool call site.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum FindingKind {
     /// The tool's server has no such tool (`repo.list_isues`).

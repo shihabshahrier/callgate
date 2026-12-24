@@ -25,7 +25,6 @@ use callgate_catalog::{
 };
 use callgate_journal::SecretValues;
 use callgate_mcp::{CallContext, Surface, error_result};
-use callgate_policy::Caller;
 use callgate_proto::errors::{ErrorCode, ModelError};
 use callgate_proto::text::redact_and_cut_chars;
 use rmcp::ErrorData;
@@ -226,12 +225,16 @@ impl CodeMode {
         }
         let Some((server, tool)) = self.route(name) else {
             // A bare tool name names the call it meant (the comments on #228).
-            let offering = calls.offering(name, Caller::Direct).await;
+            let offering = calls.offering(name).await;
             let next = bare_name_next(
                 name,
                 &offering,
                 |server, tool| format!("{server}.{tool}"),
-                " with `call_tool`, or from a script",
+                |ways| match (ways.direct, ways.script) {
+                    (true, true) => " with `call_tool`, or from a script",
+                    (true, false) => " with `call_tool`",
+                    _ => " from a script",
+                },
             );
             let error = unknown_tool(
                 name,

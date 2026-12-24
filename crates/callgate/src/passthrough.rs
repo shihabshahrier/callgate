@@ -7,7 +7,6 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use callgate_mcp::{CallContext, Surface};
-use callgate_policy::Caller;
 use rmcp::ErrorData;
 use rmcp::model::{CallToolRequestParams, CallToolResponse, CallToolResult, Tool};
 use serde_json::Value;
@@ -217,12 +216,14 @@ impl Passthrough {
         else {
             // A bare tool name names the call it meant (the comments on
             // #228), in the only form passthrough offers.
-            let offering = calls.offering(name, Caller::Direct).await;
+            // Passthrough offers no scripts, so every tool hinted is called
+            // directly, by its name (B2).
+            let offering = calls.offering(name).await;
             let next = bare_name_next(
                 name,
                 &offering,
                 |server, tool| format!("{server}{SEPARATOR}{tool}"),
-                "",
+                |_| "",
             );
             let error = unknown_tool(
                 name,

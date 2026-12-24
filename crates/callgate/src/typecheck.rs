@@ -28,9 +28,13 @@
 //! - **Untrusted answers.** The checker parses the model's text, so the
 //!   host reads its answers strictly
 //!   (`callgate_proto::typecheck::decode_checker_message`) and builds every
-//!   word of a `type_error` itself, redacted before it is cut.
+//!   word of a `type_error` itself, redacted, then escaped. A name over
+//!   the bound comes as `callgate_proto::typecheck::LONG_NAME`, never cut,
+//!   so no part of a secret is left to miss the redaction (C3 of the
+//!   architect's review of #251).
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -74,9 +78,14 @@ const READY_LIMIT: Duration = Duration::from_secs(30);
 pub(crate) const CHECKS_PER_PROCESS: u32 = 500;
 
 /// A checker whose resident memory passes this is replaced after its check
-/// (Linux; elsewhere only [`CHECKS_PER_PROCESS`] applies). The spike's
-/// largest scripts needed 40 MB.
-pub(crate) const MEMORY_MARK_BYTES: u64 = 512 * 1024 * 1024;
+/// (Linux; elsewhere only [`CHECKS_PER_PROCESS`] applies): half of its
+/// 768 MiB address space (`callgate_typecheck::LIMITS`; D2 of the
+/// architect's review of #251). An ordinary check holds about 80 MB, and
+/// 1,200 tools' stubs about 200 MB.
+pub(crate) const MEMORY_MARK_BYTES: u64 = 384 * 1024 * 1024;
+
+/// The most parameters an error names; it counts the rest (B3).
+const EXPECTED_SHOWN: usize = 16;
 
 /// The most of a checker's stderr kept, its last bytes: what a start that
 /// fails says why with (D1 of the architect's review of #251).
@@ -627,7 +636,8 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// The `type_error` of run `run_id` for `findings`, `total` of them in all
 /// (criteria 1, 6 and 7; ruling 5 of the testability review): the first by
 /// line in the text, every one that fits in `details.errors`. Each name is
-/// redacted with `secrets` before anything is cut.
+/// redacted with `secrets`, then escaped; none is cut (a name over the
+/// bound comes as `LONG_NAME`).
 pub(crate) fn type_error(
     run_id: &str,
     findings: &[Finding],
@@ -683,15 +693,24 @@ fn describe(finding: &Finding, secrets: &LoadedSecrets) -> String {
         .as_deref()
         .map(|argument| shown(argument, secrets))
         .unwrap_or_default();
+    // The first names, and how many more, so every error fits in
+    // `details.errors`, whatever the tool takes (B3 of the architect's
+    // review of #251).
     let expected = if finding.expected.is_empty() {
         "no arguments".to_owned()
     } else {
-        finding
+        let mut listed = finding
             .expected
             .iter()
+            .take(EXPECTED_SHOWN)
             .map(|name| shown(name, secrets))
             .collect::<Vec<_>>()
-            .join(", ")
+            .join(", ");
+        let more = finding.expected.len().saturating_sub(EXPECTED_SHOWN);
+        if more > 0 {
+            let _ = write!(listed, ", and {more} more");
+        }
+        listed
     };
     match finding.kind {
         // The tool's stub takes no other keyword: its schema is closed. The

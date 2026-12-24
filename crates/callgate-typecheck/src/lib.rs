@@ -22,12 +22,19 @@ mod serve;
 
 pub use check::Checker;
 
-/// The checker's resource limits (callgate-confine): the spike's largest
-/// script needed 40 MB, and the host restarts a checker past its memory mark
-/// long before the address space runs out. The CPU seconds cover its life;
-/// the host's wall-time limit per check comes first, and restarts it.
+/// The checker's resource limits (callgate-confine; D2 of the architect's
+/// review of #251). Measured under the confinement on Linux, on one thread
+/// (ty starts none to check): a checker's address space peaks at about
+/// 100 MB on ordinary scripts and on the pre-scan's worst shapes, and at
+/// 221 MB with 1,200 tools in 20 servers (2.7 MB of stubs) and a
+/// 140 KB script. 768 MiB is that largest case with a margin of 3.5 times,
+/// and about 7.5 times an ordinary check; the host replaces a checker past
+/// half of it in resident memory (`callgate`'s `MEMORY_MARK_BYTES`,
+/// 384 MiB) after its check. macOS does not enforce the address space.
+/// The CPU seconds cover its life; the host's budget per check comes
+/// first, and replaces it.
 pub const LIMITS: callgate_confine::Limits = callgate_confine::Limits {
-    address_space_bytes: 2 * 1024 * 1024 * 1024,
+    address_space_bytes: 768 * 1024 * 1024,
     cpu_seconds: 600,
 };
 

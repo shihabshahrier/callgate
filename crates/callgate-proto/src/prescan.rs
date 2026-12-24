@@ -1,6 +1,7 @@
 //! A bounded pre-scan of a Python script's tokens, before anything parses it
-//! into a tree (EXE-005, the rulings on #228; APP-001's extractor shares the
-//! idea). Parsers and type checkers recurse over the tree, so a script that
+//! into a tree: the one scanner of the type check (EXE-005, the rulings on
+//! #228) and of APP-001's plan extractor, each with its own [`Bounds`] (D3
+//! of the architect's review of #251, and the ruling on it). Parsers and type checkers recurse over the tree, so a script that
 //! nests or chains too deep can overflow their stack, which aborts the whole
 //! process, or keep them busy for minutes. The pre-scan is linear, needs no
 //! recursion, and refuses such a script first.
@@ -13,12 +14,14 @@
 //!   `not`, a conditional expression's `if`, `lambda`, `await`, `yield` and
 //!   `:=`. Comparisons and `and`/`or` are flat in the tree, so they do not
 //!   count. A comma, a `;` or the end of a statement starts the count again,
-//!   at its bracket level.
+//!   at its bracket level; a comma among a lambda's parameters does not,
+//!   since each `lambda a, b:` nests the next one.
 //! - **Postfix chains:** `.name`, a call `(…)` and a subscript `[…]` applied
 //!   one after another to one primary (`a.b.c`, `f(1)(2)`, `a[0][0]`). Any
-//!   other token ends the chain at its level; a bracket's contents are a
-//!   level of their own, so `a.b(c.d).e` is a chain of four, and `c.d` one of
-//!   one inside it.
+//!   other token ends the chain at its level, but a comment or a line break
+//!   inside brackets does not (`(a\n.b\n.c)` is one chain); a bracket's
+//!   contents are a level of their own, so `a.b(c.d).e` is a chain of four,
+//!   and `c.d` one of one inside it.
 //!
 //! The operator and chain counts are summed over the open brackets: a chain
 //! inside a call inside a chain deepens the tree by both. Every bound is
@@ -86,6 +89,8 @@ impl std::fmt::Display for Exceeded {
 struct Level {
     operators: usize,
     chain: usize,
+    /// Lambdas at this level whose parameters have not ended (no `:` yet).
+    lambdas: usize,
 }
 
 /// The counts while scanning.
@@ -193,7 +198,27 @@ pub fn prescan(source: &str, bounds: &Bounds) -> Result<(), Exceeded> {
                 ends_primary = true;
             }
             TokenKind::Dot if primary => counts.postfix(),
+            // A lambda deepens the tree, and its parameters run to its `:`:
+            // a comma among them separates nothing (D3).
+            TokenKind::Lambda => {
+                counts.operator();
+                counts.current().lambdas += 1;
+            }
+            TokenKind::Colon if counts.current().lambdas > 0 => {
+                counts.current().lambdas -= 1;
+            }
+            TokenKind::Comma if counts.current().lambdas > 0 => counts.end_chain(),
+            // Among a lambda's parameters, a `*`, `**` or `/` that follows no
+            // term marks a parameter, and deepens nothing; in a default
+            // value (`b=2*3`) it follows a term, and counts.
+            TokenKind::Star | TokenKind::DoubleStar | TokenKind::Slash
+                if !primary && counts.current().lambdas > 0 =>
+            {
+                counts.end_chain();
+            }
             TokenKind::Comma | TokenKind::Semi => counts.separate(),
+            // Neither ends a chain or a term inside brackets (D3).
+            TokenKind::Comment | TokenKind::NonLogicalNewline => ends_primary = primary,
             TokenKind::Newline => counts.statement(),
             TokenKind::Indent => counts.blocks += 1,
             TokenKind::Dedent => counts.blocks = counts.blocks.saturating_sub(1),

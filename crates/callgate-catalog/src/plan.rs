@@ -23,20 +23,22 @@
 //! - **Bounds, all deterministic** (ruling 8; the architect's change on
 //!   #288): bracket and block nesting over [`MAX_NESTING`], more than
 //!   [`MAX_SITES`] sites, more than [`MAX_NODES`] syntax nodes, or more
-//!   than [`MAX_CHAIN`] tokens in one statement that deepen an expression
-//!   without a bracket (`a + b + …`, `x.y.z…`, `--1`). Each is a
+//!   than [`MAX_CHAIN`] operators, or postfix operations, chained in one
+//!   expression (`a + b + …`, `x.y.z…`, `--1`), counted as the type check
+//!   counts them, by the one scanner both use (`callgate_proto::prescan`; D3
+//!   of the architect's review of #251), at this module's bounds. Each is a
 //!   `script_error`, and so is a script the parser refuses. The chain bound
 //!   keeps every tree this module walks, or drops, shallow enough for its
-//!   own thread's stack ([`STACK_BYTES`]).
+//!   own thread's stack ([`STACK_BYTES`]); a long flat list is not deep, and
+//!   is extracted.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use ruff_python_ast::token::TokenKind;
+use callgate_proto::prescan::{Bounds, Exceeded};
 use ruff_python_ast::{
     self as ast, BoolOp, ElifElseClause, ExceptHandler, Expr, InterpolatedStringElement, Number,
     Stmt, UnaryOp,
 };
-use ruff_python_parser::{Mode, lexer};
 use ruff_text_size::{Ranged, TextRange};
 use serde_json::{Map, Value};
 
@@ -47,8 +49,8 @@ pub const MAX_SITES: usize = 10_000;
 /// Most syntax nodes a script may have: the corpus's largest script has a
 /// few thousand.
 pub const MAX_NODES: usize = 1_000_000;
-/// Most tokens in one statement that deepen an expression without a
-/// bracket.
+/// Most operators, and most postfix operations, an expression may chain,
+/// summed over the brackets open around them (`callgate_proto::prescan`).
 pub const MAX_CHAIN: usize = 10_000;
 /// The stack of the thread a script is parsed, walked and dropped on.
 pub const STACK_BYTES: usize = 64 * 1024 * 1024;
@@ -243,73 +245,24 @@ pub fn extract(source: &str, tools: &Tools) -> Result<Plan, PlanError> {
     })
 }
 
-/// The bounds a token scan can check before anything is parsed: bracket
-/// and block nesting, and the operators that deepen one statement's
-/// expression without a bracket.
+/// The bounds a token scan can check before anything is parsed: the type
+/// check's scanner (`callgate_proto::prescan`, the one scanner of both; D3
+/// of the architect's review of #251) at the plan's bounds,
+/// [`Bounds::PLAN`]. Past them the plan is refused (fail closed).
 fn prescan(source: &str) -> Result<(), PlanError> {
-    let mut lexer = lexer::lex(source, Mode::Module);
-    let (mut brackets, mut blocks, mut chain) = (0usize, 0usize, 0usize);
-    loop {
-        let kind = lexer.next_token();
-        match kind {
-            TokenKind::EndOfFile => return Ok(()),
-            TokenKind::Lpar | TokenKind::Lsqb => {
-                brackets += 1;
-                // A call or a subscript also deepens the tree in a chain
-                // (`f()()()`, `a[0][0]`), bracket nesting or not.
-                chain += 1;
-            }
-            TokenKind::Lbrace | TokenKind::FStringStart | TokenKind::TStringStart => brackets += 1,
-            TokenKind::Rpar
-            | TokenKind::Rsqb
-            | TokenKind::Rbrace
-            | TokenKind::FStringEnd
-            | TokenKind::TStringEnd => brackets = brackets.saturating_sub(1),
-            TokenKind::Indent => blocks += 1,
-            TokenKind::Dedent => blocks = blocks.saturating_sub(1),
-            TokenKind::Newline => chain = 0,
-            kind if deepens(kind) => chain += 1,
-            _ => {}
-        }
-        if brackets + blocks > MAX_NESTING {
-            return Err(PlanError::TooDeep);
-        }
-        if chain > MAX_CHAIN {
-            return Err(PlanError::TooLong);
-        }
+    match callgate_proto::prescan::prescan(source, &Bounds::PLAN) {
+        Ok(()) => Ok(()),
+        Err(Exceeded::Nesting) => Err(PlanError::TooDeep),
+        Err(Exceeded::Operators | Exceeded::Postfix) => Err(PlanError::TooLong),
     }
 }
 
-/// Whether a token can make an expression one node deeper with no bracket:
-/// an operator, a unary keyword, an attribute's dot, a conditional
-/// expression, a lambda, an `await` or a `yield`.
-fn deepens(kind: TokenKind) -> bool {
-    use TokenKind as T;
-    matches!(
-        kind,
-        T::Plus
-            | T::Minus
-            | T::Star
-            | T::DoubleStar
-            | T::Slash
-            | T::DoubleSlash
-            | T::Percent
-            | T::At
-            | T::Vbar
-            | T::Amper
-            | T::CircumFlex
-            | T::Tilde
-            | T::LeftShift
-            | T::RightShift
-            | T::Dot
-            | T::Not
-            | T::If
-            | T::Lambda
-            | T::Await
-            | T::Yield
-            | T::ColonEqual
-    )
-}
+// The plan's bounds, as the scanner holds them, are this module's.
+const _: () = assert!(
+    Bounds::PLAN.nesting == MAX_NESTING
+        && Bounds::PLAN.operators == MAX_CHAIN
+        && Bounds::PLAN.postfix == MAX_CHAIN
+);
 
 /// [`extract`]'s work, on its own thread.
 fn extract_here(source: &str, tools: &Tools) -> Result<Plan, PlanError> {

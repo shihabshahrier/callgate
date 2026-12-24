@@ -28,8 +28,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use callgate_proto::prescan::{Bounds, prescan};
 use callgate_proto::python::{HOST_MODULE, READ_OUTPUT_LIMIT, StubSection, stub_sections};
 use callgate_proto::typecheck::{
-    CheckRequest, CheckerMessage, Finding, FindingKind, MAX_CANDIDATES, MAX_EXPECTED, MAX_FINDINGS,
-    MAX_NAME_BYTES, Unchecked,
+    CheckRequest, CheckerMessage, Finding, FindingKind, LONG_NAME, MAX_CANDIDATES, MAX_EXPECTED,
+    MAX_FINDINGS, MAX_NAME_BYTES, Unchecked,
 };
 use monty_type_checking::{SourceFile, TypeCheckContext, TypeChecker};
 use monty_types::{ModuleStub, TypeCheckingConfig, TypeCheckingFormat};
@@ -75,7 +75,7 @@ impl Checker {
         // A script that does not parse is the worker's to report, with its
         // line, as a `script_error`: no call site of it can be checked.
         let Ok(parsed) = ruff_python_parser::parse_module(&request.script) else {
-            return checked(Vec::new());
+            return clean();
         };
         let stubs = Stubs::new(&request.stubs);
         if self.stubs.as_deref() != Some(request.stubs.as_str()) {
@@ -98,7 +98,7 @@ impl Checker {
         };
         let script = SourceFile::new(&request.script, SCRIPT_FILE);
         let rendered = match self.checker.run_with(&script, &context, config) {
-            Ok(None) => return checked(Vec::new()),
+            Ok(None) => return clean(),
             Ok(Some(found)) => found.to_string(),
             Err(_) => {
                 return CheckerMessage::Unchecked {
@@ -114,16 +114,61 @@ impl Checker {
         let sites = Sites::of(parsed.syntax(), &stubs);
         let callable = Callable::new(&request.callable);
         let lines = Lines::new(&request.script);
-        let mut findings = Vec::new();
+        let mut found = Found::default();
         for diagnostic in &diagnostics {
-            findings.extend(classify(diagnostic, &sites, &stubs, &callable, &lines));
+            for finding in classify(diagnostic, &sites, &stubs, &callable, &lines) {
+                found.add(finding);
+            }
         }
-        // By line; on a line, the cause before its consequences: a misnamed
-        // argument (`repository=`) also leaves the right one (`repo`)
-        // missing, and the text names the first.
-        findings.sort_by_key(|finding| (finding.line, rank(finding.kind), finding.column));
-        findings.dedup();
-        checked(findings)
+        found.answer()
+    }
+}
+
+/// The findings of one check: at most [`MAX_FINDINGS`] kept, the first by
+/// line, and every distinct one counted (D2 of the architect's review of
+/// #251: never all built, then cut). By line; on a line, the cause before
+/// its consequences: a misnamed argument (`repository=`) also leaves the
+/// right one (`repo`) missing, and the text names the first.
+#[derive(Default)]
+struct Found {
+    /// By line, rank and column, then in the order found.
+    kept: BTreeMap<(u32, u8, u32, usize), Finding>,
+    /// What tells each finding apart, for the count: a finding ty reports
+    /// twice counts once.
+    seen: BTreeSet<(u32, u32, FindingKind, String, Option<String>)>,
+    order: usize,
+}
+
+impl Found {
+    fn add(&mut self, finding: Finding) {
+        let identity = (
+            finding.line,
+            finding.column,
+            finding.kind,
+            finding.tool.clone(),
+            finding.argument.clone(),
+        );
+        if !self.seen.insert(identity) {
+            return;
+        }
+        let key = (finding.line, rank(finding.kind), finding.column, self.order);
+        self.order += 1;
+        if self.kept.len() == MAX_FINDINGS {
+            match self.kept.last_key_value() {
+                Some((last, _)) if *last > key => {
+                    self.kept.pop_last();
+                }
+                _ => return,
+            }
+        }
+        self.kept.insert(key, finding);
+    }
+
+    fn answer(self) -> CheckerMessage {
+        CheckerMessage::Checked {
+            findings_total: u32::try_from(self.seen.len()).unwrap_or(u32::MAX),
+            findings: self.kept.into_values().collect(),
+        }
     }
 }
 
@@ -138,13 +183,9 @@ fn rank(kind: FindingKind) -> u8 {
     }
 }
 
-fn checked(mut findings: Vec<Finding>) -> CheckerMessage {
-    let findings_total = u32::try_from(findings.len()).unwrap_or(u32::MAX);
-    findings.truncate(MAX_FINDINGS);
-    CheckerMessage::Checked {
-        findings,
-        findings_total,
-    }
+/// An answer with no findings.
+fn clean() -> CheckerMessage {
+    Found::default().answer()
 }
 
 // --- the stubs ------------------------------------------------------------------------
@@ -161,14 +202,28 @@ struct Stubs {
 }
 
 impl Stubs {
+    /// The sections of `text` the checker reads as the worker binds them.
+    /// A section is left out, and calls through its module refuse nothing
+    /// (D4 of the architect's review of #251), when the two could read it
+    /// differently: its source does not parse here (the worker still binds
+    /// its functions), or its module's name is one the checker cannot take,
+    /// such as a module the sandbox provides (`json`, `time`, `re`), which a
+    /// script may import in its place.
     fn new(text: &str) -> Stubs {
-        let sections: Vec<StubSection> = stub_sections(text)
-            .into_iter()
-            .filter(|section| section.module != BOUND_MODULE && section.module != TOOLS_MODULE)
-            .collect();
+        let mut sections = Vec::new();
         let mut functions = BTreeMap::new();
-        for section in &sections {
-            functions.insert(section.module.clone(), signatures(&section.source));
+        for section in stub_sections(text) {
+            if section.module == BOUND_MODULE
+                || section.module == TOOLS_MODULE
+                || ModuleStub::new(section.module.clone(), String::new()).is_err()
+            {
+                continue;
+            }
+            let Some(signatures) = signatures(&section.source) else {
+                continue;
+            };
+            functions.insert(section.module.clone(), signatures);
+            sections.push(section);
         }
         Stubs {
             sections,
@@ -231,11 +286,9 @@ impl Stubs {
 /// The functions a stub section defines at its top level: each one's
 /// parameters, in order, with their annotations as written, and its `**`
 /// parameter last, as `**<name>`.
-fn signatures(source: &str) -> BTreeMap<String, Parameters> {
+fn signatures(source: &str) -> Option<BTreeMap<String, Parameters>> {
     let mut functions = BTreeMap::new();
-    let Ok(parsed) = ruff_python_parser::parse_module(source) else {
-        return functions;
-    };
+    let parsed = ruff_python_parser::parse_module(source).ok()?;
     for statement in &parsed.syntax().body {
         let Stmt::FunctionDef(function) = statement else {
             continue;
@@ -270,7 +323,7 @@ fn signatures(source: &str) -> BTreeMap<String, Parameters> {
         }
         functions.insert(function.name.to_string(), named);
     }
-    functions
+    Some(functions)
 }
 
 // --- the script's call sites ----------------------------------------------------------
@@ -564,9 +617,18 @@ struct Lines<'a> {
 }
 
 impl<'a> Lines<'a> {
+    /// Lines end at `\r\n`, a lone `\r` or `\n`, as Python's tokenizer, ty
+    /// and Monty count them (D4 of the architect's review of #251).
     fn new(text: &'a str) -> Lines<'a> {
         let mut starts = vec![0];
-        starts.extend(text.match_indices('\n').map(|(at, _)| at + 1));
+        let bytes = text.as_bytes();
+        for (at, byte) in bytes.iter().enumerate() {
+            match byte {
+                b'\n' => starts.push(at + 1),
+                b'\r' if bytes.get(at + 1) != Some(&b'\n') => starts.push(at + 1),
+                _ => {}
+            }
+        }
         Lines { text, starts }
     }
 
@@ -730,16 +792,16 @@ fn backticked(message: &str) -> Vec<String> {
         .collect()
 }
 
-/// `text` within [`MAX_NAME_BYTES`], cut on a character boundary.
-fn bounded(mut text: String) -> String {
+/// `text`, or [`LONG_NAME`] in its place when it is over
+/// [`MAX_NAME_BYTES`]: no part of such a name is sent, since the host
+/// could only redact it after the cut (C3 of the architect's review of
+/// #251).
+fn bounded(text: String) -> String {
     if text.len() > MAX_NAME_BYTES {
-        let mut end = MAX_NAME_BYTES;
-        while !text.is_char_boundary(end) {
-            end -= 1;
-        }
-        text.truncate(end);
+        LONG_NAME.to_owned()
+    } else {
+        text
     }
-    text
 }
 
 #[cfg(test)]

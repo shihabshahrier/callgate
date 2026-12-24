@@ -2111,16 +2111,18 @@ impl Calls {
         self.listings.lookup(server, tool).await
     }
 
-    /// The servers whose tool named `bare` `caller` can call, in config
-    /// order, at most [`MAX_HINTED_SERVERS`]: what a call by a bare tool name
-    /// meant (the comments on #228). Only a callable match counts (ruling 2
-    /// of 2026-11-09 on #228): not a server `[servers]` excludes (CON-006),
-    /// not a quarantined tool or one a listing limit left out (CON-004), and
-    /// not one whose calling mode refuses `caller` (EXP-004). A name the
-    /// model's text cannot be quoted for has none. Each server's kept
-    /// listing is read, and none is listed again for a hint (B1 of the
-    /// architect's review of #251).
-    pub(crate) async fn offering(&self, bare: &str, caller: Caller) -> Vec<String> {
+    /// The servers whose tool named `bare` can be called on this surface,
+    /// each with how ([`Ways`]), in config order, at most
+    /// [`MAX_HINTED_SERVERS`]: what a call by a bare tool name meant (the
+    /// comments on #228). Only a callable match counts (ruling 2 of
+    /// 2026-11-09 on #228; B2 of the architect's review of #251): not a
+    /// server `[servers]` excludes (CON-006), not a quarantined tool or one
+    /// a listing limit left out (CON-004), and not one its calling mode
+    /// (EXP-004) leaves no way to call here (a code-only tool where scripts
+    /// are not offered). A name the model's text cannot be quoted for has
+    /// none. Each server's kept listing is read, and none is listed again
+    /// for a hint (B1 of the architect's review of #251).
+    pub(crate) async fn offering(&self, bare: &str) -> Vec<(String, Ways)> {
         if bare.is_empty() || !quotable(bare) {
             return Vec::new();
         }
@@ -2138,13 +2140,22 @@ impl Calls {
             ) {
                 continue;
             }
-            let callable = match self.mode(&format!("{server}.{bare}")) {
-                CallingMode::Both => true,
-                CallingMode::CodeOnly => caller == Caller::Code,
-                CallingMode::DirectOnly => caller != Caller::Code,
+            let ways = match self.mode(&format!("{server}.{bare}")) {
+                CallingMode::Both => Ways {
+                    direct: true,
+                    script: self.scripts,
+                },
+                CallingMode::CodeOnly => Ways {
+                    direct: false,
+                    script: self.scripts,
+                },
+                CallingMode::DirectOnly => Ways {
+                    direct: true,
+                    script: false,
+                },
             };
-            if callable {
-                offering.push(server.clone());
+            if ways.direct || ways.script {
+                offering.push((server.clone(), ways));
             }
         }
         offering
@@ -4568,19 +4579,37 @@ pub(crate) const MAX_HINTED_SERVERS: usize = 5;
 /// offers it.
 pub(crate) fn bare_name_next(
     bare: &str,
-    servers: &[String],
+    servers: &[(String, Ways)],
     form: impl Fn(&str, &str) -> String,
-    how: &str,
+    how: impl Fn(Ways) -> &'static str,
 ) -> Option<String> {
-    let names: Vec<String> = servers
-        .iter()
-        .map(|server| format!("`{}`", form(server, bare)))
-        .collect();
-    match names.as_slice() {
-        [] => None,
-        [one] => Some(format!("Call {one}{how}.")),
-        several => Some(format!("Call one of {}{how}.", several.join(", "))),
+    // The servers by how their tool can be called, each group in the order
+    // its first server comes (B2 of the architect's review of #251).
+    let mut groups: Vec<(Ways, Vec<String>)> = Vec::new();
+    for (server, ways) in servers {
+        let name = format!("`{}`", form(server, bare));
+        match groups.iter_mut().find(|(group, _)| group == ways) {
+            Some((_, names)) => names.push(name),
+            None => groups.push((*ways, vec![name])),
+        }
     }
+    let said: Vec<String> = groups
+        .iter()
+        .map(|(ways, names)| match names.as_slice() {
+            [one] => format!("{one}{}", how(*ways)),
+            several => format!("one of {}{}", several.join(", "), how(*ways)),
+        })
+        .collect();
+    (!said.is_empty()).then(|| format!("Call {}.", said.join("; or ")))
+}
+
+/// How a tool can be called on a surface (B2 of the architect's review of
+/// #251): directly (`call_tool`, or by its name in passthrough), from a
+/// script, or both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Ways {
+    pub(crate) direct: bool,
+    pub(crate) script: bool,
 }
 
 /// A direct call to `tool` (`server.tool`), which is code only (EXP-004).

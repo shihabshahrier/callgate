@@ -18,7 +18,7 @@
 ### Security
 
 - The type checker parses the model's script in a process of its own, confined as a worker is
-  (sandbox, 2 GiB of memory, 600 s of CPU), one script at a time, with its own dependency
+  (sandbox, 768 MiB of memory, 600 s of CPU), one script at a time, with its own dependency
   allowlist. A script past its bounds, a check over its budget (the smaller of 10 s and the run's
   `wall_ms`, the wait for a checker and its start included) or a crash leaves the script
   unchecked: it runs, the gate still decides every call, and the journal records why. After
