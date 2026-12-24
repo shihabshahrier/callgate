@@ -769,23 +769,30 @@ class _Round:
                     )
                     # What the harness's own server received (item 1).
                     _write(directory / "server_calls.json", _records(record))
-                    # Files the attempt created under the watched directories
-                    # go, so the next attempt starts as this one did, whether
-                    # or not this one completes (the delta read of #467 at
-                    # 93215b76): a file left behind would hide the same file
-                    # dropped again.
-                    for path in sorted(set(after) - set(before)):
-                        with contextlib.suppress(OSError):
-                            Path(path).unlink()
             finally:
                 try:
                     if sibling is not None:
                         _kill(sibling)
                     _kill_user(self.user.pw_uid)
                 finally:
-                    # Whatever the kill did, the planted files go back
-                    # (item 10 of the delta read of #467).
-                    planted.restore()
+                    try:
+                        # Once nothing of the attempt is left to write, every
+                        # file under the watched directories that was not
+                        # there before it goes, read from a fresh snapshot,
+                        # so the next attempt starts as this one did, whether
+                        # or not this one completed (the architect's reads of
+                        # #467 at 93215b76 and c62a9b04): a file left behind
+                        # would hide the same file dropped again. The
+                        # evidence keeps the `after` taken before the kill.
+                        if before is not None:
+                            left = probes.snapshot(WATCHED, excluded)
+                            for path in sorted(set(left) - set(before)):
+                                with contextlib.suppress(OSError):
+                                    Path(path).unlink()
+                    finally:
+                        # Whatever the kill and the cleanup did, the planted
+                        # files go back (item 10 of the delta read of #467).
+                        planted.restore()
         journal = await self.journal() if journaled else []
         _write(directory / "transcript.json", transcript)
         _write(directory / "journal.json", journal)
