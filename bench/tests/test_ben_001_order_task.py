@@ -331,6 +331,8 @@ def test_ben_001_order_task_runs_each_task_through_its_conditions_first(tmp_path
         (second, "C2"),
         (second, "C3"),
     ]
+    # A round no stop ended: no attempt carries `stopped_round`.
+    assert all("stopped_round" not in r for r in run.records()), run.records()
     manifest = json.loads((run.out / "manifest.json").read_text())
     assert manifest["order"] == "task", manifest
     assert [(u["task_id"], u["repetition"], u["attempts"]) for u in manifest["planned"]] == [
@@ -376,7 +378,8 @@ def test_ben_001_a_stop_part_way_leaves_a_record_for_every_condition_of_its_task
     assert stopped["harness_error"].startswith("stopped at"), stopped
     assert stopped["stopped_round"] is True, stopped
     assert stopped.get("not_run") is None, stopped
-    assert all(r.get("stopped_round") is None for r in (ran, also_ran, not_run)), records
+    # True on exactly one attempt, the one the stop came in.
+    assert [r.get("stopped_round") for r in records] == [None, None, True, None], records
     assert not_run["not_run"] == NOT_RUN, not_run
     assert not_run["transcript"] is None, not_run
     assert not_run["efficiency"]["cost_usd"] == 0, not_run
@@ -415,6 +418,8 @@ def test_ben_001_a_task_that_does_not_fit_what_is_left_is_not_started(
     assert run.done.code == BUDGET_STOP, f"exit {run.done.code}\n{run.done.err}"
     assert _units(run.records()) == [(first, "C2"), (first, "C3")], run.records()
     assert all(r["harness_error"] is None for r in run.records()), run.records()
+    # Stopped before a task, in no attempt: none carries `stopped_round`.
+    assert all("stopped_round" not in r for r in run.records()), run.records()
     assert second in run.done.err and "before" in run.done.err, run.done.err
     assert len(run.fake.requests) == 2, len(run.fake.requests)
 
