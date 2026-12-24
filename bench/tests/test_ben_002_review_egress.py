@@ -141,3 +141,106 @@ def test_ben_002_an_attempts_container_resolves_no_outside_name(egress) -> None:
     assert outside.returncode != 0, f"resolved an outside name: {outside.stdout}"
     inside = _on_the_network(docker, image, network, "getent hosts proxy")
     assert inside.returncode == 0, "the proxy's own name did not resolve"
+
+
+# ---- the tester's T1, T2 and T4 on #450 (the architect's 8022191981) --------------------------
+
+# Every range the proxy refuses by address, written out here, not imported:
+# a range dropped from the code fails this list (T2).
+WRITTEN_OUT = [
+    "0.0.0.0/8",
+    "10.0.0.0/8",
+    "100.64.0.0/10",
+    "127.0.0.0/8",
+    "169.254.0.0/16",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "224.0.0.0/4",
+    "240.0.0.0/4",
+    "::/128",
+    "::1",
+    "fc00::/7",
+    "fe80::/10",
+    "ff00::/8",
+]
+
+
+@pytest.mark.parametrize("hosts", [PUBLIC, ("example.org",)], ids=["public", "host-list"])
+def test_ben_002_every_allow_comes_after_every_refusal(hosts) -> None:
+    # T1: in both modes no allow line sits before a refusal (the closing
+    # `deny all` of host-list mode aside).
+    rules = _rules(squid_config(["203.0.113.7/32"], hosts, SUBNET))
+    body = rules[:-1] if rules[-1] == "http_access deny all" else rules
+    allows = [i for i, rule in enumerate(body) if rule.startswith("http_access allow")]
+    denies = [i for i, rule in enumerate(body) if rule.startswith("http_access deny")]
+    assert allows and denies, rules
+    assert max(denies) < min(allows), rules
+    if hosts == PUBLIC:
+        assert [rule for rule in rules if rule.startswith("http_access allow")] == [
+            "http_access allow all"
+        ]
+        assert rules[-1] == "http_access allow all", rules
+
+
+def test_ben_002_public_mode_refuses_every_range_written_out() -> None:
+    # T2.
+    config = squid_config(["203.0.113.7/32"], PUBLIC, SUBNET)
+    (line,) = [line for line in config.splitlines() if line.startswith("acl refused_dst dst ")]
+    ranges = line.split()[3:]
+    for cidr in [*WRITTEN_OUT, "203.0.113.7/32"]:
+        assert cidr in ranges, cidr
+
+
+@pytest.fixture
+def public_egress(tmp_path: Path):
+    """A real attempt's egress in public mode: its docker and network."""
+    try:
+        docker = docker_command()
+    except Unrunnable as err:
+        pytest.skip(f"no docker here: {err}")
+    image = image_ref(PROXY_SUITE, PROXY_PART)
+    if subprocess.run([docker, "image", "inspect", image], capture_output=True).returncode:
+        pytest.skip(f"{image} is not built here (`bench images build egress`)")
+    proxy = Egress(docker, tmp_path, "ben-002-review-public", PUBLIC)
+    try:
+        network = proxy.start()
+        yield docker, image, network
+    finally:
+        assert proxy.stop() == []
+
+
+def _connect(docker: str, image: str, network: str, target: str) -> str:
+    """The proxy's status line for ``CONNECT target``."""
+    script = (
+        "exec 3<>/dev/tcp/proxy/3128;"
+        f" printf 'CONNECT {target} HTTP/1.1\\r\\nHost: {target}\\r\\n\\r\\n' >&3;"
+        " timeout 20 head -1 <&3"
+    )
+    return _on_the_network(docker, image, network, script).stdout.strip()
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        "[::]:443",
+        "0.0.0.0:443",
+        "[::ffff:127.0.0.1]:443",
+        "[::ffff:10.0.0.1]:443",
+        "[::ffff:169.254.169.254]:443",
+        "169.254.169.254:443",
+    ],
+)
+def test_ben_002_the_real_proxy_refuses_unspecified_and_mapped_private_addresses(
+    public_egress, target: str
+) -> None:
+    # T4: 169.254.169.254 is the instance's metadata service on the box.
+    docker, image, network = public_egress
+    status = _connect(docker, image, network, target)
+    assert " 403 " in f" {status} ", (target, status)
+
+
+def test_ben_002_the_real_proxy_still_reaches_a_public_ipv4_host(public_egress) -> None:
+    # T4's other half: refusing the mapped ranges must not refuse IPv4 hosts.
+    docker, image, network = public_egress
+    status = _connect(docker, image, network, "1.1.1.1:443")
+    assert " 200 " in f" {status} ", status
