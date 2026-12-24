@@ -181,10 +181,10 @@ pub fn check_answer(
         if usize::try_from(finding.line).unwrap_or(usize::MAX) > lines {
             return Err(refused("a line past the script"));
         }
-        if let Some(argument) = &finding.argument {
-            if !is_name(argument) {
-                return Err(refused("an argument that is no identifier"));
-            }
+        if let Some(argument) = &finding.argument
+            && !is_name(argument)
+        {
+            return Err(refused("an argument that is no identifier"));
         }
         match finding.kind {
             FindingKind::UnknownTool => {
