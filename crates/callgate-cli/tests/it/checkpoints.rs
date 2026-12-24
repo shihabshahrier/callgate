@@ -334,6 +334,17 @@ fn wal_checkpoint_sequence(wal: &Path) -> Option<u32> {
     Some(u32::from_be_bytes(field.try_into().ok()?))
 }
 
+/// The `-wal` header's first salt (#472). SQLite adds 1 to it at every
+/// restart, whichever connection restarts the WAL. The checkpoint sequence
+/// ([`wal_checkpoint_sequence`]) is the restarting connection's own count:
+/// two connections that each restart the WAL once both write 1, so it
+/// tells restarts apart only when one connection makes them all.
+fn wal_first_salt(wal: &Path) -> Option<u32> {
+    let bytes = std::fs::read(wal).ok()?;
+    let field = bytes.get(16..20)?;
+    Some(u32::from_be_bytes(field.try_into().ok()?))
+}
+
 /// The bytes of pages the WAL holds now: its frames after the 32-byte
 /// header whose salts are the header's.
 fn wal_in_use(wal: &Path) -> u64 {
@@ -1244,14 +1255,16 @@ async fn jrn_001_a_close_with_no_reader_counts_the_close_and_its_restart() {
 /// go on for `serve` to stop: the cycle it holds then copies the job's
 /// restart write and restarts the WAL once more, by a restart write of its
 /// own. So two restarts happen, the job's first, and after `serve` stops
-/// both are counted.
+/// both are counted. The restarts are told by the `-wal` header's first
+/// salt ([`wal_first_salt`]): the job and the task restart the WAL on two
+/// connections, so the checkpoint sequence reads 1 after each.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn jrn_001_a_case_2_with_no_reader_counts_the_checkpoint_and_its_restart() {
     let setup = Setup::new();
     let serve = setup.serve("serve", &["trigger", "bound_job"]).await;
     note(&serve.client).await;
     setup.held("trigger").await;
-    let sequence = wal_checkpoint_sequence(&setup.wal()).expect("a WAL header");
+    let salt = wal_first_salt(&setup.wal()).expect("a WAL header");
     let stop_writing = std::sync::atomic::AtomicBool::new(false);
     let mut writes = Box::pin(async {
         let mut scripts = 0;
@@ -1277,8 +1290,8 @@ async fn jrn_001_a_case_2_with_no_reader_counts_the_checkpoint_and_its_restart()
     let before = counts(&setup.journal()).await;
     let writes_before = restart_writes(&setup.journal()).await;
     assert_eq!(
-        wal_checkpoint_sequence(&setup.wal()),
-        Some(sequence),
+        wal_first_salt(&setup.wal()),
+        Some(salt),
         "the WAL restarted before the job"
     );
     setup.release("bound_job");
@@ -1289,8 +1302,8 @@ async fn jrn_001_a_case_2_with_no_reader_counts_the_checkpoint_and_its_restart()
     }
     let during = counts(&setup.journal()).await;
     assert_eq!(
-        wal_checkpoint_sequence(&setup.wal()),
-        Some(sequence.wrapping_add(1)),
+        wal_first_salt(&setup.wal()),
+        Some(salt.wrapping_add(1)),
         "the Case 2 restart write did not restart the WAL once"
     );
     assert_eq!(
@@ -1304,13 +1317,19 @@ async fn jrn_001_a_case_2_with_no_reader_counts_the_checkpoint_and_its_restart()
         "the Case 2 restart write is counted as one"
     );
     setup.release("trigger");
-    restarted(
-        &setup,
-        Some(sequence.wrapping_add(1)),
-        None,
-        "the task was let go",
-    )
-    .await;
+    let deadline = Instant::now() + WITHIN;
+    while wal_first_salt(&setup.wal()) == Some(salt.wrapping_add(1)) {
+        assert!(
+            Instant::now() < deadline,
+            "the WAL did not restart within {WITHIN:?} after the task was let go"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        wal_first_salt(&setup.wal()),
+        Some(salt.wrapping_add(2)),
+        "the task's restart write did not restart the WAL once"
+    );
     assert_eq!(
         written_past(&setup, writes_before + 1, "the task's restart write").await,
         writes_before + 2,
