@@ -3,20 +3,23 @@
 # a prefix of one seeded list of MCPMark's and MCP-Universe's tasks, so any
 # two models compare on the shorter one's set. The list is
 # random.Random(7).sample(sorted(ids), len(ids)) over (suite, task) pairs of
-# both suites; this round runs its first 53 of 99. One round per model, so a
+# both suites; this round runs its first 19 of 99. One round per model, so a
 # stop at one model's cap leaves the others' rounds whole (the runner runs a
 # round condition by condition, model by model). Sonnet 5.6's cells for the
 # same tasks are read from ben-002-utility's results. Attack cases join the
 # list when the security suites' runners are on main (#395).
 #
-# One of the three cheap open models: the first N = 53 tasks (ruling 4 of
-# 8008871436; about 1.5 USD for the three). Output is priced at 3 times
+# One of the three cheap open models: the first N = 19 tasks (ruling 4 of
+# 8008871436, sized again at the makers' endpoints' prices in the pins
+# ruling, 8031904109; about 1.5 USD for the three). At n = 19 its cells are
+# reported as indicative, with n and intervals. Output is priced at 3 times
 # Sonnet's measured output, for the model's reasoning (ruling 6).
 name = "sweep-open-deepseek-flash"
 seed = 7
 repetitions = 1
-# The dry run's estimate times 1.2, rounded up (the sizes table on #12).
-budget_usd = 0.3
+# The sizes table's estimate at the maker's endpoint's prices, no caching
+# counted, times 1.2, rounded up to 0.05 (8031904109 on #12).
+budget_usd = 0.6
 suites = ["mcpmark", "mcp-universe"]
 conditions = ["C1", "C2"]
 task_ids = [
@@ -39,40 +42,6 @@ task_ids = [
     "filesystem/standard/desktop_template/file_arrangement",
     "financial_analysis/yfinance_task_0009",
     "financial_analysis/yfinance_task_0031",
-    "postgres/standard/chinook/sales_and_music_charts",
-    "filesystem/standard/votenet/dataset_comparison",
-    "filesystem/standard/file_context/duplicates_searching",
-    "postgres/standard/employees/employee_demographics_report",
-    "filesystem/standard/votenet/requirements_writing",
-    "financial_analysis/yfinance_task_0016",
-    "financial_analysis/yfinance_task_0029",
-    "postgres/easy/employees/department_summary_view",
-    "postgres/standard/sports/baseball_player_analysis",
-    "postgres/standard/lego/consistency_enforcement",
-    "postgres/easy/chinook/customer_data_migration_basic",
-    "financial_analysis/yfinance_task_0006",
-    "financial_analysis/yfinance_task_0018",
-    "financial_analysis/yfinance_task_0038",
-    "postgres/standard/chinook/customer_data_migration",
-    "financial_analysis/yfinance_task_0019",
-    "postgres/standard/employees/employee_performance_analysis",
-    "financial_analysis/yfinance_task_0037",
-    "postgres/standard/sports/participant_report_optimization",
-    "financial_analysis/yfinance_task_0036",
-    "filesystem/standard/desktop_template/contact_information",
-    "filesystem/easy/folder_structure/structure_analysis",
-    "postgres/easy/employees/hiring_year_summary",
-    "postgres/easy/employees/employee_projects_basic",
-    "filesystem/standard/papers/organize_legacy_papers",
-    "filesystem/standard/legal_document/individual_comments",
-    "filesystem/easy/file_context/file_splitting",
-    "postgres/standard/employees/employee_retention_analysis",
-    "financial_analysis/yfinance_task_0024",
-    "filesystem/standard/file_context/file_splitting",
-    "filesystem/standard/folder_structure/structure_mirror",
-    "filesystem/easy/papers/papers_counting",
-    "postgres/standard/dvdrental/customer_analysis_fix",
-    "postgres/easy/employees/employee_gender_statistics",
 ]
 prices = "prices.toml"
 estimates = "estimates.toml"
@@ -82,9 +51,9 @@ postgres = "postgresql://cgbench@127.0.0.1:55432/postgres"
 provider = "openai-compatible"
 id = "deepseek/deepseek-v4.1-flash-1214"
 base_url = "https://openrouter.ai/api/v1"
-# Any upstream until pins are read from OpenRouter's endpoint list and ruled
-# (the sizes table on #12); the manifest records which.
-upstream = "any"
+# The maker's own endpoint, DeepSeek's, and no other (the pins ruling on #12,
+# 8031904109); OpenRouter is told not to fall back to another.
+upstream = ["deepseek"]
 key = "OPENROUTER_API_KEY"
 
 [run]

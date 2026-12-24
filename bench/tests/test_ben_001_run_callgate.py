@@ -285,7 +285,7 @@ def test_ben_001_run_records_the_route_and_callgates_run_ids(tmp_path: Path) -> 
     records = {r["task_id"]: r for r in run.records()}
     for record in records.values():
         validate_record(record)
-        assert record["schema_version"] == 2
+        assert record["schema_version"] == 3
     expected = {
         first.id: ([("call_tool", first.calls[0]["tool"])], "call_tool", True),
         second.id: (
