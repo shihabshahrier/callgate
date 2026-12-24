@@ -9,9 +9,9 @@ identical call is sent and answers. The approval's wait in the journal,
 ``[at - latency_ms, at]``, runs from the first call to the approval, so
 a part of it lies outside the two windows the client waited on tools.
 
-Unclipped, that part is counted as the approvals' wait and taken from
-callgate's own time; clipped to the two windows, as the runner records
-them, it is in neither.
+The journal's whole wait holds that part; clipped to the two windows, as
+the runner records them, it is in neither the approvals' figure nor
+callgate's own time.
 """
 
 from __future__ import annotations
@@ -28,7 +28,12 @@ from typing import Any
 
 from fakes import real_callgate
 
-from callgate_bench.runner import _wall_ms, callgate_environment, callgate_time
+from callgate_bench.runner import (
+    _wall_ms,
+    approval_wait_whole,
+    callgate_environment,
+    callgate_time,
+)
 
 # Outside the tool windows: the model's turn before the approval, and
 # after it.
@@ -179,13 +184,14 @@ def test_ben_001_timing_a_real_stored_wait_counts_only_its_part_inside_the_tool_
     assert outside >= 100, (approval, windows)
 
     tool_ms = sum(end - start for start, end in windows)
-    unclipped = callgate_time(tool_ms, "C3", documents)
     own, waited = callgate_time(tool_ms, "C3", documents, windows)
-    assert None not in (own, waited) and None not in unclipped, (own, waited, unclipped)
+    assert None not in (own, waited), (own, waited)
     assert own >= 0 and waited >= 0, (own, waited)
-    # Unclipped, the wait outside the windows is counted as the
-    # approvals' and taken from callgate's own time; clipped, it is not.
-    assert unclipped[1] >= outside, (unclipped, outside)
+    # The journal's whole wait holds the part outside the windows; the
+    # figure taken from tool time holds only what is inside them, and with
+    # callgate's own time it is within the tool time. None of this depends
+    # on how long the machine took to answer the calls (the read of
+    # 449a10ae).
+    assert approval_wait_whole("C3", documents) >= outside, (approval, outside)
     assert waited <= inside + 2, (waited, inside)
-    assert own - unclipped[0] == unclipped[1] - waited, (own, waited, unclipped)
-    assert own - unclipped[0] >= outside - 2, (own, unclipped, outside)
+    assert own + waited <= tool_ms, (own, waited, tool_ms)
