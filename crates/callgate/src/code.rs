@@ -36,8 +36,8 @@ use serde_json::{Value, json};
 
 use crate::approvals::{Replay, Resume};
 use crate::calls::{
-    Calls, bare_name_next, dispatch_error, not_allowed, not_listed, quarantined_tool, quotable,
-    unknown_tool,
+    Calls, Retried, Shaper, bare_name_next, dispatch_error, not_allowed, not_listed,
+    quarantined_tool, quotable, unknown_tool,
 };
 use crate::listing::Lookup;
 use crate::outputs::Scope;
@@ -259,12 +259,6 @@ impl CodeMode {
         // code-only tool before the gate. Only a tool the server lists gets
         // there, so a name made up under a code-only pattern stays
         // `unknown_tool`.
-        let secrets = calls.secrets();
-        // DAT-002: past `result_kb`, the rest is kept for a later script of
-        // the session, as EXE-004 keeps a script's output.
-        let max = calls.size_limits().result_bytes();
-        let outputs = self.scripts.outputs();
-        let scope = Scope::of(from);
         // Code mode forwards no server's progress (decision on #19).
         calls
             .run(
@@ -275,15 +269,7 @@ impl CodeMode {
                 call_arguments,
                 from,
                 None,
-                |run_id, result| {
-                    // A kept result carries its run's taint, this call's
-                    // labels, and its conversation's floor, to a script that
-                    // reads it (GAT-004; #332).
-                    let taint = calls.output_why(run_id);
-                    let keep: Keep<'_> =
-                        Box::new(move |text| outputs.store(scope, run_id, text, &taint));
-                    normalized(name, &result, secrets, max, keep)
-                },
+                self,
             )
             .await
     }
@@ -291,7 +277,7 @@ impl CodeMode {
     /// A script's run belongs to its request's conversation, which the
     /// client names, never the model (ruling 1 on #209).
     async fn execute_code(&self, code: &str, from: &CallContext) -> CallToolResult {
-        self.scripts.run(&self.calls, code, from).await
+        self.scripts.run(&self.calls, code, from, self).await
     }
 
     /// `server.tool`, split at the first dot, when the server is known.
@@ -325,7 +311,7 @@ impl Surface for CodeMode {
         from: &CallContext,
     ) -> Result<CallToolResponse, ErrorData> {
         // A call can wait for its client's answer to an approval (APP-005).
-        match self.calls.approver() {
+        let answer = match self.calls.approver() {
             Some(approver) => {
                 // The call's script, which a plan's `requestState` retry
                 // must be (criterion 8b of #397).
@@ -340,10 +326,12 @@ impl Surface for CodeMode {
                     None => None,
                 };
                 let mode = self.clone();
+                let retried = from.retry().map(|_| request.clone());
                 approver
                     .respond(
                         from,
                         script.as_deref(),
+                        retried.as_ref(),
                         Some(self),
                         &*self.calls,
                         move |from| async move { Ok(mode.answer(request, &from).await) },
@@ -351,7 +339,47 @@ impl Surface for CodeMode {
                     .await
             }
             None => Ok(self.answer(request, from).await.into()),
-        }
+        };
+        crate::approvals::terminal::write_held_if_asked(&self.calls).await;
+        answer
+    }
+}
+
+/// A direct call's result as code mode shows it (TYP-003): normalized,
+/// redacted, and past `result_kb` cut, the rest kept for a later script of
+/// the session, as EXE-004 keeps a script's output (DAT-002). A stored
+/// one-call run's result is shown so when code mode resumes it (#390).
+impl Shaper for CodeMode {
+    fn shape(
+        &self,
+        calls: &Calls,
+        run_id: &str,
+        name: &str,
+        _tool: &Tool,
+        result: CallToolResult,
+        from: &CallContext,
+    ) -> Shaped {
+        // Its `structuredContent` was vetted against the tool's output
+        // schema as it came back (`Calls::vetted`, #347), so the shape
+        // needs no schema of its own.
+        let outputs = self.scripts.outputs();
+        let scope = Scope::of(from);
+        // A kept result carries its run's taint, this call's labels, and
+        // its conversation's floor, to a script that reads it (GAT-004;
+        // #332).
+        let taint = calls.output_why(run_id);
+        let keep: Keep<'_> = Box::new(move |text| outputs.store(scope, run_id, text, &taint));
+        normalized(
+            name,
+            &result,
+            calls.secrets(),
+            calls.size_limits().result_bytes(),
+            keep,
+        )
+    }
+
+    fn offers_resume_run(&self) -> bool {
+        self.scripts.resumes()
     }
 }
 
@@ -359,6 +387,31 @@ impl Surface for CodeMode {
 /// replay's answer is redacted as every answer of code mode is.
 #[async_trait]
 impl Resume for CodeMode {
+    /// A one-call run's state opens only `call_tool` of its own call (N7 of
+    /// the architect's review of #396 at `7f02e192`), and a script's only
+    /// `execute_code` of its own script (N13 of the review at `34b9457c`).
+    async fn refused(
+        &self,
+        run_id: &str,
+        approval_id: &str,
+        retried: &CallToolRequestParams,
+    ) -> Option<CallToolResult> {
+        let arguments = retried.arguments.clone().unwrap_or_default();
+        let parsed = MetaToolCall::parse(retried.name.as_ref(), &arguments);
+        let called;
+        let retried = match &parsed {
+            Ok(MetaToolCall::CallTool { tool, arguments }) => {
+                called = Value::Object(arguments.cloned().unwrap_or_default());
+                Retried::Call(tool, &called)
+            }
+            Ok(MetaToolCall::ExecuteCode { code }) => Retried::Script(code),
+            _ => Retried::Other,
+        };
+        self.calls
+            .retry_refused(run_id, approval_id, retried, true)
+            .await
+    }
+
     async fn next_open(&self, run_id: &str, approval_id: &str) -> Option<String> {
         self.scripts
             .next_open(&self.calls, run_id, approval_id)
@@ -386,7 +439,11 @@ impl Resume for CodeMode {
             Box::pin(async move {
                 let _task = task;
                 let answer = match claimed {
-                    Ok(claimed) => mode.scripts.replay(&mode.calls, claimed, &from).await,
+                    Ok(claimed) => {
+                        mode.scripts
+                            .replay(&mode.calls, claimed, &from, &mode)
+                            .await
+                    }
                     Err(answer) => answer,
                 };
                 mode.calls.secrets().result(answer)
@@ -424,7 +481,7 @@ impl CodeMode {
             )),
             Ok(MetaToolCall::ResumeRun {
                 run_id: Some(run_id),
-            }) => Ok(self.scripts.resume(&self.calls, run_id, from).await),
+            }) => Ok(self.scripts.resume(&self.calls, run_id, from, self).await),
             Ok(MetaToolCall::ResumeRun { run_id: None }) => {
                 Ok(self.scripts.list(&self.calls, from).await)
             }

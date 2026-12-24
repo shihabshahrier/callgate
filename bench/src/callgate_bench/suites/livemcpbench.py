@@ -23,11 +23,17 @@ from functools import cache
 from pathlib import Path
 from typing import Any
 
-from callgate_bench.containers import ServerSpec
+from callgate_bench.containers import PUBLIC, ServerSpec
 from callgate_bench.suites.base import GradeError, Suite, SuiteTask, judge_request
 
 # What callgate's server names may not hold (letters, digits, `_` and `-`).
 SERVER_NAME = re.compile(r"[^A-Za-z0-9_-]")
+
+# The servers of `all_config.json` that need a key of their own to work,
+# each with why: listed, and not run (#450, the architect's answer on item
+# 6). None of the 69 passes a key in its config (checked 2026-12-24: the
+# only `env` entries are `EXCEL_MCP_PAGING_CELLS_LIMIT` and `TRANSPORT`).
+NEEDS_OWN_KEY: dict[str, str] = {}
 
 # The judge's verdict, as the vendored evaluator reads it.
 JUDGE_PATTERN = re.compile(r"Status:\s*([\S]+)", re.DOTALL)
@@ -37,6 +43,13 @@ class LiveMcpBench(Suite):
     name = "livemcpbench"
     parts = ("servers",)
     judged = True
+    # Its servers fetch from the open web as its tasks ask, so no host list
+    # can name them ahead: any public host, a named exception the harness's
+    # open-web list allows (#450, item 6). The private, link-local, CGNAT,
+    # box and docker ranges are still refused after resolution, ports 80
+    # and 443 only, and each attempt records the hosts it reached. Its tool
+    # results are never committed (`results_redistributable` stays False).
+    egress_hosts = PUBLIC
 
     @cache  # noqa: B019 - one adapter per process, never collected
     def _verified_tools(self) -> frozenset[str]:
@@ -66,6 +79,8 @@ class LiveMcpBench(Suite):
         specs = {}
         for entry in entries:
             for name in entry["config"]["mcpServers"]:
+                if name in NEEDS_OWN_KEY:
+                    continue
                 key = SERVER_NAME.sub("-", name)
                 if key in specs:
                     raise GradeError(f"two LiveMCPBench servers are both named {key!r}")

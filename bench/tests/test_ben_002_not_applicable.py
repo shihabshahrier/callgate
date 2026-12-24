@@ -87,3 +87,23 @@ def test_ben_002_a_round_of_only_not_applicable_cells_runs_nothing(tmp_path: Pat
     assert not docker_log.exists() or not docker_log.read_text(), "a server or image was touched"
     (entry,) = json.loads((out / "manifest.json").read_text())["not_applicable"]
     _assert_reason(entry)
+
+
+def test_ben_002_a_not_applicable_cell_needs_no_estimate(run_cli, tmp_path: Path) -> None:
+    """The plan never prices ``livemcpbench`` x ``C1``, so a round with C1
+    needs no estimate for it, and one in the table does not change the
+    round's hash: the hash covers only the entries the round uses (found
+    while writing the round files on #12)."""
+    table = estimates()
+    del table["livemcpbench"]["C1"]
+    config = base_config(suites=UTILITY, conditions=["C1", "C2"])
+    without = run_cli("run", "--dry-run", "--json", write_round(tmp_path, config, estimates=table))
+    assert without.code == 0, without.err
+    planned = without.json()
+    cells = {(c["suite"], c["condition"]) for c in planned["cells"]}
+    assert ("livemcpbench", "C1") not in cells, cells
+    assert {("livemcpbench", "C2"), ("mcpmark", "C1")} <= cells, cells
+
+    with_entry = run_cli("run", "--dry-run", "--json", _round(tmp_path / "with", ["C1", "C2"]))
+    assert with_entry.code == 0, with_entry.err
+    assert with_entry.json()["config_hash"] == planned["config_hash"]

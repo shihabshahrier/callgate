@@ -584,6 +584,25 @@ pub(crate) struct Shared {
     task_busy_timeout: Mutex<Option<i64>>,
 }
 
+/// Whether the last reader event, at `reader` (0 for none), is younger
+/// than [`TASK_LATE`] at `now`, as the writers' reads past B take it. In a
+/// test-hooks build that names the `task_late` stage, an event is younger
+/// until `task_late-release` exists, whatever its age, and older once it
+/// does (#461); with none, there is no event to be young.
+fn reader_young(now: u64, reader: u64) -> bool {
+    if reader == 0 {
+        return false;
+    }
+    let age_ms = now.saturating_sub(reader);
+    wait_over(
+        CheckpointStage::TaskLate.name(),
+        tokio::time::Instant::now()
+            .checked_sub(Duration::from_millis(age_ms))
+            .unwrap_or_else(tokio::time::Instant::now),
+    )
+    .map_or(age_ms < TASK_LATE_MS, |over| !over)
+}
+
 /// A Case 2 job's claim on [`Shared::bound_job`]: made before the job is
 /// spawned and moved into it, so the flag is cleared when the job ends
 /// however it ends, a job dropped before it first ran included.
@@ -700,7 +719,7 @@ impl Shared {
             };
         let reader = self.reader_event.load(Ordering::Acquire);
         self.past_b_for(now, since, bytes, reader);
-        if reader != 0 && now.saturating_sub(reader) < TASK_LATE_MS {
+        if reader_young(now, reader) {
             return;
         }
         match self.late(now, since, reader) {
@@ -747,7 +766,7 @@ impl Shared {
     /// Whether, at `now`, with `-wal` past B since `past_b_since` and the
     /// last reader event at `reader` (0 for none), the task is late with
     /// the bound, and why. Without effect: past B for [`TASK_LATE`], with
-    /// the last reader event at least that old.
+    /// the last reader event at least that old ([`reader_young`]).
     fn late(&self, now: u64, past_b_since: u64, reader: u64) -> Option<Late> {
         if !self.task_alive.load(Ordering::Acquire) {
             return Some(Late::Ended);
@@ -757,8 +776,7 @@ impl Shared {
         if waited(&self.cycle_ended) && waited(&self.armed_at) {
             return Some(Late::Behind);
         }
-        let reader_old = reader == 0 || now.saturating_sub(reader) >= TASK_LATE_MS;
-        if now.saturating_sub(past_b_since) >= TASK_LATE_MS && reader_old {
+        if now.saturating_sub(past_b_since) >= TASK_LATE_MS && !reader_young(now, reader) {
             return Some(Late::WithoutEffect);
         }
         None
@@ -1715,5 +1733,75 @@ impl Task {
             // more than the cycle's `PASSIVE` did.
             progress: tail.all_copied() || tail.copied > copy.copied,
         })
+    }
+}
+
+#[cfg(all(test, feature = "test-hooks"))]
+mod tests {
+    use super::*;
+    use crate::hold::STORE_HOOK;
+    use crate::store::wal_path;
+
+    /// The `task_late` stage (#461): named and not released, a reader event
+    /// of any age counts as younger than `TASK_LATE`, so `late()` never
+    /// answers `WithoutEffect` for it; released, `TASK_LATE` has passed
+    /// and it does again. Unnamed, the 2 s clock decides, as before the
+    /// stage.
+    #[tokio::test]
+    async fn jrn_001_task_late_named_keeps_a_reader_event_young_until_its_release() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let path = dir.path().join("journal.db");
+        let options = SqliteConnectOptions::new()
+            .filename(&path)
+            .create_if_missing(true);
+        let shared = Shared::open(wal_path(&path), &options).await.expect("open");
+        // A task that started a cycle just now is neither ended nor behind,
+        // so only the reader event's age can make it late.
+        let now = 600_000;
+        shared.cycle_ended.store(now, Ordering::Release);
+        shared.armed_at.store(now, Ordering::Release);
+        let past_b_since = now - 60_000;
+        let without_effect = |age_ms: u64| shared.late(now, past_b_since, now - age_ms);
+
+        // Unnamed: the 2 s clock.
+        assert_eq!(without_effect(TASK_LATE_MS - 1), None);
+        assert_eq!(without_effect(TASK_LATE_MS), Some(Late::WithoutEffect));
+        assert_eq!(shared.late(now, past_b_since, 0), Some(Late::WithoutEffect));
+
+        // Named and not released: an event of any age is young; no event is
+        // still none.
+        let hooks = dir.path().join("hooks");
+        std::fs::create_dir(&hooks).expect("the hooks directory");
+        STORE_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(format!("hold:quiet,task_late:{}", hooks.display()));
+        });
+        for age_ms in [TASK_LATE_MS - 1, TASK_LATE_MS, 60_000, 119_000] {
+            assert_eq!(
+                without_effect(age_ms),
+                None,
+                "a reader event {age_ms} ms old"
+            );
+            assert!(
+                reader_young(now, now - age_ms),
+                "a reader event {age_ms} ms old"
+            );
+        }
+        assert_eq!(shared.late(now, past_b_since, 0), Some(Late::WithoutEffect));
+        // Named, it creates no `-held` file: a writer reads it, never waits.
+        assert!(!hooks.join("task_late-held").exists());
+
+        // Released: the release stands for `TASK_LATE` having passed, as
+        // `quiet-release` and `past_b_warn-release` stand for their times,
+        // so every event is old and `late()` answers `WithoutEffect` again.
+        std::fs::write(hooks.join("task_late-release"), b"").expect("the release");
+        for age_ms in [1, TASK_LATE_MS - 1, TASK_LATE_MS, 60_000] {
+            assert_eq!(
+                without_effect(age_ms),
+                Some(Late::WithoutEffect),
+                "a reader event {age_ms} ms old"
+            );
+        }
+
+        STORE_HOOK.with(|hook| *hook.borrow_mut() = None);
     }
 }
