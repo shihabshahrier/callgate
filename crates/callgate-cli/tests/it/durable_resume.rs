@@ -5237,7 +5237,7 @@ async fn exe_006_a_removed_row_with_the_first_request_denied() {
 /// once, by the sweep of `serve`'s start or by the resume, which gets
 /// that end.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn exe_006_a_request_with_no_approval_row_beside_each_other_state_ends_the_run() {
+async fn app_006_a_request_with_no_approval_row_beside_each_other_state_ends_the_run() {
     for gone in [0, 1] {
         for other in ["pending", "approved", "denied", "expired"] {
             let case = format!("request {gone} gone, the other {other}");
@@ -5251,11 +5251,16 @@ async fn exe_006_a_request_with_no_approval_row_beside_each_other_state_ends_the
             }
             let pool = k4_store(setup.path()).await;
             if other == "expired" {
-                sqlx::query("UPDATE approvals SET state = 'expired' WHERE approval_id = ?1")
-                    .bind(kept)
-                    .execute(&pool)
-                    .await
-                    .expect("expire the other request");
+                // The store reads a request from `data`; the column is
+                // the index (#466: the column alone left it pending).
+                sqlx::query(
+                    "UPDATE approvals SET state = 'expired', \
+                     data = json_set(data, '$.state', 'expired') WHERE approval_id = ?1",
+                )
+                .bind(kept)
+                .execute(&pool)
+                .await
+                .expect("expire the other request");
             }
             let removed = sqlx::query("DELETE FROM approvals WHERE approval_id = ?1")
                 .bind(&open[gone].0)

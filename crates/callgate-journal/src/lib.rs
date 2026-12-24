@@ -5245,14 +5245,19 @@ mod tests {
             Denied,
             Expired,
             ApprovalPastExpiry,
+            // A request nobody answered, past its expiry, before anything
+            // wrote `expired` on its row (`approvals.rs` does that when it
+            // next reads it): expired, not open (#464's read, #466).
+            PendingPastExpiry,
             NoRow,
         }
-        const ALL: [Request; 6] = [
+        const ALL: [Request; 7] = [
             Request::Pending,
             Request::Approved,
             Request::Denied,
             Request::Expired,
             Request::ApprovalPastExpiry,
+            Request::PendingPastExpiry,
             Request::NoRow,
         ];
         let past = NOW_MS - 1;
@@ -5325,6 +5330,7 @@ mod tests {
                     Request::Denied => ("denied", later),
                     Request::Expired => ("expired", past),
                     Request::ApprovalPastExpiry => ("approved", past),
+                    Request::PendingPastExpiry => ("pending", past),
                     Request::NoRow => continue,
                 };
                 sqlx::query(
