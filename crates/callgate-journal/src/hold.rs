@@ -76,6 +76,14 @@ pub enum CheckpointStage {
     /// named, that time is over once `past_b_warn-release` exists, and not
     /// before (at most two minutes). Never held: a writer reads it.
     PastBWarn,
+    /// [`TASK_LATE`](crate::TASK_LATE) for the last reader event, at the
+    /// writers' reads past B (#461): while this stage is named, a reader
+    /// event counts as younger than `TASK_LATE` until `task_late-release`
+    /// exists (at most two minutes). The release stands for `TASK_LATE`
+    /// having passed. A test that needs every reader event to stay young
+    /// names it and never releases it, so it does not race the 2 s clock
+    /// on a loaded box. Never held: a writer reads it.
+    TaskLate,
 }
 
 impl CheckpointStage {
@@ -95,6 +103,7 @@ impl CheckpointStage {
             Self::BoundJob => "bound_job",
             Self::BoundCheckpoint => "bound_checkpoint",
             Self::PastBWarn => "past_b_warn",
+            Self::TaskLate => "task_late",
         }
     }
 }
@@ -148,9 +157,23 @@ pub async fn hold_each_time(stage: &str) -> bool {
     held
 }
 
+#[cfg(all(test, feature = "test-hooks"))]
+thread_local! {
+    /// A unit test's stand-in for `CALLGATE_TEST_STORE`, for its own
+    /// thread only: read before the variable, so a test names a stage with
+    /// no change to the process's environment, which other tests share.
+    pub(crate) static STORE_HOOK: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// The directory `CALLGATE_TEST_STORE` names for `stage`, if it names it.
 #[cfg(feature = "test-hooks")]
 fn named_dir(stage: &str) -> Option<std::path::PathBuf> {
+    #[cfg(test)]
+    let named = STORE_HOOK
+        .with(|hook| hook.borrow().clone())
+        .or_else(|| std::env::var("CALLGATE_TEST_STORE").ok())?;
+    #[cfg(not(test))]
     let named = std::env::var("CALLGATE_TEST_STORE").ok()?;
     let (stages, dir) = named.strip_prefix("hold:")?.split_once(':')?;
     stages
