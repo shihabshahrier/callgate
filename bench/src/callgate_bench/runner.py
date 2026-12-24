@@ -321,20 +321,22 @@ class Budget:
                     " (caps.toml) is spent, by this round and the ledger's earlier ones"
                 )
 
-    def short_of(self, amount: float) -> str | None:
-        """What leaves too little for ``amount`` more, as `check` reads it,
-        or None when it fits (#445, the check of a task before it starts)."""
+    def short_of(self, amount: float) -> tuple[str, str] | None:
+        """What leaves too little for ``amount`` more, as `check` reads it:
+        its stop's code (`budget`, or `ledger` when the ledger cannot be
+        read) and its sentence; None when it fits (#445, the check of a
+        task before it starts)."""
         whose = f"{self.key}'s cap" if self.key else "the round's budget"
         if self.spent + amount > self.limit + 1e-12:
-            return f"${self.spent:.6f} of {whose} of ${self.limit:.6f} is spent"
+            return "budget", f"${self.spent:.6f} of {whose} of ${self.limit:.6f} is spent"
         if self.total is not None and self.key is not None:
             assert self.ledger is not None
             try:
                 spent = self.ledger.spent().get(self.key, 0.0)
             except LedgerError as err:
-                return f"the ledger cannot be read: {err}"
+                return "ledger", f"the ledger cannot be read: {err}"
             if spent + amount > self.total + 1e-12:
-                return (
+                return "budget", (
                     f"${spent:.6f} of {self.key}'s total of ${self.total:.6f} (caps.toml) is"
                     " spent, by this round and the ledger's earlier ones"
                 )
@@ -644,6 +646,9 @@ class Runner:
         from callgate_bench.manifest import write_manifest
 
         self.results.mkdir(parents=True, exist_ok=True)
+        # A stop an earlier run of this directory wrote is not this run's
+        # (point 1 of the delta read of 5a10fe8a).
+        (self.results / STOPPED_FILE).unlink(missing_ok=True)
         out = self.results / "results.jsonl"
         work = self.work()
         by_task = self.config.order == "task"
@@ -763,10 +768,11 @@ class Runner:
         its code and its sentence, which the report reads to tell a budget's
         cut from a round that stopped otherwise (fix 9 of the read of
         449a10ae). A write that fails loses nothing of the outcome."""
+        # A stop with no code is no budget's: it is written as null (point 2
+        # of the delta read of 5a10fe8a).
         with contextlib.suppress(OSError):
             _write_json(
-                self.results / STOPPED_FILE,
-                {"code": outcome.code or "budget", "reason": outcome.stopped},
+                self.results / STOPPED_FILE, {"code": outcome.code, "reason": outcome.stopped}
             )
         return outcome
 
@@ -801,10 +807,10 @@ class Runner:
         for key, amount in task_estimate(self.config, suite).items():
             short = self.budgets[key].short_of(amount)
             if short is not None:
-                code = "ledger" if short.startswith("the ledger cannot be read") else "budget"
+                code, sentence = short
                 return (
                     f"stopped at the budget before task {task_id} (repetition {repetition}):"
-                    f" its attempts are estimated at ${amount:.6f} under {key}, and {short}",
+                    f" its attempts are estimated at ${amount:.6f} under {key}, and {sentence}",
                     code,
                 )
         return None
@@ -1712,23 +1718,7 @@ def _capturing_processes(started: list[Any]) -> Any:
         if entry is None or sys.platform == "win32":
             await original_escalation(process)
             return
-        group = process.pid
-        entry["stopped_by"] = "terminated"
-        try:
-            os.killpg(group, signal.SIGTERM)
-        except ProcessLookupError:
-            return
-        except PermissionError:
-            pass
-        deadline = time.monotonic() + stdio.FORCE_KILL_TIMEOUT
-        while time.monotonic() < deadline:
-            if not _group_alive(group):
-                return
-            _ = process.returncode
-            await asyncio.sleep(0.01)
-        entry["stopped_by"] = "killed"
-        with contextlib.suppress(ProcessLookupError, PermissionError):
-            os.killpg(group, signal.SIGKILL)
+        await _escalate(process, entry, stdio.FORCE_KILL_TIMEOUT)
 
     stdio._create_platform_compatible_process = starting
     stdio._stop_server_process = stopping
@@ -1752,6 +1742,53 @@ def _document_problem(document: Any) -> str | None:
         if not isinstance(value, list) or not all(isinstance(item, dict) for item in value):
             return f"its {name} is not a list of objects"
     return None
+
+
+async def _escalate(process: Any, entry: dict[str, Any], timeout_s: float) -> None:
+    """The client's escalation of a serve's stop, done here so each step is
+    noted on ``entry`` as it is sent: SIGTERM, ``timeout_s`` for it to go,
+    then SIGKILL (fix 3 of the read of 449a10ae). The signals go to the
+    serve's process group only when the serve leads it, as the MCP client
+    starts it (a session of its own); a serve in a group it does not lead
+    (the runner's own, were the client to change) is signalled alone, and
+    a serve gone before its first signal is noted in `escalation`, never
+    skipped without a word (point 4 of the delta read of 5a10fe8a)."""
+    pid = process.pid
+    try:
+        leads = os.getpgid(pid) == pid
+    except ProcessLookupError:
+        entry["stopped_by"] = "input_closed"
+        entry["escalation"] = "gone before its SIGTERM: it ended once its input closed"
+        return
+
+    def send(sig: int) -> None:
+        if leads:
+            os.killpg(pid, sig)
+        else:
+            os.kill(pid, sig)
+
+    entry["stopped_by"] = "terminated"
+    try:
+        send(signal.SIGTERM)
+    except ProcessLookupError:
+        entry["stopped_by"] = "input_closed"
+        entry["escalation"] = "gone before its SIGTERM: it ended once its input closed"
+        return
+    except PermissionError:
+        entry["escalation"] = "SIGTERM was not permitted"
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        if (not _group_alive(pid)) if leads else process.returncode is not None:
+            return
+        _ = process.returncode
+        await asyncio.sleep(0.01)
+    entry["stopped_by"] = "killed"
+    try:
+        send(signal.SIGKILL)
+    except ProcessLookupError:
+        entry["escalation"] = "gone just before its SIGKILL"
+    except PermissionError:
+        entry["escalation"] = "SIGKILL was not permitted"
 
 
 def _group_alive(group: int) -> bool:
@@ -1786,6 +1823,9 @@ def _note_serves(attempt: Attempt, started: list[dict[str, Any]]) -> None:
             "stopped_by": entry.get("stopped_by"),
             "running": code is None,
         }
+        if entry.get("escalation"):
+            # What the escalation found, when it was not as sent.
+            line["escalation"] = entry["escalation"]
         attempt.serves.append(line)
         if line["running"]:
             sentence = (
