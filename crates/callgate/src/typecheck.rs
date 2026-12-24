@@ -594,6 +594,9 @@ mod tests {
         }
     }
 
+    /// A run's `wall_ms` long enough that a test's own wall decides.
+    const RUN_WALL: Duration = Duration::from_secs(30);
+
     /// A checker that is ready, then never answers, or answers nothing
     /// before it exits: the script is unchecked, for a timeout or a crash,
     /// and a new checker takes its place.
@@ -620,26 +623,39 @@ mod tests {
             stubs: String::new(),
             callable: Vec::new(),
         };
-        let slow = TypeChecks::with_wall(fake("slow", "sleep 30"), 1, Duration::from_millis(300));
+        let slow = Arc::new(TypeChecks::with_wall(
+            fake("slow", "sleep 30"),
+            1,
+            Duration::from_millis(300),
+        ));
         slow.warm().await;
         let first = lock(&slow.idle)
             .last()
             .and_then(|process| process.child.id());
         assert_eq!(
-            slow.check(&request).await,
+            slow.check(&request, RUN_WALL).await,
             Checked::Unchecked(Cause::Timeout)
         );
+        // Its replacement may start in the background (C1 of the review of
+        // #251): it is idle within a few seconds.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while lock(&slow.idle).is_empty() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         let idle: Vec<Option<u32>> = lock(&slow.idle)
             .iter()
             .map(|process| process.child.id())
             .collect();
         assert_eq!(idle.len(), 1, "one checker in its place");
         assert_ne!(idle[0], first, "a timed-out checker was kept");
-        let dead = TypeChecks::new(fake("dead", "exit 0"), 1);
-        assert_eq!(dead.check(&request).await, Checked::Unchecked(Cause::Crash));
-        let missing = TypeChecks::new(dir.path().join("none"), 1);
+        let dead = Arc::new(TypeChecks::new(fake("dead", "exit 0"), 1));
         assert_eq!(
-            missing.check(&request).await,
+            dead.check(&request, RUN_WALL).await,
+            Checked::Unchecked(Cause::Crash)
+        );
+        let missing = Arc::new(TypeChecks::new(dir.path().join("none"), 1));
+        assert_eq!(
+            missing.check(&request, RUN_WALL).await,
             Checked::Unchecked(Cause::Crash)
         );
     }
