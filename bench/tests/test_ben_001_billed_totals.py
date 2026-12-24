@@ -98,10 +98,12 @@ def test_ben_001_a_host_that_is_not_a_loopback_literal_is_billed(
     "host", ["127.0.0.1", "127.8.9.10", "[::1]", "localhost"], ids=["v4", "v4-net", "v6", "name"]
 )
 def test_ben_001_a_loopback_round_needs_no_totals_and_no_ledger(
-    run_cli, tmp_path: Path, host: str
+    run_cli, tmp_path: Path, host: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # Past the spending checks: what stops this run is the missing
-    # CALLGATE_BIN, which is checked after them.
+    # CALLGATE_BIN, which is checked after them (unset here, since the
+    # suite may run with it set).
+    monkeypatch.delenv("CALLGATE_BIN", raising=False)
     path = _round(tmp_path, f"http://{host}:9")
     done = run_cli("run", "--results", tmp_path / "out", path)
     assert done.code != 3, f"exit {done.code}\n{done.err}"
