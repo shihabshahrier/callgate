@@ -579,6 +579,11 @@ import sys
 argv = sys.argv[1:]
 if argv[:2] == ["image", "inspect"]:
     sys.exit(0)
+# The listings an attempt makes before it creates anything (D6 of the
+# architect's review of #395): nothing carries its label, so it removes
+# nothing.
+if argv[:1] == ["ps"] or (argv[:2] == ["network", "ls"] and "--filter" in argv):
+    sys.exit(0)
 sys.stderr.write(
     'docker: Error response from daemon: invalid mount config for type "bind": '
     "invalid mount path: 'state/x' mount path must be absolute\\n"

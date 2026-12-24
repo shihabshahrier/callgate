@@ -22,6 +22,9 @@ class _Judge:
     def __init__(self, answer: Any) -> None:
         self.answer = answer
         self.settings = SimpleNamespace(max_tokens=1000)
+        # What the budget charges the judge's spend to (`ask_judge` names
+        # the client's model since the merge of #450).
+        self.model = "judge"
 
     def start(self, system: str, text: str) -> list[dict[str, Any]]:
         return [{"role": "user", "content": text}]
