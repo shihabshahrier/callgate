@@ -190,14 +190,15 @@ fn clean() -> CheckerMessage {
 
 // --- the stubs ------------------------------------------------------------------------
 
-/// A function's parameters, in order, each with its annotation as written.
-type Parameters = Vec<(String, Option<String>)>;
+/// A function's parameters' names, in order. The checker names no type:
+/// what a parameter takes is the host's to say, from its own stubs (A-2 of
+/// the delta read of #251).
+type Parameters = Vec<String>;
 
 /// A run's stubs, as the checker reads them.
 struct Stubs {
     sections: Vec<StubSection>,
-    /// Each module's functions: their parameters, in order, and each one's
-    /// annotation as written.
+    /// Each module's functions: their parameters' names, in order.
     functions: BTreeMap<String, BTreeMap<String, Parameters>>,
 }
 
@@ -284,8 +285,8 @@ impl Stubs {
 }
 
 /// The functions a stub section defines at its top level: each one's
-/// parameters, in order, with their annotations as written, and its `**`
-/// parameter last, as `**<name>`.
+/// parameters' names, in order, and its `**` parameter last, as
+/// `**<name>`.
 fn signatures(source: &str) -> Option<BTreeMap<String, Parameters>> {
     let mut functions = BTreeMap::new();
     let parsed = ruff_python_parser::parse_module(source).ok()?;
@@ -299,27 +300,13 @@ fn signatures(source: &str) -> Option<BTreeMap<String, Parameters>> {
             .iter()
             .chain(&parameters.args)
             .chain(&parameters.kwonlyargs)
-            .map(|parameter| {
-                let annotation = parameter
-                    .parameter
-                    .annotation
-                    .as_ref()
-                    .and_then(|annotation| source.get(annotation.range().to_std_range()))
-                    .map(str::to_owned);
-                (parameter.parameter.name.to_string(), annotation)
-            })
+            .map(|parameter| parameter.parameter.name.to_string())
             .collect();
         // A tool that takes keywords its schema does not declare (TYP-001,
         // the architect's answer (B) on #251): its `**` parameter, written
-        // `**<name>`, comes last, so a finding's `expected` shows it and an
-        // undeclared keyword's type is its annotation.
+        // `**<name>`, comes last, so a finding's `expected` shows it.
         if let Some(kwarg) = &parameters.kwarg {
-            let annotation = kwarg
-                .annotation
-                .as_ref()
-                .and_then(|annotation| source.get(annotation.range().to_std_range()))
-                .map(str::to_owned);
-            named.push((format!("**{}", kwarg.name), annotation));
+            named.push(format!("**{}", kwarg.name));
         }
         functions.insert(function.name.to_string(), named);
     }
@@ -682,7 +669,6 @@ fn classify(
         tool: bounded(tool),
         argument: None,
         expected: Vec::new(),
-        expected_type: None,
         candidates: Vec::new(),
     };
     match (&site.target, code) {
@@ -697,29 +683,12 @@ fn classify(
             let expected: Vec<String> = parameters
                 .iter()
                 .take(MAX_EXPECTED)
-                .map(|(name, _)| bounded(name.clone()))
+                .map(|name| bounded(name.clone()))
                 .collect();
-            let finding = |kind: FindingKind, argument: Option<String>| {
-                let expected_type = argument.as_ref().and_then(|argument| {
-                    // A keyword no parameter names is one of the `**`
-                    // parameter's, of its type.
-                    parameters
-                        .iter()
-                        .find(|(name, _)| name == argument)
-                        .or_else(|| parameters.iter().find(|(name, _)| name.starts_with("**")))
-                        .and_then(|(_, annotation)| annotation.clone())
-                        .map(bounded)
-                });
-                Finding {
-                    argument: argument.map(bounded),
-                    expected: expected.clone(),
-                    expected_type: if kind == FindingKind::ArgumentType {
-                        expected_type
-                    } else {
-                        None
-                    },
-                    ..at(kind, tool.clone())
-                }
+            let finding = |kind: FindingKind, argument: Option<String>| Finding {
+                argument: argument.map(bounded),
+                expected: expected.clone(),
+                ..at(kind, tool.clone())
             };
             // ty marks a keyword argument's whole range, from its name.
             let keyword_at = || {
@@ -745,7 +714,7 @@ fn classify(
                     .unwrap_or_default(),
                 "missing-argument" => backticked(message)
                     .into_iter()
-                    .filter(|name| parameters.iter().any(|(parameter, _)| parameter == name))
+                    .filter(|name| parameters.contains(name))
                     .map(|argument| finding(FindingKind::MissingArgument, Some(argument)))
                     .collect(),
                 "too-many-positional-arguments" => {

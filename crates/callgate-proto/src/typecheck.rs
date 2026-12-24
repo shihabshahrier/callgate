@@ -186,8 +186,9 @@ const TOOLS_PACKAGE: &str = "tools";
 ///   call the request lets the script make (`callable`);
 /// - any other finding names a function of the stubs (`module.function`,
 ///   or through `tools.`), each expected name is one of its parameters or
-///   one `**` parameter of identifier shape, its argument is of identifier
-///   shape, and a missing argument is one of its parameters.
+///   its own `**` parameter (A-2 of the delta read of #251), its argument
+///   is of identifier shape, and a missing argument is one of its
+///   parameters.
 ///
 /// What the shape and bounds of each finding are is
 /// [`CheckerMessage::check`]'s, which decoding runs first.
@@ -263,8 +264,15 @@ pub fn check_answer(
                 let mut keywords = 0;
                 for name in &finding.expected {
                     match name.strip_prefix("**") {
-                        Some(keyword) if is_identifier(keyword) => keywords += 1,
-                        Some(_) => return Err(refused("a `**` parameter that is no identifier")),
+                        Some(keyword)
+                            if signature
+                                .keywords
+                                .as_ref()
+                                .is_some_and(|(own, _)| own == keyword) =>
+                        {
+                            keywords += 1;
+                        }
+                        Some(_) => return Err(refused("a `**` parameter the stub does not have")),
                         None if name == LONG_NAME || signature.has(name) => {}
                         None => return Err(refused("an expected name that is no parameter")),
                     }
@@ -377,11 +385,10 @@ pub struct Finding {
     pub tool: String,
     /// The argument at fault, when one is.
     pub argument: Option<String>,
-    /// The tool's parameters, in its stub's order.
+    /// The tool's parameters, in its stub's order. A finding names no
+    /// type: what a parameter takes is the host's to say, from its own
+    /// stubs ([`Signature::type_of`]; A-2 of the delta read of #251).
     pub expected: Vec<String>,
-    /// The type the stub declares for the argument at fault, for
-    /// [`FindingKind::ArgumentType`].
-    pub expected_type: Option<String>,
     /// For a bare name: the calls it could mean (`repo.list_issues`), at most
     /// [`MAX_CANDIDATES`].
     pub candidates: Vec<String>,
@@ -395,7 +402,6 @@ impl Finding {
         }
         if long(&self.tool)
             || self.argument.as_deref().is_some_and(long)
-            || self.expected_type.as_deref().is_some_and(long)
             || self.expected.iter().any(|name| long(name))
             || self.candidates.iter().any(|name| long(name))
         {

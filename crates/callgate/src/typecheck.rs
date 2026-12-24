@@ -693,10 +693,10 @@ pub(crate) fn type_error(
 }
 
 /// One finding, in words: names from the script redacted, every name in
-/// the checker's answer quoted as a name. `functions` are the request's.
+/// the checker's answer quoted as a name. What an argument takes is said
+/// from `functions`, the request's, as the host wrote their stubs, never
+/// from the checker (A-2 of the delta read of #251).
 fn describe(finding: &Finding, functions: &Functions, secrets: &LoadedSecrets) -> String {
-    // Read from A-2's fix, the next commit but one.
-    let _ = functions;
     let tool = shown(&finding.tool, secrets);
     let argument = finding
         .argument
@@ -735,13 +735,21 @@ fn describe(finding: &Finding, functions: &Functions, secrets: &LoadedSecrets) -
         FindingKind::MissingArgument => {
             format!("{tool}() is missing its required argument \"{argument}\"; expected {expected}")
         }
-        FindingKind::ArgumentType => match &finding.expected_type {
-            Some(wanted) => format!(
-                "{tool}() got the wrong type for argument \"{argument}\"; it takes {}",
-                shown(wanted, secrets)
-            ),
-            None => format!("{tool}() got the wrong type for argument \"{argument}\""),
-        },
+        FindingKind::ArgumentType => {
+            let function = finding.tool.strip_prefix("tools.").unwrap_or(&finding.tool);
+            let takes = finding.argument.as_deref().and_then(|argument| {
+                functions
+                    .get(function)
+                    .and_then(|signature| signature.type_of(argument))
+            });
+            match takes {
+                Some(wanted) => format!(
+                    "{tool}() got the wrong type for argument \"{argument}\"; it takes {}",
+                    shown(wanted, secrets)
+                ),
+                None => format!("{tool}() got the wrong type for argument \"{argument}\""),
+            }
+        }
         FindingKind::PositionalArgument => {
             format!("{tool}() takes keyword arguments only; expected {expected}")
         }

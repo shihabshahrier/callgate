@@ -9,8 +9,9 @@
 //! C2 of the architect's review of #251: each decoded answer is also read
 //! against a fixed request (`check_answer`), without panics, and one it
 //! lets through holds only what the request can: lines of the script,
-//! tools of its stubs, their parameters, calls the script may make, and
-//! names of identifier shape.
+//! tools of its stubs, their parameters and `**` parameters, calls the
+//! script may make, and names of identifier shape. An answer names no type
+//! (A-2 of the delta read of #251), so the oracle has none to read.
 #![no_main]
 
 use std::sync::LazyLock;
@@ -121,10 +122,18 @@ fuzz_target!(|data: &[u8]| {
                             let tool = finding.tool.strip_prefix("tools.").unwrap_or(&finding.tool);
                             let signature = functions.get(tool).expect("a tool of the stubs");
                             for expected in &finding.expected {
+                                // A `**` parameter is the stub's own (A-2 of the
+                                // delta read of #251).
+                                let own = |keyword: &str| {
+                                    signature
+                                        .keywords
+                                        .as_ref()
+                                        .is_some_and(|(name, _)| name == keyword)
+                                };
                                 assert!(
                                     expected == LONG_NAME
                                         || signature.has(expected)
-                                        || expected.strip_prefix("**").is_some_and(identifier),
+                                        || expected.strip_prefix("**").is_some_and(own),
                                     "{expected}"
                                 );
                             }
