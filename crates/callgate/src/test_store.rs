@@ -13,6 +13,10 @@
 //! with its stored activity. `conversation_denials` fails `conversation`
 //! as well as itself: since the single read on #291 that read gives the
 //! denials too, so a store that cannot return the count cannot return it.
+//!
+//! The journal fails its own `approval_record` and `approval_record_once`
+//! (`callgate-journal`), and the approval engine its `expire_approval`
+//! ([`fails`]; item 4 of the delta read of #444 at `4d07f52c`).
 
 use std::sync::Arc;
 
@@ -24,7 +28,22 @@ const VARIABLE: &str = "CALLGATE_TEST_STORE";
 
 /// The operations the journal's own hook fails (`callgate-journal`), which
 /// this one leaves to it: `approval_record` (F1 of the review of #444).
-const JOURNAL_OPERATIONS: &[&str] = &["approval_record"];
+const JOURNAL_OPERATIONS: &[&str] = &["approval_record", "approval_record_once"];
+
+/// The operations the approval engine fails itself ([`fails`]), which this
+/// hook leaves to it: `expire_approval` (item 4 of the delta read of #444
+/// at `4d07f52c`).
+const ENGINE_OPERATIONS: &[&str] = &["expire_approval"];
+
+/// Whether `CALLGATE_TEST_STORE` names `fail:<operation>`: for an
+/// operation that is not the conversation store's ([`ENGINE_OPERATIONS`]).
+pub(crate) fn fails(operation: &str) -> bool {
+    std::env::var(VARIABLE).is_ok_and(|value| {
+        value
+            .split(',')
+            .any(|item| item.strip_prefix("fail:") == Some(operation))
+    })
+}
 
 /// The operations this hook can fail.
 const OPERATIONS: &[&str] = &[
@@ -51,7 +70,9 @@ pub(crate) fn from_env(store: Arc<dyn Conversations>) -> Arc<dyn Conversations> 
             Some(operation) if OPERATIONS.contains(&operation) => {
                 failing.push(operation.to_owned())
             }
-            Some(operation) if JOURNAL_OPERATIONS.contains(&operation) => {}
+            Some(operation)
+                if JOURNAL_OPERATIONS.contains(&operation)
+                    || ENGINE_OPERATIONS.contains(&operation) => {}
             _ => tracing::warn!(
                 item = %item,
                 "{VARIABLE}: not `fail:<operation>` with an operation this hook can fail",

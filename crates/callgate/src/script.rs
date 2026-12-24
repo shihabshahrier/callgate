@@ -2582,6 +2582,9 @@ fn panic_once_if_asked() {}
 ///   has claimed the plan and made the grants its approval carries, before
 ///   the script runs, so a test can stop the claimer there (F1 of the
 ///   review of #289 at `ad454994`).
+/// - `expiry_read`: [`end_refused`], a request read pending past its
+///   expiry, before it expires it, so a test can decide the request in
+///   between (item 4 of the delta read of #444 at `4d07f52c`).
 #[cfg(feature = "test-hooks")]
 pub(crate) async fn hold_if_asked(stage: &str) {
     let Ok(named) = std::env::var("CALLGATE_TEST_STORE") else {
@@ -2618,6 +2621,42 @@ pub(crate) async fn hold_if_asked(stage: &str) {
 
 #[cfg(not(feature = "test-hooks"))]
 pub(crate) async fn hold_if_asked(_stage: &str) {}
+
+/// The test stage `sweep_held` (test-hooks builds only; the delta read of
+/// #444 at `4d07f52c`): with `CALLGATE_TEST_STORE=hold:<stages>:<dir>`
+/// naming it, every sweep, the one at `serve`'s start included, ends
+/// nothing and removes nothing while `<dir>/sweep_held-release` does not
+/// exist: it writes `<dir>/sweep_held-held` and returns. So a test's run
+/// is ended by the claimer the test names, never by a sweep. It never
+/// waits, since the sweep at the start runs before `serve` answers
+/// anything.
+#[cfg(feature = "test-hooks")]
+fn sweep_held() -> bool {
+    let Ok(named) = std::env::var("CALLGATE_TEST_STORE") else {
+        return false;
+    };
+    let Some((stages, dir)) = named
+        .strip_prefix("hold:")
+        .and_then(|rest| rest.split_once(':'))
+    else {
+        return false;
+    };
+    if !stages.split(',').any(|stage| stage == "sweep_held") {
+        return false;
+    }
+    let dir = std::path::Path::new(dir);
+    if dir.join("sweep_held-release").exists() {
+        return false;
+    }
+    let _ = std::fs::write(dir.join("sweep_held-held"), b"");
+    true
+}
+
+/// [`sweep_held`] in a build without test hooks: never.
+#[cfg(not(feature = "test-hooks"))]
+fn sweep_held() -> bool {
+    false
+}
 
 /// How often `serve` sweeps for stored runs whose request expired, or was
 /// denied by another process: well within the minute R6 of the re-check
@@ -2956,6 +2995,9 @@ pub(crate) async fn end_refused_runs(calls: &Calls, suspensions: &Suspensions) {
 /// most [`KEPT_REFUSAL_SWEEP`] of them (point 3 of the re-check of
 /// #368).
 async fn end_refused_until(calls: &Calls, suspensions: &Suspensions, stopping: &AtomicBool) {
+    if sweep_held() {
+        return;
+    }
     sweep_pass(calls, suspensions, stopping).await;
     {
         // The refusals kept for a resubmission that never came, past
@@ -4019,6 +4061,7 @@ async fn end_refused(
                 // request ended, and never runs the script: it needs no
                 // claim.
                 Ok(Some(request)) if request.state == ApprovalState::Pending => {
+                    hold_if_asked("expiry_read").await;
                     let expired = match engine.expire(id, now).await {
                         Ok(expired) => expired,
                         Err(error) => {

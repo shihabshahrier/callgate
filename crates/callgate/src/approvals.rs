@@ -1792,6 +1792,14 @@ impl Approvals {
     /// `expired`: the wait of the call that asked does, in its own process
     /// (finding 4 of the review of #273). `true` when it expired it.
     pub(crate) async fn expire(&self, approval_id: &str, now_ms: u64) -> Result<bool, StoreError> {
+        // `CALLGATE_TEST_STORE=fail:expire_approval` (test-hooks builds
+        // only; item 4 of the delta read of #444 at `4d07f52c`).
+        #[cfg(feature = "test-hooks")]
+        if crate::test_store::fails("expire_approval") {
+            return Err(StoreError::new(
+                "expire_approval failed: CALLGATE_TEST_STORE says so",
+            ));
+        }
         let journal = self.journal()?;
         let Some(row) = self.store.expire_approval(approval_id, now_ms).await? else {
             return Ok(false);
