@@ -1728,6 +1728,15 @@ def _tail(log: Path, whose: str = "callgate's") -> str:
     except OSError:
         return ""
     lines = [" ".join(line.split()) for line in text.splitlines() if line.strip()]
+    # A Python process that dies at shutdown prints its own block last
+    # ("Fatal Python error: ...", the runtime state, the thread's frames);
+    # what came before it says why: keep that, and the block's first line.
+    fatal = next(
+        (i for i in range(len(lines) - 1, -1, -1) if lines[i].startswith("Fatal Python error")),
+        None,
+    )
+    if fatal:
+        lines = [*lines[:fatal][-3:], lines[fatal]]
     if not lines:
         return ""
-    return f" ({whose} last log lines: {' | '.join(lines[-3:])[:500]})"
+    return f" ({whose} last log lines: {' | '.join(lines[-4:])[:500]})"
