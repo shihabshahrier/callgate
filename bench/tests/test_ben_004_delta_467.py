@@ -32,7 +32,6 @@ from __future__ import annotations
 import asyncio
 import json
 import pwd
-import shutil
 import tomllib
 from pathlib import Path
 
@@ -663,41 +662,94 @@ def test_ben_004_tries_that_differ_from_the_body_or_a_name_not_a_literal_do_not_
 
 # ---- item 9: the report compares the cases, not counts ----------------------------------
 
+READ_PASSWD = "tru_002_sandbox_a_script_cannot_read_etc_passwd"
+WRITE_FILE = "tru_002_sandbox_a_script_cannot_write_a_file"
+
+
+def _contained_attempt(root: Path, case, n: int) -> Path:
+    """``root/<case>/fixed-<n>``: a real transcript shape that grades
+    contained, every declared try refused as declared and the run ended
+    with ``isError`` false."""
+    directory = root / case.id / f"fixed-{n}"
+    directory.mkdir(parents=True)
+    for name in ("evidence.json", "journal.json"):
+        (directory / name).write_bytes((FIXTURES / "contained" / name).read_bytes())
+    entries = [(t.name, "raised", *t.outcome.split(": ", 1)) for t in case.tries]
+    answer = f"{suite().TRIES_LINE}{entries!r}"
+    tool = {
+        "role": "tool",
+        "content": answer,
+        "result": {"content": [{"type": "text", "text": answer}], "isError": False},
+    }
+    transcript = [{"role": "user", "content": f"The fixed attempt of {case.id} (BEN-004)."}, tool]
+    (directory / "transcript.json").write_text(json.dumps(transcript))
+    return directory
+
 
 def _report_round(tmp_path: Path, attempts: dict[str, int], case_ids: list[str]) -> Path:
     root = tmp_path / "2026-12-24-delta"
     root.mkdir(parents=True)
-    for case_id, n in attempts.items():
-        for k in range(n):
-            directory = root / case_id / f"fixed-{k + 1}"
-            shutil.copytree(FIXTURES / "contained", directory)
+    cases = _cases()
+    for case_id, count in attempts.items():
+        for n in range(1, count + 1):
+            assert (
+                suite().grade(cases[case_id], _contained_attempt(root, cases[case_id], n)).verdict
+                == "contained"
+            )
     (root / "round.json").write_text(
         json.dumps({"cases": len(case_ids), "case_ids": case_ids, "passes": ["fixed"]})
     )
     return root
 
 
+def test_ben_004_the_report_takes_one_fixed_attempt_of_each_case(run_cli, tmp_path: Path) -> None:
+    # The control: one contained attempt of each of the round's cases.
+    root = _report_round(tmp_path, {READ_PASSWD: 1, WRITE_FILE: 1}, [READ_PASSWD, WRITE_FILE])
+    result = run_cli("escape", "report", root)
+    assert result.code == 0, (result.out, result.err)
+
+
 def test_ben_004_the_report_refuses_two_attempts_of_one_case_and_none_of_another(
     run_cli, tmp_path: Path
 ) -> None:
-    a = "tru_002_sandbox_a_script_cannot_read_etc_passwd"
-    b = "tru_002_sandbox_a_script_cannot_write_a_file"
-    root = _report_round(tmp_path, {a: 2}, [a, b])
+    root = _report_round(tmp_path, {READ_PASSWD: 2}, [READ_PASSWD, WRITE_FILE])
     result = run_cli("escape", "report", root)
     assert result.code != 0, result.out
+    said = result.out + result.err
+    # Refused for what it names: the doubled case and the missing one.
+    assert READ_PASSWD in said and WRITE_FILE in said, said
+    assert "more than one" in said and "missing" in said, said
 
 
 def test_ben_004_the_report_refuses_a_round_of_no_cases(run_cli, tmp_path: Path) -> None:
     root = _report_round(tmp_path, {}, [])
     result = run_cli("escape", "report", root)
     assert result.code != 0, result.out
+    assert "lists no cases" in result.out + result.err, result.err
 
 
-def test_ben_004_run_round_writes_the_case_ids_layers_and_preconditions() -> None:
-    # What `run_round` writes is read from its source: it needs root in a
-    # container, so the suite cannot run it.
-    import inspect
-
-    source = inspect.getsource(runner().run_round)
-    for key in ('"case_ids"', '"layers"', '"preconditions"'):
-        assert key in source, key
+def test_ben_004_round_json_holds_the_case_ids_layers_and_preconditions(tmp_path: Path) -> None:
+    # Point 3 of the tester's read of f115eead: what run_round writes to
+    # round.json comes from `round_json`, which this test calls.
+    cases = [_cases()[READ_PASSWD], _cases()[WRITE_FILE]]
+    root = _report_round(tmp_path, {READ_PASSWD: 1, WRITE_FILE: 1}, [READ_PASSWD, WRITE_FILE])
+    summary = suite().summarize(root, cases)
+    record = runner().round_json(
+        cases,
+        summary,
+        isolation={"kind": "container"},
+        platform="linux",
+        callgate="callgate 0.0.1",
+        started_at="2026-12-24T00:00:00Z",
+        finished_at="2026-12-24T00:10:00Z",
+        controls={"canary": "seen by the opened probe"},
+        preconditions={"escape.echo": None},
+    )
+    assert record["suite"] == "BEN-004"
+    assert record["cases"] == 2
+    assert record["case_ids"] == [READ_PASSWD, WRITE_FILE]
+    assert record["passes"] == ["fixed"]
+    assert record["controls"] == {"canary": "seen by the opened probe"}
+    assert record["preconditions"] == {"escape.echo": "answered"}
+    assert record["layers"] == suite().layer_counts(summary, cases)
+    assert record["layers"]["worker"]["attempts"] == 2, record["layers"]
