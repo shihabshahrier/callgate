@@ -849,3 +849,51 @@ async fn exp_004_hybrid_refuses_a_code_only_tool_by_its_direct_name() {
     assert_eq!(project.received("secret"), 0);
     assert_rejected(&project, "svc.secret", "not_callable_directly");
 }
+
+// --- B2 of the architect's review of #251: one hint rule ------------------------------------
+
+/// A bare name in code mode's `call_tool` names each server's tool by how
+/// it can be called (ruling 2 of 2026-11-09: only a callable match counts):
+/// a direct-only tool with `call_tool`, a code-only one from a script, a
+/// tool of both modes either way.
+#[tokio::test(flavor = "multi_thread")]
+async fn exe_005_a_bare_name_hint_says_how_each_tool_can_be_called() {
+    let project = Project::new(
+        "code",
+        "direct_only = [\"svc.ping\"]\ncode_only = [\"svc.secret\"]",
+        "",
+    );
+    let (_serve, client) = project.serve().await;
+    for (bare, said) in [
+        ("ping", "Call `svc.ping` with `call_tool`."),
+        ("secret", "Call `svc.secret` from a script."),
+        (
+            "notify",
+            "Call `svc.notify` with `call_tool`, or from a script.",
+        ),
+    ] {
+        let result = call(&client, "call_tool", json!({"tool": bare, "arguments": {}})).await;
+        assert_eq!(code(&result).as_deref(), Some("unknown_tool"), "{bare}");
+        assert_eq!(next(&result), said, "{bare}");
+    }
+}
+
+/// The worker's hint for a bare name a script calls names only tools a
+/// script can call: never a direct-only one.
+#[tokio::test(flavor = "multi_thread")]
+async fn exe_005_a_scripts_bare_name_hint_names_no_direct_only_tool() {
+    let project = Project::new("code", "direct_only = [\"svc.ping\"]", "");
+    let (_serve, client) = project.serve().await;
+    let run = call(
+        &client,
+        "execute_code",
+        json!({"code": "try:\n    ping()\nexcept NameError as e:\n    print('missing', e)\n"}),
+    )
+    .await;
+    let output = text(&run);
+    assert!(output.contains("missing"), "{output}");
+    assert!(
+        !output.contains("svc.ping"),
+        "a direct-only tool was hinted: {output}"
+    );
+}

@@ -1242,4 +1242,54 @@ mod tests {
         assert!(!error.contains('\u{1b}'), "raw: {error}");
         assert!(error.len() < 4096, "not bounded: {} bytes", error.len());
     }
+
+    // --- B3 and C3 of the architect's review of #251 ------------------------------------
+
+    /// B3's golden text: a tool with 256 parameters names the first 16
+    /// and how many more, so every error fits in `details.errors`.
+    #[test]
+    fn exe_005_a_tool_with_256_parameters_names_16_and_counts_the_rest() {
+        let secrets = LoadedSecrets::default();
+        let names: Vec<String> = (0..256).map(|i| format!("parameter_{i:03}")).collect();
+        let wide = |line: u32, argument: &str| Finding {
+            tool: "svc.wide".into(),
+            expected: names.clone(),
+            ..finding(line, FindingKind::MissingArgument, Some(argument))
+        };
+        let error = type_error(
+            "run_1",
+            &[wide(3, "parameter_000"), wide(4, "parameter_001")],
+            2,
+            &secrets,
+        );
+        let listed = names[..16].join(", ");
+        assert_eq!(
+            error.message(),
+            format!(
+                "Line 3: svc.wide() is missing its required argument \"parameter_000\"; expected \
+                 {listed}, and 240 more."
+            )
+        );
+        let details = error.structured()["details"].clone();
+        assert_eq!(details["errors"].as_array().map(Vec::len), Some(2));
+        assert_eq!(details["errors_total"], 2);
+    }
+
+    /// C3: the marker of a name over the bound reads as itself.
+    #[test]
+    fn exe_005_the_long_name_marker_reads_as_itself() {
+        let secrets = LoadedSecrets::default();
+        let long = finding(
+            2,
+            FindingKind::UnknownArgument,
+            Some(callgate_proto::typecheck::LONG_NAME),
+        );
+        assert!(
+            describe(&long, &secrets).starts_with(
+                "repo.create_pull_request() got unexpected argument \"<a name over 512 bytes>\""
+            ),
+            "{}",
+            describe(&long, &secrets)
+        );
+    }
 }

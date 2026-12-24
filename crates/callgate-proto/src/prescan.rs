@@ -48,6 +48,16 @@ impl Bounds {
         operators: 1000,
         postfix: 250,
     };
+
+    /// APP-001's plan extractor's bounds (D3 of the architect's review of
+    /// #251: one scanner, each caller with its own bounds): what keeps its
+    /// parser and its walk within their stack. Past them the plan is
+    /// refused (fail closed).
+    pub const PLAN: Bounds = Bounds {
+        nesting: 200,
+        operators: 10_000,
+        postfix: 10_000,
+    };
 }
 
 /// The bound a script passed.
@@ -326,5 +336,48 @@ mod tests {
         assert_eq!(scan(&through), Ok(()));
         let past = format!("x = a{}\n", ".b(c.d)".repeat(126));
         assert_eq!(scan(&past), Err(Exceeded::Postfix));
+    }
+
+    // --- D3 of the architect's review of #251: the two shapes that got through ------------
+
+    /// Commas inside a lambda's parameters do not start the level again:
+    /// `lambda a, b:` repeated counts every lambda.
+    #[test]
+    fn exe_005_commas_in_a_lambdas_parameters_do_not_start_the_level_again() {
+        let lambdas = |n: usize| format!("f = {}1\n", "lambda a, b=(1, 2), *c, **d: ".repeat(n));
+        assert_eq!(scan(&lambdas(1000)), Ok(()));
+        assert_eq!(scan(&lambdas(1001)), Err(Exceeded::Operators));
+        // After its body, a comma separates as before.
+        let items = format!("x = [{}]\n", "lambda a, b: a + b, ".repeat(5000));
+        assert_eq!(scan(&items), Ok(()));
+    }
+
+    /// A comment or a line break inside brackets does not end a chain:
+    /// `(a\n.b\n.b…)` counts every `.b`.
+    #[test]
+    fn exe_005_a_comment_or_a_line_break_does_not_end_a_chain() {
+        let broken = |n: usize, gap: &str| format!("x = (a{})\n", format!("{gap}.b").repeat(n));
+        for gap in ["\n", "  # why\n", " \\\n"] {
+            assert_eq!(scan(&broken(250, gap)), Ok(()), "{gap:?}");
+            assert_eq!(scan(&broken(251, gap)), Err(Exceeded::Postfix), "{gap:?}");
+        }
+    }
+
+    /// The plan extractor's bounds, through the same scanner: both shapes
+    /// at them pass, one over is refused.
+    #[test]
+    fn app_001_the_plan_bounds_hold_both_shapes() {
+        let lambdas = |n: usize| format!("f = {}1\n", "lambda a, b: ".repeat(n));
+        assert_eq!(prescan(&lambdas(10_000), &Bounds::PLAN), Ok(()));
+        assert_eq!(
+            prescan(&lambdas(10_001), &Bounds::PLAN),
+            Err(Exceeded::Operators)
+        );
+        let broken = |n: usize| format!("x = (a{})\n", "  # c\n.b".repeat(n));
+        assert_eq!(prescan(&broken(10_000), &Bounds::PLAN), Ok(()));
+        assert_eq!(
+            prescan(&broken(10_001), &Bounds::PLAN),
+            Err(Exceeded::Postfix)
+        );
     }
 }

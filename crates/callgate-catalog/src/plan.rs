@@ -1330,4 +1330,36 @@ mod tests {
             assert_eq!(none.unresolved, 0, "{code}: {none:?}");
         }
     }
+
+    /// D3 of the architect's review of #251 (condition 1 of the ruling):
+    /// the two shapes the type check's scan let through are refused by the
+    /// plan extractor at its bounds, which share that scanner.
+    #[test]
+    fn app_001_lambda_commas_and_broken_chains_are_refused_past_the_bound() {
+        let tools = shop();
+        let lambdas = format!("x = {}1\n", "lambda a, b: ".repeat(MAX_CHAIN + 1));
+        assert_eq!(extract(&lambdas, &tools), Err(PlanError::TooLong));
+        for gap in ["\n", "  # c\n"] {
+            let broken = format!("x = (a{})\n", format!("{gap}.b").repeat(MAX_CHAIN + 1));
+            assert_eq!(extract(&broken, &tools), Err(PlanError::TooLong), "{gap:?}");
+        }
+    }
+
+    /// D3 (condition 3 of the ruling): a flat list of 20,000 items is not
+    /// deep, so it is not `TooLong` any more: its plan is extracted, in
+    /// bounded time.
+    #[test]
+    fn app_001_a_flat_list_of_20000_items_is_extracted() {
+        let tools = shop();
+        let flat = format!(
+            "items = [{}]\nshop.refund(order='o-1', amount=len(items))\n",
+            "f(a.b) + 1, ".repeat(20_000)
+        );
+        let began = std::time::Instant::now();
+        let plan = extract(&flat, &tools).expect("extracted");
+        let took = began.elapsed();
+        assert_eq!(plan.sites.len(), 1, "{:?}", plan.sites);
+        assert!(took < std::time::Duration::from_secs(20), "{took:?}");
+        eprintln!("a flat list of 20,000 items: extracted in {took:?}");
+    }
 }

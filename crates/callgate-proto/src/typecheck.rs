@@ -23,6 +23,12 @@ pub const MAX_FINDINGS: usize = 200;
 /// stub's names are bounded well below this, and a script's are cut.
 pub const MAX_NAME_BYTES: usize = 512;
 
+/// What a finding holds in place of a name over [`MAX_NAME_BYTES`] (C3 of
+/// the architect's review of #251): the checker has no secrets to redact
+/// with, so it sends no part of such a name, which the host could only
+/// redact after the cut.
+pub const LONG_NAME: &str = "<a name over 512 bytes>";
+
 /// Most parameters a finding names; a tool's stub has far fewer.
 pub const MAX_EXPECTED: usize = 256;
 
@@ -698,5 +704,56 @@ mod tests {
             findings_total: 3,
         };
         assert!(check_answer(&request(), &functions(), &empty).is_err());
+    }
+
+    /// C3: the marker of a name over the bound passes where the name would
+    /// have: an argument, an unknown tool, a bare name, an expected name
+    /// and a candidate.
+    #[test]
+    fn exe_005_the_long_name_marker_fits_where_a_name_would() {
+        for finding in [
+            Finding {
+                argument: Some(LONG_NAME.into()),
+                ..at(FindingKind::UnknownArgument)
+            },
+            Finding {
+                argument: Some(LONG_NAME.into()),
+                ..at(FindingKind::MissingArgument)
+            },
+            Finding {
+                expected: vec!["owner".into(), LONG_NAME.into()],
+                ..at(FindingKind::PositionalArgument)
+            },
+            Finding {
+                tool: LONG_NAME.into(),
+                expected: Vec::new(),
+                ..at(FindingKind::UnknownTool)
+            },
+            Finding {
+                tool: LONG_NAME.into(),
+                expected: Vec::new(),
+                candidates: vec![LONG_NAME.into()],
+                ..at(FindingKind::BareName)
+            },
+        ] {
+            assert!(fits(finding.clone()), "{finding:?}");
+        }
+    }
+
+    /// D4: a lone `\r` ends a line, as the checker (and ty and Monty) count
+    /// lines: the script has four lines (the last one empty), not three.
+    #[test]
+    fn exe_005_a_lone_carriage_return_ends_a_line_for_the_answer_too() {
+        let request = CheckRequest {
+            script: "s = '''a\rb'''\nrepo.list_issues(1)\n".into(),
+            ..request()
+        };
+        let finding = Finding {
+            line: 4,
+            ..at(FindingKind::PositionalArgument)
+        };
+        assert!(check_answer(&request, &functions(), &answer(vec![finding.clone()])).is_ok());
+        let past = Finding { line: 5, ..finding };
+        assert!(check_answer(&request, &functions(), &answer(vec![past])).is_err());
     }
 }

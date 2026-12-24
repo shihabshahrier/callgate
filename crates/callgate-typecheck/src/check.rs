@@ -1169,4 +1169,132 @@ mod tests {
             "{found:?}"
         );
     }
+
+    /// C3 of the architect's review of #251: a name over the bound is not
+    /// sent in part (the host could only redact it after the cut); the
+    /// finding holds the fixed marker instead.
+    #[test]
+    fn exe_005_a_name_over_the_bound_is_sent_as_the_marker() {
+        let long = format!("secret_{}", "x".repeat(600));
+        let script = format!("repo.count(limit=1, {long}=1)\nrepo.{long}()\n");
+        let found = findings(&Checker::default().check(&request(&script, STUBS)));
+        assert_eq!(
+            found,
+            [
+                (
+                    1,
+                    FindingKind::UnknownArgument,
+                    "repo.count".to_owned(),
+                    Some(callgate_proto::typecheck::LONG_NAME.to_owned())
+                ),
+                (
+                    2,
+                    FindingKind::UnknownTool,
+                    callgate_proto::typecheck::LONG_NAME.to_owned(),
+                    None
+                ),
+            ]
+        );
+    }
+
+    /// D2: past [`MAX_FINDINGS`] the answer holds the first that many by
+    /// line, and counts each distinct finding once, however many times ty
+    /// reports it.
+    #[test]
+    fn exe_005_the_first_findings_by_line_are_kept_and_all_are_counted() {
+        let script: String = (0..MAX_FINDINGS * 3)
+            .rev()
+            .map(|i| format!("repo.count(limit=1, wrong_{i}=1)\n"))
+            .collect();
+        match Checker::default().check(&request(&script, STUBS)) {
+            CheckerMessage::Checked {
+                findings,
+                findings_total,
+            } => {
+                assert_eq!(findings.len(), MAX_FINDINGS);
+                assert_eq!(findings_total as usize, MAX_FINDINGS * 3);
+                let lines: Vec<u32> = findings.iter().map(|finding| finding.line).collect();
+                let first: Vec<u32> = (1..=u32::try_from(MAX_FINDINGS).expect("few")).collect();
+                assert_eq!(lines, first);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    // --- D4 of the architect's review of #251: where the checker and the worker could disagree
+
+    /// A section of the stubs that does not parse gives its module no
+    /// functions here, while the worker still binds them: its calls refuse
+    /// nothing. The other sections are checked as before.
+    #[test]
+    fn exe_005_a_section_that_does_not_parse_refuses_nothing() {
+        let stubs = "# server: repo · 2 tools\n\
+                     \"\"\"Server `repo` is `repo` in scripts.\"\"\"\n\
+                     from typing import Any\n\n\
+                     def list_issues(*, owner: str, repo: str) -> Any: ...\n\
+                     def count(*, limit: int) -> Any: ...\n\
+                     # server: alpha · 1 tool\n\
+                     \"\"\"Server `alpha` is `alpha` in scripts.\"\"\"\n\
+                     from typing import Any\n\n\
+                     def lookup(*, key: str -> Any: ...\n";
+        let script = "alpha.lookup(key='k')\nalpha.lookup(wrong=1)\nalpha.other()\n\
+                      repo.count(limit=1, wrong=1)\n";
+        let found = findings(&Checker::default().check(&request(script, stubs)));
+        assert_eq!(
+            found,
+            [(
+                4,
+                FindingKind::UnknownArgument,
+                "repo.count".to_owned(),
+                Some("wrong".to_owned())
+            )]
+        );
+    }
+
+    /// A lone `\r` ends a line, as Python's tokenizer (and Monty's, and
+    /// ty's) counts lines: a finding after one is on the line ty reports,
+    /// and still found.
+    #[test]
+    fn exe_005_a_lone_carriage_return_ends_a_line() {
+        let script = "s = '''a\rb'''\nrepo.count(limit=1, wrong=1)\n";
+        let found = findings(&Checker::default().check(&request(script, STUBS)));
+        assert_eq!(
+            found,
+            [(
+                3,
+                FindingKind::UnknownArgument,
+                "repo.count".to_owned(),
+                Some("wrong".to_owned())
+            )]
+        );
+    }
+
+    /// A server named as a module the sandbox provides (`json`, `time`,
+    /// `re`): a script may import that module, which then is not the
+    /// server's, so no call through the name refuses anything.
+    #[test]
+    fn exe_005_a_server_named_as_a_sandbox_module_refuses_nothing() {
+        for server in ["json", "time", "re"] {
+            let stubs = format!(
+                "# server: {server} · 1 tool\n\
+                 \"\"\"Server `{server}` is `{server}` in scripts.\"\"\"\n\
+                 from typing import Any\n\n\
+                 def loads(*, text: str) -> Any: ...\n"
+            );
+            for script in [
+                format!("{server}.loads(text='x')\n{server}.loads(s='x')\n{server}.dumps(1)\n"),
+                format!("import {server}\n{server}.loads('x')\n"),
+            ] {
+                let answer = Checker::default().check(&CheckRequest {
+                    script: script.clone(),
+                    stubs: stubs.clone(),
+                    callable: vec![format!("{server}.loads")],
+                });
+                assert!(
+                    matches!(&answer, CheckerMessage::Checked { findings, .. } if findings.is_empty()),
+                    "{server}: {script:?}: {answer:?}"
+                );
+            }
+        }
+    }
 }
