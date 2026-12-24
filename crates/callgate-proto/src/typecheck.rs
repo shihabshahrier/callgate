@@ -19,6 +19,11 @@ use crate::{PROTOCOL_VERSION, ProtocolError, UntrustedParser};
 /// Most findings one answer holds; `findings_total` counts the rest.
 pub const MAX_FINDINGS: usize = 200;
 
+/// Most distinct findings the checker counts (D-4 of the delta read of
+/// #251): it keeps a hash of each, not the finding. A `findings_total` of
+/// one more than this says "at least that many"; none is higher.
+pub const MAX_FINDINGS_COUNTED: u32 = 10_000;
+
 /// Longest name a finding holds (a tool, an argument, a type), in bytes: a
 /// stub's names are bounded well below this, and a script's are cut.
 pub const MAX_NAME_BYTES: usize = 512;
