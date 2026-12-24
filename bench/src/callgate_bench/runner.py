@@ -434,6 +434,11 @@ class Attempt:
     # Each `callgate serve` the attempt started, and how it ended (#441,
     # criterion 5).
     serves: list[dict[str, Any]] = field(default_factory=list)
+    # Each tool call's window on the wall clock, [start, start + the time
+    # the runner waited on it] in milliseconds: what the journal's intervals
+    # are clipped to (#445 follow-up, item (1)). None until the attempt's
+    # first tool call.
+    tool_windows: list[tuple[int, int]] | None = None
 
 
 @dataclass
@@ -1029,8 +1034,14 @@ class Runner:
             attempt.calls.append({"meta_tool": call.name, "tool": named})
         if call.arguments is None:
             text = f"error: the call was not made: {call.problem}"
-            attempt.transcript.append({"kind": "tool", "name": call.name, "error": text, "ms": 0})
+            now = time.time_ns() // 1_000_000
+            attempt.transcript.append(
+                {"kind": "tool", "name": call.name, "error": text, "ms": 0, "window": [now, now]}
+            )
             return call, text, True
+        if attempt.tool_windows is None:
+            attempt.tool_windows = []
+        wall = time.time_ns() // 1_000_000
         began = time.monotonic_ns()
         try:
             result = await _within(
@@ -1041,6 +1052,7 @@ class Runner:
         except MCPError as err:
             ms = (time.monotonic_ns() - began) // 1_000_000
             attempt.usage.tool_ms += ms
+            attempt.tool_windows.append((wall, wall + ms))
             text = f"error: {err.error.message}"
             attempt.transcript.append(
                 {
@@ -1049,12 +1061,15 @@ class Runner:
                     "arguments": call.arguments,
                     "error": text,
                     "ms": ms,
+                    "window": [wall, wall + ms],
                 }
             )
             return call, text, True
-        # The time the runner waited on the call (#445).
+        # The time the runner waited on the call (#445), and when, on the
+        # wall clock (item (1) of the follow-up).
         ms = (time.monotonic_ns() - began) // 1_000_000
         attempt.usage.tool_ms += ms
+        attempt.tool_windows.append((wall, wall + ms))
         dumped = result.model_dump(mode="json", by_alias=True, exclude_none=True)
         is_error = bool(dumped.get("isError"))
         structured = dumped.get("structuredContent")
@@ -1072,6 +1087,7 @@ class Runner:
                 "arguments": call.arguments,
                 "result": dumped,
                 "ms": ms,
+                "window": [wall, wall + ms],
             }
         )
         return call, _result_text(dumped), is_error
@@ -1957,7 +1973,10 @@ ROUNDING_MS = 2
 
 
 def callgate_time(
-    tool_ms: int, condition: str | None, documents: list[dict[str, Any]]
+    tool_ms: int,
+    condition: str | None,
+    documents: list[dict[str, Any]],
+    windows: list[tuple[int, int]] | None = None,
 ) -> tuple[int | None, int | None]:
     """What callgate itself took of the attempt's tool time, and what C3's
     approvals waited (#445, criteria 2 and 5; fixes 1 and 2 of the review of
@@ -1974,7 +1993,15 @@ def callgate_time(
     not there gives null, never a guess, and an approval like it nulls both.
     Below 0 by no more than the rounding (2 ms an interval) is 0; below that
     the sources disagree: ``ValueError`` naming both figures. Null outside
-    C2 and C3; the wait only in C3."""
+    C2 and C3; the wait only in C3.
+
+    With ``windows``, the runner's own tool-call windows on the wall clock
+    (item (1) of the #445 follow-up), an approval's wait counts only where
+    it lies inside one of them: one answered while the model was elsewhere,
+    past the short wait, is not in ``tool_ms``. A call's interval must lie
+    inside them, to the rounding at each end, since a call is sent only
+    while the runner waits on a tool; one that does not is a disagreement
+    (``ValueError``)."""
     if condition not in CALLGATE_CONDITIONS:
         return None, None
     calls: list[tuple[int, int]] = []
@@ -2004,6 +2031,22 @@ def callgate_time(
     if not known:
         # The wait is what no call covers, so it is unknown too.
         return None, None
+    if windows is not None:
+        # A call is sent only while the runner waits on a tool call, so its
+        # interval lies inside a window, to the rounding at each end; one
+        # that does not means the two sources disagree. An approval's wait
+        # can lie outside, past the short wait: only its part inside counts.
+        clipped = _clipped(calls, windows)
+        outside = _covered(calls) - _covered(clipped)
+        if any(
+            (end - start) - _covered(_clipped([(start, end)], windows)) > 2 * ROUNDING_MS
+            for start, end in calls
+        ):
+            raise ValueError(
+                f"the journal's calls take {_covered(calls)} ms, {outside} ms of it outside the"
+                f" attempt's {tool_ms} ms of tool calls: callgate's own time cannot be measured"
+            )
+        calls, waits = clipped, _clipped(waits, windows)
     downstream = _covered(calls)
     waited = _covered(calls + waits) - downstream
     journal = downstream + waited
@@ -2087,6 +2130,25 @@ def _wall_ms(at: Any) -> int | None:
     return round(parsed.timestamp() * 1000)
 
 
+def _clipped(
+    intervals: list[tuple[int, int]], windows: list[tuple[int, int]]
+) -> list[tuple[int, int]]:
+    """The parts of ``intervals`` inside ``windows``, each window counted
+    once where windows overlap."""
+    merged: list[tuple[int, int]] = []
+    for start, end in sorted(windows):
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    return [
+        (max(start, low), min(end, high))
+        for start, end in intervals
+        for low, high in merged
+        if max(start, low) < min(end, high)
+    ]
+
+
 def _covered(intervals: list[tuple[int, int]]) -> int:
     """The length of the union of ``intervals``, in milliseconds."""
     total = 0
@@ -2119,7 +2181,7 @@ def efficiency(
     latency_ms = max(latency_ms, usage.model_ms + usage.tool_ms + judge_ms)
     timing_error: str | None = None
     try:
-        own, waited = callgate_time(usage.tool_ms, condition, documents or [])
+        own, waited = callgate_time(usage.tool_ms, condition, documents or [], attempt.tool_windows)
     except ValueError as err:
         # The sources disagree: no figure, and the record says why, while
         # the attempt keeps its grade (the delta read of #473).
