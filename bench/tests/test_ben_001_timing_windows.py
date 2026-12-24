@@ -197,3 +197,23 @@ def test_ben_001_timing_only_c3_may_carry_a_whole_wait() -> None:
     record["efficiency"]["approval_wait_ms"] = None
     with pytest.raises(ResultValidationError):
         validate_record(record)
+
+
+@pytest.mark.parametrize("condition", ["C2", "C3"])
+def test_ben_001_timing_a_call_may_run_past_a_window_the_runner_cut(condition: str) -> None:
+    # Condition 2: the runner cut its tool call at 3000; callgate waited on
+    # the server until 5000. The call counts inside the window alone, and
+    # is no disagreement.
+    documents = [_document([_call(1, 5000, 4000)])]
+    window = _w((1000, 3000))
+    own, waited = callgate_time(2000, condition, documents, window, window[0])
+    assert own == 0, own
+    assert waited == (0 if condition == "C3" else None), waited
+
+
+def test_ben_001_timing_only_the_cut_window_may_be_overrun() -> None:
+    # A call past a window the runner did not cut is still a disagreement.
+    documents = [_document([_call(1, 5000, 4000)])]
+    windows = _w((1000, 3000), (6000, 7000))
+    with pytest.raises(ValueError, match="outside"):
+        callgate_time(3000, "C2", documents, windows, windows[1])
