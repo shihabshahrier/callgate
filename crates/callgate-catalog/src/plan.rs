@@ -1356,4 +1356,87 @@ mod tests {
         assert!(took < std::time::Duration::from_secs(20), "{took:?}");
         eprintln!("a flat list of 20,000 items: extracted in {took:?}");
     }
+
+    /// No scan bound: the test hook that reaches the walk's own bound.
+    const RAISED: Bounds = Bounds {
+        nesting: usize::MAX,
+        operators: usize::MAX,
+        postfix: usize::MAX,
+        depth: usize::MAX,
+    };
+
+    /// D-1 of the delta read of #251 at `23a1ae57`: the walk does not rely
+    /// on the scan. With the scan's bounds raised, a tree deeper than
+    /// [`MAX_DEPTH`] is refused by the walk itself, not walked off its
+    /// stack, and one at it is extracted. Each shape's deepest node is two
+    /// under the statement's (the assignment and its value), so `n` of a
+    /// shape's steps make a tree `n + 2` deep as the walk counts it.
+    #[test]
+    fn app_001_the_walk_refuses_a_tree_deeper_than_its_bound() {
+        let tools = shop();
+        let at = MAX_DEPTH - 2;
+        for (shape, step) in [
+            ("unary", "-"),
+            ("calls", "()"),
+            ("attributes", ".b"),
+            ("subscripts", "[0]"),
+        ] {
+            let code = |n: usize| match shape {
+                "unary" => format!("x = {}1\n", step.repeat(n)),
+                _ => format!("x = f{}\n", step.repeat(n)),
+            };
+            assert!(
+                extract_within(&code(at), &tools, &RAISED).is_ok(),
+                "{shape} at the bound"
+            );
+            assert_eq!(
+                extract_within(&code(at + 1), &tools, &RAISED),
+                Err(PlanError::TooDeep),
+                "{shape} one over"
+            );
+        }
+    }
+
+    /// The steps the resolution of names took to walk `code`.
+    fn resolve_steps(code: &str) -> usize {
+        let parsed = ruff_python_parser::parse_module(code).expect("parses");
+        let tools = shop();
+        let mut walker = Walker::new(code, &tools, &parsed.syntax().body);
+        walker
+            .stmts(&parsed.syntax().body, Context::Once)
+            .expect("walked");
+        walker.resolve_steps.get()
+    }
+
+    /// D-1: a run of attributes is read once, whatever its length, from its
+    /// base up (no quadratic walk): the steps grow with the run, not with
+    /// its square. Calls in a chain read their own short runs once each.
+    #[test]
+    fn app_001_a_run_of_attributes_is_resolved_once() {
+        let steps = std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .stack_size(STACK_BYTES)
+                .spawn_scoped(scope, || {
+                    [1_000, 4_000].map(|n| {
+                        (
+                            n,
+                            resolve_steps(&format!("x = a{}\n", ".b".repeat(n))),
+                            resolve_steps(&format!("x = shop{}\n", ".b".repeat(n))),
+                            resolve_steps(&format!("x = a{}\n", ".b()".repeat(n))),
+                        )
+                    })
+                })
+                .expect("a thread")
+                .join()
+                .expect("walked")
+        });
+        for (n, names, from_a_server, calls) in steps {
+            assert!(names <= 3 * n, "{n} attributes: {names} steps");
+            assert!(
+                from_a_server <= 3 * n,
+                "{n} attributes of a server: {from_a_server} steps"
+            );
+            assert!(calls <= 6 * n, "{n} calls: {calls} steps");
+        }
+    }
 }

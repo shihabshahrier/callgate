@@ -1359,4 +1359,46 @@ mod tests {
             }
         }
     }
+
+    /// D-1 and D-2 of the delta read of #251 at `23a1ae57`: chains whose
+    /// names are keywords, and a lambda's default of keyword operands, are
+    /// within the pre-scan's bounds at the bound, so checked, and not
+    /// checked one over. Each is checked on a thread with the stack the
+    /// checker answers on, its process's main thread's 8 MiB.
+    #[test]
+    fn exe_005_keyword_chains_and_defaults_past_the_bounds_are_not_checked() {
+        let unchecked = |answer: &CheckerMessage| {
+            matches!(
+                answer,
+                CheckerMessage::Unchecked {
+                    cause: Unchecked::Bounds
+                }
+            )
+        };
+        let check = |script: String| {
+            std::thread::scope(|scope| {
+                std::thread::Builder::new()
+                    .stack_size(8 * 1024 * 1024)
+                    .spawn_scoped(scope, || Checker::default().check(&request(&script, STUBS)))
+                    .expect("a thread")
+                    .join()
+                    .expect("checked")
+            })
+        };
+        for (unit, each) in [(".type", 1), (".type()", 2), (".match[0]", 2), (".in", 1)] {
+            let chain = unit.repeat(Bounds::TYPE_CHECK.postfix / each);
+            let at = check(format!("x = a{chain}\n"));
+            assert!(!unchecked(&at), "{unit} at the bound: {at:?}");
+            let over = check(format!("x = a{chain}.b\n"));
+            assert!(unchecked(&over), "{unit} one over: {over:?}");
+        }
+        for op in ["*", "**", "/"] {
+            let default =
+                |n: usize| format!("f = lambda a=type{}: 0\n", format!("{op}type").repeat(n));
+            let at = check(default(Bounds::TYPE_CHECK.operators - 1));
+            assert!(!unchecked(&at), "{op} at the bound: {at:?}");
+            let over = check(default(Bounds::TYPE_CHECK.operators));
+            assert!(unchecked(&over), "{op} one over: {over:?}");
+        }
+    }
 }

@@ -448,4 +448,315 @@ mod tests {
             Err(Exceeded::Postfix)
         );
     }
+
+    // --- D-1 and D-2 of the architect's delta read of #251 at `23a1ae57` ---
+
+    /// Every keyword the lexer has, hard and soft.
+    const KEYWORDS: &[&str] = &[
+        "False", "None", "True", "and", "as", "assert", "async", "await", "break", "class",
+        "continue", "def", "del", "elif", "else", "except", "finally", "for", "from", "global",
+        "if", "import", "in", "is", "lambda", "nonlocal", "not", "or", "pass", "raise", "return",
+        "try", "while", "with", "yield", "case", "lazy", "match", "type",
+    ];
+
+    /// No bound: the scan's depth, and nothing refused.
+    const UNBOUNDED: Bounds = Bounds {
+        nesting: usize::MAX,
+        operators: usize::MAX,
+        postfix: usize::MAX,
+        depth: usize::MAX,
+    };
+
+    /// [`KEYWORDS`] is every keyword the lexer has: each lexes as a keyword
+    /// of its own, and there are as many as the lexer's keyword kinds.
+    #[test]
+    fn exe_005_the_keyword_list_is_every_keyword_the_lexer_has() {
+        let kinds: std::collections::BTreeSet<u8> = KEYWORDS
+            .iter()
+            .map(|keyword| {
+                let kind = lexer::lex(keyword, Mode::Module).next_token();
+                assert!(kind.is_keyword(), "{keyword}: {kind:?}");
+                kind as u8
+            })
+            .collect();
+        assert_eq!(kinds.len(), KEYWORDS.len());
+        assert_eq!(
+            kinds.len(),
+            usize::from(TokenKind::Type as u8 - TokenKind::And as u8) + 1
+        );
+    }
+
+    /// D-1: directly after a `.`, every keyword is the attribute's name, so
+    /// each `.` counts: at the chain bound the scan passes, one over it is
+    /// refused, at both callers' bounds.
+    #[test]
+    fn exe_005_every_keyword_after_a_dot_counts() {
+        for bounds in [Bounds::TYPE_CHECK, Bounds::PLAN] {
+            for keyword in KEYWORDS {
+                let chain = |n: usize| format!("x = a{}\n", format!(".{keyword}").repeat(n));
+                assert_eq!(
+                    prescan(&chain(bounds.postfix), &bounds),
+                    Ok(()),
+                    "{keyword} at {bounds:?}"
+                );
+                assert_eq!(
+                    prescan(&chain(bounds.postfix + 1), &bounds),
+                    Err(Exceeded::Postfix),
+                    "{keyword} at {bounds:?}"
+                );
+            }
+        }
+    }
+
+    /// D-1: the four shapes of the read, each `.`, call and subscript
+    /// counted: `.type`, `.type()`, `.match[0]`, `.in`, at both callers'
+    /// bounds and one over.
+    #[test]
+    fn exe_005_chains_of_keyword_names_count_every_step() {
+        for bounds in [Bounds::TYPE_CHECK, Bounds::PLAN] {
+            for (unit, each) in [(".type", 1), (".type()", 2), (".match[0]", 2), (".in", 1)] {
+                let chain = unit.repeat(bounds.postfix / each);
+                assert_eq!(
+                    prescan(&format!("x = a{chain}\n"), &bounds),
+                    Ok(()),
+                    "{unit} at {bounds:?}"
+                );
+                assert_eq!(
+                    prescan(&format!("x = a{chain}.b\n"), &bounds),
+                    Err(Exceeded::Postfix),
+                    "{unit} at {bounds:?}"
+                );
+            }
+        }
+    }
+
+    /// D-1 and D-2: every keyword as an operand: an operator after it is
+    /// counted, in a lambda's default as anywhere, so a chain of
+    /// `bounds.operators + 1` of them is refused, at both callers' bounds.
+    #[test]
+    fn exe_005_every_keyword_as_an_operand_has_its_operators_counted() {
+        for bounds in [Bounds::TYPE_CHECK, Bounds::PLAN] {
+            for keyword in KEYWORDS {
+                for op in ["*", "**", "/", "+"] {
+                    let terms = format!("{op}{keyword}").repeat(bounds.operators + 1);
+                    for source in [
+                        format!("x = {keyword}{terms}\n"),
+                        format!("f = lambda a={keyword}{terms}: 0\n"),
+                    ] {
+                        assert!(
+                            prescan(&source, &bounds).is_err(),
+                            "{keyword} {op} at {bounds:?}: {}",
+                            &source[..40]
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// D-2: a `*`, `**` or `/` is a lambda's parameter marker by its place
+    /// only, directly after `lambda` or after a comma among its parameters:
+    /// `lambda a=type**type**…: 0` counts every operator. The markers still
+    /// count nothing; a `*` inside a default's brackets counts.
+    #[test]
+    fn exe_005_a_lambda_marker_is_known_by_its_place() {
+        for bounds in [Bounds::TYPE_CHECK, Bounds::PLAN] {
+            for op in ["*", "**", "/"] {
+                // One for the lambda, the rest in its default.
+                let default =
+                    |n: usize| format!("f = lambda a=type{}: 0\n", format!("{op}type").repeat(n));
+                assert_eq!(
+                    prescan(&default(bounds.operators - 1), &bounds),
+                    Ok(()),
+                    "{op} at {bounds:?}"
+                );
+                assert_eq!(
+                    prescan(&default(bounds.operators), &bounds),
+                    Err(Exceeded::Operators),
+                    "{op} at {bounds:?}"
+                );
+            }
+        }
+        for parameters in ["*a, **b", "a, /, b", "*, a", "a, b=1, *c, d=2, **e", "**kw"] {
+            let lambdas =
+                |n: usize| format!("f = {}1\n", format!("lambda {parameters}: ").repeat(n));
+            assert_eq!(scan(&lambdas(1000)), Ok(()), "{parameters}");
+            assert_eq!(
+                scan(&lambdas(1001)),
+                Err(Exceeded::Operators),
+                "{parameters}"
+            );
+        }
+        // The `*` counts at its bracket's level, with the lambdas around it.
+        let starred = |n: usize| format!("f = {}1\n", "lambda a=(1, *b): ".repeat(n));
+        assert_eq!(scan(&starred(999)), Ok(()));
+        assert_eq!(scan(&starred(1000)), Err(Exceeded::Operators));
+    }
+
+    /// Found while writing D-1's invariant: a bracket level that closed
+    /// still lies under what follows it, which no count of the open levels
+    /// holds. `((1 + …) + …) + …` is as deep as all its operators, though
+    /// no level holds more than 700 at once; `((a.b…).b…).b…` is one chain;
+    /// a call's arguments lie under what follows the call; and a lambda's
+    /// default lies three nodes under the lambda.
+    #[test]
+    fn exe_005_a_bracket_level_that_closed_still_counts() {
+        let groups = format!("x = (((1{}\n", format!("{})", " + 1".repeat(700)).repeat(3));
+        assert_eq!(scan(&groups), Err(Exceeded::Depth));
+        let chain = format!(
+            "x = ((a{}\n",
+            format!("{})", ".b".repeat(100)).repeat(2) + &".b".repeat(100)
+        );
+        assert_eq!(scan(&chain), Err(Exceeded::Postfix));
+        let calls = format!(
+            "x = f(f(f(1{}\n",
+            format!("{})", " + 1".repeat(700)).repeat(3)
+        );
+        assert_eq!(scan(&calls), Err(Exceeded::Depth));
+        let defaults = format!("f = {}0{}\n", "lambda a=".repeat(700), ": 0".repeat(700));
+        assert_eq!(scan(&defaults), Err(Exceeded::Depth));
+        // Two groups side by side are not under each other.
+        let siblings = format!(
+            "x = (1{}) + (1{})\n",
+            " + 1".repeat(700),
+            " + 1".repeat(700)
+        );
+        assert_eq!(scan(&siblings), Ok(()));
+    }
+
+    /// Runs `measure` on a thread whose stack holds the trees measured.
+    fn on_a_large_stack<T: Send>(measure: impl FnOnce() -> T + Send) -> T {
+        std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .stack_size(256 * 1024 * 1024)
+                .spawn_scoped(scope, measure)
+                .expect("a thread")
+                .join()
+                .expect("measured")
+        })
+    }
+
+    /// Scripts of every statement and bracket kind, and the shapes of these
+    /// tests at small sizes.
+    fn shapes() -> Vec<String> {
+        let mut shapes: Vec<String> = [
+            "",
+            "x = 1\n",
+            "x = a.b.c(d)[e].f\n",
+            "x = (1 + 2) * 3 - -+~a ** -b\n",
+            "x = a @ b // c % d << e >> f & g ^ h | i\n",
+            "x = not a and b or c < d <= e is not f not in g\n",
+            "x = 1 if a else 2 if b else lambda: c or d and not e < f\n",
+            "x = [i for i in y if i for j in i]\n",
+            "x = {k: v for k, v in d.items() if v}\n",
+            "x = {a, *b}, [*c], {**d, 'e': f}\n",
+            "x = (i for i in y)\nf(i for i in y)\n",
+            "x = a[1:2:3, ::4, ...]\nx = a[*b]\n",
+            "x = f(a, *b, c=d, **e)(g)[h]\n",
+            "x = lambda a, b=1, *c, d=2, **e: a\ny = lambda *, a: 0\nz = lambda a, /, b: 0\n",
+            "x = f\"{a!r:>{w}} {b=} {c:{d:{e}}}\"\n",
+            "x = t\"{a} {b:{c}}\"\n",
+            "x = 'a' 'b' f'c{d}' b'e'\n",
+            "(x := 1)\nx += 1\nx: int\nx: list[int] = []\n",
+            "async def f(a: int = 1, /, b: str = 'x', *c: int, d: int = 2, **e: int) -> list[int]:\n    await a\n    async for b in c:\n        async with d as e, f:\n            yield from g\n    return (yield)\n",
+            "@a.b(c)\n@d\nclass C[T](B, metaclass=M):\n    x: int = 1\n    def f(self):\n        return self.a.b\n",
+            "try:\n    pass\nexcept* (E, F) as e:\n    pass\nelse:\n    pass\nfinally:\n    pass\n",
+            "if a:\n    pass\nelif b:\n    if c: d\nelse:\n    pass\nwhile a:\n    break\nelse:\n    continue\n",
+            "match x:\n    case {'a': [1, *rest], **kw} if rest:\n        pass\n    case Point(x=0, y=(1 | 2) as z) | [_, _]:\n        pass\n    case -1 | 1 + 2j | None | a.b:\n        pass\n",
+            "type A[T: int, *Ts, **P] = list[T]\n",
+            "import a.b as c, d\nfrom .e import (f as g, h)\nfrom . import i\n",
+            "global a\nnonlocal b\ndel a[0], b.c\nassert a, b\nraise A from B\n",
+            "with (open(a) as b, c):\n    pass\nfor a, (b, c) in d:\n    pass\n",
+            "x = a.type.match.case.lazy.in.if\n",
+            "match = case = type = lazy = 1\nmatch(a).b\ntype(a).b\n",
+            "x = (\n",
+            "x = a.in.in(\n",
+            "def (:\n",
+            "x = ]\n",
+            "f(a for)\n",
+            "lambda: (yield)\n",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let deep = 60;
+        for (open, close) in [("(", ")"), ("[", "]"), ("{", "}"), ("f(", ")"), ("a[", "]")] {
+            shapes.push(format!(
+                "x = {}1{}\n",
+                open.repeat(deep),
+                close.repeat(deep)
+            ));
+        }
+        shapes.push(format!("x = {}1{}\n", "f\"{".repeat(10), "}\"".repeat(10)));
+        shapes.push(format!(
+            "x = {}0{}\n",
+            "lambda a=".repeat(deep),
+            ": 0".repeat(deep)
+        ));
+        shapes.push(format!(
+            "x = {}0\n",
+            "lambda a, b=(1, 2), *c, **d: ".repeat(deep)
+        ));
+        shapes.push(format!(
+            "x = (((1{}\n",
+            format!("{})", " + 1".repeat(deep)).repeat(3)
+        ));
+        shapes.push(format!(
+            "x = ((a{}\n",
+            format!("{})", ".b".repeat(deep)).repeat(2)
+        ));
+        shapes.push(format!(
+            "x = f(f(f(1{}\n",
+            format!("{})", " + 1".repeat(deep)).repeat(3)
+        ));
+        shapes.push(format!("x = 1{}\n", " if a else 1".repeat(deep)));
+        shapes.push(format!("x = {}1\n", "not -".repeat(deep)));
+        shapes.push(format!("x = a{}\n", ".type()".repeat(deep)));
+        shapes.push(format!("f = lambda a=type{}: 0\n", "**type".repeat(deep)));
+        let mut blocks = String::new();
+        for depth in 0..30 {
+            blocks.push_str(&"    ".repeat(depth));
+            blocks.push_str(["if a:\n", "try:\n", "with a as b:\n", "for a in b:\n"][depth % 4]);
+        }
+        blocks.push_str(&"    ".repeat(30));
+        blocks.push_str("x = (a or b and c < f(d)[e].g)\n");
+        for depth in (0..30).rev() {
+            if depth % 4 == 1 {
+                blocks.push_str(&"    ".repeat(depth));
+                blocks.push_str("except E as e:\n");
+                blocks.push_str(&"    ".repeat(depth + 1));
+                blocks.push_str("pass\n");
+            }
+        }
+        shapes.push(blocks);
+        shapes
+    }
+
+    /// D-1, the invariant: the scan bounds the depth of the tree the parser
+    /// builds, for every shape, so a script within a caller's bounds has a
+    /// tree within [`Bounds::depth`]. The fuzz targets check the same of
+    /// every input.
+    #[test]
+    fn exe_005_the_scan_bounds_the_trees_depth() {
+        for source in shapes() {
+            let bounded = super::scan(&source, &UNBOUNDED).expect("nothing bounded");
+            let depth = on_a_large_stack(|| tree_depth(&source));
+            assert!(
+                depth <= bounded,
+                "a tree {depth} deep, the scan says {bounded}: {source:?}"
+            );
+        }
+    }
+
+    /// [`tree_depth`] counts every node on the deepest path.
+    #[test]
+    fn exe_005_tree_depth_counts_every_node() {
+        // The module, the statement, the attribute and the name.
+        assert_eq!(tree_depth("a.b\n"), 4);
+        // The module, the assignment, three binary operations, a number.
+        assert_eq!(tree_depth("x = 1 + 1 + 1 + 1\n"), 6);
+        assert_eq!(tree_depth(""), 1);
+        let deep = on_a_large_stack(|| tree_depth(&format!("x = {}1\n", "-".repeat(5_000))));
+        assert_eq!(deep, 5_003);
+    }
 }
