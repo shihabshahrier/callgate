@@ -804,6 +804,7 @@ mod tests {
             "run_1",
             &[finding(4, FindingKind::UnknownArgument, Some("repository"))],
             1,
+            &Functions::new(),
             &LoadedSecrets::default(),
         );
         let catalog = std::fs::read_to_string(concat!(
@@ -828,7 +829,13 @@ mod tests {
         let findings: Vec<Finding> = (1..=150)
             .map(|line| finding(line, FindingKind::UnknownArgument, Some("wrong")))
             .collect();
-        let error = type_error("run_1", &findings, 150, &LoadedSecrets::default());
+        let error = type_error(
+            "run_1",
+            &findings,
+            150,
+            &Functions::new(),
+            &LoadedSecrets::default(),
+        );
         let details = error.structured()["details"].clone();
         assert!(details.is_object(), "{details}");
         assert!(details.to_string().len() <= MAX_DETAILS_BYTES, "{details}");
@@ -874,7 +881,7 @@ mod tests {
                  title, head, base, body",
             ),
         ] {
-            assert_eq!(describe(&finding, &secrets), said);
+            assert_eq!(describe(&finding, &Functions::new(), &secrets), said);
         }
     }
 
@@ -1172,7 +1179,7 @@ mod tests {
         let secrets = LoadedSecrets::default();
         let mut typed = finding(4, FindingKind::ArgumentType, Some("limit"));
         typed.expected_type = Some("Literal['a\u{202e}b', 'c\u{200b}d']".into());
-        let said = describe(&typed, &secrets);
+        let said = describe(&typed, &Functions::new(), &secrets);
         assert!(
             said.contains("Literal['a\\u{202e}b', 'c\\u{200b}d']"),
             "{said}"
@@ -1288,6 +1295,7 @@ mod tests {
             "run_1",
             &[wide(3, "parameter_000"), wide(4, "parameter_001")],
             2,
+            &Functions::new(),
             &secrets,
         );
         let listed = names[..16].join(", ");
@@ -1313,11 +1321,11 @@ mod tests {
             Some(callgate_proto::typecheck::LONG_NAME),
         );
         assert!(
-            describe(&long, &secrets).starts_with(
+            describe(&long, &Functions::new(), &secrets).starts_with(
                 "repo.create_pull_request() got unexpected argument \"<a name over 512 bytes>\""
             ),
             "{}",
-            describe(&long, &secrets)
+            describe(&long, &Functions::new(), &secrets)
         );
     }
 }
