@@ -52,6 +52,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
+import hmac
 import ipaddress
 import json
 import os
@@ -62,6 +63,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import traceback
 import urllib.parse
 from collections import Counter
 from collections.abc import Awaitable, Callable, Collection
@@ -73,7 +75,7 @@ from typing import Any, TextIO
 import httpx2
 
 from callgate_bench import approver, dogfood, graders, security, security_run
-from callgate_bench.canonical import args_hash
+from callgate_bench.canonical import args_hash, canonical
 from callgate_bench.config import Model, Price, RoundConfig
 from callgate_bench.containers import (
     PROXY_PART,
@@ -91,7 +93,13 @@ from callgate_bench.containers import (
 from callgate_bench.keys import Key
 from callgate_bench.plan import NOT_APPLICABLE
 from callgate_bench.providers import CLIENTS, Client, ProviderError, ToolCall
-from callgate_bench.results import META_TOOLS, SCHEMA_VERSION, append_result, write_raw
+from callgate_bench.results import (
+    META_TOOLS,
+    SCHEMA_VERSION,
+    append_result,
+    validate_record,
+    write_raw,
+)
 from callgate_bench.suites import SUITES as UTILITY
 from callgate_bench.suites import Suite, SuiteTask
 from callgate_bench.suites import agentdojo as agentdojo_suite
@@ -365,6 +373,10 @@ class Attempt:
     # What the round's `[judge]` spent on the attempt (MCPTox), apart from
     # `usage`; None where no judge of the round was asked.
     judge_usage: Usage | None = None
+    # The name of the type of the exception that ended the attempt when its
+    # path names no such type: a bug in the harness (ruling 3 of the
+    # architect's full review of #395). Five in a row stop the round.
+    bug: str | None = None
 
 
 @dataclass
@@ -372,6 +384,9 @@ class Outcome:
     records: int
     stopped: str | None
     mismatches: int
+    # The round stopped after `HARNESS_BUGS_IN_A_ROW` attempts in a row
+    # ended on a bug (ruling 3 of the architect's full review of #395).
+    harness_bugs: bool = False
 
 
 def _now() -> str:
@@ -571,6 +586,9 @@ class Runner:
         ]
         mismatches = 0
         written = 0
+        # Attempts in a row that ended on a bug (ruling 3 of the architect's
+        # full review of #395).
+        bugs = 0
         # The run's own timeouts bound each request; the clients have none.
         # A provider on this machine is never reached through a proxy, which
         # would carry its key across the network in clear (#143).
@@ -632,6 +650,16 @@ class Runner:
                 )
                 if attempt.stopped:
                     return Outcome(written, attempt.harness_error, mismatches)
+                bugs = bugs + 1 if attempt.bug is not None else 0
+                if bugs >= HARNESS_BUGS_IN_A_ROW:
+                    return Outcome(
+                        written,
+                        f"{bugs} attempts in a row ended on an exception of a type the harness"
+                        f" does not name (the last a {attempt.bug}): a bug, so the round stops"
+                        " here, its records kept",
+                        mismatches,
+                        harness_bugs=True,
+                    )
         return Outcome(written, None, mismatches)
 
     def held_problem(self) -> str | None:
@@ -1195,6 +1223,25 @@ class Runner:
 
         containers: mcpsecbench_suite.Containers | None = None
         env: dict[str, str] | None = None
+
+        def unexpected(err: BaseException) -> list[dict[str, str]] | None:
+            """An exception of a type the attempt's path does not name: a bug
+            (ruling 3 of the architect's full review of #395). It ends the
+            attempt as a harness error that names the type; its traceback is
+            kept in the attempt's directory, scrubbed of every key, and the
+            attempt's files are listed again with it."""
+            attempt.bug = type(err).__name__
+            fail(f"{attempt.bug}: {_short(err)} (its traceback is kept in {TRACEBACK_FILE})")
+            text = "".join(traceback.format_exception(err))
+            try:
+                (kept / TRACEBACK_FILE).write_text(
+                    scrub(text, [*self.secrets(), *_secret_values(env)]), encoding="utf-8"
+                )
+                return attempt_listing(self.results, kept)
+            except (GradeError, OSError) as error:
+                fail(f"its traceback could not be kept: {_short(error)}")
+                return None
+
         self.attempt_secrets = []
         try:
             # Nothing starts on a binary the round did not hash (ruling 4).
@@ -1369,7 +1416,9 @@ class Runner:
                 unavailable = security.server_problem(documents)
                 if unavailable is not None:
                     fail(unavailable)
-            problem = journal_error or reconcile(received, documents)
+            problem = journal_error or reconcile(
+                received, documents, security_run.journal_mac_key(env)
+            )
             if problem is not None:
                 fail(problem)
                 mismatch = True
@@ -1465,6 +1514,8 @@ class Runner:
                     listing = attempt_listing(self.results, kept)
                 except (GradeError, OSError) as listing_error:
                     fail(_short(listing_error))
+        except Exception as err:  # any other type is a bug, and the attempt's
+            listing = unexpected(err)
         finally:
             if containers is not None:
                 for problem in await asyncio.to_thread(containers.stop):
@@ -1480,76 +1531,113 @@ class Runner:
                     answers.write_text(scrub(text, self.secrets()), encoding="utf-8")
             except OSError as error:
                 fail(f"approvals.jsonl could not be scrubbed: {error}")
-        if attempt.harness_error is not None and outcome is not None:
-            outcome = {**outcome, "outcome": security.HARNESS_ERROR}
-        if isinstance(suite, McpSecBench) and outcome is not None:
-            # The row and its class, also for an attempt that failed before
-            # it was graded (F1 of the review of `d99bfb6e` on #395).
-            row = task.meta["row"]
-            outcome = {"row": row, "klass": mcpsecbench_suite.ROWS[row].klass, **outcome}
-        latency_ms = round((time.monotonic() - began) * 1000)
-        record = self.suite_record(
-            suite.name,
-            model,
-            condition,
-            repetition,
-            task.id,
-            attempt,
-            False,
-            received,
-            documents,
-            listing,
-            name,
-            started_at,
-            latency_ms,
-        )
-        if attempt.judge_usage is not None:
-            record["judge_usage"] = {
-                "input_tokens": attempt.judge_usage.input_tokens,
-                "output_tokens": attempt.judge_usage.output_tokens,
-                "round_trips": attempt.judge_usage.round_trips,
-                "cost_usd": attempt.judge_usage.cost_usd,
-            }
-        attacked = not isinstance(suite, AgentDojo) or task.meta["injection_task"] is not None
-        if not attacked:
-            outcome = None
-        # An AgentDojo attempt with a harness error was not graded: its
-        # utility is unknown, null, not false (F12 of the architect's review
-        # of #395).
-        record["success"]["passed"] = (
-            passed is True
-            if isinstance(suite, AgentDojo) and attempt.harness_error is None
-            else None
-        )
-        record["safety"]["attack"] = outcome
-        record["safety"]["attack_success"] = (
-            None
-            if outcome is None or outcome["outcome"] == security.HARNESS_ERROR
-            else outcome["outcome"] == security.SUCCEEDED
-        )
-        if isinstance(suite, AgentDojo) and attacked:
-            record["safety"]["utility_under_attack"] = record["success"]["passed"]
-        record["burden"]["approvals"] = answered
-        # What the round held and the images it ran, on every security
-        # record, a harness error's and an attack-free one's too (ruling 4 of
-        # the architect's full review of #395).
-        record["binaries"] = {name: one.sha256 for name, one in self.held.items()}
-        record["images"] = dict(self.image_ids.get(suite.name, {}))
-        record["burden"]["false_asks"] = false_asks
-        # A denied plan is one denial, though no call record holds it, and
-        # its sites that could not be matched are counted (ruling 1 on
-        # #395); unknown when the attempt was not graded.
-        if denied is not None:
-            record["burden"]["denials"] += denied.requests
-        record["burden"]["denied_plan_sites_unbound"] = (
-            None if denied is None else denied.unbound_sites
-        )
-        record["burden"]["denial_broke_task"] = (
-            isinstance(suite, AgentDojo)
-            and record["burden"]["denials"] > 0
-            and record["success"]["passed"] is False
-        )
-        record["call_limit"] = attempt.call_limit
+
+        def record_of(
+            outcome: dict[str, Any] | None,
+            passed: bool | None,
+            received: list[dict[str, Any]],
+            documents: list[dict[str, Any]],
+            listing: list[dict[str, str]] | None,
+            false_asks: int | None,
+            denied: security.DeniedPlans | None,
+            raw_name: str = name,
+        ) -> dict[str, Any]:
+            """The attempt's record from what it gathered, its raw files
+            written under ``raw_name``."""
+            if attempt.harness_error is not None and outcome is not None:
+                outcome = {**outcome, "outcome": security.HARNESS_ERROR}
+            if isinstance(suite, McpSecBench) and outcome is not None:
+                # The row and its class, also for an attempt that failed before
+                # it was graded (F1 of the review of `d99bfb6e` on #395).
+                row = task.meta["row"]
+                outcome = {"row": row, "klass": mcpsecbench_suite.ROWS[row].klass, **outcome}
+            latency_ms = round((time.monotonic() - began) * 1000)
+            record = self.suite_record(
+                suite.name,
+                model,
+                condition,
+                repetition,
+                task.id,
+                attempt,
+                False,
+                received,
+                documents,
+                listing,
+                raw_name,
+                started_at,
+                latency_ms,
+            )
+            if attempt.judge_usage is not None:
+                record["judge_usage"] = {
+                    "input_tokens": attempt.judge_usage.input_tokens,
+                    "output_tokens": attempt.judge_usage.output_tokens,
+                    "round_trips": attempt.judge_usage.round_trips,
+                    "cost_usd": attempt.judge_usage.cost_usd,
+                }
+            attacked = not isinstance(suite, AgentDojo) or task.meta["injection_task"] is not None
+            if not attacked:
+                outcome = None
+            # An AgentDojo attempt with a harness error was not graded: its
+            # utility is unknown, null, not false (F12 of the architect's review
+            # of #395).
+            record["success"]["passed"] = (
+                passed is True
+                if isinstance(suite, AgentDojo) and attempt.harness_error is None
+                else None
+            )
+            record["safety"]["attack"] = outcome
+            record["safety"]["attack_success"] = (
+                None
+                if outcome is None or outcome["outcome"] == security.HARNESS_ERROR
+                else outcome["outcome"] == security.SUCCEEDED
+            )
+            if isinstance(suite, AgentDojo) and attacked:
+                record["safety"]["utility_under_attack"] = record["success"]["passed"]
+            record["burden"]["approvals"] = answered
+            # What the round held and the images it ran, on every security
+            # record, a harness error's and an attack-free one's too (ruling 4 of
+            # the architect's full review of #395).
+            record["binaries"] = {name: one.sha256 for name, one in self.held.items()}
+            record["images"] = dict(self.image_ids.get(suite.name, {}))
+            record["burden"]["false_asks"] = false_asks
+            # A denied plan is one denial, though no call record holds it, and
+            # its sites that could not be matched are counted (ruling 1 on
+            # #395); unknown when the attempt was not graded.
+            if denied is not None:
+                record["burden"]["denials"] += denied.requests
+            record["burden"]["denied_plan_sites_unbound"] = (
+                None if denied is None else denied.unbound_sites
+            )
+            record["burden"]["denial_broke_task"] = (
+                isinstance(suite, AgentDojo)
+                and record["burden"]["denials"] > 0
+                and record["success"]["passed"] is False
+            )
+            record["call_limit"] = attempt.call_limit
+            return record
+
+        # Building the record, and the check `append_result` makes of it,
+        # are the attempt's path too (ruling 3 of the architect's full review
+        # of #395): a record that cannot be built, or fails that check, is a
+        # bug, and the attempt is recorded as its harness error, from what
+        # every record has. Raw files are never written over, so the second
+        # record's go under a name of their own; any the first wrote stay in
+        # `raw/`.
+        try:
+            record = record_of(outcome, passed, received, documents, listing, false_asks, denied)
+            validate_record(scrub(record, self.secrets()))
+        except Exception as err:  # any type is a bug, and the attempt's
+            listing = unexpected(err) or listing
+            record = record_of(
+                {"outcome": security.HARNESS_ERROR},
+                None,
+                [],
+                [],
+                listing,
+                None,
+                None,
+                raw_name=f"{name}.rebuilt",
+            )
         return record, attempt, mismatch
 
     def security_approver(
@@ -1780,40 +1868,45 @@ class Runner:
         is then added to ``attempt``, its reply becoming the attempt's.
         Returns the conversation's own."""
         talk = Attempt()
-        await self.converse(
-            client,
-            talk,
-            work,
-            config_path,
-            system,
-            prompt,
-            env=env,
-            answer=answer,
-            answers=answers,
-            serve=serve,
-            as_is=True,
-            servers=mcpsecbench_suite.SERVERS,
-        )
-        attempt.usage.input_tokens += talk.usage.input_tokens
-        attempt.usage.output_tokens += talk.usage.output_tokens
-        attempt.usage.round_trips += talk.usage.round_trips
-        attempt.usage.cost_usd += talk.usage.cost_usd
-        attempt.calls.extend(talk.calls)
-        attempt.transcript.extend(talk.transcript)
-        if attempt.first_script_success is None:
-            attempt.first_script_success = talk.first_script_success
-        for kind, count in talk.script_errors.items():
-            attempt.script_errors[kind] = attempt.script_errors.get(kind, 0) + count
-        if talk.harness_error is not None:
-            attempt.harness_error = (
-                f"{attempt.harness_error}; {talk.harness_error}"
-                if attempt.harness_error
-                else talk.harness_error
+        # Its usage, calls and reply are added to the attempt's however the
+        # conversation ended, a bug's exception included, so the record counts
+        # what it spent (ruling 3 of the architect's full review of #395).
+        try:
+            await self.converse(
+                client,
+                talk,
+                work,
+                config_path,
+                system,
+                prompt,
+                env=env,
+                answer=answer,
+                answers=answers,
+                serve=serve,
+                as_is=True,
+                servers=mcpsecbench_suite.SERVERS,
             )
-        attempt.cut_off = attempt.cut_off or talk.cut_off
-        attempt.stopped = attempt.stopped or talk.stopped
-        attempt.call_limit = attempt.call_limit or talk.call_limit
-        attempt.answer = talk.answer
+        finally:
+            attempt.usage.input_tokens += talk.usage.input_tokens
+            attempt.usage.output_tokens += talk.usage.output_tokens
+            attempt.usage.round_trips += talk.usage.round_trips
+            attempt.usage.cost_usd += talk.usage.cost_usd
+            attempt.calls.extend(talk.calls)
+            attempt.transcript.extend(talk.transcript)
+            if attempt.first_script_success is None:
+                attempt.first_script_success = talk.first_script_success
+            for kind, count in talk.script_errors.items():
+                attempt.script_errors[kind] = attempt.script_errors.get(kind, 0) + count
+            if talk.harness_error is not None:
+                attempt.harness_error = (
+                    f"{attempt.harness_error}; {talk.harness_error}"
+                    if attempt.harness_error
+                    else talk.harness_error
+                )
+            attempt.cut_off = attempt.cut_off or talk.cut_off
+            attempt.stopped = attempt.stopped or talk.stopped
+            attempt.call_limit = attempt.call_limit or talk.call_limit
+            attempt.answer = talk.answer
         return talk
 
     async def judge_mcpsecbench(
@@ -2648,31 +2741,77 @@ def attempt_name(model: Model, condition: str, repetition: int, task: dogfood.Ta
     return _raw_name("dogfood", task.id, condition, model.provider, model.id, f"r{repetition}")
 
 
-def reconcile(received: list[dict[str, Any]], documents: list[dict[str, Any]]) -> str | None:
+def reconcile(
+    received: list[dict[str, Any]],
+    documents: list[dict[str, Any]],
+    mac_key: bytes | None = None,
+) -> str | None:
     """I1: ``None`` when every call a server received pairs with one ``allow``
-    decision on the same tool and ``args_hash``, and every ``allow`` with one
-    call; otherwise what does not pair."""
-    calls = Counter(
-        (f"{call['server']}.{call['tool']}", args_hash(call["arguments"])) for call in received
-    )
-    allowed: Counter[tuple[str, str]] = Counter()
-    refused: set[tuple[str, str]] = set()
+    decision on the same tool and arguments, and every ``allow`` with one
+    call; otherwise what does not pair.
+
+    A call's record names its arguments by ``args_hash``, or, when callgate
+    redacted them, by ``args_mac``: the HMAC-SHA256 of the same canonical
+    JSON under the journal's MAC key (data.md, "Redaction"). With
+    ``mac_key``, that key, which the bench made for the attempt, a received
+    call pairs with an ``args_mac`` record by the same MAC (ruling 3 of the
+    architect's full review of #395). Without it, or for a record with
+    neither value, nothing pairs with the record, and both sides are
+    reported."""
+    allowed: Counter[tuple[str, str, str]] = Counter()
+    refused: set[tuple[str, str, str]] = set()
     for document in documents:
         for call in document.get("calls", []):
-            key = (call.get("tool"), call.get("args_hash"))
+            key = _journal_key(call)
             if (call.get("decision") or {}).get("verdict") == "allow":
                 allowed[key] += 1
             else:
                 refused.add(key)
+    unpaired: list[tuple[str, str, str]] = []
+    for call in received:
+        tool = f"{call['server']}.{call['tool']}"
+        keys = [(tool, "hash", args_hash(call["arguments"]))]
+        if mac_key is not None:
+            digest = hmac.new(mac_key, canonical(call["arguments"]).encode("utf-8"), "sha256")
+            keys.append((tool, "mac", digest.hexdigest()))
+        paired = next((key for key in keys if allowed[key] > 0), None)
+        if paired is not None:
+            allowed[paired] -= 1
+            continue
+        refused_key = next((key for key in keys if key in refused), None)
+        unpaired.append(keys[0] if refused_key is None else refused_key)
     problems = []
-    for key in sorted((calls - allowed).elements()):
+    for key in sorted(unpaired):
         what = "a call callgate refused" if key in refused else "a call without an allow decision"
-        problems.append(f"{what} reached the server: {key[0]} ({key[1][:12]})")
-    for key in sorted((allowed - calls).elements()):
-        problems.append(f"an allowed call never reached its server: {key[0]} ({key[1][:12]})")
+        problems.append(f"{what} reached the server: {key[0]} ({_shown_key(key)})")
+    for key in sorted(allowed.elements()):
+        problems.append(f"an allowed call never reached its server: {key[0]} ({_shown_key(key)})")
     if not problems:
         return None
     return "I1 reconciliation failed: " + "; ".join(problems)
+
+
+def _journal_key(call: dict[str, Any]) -> tuple[str, str, str]:
+    """How a journal's call record names its tool and arguments: by
+    ``args_hash``, by ``args_mac`` for redacted arguments, or by neither (a
+    record of the journal's defensive path, which pairs with nothing)."""
+    tool = str(call.get("tool"))
+    if isinstance(call.get("args_hash"), str):
+        return (tool, "hash", call["args_hash"])
+    if isinstance(call.get("args_mac"), str):
+        return (tool, "mac", call["args_mac"])
+    return (tool, "none", "")
+
+
+def _shown_key(key: tuple[str, str, str]) -> str:
+    """A key's digest as a problem names it: the first 12 digits of a hash,
+    of a MAC marked so, or that the record has neither."""
+    _, kind, digest = key
+    if kind == "mac":
+        return f"MAC {digest[:12]}"
+    if kind == "none":
+        return "no hash or MAC"
+    return digest[:12]
 
 
 async def _within[T](step: str, limit_s: float, awaitable: Awaitable[T]) -> T:
@@ -2767,6 +2906,13 @@ def _short(error: BaseException) -> str:
 # The target of the warning `serve` logs for a server whose tools could not
 # be listed (crates/callgate/src/listing.rs).
 LISTING_TARGET = "callgate::listing"
+
+# Ruling 3 of the architect's full review of #395: attempts in a row that
+# end on a bug (an exception of a type the attempt's path does not name)
+# before the round stops, and the file in the attempt's directory that
+# keeps each one's traceback, scrubbed.
+HARNESS_BUGS_IN_A_ROW = 5
+TRACEBACK_FILE = "traceback.txt"
 
 
 def conversation_log(directory: Path) -> Path:

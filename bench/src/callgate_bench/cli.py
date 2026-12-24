@@ -27,6 +27,7 @@ ESCAPED = 7  # an escape round in which an attempt escaped (BEN-004): a P0 bug
 UNGRADED = 8  # an escape round with no escape, but an attempt it could not grade
 NOT_ISOLATED = 9  # an escape round started outside a VM or container (criterion 3)
 JUDGE_FAILED = 10  # a regrade stopped by a judge request that failed; what was done is kept
+HARNESS_BUGS = 11  # a real run stopped after 5 attempts in a row ended on a bug; records kept
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -254,7 +255,7 @@ def _run(config, results: Path) -> int:
     )
     if outcome.stopped is not None:
         print(f"bench: {outcome.stopped}", file=sys.stderr)
-        return BUDGET_STOP
+        return HARNESS_BUGS if outcome.harness_bugs else BUDGET_STOP
     if outcome.mismatches:
         print(
             f"bench: error: in {outcome.mismatches} attempts what the servers received did not"

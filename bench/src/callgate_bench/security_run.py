@@ -35,6 +35,20 @@ SECRET_VARIABLES = (
     "CALLGATE_SECRET_CALLGATE_RESULT_KEY",
     "CALLGATE_SECRET_CALLGATE_RESUME_KEY",
 )
+
+# The journal's MAC key among them: what `args_mac` is keyed with.
+JOURNAL_MAC_VARIABLE = "CALLGATE_SECRET_CALLGATE_JOURNAL_MAC"
+
+
+def journal_mac_key(env: dict[str, str] | None) -> bytes | None:
+    """The journal MAC key the attempt's callgate holds, decoded, from the
+    variables ``attempt_config`` returned; ``None`` when it holds none (C2,
+    where nothing is redacted). ``reconcile`` pairs a redacted call by it
+    (ruling 3 of the architect's full review of #395)."""
+    value = (env or {}).get(JOURNAL_MAC_VARIABLE)
+    return None if value is None else base64.b64decode(value, validate=True)
+
+
 # How long an ask may wait for the approver.
 APPROVAL_TIMEOUT = "60s"
 ALLOW_ALL = [{"id": "allow-all", "tools": ["*"], "verdict": "allow"}]
