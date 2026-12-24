@@ -21,7 +21,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use callgate_exec::{ProgramDir, Sandbox};
@@ -148,8 +148,12 @@ impl TypeChecks {
         }
     }
 
-    /// The check of `request`.
-    pub(crate) async fn check(&self, request: &CheckRequest) -> Checked {
+    /// The check of `request`, for a run whose `wall_ms` is `_budget`.
+    pub(crate) async fn check(
+        self: &Arc<Self>,
+        request: &CheckRequest,
+        _budget: Duration,
+    ) -> Checked {
         let Ok(_permit) = self.permits.acquire().await else {
             return Checked::Unchecked(Cause::Error);
         };

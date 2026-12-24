@@ -1073,7 +1073,8 @@ impl Scripts {
         let (Some(checks), Some(request)) = (&self.type_checks, request) else {
             return Ok(());
         };
-        match checks.check(request).await {
+        let budget = Duration::from_millis(self.limits.wall_ms);
+        match checks.check(request, budget).await {
             Checked::Clean => Ok(()),
             Checked::Refused { findings, total } => {
                 Err(type_error(run_id, &findings, total, calls.secrets()))
