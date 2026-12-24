@@ -2374,12 +2374,14 @@ mod tests {
         }
     }
 
-    /// Item 1 of the delta read of #466, `resume()`: a kept call that went
-    /// on with its run and ended (it noted no stored run), retried before
-    /// its request's expiry once the request's row is gone. The call is
-    /// still held for the next retry, not dropped for the stored run's
-    /// claim, and the join that cannot read the request withholds its
-    /// result: the same state again is answered the same way.
+    /// Item 1 of the delta read of #466: a kept call that went on with its
+    /// run and ended (it noted no stored run), retried before its
+    /// request's expiry once the request's row is gone. The retry is
+    /// answered in `retry`, before `resume()`: the call is not the stored
+    /// one, so it is not `gone`, and the join that cannot read the request
+    /// withholds its result and puts the call back. The call is still held
+    /// for the next retry, not dropped for the stored run's claim: the same
+    /// state again is answered the same way.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn app_006_a_kept_call_that_went_on_is_held_when_its_row_is_gone() {
         let (approver, state) = kept_without_its_row(false).await;

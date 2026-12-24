@@ -8897,6 +8897,394 @@ mod tests {
         }
     }
 
+    /// [`calls`], with an approver whose requests `approvals` keeps.
+    fn approving(
+        approvals: std::sync::Arc<dyn callgate_journal::ApprovalStore>,
+    ) -> (Calls, std::sync::Arc<callgate_journal::Journal>) {
+        use std::sync::Arc;
+
+        use base64::Engine as _;
+
+        let (calls, journal) = calls();
+        let ring = crate::approvals::parse_key_ring(
+            &base64::engine::general_purpose::STANDARD.encode([7u8; 32]),
+        )
+        .expect("a ring");
+        let engine = Approvals::new(
+            Arc::new(ring),
+            approvals,
+            journal.clone(),
+            Duration::from_secs(60),
+        );
+        let calls = calls.with_approver(Arc::new(Approver::new(Arc::new(engine), journal.clone())));
+        (calls, journal)
+    }
+
+    /// One approvals store in memory and one in SQLite, by name, with the
+    /// directory the SQLite one is kept in.
+    async fn approval_stores() -> Vec<(
+        &'static str,
+        std::sync::Arc<dyn callgate_journal::ApprovalStore>,
+        tempfile::TempDir,
+    )> {
+        use std::sync::Arc;
+
+        let mut stores = Vec::new();
+        for name in ["memory", "sqlite"] {
+            let dir = tempfile::tempdir().expect("a directory");
+            let store: Arc<dyn callgate_journal::ApprovalStore> = if name == "memory" {
+                Arc::new(callgate_journal::MemoryStore::new())
+            } else {
+                Arc::new(
+                    callgate_journal::SqliteStore::open(dir.path().join("journal.db"))
+                        .await
+                        .expect("a SQLite store"),
+                )
+            };
+            stores.push((name, store, dir));
+        }
+        stores
+    }
+
+    /// A request in run `run_id` for one call to `svc.refund`, stored
+    /// pending, sealed as an ask seals it; its id.
+    async fn refund_requested(calls: &Calls, run_id: &str) -> String {
+        let engine = calls.approver().expect("an approver").engine();
+        engine
+            .request(
+                run_id,
+                crate::approvals::Kind::Call,
+                vec![refund_asked()],
+                engine.now_ms(),
+            )
+            .await
+            .expect("requested")
+            .approval_id
+    }
+
+    /// What a call to `svc.refund` that asks puts in its request.
+    fn refund_asked() -> crate::approvals::Asked {
+        crate::approvals::Asked {
+            tool: "svc.refund".to_owned(),
+            arguments: json!({"order": "o-1"}),
+            labels: Vec::new(),
+            verdict: "ask".to_owned(),
+            rules: vec!["refunds".to_owned()],
+            asking: vec!["refunds".to_owned()],
+            scopes: vec!["run".to_owned()],
+            policy_hash: "policy".to_owned(),
+            tool_hash: "tool".to_owned(),
+            rule: Some("refunds".to_owned()),
+            reason: Some("Refunds need a person.".to_owned()),
+            why: Vec::new(),
+            sequence: Some(2),
+        }
+    }
+
+    /// The `approval` records of run `run_id`'s chain, once its records
+    /// are stored.
+    async fn approval_records(journal: &callgate_journal::Journal, run_id: &str) -> Vec<Value> {
+        journal.flush_run(run_id).await.expect("flushed");
+        journal
+            .entries(run_id)
+            .await
+            .expect("entries")
+            .into_iter()
+            .filter(|entry| entry.kind == callgate_journal::EntryKind::Approval)
+            .map(|entry| entry.data)
+            .collect()
+    }
+
+    /// Item 1 of the architect's delta read of #466 at `b757a8dd`: closing
+    /// is a stored fact. A run waits on requests A, which has no approval
+    /// row (#462), and B, pending. Its claimer settles B (`settle_others`):
+    /// closed, stored expired, with no `approval` record and no denial.
+    /// Then no end is stored: its flush failed, it stopped, or it lost its
+    /// claim, all of which come after `settle_others`. The next claimer
+    /// settles the same requests, with nothing stored between: B is still
+    /// journaled by no path and counts no denial, in either store. Before,
+    /// the second pass read B as expired, journaled its record and
+    /// returned its tool to count a denial of.
+    #[tokio::test]
+    async fn app_006_a_request_closed_by_an_end_not_stored_is_settled_as_closed_again() {
+        for (name, store, _dir) in approval_stores().await {
+            let (calls, journal) = approving(store);
+            let engine = calls.approver().expect("an approver").engine().clone();
+            let run_id = "run_01JDA8Z0J5V3Q2F6K9M4N7P1R8";
+            let closed = refund_requested(&calls, run_id).await;
+            let missing = Waits {
+                approval_id: "apr_7K2M9Q4T6W8Y1B3D5F7H9J2N4P".to_owned(),
+                sequence: 1,
+            };
+            let waits = vec![
+                missing.clone(),
+                Waits {
+                    approval_id: closed.clone(),
+                    sequence: 2,
+                },
+            ];
+            for pass in ["the first claimer", "the next claimer"] {
+                let refused = settle_others(&calls, run_id, &waits, &missing, false).await;
+                assert!(
+                    refused.is_empty(),
+                    "{name}, {pass}: the closed request counts a denial of {refused:?}"
+                );
+                let row = engine.row(&closed).await.expect("read").expect("the row");
+                assert_eq!(
+                    row.state,
+                    ApprovalState::Expired,
+                    "{name}, {pass}: the request was not closed"
+                );
+                let records = approval_records(&journal, run_id).await;
+                assert!(
+                    records.is_empty(),
+                    "{name}, {pass}: the closed request has an `approval` record: {records:?}"
+                );
+            }
+        }
+    }
+
+    /// Item 1 of the delta read of #466 at `b757a8dd`, the other paths that
+    /// read a request: a run whose request B an earlier claimer closed, as
+    /// it began to end the run because request A had no row, ends the same
+    /// way whatever A's row says now (a store partly restored puts it
+    /// back). `missing_request` and `standing` give B, so the run ends
+    /// `request_missing` and B is never read as a request that expired,
+    /// which would end the run `approval_expired`, journal B's record and
+    /// count its denial. With A's row still gone, A is given, so every
+    /// claimer ends the run at the same request.
+    #[tokio::test]
+    async fn app_006_a_run_with_a_closed_request_ends_as_its_closer_began_to_end_it() {
+        for (name, store, _dir) in approval_stores().await {
+            let (calls, _journal) = approving(store);
+            let engine = calls.approver().expect("an approver").engine().clone();
+            let run_id = "run_01JDA8Z0J5V3Q2F6K9M4N7P1R8";
+            // A, made and sealed and not stored: it has no row until it is
+            // put back.
+            let gone = engine
+                .prepare(
+                    run_id,
+                    crate::approvals::Kind::Call,
+                    vec![refund_asked()],
+                    engine.now_ms(),
+                )
+                .expect("prepared");
+            let restored = gone.approval_id.clone();
+            let closed = refund_requested(&calls, run_id).await;
+            let waits = vec![
+                Waits {
+                    approval_id: restored.clone(),
+                    sequence: 1,
+                },
+                Waits {
+                    approval_id: closed.clone(),
+                    sequence: 2,
+                },
+            ];
+            // The earlier claimer: A has no row, B is closed.
+            assert!(
+                engine.close(&closed, engine.now_ms()).await.expect("close"),
+                "{name}: B was not closed"
+            );
+            let given = missing_request(&calls, &waits).await.expect("read");
+            assert_eq!(
+                given.map(|wait| wait.approval_id),
+                Some(restored.clone()),
+                "{name}: with A gone, A is the missing request"
+            );
+            // A's row is back.
+            engine.insert(&gone).await.expect("A put back");
+            let given = missing_request(&calls, &waits).await.expect("read");
+            assert_eq!(
+                given.map(|wait| wait.approval_id),
+                Some(closed.clone()),
+                "{name}: a run with a closed request goes on"
+            );
+            let approver = calls.approver().expect("an approver");
+            match standing(approver, &waits, engine.now_ms()).await {
+                Ok(Standing::Missing(wait)) => {
+                    assert_eq!(wait.approval_id, closed, "{name}");
+                }
+                Ok(Standing::Refused(id, refusal)) => {
+                    panic!("{name}: the run ends {refusal:?} with {id}")
+                }
+                Ok(_) => panic!("{name}: the run with a closed request goes on"),
+                Err(error) => panic!("{name}: {error}"),
+            }
+        }
+    }
+
+    /// Item 4 of the architect's delta read of #466 at `b757a8dd`: a claimer
+    /// of a run whose request A has no approval row, and whose other
+    /// request B a person denied, whose claim on what this process keeps
+    /// for the run is stale (a newer claim of this process runs it), still
+    /// holds the row by its lease, so it gets to the end. Its end is
+    /// refused (`stale_claim`) and no `run_finished` is journaled: it then
+    /// counts no denial and keeps no answer on the row. The newer claimer
+    /// ends the run and counts B's denial once. Before, the stale claimer
+    /// went on past its refused end: its flush was `Ok`, it counted B's
+    /// denial and kept the refused answer, and the newer claimer counted it
+    /// again.
+    #[tokio::test]
+    async fn app_006_a_stale_claimer_of_a_run_with_no_approval_row_counts_and_keeps_nothing() {
+        use std::sync::Arc;
+
+        use callgate_journal::{
+            ApprovalStore as _, Conversations as _, EntryKind, MemoryStore, ResultKey,
+        };
+
+        let approvals = Arc::new(MemoryStore::new());
+        let conversations = Arc::new(MemoryStore::new());
+        let (calls, journal) = approving(approvals.clone());
+        let calls = calls.conversations(conversations.clone(), Duration::from_secs(3600), None);
+        let engine = calls.approver().expect("an approver").engine().clone();
+        let suspensions = Suspensions::new(
+            Arc::new(MemoryStore::new()),
+            Arc::new(ResultKey::new([3; 32])),
+            journal.clone(),
+            Duration::from_secs(30),
+        );
+        let run_id = "run_01JDA8Z0J5V3Q2F6K9M4N7P1R8";
+        let conversation = "conv-1";
+        // A: stored with the run, and not in the approvals store the
+        // engine reads, so it has no approval row there.
+        let gone = engine
+            .prepare(
+                run_id,
+                crate::approvals::Kind::Call,
+                vec![refund_asked()],
+                engine.now_ms(),
+            )
+            .expect("prepared");
+        let call = StoredCall {
+            mode: "direct".to_owned(),
+            name: "svc.refund".to_owned(),
+            server: "svc".to_owned(),
+            tool: "refund".to_owned(),
+            arguments: json!({"order": "o-1"}),
+        };
+        let snapshot = Snapshot::of_call(run_id, LOCAL_USER, Some(conversation), call, 120_000);
+        let stored = RowHold::new();
+        Suspend {
+            suspensions: &suspensions,
+            snapshot: &snapshot,
+            stored: &stored,
+            waited: &[],
+            floor: &[],
+            resume_run: false,
+        }
+        .store(&gone.approval_id, 1, &gone.row)
+        .await
+        .expect("stored");
+        suspensions.not_running(run_id).await;
+        // B: denied by a person.
+        let denied_id = refund_requested(&calls, run_id).await;
+        let mut denied = engine.row(&denied_id).await.expect("read").expect("B");
+        let now = engine.now_ms();
+        denied.state = ApprovalState::Denied;
+        denied.approver = Some("local".to_owned());
+        denied.channel = Some("terminal".to_owned());
+        denied.decided_ms = Some(now);
+        assert!(
+            approvals
+                .decide_approval(&denied, now)
+                .await
+                .expect("decide"),
+            "B was not denied"
+        );
+        let waits = vec![
+            Waits {
+                approval_id: gone.approval_id.clone(),
+                sequence: 1,
+            },
+            Waits {
+                approval_id: denied_id.clone(),
+                sequence: 2,
+            },
+        ];
+        let missing = waits[0].clone();
+        let (row, _) = suspensions
+            .take_seen(run_id, &gone.approval_id)
+            .await
+            .expect("claim")
+            .expect("claimed");
+        let stale = calls.take_claim(run_id);
+        let newer = calls.take_claim(run_id);
+        let denials = || async {
+            conversations
+                .conversation(
+                    conversation,
+                    i64::try_from(calls.now_ms()).expect("ms"),
+                    i64::try_from(calls.conversation_ttl_ms()).expect("ms"),
+                )
+                .await
+                .expect("read")
+                .map_or(0, |read| read.denials.count)
+        };
+        let ends = || async {
+            journal.flush_run(run_id).await.expect("flushed");
+            journal
+                .entries(run_id)
+                .await
+                .expect("entries")
+                .into_iter()
+                .filter(|entry| entry.kind == EntryKind::RunFinished)
+                .count()
+        };
+
+        let answer = end_claimed_missing(
+            &calls,
+            &suspensions,
+            &row,
+            Some(stale),
+            &waits,
+            &missing,
+            false,
+            false,
+        )
+        .await
+        .expect("the stale claimer still holds the row by its lease");
+        let refused = error_result(&crate::calls::stale_claim(run_id));
+        assert_eq!(
+            answer.structured_content, refused.structured_content,
+            "the stale claimer's answer"
+        );
+        assert_eq!(ends().await, 0, "the stale claimer journaled an end");
+        assert_eq!(denials().await, 0, "the stale claimer counted a denial");
+        let kept = suspensions
+            .peek(run_id)
+            .await
+            .expect("peek")
+            .expect("the row");
+        assert!(
+            kept.answer.is_none(),
+            "the stale claimer kept an answer on the row"
+        );
+
+        let answer = end_claimed_missing(
+            &calls,
+            &suspensions,
+            &row,
+            Some(newer),
+            &waits,
+            &missing,
+            false,
+            false,
+        )
+        .await
+        .expect("the newer claimer ends the run");
+        assert_eq!(
+            answer
+                .structured_content
+                .as_ref()
+                .and_then(|content| content["details"]["cause"].as_str()),
+            Some(REQUEST_MISSING),
+            "{answer:?}"
+        );
+        assert_eq!(ends().await, 1, "the run's ends");
+        assert_eq!(denials().await, 1, "B's denial, counted once");
+    }
+
     /// The `callgate-worker` the nextest setup script `worker` built.
     fn worker_path() -> PathBuf {
         if let Some(path) = std::env::var_os("CALLGATE_WORKER") {
