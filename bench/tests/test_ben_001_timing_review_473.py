@@ -239,3 +239,42 @@ def test_ben_001_timing_an_ask_still_open_when_the_attempt_ends_gives_null() -> 
     documents = [_document([_call(1, 1300, 300)]), document]
     for condition in ("C2", "C3"):
         assert callgate_time(5000, condition, documents) == (None, None), condition
+
+
+# ---- a figure only when every run of the attempt has ended (8038842137) -------------------
+
+
+def test_ben_001_timing_a_script_whose_plan_is_not_answered_gives_null() -> None:
+    # A real run shown while its plan waited (fixtures/runs-show/
+    # plan-pending.json): no call at all, and the run had not ended.
+    from callgate_bench.runner import callgate_time
+
+    document = _real("plan-pending")
+    assert document["run"]["state"] == "awaiting_plan_approval", document["run"]
+    assert document["calls"] == [], document
+    documents = [_document([_call(1, 1300, 300)]), document]
+    for condition in ("C2", "C3"):
+        assert callgate_time(5000, condition, documents) == (None, None), condition
+
+
+@pytest.mark.parametrize(
+    "state", ["running", "suspended", "analyzing", "awaiting_call_approval", None]
+)
+def test_ben_001_timing_a_run_that_has_not_ended_gives_null(state: str | None) -> None:
+    from callgate_bench.runner import callgate_time
+
+    unended = _document([_call(2, 1700, 300)])
+    unended["run"]["state"] = state
+    documents = [_document([_call(1, 1300, 300)]), unended]
+    assert callgate_time(5000, "C3", documents) == (None, None), state
+
+
+@pytest.mark.parametrize("state", ["done", "failed", "denied", "rejected"])
+def test_ben_001_timing_runs_with_their_end_recorded_give_the_figure(state: str) -> None:
+    # The control: every end `runs show` records (RunEnd).
+    from callgate_bench.runner import callgate_time
+
+    ended = _document([_call(2, 1700, 300)])
+    ended["run"]["state"] = state
+    documents = [_document([_call(1, 1300, 300)]), ended]
+    assert callgate_time(700, "C2", documents) == (100, None), state

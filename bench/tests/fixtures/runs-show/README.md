@@ -14,6 +14,12 @@ Copied from runs of `crates/callgate-cli/tests/it/approval_flows.rs` on
   (state `awaiting_call_approval`): the last decision is the `ask`, with no
   code, no result and no approval record yet.
 
+- `plan-pending.json`: a script whose plan was not answered yet
+  (`app_001_a_script_waits_for_its_plans_approval_before_any_call`, before
+  the approve): `run.state` `awaiting_plan_approval`, no call. A run
+  stored at its plan (`durable_resume.rs`, a 0 s short wait) showed the
+  same state, so one file stands for both.
+
 None of the calls was sent: each has `result: null`, and its last decision
 is `deny` (denied, expired) or the `ask` itself (unavailable, with its
 code; pending, with none). The bench's
