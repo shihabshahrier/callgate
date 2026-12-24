@@ -43,6 +43,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use callgate_exec::{ProgramDir, Sandbox};
+use callgate_journal::TypeCheckPause;
 use callgate_proto::MAX_MESSAGE_BYTES;
 use callgate_proto::errors::{ErrorCode, MAX_DETAILS_BYTES, MAX_TEXT_BYTES, ModelError, TRUNCATED};
 use callgate_proto::typecheck::{
@@ -110,6 +111,10 @@ pub(crate) enum Checked {
     Refused { findings: Vec<Finding>, total: u32 },
     /// The script was not checked, and runs unchecked.
     Unchecked(Cause),
+    /// Checks are paused (`unavailable`): the script runs unchecked, and
+    /// its record carries the pause as it was when it was refused (A-7 of
+    /// the delta read of #251, the architect's ruling 8043458653).
+    Paused(TypeCheckPause),
 }
 
 /// Why a script was not checked, as the journal's `type_check` record

@@ -4096,6 +4096,17 @@ impl Calls {
         self.journal.type_check_skipped(run_id, cause).await;
     }
 
+    /// Records that run `run_id`'s script runs without its type check
+    /// because checks are paused, with the pause as it was (A-7 of the
+    /// delta read of #251).
+    pub(crate) async fn type_check_paused(
+        &self,
+        run_id: &str,
+        pause: callgate_journal::TypeCheckPause,
+    ) {
+        self.journal.type_check_paused(run_id, pause).await;
+    }
+
     /// Ends a script's run: its answer, what the script printed as the
     /// client was shown it (`None` when the worker failed), how the
     /// script failed in its worker, with the limit that stopped it

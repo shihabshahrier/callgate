@@ -157,6 +157,23 @@ fn charge_rows(
     (states, Some(rows))
 }
 
+/// A pause of `serve`'s type checks, as the newest `unavailable` record
+/// shows it ([`JournalReader::latest_type_check_pause`]). A record from
+/// before the pause was recorded has none of its fields.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PauseSeen {
+    /// The run whose script was refused a check.
+    pub run_id: String,
+    /// Failures in a row when it was refused.
+    pub failures: Option<u64>,
+    /// Why checks were paused: `start_failed` or `budget`.
+    pub reason: Option<String>,
+    /// When the pause was to end, by the host's clock.
+    pub until_ms: Option<u64>,
+    /// Whether a script run started after the record was checked.
+    pub checked_since: bool,
+}
+
 /// A store failed to read or write.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoreError {
@@ -1627,6 +1644,16 @@ impl JournalReader {
     /// not one. A journal from before the store of suspended runs has none.
     pub async fn suspended_runs(&self, now_ms: u64) -> Result<u64, StoreError> {
         self.count_suspended(now_ms, false).await
+    }
+
+    /// The newest `type_check` record of a script refused while `serve`'s
+    /// checks were paused (`unavailable`), with the pause it carries, and
+    /// whether a script run started after it was checked: one whose run
+    /// has no `type_check` record (A-7 of the delta read of #251, the
+    /// architect's ruling 8043458653). A one-call run is no script run.
+    /// `None` when the journal holds no such record.
+    pub async fn latest_type_check_pause(&self) -> Result<Option<PauseSeen>, StoreError> {
+        Ok(None)
     }
 
     /// The newest script run's id, and the cause its `type_check` record

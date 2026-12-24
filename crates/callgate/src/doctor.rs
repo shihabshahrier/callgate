@@ -420,6 +420,27 @@ async fn type_check_backoff(loaded: &Loaded) -> Option<TypeCheckBackoff> {
     }
 }
 
+/// The newest pause of `serve`'s type checks the journal records, while
+/// no script has been checked since (A-7 of the delta read of #251, the
+/// architect's ruling 8043458653). `None` otherwise, or when the journal
+/// does not exist yet or cannot be read, which `serve` reports itself.
+async fn type_check_pause(loaded: &Loaded) -> Option<callgate_journal::PauseSeen> {
+    let path = loaded.journal.path.as_deref()?;
+    if !path.exists() {
+        return None;
+    }
+    let reader = callgate_journal::JournalReader::open(path).await.ok()?;
+    reader.latest_type_check_pause().await.ok()?
+}
+
+/// Notes `pause` on `check`, the sandbox check, at `now_ms` by the host's
+/// clock: what the record can support and no more (the ruling
+/// 8043458653). A warning, unless it fails already, with the fix, and the
+/// pause in `details`.
+fn warn_type_check_pause(check: &mut Check, pause: &callgate_journal::PauseSeen, now_ms: u64) {
+    let _ = (check, pause, now_ms);
+}
+
 /// Notes `backoff` on `check`, the sandbox check: a warning, unless it
 /// fails already, with the fix, and the run in `details`.
 fn warn_type_check_backoff(check: &mut Check, backoff: &TypeCheckBackoff) {

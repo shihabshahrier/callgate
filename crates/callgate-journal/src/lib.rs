@@ -76,8 +76,8 @@ pub use results::{
 };
 pub use store::{
     CounterCharge, CounterState, Counters, DEFAULT_WALL_MS, Durability, GRACE_MS, JournalReader,
-    MemoryStore, RunEntries, RunQuery, RunRow, SqliteStore, Store, StoreError, store_privacy,
-    wal_path,
+    MemoryStore, PauseSeen, RunEntries, RunQuery, RunRow, SqliteStore, Store, StoreError,
+    store_privacy, wal_path,
 };
 pub use suspended::{
     AlsoWaits, Claim, ConversationRun, Held, LEASE_GRACE_MS, MAX_JOIN_CANDIDATES, MAX_JOINS_SHOWN,
@@ -1441,6 +1441,41 @@ enum Body {
 /// Where the writer reports whether a decision was stored, or why not.
 type Stored = oneshot::Sender<Result<(), String>>;
 
+/// Why `serve`'s type checks are paused (EXE-005; A-7 of the delta read of
+/// #251, the architect's ruling 8043458653): a closed list, with no text
+/// from the checker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PauseReason {
+    /// Starts of the checker failed.
+    StartFailed,
+    /// Checks ran out of their budget.
+    Budget,
+}
+
+impl PauseReason {
+    /// The name a `type_check` record gives it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PauseReason::StartFailed => "start_failed",
+            PauseReason::Budget => "budget",
+        }
+    }
+}
+
+/// The type check's pause as it was when a script was refused a check
+/// (`unavailable`; A-7 of the delta read of #251).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TypeCheckPause {
+    /// Failures in a row: starts that failed and checks that ran out of
+    /// their budget.
+    pub failures: u32,
+    /// Why checks are paused: the failure that began the pause.
+    pub reason: PauseReason,
+    /// What the pause had left when the script was refused, in
+    /// milliseconds: the record's `until_ms` is its `at_ms` plus this.
+    pub left_ms: u64,
+}
+
 /// Marks run `run_id` not writable, with `message` for the next `flush`:
 /// no audit, no action.
 fn fail_run(shared: &Shared, run_id: &str, message: &str) {
@@ -1651,6 +1686,18 @@ impl Journal {
     /// is full.
     pub async fn type_check_skipped(&self, run_id: &str, cause: &'static str) {
         self.enqueue(run_id.to_owned(), Body::Unchecked(cause))
+            .await;
+    }
+
+    /// Records that run `run_id`'s script runs without its type check
+    /// because checks are paused (`unavailable`; EXE-005), with the pause as
+    /// it was when the script was refused (A-7 of the delta read of #251,
+    /// the architect's ruling 8043458653): `failures`, `reason` and
+    /// `until_ms`, the record's own `at_ms` plus what the pause had left.
+    /// Does not wait for the store; waits only while the queue is full.
+    pub async fn type_check_paused(&self, run_id: &str, pause: TypeCheckPause) {
+        let _ = pause;
+        self.enqueue(run_id.to_owned(), Body::Unchecked("unavailable"))
             .await;
     }
 

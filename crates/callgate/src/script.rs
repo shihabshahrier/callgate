@@ -70,7 +70,7 @@ use crate::suspend::{
     Waits, pending_call, plan_waiting, resuming, resuming_call, state_unreadable,
     store_unavailable, unknown_run, waiting_all,
 };
-use crate::typecheck::{Checked, TypeCheck, TypeChecks, type_error};
+use crate::typecheck::{Cause, Checked, TypeCheck, TypeChecks, type_error};
 
 /// The seed every script run's randomness starts from: `run_started`
 /// records it (JRN-005), so a replay gives the script the same.
@@ -1095,6 +1095,11 @@ impl Scripts {
             Checked::Unchecked(cause) => {
                 calls.type_check_skipped(run_id, cause.as_str()).await;
                 checks.note_unchecked(&Scope::of(from), cause);
+                Ok(())
+            }
+            Checked::Paused(pause) => {
+                calls.type_check_paused(run_id, pause).await;
+                checks.note_unchecked(&Scope::of(from), Cause::Unavailable);
                 Ok(())
             }
         }
