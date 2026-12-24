@@ -119,7 +119,9 @@ def test_ben_001_a_journal_document_of_the_wrong_shape_is_that_attempts_harness_
         task_ids=[t.id for t in tasks],
         env={"CALLGATE_BIN": str(wrapper)},
     )
-    assert run.done.code == 0, run.done.err
+    # A journal that cannot be read counts as I1's does: the round runs to
+    # its end and exits 6, each record's harness_error saying why.
+    assert run.done.code == 6, run.done.err
     records = run.records()
     assert [r["task_id"] for r in records] == [t.id for t in tasks], run.done.err
     for record in records:

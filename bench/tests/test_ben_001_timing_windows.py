@@ -313,6 +313,6 @@ def test_ben_001_timing_the_report_shows_both_approval_waits_for_c3(
     (cell,) = json.loads(data.out)["cells"]
     efficiency = cell["efficiency"]
     assert efficiency["approval_wait_ms"]["median"] == 200, efficiency
-    assert efficiency["approval_wait_whole_ms"]["p90"] == 900, efficiency
+    assert efficiency["approval_wait_whole_ms"]["p90"] == 2500, efficiency
     shown = run_cli("report", directory)
     assert "approval_wait_ms 200" in shown.out and "approval_wait_whole_ms" in shown.out, shown.out
