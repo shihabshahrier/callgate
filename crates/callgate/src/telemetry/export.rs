@@ -362,6 +362,17 @@ impl Telemetry {
         OpenCall { open }
     }
 
+    /// The runs whose span is open, for the test hook `held.json`
+    /// (test-hooks builds only; C of the architect's review of #396 at
+    /// `d3c445c1`).
+    #[cfg(feature = "test-hooks")]
+    pub(crate) fn open_runs(&self) -> Vec<String> {
+        self.exporter
+            .as_ref()
+            .map(|exporter| lock(&exporter.runs).keys().cloned().collect())
+            .unwrap_or_default()
+    }
+
     /// Ends run `run_id`'s span, and queues it. `code` is the model-facing
     /// code of the run's answer, when it failed: the spans of calls cut off
     /// when it ended end now with that code.

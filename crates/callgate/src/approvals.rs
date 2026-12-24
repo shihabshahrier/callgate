@@ -288,12 +288,34 @@ pub(crate) struct Pending {
     pub(crate) row: ApprovalRow,
 }
 
+/// What a stored run's request tells the person to give the assistant
+/// once they answer, so a client that lost the run's `approval_pending`
+/// reaches it again (#341, criterion 9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ResumeLine {
+    /// No line: the run is not stored while it waits.
+    None,
+    /// `resume_run <run_id>`: the surface offers `resume_run` (code mode,
+    /// hybrid).
+    ResumeRun,
+    /// The same call again: passthrough offers no `resume_run`, and the
+    /// identical call resumes its one-call run there (C of the
+    /// architect's review of #396).
+    SameCall,
+}
+
 /// `text`, a rendered request, with a line before its last that tells the
-/// person what to give the assistant once they answer: `resume_run
-/// <run_id>` (#341, criterion 9). The run id is callgate's own, in the form
-/// `is_run_id` checks, so it needs no escaping.
-fn with_resume_line(text: String, run_id: &str) -> String {
-    let line = format!("  then tell the assistant: resume_run {run_id}\n");
+/// person what to give the assistant once they answer ([`ResumeLine`]).
+/// The run id is callgate's own, in the form `is_run_id` checks, so it
+/// needs no escaping.
+fn with_resume_line(text: String, run_id: &str, resume: ResumeLine) -> String {
+    let line = match resume {
+        ResumeLine::None => return text,
+        ResumeLine::ResumeRun => format!("  then tell the assistant: resume_run {run_id}\n"),
+        ResumeLine::SameCall => {
+            "  then tell the assistant to make the same call again\n".to_owned()
+        }
+    };
     let body = text.strip_suffix('\n').unwrap_or(&text);
     match body.rfind('\n') {
         Some(at) => format!("{}{line}{}\n", &text[..=at], &body[at + 1..]),
@@ -315,6 +337,10 @@ pub(crate) struct Called<'c> {
     pub(crate) tool: &'c str,
     /// The call's real arguments, bound again as the request bound them.
     pub(crate) arguments: &'c Value,
+    /// The id of the decision the call's approval answers, when it is
+    /// known: kept with the item's spend, so that decision alone can give
+    /// the spend back (answer (i) on item 2 of #396).
+    pub(crate) decision: Option<&'c str>,
 }
 
 /// Why a request was not made.
@@ -740,22 +766,23 @@ impl Approvals {
         items: Vec<Asked>,
         now_ms: u64,
     ) -> Result<Pending, RequestError> {
-        self.prepare_with(run_id, kind, items, None, now_ms, false)
+        self.prepare_with(run_id, kind, items, None, now_ms, ResumeLine::None)
     }
 
     /// [`prepare`](Self::prepare), for a run that is stored while it waits
-    /// when `resumable`: its text then also says what to give the assistant,
-    /// `resume_run <run_id>`, so a person can lead a client that lost the
-    /// answer back to the run (#341, criterion 9).
+    /// unless `resume` is [`ResumeLine::None`]: its text then also says what
+    /// to give the assistant, `resume_run <run_id>` or the same call, so a
+    /// person can lead a client that lost the answer back to the run (#341,
+    /// criterion 9; C of the architect's review of #396).
     pub(crate) fn prepare_for(
         &self,
         run_id: &str,
         kind: Kind,
         items: Vec<Asked>,
         now_ms: u64,
-        resumable: bool,
+        resume: ResumeLine,
     ) -> Result<Pending, RequestError> {
-        self.prepare_with(run_id, kind, items, None, now_ms, resumable)
+        self.prepare_with(run_id, kind, items, None, now_ms, resume)
     }
 
     /// Makes and stores the one request for the plan of run `run_id`'s
@@ -826,7 +853,14 @@ impl Approvals {
             summary,
             script: script.to_owned(),
         };
-        self.prepare_with(run_id, Kind::Plan, asked, Some(plan), now_ms, resumable)
+        // A plan is a script's, and only code mode and hybrid run scripts:
+        // both offer `resume_run`.
+        let resume = if resumable {
+            ResumeLine::ResumeRun
+        } else {
+            ResumeLine::None
+        };
+        self.prepare_with(run_id, Kind::Plan, asked, Some(plan), now_ms, resume)
     }
 
     /// What request `run_id`'s text and row are written from (APP-003,
@@ -1005,7 +1039,7 @@ impl Approvals {
         items: Vec<Asked>,
         plan: Option<PlanParts>,
         now_ms: u64,
-        resumable: bool,
+        resume: ResumeLine,
     ) -> Result<Pending, RequestError> {
         let Parts {
             approval_id,
@@ -1027,7 +1061,7 @@ impl Approvals {
             &args,
             kind,
             now_ms,
-            resumable,
+            resume,
         );
         if body::request_body(&row).to_string().len() > callback::MAX_REQUEST_BYTES {
             // The most items, in order, whose offers the body holds. Each
@@ -1068,7 +1102,7 @@ impl Approvals {
                 &args,
                 kind,
                 now_ms,
-                resumable,
+                resume,
             );
             let base = body::request_body(&none).to_string().len();
             let mut keep = 0;
@@ -1090,7 +1124,7 @@ impl Approvals {
                     &args,
                     kind,
                     now_ms,
-                    resumable,
+                    resume,
                 );
                 if keep == 0
                     || body::request_body(&row).to_string().len() <= callback::MAX_REQUEST_BYTES
@@ -1130,7 +1164,7 @@ impl Approvals {
         args: &[BoundArgs],
         kind: Kind,
         now_ms: u64,
-        resumable: bool,
+        resume: ResumeLine,
     ) -> (String, ApprovalRow) {
         let offers: Vec<Option<callgate_gate::approvals::Offer>> = items
             .iter()
@@ -1161,9 +1195,7 @@ impl Approvals {
         // A run stored while it waits says what to give the assistant (#341,
         // criterion 9), on the line before its choices, before any notice
         // is appended: it is part of the text the seals cover.
-        if resumable {
-            text = with_resume_line(text, &request.run_id);
-        }
+        text = with_resume_line(text, &request.run_id, resume);
         // Said once when the size rule left offers out (the architect's
         // addition on #289, 15:30), so an approver who sees offers stop
         // knows it was the request's size, not the sites.
@@ -1716,7 +1748,10 @@ impl Approvals {
         };
         // The store spends the item by compare-and-set; then the gate makes
         // the proof, only if it did.
-        let spent = self.store.spend_approval(approval_id, item).await?;
+        let spent = self
+            .store
+            .spend_approval(approval_id, item, call.decision)
+            .await?;
         match approve(&self.keys, token, &bound, called, now_ms, &mut Spent(spent)) {
             Ok(approval) => Ok(approval),
             Err(Invalid::Expired) => {
@@ -1733,6 +1768,23 @@ impl Approvals {
                 Err(PermitError::Invalid(invalid))
             }
         }
+    }
+
+    /// Gives back the spend of item `item` of request `approval_id` that
+    /// decision `decision_id` made, by compare-and-set on that decision
+    /// ([`ApprovalStore::unspend_approval`]): only the claimer whose own
+    /// call it was, when its send was refused with `stopping` before any
+    /// byte was written (answer (i) on item 2 of #396). `true` when the
+    /// item is unused again.
+    pub(crate) async fn give_back_spend(
+        &self,
+        approval_id: &str,
+        item: u32,
+        decision_id: &str,
+    ) -> Result<bool, StoreError> {
+        self.store
+            .unspend_approval(approval_id, item, decision_id)
+            .await
     }
 
     /// Expires request `approval_id` if it is still pending at its expiry,
@@ -2068,11 +2120,33 @@ mod tests {
     #[test]
     fn app_006_a_stored_runs_request_says_what_to_give_the_assistant() {
         let text = "Approval needed · run run_1\n  1  svc.refund  order=o-1\n  [approve] [deny]\n";
-        let shown = with_resume_line(text.to_owned(), "run_01JDA8Z0J5V3Q2F6K9M4N7P1R8");
+        let shown = with_resume_line(
+            text.to_owned(),
+            "run_01JDA8Z0J5V3Q2F6K9M4N7P1R8",
+            ResumeLine::ResumeRun,
+        );
         assert_eq!(
             shown,
             "Approval needed · run run_1\n  1  svc.refund  order=o-1\n  then tell the assistant: \
              resume_run run_01JDA8Z0J5V3Q2F6K9M4N7P1R8\n  [approve] [deny]\n"
+        );
+    }
+
+    /// C of the architect's review of #396: passthrough offers no
+    /// `resume_run`, so a one-call run's request there says to make the
+    /// same call again, and names no run; a run not stored gets no line.
+    #[test]
+    fn app_002_c_a_passthrough_runs_request_says_to_make_the_same_call() {
+        let text = "Approval needed · run run_1\n  1  svc.refund  order=o-1\n  [approve] [deny]\n";
+        let run = "run_01JDA8Z0J5V3Q2F6K9M4N7P1R8";
+        assert_eq!(
+            with_resume_line(text.to_owned(), run, ResumeLine::SameCall),
+            "Approval needed · run run_1\n  1  svc.refund  order=o-1\n  then tell the assistant to \
+             make the same call again\n  [approve] [deny]\n"
+        );
+        assert_eq!(
+            with_resume_line(text.to_owned(), run, ResumeLine::None),
+            text
         );
     }
 
@@ -2121,8 +2195,21 @@ mod tests {
         async fn decide_approval(&self, row: &ApprovalRow, now: u64) -> Result<bool, StoreError> {
             self.inner.decide_approval(row, now).await
         }
-        async fn spend_approval(&self, id: &str, item: u32) -> Result<bool, StoreError> {
-            self.inner.spend_approval(id, item).await
+        async fn spend_approval(
+            &self,
+            id: &str,
+            item: u32,
+            spender: Option<&str>,
+        ) -> Result<bool, StoreError> {
+            self.inner.spend_approval(id, item, spender).await
+        }
+        async fn unspend_approval(
+            &self,
+            id: &str,
+            item: u32,
+            spender: &str,
+        ) -> Result<bool, StoreError> {
+            self.inner.unspend_approval(id, item, spender).await
         }
         async fn approval_spent(&self, id: &str, item: u32) -> Result<bool, StoreError> {
             self.inner.approval_spent(id, item).await
@@ -2266,6 +2353,7 @@ mod tests {
             run_id: "run_1",
             tool: "github.create_pull_request",
             arguments,
+            decision: None,
         }
     }
 
@@ -2669,7 +2757,7 @@ mod tests {
                 );
             }
             assert_eq!(
-                fixture.store.spend_approval(&id, 1).await,
+                fixture.store.spend_approval(&id, 1, None).await,
                 Ok(true),
                 "{name}: the item was never spent"
             );
@@ -3027,7 +3115,7 @@ mod tests {
                 "{name}"
             );
             assert_eq!(
-                fixture.store.spend_approval(&id, 1).await,
+                fixture.store.spend_approval(&id, 1, None).await,
                 Ok(true),
                 "{name}: nothing was spent"
             );
@@ -3317,6 +3405,7 @@ mod tests {
             run_id: "run_1",
             tool: "shop.refund",
             arguments,
+            decision: None,
         }
     }
 
@@ -3829,7 +3918,7 @@ mod tests {
             &parts.args,
             parts.kind,
             parts.now_ms,
-            false,
+            ResumeLine::None,
         );
         (text, body::request_body(&row).to_string().len())
     }

@@ -32,10 +32,11 @@
 //!   removes both files, and the next hit holds again. The others hold
 //!   once; after their release, later hits go on at once.
 //! - **The WAL, read from its file.** No test runs a checkpoint of its
-//!   own. A restart is seen as the checkpoint sequence in the `-wal`
+//!   own on `serve`'s store. A restart is seen as the checkpoint sequence in the `-wal`
 //!   header (bytes 12 to 15) moving on. The WAL in use is its frames whose
 //!   salts are the header's. A record "in `journal.db`" is in a copy of
-//!   `journal.db` alone, without its `-wal`.
+//!   `journal.db` alone, without its `-wal`, read while no checkpoint
+//!   wrote the file: SQLite's own counters in the `-shm` tell (#456).
 //! - **Filling the WAL.** Scripts call `svc.blob`, which answers 4 MiB of
 //!   text; with `record_results = true` each answer is one sealed row of
 //!   about 4 MiB in `results`, so a few scripts take the WAL past B.
@@ -475,12 +476,15 @@ async fn decisions(journal: &Path, tool: &str) -> i64 {
 
 /// The decisions about `svc.<tool>` in `journal.db` alone: a copy of the
 /// file without its `-wal`, so only what a checkpoint has copied. A copy
-/// with no journal yet holds none.
+/// with no journal yet holds none. The copy is read while no checkpoint
+/// wrote the file ([`sound_copy`]), so a copy SQLite does not find intact
+/// is the journal's fault, not the copy's, and fails the test.
 async fn decisions_in_journal_db(setup: &Setup, tool: &str) -> i64 {
     let copy = tempfile::tempdir().expect("dir");
     let file = copy.path().join("copy.db");
-    std::fs::write(&file, settled_copy(&setup.journal()).await).expect("write the copy");
+    std::fs::write(&file, sound_copy(&setup.journal()).await).expect("write the copy");
     let pool = reader(&file).await;
+    let intact = integrity(&pool).await;
     let count = sqlx::query_scalar(
         "SELECT count(*) FROM journal_entries
          WHERE kind = 'decision' AND json_extract(data, '$.tool') = ?",
@@ -489,6 +493,10 @@ async fn decisions_in_journal_db(setup: &Setup, tool: &str) -> i64 {
     .fetch_one(&pool)
     .await;
     pool.close().await;
+    assert!(
+        matches!(&intact, Ok(found) if found == &["ok"]),
+        "the copy of journal.db, read while no checkpoint wrote it, is not intact: {intact:?}"
+    );
     match count {
         Ok(count) => count,
         Err(error) if error.to_string().contains("no such table") => 0,
@@ -496,26 +504,200 @@ async fn decisions_in_journal_db(setup: &Setup, tool: &str) -> i64 {
     }
 }
 
-/// `journal`'s bytes, read while no checkpoint was writing them: a copy
-/// taken while `serve` checkpoints can hold pages from before and after
-/// the checkpoint's writes, and SQLite then finds it malformed (builder
-/// 1 on #396, 2026-12-23). So the file is read until two reads in a row
-/// are the same, within `WITHIN`.
-async fn settled_copy(journal: &Path) -> Vec<u8> {
-    let read = || std::fs::read(journal).unwrap_or_else(|e| panic!("read journal.db: {e}"));
+/// What `PRAGMA integrity_check` finds in the store `pool` reads: `["ok"]`
+/// when it is intact.
+async fn integrity(pool: &sqlx::SqlitePool) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar("PRAGMA integrity_check")
+        .fetch_all(pool)
+        .await
+}
+
+/// `PRAGMA integrity_check` on the store itself, through a reader: on
+/// `journal.db` and, while `serve` runs, its WAL (#456).
+async fn journal_is_intact(journal: &Path, when: &str) {
+    let pool = reader(journal).await;
+    let found = integrity(&pool).await;
+    pool.close().await;
+    assert!(
+        matches!(&found, Ok(rows) if rows == &["ok"]),
+        "{when}: the journal is not intact: {found:?}"
+    );
+}
+
+/// `journal`'s bytes, read while no checkpoint wrote them. A copy of a
+/// file a checkpoint is writing holds pages from before and after it, and
+/// SQLite finds it malformed (builder 1 on #396, 2026-12-23).
+///
+/// Reading until two reads 5 ms apart were the same, as this did before
+/// #456, did not rule that out: a checkpoint writes `journal.db` one page
+/// at a time, and under load its thread can stop between two writes for
+/// longer than 5 ms, so both reads fall in that gap and match.
+///
+/// SQLite's own counters tell instead ([`WalIndex`]). A checkpoint sets
+/// `nBackfillAttempted` past `nBackfill` before its first write to
+/// `journal.db`, and moves `nBackfill` up to it after its last write, its
+/// truncation and its sync (`walCheckpoint`, SQLite 3.51). So bytes read
+/// between two reads of the wal-index that are the same, with the two
+/// counters equal, were read while no checkpoint wrote: none was writing
+/// at the first read, and one that began after it moved
+/// `nBackfillAttempted` by the second. A WAL restart sets both counters to
+/// 0 and changes the salt, so a restart and a checkpoint that brought the
+/// counters back to the same values are told apart too.
+///
+/// The backup API and `VACUUM INTO` read through the WAL, so they would
+/// count records only the `-wal` holds. The read lock that keeps
+/// checkpoints off `journal.db` (read mark 0) is taken by a reader only
+/// once the WAL is wholly copied. Neither gives `journal.db` alone.
+///
+/// The files are read through [`kept_open`], which never closes them.
+async fn sound_copy(journal: &Path) -> Vec<u8> {
     let deadline = Instant::now() + WITHIN;
-    let mut last = read();
     loop {
-        tokio::time::sleep(Duration::from_millis(5)).await;
-        let now = read();
-        if now == last {
-            return now;
+        let before = WalIndex::read(journal);
+        let file = kept_open(journal).expect("journal.db is there");
+        let bytes = read_all(file).unwrap_or_else(|e| panic!("read journal.db: {e}"));
+        let after = WalIndex::read(journal);
+        if before == after && !before.checkpointing() {
+            return bytes;
         }
         assert!(
             Instant::now() < deadline,
-            "journal.db changed between every two reads for {WITHIN:?}"
+            "a checkpoint was writing journal.db at every copy for {WITHIN:?}: \
+             {before:?}, then {after:?}"
         );
-        last = now;
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// A file of the store, opened once and kept open for the rest of the test
+/// (one test per process, under nextest); `None` when it is not there.
+///
+/// A process that closes a file descriptor loses every POSIX lock it holds
+/// on that file, through any descriptor, SQLite's own included. A test's
+/// reader holding frames in the WAL holds a read lock in the `-shm`, and
+/// [`take_checkpoint_lock`] holds one there too: a copy that opened and
+/// closed the `-shm` or `journal.db` would let them go. So a file is found
+/// by its device and inode through `stat`, which opens nothing, and a
+/// descriptor opened for it is never closed.
+fn kept_open(path: &Path) -> Option<&'static std::fs::File> {
+    use std::collections::HashMap;
+    use std::collections::hash_map::Entry;
+    use std::os::unix::fs::MetadataExt as _;
+    use std::sync::{Mutex, OnceLock};
+    static KEPT: OnceLock<Mutex<HashMap<(u64, u64), &'static std::fs::File>>> = OnceLock::new();
+    let absent = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
+    let meta = match std::fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if absent(&e) => return None,
+        Err(e) => panic!("stat {}: {e}", path.display()),
+    };
+    let mut kept = KEPT
+        .get_or_init(Mutex::default)
+        .lock()
+        .expect("the kept files");
+    if let Some(file) = kept.get(&(meta.dev(), meta.ino())) {
+        return Some(file);
+    }
+    let file: &'static std::fs::File = match std::fs::File::open(path) {
+        Ok(file) => Box::leak(Box::new(file)),
+        Err(e) if absent(&e) => return None,
+        Err(e) => panic!("open {}: {e}", path.display()),
+    };
+    // The path may name a newer file than the `stat` saw; a second
+    // descriptor of a file already kept is kept too (leaked), not closed.
+    let meta = file.metadata().expect("a kept file's metadata");
+    Some(match kept.entry((meta.dev(), meta.ino())) {
+        Entry::Occupied(slot) => slot.get(),
+        Entry::Vacant(slot) => slot.insert(file),
+    })
+}
+
+/// All of `file`, read from its start to its end as it is now.
+fn read_all(file: &std::fs::File) -> std::io::Result<Vec<u8>> {
+    use std::os::unix::fs::FileExt as _;
+    let mut bytes = Vec::new();
+    let mut chunk = vec![0u8; 1 << 16];
+    loop {
+        let offset = u64::try_from(bytes.len()).expect("an offset");
+        match file.read_at(&mut chunk, offset)? {
+            0 => return Ok(bytes),
+            n => bytes.extend_from_slice(&chunk[..n]),
+        }
+    }
+}
+
+/// What a copy of `journal.db` alone needs from the wal-index
+/// (`journal.db-shm`; SQLite's walformat.html, "The WAL-Index Header"),
+/// read from the file as another process sees it, taking no lock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WalIndex {
+    /// No `-shm`: no connection has the store open in WAL mode, so nothing
+    /// checkpoints. (No test opens a store while it copies one.)
+    Absent,
+    /// A `-shm` shorter than its header: being set up, nothing copied yet.
+    Short {
+        /// The file's device and inode.
+        file: (u64, u64),
+        len: u64,
+    },
+    /// The header.
+    Header {
+        /// The file's device and inode: a new `-shm` is a new opening.
+        file: (u64, u64),
+        /// `aSalt` of the header's first copy (bytes 32 to 39), which
+        /// changes at each WAL restart.
+        salt: [u8; 8],
+        /// `nBackfill` (bytes 96 to 99): the frames checkpoints have
+        /// copied into `journal.db`.
+        backfill: u32,
+        /// `nBackfillAttempted` (bytes 128 to 131): the frames a checkpoint
+        /// has begun to copy.
+        attempted: u32,
+    },
+}
+
+impl WalIndex {
+    /// The bytes of the header at the start of the `-shm`.
+    const HEADER: usize = 136;
+
+    fn read(journal: &Path) -> Self {
+        use std::os::unix::fs::{FileExt as _, MetadataExt as _};
+        let Some(shm) = kept_open(&journal.with_extension("db-shm")) else {
+            return Self::Absent;
+        };
+        let meta = shm.metadata().expect("journal.db-shm's metadata");
+        let file = (meta.dev(), meta.ino());
+        let mut header = [0u8; Self::HEADER];
+        if let Err(e) = shm.read_exact_at(&mut header, 0) {
+            assert_eq!(
+                e.kind(),
+                std::io::ErrorKind::UnexpectedEof,
+                "read journal.db-shm: {e}"
+            );
+            return Self::Short {
+                file,
+                len: meta.len(),
+            };
+        }
+        // The counters are in the host's byte order, as SQLite keeps them.
+        let word = |at: usize| {
+            u32::from_ne_bytes([header[at], header[at + 1], header[at + 2], header[at + 3]])
+        };
+        let mut salt = [0u8; 8];
+        salt.copy_from_slice(&header[32..40]);
+        Self::Header {
+            file,
+            salt,
+            backfill: word(96),
+            attempted: word(128),
+        }
+    }
+
+    /// Whether a checkpoint may be writing `journal.db`: one began to copy
+    /// frames it has not said it copied. (After a recovery the counters
+    /// stay apart until the next checkpoint, which copies.)
+    fn checkpointing(&self) -> bool {
+        matches!(self, Self::Header { backfill, attempted, .. } if attempted != backfill)
     }
 }
 
@@ -1296,6 +1478,8 @@ async fn jrn_001_two_serves_on_one_store_keep_answering_and_the_wal_under_b() {
 /// moved by the quiet time, the WAL is checkpointed and the record is in
 /// `journal.db`. The test steps the clock (the `quiet` hold's release)
 /// instead of sleeping, and nothing else checkpoints before that step.
+/// The store itself is intact at the end, read through the WAL while
+/// `serve` runs and alone once it has stopped (#456).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn jrn_001_a_commit_then_quiet_is_checkpointed_when_the_clock_moves() {
     let setup = Setup::new();
@@ -1317,7 +1501,122 @@ async fn jrn_001_a_commit_then_quiet_is_checkpointed_when_the_clock_moves() {
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    journal_is_intact(&setup.journal(), "with serve running").await;
     serve.stop().await;
+    journal_is_intact(&setup.journal(), "once serve stopped").await;
+}
+
+/// #456: [`sound_copy`] takes no bytes of `journal.db` while a checkpoint
+/// may be writing it. A `-shm` whose header says a checkpoint began to
+/// copy frames it has not said it copied (`nBackfillAttempted` 7,
+/// `nBackfill` 0) stands for one paused between two page writes, as a
+/// thread is under load: the copy waits, and once the header says the
+/// checkpoint is done it is the file as the checkpoint left it.
+#[tokio::test]
+async fn jrn_001_the_copy_of_journal_db_waits_out_a_checkpoint_writing_it() {
+    let dir = tempfile::tempdir().expect("dir");
+    let journal = dir.path().join("journal.db");
+    let shm = journal.with_extension("db-shm");
+    let header = |backfill: u32, attempted: u32| {
+        let mut header = vec![0u8; WalIndex::HEADER];
+        header[32..40].copy_from_slice(b"saltsalt");
+        header[96..100].copy_from_slice(&backfill.to_ne_bytes());
+        header[128..132].copy_from_slice(&attempted.to_ne_bytes());
+        header
+    };
+    std::fs::write(&journal, b"pages from before and after").expect("journal.db");
+    std::fs::write(&shm, header(0, 7)).expect("the -shm");
+    assert!(WalIndex::read(&journal).checkpointing());
+
+    let done = Duration::from_millis(300);
+    let checkpoint = {
+        let (journal, shm) = (journal.clone(), shm.clone());
+        tokio::spawn(async move {
+            tokio::time::sleep(done).await;
+            std::fs::write(&journal, b"the checkpoint's pages").expect("journal.db");
+            std::fs::write(&shm, header(7, 7)).expect("the -shm");
+        })
+    };
+    let started = Instant::now();
+    let copy = sound_copy(&journal).await;
+    assert!(
+        started.elapsed() >= done,
+        "copied after {:?}, while the checkpoint was writing",
+        started.elapsed()
+    );
+    assert_eq!(copy, b"the checkpoint's pages");
+    checkpoint.await.expect("the checkpoint");
+}
+
+/// #456: [`WalIndex`] reads SQLite's own counters, which [`sound_copy`]
+/// needs to tell a checkpoint writing `journal.db`. On a store of the
+/// test's own (not `serve`'s), with its autocheckpoint off: a commit
+/// leaves the counters as they were; a checkpoint sets both to the frames
+/// it copied, as `wal_checkpoint` reports them; the commit after a
+/// checkpoint that copied the whole WAL restarts it, which sets both to 0
+/// and changes the salt.
+#[tokio::test]
+async fn jrn_001_the_copy_of_journal_db_reads_sqlites_checkpoint_counters() {
+    let dir = tempfile::tempdir().expect("dir");
+    let journal = dir.path().join("journal.db");
+    let options = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(&journal)
+        .create_if_missing(true)
+        .journal_mode(sqlx::sqlite::SqliteJournalMode::Wal)
+        .pragma("wal_autocheckpoint", "0");
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+        .expect("open the store");
+    let write = async |rows: usize| {
+        for _ in 0..rows {
+            sqlx::query("INSERT INTO t (v) VALUES (zeroblob(3000))")
+                .execute(&pool)
+                .await
+                .expect("a commit");
+        }
+    };
+    let counters = |index: WalIndex| match index {
+        WalIndex::Header {
+            salt,
+            backfill,
+            attempted,
+            ..
+        } => (salt, backfill, attempted),
+        other => panic!("no wal-index header: {other:?}"),
+    };
+    sqlx::query("CREATE TABLE t (v BLOB)")
+        .execute(&pool)
+        .await
+        .expect("the table");
+    write(1).await;
+    let (salt, backfill, attempted) = counters(WalIndex::read(&journal));
+    write(20).await;
+    assert_eq!(
+        counters(WalIndex::read(&journal)),
+        (salt, backfill, attempted),
+        "commits moved the checkpoint counters"
+    );
+    let (busy, log, copied): (i64, i64, i64) = sqlx::query_as("PRAGMA wal_checkpoint(PASSIVE)")
+        .fetch_one(&pool)
+        .await
+        .expect("a checkpoint");
+    assert_eq!(
+        (busy, log),
+        (0, copied),
+        "the checkpoint copied the whole WAL"
+    );
+    let copied = u32::try_from(copied).expect("frames");
+    assert!(copied > backfill, "the checkpoint copied nothing");
+    let index = WalIndex::read(&journal);
+    assert!(!index.checkpointing(), "{index:?}");
+    assert_eq!(counters(index), (salt, copied, copied));
+    write(1).await;
+    let (restarted, backfill, attempted) = counters(WalIndex::read(&journal));
+    assert_eq!((backfill, attempted), (0, 0), "the WAL did not restart");
+    assert_ne!(restarted, salt, "a restart kept the salt");
+    pool.close().await;
 }
 
 /// Where criterion 15 kills `serve`.

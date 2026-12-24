@@ -80,7 +80,7 @@ pub use store::{
     wal_path,
 };
 pub use suspended::{
-    AlsoWaits, Claim, ConversationRun, LEASE_GRACE_MS, MAX_JOIN_CANDIDATES, MAX_JOINS_SHOWN,
+    AlsoWaits, Claim, ConversationRun, Held, LEASE_GRACE_MS, MAX_JOIN_CANDIDATES, MAX_JOINS_SHOWN,
     MAX_STATE_BYTES, SuspendedJoin, SuspendedRow, SuspendedScript, SuspendedStore,
 };
 
@@ -391,6 +391,19 @@ impl CallStatus {
     }
 }
 
+/// The causes callgate itself names for a `server_unavailable` (errors.md,
+/// `server_unavailable`): the only values a result record's `cause` takes,
+/// never a server's text (condition 1 of the architect's answer on item 2
+/// of #396).
+pub const SERVER_UNAVAILABLE_CAUSES: [&str; 6] = [
+    "listing_changed",
+    "listing_too_large",
+    "message_too_large",
+    "not_allowed",
+    "not_sent_in_time",
+    "stopping",
+];
+
 /// The result of a call.
 #[derive(Debug, Clone)]
 pub struct ResultRecord {
@@ -404,6 +417,9 @@ pub struct ResultRecord {
     reason: Option<String>,
     /// The model-facing code of a call that did not succeed.
     error_code: Option<String>,
+    /// Why a `server_unavailable` call was not made, from
+    /// [`SERVER_UNAVAILABLE_CAUSES`].
+    cause: Option<&'static str>,
     /// The result's canonical JSON, when the caller computed it already.
     canonical: Option<String>,
     /// How the result was cut for the client (DAT-002): `{"handle",
@@ -428,6 +444,7 @@ impl ResultRecord {
             duration_ms: None,
             reason: None,
             error_code: None,
+            cause: None,
             canonical: None,
             truncated: None,
         }
@@ -470,6 +487,20 @@ impl ResultRecord {
     /// as `tool_error` or `server_unavailable`.
     pub fn error_code(mut self, code: impl Into<String>) -> Self {
         self.error_code = Some(code.into());
+        self
+    }
+
+    /// Why a `server_unavailable` call failed, as its error's
+    /// `details.cause` names it (item 2 of the architect's read of #396 at
+    /// `e838de3c`, and its answer (a)): kept only when it is one of
+    /// [`SERVER_UNAVAILABLE_CAUSES`], and written only beside the code
+    /// `server_unavailable`. A resume reads an `allow` whose result is
+    /// `failed` with cause `stopping` as a call not sent.
+    pub fn cause(mut self, cause: &str) -> Self {
+        self.cause = SERVER_UNAVAILABLE_CAUSES
+            .iter()
+            .find(|known| **known == cause)
+            .copied();
         self
     }
 
@@ -1371,6 +1402,11 @@ enum Item {
     /// written (#393, criterion 4).
     #[cfg(test)]
     Held(oneshot::Sender<HeldRuns>),
+    /// The runs the writer keeps any state for, once every record before
+    /// it is written (test-hooks builds; C of the architect's review of
+    /// #396 at `d3c445c1`).
+    #[cfg(feature = "test-hooks")]
+    HeldIds(oneshot::Sender<Vec<String>>),
 }
 
 enum Body {
@@ -1946,6 +1982,20 @@ impl Journal {
     }
 }
 
+#[cfg(feature = "test-hooks")]
+impl Journal {
+    /// The runs the writer keeps any state for (a chain, an end, unmatched
+    /// calls or asks), once every record queued before this call is
+    /// written: what `serve`'s test hook `held.json` reports as `writer`
+    /// (C of the architect's review of #396 at `d3c445c1`). Empty when the
+    /// writer is gone.
+    pub async fn held_run_ids(&self) -> Vec<String> {
+        let (done, held) = oneshot::channel();
+        self.push(Item::HeldIds(done), false);
+        held.await.unwrap_or_default()
+    }
+}
+
 impl Drop for Journal {
     fn drop(&mut self) {
         lock(&self.shared.queue).closed = true;
@@ -2086,6 +2136,16 @@ impl Writer {
                     Item::Held(done) => {
                         self.write(std::mem::take(&mut segment)).await;
                         let _ = done.send(self.held());
+                    }
+                    #[cfg(feature = "test-hooks")]
+                    Item::HeldIds(done) => {
+                        self.write(std::mem::take(&mut segment)).await;
+                        let mut runs: std::collections::BTreeSet<String> =
+                            self.chains.keys().cloned().collect();
+                        runs.extend(self.finished.iter().cloned());
+                        runs.extend(self.unmatched_calls.keys().cloned());
+                        runs.extend(self.asked.keys().cloned());
+                        let _ = done.send(runs.into_iter().collect());
                     }
                 }
             }
@@ -2501,6 +2561,14 @@ impl Writer {
                 if let Value::Object(fields) = &mut data {
                     if let Some(code) = &result.error_code {
                         fields.insert("error_code".into(), json!(code));
+                    }
+                    // Only callgate's own names, beside `server_unavailable`
+                    // (condition 1 of the architect's answer on item 2 of
+                    // #396): nothing from a server.
+                    if result.error_code.as_deref() == Some("server_unavailable")
+                        && let Some(cause) = result.cause
+                    {
+                        fields.insert("cause".into(), json!(cause));
                     }
                     if let Some(truncated) = result.truncated.take() {
                         fields.insert("truncated".into(), truncated);
@@ -3254,6 +3322,57 @@ mod tests {
         assert_eq!(kinds, [EntryKind::RunStarted, EntryKind::RunFinished]);
     }
 
+    /// Ruling 3 on B1 of the architect's review of #396 at `34b9457c`: two
+    /// claimers of one run in one process. Claimer B re-admits the run's
+    /// asked call (`readmit`), and claimer A's `forget` lands after it,
+    /// dropping B's admission with the rest of the run's state. B's
+    /// decision is then refused (no call record before it, as the writer
+    /// now holds it): the gate denies with `decision_log_unavailable`, the
+    /// run is marked failed, so nothing more of it is written here, and the
+    /// stored chain is whole and unchanged. It ends as a refused decision,
+    /// never as a decision on a chain with no state.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn jrn_001_a_forget_after_a_readmit_refuses_the_decision_it_admitted() {
+        let store = Arc::new(MemoryStore::new());
+        let journal = Arc::new(Journal::new(store.clone(), JournalConfig::default()));
+        let policy = Policy::new(vec![Rule::new("all", Verdict::Allow)]).expect("policy");
+        let gate = Gate::new(policy, journal.clone());
+        let run_id = "run-two-claimers";
+        let args = json!({"order": 7});
+        let asked = CallRecord::new(run_id, 1, "svc.refund", args.clone());
+        journal
+            .run_started(RunRecord::without_script(run_id).mode("direct"))
+            .await;
+        journal.call(asked.clone()).await;
+        // The run is stored: what the writer kept of its call goes.
+        journal.run_state(run_id, RunStateKind::Suspended).await;
+        journal.flush().await.expect("stored");
+        let stored = store.entries(run_id).await.expect("entries");
+
+        journal.readmit(asked).await;
+        journal.forget(run_id);
+        let outcome = gate
+            .check(
+                &Call::new("svc.refund", args).sequence(1),
+                &RunState::new(run_id),
+            )
+            .await;
+        let Outcome::Denied(decision) = outcome else {
+            panic!("a decision on a forgotten admission: {outcome:?}");
+        };
+        assert_eq!(decision.code.as_deref(), Some("decision_log_unavailable"));
+        assert!(
+            journal.ensure_writable(run_id).is_err(),
+            "the run is failed"
+        );
+        let entries = store.entries(run_id).await.expect("entries");
+        assert_eq!(
+            entries, stored,
+            "nothing was written for the refused decision"
+        );
+        verify_chain(&entries).expect("the chain holds");
+    }
+
     /// A memory store that refuses an append holding a `run_finished`
     /// while `refuse` is set.
     struct NoEnd {
@@ -3657,6 +3776,65 @@ mod tests {
                 other => other.clone(),
             }
         }
+    }
+
+    /// Condition 1 of the architect's answer (a) on item 2 of #396: a
+    /// `server_unavailable` result keeps its `cause` when it is one callgate
+    /// names, and only then. A server's text, a cause beside another code,
+    /// and no cause give no `cause`; the chain holds with the field
+    /// (condition 6).
+    #[tokio::test]
+    async fn app_002_i2_a_server_unavailable_result_keeps_callgates_cause_only() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = SqliteStore::open(dir.path().join("journal.db"))
+            .await
+            .expect("store");
+        let journal = Journal::new(Arc::new(store), JournalConfig::default());
+        let run = "run_CAUSE1";
+        journal
+            .run_started(RunRecord::without_script(run).mode("direct"))
+            .await;
+        let results = [
+            (1, "server_unavailable", Some("stopping")),
+            (2, "server_unavailable", Some("not_sent_in_time")),
+            (3, "server_unavailable", Some("the server said: stopping")),
+            (4, "timeout", Some("stopping")),
+            (5, "server_unavailable", None),
+        ];
+        for (seq, code, cause) in results {
+            journal
+                .call(CallRecord::new(run, seq, "svc.refund", json!({"n": seq})))
+                .await;
+            let mut record =
+                ResultRecord::new(run, seq, CallStatus::Failed, json!({})).error_code(code);
+            if let Some(cause) = cause {
+                record = record.cause(cause);
+            }
+            journal.result(record).await;
+        }
+        journal.flush().await.expect("flush");
+        let entries = journal.entries(run).await.expect("entries");
+        verify_chain(&entries).expect("the chain holds");
+        let causes: Vec<(u64, Option<&str>)> = entries
+            .iter()
+            .filter(|entry| entry.kind == EntryKind::Result)
+            .map(|entry| {
+                (
+                    entry.data["sequence"].as_u64().expect("a sequence"),
+                    entry.data.get("cause").and_then(Value::as_str),
+                )
+            })
+            .collect();
+        assert_eq!(
+            causes,
+            [
+                (1, Some("stopping")),
+                (2, Some("not_sent_in_time")),
+                (3, None),
+                (4, None),
+                (5, None),
+            ]
+        );
     }
 
     /// JRN-002: what `callgate runs show` needs is recorded: the script
@@ -4699,7 +4877,7 @@ mod tests {
     /// then `abandoned`.
     #[tokio::test]
     async fn app_001_a_stored_plan_wait_lists_as_a_stored_run() {
-        use crate::{SuspendedRow, SuspendedStore as _};
+        use crate::{Claim, SuspendedRow, SuspendedStore as _};
 
         let dir = tempfile::tempdir().expect("dir");
         let path = dir.path().join("journal.db");
@@ -4757,7 +4935,22 @@ mod tests {
             .await
             .expect("a request");
         }
-        // run_PR's plan was approved and it went on: its claimer stopped.
+        // run_PR's plan was approved and it went on: its claimer took the
+        // row, then stopped. `runs` reads the claim from the row (ruling 1
+        // of the architect's read of #396 at `e838de3c`).
+        let claimed = store
+            .take_suspended(
+                "run_PR",
+                "apr_run_PR",
+                &Claim {
+                    claimer: "srv_a".to_owned(),
+                    now_ms: NOW_MS,
+                },
+            )
+            .await
+            .expect("take")
+            .expect("claimed");
+        assert_eq!(claimed.lease_until_ms, NOW_MS + 1000 + LEASE_GRACE_MS);
         journal.run_state("run_PR", RunStateKind::Running).await;
         journal.flush().await.expect("flush");
         let reader = JournalReader::open(&path).await.expect("reader");
@@ -4790,6 +4983,244 @@ mod tests {
             status("run_PR", NOW_MS + 1000 + LEASE_GRACE_MS + 1).await,
             "interrupted"
         );
+    }
+
+    /// Ruling 1 of the architect's read of #396 at `e838de3c`: `runs list`
+    /// reads a stored run's row as `doctor` does, so they agree for every
+    /// state a script's row can be in, on the test clock: what `runs list`
+    /// prints (and lists it under with `--status`), whether `doctor` counts
+    /// it interrupted, and whether it counts it among the runs waiting for
+    /// a resume. A run given back by its claimer (`taken = 1`, lease 0) is
+    /// `waiting`, at once and after its wall time plus 30 s, though its
+    /// claimer journaled `running`. A one-call run's row, which its claimer
+    /// gives back untaken, reads the same. A run whose chain has its end
+    /// while its row keeps no answer (its claimer stopped between the two,
+    /// item 4 of the architect's read at `0507dcb3`) is ended for both:
+    /// `ok`, and in neither count, its row claimed or no claim holding it.
+    #[tokio::test]
+    async fn app_006_runs_list_and_doctor_agree_on_every_row_state() {
+        use crate::{Claim, SuspendedRow, SuspendedStore as _};
+
+        #[derive(Debug, Clone, Copy, PartialEq)]
+        enum Row {
+            NeverClaimed,
+            Claimed,
+            GivenBack,
+            ClaimedAgain,
+            Ended,
+            CallGivenBack,
+            EndedNotKept,
+            EndedUntaken,
+        }
+        // The run's wall time, as its start records it, and its row's: 60 s
+        // before the run starts, then the run.
+        const WALL: u64 = 1_000;
+        const ROW_WALL: u64 = 60_000 + WALL;
+        const DAY: u64 = 24 * 60 * 60 * 1000;
+        // Claimed at `NOW_MS`, and for `ClaimedAgain` again at `again`.
+        let lease = NOW_MS + ROW_WALL + LEASE_GRACE_MS;
+        let again = NOW_MS + 5_000;
+        let lease_again = again + ROW_WALL + LEASE_GRACE_MS;
+        // The run's wall time and 30 s past its claimer's `running`: where
+        // the journal alone read a claim as interrupted, before its lease.
+        let past_wall = NOW_MS + WALL + LEASE_GRACE_MS + 1;
+        // At a time: what `runs list` prints, `doctor`'s interrupted count,
+        // and its count of the runs waiting for a resume.
+        type Check = (u64, &'static str, u64, u64);
+        let cases: [(Row, Vec<Check>); 8] = [
+            (
+                Row::NeverClaimed,
+                vec![(NOW_MS, "waiting", 0, 1), (lease, "waiting", 0, 1)],
+            ),
+            (
+                Row::Claimed,
+                vec![
+                    (NOW_MS, "running", 0, 0),
+                    (past_wall, "running", 0, 0),
+                    (lease - 1, "running", 0, 0),
+                    (lease, "interrupted", 1, 0),
+                ],
+            ),
+            (
+                Row::GivenBack,
+                vec![
+                    (NOW_MS, "waiting", 0, 1),
+                    (past_wall, "waiting", 0, 1),
+                    (lease, "waiting", 0, 1),
+                ],
+            ),
+            (
+                Row::ClaimedAgain,
+                vec![
+                    (again, "running", 0, 0),
+                    (lease_again - 1, "running", 0, 0),
+                    (lease_again, "interrupted", 1, 0),
+                ],
+            ),
+            (Row::Ended, vec![(NOW_MS, "ok", 0, 0), (lease, "ok", 0, 0)]),
+            (
+                Row::CallGivenBack,
+                vec![
+                    (NOW_MS, "waiting", 0, 1),
+                    (past_wall, "waiting", 0, 1),
+                    (lease, "waiting", 0, 1),
+                ],
+            ),
+            (
+                Row::EndedNotKept,
+                vec![(NOW_MS, "ok", 0, 0), (lease, "ok", 0, 0)],
+            ),
+            (
+                Row::EndedUntaken,
+                vec![(NOW_MS, "ok", 0, 0), (lease, "ok", 0, 0)],
+            ),
+        ];
+        for (case, checks) in cases {
+            let dir = tempfile::tempdir().expect("dir");
+            let path = dir.path().join("journal.db");
+            let store = Arc::new(SqliteStore::open(&path).await.expect("store"));
+            let journal = Journal::new(
+                store.clone(),
+                JournalConfig::default().clock(Arc::new(Stopped)),
+            );
+            let run_id = "run_R";
+            let mode = if matches!(case, Row::CallGivenBack | Row::EndedUntaken) {
+                "direct"
+            } else {
+                "code"
+            };
+            journal
+                .run_started(RunRecord::new(run_id, "python").wall_ms(WALL).mode(mode))
+                .await;
+            journal.run_state(run_id, RunStateKind::Suspended).await;
+            store
+                .put_suspended(&SuspendedRow {
+                    run_id: run_id.to_owned(),
+                    user: "local".to_owned(),
+                    approval_id: "apr_R".to_owned(),
+                    sequence: 1,
+                    taken: false,
+                    wall_ms: ROW_WALL,
+                    claimer: None,
+                    lease_until_ms: 0,
+                    live_until_ms: 0,
+                    sealed: vec![1],
+                    answer: None,
+                    also: Vec::new(),
+                })
+                .await
+                .expect("stored");
+            // Its request, approved: what a claimer takes the row for.
+            sqlx::query(
+                "INSERT INTO approvals (approval_id, state, expires_at_ms, data) \
+                 VALUES ('apr_R', 'approved', ?1, '{}')",
+            )
+            .bind(i64::try_from(NOW_MS + DAY).expect("ms"))
+            .execute(store.pool())
+            .await
+            .expect("a request");
+            let claim = |now_ms: u64| Claim {
+                claimer: "srv_a".to_owned(),
+                now_ms,
+            };
+            if case != Row::NeverClaimed {
+                let taken = store
+                    .take_suspended(run_id, "apr_R", &claim(NOW_MS))
+                    .await
+                    .expect("take")
+                    .expect("taken");
+                assert_eq!(taken.lease_until_ms, lease, "{case:?}");
+                // The claimer goes on: `running`, as `running_again` journals.
+                journal.run_state(run_id, RunStateKind::Running).await;
+                match case {
+                    Row::GivenBack | Row::ClaimedAgain => {
+                        assert!(store.end_lease(run_id, &taken.held()).await.expect("ended"))
+                    }
+                    Row::CallGivenBack => assert!(
+                        store
+                            .give_back(run_id, &taken.held())
+                            .await
+                            .expect("given back")
+                    ),
+                    // Its end journaled, then its claimer stops before it
+                    // keeps the answer: the row stays claimed, no answer.
+                    Row::EndedNotKept => {
+                        journal
+                            .run_finished(RunFinished::new(run_id, RunEnd::Done))
+                            .await;
+                    }
+                    // The same, with the row no claim holds: the state the
+                    // count of runs waiting for a resume reads.
+                    Row::EndedUntaken => {
+                        journal
+                            .run_finished(RunFinished::new(run_id, RunEnd::Done))
+                            .await;
+                        assert!(
+                            store
+                                .give_back(run_id, &taken.held())
+                                .await
+                                .expect("given back")
+                        );
+                    }
+                    Row::Ended => {
+                        journal
+                            .run_finished(RunFinished::new(run_id, RunEnd::Done))
+                            .await;
+                        assert!(
+                            store
+                                .put_answer(run_id, b"ANSWER", &taken.held())
+                                .await
+                                .expect("kept")
+                        );
+                    }
+                    Row::NeverClaimed | Row::Claimed => {}
+                }
+                if case == Row::ClaimedAgain {
+                    store
+                        .take_suspended(run_id, "apr_R", &claim(again))
+                        .await
+                        .expect("take")
+                        .expect("taken again");
+                    journal.run_state(run_id, RunStateKind::Running).await;
+                }
+            }
+            journal.flush().await.expect("flush");
+            let reader = JournalReader::open(&path).await.expect("reader");
+            for (now_ms, status, interrupted, waiting) in checks {
+                let query = RunQuery {
+                    now_ms,
+                    since_ms: None,
+                    status: None,
+                    run_id: Some(run_id.to_owned()),
+                    limit: 1,
+                };
+                let listed = reader.runs(&query).await.expect("runs");
+                let seen = (
+                    listed[0].status.as_str(),
+                    reader.interrupted_runs(now_ms).await.expect("count"),
+                    reader.suspended_runs(now_ms).await.expect("count"),
+                );
+                assert_eq!(
+                    seen,
+                    (status, interrupted, waiting),
+                    "{case:?} at NOW_MS + {}",
+                    now_ms - NOW_MS
+                );
+                for other in ["waiting", "running", "interrupted", "ok"] {
+                    let filtered = RunQuery {
+                        status: Some(other.to_owned()),
+                        run_id: None,
+                        ..query.clone()
+                    };
+                    assert_eq!(
+                        reader.runs(&filtered).await.expect("runs").len(),
+                        usize::from(other == status),
+                        "{case:?} at NOW_MS + {}: --status {other}",
+                        now_ms - NOW_MS
+                    );
+                }
+            }
+        }
     }
 
     /// APP-006 criterion 9: a run whose last state waits for a person lists
