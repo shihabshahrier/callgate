@@ -330,7 +330,11 @@ def test_ben_001_the_total_stops_the_second_round_before_it_passes(tmp_path: Pat
 
 
 def _dry_round(tmp_path: Path, total: float) -> Path:
-    config = base_config(models=[{"provider": "anthropic", "id": "test-frontier-1"}])
+    # A loopback provider: only such a round takes its totals from the
+    # caps.toml beside it (the architect's ruling on #450); a billed one is
+    # held to bench/rounds/caps.toml.
+    model = {"provider": "anthropic", "id": "test-frontier-1", "base_url": "http://127.0.0.1:9"}
+    config = base_config(models=[model])
     config["budget_usd"] = 1_000_000.0
     path = write_round(tmp_path, config, estimates=ESTIMATES)
     (tmp_path / "caps.toml").write_text(dump_toml({KEY: total}))
