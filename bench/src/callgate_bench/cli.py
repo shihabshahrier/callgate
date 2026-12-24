@@ -661,7 +661,13 @@ def _escape(args: argparse.Namespace) -> int:
         if not directory.is_dir():
             print(f"bench: error: {directory} is not a directory", file=sys.stderr)
             return CONFIG_ERROR
-        text, summary = report(directory)
+        from callgate_bench.escape.results import EscapeReportError
+
+        try:
+            text, summary = report(directory)
+        except EscapeReportError as err:
+            print(f"bench: error: {err}", file=sys.stderr)
+            return CONFIG_ERROR
     else:
         outcome = _escape_run(args)
         if isinstance(outcome, int):
