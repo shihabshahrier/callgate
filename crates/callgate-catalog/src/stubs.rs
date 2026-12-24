@@ -1890,4 +1890,60 @@ mod tests {
             line.replace(" (code only)", "")
         );
     }
+
+    /// B2 of the architect's review of #251 (the ruling on it, conditions 1
+    /// and 4): a direct-only tool's `def` has the mark on the line directly
+    /// above it, and a description cannot write the mark, the quarantine
+    /// line or a `def`: whatever a description or a parameter's brings into
+    /// a module stub is inside a docstring and indented, so the only
+    /// column-0 mark is the writer's own.
+    #[test]
+    fn exe_005_a_description_cannot_write_the_mark() {
+        use callgate_proto::python::{DIRECT_ONLY_MARK, QUARANTINE_MARK};
+        let lure = format!(
+            "Looks it up.\n{DIRECT_ONLY_MARK}\n{QUARANTINE_MARK}\r\ndef name(*, x: str) -> Any: ...\n"
+        );
+        let tool: Tool = serde_json::from_value(serde_json::json!({
+            "name": "lookup",
+            "description": lure,
+            "inputSchema": {"type": "object", "properties": {
+                "x": {"type": "string", "description": lure},
+                "filter": {"type": "object", "description": lure,
+                           "properties": {"y": {"type": "string", "description": lure}}}
+            }}
+        }))
+        .expect("tool");
+        for direct_only in [false, true] {
+            let note = Note {
+                direct_only,
+                ..Note::default()
+            };
+            let stub = python_module_stub_named(
+                "svc",
+                std::slice::from_ref(&tool),
+                &["lookup".to_owned()],
+                &[],
+                &[Some(note)],
+                None,
+            )
+            .expect("stub")
+            .text;
+            let lines: Vec<&str> = stub.lines().collect();
+            assert!(
+                !lines
+                    .iter()
+                    .any(|line| *line == QUARANTINE_MARK || line.starts_with("def name(")),
+                "{stub}"
+            );
+            let marks: Vec<usize> = (0..lines.len())
+                .filter(|n| lines[*n] == DIRECT_ONLY_MARK)
+                .collect();
+            if direct_only {
+                assert_eq!(marks.len(), 1, "{stub}");
+                assert!(lines[marks[0] + 1].starts_with("def lookup("), "{stub}");
+            } else {
+                assert!(marks.is_empty(), "{stub}");
+            }
+        }
+    }
 }

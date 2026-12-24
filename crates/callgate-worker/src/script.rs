@@ -1383,4 +1383,85 @@ def get_customer(*, id: str) -> Any: ...
         assert_eq!(position(code, call + 1), Position { line: 2, column: 5 });
         assert_eq!(position(code, 10_000), Position { line: 3, column: 1 });
     }
+
+    // --- B2 of the architect's review of #251: the stubs say it (the ruling on it)
+
+    use callgate_proto::python::{DIRECT_ONLY_MARK, QUARANTINE_MARK};
+
+    /// Stubs with a function of each kind: two marked direct only, one
+    /// quarantined, and one owner of `lookup` that a script can call.
+    fn marked_stubs() -> String {
+        format!(
+            "# server: zeta · 3 tools\n\
+             {DIRECT_ONLY_MARK}\ndef lookup(*, key: str) -> Any: ...\n\
+             {DIRECT_ONLY_MARK}\ndef ping() -> Any: ...\n\
+             {QUARANTINE_MARK}\ndef held(**arguments) -> Any: ...\n\
+             # server: alpha · 1 tool\n\
+             def lookup(*, key: str) -> Any: ...\n"
+        )
+    }
+
+    /// Condition 2: both marks leave a function out of the hint. A bare name
+    /// whose only owners are marked gets no hint; with one marked and one
+    /// callable owner, the hint names the callable one only.
+    #[test]
+    fn exe_005_a_marked_function_is_left_out_of_the_hint() {
+        let modules = Modules::parse(&marked_stubs());
+        assert_eq!(modules.with_function("lookup"), ["alpha"]);
+        assert_eq!(
+            modules.bare_name_hint("lookup"),
+            "; call it as `alpha.lookup(...)`"
+        );
+        for only_marked in ["ping", "held"] {
+            assert!(
+                modules.with_function(only_marked).is_empty(),
+                "{only_marked}"
+            );
+            assert_eq!(modules.bare_name_hint(only_marked), "", "{only_marked}");
+        }
+    }
+
+    /// Condition 1: a mark counts only as the whole line, at column 0,
+    /// directly above a column-0 `def`; anywhere else it means nothing.
+    #[test]
+    fn exe_005_a_mark_anywhere_else_means_nothing() {
+        for mark in [DIRECT_ONLY_MARK, QUARANTINE_MARK] {
+            for above in [
+                format!("    {mark}\n"),
+                format!("{mark} \n"),
+                format!("{mark}.\n"),
+                format!("x = 1  {mark}\n"),
+                format!("{mark}\n\n"),
+                format!("{mark}\n    \"\"\"A docstring.\"\"\"\n"),
+            ] {
+                let stubs = format!(
+                    "# server: zeta · 1 tool\n{above}def lookup(*, key: str) -> Any: ...\n"
+                );
+                assert_eq!(
+                    Modules::parse(&stubs).with_function("lookup"),
+                    ["zeta"],
+                    "{above:?}"
+                );
+            }
+        }
+    }
+
+    /// Condition 3: the mark changes the hint and nothing else. A marked
+    /// function is still a function of its module, so a script's call to it
+    /// goes to the host, which refuses it (the gate is the rule); the
+    /// modules are those of the same stubs without the marks.
+    #[test]
+    fn exe_005_a_marked_function_is_still_called() {
+        let stubs = marked_stubs();
+        let modules = Modules::parse(&stubs);
+        for name in ["zeta.lookup", "zeta.ping", "zeta.held", "alpha.lookup"] {
+            assert!(modules.is_function(name), "{name}");
+        }
+        let unmarked = stubs
+            .replace(&format!("{DIRECT_ONLY_MARK}\n"), "")
+            .replace(&format!("{QUARANTINE_MARK}\n"), "");
+        let without = Modules::parse(&unmarked);
+        assert_eq!(modules.modules, without.modules);
+        assert_eq!(modules.order, without.order);
+    }
 }
