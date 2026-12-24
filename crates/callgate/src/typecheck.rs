@@ -1370,6 +1370,42 @@ mod tests {
         assert_eq!(checks.state(), State::Up);
     }
 
+    /// C1 of the architect's review of #251, pinned as its delta read asks:
+    /// a checker that replaces one whose check ran out of its budget starts
+    /// in the background, never under the script that just finished. This
+    /// fake says `ready` at once on its first start and 2 s late on every
+    /// later one, then hangs: each script still ends within about its
+    /// budget, the second one too, though it waits for the slot the
+    /// replacement holds, and the replacement does start.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn exe_005_a_slow_replacement_does_not_start_under_the_script() {
+        let dir = tempfile::tempdir().expect("dir");
+        let count = dir.path().join("count");
+        let ready = format!(
+            r#"{{"type":"ready","protocol":{}}}"#,
+            callgate_proto::PROTOCOL_VERSION
+        );
+        let script = format!(
+            "n=$(cat '{count}' 2>/dev/null || echo 0)\nn=$((n + 1))\necho $n > '{count}'\n\
+             if [ $n -ge 2 ]; then sleep 2; fi\n\
+             printf '\\000\\000\\000\\{len:03o}{ready}'\nsleep 60",
+            count = count.display(),
+            len = ready.len(),
+        );
+        let program = fake_checker(dir.path(), "slow-later", false, &script);
+        let checks = Arc::new(TypeChecks::new(program, 1));
+        let budget = Duration::from_millis(400);
+        for n in 1..=2 {
+            let (checked, took) = check_within(&checks, budget, Duration::from_secs(10)).await;
+            assert_eq!(checked, Checked::Unchecked(Cause::Timeout), "script {n}");
+            assert!(took < Duration::from_millis(1200), "script {n}: {took:?}");
+        }
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        let started = std::fs::read_to_string(&count).unwrap_or_default();
+        assert_eq!(started.trim(), "2", "the replacement started");
+    }
+
     // --- A-7 of the delta read of #251 at `23a1ae57` ---------------------------------------
 
     /// A checker that says `ready`, then writes a line to `starts` and
