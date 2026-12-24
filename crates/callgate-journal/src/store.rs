@@ -1649,7 +1649,8 @@ impl JournalReader {
     /// The newest `type_check` record of a script refused while `serve`'s
     /// checks were paused (`unavailable`), with the pause it carries, and
     /// whether a script run started after it was checked: one whose run
-    /// has no `type_check` record (A-7 of the delta read of #251, the
+    /// has no `type_check` record of an unchecked script, so a partly
+    /// checked one counts (D-3) (A-7 of the delta read of #251, the
     /// architect's ruling 8043458653), which a script refused before its
     /// check (by its plan) is too, so the report errs towards ending. A
     /// one-call run is no script run.
@@ -1666,7 +1667,9 @@ impl JournalReader {
                                       NOT IN ('direct', 'passthrough')
                                   AND NOT EXISTS (SELECT 1 FROM journal_entries AS u
                                                   WHERE u.run_id = r.run_id
-                                                    AND u.kind = 'type_check'))
+                                                    AND u.kind = 'type_check'
+                                                    AND json_extract(u.data, '$.state')
+                                                        = 'unchecked'))
                  FROM journal_entries AS t
                  WHERE t.kind = 'type_check'
                    AND json_extract(t.data, '$.cause') = 'unavailable'

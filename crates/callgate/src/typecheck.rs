@@ -625,11 +625,20 @@ async fn exchange(
     }
     process.checks += 1;
     match message {
+        // Sections the checker left out: the script runs, and its record
+        // names them (D-3 of the delta read of #251).
         CheckerMessage::Checked {
             findings,
             findings_total,
-            ..
-        } if findings.is_empty() && findings_total == 0 => (Checked::Clean, Some(process), true),
+            left_out,
+        } if findings.is_empty() && findings_total == 0 => {
+            let checked = if left_out.is_empty() {
+                Checked::Clean
+            } else {
+                Checked::Partly(left_out)
+            };
+            (checked, Some(process), true)
+        }
         CheckerMessage::Checked {
             findings,
             findings_total,

@@ -98,7 +98,7 @@ impl Checker {
         };
         let script = SourceFile::new(&request.script, SCRIPT_FILE);
         let rendered = match self.checker.run_with(&script, &context, config) {
-            Ok(None) => return clean(),
+            Ok(None) => return Found::default().answer(stubs.left_out),
             Ok(Some(found)) => found.to_string(),
             Err(_) => {
                 return CheckerMessage::Unchecked {
@@ -120,7 +120,7 @@ impl Checker {
                 found.add(finding);
             }
         }
-        found.answer()
+        found.answer(stubs.left_out.clone())
     }
 }
 
@@ -164,11 +164,13 @@ impl Found {
         self.kept.insert(key, finding);
     }
 
-    fn answer(self) -> CheckerMessage {
+    /// The answer, naming `left_out`, the modules whose sections the
+    /// checker left out (D-3 of the delta read of #251).
+    fn answer(self, left_out: Vec<String>) -> CheckerMessage {
         CheckerMessage::Checked {
             findings_total: u32::try_from(self.seen.len()).unwrap_or(u32::MAX),
             findings: self.kept.into_values().collect(),
-            left_out: Vec::new(),
+            left_out,
         }
     }
 }
@@ -184,9 +186,10 @@ fn rank(kind: FindingKind) -> u8 {
     }
 }
 
-/// An answer with no findings.
+/// An answer with no findings, for a script that does not parse: no
+/// section was read for it.
 fn clean() -> CheckerMessage {
-    Found::default().answer()
+    Found::default().answer(Vec::new())
 }
 
 // --- the stubs ------------------------------------------------------------------------
@@ -201,6 +204,9 @@ struct Stubs {
     sections: Vec<StubSection>,
     /// Each module's functions: their parameters' names, in order.
     functions: BTreeMap<String, BTreeMap<String, Parameters>>,
+    /// The modules whose sections were left out, in the stubs' order: the
+    /// answer names them (D-3 of the delta read of #251).
+    left_out: Vec<String>,
 }
 
 impl Stubs {
@@ -214,14 +220,17 @@ impl Stubs {
     fn new(text: &str) -> Stubs {
         let mut sections = Vec::new();
         let mut functions = BTreeMap::new();
+        let mut left_out = Vec::new();
         for section in stub_sections(text) {
             if section.module == BOUND_MODULE
                 || section.module == TOOLS_MODULE
                 || ModuleStub::new(section.module.clone(), String::new()).is_err()
             {
+                left_out.push(section.module);
                 continue;
             }
             let Some(signatures) = signatures(&section.source) else {
+                left_out.push(section.module);
                 continue;
             };
             functions.insert(section.module.clone(), signatures);
@@ -230,6 +239,7 @@ impl Stubs {
         Stubs {
             sections,
             functions,
+            left_out,
         }
     }
 

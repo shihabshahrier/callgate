@@ -114,11 +114,14 @@ impl CheckerMessage {
         let CheckerMessage::Checked {
             findings,
             findings_total,
-            ..
+            left_out,
         } = self
         else {
             return Ok(());
         };
+        if !left_out.iter().all(|module| is_identifier(module)) {
+            return bad("a module left out that is no identifier");
+        }
         if findings.len() > MAX_FINDINGS {
             return bad("more findings than one answer holds");
         }
@@ -207,7 +210,7 @@ pub fn check_answer(
     let CheckerMessage::Checked {
         findings,
         findings_total,
-        ..
+        left_out,
     } = answer
     else {
         return Ok(());
@@ -215,6 +218,25 @@ pub fn check_answer(
     let refused = |reason: &str| ProtocolError::Malformed {
         reason: format!("the type checker's answer does not fit its request: {reason}"),
     };
+    // Each module left out is one of the request's server modules, once
+    // (D-3 of the delta read of #251).
+    if !left_out.is_empty() {
+        let modules: Vec<String> = crate::python::stub_sections(&request.stubs)
+            .into_iter()
+            .map(|section| section.module)
+            .collect();
+        let mut named = std::collections::BTreeSet::new();
+        for module in left_out {
+            if !modules.contains(module) {
+                return Err(refused(
+                    "a module left out that its request's stubs do not hold",
+                ));
+            }
+            if !named.insert(module) {
+                return Err(refused("a module left out twice"));
+            }
+        }
+    }
     if findings.is_empty() && *findings_total > 0 {
         return Err(refused("no findings, and a total above 0"));
     }

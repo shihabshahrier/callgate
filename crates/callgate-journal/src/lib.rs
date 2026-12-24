@@ -1438,10 +1438,18 @@ enum Body {
     /// refused a check in, when checks were paused (A-7 of the delta read
     /// of #251).
     Unchecked(&'static str, Option<TypeCheckPause>),
+    /// A script checked but for the calls through these servers, whose
+    /// stub sections the checker left out (EXE-005; D-3 of the delta read
+    /// of #251).
+    LeftOut(Vec<String>),
 }
 
 /// Where the writer reports whether a decision was stored, or why not.
 type Stored = oneshot::Sender<Result<(), String>>;
+
+/// Most servers a `type_check` record of a partly checked script names
+/// (D-3 of the delta read of #251); `servers_total` counts them all.
+const MAX_LEFT_OUT_SHOWN: usize = 16;
 
 /// Why `serve`'s type checks are paused (EXE-005; A-7 of the delta read of
 /// #251, the architect's ruling 8043458653): a closed list, with no text
@@ -1711,7 +1719,8 @@ impl Journal {
     /// with a cause of its own naming them, bounded. Does not wait for the
     /// store; waits only while the queue is full.
     pub async fn type_check_left_out(&self, run_id: &str, servers: &[String]) {
-        let _ = (run_id, servers);
+        self.enqueue(run_id.to_owned(), Body::LeftOut(servers.to_vec()))
+            .await;
     }
 
     /// Records a failed delivery of an approval request. Does not wait for
@@ -2775,6 +2784,17 @@ impl Writer {
                     }
                     data
                 },
+                None,
+            ),
+            Body::LeftOut(servers) => (
+                EntryKind::TypeCheck,
+                json!({
+                    "state": "partial",
+                    "cause": "left_out",
+                    "servers": servers.iter().take(MAX_LEFT_OUT_SHOWN).collect::<Vec<_>>(),
+                    "servers_total": servers.len(),
+                    "at_ms": at_ms,
+                }),
                 None,
             ),
             // A row of `results`: `write` stores it before it gets here.
