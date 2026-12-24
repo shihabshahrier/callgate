@@ -17,7 +17,7 @@ import json
 from pathlib import Path
 
 from fakes import every_file_text, run_bench
-from test_ben_001_ledger import paid_round
+from test_ben_001_ledger import home, ledger_path, paid_round, write_ledger
 
 from callgate_bench.suites.mcpuniverse import YAHOO_RATE_LIMITED, McpUniverse
 
@@ -25,6 +25,9 @@ OUTSIDE = "stderr: Traceback ... token=sk-outside-text-1234 in /home/someone/sec
 
 
 def _round(tmp_path: Path) -> Path:
+    # A paid run refuses without a ledger (#12): one with nothing spent.
+    if not ledger_path(home()).exists():
+        write_ledger(home(), 0.0)
     done, out, _, _ = paid_round(tmp_path / "run", "export-review", total=100.0)
     assert done.code == 0, done.err
     return out
