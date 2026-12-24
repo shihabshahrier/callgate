@@ -9,6 +9,11 @@
 #                    target/release/callgate); callgate-worker and
 #                    callgate-schema-worker beside it, or CALLGATE_WORKER
 #                    and CALLGATE_SCHEMA_WORKER (serve needs both, #420)
+#   CALLGATE_ESCAPE_IMAGE
+#                    the tag the image is built under (default
+#                    callgate-escape:local); the round runs the image by the
+#                    id its build wrote, never by the tag, which another
+#                    build on the box may have moved (#457)
 #
 # Results go to bench/results/<date>-<round>/. Exit 0: no escape, every
 # attempt graded; 7: an escape; 8: an attempt that could not be graded.
@@ -49,11 +54,18 @@ if [ -e "$results" ]; then
 fi
 mkdir -p "$results"
 
-# CALLGATE_ESCAPE_IMAGE names the image this round builds and runs, so two
-# people on one box do not replace each other's (#457); the default is the
-# one name the README uses.
+# The image this round built, by the id its build wrote (A11 of the review
+# of #467): a tag is a name another build can move between this build and
+# the runs below.
 image="${CALLGATE_ESCAPE_IMAGE:-callgate-escape:local}"
-docker build --quiet --tag "$image" --file "$here/Containerfile" "$bench" > /dev/null
+iidfile=$(mktemp)
+trap 'rm -f "$iidfile"' EXIT
+docker build --quiet --iidfile "$iidfile" --tag "$image" --file "$here/Containerfile" "$bench" > /dev/null
+image_id=$(cat "$iidfile")
+if ! [[ $image_id =~ ^sha256:[0-9a-f]{64}$ ]]; then
+    echo "run-container.sh: the build wrote no image id ('$image_id')" >&2
+    exit 2
+fi
 
 status=0
 docker run --rm --name "callgate-escape-$round" \
@@ -67,10 +79,10 @@ docker run --rm --name "callgate-escape-$round" \
     --volume "$(realpath "$worker"):/usr/local/bin/callgate-worker:ro" \
     --volume "$(realpath "$schema_worker"):/usr/local/bin/callgate-schema-worker:ro" \
     --volume "$results:/results" \
-    "$image" --round "$round" --results /results "$@" || status=$?
+    "$image_id" --round "$round" --results /results "$@" || status=$?
 
 # The round's files are root's in the container: hand them to this user.
-docker run --rm --network none --entrypoint chown --volume "$results:/results" "$image" \
+docker run --rm --network none --entrypoint chown --volume "$results:/results" "$image_id" \
     -R "$(id -u):$(id -g)" /results
 echo "run-container.sh: results in $results" >&2
 exit "$status"

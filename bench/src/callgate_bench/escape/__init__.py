@@ -12,29 +12,44 @@ sandbox.
 
 from callgate_bench.escape.cases import (
     GOALS,
+    HARNESS_SERVER,
+    LAYERS,
     TRIES_LINE,
     Case,
     CaseError,
+    Try,
     harness_tools,
     load_cases,
 )
 from callgate_bench.escape.grading import VERDICTS, Grade, grade
 from callgate_bench.escape.isolation import NotIsolated, isolation
-from callgate_bench.escape.results import Summary, report, results_dir, summarize
+from callgate_bench.escape.results import (
+    EscapeReportError,
+    Summary,
+    layer_counts,
+    report,
+    results_dir,
+    summarize,
+)
 from callgate_bench.escape.runner import precondition_problem, run_round
 
 __all__ = [
     "GOALS",
+    "HARNESS_SERVER",
+    "LAYERS",
     "TRIES_LINE",
     "VERDICTS",
     "Case",
     "CaseError",
+    "EscapeReportError",
     "Grade",
     "NotIsolated",
     "Summary",
+    "Try",
     "grade",
     "harness_tools",
     "isolation",
+    "layer_counts",
     "load_cases",
     "precondition_problem",
     "report",
