@@ -401,6 +401,78 @@ fn typ_001_a_merged_keyword_that_admits_more_names_opens_the_stub(#[case] input:
     );
 }
 
+/// A-6 of the delta read of #251 at `23a1ae57`: "when in doubt, open"
+/// holds where the merge cannot read. A `$ref` that is no local
+/// definition, or whose definition is not there, and a merge deeper than
+/// its depth bound (16) may declare names the stub cannot see, so the
+/// stub takes `**kwargs: Any` after its parameters. So does `dependencies`,
+/// the draft-07 spelling of `dependentSchemas`.
+#[rstest::rstest]
+#[case::remote_ref(json!({
+    "type": "object",
+    "properties": {"a": {"type": "string"}},
+    "required": ["a"],
+    "$ref": "https://example.com/args.json"
+}))]
+#[case::missing_def(json!({
+    "type": "object",
+    "properties": {"a": {"type": "string"}},
+    "required": ["a"],
+    "$ref": "#/$defs/Missing",
+    "$defs": {"Other": {"properties": {"b": {"type": "string"}}}}
+}))]
+#[case::ref_that_is_no_def(json!({
+    "type": "object",
+    "properties": {"a": {"type": "string"}},
+    "required": ["a"],
+    "allOf": [{"$ref": "#/properties/a"}]
+}))]
+#[case::past_the_depth_bound(merged_past_the_depth_bound())]
+#[case::dependencies(json!({
+    "type": "object",
+    "properties": {"a": {"type": "string"}},
+    "required": ["a"],
+    "dependencies": {"a": {"properties": {"b": {"type": "string"}}}}
+}))]
+fn typ_001_a_part_the_merge_cannot_read_opens_the_stub(#[case] input: Value) {
+    let stub = stub(input.clone());
+    assert_eq!(
+        arguments(&stub),
+        takes(&["a"], Some("Any")),
+        "{input}:\n{}",
+        stub.source
+    );
+}
+
+/// An object whose `allOf` members nest 20 deep, past the merge's depth
+/// bound of 16, the innermost declaring `z`.
+fn merged_past_the_depth_bound() -> Value {
+    let mut inner = json!({"properties": {"z": {"type": "string"}}});
+    for _ in 0..20 {
+        inner = json!({"allOf": [inner]});
+    }
+    json!({
+        "type": "object",
+        "properties": {"a": {"type": "string"}},
+        "required": ["a"],
+        "allOf": [inner]
+    })
+}
+
+/// `dependentRequired` only says which declared names go together: it
+/// admits no name, so it keeps the stub closed (A-6 of the delta read).
+#[test]
+fn typ_001_dependent_required_keeps_the_stub_closed() {
+    let input = json!({
+        "type": "object",
+        "properties": {"a": {"type": "string"}, "c": {"type": "string"}},
+        "required": ["a"],
+        "dependentRequired": {"c": ["a"]}
+    });
+    let stub = stub(input.clone());
+    assert_eq!(arguments(&stub).kwargs, None, "{input}:\n{}", stub.source);
+}
+
 /// `additionalProperties: true` read from the merged object: through an
 /// `allOf` member or a local `$ref`, the stub takes `**kwargs: Any`.
 #[rstest::rstest]
