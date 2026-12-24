@@ -35,7 +35,8 @@ use super::{
 use crate::listing::Lookup;
 use crate::recorded::{Recorded, Served};
 use crate::script::{
-    BeforeClaim, RowKind, before_claim, claimed, end_claimed_missing, ended_answer, ending, joined,
+    BeforeClaim, RowKind, before_claim, claimed, end_claimed_missing, ended_answer, ending, found_end,
+    joined,
     journal_decided_once, kept_refusal, let_go, lost_claim, missing_request, retried_row, take,
     take_retried, unread_request, waiting_run,
 };
@@ -603,6 +604,12 @@ impl Calls {
                 return kept.answer;
             }
         };
+        // Ended already: nothing is sent and the request's answer is not
+        // journaled after the end (item 3 of the architect's delta read of
+        // #466 at `b757a8dd`).
+        if recorded.ended() {
+            return found_end(self, suspensions, &row, claim, recorded.entries(), None).await;
+        }
         // The request's answer is in the run's chain once before its end,
         // however the run ends from here (E of the architect's review of
         // #396): journaled now, unless an earlier claimer of the run got it

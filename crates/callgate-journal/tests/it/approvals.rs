@@ -34,6 +34,7 @@ fn pending(id: &str, expires_at_ms: u64) -> ApprovalRow {
         approver: None,
         channel: None,
         decided_ms: None,
+        closed: false,
     }
 }
 
