@@ -32,8 +32,11 @@
 //!   removes both files, and the next hit holds again. The others hold
 //!   once; after their release, later hits go on at once.
 //! - **The WAL, read from its file.** No test runs a checkpoint of its
-//!   own on `serve`'s store. A restart is seen as the checkpoint sequence in the `-wal`
-//!   header (bytes 12 to 15) moving on. The WAL in use is its frames whose
+//!   own on `serve`'s store. A restart is seen as the first salt in the
+//!   `-wal` header (bytes 16 to 19) moving on: SQLite adds 1 to it at every
+//!   restart, whichever connection makes it, where the checkpoint sequence
+//!   (bytes 12 to 15) is the restarting connection's own count (#472). The
+//!   WAL in use is its frames whose
 //!   salts are the header's. A record "in `journal.db`" is in a copy of
 //!   `journal.db` alone, without its `-wal`, read while no checkpoint
 //!   wrote the file: SQLite's own counters in the `-shm` tell (#456).
@@ -326,19 +329,14 @@ async fn script(client: &Client, tool: &str, times: u64) {
     call(client, "execute_code", json!({"code": code})).await;
 }
 
-/// The `-wal` file's checkpoint sequence, which each restart moves on;
-/// `None` without a header.
-fn wal_checkpoint_sequence(wal: &Path) -> Option<u32> {
-    let bytes = std::fs::read(wal).ok()?;
-    let field = bytes.get(12..16)?;
-    Some(u32::from_be_bytes(field.try_into().ok()?))
-}
-
-/// The `-wal` header's first salt (#472). SQLite adds 1 to it at every
-/// restart, whichever connection restarts the WAL. The checkpoint sequence
-/// ([`wal_checkpoint_sequence`]) is the restarting connection's own count:
-/// two connections that each restart the WAL once both write 1, so it
-/// tells restarts apart only when one connection makes them all.
+/// The `-wal` header's first salt (#472); `None` without a header. SQLite
+/// adds 1 to it at every restart, whichever connection restarts the WAL,
+/// so every check of whether the WAL restarted reads it. The header's
+/// checkpoint sequence (bytes 12 to 15) is the restarting connection's own
+/// count: two connections that each restart the WAL once both write 1, so
+/// it tells restarts apart only when one connection makes them all, which
+/// is a property of the code under test, not of the test. No test reads it
+/// to decide anything; [`WalState`] shows it in failure messages.
 fn wal_first_salt(wal: &Path) -> Option<u32> {
     let bytes = std::fs::read(wal).ok()?;
     let field = bytes.get(16..20)?;
@@ -368,12 +366,13 @@ fn wal_in_use(wal: &Path) -> u64 {
     frames * page
 }
 
-/// Waits until the WAL's checkpoint sequence is no longer `before`,
+/// Waits until the WAL's first salt ([`wal_first_salt`]) is no longer
+/// `before`: the WAL restarted, whichever connection restarted it,
 /// making a call of `client`'s every 200 ms when one is given, so a task
 /// that waits for a commit gets one.
 async fn restarted(setup: &Setup, before: Option<u32>, client: Option<&Client>, after: &str) {
     let deadline = Instant::now() + WITHIN;
-    while wal_checkpoint_sequence(&setup.wal()) == before {
+    while wal_first_salt(&setup.wal()) == before {
         assert!(
             Instant::now() < deadline,
             "the WAL did not restart within {WITHIN:?} after {after}"
@@ -853,11 +852,11 @@ async fn jrn_001_a_call_restarts_the_wal_itself_while_the_task_waits_to() {
          serve's log:\n{}",
         std::fs::read_to_string(&serve.log).unwrap_or_default()
     );
-    let before = wal_checkpoint_sequence(&setup.wal()).expect("a WAL header");
+    let before = wal_first_salt(&setup.wal()).expect("a WAL header");
     note(&serve.client).await;
     let after = WalState::read(&setup);
     assert_eq!(
-        wal_checkpoint_sequence(&setup.wal()),
+        wal_first_salt(&setup.wal()),
         Some(before.wrapping_add(1)),
         "the call's commit did not restart the WAL: at `before` {at_before:?}, after the \
          call {after:?}; serve's log:\n{}",
@@ -890,7 +889,7 @@ async fn jrn_001_a_restart_write_a_reader_keeps_from_restarting_counts_no_restar
     finished_runs(&setup.journal(), 1).await;
     setup.held("quiet").await;
     let (pool, snapshot) = snapshot(&setup.journal()).await;
-    let sequence = wal_checkpoint_sequence(&setup.wal()).expect("a WAL header");
+    let salt = wal_first_salt(&setup.wal()).expect("a WAL header");
     let before = counts(&setup.journal()).await;
     let writes = restart_writes(&setup.journal()).await;
     let in_use = wal_in_use(&setup.wal());
@@ -910,8 +909,8 @@ async fn jrn_001_a_restart_write_a_reader_keeps_from_restarting_counts_no_restar
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert_eq!(
-        wal_checkpoint_sequence(&setup.wal()),
-        Some(sequence),
+        wal_first_salt(&setup.wal()),
+        Some(salt),
         "the WAL restarted under the reader"
     );
     assert_eq!(
@@ -964,7 +963,7 @@ async fn jrn_001_a_close_whose_restart_a_reader_blocks_counts_the_close_and_no_r
     setup.held("close").await;
     let before = counts(&setup.journal()).await;
     let writes = restart_writes(&setup.journal()).await;
-    let sequence = wal_checkpoint_sequence(&setup.wal()).expect("a WAL header");
+    let salt = wal_first_salt(&setup.wal()).expect("a WAL header");
     first.let_go().await;
     let latest = Snapshot::begin(&setup.journal()).await;
     setup.release("close");
@@ -983,8 +982,8 @@ async fn jrn_001_a_close_whose_restart_a_reader_blocks_counts_the_close_and_no_r
         tokio::time::sleep(Duration::from_millis(10)).await;
     };
     assert_eq!(
-        wal_checkpoint_sequence(&setup.wal()),
-        Some(sequence),
+        wal_first_salt(&setup.wal()),
+        Some(salt),
         "the WAL restarted under the reader"
     );
     assert_eq!(
@@ -1032,7 +1031,7 @@ async fn jrn_001_a_case_2_restart_a_reader_blocks_counts_the_checkpoint_and_no_r
     let serve = setup.serve("serve", &["trigger", "bound_checkpoint"]).await;
     note(&serve.client).await;
     setup.held("trigger").await;
-    let sequence = wal_checkpoint_sequence(&setup.wal()).expect("a WAL header");
+    let salt = wal_first_salt(&setup.wal()).expect("a WAL header");
     // The writes go on until a turn's end starts the job, which then holds
     // the turn: a write after that waits for the job, so the writes run
     // beside the wait for the hold, and are let go only after it.
@@ -1067,8 +1066,8 @@ async fn jrn_001_a_case_2_restart_a_reader_blocks_counts_the_checkpoint_and_no_r
     }
     let during = counts(&setup.journal()).await;
     assert_eq!(
-        wal_checkpoint_sequence(&setup.wal()),
-        Some(sequence),
+        wal_first_salt(&setup.wal()),
+        Some(salt),
         "the WAL restarted under the reader"
     );
     assert_eq!(
@@ -1121,7 +1120,7 @@ async fn jrn_001_a_restart_write_with_no_reader_counts_its_restart() {
     call(&serve.client, "get_tool", json!({"name": "svc.note"})).await;
     finished_runs(&setup.journal(), 1).await;
     setup.held("quiet").await;
-    let sequence = wal_checkpoint_sequence(&setup.wal()).expect("a WAL header");
+    let salt = wal_first_salt(&setup.wal()).expect("a WAL header");
     let before = counts(&setup.journal()).await;
     let writes = restart_writes(&setup.journal()).await;
     setup.release("quiet");
@@ -1137,8 +1136,8 @@ async fn jrn_001_a_restart_write_with_no_reader_counts_its_restart() {
         "the restart write is counted as one"
     );
     assert_eq!(
-        wal_checkpoint_sequence(&setup.wal()),
-        Some(sequence.wrapping_add(1)),
+        wal_first_salt(&setup.wal()),
+        Some(salt.wrapping_add(1)),
         "the restart write did not restart the WAL once"
     );
     serve.stop().await;
@@ -1188,7 +1187,7 @@ async fn jrn_001_a_close_with_no_reader_counts_the_close_and_its_restart() {
     setup.held("close").await;
     let before = counts(&setup.journal()).await;
     let writes = restart_writes(&setup.journal()).await;
-    let sequence = wal_checkpoint_sequence(&setup.wal()).expect("a WAL header");
+    let salt = wal_first_salt(&setup.wal()).expect("a WAL header");
     first.let_go().await;
     setup.release("close");
     gone_on(&setup, "close").await;
@@ -1206,8 +1205,8 @@ async fn jrn_001_a_close_with_no_reader_counts_the_close_and_its_restart() {
         tokio::time::sleep(Duration::from_millis(10)).await;
     };
     assert_eq!(
-        wal_checkpoint_sequence(&setup.wal()),
-        Some(sequence.wrapping_add(1)),
+        wal_first_salt(&setup.wal()),
+        Some(salt.wrapping_add(1)),
         "the close did not restart the WAL once"
     );
     assert_eq!(
@@ -1380,10 +1379,10 @@ async fn jrn_001_a_restart_write_with_nothing_else_to_count_restarts_the_wal_on_
         call(&serve.client, "get_tool", json!({"name": "svc.note"})).await;
         finished_runs(&setup.journal(), n).await;
         setup.held("checkpoint").await;
-        let sequence = wal_checkpoint_sequence(&setup.wal());
-        assert!(sequence.is_some(), "{name}: no WAL after a call");
+        let salt = wal_first_salt(&setup.wal());
+        assert!(salt.is_some(), "{name}: no WAL after a call");
         setup.release("checkpoint");
-        restarted(&setup, sequence, None, &format!("{name}'s call")).await;
+        restarted(&setup, salt, None, &format!("{name}'s call")).await;
         serve.stop().await;
         let counted = counts(&setup.journal()).await;
         assert_eq!(
@@ -1450,9 +1449,9 @@ async fn jrn_001_a_store_from_before_restart_writes_gets_the_column_and_keeps_it
         "restart writes on a store from before the column"
     );
     assert_eq!(counts(&setup.journal()).await, seeded, "the totals kept");
-    let sequence = wal_checkpoint_sequence(&setup.wal());
+    let salt = wal_first_salt(&setup.wal());
     setup.release("checkpoint");
-    restarted(&setup, sequence, None, "the call").await;
+    restarted(&setup, salt, None, "the call").await;
     assert_eq!(
         written_past(&setup, 0, "the restart write").await,
         1,
@@ -1483,10 +1482,10 @@ async fn jrn_001_past_b_with_the_task_stopped_one_commit_checkpoints_under_the_t
     note(&serve.client).await;
     setup.held("trigger").await;
 
-    let first = wal_checkpoint_sequence(&setup.wal()).expect("a WAL header");
+    let first = wal_first_salt(&setup.wal()).expect("a WAL header");
     let mut in_use = wal_in_use(&setup.wal());
     let mut scripts = 0;
-    while wal_checkpoint_sequence(&setup.wal()) == Some(first) {
+    while wal_first_salt(&setup.wal()) == Some(first) {
         assert!(
             in_use <= WAL_BOUND,
             "the WAL holds {in_use} bytes, past B, and no commit checkpointed it"
@@ -1505,7 +1504,7 @@ async fn jrn_001_past_b_with_the_task_stopped_one_commit_checkpoints_under_the_t
         // after the task is late starts the job. A WAL that stays past B
         // for the hang bound fails here.
         let deadline = Instant::now() + WITHIN;
-        while wal_checkpoint_sequence(&setup.wal()) == Some(first)
+        while wal_first_salt(&setup.wal()) == Some(first)
             && wal_in_use(&setup.wal()) > WAL_BOUND
         {
             assert!(
@@ -1515,7 +1514,7 @@ async fn jrn_001_past_b_with_the_task_stopped_one_commit_checkpoints_under_the_t
             note(&serve.client).await;
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
-        if wal_checkpoint_sequence(&setup.wal()) == Some(first) {
+        if wal_first_salt(&setup.wal()) == Some(first) {
             in_use = wal_in_use(&setup.wal());
         }
     }
@@ -1524,7 +1523,7 @@ async fn jrn_001_past_b_with_the_task_stopped_one_commit_checkpoints_under_the_t
         "the WAL restarted at {in_use} bytes and one script, before it passed B"
     );
     assert_eq!(
-        wal_checkpoint_sequence(&setup.wal()),
+        wal_first_salt(&setup.wal()),
         Some(first.wrapping_add(1)),
         "more than one restart"
     );
@@ -1633,7 +1632,7 @@ async fn jrn_001_with_writes_inside_every_checkpoint_the_task_closes_the_cycle_o
     note(&serve.client).await;
     setup.release("checkpoint");
 
-    let first = wal_checkpoint_sequence(&setup.wal()).expect("a WAL header");
+    let first = wal_first_salt(&setup.wal()).expect("a WAL header");
     let mut past_r = false;
     let mut checkpoints = 0;
     loop {
@@ -1641,7 +1640,7 @@ async fn jrn_001_with_writes_inside_every_checkpoint_the_task_closes_the_cycle_o
         let deadline = Instant::now() + WITHIN;
         while !held("checkpointed") && !held("close") {
             assert_eq!(
-                wal_checkpoint_sequence(&setup.wal()),
+                wal_first_salt(&setup.wal()),
                 Some(first),
                 "the WAL restarted with no close"
             );
@@ -1662,7 +1661,7 @@ async fn jrn_001_with_writes_inside_every_checkpoint_the_task_closes_the_cycle_o
             "the task went to its restart write with a reader holding frames"
         );
         assert_eq!(
-            wal_checkpoint_sequence(&setup.wal()),
+            wal_first_salt(&setup.wal()),
             Some(first),
             "the WAL restarted with no close"
         );
@@ -1711,7 +1710,7 @@ async fn jrn_001_with_writes_inside_every_checkpoint_the_task_closes_the_cycle_o
         "the task went to close again after its restart"
     );
     assert_eq!(
-        wal_checkpoint_sequence(&setup.wal()),
+        wal_first_salt(&setup.wal()),
         Some(first.wrapping_add(1)),
         "the close restarts the WAL once"
     );
@@ -1823,7 +1822,7 @@ async fn jrn_001_a_close_a_reader_keeps_from_finishing_waits_a_quiet_interval_to
     // The note's frames are not copied yet; the reader holds the frames
     // written after it.
     let snapshot = Snapshot::begin(&setup.journal()).await;
-    let first = wal_checkpoint_sequence(&setup.wal()).expect("a WAL header");
+    let first = wal_first_salt(&setup.wal()).expect("a WAL header");
 
     // Past R by the quiet trigger: the first close, which the reader keeps
     // from finishing. A cycle that copies frames (the first copies the
@@ -1867,7 +1866,7 @@ async fn jrn_001_a_close_a_reader_keeps_from_finishing_waits_a_quiet_interval_to
         "a close that fell short wrote its count"
     );
     assert_eq!(
-        wal_checkpoint_sequence(&setup.wal()),
+        wal_first_salt(&setup.wal()),
         Some(first),
         "the WAL restarted with a reader holding frames"
     );
@@ -2013,7 +2012,7 @@ async fn jrn_001_a_reader_holding_the_wal_past_b_is_warned_about_once_until_it_r
             "round {round}: more writes past B warned again"
         );
 
-        let before = wal_checkpoint_sequence(&setup.wal());
+        let before = wal_first_salt(&setup.wal());
         snapshot.rollback().await.expect("the reader lets go");
         pool.close().await;
         restarted(&setup, before, Some(&serve.client), "the reader let go").await;
@@ -2146,7 +2145,7 @@ async fn jrn_001_two_serves_on_one_store_keep_answering_and_the_wal_under_b() {
         a_checkpoint_is_busy(&setup.journal()),
         "holding WAL_CKPT_LOCK did not make another process's checkpoint busy"
     );
-    let before = wal_checkpoint_sequence(&setup.wal());
+    let before = wal_first_salt(&setup.wal());
     let until = Instant::now() + Duration::from_secs(3);
     while Instant::now() < until {
         note(&one.client).await;
@@ -2154,7 +2153,7 @@ async fn jrn_001_two_serves_on_one_store_keep_answering_and_the_wal_under_b() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert_eq!(
-        wal_checkpoint_sequence(&setup.wal()),
+        wal_first_salt(&setup.wal()),
         before,
         "the WAL restarted while another checkpoint was in progress"
     );
@@ -2738,7 +2737,7 @@ async fn jrn_001_doctor_warns_while_the_wal_is_past_b_and_for_a_day_after_a_read
     assert!(fix.contains(READER_FIX), "{fix}");
 
     // The reader lets go; `serve` restarts the WAL and stops, leaving none.
-    let before = wal_checkpoint_sequence(&setup.wal());
+    let before = wal_first_salt(&setup.wal());
     snapshot.rollback().await.expect("the reader lets go");
     pool.close().await;
     restarted(&setup, before, Some(&serve.client), "the reader let go").await;
@@ -2797,9 +2796,9 @@ async fn jrn_001_doctor_warns_for_a_day_after_the_writers_checkpointed_past_b() 
     let serve = setup.serve("serve", &["trigger"]).await;
     note(&serve.client).await;
     setup.held("trigger").await;
-    let first = wal_checkpoint_sequence(&setup.wal()).expect("a WAL header");
+    let first = wal_first_salt(&setup.wal()).expect("a WAL header");
     let mut scripts = 0;
-    while wal_checkpoint_sequence(&setup.wal()) == Some(first) {
+    while wal_first_salt(&setup.wal()) == Some(first) {
         script(&serve.client, "blob", 1).await;
         scripts += 1;
         assert!(scripts < 64, "the WAL never restarted");
@@ -3150,7 +3149,7 @@ async fn jrn_001_a_reader_that_lets_go_past_b_leaves_the_checkpoint_to_the_live_
     }
     reader_warnings(&serve, 1, "the reader holds the WAL past B").await;
 
-    let before = wal_checkpoint_sequence(&setup.wal());
+    let before = wal_first_salt(&setup.wal());
     let counted = counts(&setup.journal()).await;
     snapshot.rollback().await.expect("the reader lets go");
     pool.close().await;
@@ -3197,7 +3196,7 @@ async fn jrn_001_under_fsync_the_task_checkpoints_and_restarts_off_the_call_path
         0,
         "a decision reached journal.db while the task was held before its checkpoint"
     );
-    let before = wal_checkpoint_sequence(&setup.wal());
+    let before = wal_first_salt(&setup.wal());
     let counted = counts(&setup.journal()).await;
     setup.release("checkpoint");
     restarted(&setup, before, None, "the task was let go").await;
@@ -3583,7 +3582,7 @@ async fn jrn_001_with_the_task_ended_a_writer_keeps_b_at_once_and_says_the_task_
         }
     }
 
-    let first = wal_checkpoint_sequence(&setup.wal());
+    let first = wal_first_salt(&setup.wal());
     let mut scripts = 0;
     while wal_in_use(&setup.wal()) <= WAL_BOUND {
         script(&serve.client, "blob", 1).await;
@@ -3644,7 +3643,7 @@ async fn jrn_001_an_idle_serve_past_r_with_a_reader_holding_writes_nothing_until
     // `trigger`, not `quiet`: a `quiet` let go stands for every later
     // quiet time too, so the closes would come with no quiet interval.
     setup.release("trigger");
-    let first = wal_checkpoint_sequence(&setup.wal()).expect("a WAL header");
+    let first = wal_first_salt(&setup.wal()).expect("a WAL header");
     let mut scripts = 0;
     while wal_in_use(&setup.wal()) <= WAL_CLOSE {
         script(&serve.client, "blob", 1).await;
@@ -3749,7 +3748,7 @@ async fn jrn_001_past_b_for_ten_seconds_serve_warns_once_though_no_case_warned()
         .await;
     note(&serve.client).await;
     setup.held("quiet").await;
-    let first = wal_checkpoint_sequence(&setup.wal()).expect("a WAL header");
+    let first = wal_first_salt(&setup.wal()).expect("a WAL header");
     let mut reader = snapshot(&setup.journal()).await;
 
     // Up to B and past it, one 4 MiB script a step.
@@ -3817,7 +3816,7 @@ async fn jrn_001_past_b_for_ten_seconds_serve_warns_once_though_no_case_warned()
          past B"
     );
     assert_eq!(
-        wal_checkpoint_sequence(&setup.wal()),
+        wal_first_salt(&setup.wal()),
         Some(first),
         "the WAL restarted"
     );
