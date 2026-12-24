@@ -292,6 +292,9 @@ def _schema_of(version: int) -> dict[str, Any]:
         schema["properties"]["schema_version"] = {"const": version}
         efficiency = schema["properties"]["efficiency"]
         efficiency["required"] = [k for k in efficiency["required"] if k not in _TIMING]
+        # Which conditions have a callgate time is schema 3's rule (fix 2 of
+        # the review of #473); schema 2 had no such figure.
+        schema.pop("allOf", None)
     return schema
 
 
