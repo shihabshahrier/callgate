@@ -1213,6 +1213,10 @@ mod tests {
         assert_eq!(calls[2]["decision"], Value::Null, "refused before the gate");
         assert_eq!(calls[2]["result"]["status"], "rejected");
         assert_eq!(calls[2]["result"]["error_code"], "unknown_tool");
+        assert_eq!(
+            calls[2]["result"]["at"], "1970-01-01T00:00:01.006Z",
+            "a call refused before the gate has its time too (#445)"
+        );
         assert_eq!(json["output"], "printed\n");
         assert_eq!(json["run"]["output_size"], 77);
         assert_eq!(json["run"]["started_at"], "1970-01-01T00:00:01.000Z");

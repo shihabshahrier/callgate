@@ -120,10 +120,10 @@ def _approval(end: int, latency_ms: Any, **fields: Any):
 
 
 def _document(calls: list[dict[str, Any]], approvals: list[dict[str, Any]] | None = None):
+    # As `runs show --json` gives a document: the run's own fields, its
+    # state among them, under `run`.
     return {
-        "id": "run_1",
-        "mode": "code",
-        "state": "done",
+        "run": {"id": "run_1", "mode": "code", "state": "done", "status": "ok"},
         "calls": calls,
         "approvals": approvals or [],
         "approvals_invalid": [],
