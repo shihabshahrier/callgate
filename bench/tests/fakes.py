@@ -654,11 +654,15 @@ def dogfood_round(
     run: dict[str, Any] | None = None,
     prices: dict[str, Any] | None = None,
     name: str = "exp-008-test",
+    order: str | None = None,
+    estimate_input_tokens: int = 1,
 ) -> Path:
     """Write a dogfood round for ``provider`` against ``fake``; return its path.
 
-    The estimates are 1 token an attempt, so the dry-run estimate never stops
-    a run; ``budget_usd`` is enforced on real usage.
+    The estimates are ``estimate_input_tokens`` (1) input tokens and 1 output
+    token an attempt, so by default the dry-run estimate never stops a run;
+    ``budget_usd`` is enforced on real usage. ``order`` is the round's
+    `order`, left out when None.
     """
     from callgate_bench.dogfood import load_tasks
 
@@ -682,6 +686,8 @@ def dogfood_round(
     }
     if task_ids is not None:
         config["task_ids"] = task_ids
+    if order is not None:
+        config["order"] = order
     config["models"] = [model]
     if run:
         config["run"] = run
@@ -690,7 +696,7 @@ def dogfood_round(
     estimates = {
         "dogfood": {
             "tasks": len(load_tasks()),
-            **{c: {"input_tokens": 1, "output_tokens": 1} for c in conditions},
+            **{c: {"input_tokens": estimate_input_tokens, "output_tokens": 1} for c in conditions},
         }
     }
     (directory / "estimates.toml").write_text(dump_toml(estimates))
