@@ -15,6 +15,9 @@ mod common;
 mod injection;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod leaks;
+// Hostile JSON where callgate reads it from outside (#331).
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod json_advisories;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod protocol;
 #[cfg(any(target_os = "linux", target_os = "macos"))]

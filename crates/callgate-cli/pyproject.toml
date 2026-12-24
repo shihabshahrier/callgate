@@ -10,6 +10,11 @@ name = "callgate"
 description = "callgate: code mode with one gate for every MCP tool call (pre-alpha: config check only)"
 readme = "README.md"
 license = "Apache-2.0"
+# Every artifact carries NOTICE and each license text NOTICE names (ADR-020;
+# #315), and LICENSE once the repository has it (O1). maturin puts them in
+# the wheel's .dist-info/licenses/ and in the sdist (PEP 639); a pattern that
+# matches no file adds nothing.
+license-files = ["LICEN[CS]E*", "NOTICE", "licenses/*"]
 requires-python = ">=3.9"
 dynamic = ["version"]
 keywords = ["mcp", "agents", "policy", "sandbox", "code-mode"]
