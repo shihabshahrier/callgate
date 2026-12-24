@@ -6883,13 +6883,14 @@ async fn app_006_a_run_with_a_later_call_out_ends_unknown_outcome_at_it_though_i
 /// `run_finished` journaled, and its row keeps its answer. The row is then
 /// left as a claimer that journaled the end and stopped before it kept the
 /// answer leaves it: claimed, its lease long past, nothing kept. The next
-/// claimer (a
-/// script's replay, a plan's continuation, a one-call run's send) finds
-/// the end in the chain it reads under its claim: it replays nothing,
-/// sends nothing and journals nothing, so the chain is the same after it.
-/// The end is of a kind the journal cannot give again, so the row is
-/// removed and the answer is `unknown_run`. Before, the claimer replayed
-/// the run after its end.
+/// claimer (a script's replay, a plan's continuation, a one-call run's
+/// send) finds the end in the chain it reads under its claim: it replays
+/// nothing, sends nothing and journals nothing, so the chain is the same
+/// after it. The end is of a kind the journal cannot give again. A
+/// script's row is removed and the answer is `unknown_run`; a one-call
+/// run, whose call was sent, answers `unknown_outcome`, kept on its row.
+/// Before, a script was replayed after its end, and a one-call run
+/// journaled a second one.
 #[rstest::rstest]
 #[case::script(Stored::Script)]
 #[case::plan(Stored::Plan)]
@@ -6931,10 +6932,14 @@ async fn app_006_a_claimer_of_each_kind_that_finds_an_end_replays_nothing(#[case
         1,
         "{kind:?}: the refund was sent again"
     );
-    assert_eq!(code_of(&next), "unknown_run", "{kind:?}: {next}");
+    let (code, row) = match kind {
+        Stored::Script | Stored::Plan => ("unknown_run", None),
+        Stored::Call => ("unknown_outcome", Some((true, true))),
+    };
+    assert_eq!(code_of(&next), code, "{kind:?}: {next}");
     assert_eq!(
         stored_row(setup.path(), &run).await,
-        None,
-        "{kind:?}: the row of an end of another kind stays"
+        row,
+        "{kind:?}: the row"
     );
 }
