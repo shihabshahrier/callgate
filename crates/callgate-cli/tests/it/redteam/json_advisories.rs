@@ -494,3 +494,42 @@ async fn tru_002_protocol_a_key_that_is_not_utf8_gets_an_answer_in_utf8() {
     assert_no_crash("a tool result", &stderr);
     assert_journal_utf8("a tool result", project.dir()).await;
 }
+
+// --- an answer callgate cannot read ----------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tru_002_protocol_a_stdio_answer_callgate_cannot_read_fails_its_call_at_once() {
+    // #453, found with #331's 0659 case. A stdio answer whose line is not JSON
+    // (a byte that is not UTF-8, or JSON cut short) breaks the protocol
+    // (errors.md, `protocol_error`), as an answer the scan refuses does:
+    // the call fails with `protocol_error` at once, not after its
+    // `timeout` (60 s here) as `timeout`, which says the call "may or may
+    // not have taken effect". The same server's next call answers.
+    let mut not_utf8 =
+        br#"{"content":[{"type":"text","text":"pong"}],"structuredContent":"#.to_vec();
+    not_utf8.extend_from_slice(NOT_UTF8_KEY);
+    not_utf8.push(b'}');
+    let mut wrong = Vec::new();
+    for (what, result) in [
+        ("a byte that is not UTF-8", not_utf8),
+        ("JSON cut short", br#"{"content":["#.to_vec()),
+    ] {
+        let (project, _scripts) = raw_project(&result, "60s");
+        let serve = Serve::start(&project).await;
+        let (refused, took) = serve.call("svc__bomb").await;
+        let (clean, _) = serve.call("svc__ping").await;
+        let stderr = serve.stop().await;
+        let structured = refused.structured_content.clone().unwrap_or(Value::Null);
+        if structured["code"] != "protocol_error" || took >= AT_ONCE {
+            wrong.push(format!(
+                "{what}: {} after {took:?}, not protocol_error at once",
+                structured["code"]
+            ));
+        }
+        if text(&clean) != "pong" {
+            wrong.push(format!("{what}: the next call: {}", text(&clean)));
+        }
+        assert_no_crash(what, &stderr);
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
