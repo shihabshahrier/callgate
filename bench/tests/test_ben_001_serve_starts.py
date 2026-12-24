@@ -384,10 +384,13 @@ def test_ben_001_the_escalation_signals_the_group_of_a_leader_gone_already() -> 
 
     from callgate_bench import runner
 
+    # The grandchild says "ready" once it ignores SIGTERM, on the pipe it
+    # shares with its parent, so no signal reaches it before.
     code = (
         "import subprocess, sys\n"
         "child = subprocess.Popen([sys.executable, '-I', '-c', "
-        "'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)'])\n"
+        "'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN);"
+        " print(\"ready\", flush=True); time.sleep(60)'])\n"
         "print(child.pid, flush=True)\n"
     )
     leader = subprocess.Popen(
@@ -395,6 +398,7 @@ def test_ben_001_the_escalation_signals_the_group_of_a_leader_gone_already() -> 
     )
     assert leader.stdout is not None
     grandchild = int(leader.stdout.readline())
+    assert leader.stdout.readline() == b"ready\n"
     leader.wait(timeout=10)
     try:
         assert os.getpgid(grandchild) == leader.pid, "the grandchild left its group"
