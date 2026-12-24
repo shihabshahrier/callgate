@@ -15,6 +15,13 @@
 //!   tool, an unknown, missing or mistyped argument, a positional argument,
 //!   or a tool called by its bare name. The call sites come from parsing the
 //!   script, under every name the worker binds.
+//! - **Only what is certain** (A of the architect's review of #251). A
+//!   diagnostic counts only when the innermost call around it is the tool
+//!   call: one inside another call in a tool call's argument is that call's,
+//!   and the run decides it. A mistyped argument refuses only when its value
+//!   is a literal constant, whose value the check knows; any other value's
+//!   type is what `ty` infers, which a script that runs can contradict, so it
+//!   is left to the host's schema check when the call is made.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -27,7 +34,7 @@ use callgate_proto::typecheck::{
 use monty_type_checking::{SourceFile, TypeCheckContext, TypeChecker};
 use monty_types::{ModuleStub, TypeCheckingConfig, TypeCheckingFormat};
 use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
-use ruff_python_ast::{Expr, Stmt};
+use ruff_python_ast::{Expr, FStringPartRef, Stmt, UnaryOp};
 use ruff_text_size::{Ranged, TextRange, TextSize};
 use serde_json::Value;
 
@@ -292,14 +299,19 @@ enum Target {
 struct Site {
     range: TextRange,
     func: TextRange,
+    /// Its arguments, within the parentheses.
+    arguments: TextRange,
     target: Target,
-    /// Each keyword argument: its name, and its whole range.
-    keywords: Vec<(String, TextRange)>,
+    /// Each keyword argument: its name, its whole range, and whether its
+    /// value is a literal constant ([`is_literal`]).
+    keywords: Vec<(String, TextRange, bool)>,
 }
 
 /// The script's calls, under every name the worker binds.
 struct Sites {
     sites: Vec<Site>,
+    /// The arguments of every call in the script, a tool call's or not.
+    arguments: Vec<TextRange>,
 }
 
 impl Sites {
@@ -322,11 +334,27 @@ impl Sites {
             names: &names,
             stubs,
             sites: Vec::new(),
+            arguments: Vec::new(),
         };
         for statement in &module.body {
             calls.visit_stmt(statement);
         }
-        Sites { sites: calls.sites }
+        Sites {
+            sites: calls.sites,
+            arguments: calls.arguments,
+        }
+    }
+
+    /// Whether `offset` falls in the arguments of another call inside
+    /// `site`'s arguments (A2 of the review of #251): a diagnostic there is
+    /// about that call, such as `names.index(key)` in `limit=`, not about
+    /// the tool call around it.
+    fn in_inner_call(&self, site: &Site, offset: TextSize) -> bool {
+        self.arguments.iter().any(|arguments| {
+            *arguments != site.arguments
+                && site.arguments.contains_range(*arguments)
+                && arguments.contains_inclusive(offset)
+        })
     }
 
     /// The innermost call to a tool, or by a bare name, around `offset`.
@@ -402,6 +430,7 @@ struct Calls<'a> {
     names: &'a HashMap<String, Ref>,
     stubs: &'a Stubs,
     sites: Vec<Site>,
+    arguments: Vec<TextRange>,
 }
 
 impl Calls<'_> {
@@ -448,26 +477,59 @@ impl Calls<'_> {
 
 impl<'a> Visitor<'a> for Calls<'_> {
     fn visit_expr(&mut self, expr: &'a Expr) {
-        if let Expr::Call(call) = expr
-            && let Some(target) = self.target(&call.func)
-        {
-            let keywords = call
-                .arguments
-                .keywords
-                .iter()
-                .filter_map(|keyword| {
-                    let name = keyword.arg.as_ref()?;
-                    Some((name.to_string(), keyword.range()))
-                })
-                .collect();
-            self.sites.push(Site {
-                range: call.range(),
-                func: call.func.range(),
-                target,
-                keywords,
-            });
+        if let Expr::Call(call) = expr {
+            self.arguments.push(call.arguments.range());
+            if let Some(target) = self.target(&call.func) {
+                let keywords = call
+                    .arguments
+                    .keywords
+                    .iter()
+                    .filter_map(|keyword| {
+                        let name = keyword.arg.as_ref()?;
+                        Some((
+                            name.to_string(),
+                            keyword.range(),
+                            is_literal(&keyword.value),
+                        ))
+                    })
+                    .collect();
+                self.sites.push(Site {
+                    range: call.range(),
+                    func: call.func.range(),
+                    arguments: call.arguments.range(),
+                    target,
+                    keywords,
+                });
+            }
         }
         walk_expr(self, expr);
+    }
+}
+
+/// Whether `value` is a literal constant (A1 of the review of #251): a
+/// string, bytes, a number (signed or not), `True`, `False`, `None` or
+/// `...`. A string made of literal parts only is one, implicit
+/// concatenation and an f-string with no replacement field included; an
+/// f-string with a field is not, since its value is not known (the ruling
+/// on #251). Nothing else is: a name, an attribute, a subscript, a call, a
+/// container, a conditional or a lambda.
+fn is_literal(value: &Expr) -> bool {
+    match value {
+        Expr::StringLiteral(_)
+        | Expr::BytesLiteral(_)
+        | Expr::NumberLiteral(_)
+        | Expr::BooleanLiteral(_)
+        | Expr::NoneLiteral(_)
+        | Expr::EllipsisLiteral(_) => true,
+        Expr::UnaryOp(unary) => {
+            matches!(unary.op, UnaryOp::USub | UnaryOp::UAdd)
+                && matches!(*unary.operand, Expr::NumberLiteral(_))
+        }
+        Expr::FString(fstring) => fstring.value.iter().all(|part| match part {
+            FStringPartRef::Literal(_) => true,
+            FStringPartRef::FString(fstring) => fstring.elements.interpolations().next().is_none(),
+        }),
+        _ => false,
     }
 }
 
@@ -562,6 +624,9 @@ fn classify(
         candidates: Vec::new(),
     };
     match (&site.target, code) {
+        // A diagnostic in another call inside the tool call's arguments is
+        // that call's (A2).
+        (Target::Tool { .. }, _) if sites.in_inner_call(site, offset) => Vec::new(),
         (Target::Tool { module, function }, _) => {
             let Some(parameters) = stubs.parameters(module, function) else {
                 return Vec::new();
@@ -598,15 +663,23 @@ fn classify(
             let keyword_at = || {
                 site.keywords
                     .iter()
-                    .find(|(_, range)| range.contains_inclusive(offset))
-                    .map(|(name, _)| name.clone())
+                    .find(|(_, range, _)| range.contains_inclusive(offset))
             };
             match code {
                 "unknown-argument" => keyword_at()
-                    .map(|argument| vec![finding(FindingKind::UnknownArgument, Some(argument))])
+                    .map(|(argument, _, _)| {
+                        vec![finding(
+                            FindingKind::UnknownArgument,
+                            Some(argument.clone()),
+                        )]
+                    })
                     .unwrap_or_default(),
+                // Only a literal's type is certain (A1).
                 "invalid-argument-type" => keyword_at()
-                    .map(|argument| vec![finding(FindingKind::ArgumentType, Some(argument))])
+                    .filter(|(_, _, literal)| *literal)
+                    .map(|(argument, _, _)| {
+                        vec![finding(FindingKind::ArgumentType, Some(argument.clone()))]
+                    })
                     .unwrap_or_default(),
                 "missing-argument" => backticked(message)
                     .into_iter()
