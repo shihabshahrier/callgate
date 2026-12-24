@@ -127,7 +127,7 @@ def test_ben_002_the_proxy_refuses_private_ranges_and_other_ports() -> None:
 
     # With a host list: with none the configuration allows nothing at all
     # (the default deny, #450), so there is no allow line to order against.
-    config = squid_config(["203.0.113.7/32", "172.17.0.0/16"], ("example.org",))
+    config = squid_config(["203.0.113.7/32", "172.17.0.0/16"], ("example.org",), "172.30.7.0/24")
     lines = config.splitlines()
     refused = next(line for line in lines if line.startswith("acl refused_dst dst "))
     ranges = refused.split()[3:]
@@ -399,7 +399,7 @@ def test_ben_002_mcp_universes_proxy_allows_only_its_hosts(
     assert rules[-1] == "http_access deny all", rules
     # One `dstdomain` list holds exactly the suite's hosts, and is allowed.
     lists = {
-        line.split()[1]: line.split()[3:]
+        line.split()[1]: [word for word in line.split()[3:] if not word.startswith("-")]
         for line in lines
         if line.startswith("acl ") and line.split()[2] == "dstdomain"
     }

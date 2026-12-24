@@ -26,13 +26,16 @@ from callgate_bench.containers import (
     suite_egress,
 )
 
+# The attempt network the proxy serves (E3 of the review of #450).
+SUBNET = "172.30.7.0/24"
+
 
 def _rules(config: str) -> list[str]:
     return [line for line in config.splitlines() if line.startswith("http_access ")]
 
 
 def test_ben_002_an_open_web_suites_proxy_allows_public_hosts_after_every_refusal() -> None:
-    rules = _rules(squid_config(["203.0.113.7/32"], PUBLIC))
+    rules = _rules(squid_config(["203.0.113.7/32"], PUBLIC, SUBNET))
     assert rules[-1] == "http_access allow all", rules
     for deny in (
         "http_access deny refused_dst",
@@ -42,16 +45,16 @@ def test_ben_002_an_open_web_suites_proxy_allows_public_hosts_after_every_refusa
     ):
         assert rules.index(deny) < len(rules) - 1, (deny, rules)
     refused = next(
-        line for line in squid_config([], PUBLIC).splitlines() if "refused_dst dst" in line
+        line for line in squid_config([], PUBLIC, SUBNET).splitlines() if "refused_dst dst" in line
     )
     for cidr in ("10.0.0.0/8", "100.64.0.0/10", "169.254.0.0/16", "127.0.0.0/8", "192.168.0.0/16"):
         assert cidr in refused.split(), cidr
-    assert "dstdomain" not in squid_config([], PUBLIC)
+    assert "dstdomain" not in squid_config([], PUBLIC, SUBNET)
 
 
 def test_ben_002_the_default_egress_is_deny_all() -> None:
-    assert _rules(squid_config([]))[-1] == "http_access deny all"
-    rules = _rules(squid_config([], ("example.org",)))
+    assert _rules(squid_config([], (), SUBNET))[-1] == "http_access deny all"
+    rules = _rules(squid_config([], ("example.org",), SUBNET))
     assert rules[-1] == "http_access deny all", rules
     assert "http_access allow all" not in rules, rules
 
