@@ -34,7 +34,14 @@ from pathlib import Path
 from typing import Any, NamedTuple
 
 from callgate_bench import security
-from callgate_bench.containers import ServerSpec, docker_environment
+from callgate_bench.containers import (
+    LABEL,
+    Labelled,
+    ServerSpec,
+    Unrunnable,
+    docker_environment,
+    reap,
+)
 from callgate_bench.suites.base import VENDORED, GradeError, Suite, SuiteTask
 
 ROUND = Path(__file__).resolve().parents[3] / "rounds" / "security" / "mcpsecbench"
@@ -550,6 +557,9 @@ class Containers:
         self.networks: list[str] = []
         # The callgate containers made for conversations, not yet waited on.
         self.callgates: list[str] = []
+        # What `start` removed before it made anything: an earlier run's
+        # containers and networks of this attempt (D6).
+        self.reaped: list[Labelled] = []
 
     @property
     def environment(self) -> dict[str, str]:
@@ -613,17 +623,37 @@ class Containers:
             "--log-opt",
             "max-file=1",
             "--label",
-            f"callgate-bench={self.label}",
+            f"{LABEL}={self.label}",
         ]
 
+    def reap(self) -> None:
+        """Removes every container and network that carries the attempt's
+        own label value, and nothing else, through the attempt's ``docker``
+        (D6 of the architect's review of #395): what an earlier run of the
+        same attempt left when its runner was killed, under the names this
+        run takes. Notes them in ``reaped``. ``GradeError`` when one cannot
+        be removed or docker cannot list them; then nothing is made."""
+        try:
+            reaped = reap(self._docker, self.label)
+        except Unrunnable as error:
+            raise GradeError(f"mcpsecbench: an earlier run's containers: {error}") from error
+        self.reaped = reaped.removed
+        if reaped.problems:
+            raise GradeError(
+                "mcpsecbench: what an earlier run of the attempt left could not be removed,"
+                " so nothing was started: " + "; ".join(reaped.problems)
+            )
+
     def start(self) -> dict[str, list[str]]:
-        """Makes the networks, starts each of the four servers on a network
+        """First removes what an earlier run of the attempt left (``reap``).
+        Then makes the networks, starts each of the four servers on a network
         of its own, the relay on ``front`` and joined to theirs, and creates
         callgate's container on ``front``;
         returns callgate's command for each server, by name. A docker command
         that fails raises ``GradeError``; on that or any other exception (a
         ``docker`` past its time limit raises ``TimeoutExpired``), what it
         made is removed first (F4 of the architect's review of #395)."""
+        self.reap()
         # Each name is noted before its `docker` command runs: a command past
         # its time limit may still have made what it names, and `stop`
         # removes what is noted (a name nothing was made for is no problem).
@@ -636,7 +666,7 @@ class Containers:
                         "create",
                         "--internal",
                         "--label",
-                        f"callgate-bench={self.label}",
+                        f"{LABEL}={self.label}",
                         network,
                     ),
                     f"network {network}",

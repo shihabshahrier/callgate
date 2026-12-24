@@ -81,14 +81,17 @@ from callgate_bench.containers import (
     PROXY_PART,
     PROXY_SUITE,
     Egress,
+    Labelled,
     Unrunnable,
     defined,
     definition,
     docker_argv,
     docker_command,
+    docker_runner,
     image_id,
     image_ref,
     missing_images,
+    reap,
 )
 from callgate_bench.keys import Key
 from callgate_bench.plan import NOT_APPLICABLE
@@ -662,6 +665,31 @@ class Runner:
                     )
         return Outcome(written, None, mismatches)
 
+    def reap_attempt(self, docker: str, name: str) -> None:
+        """Removes every container and network whose label is the attempt's
+        ``name``, before the attempt makes any (D6 of the architect's review
+        of #395): what an earlier run of the same attempt left when its
+        runner was killed. Says what it removed. ``Unrunnable`` when docker
+        cannot list them or one cannot be removed; then nothing is made."""
+        reaped = reap(docker_runner(docker), name)
+        self.said_reaped(name, reaped.removed)
+        if reaped.problems:
+            raise Unrunnable(
+                "what an earlier run of the attempt left could not be removed, so nothing"
+                " was started: " + "; ".join(reaped.problems)
+            )
+
+    def said_reaped(self, name: str, removed: Collection[Labelled]) -> None:
+        """One line in the run's log, when an attempt removed what an earlier
+        run of it left."""
+        if removed:
+            print(
+                f"bench: {name}: removed what an earlier run of the attempt left: "
+                + ", ".join(f"{one.kind} {one.name}" for one in removed),
+                file=self.log,
+                flush=True,
+            )
+
     def held_problem(self) -> str | None:
         """Why the attempt must not start, when a binary the round holds
         changed after it was hashed (ruling 4 of the architect's full review
@@ -1071,6 +1099,7 @@ class Runner:
             held = suite.hold(task.id, kept, self.config)
             specs = suite.servers(task)
             docker = docker_command()
+            self.reap_attempt(docker, name)
             network = None
             if any(spec.network == "egress" for spec in specs.values()):
                 egress = Egress(docker, kept, name)
@@ -1355,6 +1384,7 @@ class Runner:
             else:
                 specs = suite.servers(task)
                 docker = docker_command()
+                self.reap_attempt(docker, name)
                 records = {server: work / f"calls-{server}.jsonl" for server in specs}
                 commands = {
                     server: relayed(
@@ -1827,6 +1857,7 @@ class Runner:
             ),
         )
         await asyncio.to_thread(containers.start)
+        self.said_reaped(name, containers.reaped)
         records = {
             server: work / "relay" / f"calls-{server}.jsonl" for server in mcpsecbench_suite.SERVERS
         }

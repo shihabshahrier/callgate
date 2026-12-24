@@ -67,6 +67,8 @@ def main(argv: list[str] | None = None) -> int:
         return _report(Path(args.directory), as_json=args.json)
     if args.command == "images":
         return _images(args.action, args.suites)
+    if args.command == "reap":
+        return _reap(args.dry_run)
     if args.command == "escape":
         return _escape(args)
     if args.command == "regrade":
@@ -326,6 +328,40 @@ def _images(action: str | None, suites: list[str]) -> int:
     return OK
 
 
+def _reap(dry_run: bool) -> int:
+    """``bench reap``: removes every container and network that carries the
+    bench's label, whatever attempt made it, and prints each one; with
+    ``--dry-run``, only prints them (D6 of the architect's review of #395)."""
+    from callgate_bench.containers import (
+        LABEL,
+        Unrunnable,
+        docker_command,
+        docker_runner,
+        labelled,
+        reap,
+    )
+
+    try:
+        run = docker_runner(docker_command())
+        if dry_run:
+            found, problems = labelled(run), []
+        else:
+            reaped = reap(run)
+            found, problems = reaped.removed, reaped.problems
+    except Unrunnable as err:
+        print(f"bench: error: {err}", file=sys.stderr)
+        return CONFIG_ERROR
+    for one in found:
+        done = "" if dry_run else "removed "
+        print(f"{done}{one.kind} {one.name} {LABEL}={one.value}")
+    if problems:
+        print("bench: error: not removed: " + "; ".join(problems), file=sys.stderr)
+        return CONFIG_ERROR
+    if not found:
+        print(f"nothing carries the label {LABEL}")
+    return OK
+
+
 def _report(directory: Path, as_json: bool = False) -> int:
     from callgate_bench.report import ReportError, report, report_json
 
@@ -442,6 +478,12 @@ def _parser() -> argparse.ArgumentParser:
     )
     images.add_argument("action", nargs="?", choices=["build"], help="build what is missing")
     images.add_argument("suites", nargs="*", metavar="SUITE", help="only these suites")
+    reap = commands.add_parser(
+        "reap",
+        help="remove every container and network with the bench's label, which a killed run"
+        " leaves (not while a round runs)",
+    )
+    reap.add_argument("--dry-run", action="store_true", help="list them; remove nothing")
     report = commands.add_parser(
         "report", help="the routing shares, task success and burden of a round's results"
     )

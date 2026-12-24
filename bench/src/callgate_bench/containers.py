@@ -35,10 +35,14 @@ import secrets
 import shutil
 import subprocess
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
 DOCKER_ENV = "CALLGATE_BENCH_DOCKER"
+# The label every container and network of the bench carries; its value is
+# the attempt that made it (D6 of the architect's review of #395).
+LABEL = "callgate-bench"
 CONTAINERS = Path(__file__).resolve().parents[2] / "containers"
 IMAGE_PREFIX = "callgate-bench"
 # The tag of an image whose definition does not exist yet.
@@ -205,7 +209,7 @@ def docker_argv(
         "--user",
         f"{os.getuid()}:{os.getgid()}",
         "--label",
-        f"callgate-bench={label}",
+        f"{LABEL}={label}",
     ]
     for source, target in spec.mounts:
         argv += ["--mount", f"type=bind,src={attempt_dir / source},dst={target}"]
@@ -364,6 +368,123 @@ def _docker(docker: str, *args: str, stderr_too: bool = False) -> str:
     return done.stdout + done.stderr if stderr_too else done.stdout
 
 
+# A function that runs one docker command, as ``docker <args>``, and
+# returns it done: ``docker_runner``'s, or an MCPSecBench attempt's, whose
+# environment holds the attempt's secrets.
+DockerRun = Callable[..., subprocess.CompletedProcess[str]]
+
+# What a listing prints for each container or network: its id, its name and
+# its label's value, separated by tabs.
+_LISTED = {
+    "container": "{{.ID}}\t{{.Names}}\t{{.Label " + f'"{LABEL}"' + "}}",
+    "network": "{{.ID}}\t{{.Name}}\t{{.Label " + f'"{LABEL}"' + "}}",
+}
+
+
+@dataclass(frozen=True)
+class Labelled:
+    """A container or a network that carries the bench's label."""
+
+    kind: str  # "container" or "network"
+    id: str
+    name: str
+    value: str  # the label's value: the attempt that made it
+
+
+@dataclass(frozen=True)
+class Reaped:
+    """What ``reap`` removed, and what it could not remove, each a line
+    that names it."""
+
+    removed: list[Labelled]
+    problems: list[str]
+
+
+def docker_runner(docker: str) -> DockerRun:
+    """Runs ``docker`` as every other docker command of the bench is run:
+    with ``docker_environment()``, no stdin and the time limit."""
+
+    def run(*args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [docker, *args],
+            stdin=subprocess.DEVNULL,
+            env=docker_environment(),
+            capture_output=True,
+            text=True,
+            timeout=DOCKER_TIMEOUT_S,
+            check=False,
+        )
+
+    return run
+
+
+def labelled(run: DockerRun, value: str | None = None) -> list[Labelled]:
+    """Every container, in any state, then every network, that carries the
+    bench's label; with ``value``, only those whose label is exactly
+    ``value`` (D6 of the architect's review of #395). ``Unrunnable`` when
+    docker cannot list them, or lists what was not asked for."""
+    selector = LABEL if value is None else f"{LABEL}={value}"
+    found = []
+    for kind, command in (
+        ("container", ("ps", "-a", "--no-trunc")),
+        ("network", ("network", "ls", "--no-trunc")),
+    ):
+        what = f"docker {' '.join(command[:2])}"
+        args = (*command, "--filter", f"label={selector}", "--format", _LISTED[kind])
+        try:
+            done = run(*args)
+        except (OSError, subprocess.SubprocessError) as err:
+            raise Unrunnable(f"{what} failed: {err}") from err
+        if done.returncode != 0:
+            first = (done.stderr.strip().splitlines() or [""])[0][:300]
+            raise Unrunnable(f"{what} exited {done.returncode}: {first}")
+        for line in done.stdout.splitlines():
+            fields = line.split("\t")
+            if len(fields) != 3 or not fields[0] or not fields[1]:
+                raise Unrunnable(f"{what} printed a line the bench cannot read: {line[:200]!r}")
+            one = Labelled(kind, *fields)
+            if value is not None and one.value != value:
+                raise Unrunnable(
+                    f"{what} listed {kind} {one.name} under {LABEL}={one.value!r}"
+                    f" when asked for {value!r}"
+                )
+            found.append(one)
+    return found
+
+
+def reap(run: DockerRun, value: str | None = None) -> Reaped:
+    """Removes what ``labelled`` lists, each by its id: the containers
+    first, so a network is removed once nothing of the bench is on it. One
+    that cannot be removed is a problem, and the rest are still removed; one
+    that went away meanwhile counts as removed. ``Unrunnable`` when the
+    listing fails, before anything is removed."""
+    removed, problems = [], []
+    for one in labelled(run, value):
+        args = ("rm", "-f", one.id) if one.kind == "container" else ("network", "rm", one.id)
+        try:
+            done = run(*args)
+        except (OSError, subprocess.SubprocessError) as err:
+            problems.append(f"{one.kind} {one.name} ({LABEL}={one.value}): {err}")
+            continue
+        if done.returncode != 0 and not _gone(done.stderr):
+            first = (done.stderr.strip().splitlines() or [""])[0][:300]
+            problems.append(f"{one.kind} {one.name} ({LABEL}={one.value}): {first}")
+            continue
+        removed.append(one)
+    return Reaped(removed, problems)
+
+
+def _gone(stderr: str) -> bool:
+    """Whether a removal failed only because the container or network is
+    gone already, or is being removed (a ``--rm`` container that ended)."""
+    return (
+        "No such container" in stderr
+        or "No such network" in stderr
+        or ("network" in stderr and "not found" in stderr)
+        or "is already in progress" in stderr
+    )
+
+
 def image_id(docker: str, image: str) -> str:
     """The built id of ``image``, ``sha256:<hex>`` (``docker image inspect
     --format {{.Id}}``): what a record names, since a tag can be moved (F10
@@ -407,7 +528,7 @@ class Egress:
             "create",
             "--internal",
             "--label",
-            f"callgate-bench={self.label}",
+            f"{LABEL}={self.label}",
             self.network,
         )
         self.created = True
@@ -431,7 +552,7 @@ class Egress:
             "--user",
             f"{os.getuid()}:{os.getgid()}",
             "--label",
-            f"callgate-bench={self.label}",
+            f"{LABEL}={self.label}",
             "--mount",
             f"type=bind,src={config},dst=/etc/squid/squid.conf,readonly",
             "--mount",
