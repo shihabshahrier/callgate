@@ -4872,6 +4872,211 @@ mod tests {
         );
     }
 
+    /// Ruling 1 of the architect's read of #396 at `e838de3c`: `runs list`
+    /// reads a stored run's row as `doctor` does, so they agree for every
+    /// state a script's row can be in, on the test clock: what `runs list`
+    /// prints (and lists it under with `--status`), whether `doctor` counts
+    /// it interrupted, and whether it counts it among the runs waiting for
+    /// a resume. A run given back by its claimer (`taken = 1`, lease 0) is
+    /// `waiting`, at once and after its wall time plus 30 s, though its
+    /// claimer journaled `running`. A one-call run's row, which its claimer
+    /// gives back untaken, reads the same.
+    #[tokio::test]
+    async fn app_006_runs_list_and_doctor_agree_on_every_row_state() {
+        use crate::{Claim, SuspendedRow, SuspendedStore as _};
+
+        #[derive(Debug, Clone, Copy, PartialEq)]
+        enum Row {
+            NeverClaimed,
+            Claimed,
+            GivenBack,
+            ClaimedAgain,
+            Ended,
+            CallGivenBack,
+        }
+        // The run's wall time, as its start records it, and its row's: 60 s
+        // before the run starts, then the run.
+        const WALL: u64 = 1_000;
+        const ROW_WALL: u64 = 60_000 + WALL;
+        const DAY: u64 = 24 * 60 * 60 * 1000;
+        // Claimed at `NOW_MS`, and for `ClaimedAgain` again at `again`.
+        let lease = NOW_MS + ROW_WALL + LEASE_GRACE_MS;
+        let again = NOW_MS + 5_000;
+        let lease_again = again + ROW_WALL + LEASE_GRACE_MS;
+        // The run's wall time and 30 s past its claimer's `running`: where
+        // the journal alone read a claim as interrupted, before its lease.
+        let past_wall = NOW_MS + WALL + LEASE_GRACE_MS + 1;
+        // At a time: what `runs list` prints, `doctor`'s interrupted count,
+        // and its count of the runs waiting for a resume.
+        type Check = (u64, &'static str, u64, u64);
+        let cases: [(Row, Vec<Check>); 6] = [
+            (
+                Row::NeverClaimed,
+                vec![(NOW_MS, "waiting", 0, 1), (lease, "waiting", 0, 1)],
+            ),
+            (
+                Row::Claimed,
+                vec![
+                    (NOW_MS, "running", 0, 0),
+                    (past_wall, "running", 0, 0),
+                    (lease - 1, "running", 0, 0),
+                    (lease, "interrupted", 1, 0),
+                ],
+            ),
+            (
+                Row::GivenBack,
+                vec![
+                    (NOW_MS, "waiting", 0, 1),
+                    (past_wall, "waiting", 0, 1),
+                    (lease, "waiting", 0, 1),
+                ],
+            ),
+            (
+                Row::ClaimedAgain,
+                vec![
+                    (again, "running", 0, 0),
+                    (lease_again - 1, "running", 0, 0),
+                    (lease_again, "interrupted", 1, 0),
+                ],
+            ),
+            (Row::Ended, vec![(NOW_MS, "ok", 0, 0), (lease, "ok", 0, 0)]),
+            (
+                Row::CallGivenBack,
+                vec![
+                    (NOW_MS, "waiting", 0, 1),
+                    (past_wall, "waiting", 0, 1),
+                    (lease, "waiting", 0, 1),
+                ],
+            ),
+        ];
+        for (case, checks) in cases {
+            let dir = tempfile::tempdir().expect("dir");
+            let path = dir.path().join("journal.db");
+            let store = Arc::new(SqliteStore::open(&path).await.expect("store"));
+            let journal = Journal::new(
+                store.clone(),
+                JournalConfig::default().clock(Arc::new(Stopped)),
+            );
+            let run_id = "run_R";
+            let mode = if case == Row::CallGivenBack {
+                "direct"
+            } else {
+                "code"
+            };
+            journal
+                .run_started(RunRecord::new(run_id, "python").wall_ms(WALL).mode(mode))
+                .await;
+            journal.run_state(run_id, RunStateKind::Suspended).await;
+            store
+                .put_suspended(&SuspendedRow {
+                    run_id: run_id.to_owned(),
+                    user: "local".to_owned(),
+                    approval_id: "apr_R".to_owned(),
+                    sequence: 1,
+                    taken: false,
+                    wall_ms: ROW_WALL,
+                    claimer: None,
+                    lease_until_ms: 0,
+                    live_until_ms: 0,
+                    sealed: vec![1],
+                    answer: None,
+                    also: Vec::new(),
+                })
+                .await
+                .expect("stored");
+            // Its request, approved: what a claimer takes the row for.
+            sqlx::query(
+                "INSERT INTO approvals (approval_id, state, expires_at_ms, data) \
+                 VALUES ('apr_R', 'approved', ?1, '{}')",
+            )
+            .bind(i64::try_from(NOW_MS + DAY).expect("ms"))
+            .execute(store.pool())
+            .await
+            .expect("a request");
+            let claim = |now_ms: u64| Claim {
+                claimer: "srv_a".to_owned(),
+                now_ms,
+            };
+            if case != Row::NeverClaimed {
+                let taken = store
+                    .take_suspended(run_id, "apr_R", &claim(NOW_MS))
+                    .await
+                    .expect("take")
+                    .expect("taken");
+                assert_eq!(taken.lease_until_ms, lease, "{case:?}");
+                // The claimer goes on: `running`, as `running_again` journals.
+                journal.run_state(run_id, RunStateKind::Running).await;
+                match case {
+                    Row::GivenBack | Row::ClaimedAgain => {
+                        assert!(store.end_lease(run_id, &taken.held()).await.expect("ended"))
+                    }
+                    Row::CallGivenBack => assert!(
+                        store
+                            .give_back(run_id, &taken.held())
+                            .await
+                            .expect("given back")
+                    ),
+                    Row::Ended => {
+                        journal
+                            .run_finished(RunFinished::new(run_id, RunEnd::Done))
+                            .await;
+                        assert!(
+                            store
+                                .put_answer(run_id, b"ANSWER", &taken.held())
+                                .await
+                                .expect("kept")
+                        );
+                    }
+                    Row::NeverClaimed | Row::Claimed => {}
+                }
+                if case == Row::ClaimedAgain {
+                    store
+                        .take_suspended(run_id, "apr_R", &claim(again))
+                        .await
+                        .expect("take")
+                        .expect("taken again");
+                    journal.run_state(run_id, RunStateKind::Running).await;
+                }
+            }
+            journal.flush().await.expect("flush");
+            let reader = JournalReader::open(&path).await.expect("reader");
+            for (now_ms, status, interrupted, waiting) in checks {
+                let query = RunQuery {
+                    now_ms,
+                    since_ms: None,
+                    status: None,
+                    run_id: Some(run_id.to_owned()),
+                    limit: 1,
+                };
+                let listed = reader.runs(&query).await.expect("runs");
+                let seen = (
+                    listed[0].status.as_str(),
+                    reader.interrupted_runs(now_ms).await.expect("count"),
+                    reader.suspended_runs(now_ms).await.expect("count"),
+                );
+                assert_eq!(
+                    seen,
+                    (status, interrupted, waiting),
+                    "{case:?} at NOW_MS + {}",
+                    now_ms - NOW_MS
+                );
+                for other in ["waiting", "running", "interrupted", "ok"] {
+                    let filtered = RunQuery {
+                        status: Some(other.to_owned()),
+                        run_id: None,
+                        ..query.clone()
+                    };
+                    assert_eq!(
+                        reader.runs(&filtered).await.expect("runs").len(),
+                        usize::from(other == status),
+                        "{case:?} at NOW_MS + {}: --status {other}",
+                        now_ms - NOW_MS
+                    );
+                }
+            }
+        }
+    }
+
     /// APP-006 criterion 9: a run whose last state waits for a person lists
     /// as `waiting`, never `abandoned`, however long it waits; once resumed,
     /// its wall time counts from the resume.
