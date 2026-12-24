@@ -4096,6 +4096,13 @@ impl Calls {
         self.journal.type_check_skipped(run_id, cause).await;
     }
 
+    /// Records that run `run_id`'s script was checked but for the calls
+    /// through `servers`, whose stub sections the checker left out (D-3 of
+    /// the delta read of #251).
+    pub(crate) async fn type_check_left_out(&self, run_id: &str, servers: &[String]) {
+        self.journal.type_check_left_out(run_id, servers).await;
+    }
+
     /// Records that run `run_id`'s script runs without its type check
     /// because checks are paused, with the pause as it was (A-7 of the
     /// delta read of #251).

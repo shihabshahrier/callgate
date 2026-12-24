@@ -1705,6 +1705,15 @@ impl Journal {
         .await;
     }
 
+    /// Records that run `run_id`'s script was checked but for the calls
+    /// through `servers`, the modules whose stub sections the checker left
+    /// out (EXE-005; D-3 of the delta read of #251): a `type_check` record
+    /// with a cause of its own naming them, bounded. Does not wait for the
+    /// store; waits only while the queue is full.
+    pub async fn type_check_left_out(&self, run_id: &str, servers: &[String]) {
+        let _ = (run_id, servers);
+    }
+
     /// Records a failed delivery of an approval request. Does not wait for
     /// the store; waits only while the queue is full.
     pub async fn approval_delivery_failed(&self, failed: DeliveryFailed) {

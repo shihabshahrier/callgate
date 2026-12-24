@@ -111,6 +111,10 @@ pub(crate) enum Checked {
     Refused { findings: Vec<Finding>, total: u32 },
     /// The script was not checked, and runs unchecked.
     Unchecked(Cause),
+    /// No mistake at a tool call site, but the checker left out the
+    /// sections of these modules (D4 of the architect's review of #251):
+    /// the script runs, and its record names them (D-3 of the delta read).
+    Partly(Vec<String>),
     /// Checks are paused (`unavailable`): the script runs unchecked, and
     /// its record carries the pause as it was when it was refused (A-7 of
     /// the delta read of #251, the architect's ruling 8043458653).
@@ -624,10 +628,12 @@ async fn exchange(
         CheckerMessage::Checked {
             findings,
             findings_total,
+            ..
         } if findings.is_empty() && findings_total == 0 => (Checked::Clean, Some(process), true),
         CheckerMessage::Checked {
             findings,
             findings_total,
+            ..
         } => (
             Checked::Refused {
                 findings,

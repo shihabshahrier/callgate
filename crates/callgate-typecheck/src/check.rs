@@ -168,6 +168,7 @@ impl Found {
         CheckerMessage::Checked {
             findings_total: u32::try_from(self.seen.len()).unwrap_or(u32::MAX),
             findings: self.kept.into_values().collect(),
+            left_out: Vec::new(),
         }
     }
 }

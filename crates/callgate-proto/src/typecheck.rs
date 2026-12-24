@@ -81,6 +81,12 @@ pub enum CheckerMessage {
         findings: Vec<Finding>,
         /// Every finding, those not sent included.
         findings_total: u32,
+        /// The modules of the request's stubs the checker left out (D4 of
+        /// the architect's review of #251): calls through them were not
+        /// checked, and refuse nothing. Each is a server module of the
+        /// request's stubs, named once (D-3 of the delta read of #251).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        left_out: Vec<String>,
     },
     /// The script was not checked; it runs unchecked (the rulings on #228).
     Unchecked {
@@ -108,6 +114,7 @@ impl CheckerMessage {
         let CheckerMessage::Checked {
             findings,
             findings_total,
+            ..
         } = self
         else {
             return Ok(());
@@ -200,6 +207,7 @@ pub fn check_answer(
     let CheckerMessage::Checked {
         findings,
         findings_total,
+        ..
     } = answer
     else {
         return Ok(());

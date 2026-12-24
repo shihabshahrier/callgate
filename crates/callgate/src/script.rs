@@ -1085,6 +1085,10 @@ impl Scripts {
         let budget = Duration::from_millis(self.limits.wall_ms);
         match checks.check(request, budget).await {
             Checked::Clean => Ok(()),
+            Checked::Partly(servers) => {
+                calls.type_check_left_out(run_id, &servers).await;
+                Ok(())
+            }
             Checked::Refused { findings, total } => Err(type_error(
                 run_id,
                 &findings,
