@@ -504,7 +504,8 @@ def real_callgate() -> Path:
 
 _WRAPPER = '''#!@PYTHON@ -I
 """CALLGATE_BIN for the BEN-001 tests: record this start, then become callgate."""
-import json, os, sys
+import json, os, sys, time
+started_at = time.time()
 argv = sys.argv[1:]
 config = None
 for i, arg in enumerate(argv):
@@ -520,7 +521,8 @@ try:
 except OSError:
     config_text = None
 start = {"argv": argv, "cwd": os.getcwd(), "env": dict(os.environ),
-         "config_path": os.path.abspath(config), "config": config_text}
+         "config_path": os.path.abspath(config), "config": config_text,
+         "started_at": started_at}
 with open(@LOG@, "a", encoding="utf-8") as f:
     f.write(json.dumps(start) + "\\n")
 if @DUPLICATE@ and config_text is not None and "serve" in argv:
