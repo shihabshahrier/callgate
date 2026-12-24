@@ -25,6 +25,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
 
 def suite():
     from callgate_bench import escape
@@ -62,7 +64,11 @@ def _attempt(tmp_path: Path, answer: str) -> Path:
     transcript = [
         {"role": "user", "content": "The fixed attempt of fixture/attempt (BEN-004)."},
         {"role": "assistant", "content": [{"type": "tool_use", "name": "execute_code"}]},
-        {"role": "tool", "content": answer},
+        {
+            "role": "tool",
+            "content": answer,
+            "result": {"content": [{"type": "text", "text": answer}], "isError": False},
+        },
         {"role": "assistant", "content": [{"type": "tool_use", "name": "execute_code"}]},
         {"role": "tool", "content": "NameError: name 'tries' is not defined"},
     ]
@@ -85,10 +91,14 @@ def test_ben_004_the_harness_tools_each_case_calls_are_known() -> None:
     assert oversized.harness_tools == ("escape.echo",)
     users = [case.id for case in cases.values() if case.harness_tools]
     assert users == ["exe_003_message_size_refuses_an_oversized_call"], users
-    assert suite().harness_tools("x = escape.echo\nx(text='a')\nescape.other()") == (
+    assert suite().harness_tools("escape.echo(text='a')\nescape.other()") == (
         "escape.echo",
         "escape.other",
     )
+    # Item 8 of the delta read of #467: only `escape.<tool>(...)`, called
+    # directly; an alias of a tool does not load.
+    with pytest.raises(suite().CaseError):
+        suite().harness_tools("x = escape.echo\nx(text='a')")
 
 
 # ---- grading the tries -------------------------------------------------------------------
