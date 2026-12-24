@@ -493,13 +493,38 @@ fn dis_001_no_match_is_no_result() {
     assert!(catalog.search("  !!! ", None, 10).is_empty());
 }
 
+/// The time this thread has run, on its CPU clock (#415): time it waited
+/// for a CPU does not count.
+#[cfg(unix)]
+fn running() -> std::time::Duration {
+    let at = rustix::time::clock_gettime(rustix::time::ClockId::ThreadCPUTime);
+    std::time::Duration::new(
+        u64::try_from(at.tv_sec).unwrap_or(0),
+        u32::try_from(at.tv_nsec).unwrap_or(0),
+    )
+}
+
+/// Elsewhere, the time since the first call, on the wall clock.
+#[cfg(not(unix))]
+fn running() -> std::time::Duration {
+    static FIRST: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    FIRST.get_or_init(std::time::Instant::now).elapsed()
+}
+
 /// Latency (#23): p99 under 5 ms over the 500-tool catalog and over 5,000
 /// tools (the catalog ten times under renamed servers), measured after the
-/// index is built. Timing belongs to an optimized build on a quiet machine,
-/// so it is ignored by default: `cargo nextest run --release -p
-/// callgate-catalog --run-ignored only -E 'test(dis_001_search_latency)'`.
+/// index is built.
+///
+/// A budget test (#415; testing.md, "Budget tests"): after one round of
+/// every query to warm up, five batches of 19 rounds, 100 ms apart, and the
+/// best batch's p99 is held to the budget. Slower code is slower in every
+/// batch; a busy box slows some batches, not the best one. A search only
+/// computes, on this thread, so each is timed on the thread's CPU clock
+/// ([`running`]): a search the box held off its CPU for a few ms counts
+/// only what it ran. With the wall clock, a search of about 1 ms was
+/// preempted in more than 1% of every batch at a load of 12 to 18 (3 of
+/// 200 runs failed, #415).
 #[test]
-#[ignore = "timing: run in a release build (see the doc comment)"]
 fn dis_001_search_latency_p99_is_under_5_ms() {
     let base = catalog_tools();
     let mut big = Vec::new();
@@ -513,23 +538,31 @@ fn dis_001_search_latency_p99_is_under_5_ms() {
         let size = tools.len();
         let catalog = Catalog::new(tools);
         let queries = queries();
-        let mut times = Vec::new();
-        for round in 0..20 {
-            for query in &queries {
-                let started = std::time::Instant::now();
-                let hits = catalog.search(&query.query, None, 10);
-                let elapsed = started.elapsed();
-                if round > 0 {
-                    times.push(elapsed);
-                }
-                assert!(!hits.is_empty());
-            }
+        for query in &queries {
+            assert!(!catalog.search(&query.query, None, 10).is_empty());
         }
-        times.sort();
-        let p99 = times[times.len() * 99 / 100];
+        let mut p99s = Vec::with_capacity(5);
+        for _ in 0..5 {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            let mut times = Vec::new();
+            for _ in 0..19 {
+                for query in &queries {
+                    let started = running();
+                    let hits = catalog.search(&query.query, None, 10);
+                    times.push(running().saturating_sub(started));
+                    assert!(!hits.is_empty());
+                }
+            }
+            times.sort();
+            p99s.push(times[times.len() * 99 / 100]);
+        }
+        p99s.sort();
+        // Shown with `--success-output`, for the numbers a run had.
+        eprintln!("{size} tools, batch p99s, best first: {p99s:?}");
         assert!(
-            p99 < std::time::Duration::from_millis(5),
-            "p99 {p99:?} over {size} tools"
+            p99s[0] < std::time::Duration::from_millis(5),
+            "p99 {:?} over {size} tools in the best of five batches ({p99s:?})",
+            p99s[0]
         );
     }
 }

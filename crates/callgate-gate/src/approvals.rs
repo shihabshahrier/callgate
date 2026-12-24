@@ -66,6 +66,19 @@ pub const MAX_LISTED_SITES: usize = 256;
 /// with `…`.
 pub const MAX_LISTED_LINE_CHARS: usize = 256;
 
+/// Most bytes a plan site's offered constraints may render to on its offer
+/// line, escaped by the plan's rule (`k=="v" and …`), for the site to offer
+/// a grant (G2 of the review of `8d148ea7` on #289). An offer is shown whole
+/// or not made, so this bounds what offers add to the largest plan: its
+/// request stays under the callback's 1 MiB with every site offering.
+///
+/// Measured on 22 Dec: an offering site adds about 175 + 2.9 bytes per byte
+/// of its constraints to the callback's body (the offer line, escaped again
+/// as JSON, and the body's `offer`, for values of `"`). The largest plan
+/// without offers is 727,110 bytes, so 320 offering sites allow about 286;
+/// 192 leaves room for longer tool names and rule lists.
+pub const MAX_OFFER_BYTES: usize = 192;
+
 /// What one approval authorizes (invariant I3).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Binding {
@@ -771,6 +784,171 @@ pub struct Taint {
     pub run_id: Option<String>,
 }
 
+/// A grant a request offers for one of its items (APP-004; gate.md,
+/// "Binding"): the equalities callgate offers, from the call's literal
+/// arguments that redaction left alone, and the ids of the rules whose ask
+/// it would answer. The approver keeps any subset of the equalities.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Offer {
+    /// The equalities offered, on top-level arguments.
+    pub constraints: Map<String, Value>,
+    /// The rules whose ask a grant would answer.
+    pub rules: Vec<String>,
+    /// The scopes it may take, of `run` and `conversation`: only those
+    /// that can cover a later call (F1 and F7 of the review of #289).
+    pub scopes: Vec<String>,
+}
+
+/// The equalities a request item with `arguments` offers a grant on
+/// (APP-004), or `None` when it offers no grant at all. `redacted` holds
+/// the top-level keys the host's redaction touched.
+///
+/// - Only arguments the request shows are offered (F5 of the review of
+///   #289): the first [`MAX_SHOWN_ARGUMENTS`] in sorted key order, as the
+///   text shows them, and of those only a string, number or boolean that
+///   redaction left alone. So no grant has more than
+///   [`MAX_SHOWN_ARGUMENTS`] constraints. A value the text cuts is offered
+///   as it is shown, and the grant keeps the call's whole value (finding 6
+///   of the review of #273).
+/// - When two of the shown keys read the same, in the text (escaped, and
+///   cut) or in the request's body (`k<ESC>` and the text `k\u{1b}`), the
+///   item offers no grant (F6): what a person reads and what is granted
+///   are one list.
+pub fn offer_constraints(
+    arguments: &Value,
+    redacted: &HashSet<&str>,
+) -> Option<Map<String, Value>> {
+    let Value::Object(map) = arguments else {
+        return Some(Map::new());
+    };
+    let mut keys: Vec<&String> = map.keys().collect();
+    keys.sort_unstable();
+    keys.truncate(MAX_SHOWN_ARGUMENTS);
+    let mut texts = HashSet::new();
+    let mut bodies = HashSet::new();
+    for key in &keys {
+        if !texts.insert(key_shown(key)) || !bodies.insert(shown_text(key)) {
+            return None;
+        }
+    }
+    Some(
+        keys.into_iter()
+            .filter(|key| !redacted.contains(key.as_str()))
+            // A key shown other than it is (escaped or cut) is not offered:
+            // the approver could only answer with its shown form, which
+            // names no argument (R8 of the re-check of #289). The offer's
+            // line escapes by the plan's rule (G1 of the review of
+            // `8d148ea7`), so a key it escapes is not offered either.
+            .filter(|key| shown_text(key) == **key && plan_line_text(key) == **key)
+            // A site's position (`#1`) or `**` mapping is no named argument
+            // the gate sees, so a grant on it could cover no call (item 7 of
+            // the review of `2d47678b` on #289; #403 gives arguments a kind).
+            .filter(|key| !key.starts_with('#') && key.as_str() != "**")
+            .filter_map(|key| {
+                let value = &map[key.as_str()];
+                // A value the offer line would cut is not offered: nobody
+                // consents to a constraint they did not see whole (item 8).
+                (matches!(value, Value::String(_) | Value::Number(_) | Value::Bool(_))
+                    && shown_whole(value))
+                .then(|| (key.clone(), value.clone()))
+            })
+            .collect(),
+    )
+}
+
+/// Whether a plan site's offered `constraints` are shown whole on its offer
+/// line (G2 and G3 of the review of `8d148ea7` on #289): each key and value
+/// uncut by the plan's rule, and all of them in at most
+/// [`MAX_OFFER_BYTES`]. A plan site whose offer is not shown whole offers no
+/// grant: nobody consents to a constraint they did not see.
+pub fn offer_shown_whole(constraints: &Map<String, Value>) -> bool {
+    let whole = |text: &str| {
+        plan_escape_units(text)
+            .iter()
+            .map(|unit| unit.chars().count())
+            .sum::<usize>()
+            <= MAX_VALUE_CHARS
+    };
+    let mut shown = 0usize;
+    for (index, (key, value)) in constraints.iter().enumerate() {
+        let text = match value {
+            Value::String(text) => text.clone(),
+            other => other.to_string(),
+        };
+        if !whole(key) || !whole(&text) {
+            return false;
+        }
+        let part = format!(
+            "{}=={}",
+            plan_cut(key, !is_word(key)),
+            offer_value_text(value)
+        );
+        shown += part.len() + if index == 0 { 0 } else { " and ".len() };
+    }
+    shown <= MAX_OFFER_BYTES
+}
+
+/// Whether `value` is shown whole on an offer line: its text, escaped by
+/// the plan's rule, within [`MAX_VALUE_CHARS`].
+fn shown_whole(value: &Value) -> bool {
+    let text = match value {
+        Value::String(text) => text.clone(),
+        other => other.to_string(),
+    };
+    plan_escape_units(&text)
+        .iter()
+        .map(|unit| unit.chars().count())
+        .sum::<usize>()
+        <= MAX_VALUE_CHARS
+}
+
+/// The keys of `arguments` an offer leaves free because its line would cut
+/// their values (item 8 of the review of `2d47678b` on #289): each a
+/// string the offer could have taken, shown cut, so not offered.
+fn left_free(arguments: &Value, offer: &Offer) -> Vec<String> {
+    let Value::Object(map) = arguments else {
+        return Vec::new();
+    };
+    let mut keys: Vec<&String> = map.keys().collect();
+    keys.sort_unstable();
+    keys.truncate(MAX_SHOWN_ARGUMENTS);
+    keys.into_iter()
+        .filter(|key| !offer.constraints.contains_key(key.as_str()))
+        .filter(|key| {
+            matches!(map[key.as_str()], Value::String(_)) && !shown_whole(&map[key.as_str()])
+        })
+        .map(|key| plan_cut(key, !is_word(key)))
+        .collect()
+}
+
+/// Whether an offer on `arguments` would leave a literal free only because
+/// the offer line cannot show it whole: a string among the first
+/// [`MAX_SHOWN_ARGUMENTS`] keys, not in `redacted` (which holds a plan's
+/// dynamic keys), not a position or `**`, whose value would be cut. A plan's
+/// site with one makes no offer at all (the architect's answer 1 on #289,
+/// 15:30): its offer is taken whole, by number. A single request leaves it
+/// free instead, and says so.
+pub fn offer_leaves_cut(arguments: &Value, redacted: &HashSet<&str>) -> bool {
+    let Value::Object(map) = arguments else {
+        return false;
+    };
+    let mut keys: Vec<&String> = map.keys().collect();
+    keys.sort_unstable();
+    keys.truncate(MAX_SHOWN_ARGUMENTS);
+    keys.into_iter().any(|key| {
+        !redacted.contains(key.as_str())
+            && !key.starts_with('#')
+            && key.as_str() != "**"
+            && matches!(map[key.as_str()], Value::String(_))
+            && !shown_whole(&map[key.as_str()])
+    })
+}
+
+/// A key as the request's text shows it.
+fn key_shown(key: &str) -> String {
+    cut(key, !is_word(key))
+}
+
 /// Where a label of a run's taint came from (the architect's ruling on
 /// #332): a call that returned it, or the conversation of a run that printed
 /// a kept output, which had read it before that run began, so no call of
@@ -858,17 +1036,173 @@ impl Taint {
 /// Every part is built from the request, and every text in it is escaped,
 /// so each item has exactly these lines whatever its arguments hold.
 pub fn render(request: &Request, now_ms: u64) -> String {
-    render_with(request, None, now_ms)
+    render_with(request, None, &[], now_ms)
+}
+
+/// [`render`], with the grant each item offers (APP-004): `offers` holds
+/// one entry per item, in order, `None` for an item that offers none. Each
+/// offer is one more choice on the last line, as gate.md shows it:
+/// `[grant: allow <tool> where <key>==<value> … for this run or
+/// conversation, answering <rules>]`, naming only the scopes it offers,
+/// `with any arguments` when it offers no equality, and numbered (`grant
+/// 2:`) when the request has several items. An offer with no scope is not
+/// shown. Every text in it is escaped as the rest is.
+pub fn render_with_offers(request: &Request, offers: &[Option<Offer>], now_ms: u64) -> String {
+    render_with(request, None, offers, now_ms)
 }
 
 /// A plan request's text (APP-001): [`render`]'s layout, with each item's
 /// site, the sites the request does not show, and the references the
 /// extractor could not follow. It names only the sites, never the script.
 pub fn render_plan(request: &Request, plan: &PlanView, now_ms: u64) -> String {
-    render_with(request, Some(plan), now_ms)
+    render_with(request, Some(plan), &[], now_ms)
 }
 
-fn render_with(request: &Request, plan: Option<&PlanView>, now_ms: u64) -> String {
+/// [`render_plan`], with the grant each site offers (APP-004; `offers` as
+/// [`render_with_offers`] takes them): on the line after the site's own,
+/// as a choice of its own (ruling 2 of 22 Dec on #289).
+pub fn render_plan_with_offers(
+    request: &Request,
+    plan: &PlanView,
+    offers: &[Option<Offer>],
+    now_ms: u64,
+) -> String {
+    render_with(request, Some(plan), offers, now_ms)
+}
+
+/// Item `index`'s offer, if it has one, as a line of a plan's request. A
+/// listed site's line shows no labels, so its offer names those its grant
+/// carries (G6 of the review of `8d148ea7` on #289); a bound site's labels
+/// are on its own lines.
+fn site_offer(
+    out: &mut String,
+    request: &Request,
+    index: usize,
+    offers: &[Option<Offer>],
+    listed: bool,
+) {
+    if let Some(line) = offers
+        .get(index)
+        .and_then(Option::as_ref)
+        .and_then(|offer| plan_offer_line(request, index, offer, listed))
+    {
+        out.push_str(&line);
+    }
+}
+
+/// The line a plan's request gives item `index`'s `offer`, newline
+/// included, exactly as its text writes it ([`render_plan_with_offers`]):
+/// what an offer adds to the text, so a request can price its offers
+/// without writing the text again (item 3 of the review of `2d47678b` on
+/// #289). `None` for an offer with no scope.
+pub fn plan_offer_line(
+    request: &Request,
+    index: usize,
+    offer: &Offer,
+    listed: bool,
+) -> Option<String> {
+    let item = request.items.get(index)?;
+    let choice = offer_choice(request, index, item, offer)?;
+    let labels = if listed && !item.labels.is_empty() {
+        format!(" with labels {}", plan_line_text(&item.labels.join(", ")))
+    } else {
+        String::new()
+    };
+    // Inside the choice's brackets, after `answering <rules>`.
+    let choice = match choice.strip_suffix(']') {
+        Some(open) => format!("{open}{labels}]"),
+        None => choice,
+    };
+    Some(format!("     {choice}\n"))
+}
+
+/// Item `index`'s grant `offer` as a choice:
+/// `[grant: allow <tool> where <key>==<value> … for this run or
+/// conversation, answering <rules>]`, numbered when the request has several
+/// items. `None` for an offer with no scope.
+///
+/// An offer is a standing permission, so its whole line, a plan site's or a
+/// single request's, is escaped by the plan's rule ([`plan_escape_units`];
+/// G1 of the review of `8d148ea7` on #289): no character outside printable
+/// ASCII shows raw, and where a key or a value ends is never its text's
+/// choice.
+fn offer_choice(request: &Request, index: usize, item: &Item, offer: &Offer) -> Option<String> {
+    let scopes = match (
+        offer.scopes.iter().any(|scope| scope == "run"),
+        offer.scopes.iter().any(|scope| scope == "conversation"),
+    ) {
+        (true, true) => "this run or conversation",
+        (true, false) => "this run",
+        (false, true) => "this conversation",
+        (false, false) => return None,
+    };
+    let mut keys: Vec<&String> = offer.constraints.keys().collect();
+    keys.sort_unstable();
+    let free = left_free(&item.arguments, offer);
+    let free = if free.is_empty() {
+        String::new()
+    } else {
+        format!(" (left free: {})", free.join(", "))
+    };
+    let constraints = if keys.is_empty() {
+        format!("with any arguments{free}")
+    } else {
+        let parts: Vec<String> = keys
+            .iter()
+            .map(|key| offer_constraint_text(key, &offer.constraints[key.as_str()]))
+            .collect();
+        format!("where {}{free}", parts.join(" and "))
+    };
+    let rules = if offer.rules.is_empty() {
+        "-".to_owned()
+    } else {
+        plan_line_text(&offer.rules.join(", "))
+    };
+    let label = if request.items.len() > 1 {
+        format!("grant {}", index + 1)
+    } else {
+        "grant".to_owned()
+    };
+    Some(format!(
+        "[{label}: allow {} {constraints} for {scopes}, answering {rules}]",
+        plan_line_text(&item.tool)
+    ))
+}
+
+/// One constraint of a grant as its offer line writes it, `key==value`, by
+/// the plan's rule (G1 of the review of `2d47678b` on #289): the one
+/// function every place that shows a standing permission uses, the offer
+/// line, the MCP form's `keep.` titles, and `grants list` and `runs show`.
+pub fn offer_constraint_text(key: &str, value: &Value) -> String {
+    format!(
+        "{}=={}",
+        plan_cut(key, !is_word(key)),
+        offer_value_text(value)
+    )
+}
+
+/// One value of an offer: as [`value_text`] shows a value, bare only when
+/// it is a plain word that reads as no literal, but escaped by
+/// [`plan_escape_units`] (G1 of the review of `8d148ea7` on #289).
+fn offer_value_text(value: &Value) -> String {
+    match value {
+        Value::String(text) => plan_cut(text, !is_word(text) || is_literal(text)),
+        Value::Object(_) | Value::Array(_) => plan_cut(&value.to_string(), true),
+        literal => plan_cut(&literal.to_string(), false),
+    }
+}
+
+/// `text` escaped for an offer's line, by the plan's rule.
+fn plan_line_text(text: &str) -> String {
+    plan_escape_units(text).concat()
+}
+
+fn render_with(
+    request: &Request,
+    plan: Option<&PlanView>,
+    offers: &[Option<Offer>],
+    now_ms: u64,
+) -> String {
     let mut out = String::new();
     let what = match plan {
         Some(plan) => format!(
@@ -914,6 +1248,7 @@ fn render_with(request: &Request, plan: Option<&PlanView>, now_ms: u64) -> Strin
                 arguments
             );
             let _ = writeln!(out, "{}", cut_line(&listed, MAX_LISTED_LINE_CHARS));
+            site_offer(&mut out, request, index, offers, true);
             continue;
         }
         let _ = writeln!(
@@ -965,6 +1300,9 @@ fn render_with(request: &Request, plan: Option<&PlanView>, now_ms: u64) -> Strin
                 let _ = writeln!(out, "     arguments: {} (redacted)", item.args);
             }
         }
+        if site.is_some() {
+            site_offer(&mut out, request, index, offers, false);
+        }
     }
     if let Some(plan) = plan.map(|plan| &plan.summary) {
         let hidden = plan.sites_total.saturating_sub(plan.sites_shown);
@@ -984,7 +1322,20 @@ fn render_with(request: &Request, plan: Option<&PlanView>, now_ms: u64) -> Strin
             );
         }
     }
-    out.push_str("  [approve] [deny]\n");
+    out.push_str("  [approve] [deny]");
+    // A plan's offers follow their sites instead (ruling 2 of 22 Dec on
+    // #289).
+    if plan.is_none() {
+        for (index, (item, offer)) in request.items.iter().zip(offers).enumerate() {
+            if let Some(choice) = offer
+                .as_ref()
+                .and_then(|offer| offer_choice(request, index, item, offer))
+            {
+                let _ = write!(out, " {choice}");
+            }
+        }
+    }
+    out.push('\n');
     out
 }
 
@@ -1673,5 +2024,20 @@ mod tests {
         );
         assert!(shown.contains('7'), "{shown}");
         assert!(!shown.contains("171"), "{shown}");
+    }
+
+    /// R8 of the re-check of #289: a key shown other than it is, escaped
+    /// or cut, is not offered: an answer could only name its shown form.
+    #[test]
+    fn app_004_a_key_shown_other_than_it_is_is_not_offered() {
+        let long = "k".repeat(MAX_VALUE_CHARS + 1);
+        let mut arguments = serde_json::Map::new();
+        arguments.insert("owner".to_owned(), json!("acme"));
+        arguments.insert("k\u{1b}".to_owned(), json!("x"));
+        arguments.insert(long, json!("y"));
+        let offered =
+            offer_constraints(&Value::Object(arguments), &HashSet::new()).expect("an offer");
+        let keys: Vec<&String> = offered.keys().collect();
+        assert_eq!(keys, ["owner"]);
     }
 }

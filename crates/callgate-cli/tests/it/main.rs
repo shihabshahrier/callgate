@@ -75,6 +75,7 @@ mod runtime_ask;
 mod schema;
 mod schema_serve;
 mod schema_worker;
+mod scoped_grants;
 // Workers' scratch directories (EXE-003, #422).
 #[cfg(unix)]
 mod scratch_dirs;
@@ -86,6 +87,7 @@ mod server_lists;
 mod server_processes;
 mod size_controls;
 mod smoke;
+mod stopped_servers;
 mod store_modes;
 mod stub_budget;
 mod support;

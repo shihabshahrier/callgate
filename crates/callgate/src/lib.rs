@@ -25,6 +25,8 @@ pub mod config;
 
 pub mod doctor;
 
+pub mod grants;
+
 pub mod journal_store;
 
 pub mod policy_test;
@@ -52,8 +54,12 @@ pub use redaction::redact_panic_message;
 pub use approvals::{
     AnswerForm, AnswerGrant, AnswerRefused, AnswerScope, AnswerVerdict, KeyRingText,
     MAX_ANSWER_BYTES, MAX_ARGUMENTS_JSON_BYTES, MAX_REQUEST_BYTES, MAX_REQUEST_STATE_CHARS,
-    RequestBody, RequestState, terminal,
+    NotItemNumbers, RequestBody, RequestState, item_numbers, terminal,
 };
+/// A grant's constraint as its offer line writes it (APP-004), for the
+/// CLI's `grants list` and `runs show`.
+#[doc(hidden)]
+pub use callgate_gate::approvals::offer_constraint_text;
 pub use code::MetaToolCall;
 
 mod approvals;

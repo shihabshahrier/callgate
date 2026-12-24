@@ -130,7 +130,7 @@ impl Setup {
         callgate_with_env(self.path(), self.path(), &Setup::env(), args)
     }
 
-    async fn serve(&self) -> (Child, Client) {
+    pub(crate) async fn serve(&self) -> (Child, Client) {
         self.serve_with((), Revision::V2026_07_28).await
     }
 
@@ -1058,8 +1058,10 @@ async fn app_005_the_interactive_watch_ends_at_its_next_question_once_its_input_
         shown.contains("svc.refund"),
         "watch showed no request: {shown:?}"
     );
+    // A direct call is a run of its own, so its grant is for its
+    // conversation (F7 of the review of #289).
     assert!(
-        shown.contains("[a]pprove, [d]eny, [g]rant for this run, [s]kip? "),
+        shown.contains("[a]pprove, [d]eny, [g]rant for this conversation, [s]kip? "),
         "watch asked nothing: {shown:?}"
     );
     let pending = setup.pending();
