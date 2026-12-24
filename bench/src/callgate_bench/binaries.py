@@ -48,25 +48,47 @@ def not_runnable(binaries: dict[str, Path]) -> list[str]:
 PROFILES = ("release", "debug")
 
 
+class ProfileMismatch(ValueError):
+    """The binaries ``serve`` runs show different build profiles."""
+
+
 def profile_of(callgate: Path) -> str | None:
     """The cargo profile ``callgate`` and its workers were built with,
     ``release`` or ``debug``, as the binaries show it (#445); None when they
     do not say. The repository's `dev` profile keeps line tables
     (`debug = "line-tables-only"`), so a debug ELF binary has DWARF
-    sections (`.debug_line`) and a release one has none. A file that is not
-    ELF (a wrapper script, a Mach-O binary) is read by its path instead:
+    sections (`.debug_line`) and a release one has none. All three binaries
+    are read, and two ELF files that show different profiles are refused
+    (``ProfileMismatch``, naming each): a script's time is mostly the
+    worker's, so a debug worker beside a release callgate is not a release
+    measurement (the ruling on #473). Only when none is ELF (a wrapper
+    script, a Mach-O binary) is the profile read from the path:
     `target/release/` or `target/debug/`."""
-    for path in beside(callgate).values():
-        resolved = Path(path).resolve()
-        sections = elf_sections(resolved)
+    shown: dict[str, str] = {}
+    for name, path in beside(callgate).items():
+        sections = elf_sections(Path(path).resolve())
         if sections is not None:
-            return "debug" if any(name.startswith(".debug_") for name in sections) else "release"
+            debug = any(section.startswith(".debug_") for section in sections)
+            shown[name] = "debug" if debug else "release"
+    if len(set(shown.values())) > 1:
+        raise ProfileMismatch(
+            "the binaries serve runs were built differently: "
+            + ", ".join(f"{name} shows {profile}" for name, profile in shown.items())
+        )
+    if shown:
+        return next(iter(shown.values()))
     for path in beside(callgate).values():
         parts = Path(path).resolve().parts
         for profile in PROFILES:
             if ("target", profile) in itertools.pairwise(parts):
                 return profile
     return None
+
+
+def run_profile(callgate: Path, given: str | None) -> str | None:
+    """The profile a run's manifest records (#445, criterion 3): the one
+    it was given (``--callgate-profile``), else what the binaries show."""
+    return given or profile_of(callgate)
 
 
 def elf_sections(path: Path) -> list[str] | None:

@@ -485,7 +485,12 @@ def _run(config, results: Path, spending: Spending, profile: str | None = None) 
             file=sys.stderr,
         )
         return CONFIG_ERROR
-    shown = binaries.profile_of(callgate)
+    try:
+        shown = binaries.profile_of(callgate)
+    except binaries.ProfileMismatch as err:
+        # Every round, paid or not (the ruling on #473).
+        print(f"bench: error: CALLGATE_BIN={value}: {err}", file=sys.stderr)
+        return CONFIG_ERROR
     if profile is not None and shown is not None and shown != profile:
         print(
             f"bench: error: --callgate-profile {profile}, but CALLGATE_BIN={value} and its"
@@ -520,7 +525,7 @@ def _run(config, results: Path, spending: Spending, profile: str | None = None) 
                     resolved,
                     ledger=spending.ledger,
                     totals=spending.totals,
-                    profile=profile or shown,
+                    profile=binaries.run_profile(callgate, profile),
                 ).run()
             )
     except LedgerError as err:

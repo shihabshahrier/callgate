@@ -262,6 +262,21 @@ _SCHEMA["properties"]["efficiency"]["required"] = [
     *_SCHEMA["properties"]["efficiency"]["required"],
     *_TIMING,
 ]
+# `callgate_ms` is a figure only in C2 and C3, which run callgate, and the
+# approvals' wait only in C3; anywhere else each is null (fix 2 of the
+# review of #473).
+_SCHEMA["allOf"] = [
+    {
+        "if": {"properties": {"condition": {"not": {"enum": ["C2", "C3"]}}}},
+        "then": {"properties": {"efficiency": {"properties": {"callgate_ms": {"type": "null"}}}}},
+    },
+    {
+        "if": {"properties": {"condition": {"not": {"const": "C3"}}}},
+        "then": {
+            "properties": {"efficiency": {"properties": {"approval_wait_ms": {"type": "null"}}}}
+        },
+    },
+]
 
 
 def result_schema() -> dict[str, Any]:
