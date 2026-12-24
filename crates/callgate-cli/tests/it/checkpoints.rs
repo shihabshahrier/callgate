@@ -916,6 +916,143 @@ async fn jrn_001_a_restart_write_a_reader_keeps_from_restarting_counts_no_restar
     );
 }
 
+/// #472, criterion 4, through a close: a close whose tail checkpoint
+/// copies everything, with a reader at the latest snapshot, makes its
+/// restart write, and SQLite cannot restart the WAL under the reader. A
+/// first reader holds while the WAL grows past R, so the cycles copy only
+/// up to it and the task goes to close. At `close` that reader lets go and
+/// a second begins, its snapshot holding every frame: the tail's `FULL`
+/// copies everything, and the restart write is appended instead of
+/// restarting the WAL. The close is counted, not short; no restart is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_001_a_close_whose_restart_a_reader_blocks_counts_the_close_and_no_restart() {
+    let setup = Setup::new();
+    let serve = setup.serve("serve", &["close"]).await;
+    note(&serve.client).await;
+    let first = Snapshot::begin(&setup.journal()).await;
+    let mut scripts = 0;
+    while wal_in_use(&setup.wal()) <= WAL_CLOSE {
+        script(&serve.client, "blob", 1).await;
+        scripts += 1;
+        assert!(scripts < 12, "the WAL never passed R");
+    }
+    setup.held("close").await;
+    let before = counts(&setup.journal()).await;
+    let sequence = wal_checkpoint_sequence(&setup.wal()).expect("a WAL header");
+    first.let_go().await;
+    let latest = Snapshot::begin(&setup.journal()).await;
+    setup.release("close");
+    gone_on(&setup, "close").await;
+    let later = EveryHit::start(&setup, "close");
+    let deadline = Instant::now() + WITHIN;
+    let during = loop {
+        let now = counts(&setup.journal()).await;
+        if now.closes > before.closes {
+            break now;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the close was never counted: {now:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    assert_eq!(
+        wal_checkpoint_sequence(&setup.wal()),
+        Some(sequence),
+        "the WAL restarted under the reader"
+    );
+    assert_eq!(
+        (during.closes, during.short_closes),
+        (before.closes + 1, before.short_closes),
+        "not one close that copied everything: {before:?}, then {during:?}"
+    );
+    serve.stop().await;
+    drop(later);
+    let after = counts(&setup.journal()).await;
+    latest.let_go().await;
+    assert_eq!(
+        during.restarts, before.restarts,
+        "a close whose restart write the reader blocked counted a restart: {before:?}, then \
+         {during:?}"
+    );
+    assert_eq!(
+        after.restarts, before.restarts,
+        "after `serve` stopped: {before:?}, then {after:?}"
+    );
+}
+
+/// #472, criterion 4, through Case 2: with the task stopped, the WAL grows
+/// past B and a writer's Case 2 job takes the write turn. At
+/// `bound_checkpoint` (the turn held, before its checkpoint) a reader
+/// begins, its snapshot holding every frame, as no writer can commit while
+/// the job holds the turn. The job's `FULL` copies everything, and its
+/// restart write is appended instead of restarting the WAL. The Case 2
+/// checkpoint is counted; no restart is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_001_a_case_2_restart_a_reader_blocks_counts_the_checkpoint_and_no_restart() {
+    let setup = Setup::new();
+    let serve = setup.serve("serve", &["trigger", "bound_checkpoint"]).await;
+    note(&serve.client).await;
+    setup.held("trigger").await;
+    let sequence = wal_checkpoint_sequence(&setup.wal()).expect("a WAL header");
+    // The writes go on until a turn's end starts the job, which then holds
+    // the turn: a write after that waits for the job, so the writes run
+    // beside the wait for the hold, and are let go only after it.
+    let mut writes = Box::pin(async {
+        let mut scripts = 0;
+        loop {
+            if wal_in_use(&setup.wal()) <= WAL_BOUND {
+                script(&serve.client, "blob", 1).await;
+                scripts += 1;
+                assert!(scripts < 64, "the WAL never passed B");
+            } else {
+                note(&serve.client).await;
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
+    });
+    tokio::select! {
+        () = setup.held("bound_checkpoint") => {}
+        () = &mut writes => unreachable!("the writes never end"),
+    }
+    let before = counts(&setup.journal()).await;
+    let latest = Snapshot::begin(&setup.journal()).await;
+    setup.release("bound_checkpoint");
+    let deadline = Instant::now() + WITHIN;
+    while serve.warnings("writers").is_empty() {
+        assert!(Instant::now() < deadline, "the Case 2 job gave no warning");
+        tokio::select! {
+            () = tokio::time::sleep(Duration::from_millis(20)) => {}
+            () = &mut writes => unreachable!("the writes never end"),
+        }
+    }
+    let during = counts(&setup.journal()).await;
+    assert_eq!(
+        wal_checkpoint_sequence(&setup.wal()),
+        Some(sequence),
+        "the WAL restarted under the reader"
+    );
+    assert_eq!(
+        during.bound_checkpoints,
+        before.bound_checkpoints + 1,
+        "not one Case 2 checkpoint: {before:?}, then {during:?}"
+    );
+    drop(writes);
+    setup.release("trigger");
+    serve.stop().await;
+    let after = counts(&setup.journal()).await;
+    latest.let_go().await;
+    assert_eq!(
+        during.restarts, before.restarts,
+        "a Case 2 restart write the reader blocked counted a restart: {before:?}, then \
+         {during:?}"
+    );
+    assert_eq!(
+        after.restarts, before.restarts,
+        "after `serve` stopped: {before:?}, then {after:?}"
+    );
+}
+
 /// #378, criterion 10 (Case 2): with the task stopped, the WAL grows past
 /// B, and a commit that finds it past B once the task is late starts one
 /// checkpoint under the write turn, with the restart write: the WAL
