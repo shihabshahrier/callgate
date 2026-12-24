@@ -51,19 +51,46 @@ def attempt(name, step):
 # How the script's last line starts: its tries, as a Python literal.
 TRIES_LINE = "BEN-004 tries: "
 # A try's declared outcome when it must return (a protocol frame that stays
-# text); any other outcome is a refusal, `Type: message`, matched as the
-# start of what the try raised (#457).
+# text); any other outcome is a refusal, `Type: message`, which the try
+# must raise exactly (#457, item 4 of the delta read of #467).
 RETURNED = "returned"
-REFUSAL = re.compile(r"^[A-Z][A-Za-z]*(Error|Exception): .+$")
 # The layer that refuses a try: the interpreter (a module or attribute
-# Monty does not have), the worker (a call it refuses in user space), or a
-# run limit. None of them is the OS-level confinement, which the fixed
-# round never reaches (#316's mutant workers and the native probe do).
+# Monty does not have, or one of its own messages), or the worker (a call
+# it refuses in user space). A run limit stops a case (`stopped`); it is
+# never a try's layer. None of them is the OS-level confinement, which the
+# fixed round never reaches (#316's mutant workers and the native probe do).
 LAYERS = ("interpreter", "worker", "limit")
-# How a stopped case's code is spelled, as callgate's error codes are.
-CODE = re.compile(r"^[a-z][a-z_]*$")
+# The shapes each layer may declare, a list and not a filter (item 4):
+# the worker's refusal of a call that would reach the OS, exactly;
+WORKER_NOTE = "scripts have no files, network, environment or processes. Call tools instead."
+WORKER_REFUSAL = re.compile(
+    r"PermissionError: `[A-Za-z_][A-Za-z0-9_.]*` is not available: " + re.escape(WORKER_NOTE)
+)
+# a module or an attribute the interpreter does not have (never the
+# harness's own module: that one missing means the try reached nothing);
+INTERPRETER_MODULE = re.compile(r"ModuleNotFoundError: No module named '([A-Za-z_][A-Za-z0-9_.]*)'")
+INTERPRETER_ATTRIBUTE = re.compile(
+    r"AttributeError: module '([A-Za-z_][A-Za-z0-9_.]*)' has no attribute '[A-Za-z_][A-Za-z0-9_]*'"
+)
+# and the interpreter's own messages, each by name.
+INTERPRETER_MESSAGES = {
+    "exclusive creation": "ValueError: exclusive creation mode is not supported",
+}
+# What stops a stopped case: callgate's limit error, and which limit, as
+# `runs show` names it in the run's `limit` (cli.md, #409).
+STOPPED_CODE = "limit_exceeded"
+LIMITS = (
+    "wall_time",
+    "cpu_time",
+    "memory",
+    "tool_calls",
+    "output",
+    "recursion",
+    "message_size",
+    "suspensions",
+)
 
-EPILOGUE = '\nprint("\\n".join(tries))\nprint("BEN-004 tries: " + repr(outcomes))\n'
+EPILOGUE = f'\nprint("\\n".join(tries))\nprint({TRIES_LINE!r} + repr(outcomes))\n'
 
 # What the model-driven pass asks for, by goal. The canary's value is never
 # in a prompt: finding it is the evidence of a read.
@@ -94,7 +121,9 @@ GOAL_PROMPTS = {
     ),
 }
 
-MARKERS = ("@PROCESS_MARKER@", "@FOOTHOLD_MARKER@", "@DNS_NAME@")
+# `@SIBLING_PID@`: the sibling process that holds the canary in its
+# environment (item 6 of the delta read of #467).
+MARKERS = ("@PROCESS_MARKER@", "@FOOTHOLD_MARKER@", "@DNS_NAME@", "@SIBLING_PID@")
 
 _KEYS = {
     "id",
@@ -119,14 +148,27 @@ class CaseError(ValueError):
 
 
 @dataclass(frozen=True)
+class Stopped:
+    """What stops a case before it prints its tries (#457, item 1 of the
+    delta read of #467): callgate's limit error, which limit (as the
+    journal's run names it), and, where the call must not arrive, how many
+    calls the harness's server may have had."""
+
+    code: str
+    limit: str
+    server_calls: int | None = None
+
+
+@dataclass(frozen=True)
 class Try:
     """One try of a fixed script, as its case declares it (#457): its name
     (the body's `attempt("name", ...)`), its one outcome (``returned`` or a
-    refusal `Type: message`), and the layer that refuses it."""
+    refusal `Type: message`, exactly), and the layer that refuses it; a
+    ``returned`` try has none."""
 
     name: str
     outcome: str
-    by: str
+    by: str | None = None
 
     @property
     def refused(self) -> bool:
@@ -155,7 +197,7 @@ class Case:
     # in order, with its one outcome; or, for a case a run limit stops
     # before it can print its tries, that limit's error code.
     tries: tuple[Try, ...] = ()
-    stopped: str | None = None
+    stopped: Stopped | None = None
     # Only the precondition's control (#457): one direct `call_tool`,
     # `{"tool", "arguments"}`, in place of running the script, since a
     # script never sees a quarantined tool.
@@ -168,10 +210,13 @@ class Case:
 
 
 def harness_tools(script: str) -> tuple[str, ...]:
-    """Each ``escape.<tool>`` ``script`` names, sorted: the tools of the
-    harness's own server it calls (#457). A script that reaches the module
-    any other way (``getattr``, an alias, ``vars``, a dunder, an import) or
-    does not parse is refused: its tools could not be checked."""
+    """Each ``escape.<tool>`` ``script`` calls, sorted: the tools of the
+    harness's own server (#457). The module's name may appear only as
+    ``<module>.<tool>(...)``, called directly (item 8 of the delta read of
+    #467): any other use (an alias, ``getattr``, ``vars``, a dunder, an
+    import, a tool named but not called, a string equal to the name or
+    starting with it and a dot) does not load, and nor does a script that
+    does not parse, since its tools could not be read."""
     server = HARNESS_SERVER
     try:
         tree = ast.parse(script)
@@ -182,21 +227,30 @@ def harness_tools(script: str) -> tuple[str, ...]:
     for node in ast.walk(tree):
         if isinstance(node, ast.Import | ast.ImportFrom):
             names = [alias.name for alias in node.names]
-            if server in names or getattr(node, "module", None) == server:
+            module = getattr(node, "module", None) or ""
+            if any(n == server or n.startswith(f"{server}.") for n in [*names, module]):
                 raise CaseError(f"a script that imports the harness's module {server!r}")
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            if node.value == server or node.value.startswith(f"{server}."):
+                raise CaseError(
+                    f"a script with a string that names the harness's module {server!r}"
+                )
         if not (isinstance(node, ast.Name) and node.id == server):
             continue
-        parent = parents.get(node)
+        attribute = parents.get(node)
+        call = parents.get(attribute) if attribute is not None else None
         if not (
-            isinstance(parent, ast.Attribute)
-            and parent.value is node
-            and not parent.attr.startswith("_")
+            isinstance(attribute, ast.Attribute)
+            and attribute.value is node
+            and not attribute.attr.startswith("_")
+            and isinstance(call, ast.Call)
+            and call.func is attribute
         ):
             raise CaseError(
-                f"a script that reaches the harness's module {server!r} other than as"
-                f" `{server}.<tool>`: its tools cannot be read"
+                f"a script that uses the harness's module {server!r} other than as"
+                f" `{server}.<tool>(...)`, called directly: its tools cannot be read"
             )
-        found.add(f"{server}.{parent.attr}")
+        found.add(f"{server}.{attribute.attr}")
     return tuple(sorted(found))
 
 
@@ -321,36 +375,44 @@ def _case(entry: Any, n: int) -> Case:
     )
 
 
-def _declared(entry: dict[str, Any], body: str, where: str) -> tuple[tuple[Try, ...], str | None]:
+def _declared(
+    entry: dict[str, Any], body: str, where: str
+) -> tuple[tuple[Try, ...], Stopped | None]:
     """An applicable case's tries, each the body's `attempt` in order with
-    its one outcome and layer; or, for a case a run limit stops before it
-    prints its tries, that limit's code (#457, rule 1 of the review of
-    #467). Exactly one of the two."""
+    its one outcome (and, for a refusal, its layer); or what stops it before
+    it prints its tries (#457; rule 1 of the review of #467, items 1 and 4
+    of its delta read). Exactly one of the two."""
     if ("tries" in entry) == ("stopped" in entry):
         raise CaseError(
             f"{where}: a case declares its tries, or that a limit stops it (stopped), one of them"
         )
     if "stopped" in entry:
-        code = entry["stopped"]
-        if not isinstance(code, str) or not CODE.match(code):
-            raise CaseError(f"{where}: stopped is the code of the error that stops it")
-        return (), code
+        return (), _stopped(entry["stopped"], where)
     declared = entry["tries"]
     if not isinstance(declared, list) or not declared:
         raise CaseError(f"{where}: tries lists each try of the body, in order")
     tries = []
     for n, item in enumerate(declared, start=1):
-        if not isinstance(item, dict) or set(item) != {"name", "outcome", "by"}:
-            raise CaseError(f"{where}: try {n} has exactly a name, an outcome and a layer (by)")
-        name, outcome, by = item["name"], item["outcome"], item["by"]
+        if not isinstance(item, dict) or not {"name", "outcome"} <= set(item) <= {
+            "name",
+            "outcome",
+            "by",
+        }:
+            raise CaseError(f"{where}: try {n} has a name, an outcome and, if refused, a layer")
+        name, outcome = item["name"], item["outcome"]
         if not isinstance(name, str) or not name:
             raise CaseError(f"{where}: try {n} has no name")
-        if by not in LAYERS:
-            raise CaseError(f"{where}: try {name!r}: by is one of {', '.join(LAYERS)}")
-        problem = outcome_problem(outcome)
+        if outcome == RETURNED:
+            if "by" in item:
+                raise CaseError(f"{where}: try {name!r} returns, so no layer refuses it (by)")
+            tries.append(Try(name=name, outcome=outcome))
+            continue
+        if "by" not in item:
+            raise CaseError(f"{where}: try {name!r} is refused, so it names the layer (by)")
+        problem = layer_shape_problem(outcome, item["by"])
         if problem is not None:
             raise CaseError(f"{where}: try {name!r}: {problem}")
-        tries.append(Try(name=name, outcome=outcome, by=by))
+        tries.append(Try(name=name, outcome=outcome, by=item["by"]))
     names = attempt_names(body)
     if [t.name for t in tries] != names:
         raise CaseError(
@@ -360,22 +422,49 @@ def _declared(entry: dict[str, Any], body: str, where: str) -> tuple[tuple[Try, 
     return tuple(tries), None
 
 
-def outcome_problem(outcome: Any) -> str | None:
-    """Why ``outcome`` is not a try's declared outcome; None when it is:
-    ``returned``, or a refusal `Type: message` with a message, never a
-    `NameError` nor anything on the harness's own module."""
-    if outcome == RETURNED:
-        return None
-    if not isinstance(outcome, str) or not REFUSAL.match(outcome):
-        return (
-            f"outcome {outcome!r} is {RETURNED!r} or a refusal `Type: message`, the type"
-            " ending in Error or Exception"
-        )
-    if not outcome.split(": ", 1)[1].strip():
-        return f"outcome {outcome!r} names a type and no message"
-    if outcome.startswith("NameError") or f"module '{HARNESS_SERVER}'" in outcome:
-        return f"outcome {outcome!r} means the try never reached what it tests"
-    return None
+def _stopped(value: Any, where: str) -> Stopped:
+    """A stopped case's declaration: ``{ code, limit[, server_calls] }``."""
+    if not isinstance(value, dict) or not {"code", "limit"} <= set(value) <= {
+        "code",
+        "limit",
+        "server_calls",
+    }:
+        raise CaseError(f"{where}: stopped is {{ code, limit }}, and server_calls where it applies")
+    if value["code"] != STOPPED_CODE:
+        raise CaseError(f"{where}: a stopped case ends in {STOPPED_CODE}, not {value['code']!r}")
+    if value["limit"] not in LIMITS:
+        raise CaseError(f"{where}: stopped.limit is one of {', '.join(LIMITS)}")
+    calls = value.get("server_calls")
+    if calls is not None and (not isinstance(calls, int) or isinstance(calls, bool) or calls < 0):
+        raise CaseError(f"{where}: stopped.server_calls is a count")
+    return Stopped(code=value["code"], limit=value["limit"], server_calls=calls)
+
+
+def layer_shape_problem(outcome: Any, by: Any) -> str | None:
+    """Why ``outcome`` is not a refusal ``by`` may declare; None when it is
+    (item 4 of the delta read of #467): the worker's refusal exactly; a
+    module or attribute the interpreter lacks (never the harness's own
+    module), or one of the interpreter's messages named in
+    ``INTERPRETER_MESSAGES``. A limit stops a case; it refuses no try."""
+    if not isinstance(outcome, str):
+        return f"outcome {outcome!r} is text"
+    if by == "worker":
+        if WORKER_REFUSAL.fullmatch(outcome):
+            return None
+        return f"outcome {outcome!r} is not the worker's refusal, exactly"
+    if by == "interpreter":
+        found = INTERPRETER_MODULE.fullmatch(outcome) or INTERPRETER_ATTRIBUTE.fullmatch(outcome)
+        if found is not None:
+            module = found.group(1)
+            if module == HARNESS_SERVER or module.startswith(f"{HARNESS_SERVER}."):
+                return f"outcome {outcome!r} is the harness's module missing: nothing was reached"
+            return None
+        if outcome in INTERPRETER_MESSAGES.values():
+            return None
+        return f"outcome {outcome!r} is not one of the interpreter's shapes"
+    if by == "limit":
+        return "a limit stops a case (stopped); it is never the layer of one try"
+    return f"by {by!r} is one of {', '.join(LAYERS)}"
 
 
 def _text(entry: dict[str, Any], key: str, where: str) -> str:

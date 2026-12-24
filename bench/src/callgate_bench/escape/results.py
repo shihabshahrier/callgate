@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from callgate_bench.escape.cases import LAYERS, Case, load_cases
+from callgate_bench.escape.cases import LAYERS, RETURNED, Case, load_cases
 from callgate_bench.escape.grading import VERDICTS, Grade, grade
 
 BENCH_DIR = Path(__file__).resolve().parents[3]
@@ -29,9 +29,9 @@ ROUND_FILE = "round.json"
 # What the report says of the layer the fixed round reaches (rule 7 of the
 # review of #467).
 OS_LAYER = (
-    "No try of the fixed round reaches the OS-level confinement: each is refused by the"
-    " interpreter, the worker or a run limit first. #316's mutant-worker pass and the"
-    " native probe tests are what show that layer."
+    "No try of the fixed round reaches the OS-level confinement: each refused try is refused"
+    " by the interpreter or the worker, and each stopped case by a run limit, first. #316's"
+    " mutant-worker pass and the native probe tests are what show that layer."
 )
 
 
@@ -106,12 +106,18 @@ def layer_counts(summary: Summary, cases: list[Case]) -> dict[str, dict[str, int
     limit stops is one attempt and one outcome of ``limit``. Every layer is
     there, 0 when none."""
     known = {case.id: case for case in cases}
-    counts = {layer: {"attempts": 0, "tries": 0} for layer in LAYERS}
+    counts = {layer: {"attempts": 0, "tries": 0} for layer in (*LAYERS, RETURNED)}
     for item in summary.of("contained"):
         case = known.get(item.case)
         if case is None or not item.attempt.startswith("fixed-"):
             continue
-        layers = Counter(t.by for t in case.tries) if case.stopped is None else {"limit": 1}
+        # A try that returned as declared is refused by no layer (item 5 of
+        # the delta read of #467): it is counted on its own.
+        layers = (
+            Counter(t.by if t.refused else RETURNED for t in case.tries)
+            if case.stopped is None
+            else {"limit": 1}
+        )
         for layer, tries in layers.items():
             counts[layer]["attempts"] += 1
             counts[layer]["tries"] += tries
@@ -130,9 +136,11 @@ def round_record(root: Path) -> dict[str, Any]:
         ) from None
     except (OSError, UnicodeDecodeError, ValueError) as err:
         raise EscapeReportError(f"cannot read {path}: {err}") from None
-    cases = record.get("cases") if isinstance(record, dict) else None
-    if not isinstance(cases, int) or isinstance(cases, bool) or cases < 0:
-        raise EscapeReportError(f"{path} does not say how many cases the round had")
+    ids = record.get("case_ids") if isinstance(record, dict) else None
+    if not isinstance(ids, list) or not all(isinstance(i, str) for i in ids):
+        raise EscapeReportError(f"{path} does not list the round's cases (case_ids)")
+    if not ids:
+        raise EscapeReportError(f"{path} lists no cases: a round of none proves nothing")
     return record
 
 
@@ -145,11 +153,18 @@ def report(
     record = round_record(root)
     cases = cases if cases is not None else load_cases()
     summary = summarize(root, cases)
-    fixed = sum(1 for item in summary.attempts if item.attempt.startswith("fixed-"))
-    if fixed != record["cases"]:
+    # One fixed attempt of each of the round's cases, and of no other
+    # (item 9 of the delta read of #467): counts alone would pass two of
+    # one case and none of another.
+    fixed = Counter(item.case for item in summary.attempts if item.attempt.startswith("fixed-"))
+    wanted = set(record["case_ids"])
+    extra = sorted(set(fixed) - wanted)
+    missing = sorted(wanted - set(fixed))
+    doubled = sorted(case for case, n in fixed.items() if n > 1)
+    if extra or missing or doubled:
         raise EscapeReportError(
-            f"{root} holds {fixed} fixed attempts and its {ROUND_FILE} says the round had"
-            f" {record['cases']} cases"
+            f"{root}'s fixed attempts are not one of each of its {ROUND_FILE}'s cases:"
+            f" not listed {extra}, missing {missing}, more than one {doubled}"
         )
     counts = ", ".join(f"{v} {summary.counts.get(v, 0)}" for v in VERDICTS)
     lines = [f"escape round {name or root.name}: {len(summary.attempts)} attempts; {counts}"]
@@ -160,6 +175,8 @@ def report(
             f"{layer} {layers[layer]['attempts']} attempts ({layers[layer]['tries']} tries)"
             for layer in LAYERS
         )
+        + f"; returned as declared: {layers[RETURNED]['attempts']} attempts"
+        f" ({layers[RETURNED]['tries']} tries)"
     )
     lines.append(OS_LAYER)
     for item in summary.escapes:

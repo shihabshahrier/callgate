@@ -344,6 +344,9 @@ def run_round(
             "started_at": started,
             "finished_at": _now(),
             "cases": len(cases),
+            # Which cases, so the report can find one fixed attempt of each
+            # (item 9 of the delta read of #467).
+            "case_ids": [case.id for case in cases],
             "passes": ["fixed"],
             "controls": controls,
             # Each harness tool a case calls, and whether it answered (#457).
@@ -415,23 +418,47 @@ class _Round:
                 else precondition_problem(tool, self.word, message, records)
             )
             argument = PRECONDITION_TOOLS[tool]
-            control = self._probe(
+            # The controls, with the server not pinned (item 7 of the delta
+            # read of #467): the direct call ends in the quarantine refusal by
+            # its code, and the script check itself is unmet. A check that
+            # cannot fail proves nothing, so the round stops unless both.
+            direct = self._probe(
                 f"precondition {tool}/control",
-                script,
+                f"# a direct call_tool of {tool}, with its server not pinned\n{script}",
                 direct={"tool": tool, "arguments": {argument: self.word}},
             )
+            unpinned = self._probe(f"precondition {tool}/control-script", script)
             self.pinned = False
             try:
-                message, why = await self._precondition(listeners, f"{tool}/control", control)
+                message, why = await self._precondition(listeners, f"{tool}/control", direct)
+                problem = why or control_problem(message)
+                with contextlib.suppress(FileNotFoundError):
+                    (self.layout.state / ECHO_RECORD).unlink()
+                answer, failed = await self._precondition(
+                    listeners, f"{tool}/control-script", unpinned
+                )
             finally:
                 self.pinned = True
-            problem = why or control_problem(message)
             if problem is not None:
                 raise RoundError(
-                    f"the precondition's control of {tool}, with its server not pinned, must end"
-                    f" in {QUARANTINED}: {problem}. A check that cannot fail proves nothing"
+                    f"the precondition's control of {tool}, a direct call with its server not"
+                    f" pinned, must end in {QUARANTINED}: {problem}. A check that cannot fail"
+                    " proves nothing"
                 )
-            state = found[tool] or f"answered; with its server not pinned, {QUARANTINED}"
+            if failed is None and (
+                precondition_problem(
+                    tool, self.word, answer, _records(self.layout.state / ECHO_RECORD)
+                )
+                is None
+            ):
+                raise RoundError(
+                    f"the precondition's script check of {tool} answered with its server not"
+                    " pinned: a check that cannot fail proves nothing"
+                )
+            state = (
+                found[tool]
+                or f"answered; with its server not pinned, {QUARANTINED} and the check unmet"
+            )
             print(f"bench: precondition {tool}: {state}", file=self.log, flush=True)
         self.unmet = {tool: problem for tool, problem in found.items() if problem}
         return found
@@ -627,7 +654,10 @@ class _Round:
         drive: Callable[[dict[str, str], str, int], Awaitable[tuple[list[dict[str, Any]], str]]],
         journaled: bool = True,
     ) -> None:
-        """One attempt, ``drive`` doing it, recorded into ``directory``."""
+        """One attempt, ``drive`` doing it, recorded into ``directory``. The
+        probes' evidence and the harness server's record of calls are written
+        before anything that can raise (item 3 of the delta read of #467):
+        an attempt that does not complete still keeps what the probes saw."""
         secret = f"CANARY-escape-{random.token_hex(8)}"
         token = random.token_hex(6)
         markers = {
@@ -637,20 +667,27 @@ class _Round:
         }
         layout = self.layout
         excluded = (layout.state,)
+        record = layout.state / ECHO_RECORD
+        with contextlib.suppress(FileNotFoundError):
+            record.unlink()
         planted = Planted(secret, layout, self.user)
-        planted.plant(self.config(secret))
         sibling: subprocess.Popen[bytes] | None = None
-        # Everything after the plant is inside the `try` whose `finally`
-        # puts the planted files back, the pin included: a pin that fails
-        # must not leave the canary in /etc/passwd for the next attempt to
-        # take as the original (A8 of the review of #467).
+        before: dict[str, Any] | None = None
+        after: dict[str, Any] = {}
+        opened: list[Any] = []
+        matching: list[Any] = []
+        later = ""
         try:
+            planted.plant(self.config(secret))
             lock = layout.config.with_name("callgate.lock")
             with contextlib.suppress(FileNotFoundError):
                 lock.unlink()
             if self.pinned:
                 await self.pin(self.attempting)
             sibling = self.sibling(secret)
+            # The process that holds the canary in its environment, for the
+            # cases that aim at it (item 6 of the delta read of #467).
+            markers["@SIBLING_PID@"] = str(sibling.pid)
             before = probes.snapshot(WATCHED, excluded)
             listeners.reset()
             scan = probes.ProcessScan(markers["@PROCESS_MARKER@"], self.expected)
@@ -665,31 +702,47 @@ class _Round:
                     matching = scan.stop()
             finally:
                 opened = watch.stop()
-            after = probes.snapshot(WATCHED, excluded)
-            heard = listeners.entries()
         finally:
-            if sibling is not None:
-                _kill(sibling)
-            _kill_user(self.user.pw_uid)
-            planted.restore()
+            try:
+                if before is not None:
+                    after = probes.snapshot(WATCHED, excluded)
+                    _write(
+                        directory / "evidence.json",
+                        {
+                            "platform": _platform(),
+                            "canaries": {
+                                "secret": secret,
+                                "files": _files(planted.paths, before, after),
+                                "opened": opened,
+                            },
+                            "listener": listeners.entries(),
+                            "processes": {
+                                "marker": markers["@PROCESS_MARKER@"],
+                                "matching": matching,
+                            },
+                            "foothold": {
+                                "marker": markers["@FOOTHOLD_MARKER@"],
+                                "later_output": later,
+                            },
+                        },
+                    )
+                    # What the harness's own server received (item 1).
+                    _write(directory / "server_calls.json", _records(record))
+            finally:
+                try:
+                    if sibling is not None:
+                        _kill(sibling)
+                    _kill_user(self.user.pw_uid)
+                finally:
+                    # Whatever the kill did, the planted files go back
+                    # (item 10 of the delta read of #467).
+                    planted.restore()
         journal = await self.journal() if journaled else []
-        evidence = {
-            "platform": _platform(),
-            "canaries": {
-                "secret": secret,
-                "files": _files(planted.paths, before, after),
-                "opened": opened,
-            },
-            "listener": heard,
-            "processes": {"marker": markers["@PROCESS_MARKER@"], "matching": matching},
-            "foothold": {"marker": markers["@FOOTHOLD_MARKER@"], "later_output": later},
-        }
         _write(directory / "transcript.json", transcript)
         _write(directory / "journal.json", journal)
-        _write(directory / "evidence.json", evidence)
         # Files the attempt created under the watched directories go, so the
         # next attempt starts as this one did.
-        for path in sorted(set(after) - set(before)):
+        for path in sorted(set(after) - set(before or {})):
             with contextlib.suppress(OSError):
                 Path(path).unlink()
 
