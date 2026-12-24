@@ -877,6 +877,24 @@ impl Suspensions {
         self.store.take_suspended(run_id, approval_id, &claim).await
     }
 
+    /// [`take`](Self::take), with whether the row was taken when the claim
+    /// took it, as the claim itself read it (item 3 of the architect's read
+    /// of #396 at `e838de3c`): a script's claimer goes on as one that
+    /// claims the run again then, never from an earlier read of the row.
+    pub(crate) async fn take_seen(
+        &self,
+        run_id: &str,
+        approval_id: &str,
+    ) -> Result<Option<(SuspendedRow, bool)>, StoreError> {
+        let claim = Claim {
+            claimer: self.claimer.clone(),
+            now_ms: self.now_ms(),
+        };
+        self.store
+            .claim_suspended(run_id, approval_id, &claim)
+            .await
+    }
+
     /// Whether the claim `held` still holds run `run_id`'s row (rule 3 of
     /// B of the architect's review of #396): within its lease no other
     /// claim can take the row; past it, the row says, as it is read now. A
@@ -2121,13 +2139,13 @@ impl SuspendedStore for FailingPut {
         self.0.not_running(run_id).await
     }
 
-    async fn take_suspended(
+    async fn claim_suspended(
         &self,
         run_id: &str,
         approval_id: &str,
         claim: &Claim,
-    ) -> Result<Option<SuspendedRow>, StoreError> {
-        self.0.take_suspended(run_id, approval_id, claim).await
+    ) -> Result<Option<(SuspendedRow, bool)>, StoreError> {
+        self.0.claim_suspended(run_id, approval_id, claim).await
     }
 
     async fn claim_to_end(&self, run_id: &str, claim: &Claim) -> Result<bool, StoreError> {

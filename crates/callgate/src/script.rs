@@ -1230,7 +1230,7 @@ impl Scripts {
         // A one-call run needs no worker (#390).
         if one_call {
             return match take(calls, suspensions, &row, from).await {
-                Ok(row) => {
+                Ok((row, _)) => {
                     calls
                         .send_claimed(suspensions, row, from, None, shaper)
                         .await
@@ -1245,10 +1245,11 @@ impl Scripts {
         };
         // Claimed on one replica at a time (A2 of the review of #280): a
         // second resume gets the answer, or `run_resuming` while this
-        // replay runs.
-        let again = row.taken;
-        let row = match take(calls, suspensions, &row, from).await {
-            Ok(row) => row,
+        // replay runs. Whether it was claimed before is what the claim
+        // read, not the row read before it (item 3 of the architect's read
+        // of #396 at `e838de3c`).
+        let (row, again) = match take(calls, suspensions, &row, from).await {
+            Ok(taken) => taken,
             Err(answer) => return answer,
         };
         self.replay(calls, Claimed::Script { row, pool, again }, from, shaper)
@@ -1322,7 +1323,7 @@ impl Scripts {
             return Some(
                 take_retried(calls, suspensions, &row, approval_id)
                     .await?
-                    .map(Claimed::Call),
+                    .map(|(row, _)| Claimed::Call(row)),
             );
         }
         // A script's run is claimed only where it can run.
@@ -1330,11 +1331,11 @@ impl Scripts {
             Ok(pool) => pool,
             Err(error) => return Some(Err(error_result(&error))),
         };
-        let again = row.taken;
+        // Whether it was claimed before, as the claim read it (item 3).
         Some(
             take_retried(calls, suspensions, &row, approval_id)
                 .await?
-                .map(|row| Claimed::Script { row, pool, again }),
+                .map(|(row, again)| Claimed::Script { row, pool, again }),
         )
     }
 
@@ -3159,7 +3160,8 @@ pub(crate) async fn retried_row(
 }
 
 /// Claims `row`, read by [`retried_row`], for a `requestState` retry
-/// answering request `approval_id`: the row as claimed; or, when another
+/// answering request `approval_id`: the row as claimed, with whether it was
+/// taken when the claim took it ([`Suspensions::take_seen`]); or, when another
 /// claimer took it between the read and the claim, what a `resume_run`
 /// gets then ([`retry_lost_claim`]; F3 of the review of the race fixes on
 /// #291), `None` when that is nothing (the retry is told how its request
@@ -3169,11 +3171,11 @@ pub(crate) async fn take_retried(
     suspensions: &Suspensions,
     row: &SuspendedRow,
     approval_id: &str,
-) -> Option<Result<SuspendedRow, CallToolResult>> {
+) -> Option<Result<(SuspendedRow, bool), CallToolResult>> {
     let run_id = row.run_id.as_str();
     hold_if_asked("claim_take").await;
-    match suspensions.take(run_id, &row.approval_id).await {
-        Ok(Some(row)) => Some(Ok(row)),
+    match suspensions.take_seen(run_id, &row.approval_id).await {
+        Ok(Some(taken)) => Some(Ok(taken)),
         Ok(None) => retry_lost_claim(calls, suspensions, run_id, approval_id)
             .await
             .map(Err),
@@ -3311,16 +3313,18 @@ pub(crate) async fn before_claim(
 
 /// Claims stored run `row`, read by [`before_claim`], for a resume from
 /// `from`: on one replica at a time (A2 of the review of #280). A second
-/// resume gets the answer, or `run_resuming` while the first runs it.
+/// resume gets the answer, or `run_resuming` while the first runs it. With
+/// the row as claimed, whether it was taken when the claim took it
+/// ([`Suspensions::take_seen`]).
 pub(crate) async fn take(
     calls: &Calls,
     suspensions: &Suspensions,
     row: &SuspendedRow,
     from: &CallContext,
-) -> Result<SuspendedRow, CallToolResult> {
+) -> Result<(SuspendedRow, bool), CallToolResult> {
     let run_id = row.run_id.as_str();
-    match suspensions.take(run_id, &row.approval_id).await {
-        Ok(Some(row)) => Ok(row),
+    match suspensions.take_seen(run_id, &row.approval_id).await {
+        Ok(Some(taken)) => Ok(taken),
         Ok(None) => Err(match suspensions.peek(run_id).await {
             Ok(Some(row)) if row.taken => answer_claimed(calls, suspensions, row, from).await,
             _ => error_result(&unknown_run()),
@@ -3820,9 +3824,14 @@ async fn end_refused(
     // this end rather than answering `run_resuming` (the stress run of #291
     // at `8f871d14`).
     let _ending = suspensions.ending_here(run_id);
-    // Its end is kept under this claim (rule 3 of B of the review of #396).
-    let held = match suspensions.take(run_id, &row.approval_id).await {
-        Ok(taken) => taken?.held(),
+    // Its end is kept under this claim (rule 3 of B of the review of #396),
+    // with whether the row was claimed before, as the claim read it (item 3
+    // of the architect's read of #396 at `e838de3c`).
+    let (held, again) = match suspensions.take_seen(run_id, &row.approval_id).await {
+        Ok(taken) => {
+            let (taken, again) = taken?;
+            (taken.held(), again)
+        }
         Err(error) => {
             tracing::warn!(run_id, error = %error, "a stored run could not be claimed");
             return None;
@@ -3859,7 +3868,7 @@ async fn end_refused(
         // A row claimed before: its claimer may have journaled the answers
         // already (H). The run's chain is read once for the row, a batch's
         // too (EXE-006), and asked for each request.
-        let recorded = match row.taken {
+        let recorded = match again {
             true => Some(crate::recorded::approvals_recorded(calls.journal(), run_id).await),
             false => None,
         };
@@ -3900,7 +3909,7 @@ async fn end_refused(
                             // Its earlier claimer claimed the plan and
                             // stopped before the run's end: this one ends
                             // it, with the answer journaled once (H).
-                            Ok(false) if row.taken => {
+                            Ok(false) if again => {
                                 journal_decided_once(engine, run_id, &request, now, holds(id))
                                     .await;
                             }
@@ -3915,7 +3924,7 @@ async fn end_refused(
                                 return Some(error_result(&store_unavailable(run_id)));
                             }
                         }
-                    } else if row.taken {
+                    } else if again {
                         // A row claimed before: its claimer may have
                         // journaled the answer already (H).
                         journal_decided_once(engine, run_id, &request, now, holds(id)).await;
@@ -7096,13 +7105,14 @@ mod tests {
             self.0.not_running(run_id).await
         }
 
-        async fn take_suspended(
+        async fn claim_suspended(
             &self,
             run_id: &str,
             approval_id: &str,
             claim: &callgate_journal::Claim,
-        ) -> Result<Option<callgate_journal::SuspendedRow>, callgate_journal::StoreError> {
-            self.0.take_suspended(run_id, approval_id, claim).await
+        ) -> Result<Option<(callgate_journal::SuspendedRow, bool)>, callgate_journal::StoreError>
+        {
+            self.0.claim_suspended(run_id, approval_id, claim).await
         }
 
         async fn give_back(

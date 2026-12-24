@@ -323,7 +323,28 @@ pub trait SuspendedStore: Send + Sync {
         run_id: &str,
         approval_id: &str,
         claim: &Claim,
-    ) -> Result<Option<SuspendedRow>, StoreError>;
+    ) -> Result<Option<SuspendedRow>, StoreError> {
+        Ok(self
+            .claim_suspended(run_id, approval_id, claim)
+            .await?
+            .map(|(row, _)| row))
+    }
+
+    /// [`take_suspended`](Self::take_suspended), with whether the row was
+    /// taken when this claim took it, as the claim itself read it: `true`
+    /// for a row claimed before (its lease passed, or its claimer gave it
+    /// back with a lease of 0), which its next claimer and the sweep read
+    /// as claimed before, since that claimer may have taken the plan or
+    /// the request's answer already (item 3 of the architect's read of #396
+    /// at `e838de3c`). Read in the same step as the claim: a row claimed
+    /// and given back between an earlier read and this claim still reads
+    /// as claimed before.
+    async fn claim_suspended(
+        &self,
+        run_id: &str,
+        approval_id: &str,
+        claim: &Claim,
+    ) -> Result<Option<(SuspendedRow, bool)>, StoreError>;
 
     /// Claims run `run_id`'s row with `claim` to end it, reading none of its
     /// columns, so a row that does not decode can be claimed too: `true` for
@@ -933,21 +954,23 @@ impl SuspendedStore for MemoryStore {
         Ok(rows)
     }
 
-    async fn take_suspended(
+    async fn claim_suspended(
         &self,
         run_id: &str,
         approval_id: &str,
         claim: &Claim,
-    ) -> Result<Option<SuspendedRow>, StoreError> {
+    ) -> Result<Option<(SuspendedRow, bool)>, StoreError> {
         let mut rows = self.suspended_rows();
         Ok(rows.get_mut(run_id).and_then(|row| {
             // A row that keeps its answer ended: never claimed again (M2).
             let free = row.answer.is_none() && (!row.taken || row.lease_until_ms <= claim.now_ms);
             (free && row.approval_id == approval_id).then(|| {
+                // Whether it was claimed before, under the same lock.
+                let again = row.taken;
                 row.taken = true;
                 row.claimer = Some(claim.claimer.clone());
                 row.lease_until_ms = lease_until(claim.now_ms, row.wall_ms);
-                row.clone()
+                (row.clone(), again)
             })
         }))
     }
@@ -1128,16 +1151,39 @@ impl SuspendedStore for SqliteStore {
         Ok(unclaimed)
     }
 
-    async fn take_suspended(
+    async fn claim_suspended(
         &self,
         run_id: &str,
         approval_id: &str,
         claim: &Claim,
-    ) -> Result<Option<SuspendedRow>, StoreError> {
+    ) -> Result<Option<(SuspendedRow, bool)>, StoreError> {
         let _turn = self.write_turn().await?;
-        // One statement: only one claim finds the row free, unclaimed or
-        // past its lease, and never one that keeps its answer (M2 of the
-        // re-check of #368 at `4cf7ae16`; F1 of the re-check of #291).
+        // One transaction that takes the write lock before it reads
+        // (`BEGIN IMMEDIATE`): whether the row was taken, then the claim,
+        // with no other writer between the two in any process (item 3 of
+        // the architect's read of #396 at `e838de3c`). Only one claim finds
+        // the row free, unclaimed or past its lease, and never one that
+        // keeps its answer (M2 of the re-check of #368 at `4cf7ae16`; F1 of
+        // the re-check of #291).
+        let mut transaction = self
+            .pool()
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(sql)?;
+        let was_taken: Option<i64> = sqlx::query_scalar(
+            "SELECT taken FROM suspended
+             WHERE run_id = ?1 AND approval_id = ?2 AND answer IS NULL
+                 AND (taken = 0 OR lease_until_ms <= ?3)",
+        )
+        .bind(run_id)
+        .bind(approval_id)
+        .bind(int(claim.now_ms))
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(sql)?;
+        let Some(was_taken) = was_taken else {
+            return Ok(None);
+        };
         let row = sqlx::query(
             "UPDATE suspended SET taken = 1, claimer = ?3,
                  lease_until_ms = ?4 + wall_ms + ?5
@@ -1151,11 +1197,12 @@ impl SuspendedStore for SqliteStore {
         .bind(&claim.claimer)
         .bind(int(claim.now_ms))
         .bind(int(LEASE_GRACE_MS))
-        .fetch_optional(self.pool())
+        .fetch_optional(&mut *transaction)
         .await
         .map_err(sql)?;
+        transaction.commit().await.map_err(sql)?;
         match row.as_ref().map(row_of).transpose()? {
-            Some(row) => Ok(Some(self.with_also(row).await?)),
+            Some(row) => Ok(Some((self.with_also(row).await?, was_taken != 0))),
             None => Ok(None),
         }
     }
@@ -2175,6 +2222,79 @@ mod tests {
             Some(row("run_2", "apr_2"))
         );
         assert!(!store.give_back("run_9", &first).await.expect("give back"));
+    }
+
+    /// `claim_suspended` reads whether the row was taken in the same step
+    /// as its claim (item 3 of the architect's read of #396 at
+    /// `e838de3c`): not for a row never claimed, nor for one given back
+    /// untaken (`give_back`); claimed before for one whose claimer ended its
+    /// lease (`end_lease`, the given-back pair) and for one whose lease
+    /// passed. A claim refused reads nothing.
+    async fn reads_a_claim_again_in_the_claim(store: &dyn SuspendedStore) {
+        store
+            .put_suspended(&row("run_1", "apr_1"))
+            .await
+            .expect("put");
+        let take = |who: &'static str, now_ms: u64| async move {
+            store
+                .claim_suspended("run_1", "apr_1", &claim(who, now_ms))
+                .await
+                .expect("claim")
+        };
+        let (first, again) = take("srv_a", 10).await.expect("claimed");
+        assert!(!again, "a row never claimed reads as claimed before");
+        // Held: refused.
+        assert!(take("srv_b", 11).await.is_none());
+        // Given back untaken: not claimed before.
+        assert!(
+            store
+                .give_back("run_1", &first.held())
+                .await
+                .expect("give back")
+        );
+        let (second, again) = take("srv_b", 12).await.expect("claimed");
+        assert!(!again, "a row given back untaken reads as claimed before");
+        // Its lease ended by its claimer: claimed before.
+        assert!(
+            store
+                .end_lease("run_1", &second.held())
+                .await
+                .expect("end lease")
+        );
+        let (third, again) = take("srv_c", 13).await.expect("claimed");
+        assert!(again, "a row whose lease was ended reads as never claimed");
+        // Past its lease: claimed before.
+        let (_, again) = take("srv_d", third.lease_until_ms).await.expect("claimed");
+        assert!(again, "a row past its lease reads as never claimed");
+        // A row that is gone, and a claim for another request: refused.
+        assert!(
+            store
+                .claim_suspended("run_9", "apr_1", &claim("srv_e", 0))
+                .await
+                .expect("claim")
+                .is_none()
+        );
+        assert!(
+            store
+                .claim_suspended("run_1", "apr_2", &claim("srv_e", u64::MAX / 2))
+                .await
+                .expect("claim")
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn app_006_i3_a_claim_reads_whether_it_claims_again_in_memory() {
+        reads_a_claim_again_in_the_claim(&MemoryStore::new()).await;
+    }
+
+    #[tokio::test]
+    async fn app_006_i3_a_claim_reads_whether_it_claims_again_in_sqlite() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = SqliteStore::open(dir.path().join("journal.db"))
+            .await
+            .expect("store");
+        reads_a_claim_again_in_the_claim(&store).await;
     }
 
     /// `end_lease` ends a claim at once only from the claim that holds the

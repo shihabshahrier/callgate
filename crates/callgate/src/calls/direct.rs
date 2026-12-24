@@ -117,7 +117,9 @@ impl Calls {
         if kind == RowKind::Script {
             return None;
         }
-        take_retried(self, suspensions, &row, approval_id).await
+        take_retried(self, suspensions, &row, approval_id)
+            .await
+            .map(|taken| taken.map(|(row, _)| row))
     }
 
     /// The refusal of a `requestState` retry whose state names run
@@ -399,7 +401,7 @@ impl Calls {
         let answer = match before_claim(self, suspensions, &run_id, from, shaper).await {
             BeforeClaim::Answer(answer) => answer,
             BeforeClaim::Claim { row, .. } => match take(self, suspensions, &row, from).await {
-                Ok(row) => {
+                Ok((row, _)) => {
                     self.send_claimed(suspensions, row, from, progress, shaper)
                         .await
                 }
