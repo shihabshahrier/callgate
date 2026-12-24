@@ -178,4 +178,24 @@ impl Conversations for Failing {
             .reset_conversation_denials(key, now_ms, ttl_ms)
             .await
     }
+
+    /// Fails as the count it would make fails: a denial's as
+    /// `add_conversation_denial`, a reset's as
+    /// `reset_conversation_denials`.
+    async fn count_plan_answer(
+        &self,
+        approval_id: &str,
+        key: Option<&str>,
+        count: &callgate_journal::PlanCount,
+        now_ms: i64,
+        ttl_ms: i64,
+    ) -> Result<bool, StoreError> {
+        self.check(match count {
+            callgate_journal::PlanCount::Denial(_) => "add_conversation_denial",
+            callgate_journal::PlanCount::Reset => "reset_conversation_denials",
+        })?;
+        self.inner
+            .count_plan_answer(approval_id, key, count, now_ms, ttl_ms)
+            .await
+    }
 }

@@ -5382,6 +5382,19 @@ mod tests {
         ) -> Result<(), callgate_journal::StoreError> {
             self.0.reset_conversation_denials(key, now_ms, ttl_ms).await
         }
+
+        async fn count_plan_answer(
+            &self,
+            approval_id: &str,
+            key: Option<&str>,
+            count: &callgate_journal::PlanCount,
+            now_ms: i64,
+            ttl_ms: i64,
+        ) -> Result<bool, callgate_journal::StoreError> {
+            self.0
+                .count_plan_answer(approval_id, key, count, now_ms, ttl_ms)
+                .await
+        }
     }
 
     fn untrusted(tool: &str) -> Taint {
@@ -5567,6 +5580,19 @@ mod tests {
                 .reset_conversation_denials(key, now_ms, ttl_ms)
                 .await
         }
+
+        async fn count_plan_answer(
+            &self,
+            approval_id: &str,
+            key: Option<&str>,
+            count: &callgate_journal::PlanCount,
+            now_ms: i64,
+            ttl_ms: i64,
+        ) -> Result<bool, callgate_journal::StoreError> {
+            self.inner
+                .count_plan_answer(approval_id, key, count, now_ms, ttl_ms)
+                .await
+        }
     }
 
     /// A store whose next conversation read, once armed, says it has
@@ -5640,6 +5666,19 @@ mod tests {
         ) -> Result<(), callgate_journal::StoreError> {
             self.inner
                 .reset_conversation_denials(key, now_ms, ttl_ms)
+                .await
+        }
+
+        async fn count_plan_answer(
+            &self,
+            approval_id: &str,
+            key: Option<&str>,
+            count: &callgate_journal::PlanCount,
+            now_ms: i64,
+            ttl_ms: i64,
+        ) -> Result<bool, callgate_journal::StoreError> {
+            self.inner
+                .count_plan_answer(approval_id, key, count, now_ms, ttl_ms)
                 .await
         }
     }
@@ -6110,6 +6149,19 @@ mod tests {
         ) -> Result<(), callgate_journal::StoreError> {
             self.0.reset_conversation_denials(key, now_ms, ttl_ms).await
         }
+
+        async fn count_plan_answer(
+            &self,
+            approval_id: &str,
+            key: Option<&str>,
+            count: &callgate_journal::PlanCount,
+            now_ms: i64,
+            ttl_ms: i64,
+        ) -> Result<bool, callgate_journal::StoreError> {
+            self.0
+                .count_plan_answer(approval_id, key, count, now_ms, ttl_ms)
+                .await
+        }
     }
 
     /// A store that counts the conversation reads and writes that reach it
@@ -6232,6 +6284,19 @@ mod tests {
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.inner
                 .reset_conversation_denials(key, now_ms, ttl_ms)
+                .await
+        }
+
+        async fn count_plan_answer(
+            &self,
+            approval_id: &str,
+            key: Option<&str>,
+            count: &callgate_journal::PlanCount,
+            now_ms: i64,
+            ttl_ms: i64,
+        ) -> Result<bool, callgate_journal::StoreError> {
+            self.inner
+                .count_plan_answer(approval_id, key, count, now_ms, ttl_ms)
                 .await
         }
     }
@@ -6646,6 +6711,17 @@ mod tests {
             _ttl_ms: i64,
         ) -> Result<(), callgate_journal::StoreError> {
             Ok(())
+        }
+
+        async fn count_plan_answer(
+            &self,
+            _approval_id: &str,
+            _key: Option<&str>,
+            _count: &callgate_journal::PlanCount,
+            _now_ms: i64,
+            _ttl_ms: i64,
+        ) -> Result<bool, callgate_journal::StoreError> {
+            Ok(false)
         }
     }
 

@@ -251,6 +251,38 @@ pub trait Conversations: Send + Sync {
         now_ms: i64,
         ttl_ms: i64,
     ) -> Result<(), StoreError>;
+
+    /// Sets the `counted` mark of approval request `approval_id`, decided,
+    /// by compare-and-set, and only when this call set it, applies `count`
+    /// to conversation `key` at `now_ms` (none: no conversation counts),
+    /// as [`add_conversation_denial`](Self::add_conversation_denial) and
+    /// [`reset_conversation_denials`](Self::reset_conversation_denials) do,
+    /// all in one transaction (APP-008; the rule of the delta read of #444,
+    /// 8032492977). The mark is set once, ever, so a plan's answer counts
+    /// once, by whoever set it, and a stop between the mark and the count
+    /// cannot lose it. `true` when this call set the mark. A request that
+    /// is pending, or that this store does not hold, is not marked:
+    /// `false`. The request's row is in this store: `serve` keeps the
+    /// approvals and the conversations in the journal's one store.
+    async fn count_plan_answer(
+        &self,
+        approval_id: &str,
+        key: Option<&str>,
+        count: &PlanCount,
+        now_ms: i64,
+        ttl_ms: i64,
+    ) -> Result<bool, StoreError>;
+}
+
+/// What a plan's answer does to the conversation its run started in
+/// (APP-008; [`Conversations::count_plan_answer`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlanCount {
+    /// A denial, the person's or the request's expiry: one denial of this
+    /// tool, the plan's first site that asks.
+    Denial(String),
+    /// An approval: the count goes back to none.
+    Reset,
 }
 
 /// The latest stored activity at which a conversation is expired at
@@ -399,6 +431,19 @@ impl Conversations for MemoryStore {
         }
         Ok(())
     }
+
+    /// The counted mark's API only (the next commits): marks nothing.
+    async fn count_plan_answer(
+        &self,
+        approval_id: &str,
+        key: Option<&str>,
+        count: &PlanCount,
+        now_ms: i64,
+        ttl_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let _ = (approval_id, key, count, now_ms, ttl_ms);
+        Ok(false)
+    }
 }
 
 #[async_trait]
@@ -515,6 +560,19 @@ impl Conversations for SqliteStore {
         .await
         .map_err(sql)?;
         Ok(())
+    }
+
+    /// The counted mark's API only (the next commits): marks nothing.
+    async fn count_plan_answer(
+        &self,
+        approval_id: &str,
+        key: Option<&str>,
+        count: &PlanCount,
+        now_ms: i64,
+        ttl_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let _ = (approval_id, key, count, now_ms, ttl_ms);
+        Ok(false)
     }
 }
 

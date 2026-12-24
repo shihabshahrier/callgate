@@ -63,7 +63,7 @@ pub use checkpoint::{
     WAL_FILE_LIMIT, WalCounts,
 };
 pub use conversations::{
-    ConversationDenials, ConversationRead, Conversations, KEPT_REFUSED, alive_after,
+    ConversationDenials, ConversationRead, Conversations, KEPT_REFUSED, PlanCount, alive_after,
     touch_margin_ms,
 };
 pub use grants::{
@@ -1926,6 +1926,19 @@ impl Journal {
             Some(message) => Err(JournalError::failed(message)),
             None => Ok(()),
         }
+    }
+
+    /// Waits until every record queued before this call is stored, or
+    /// failed, and reports nothing: what the store holds, read after it,
+    /// says what was stored (APP-008: a plan's answer counts only once its
+    /// record is in the run's chain as the store holds it, the delta read
+    /// of #444 at `4d07f52c`). A store error stays for the next
+    /// [`flush`](Self::flush) to report, and the run's mark for
+    /// [`ensure_writable`](Self::ensure_writable).
+    pub async fn wait_stored(&self) {
+        let (done, wait) = oneshot::channel();
+        self.push(Item::Flush(done), false);
+        let _ = wait.await;
     }
 
     /// Waits until every record queued before this call is stored, as
