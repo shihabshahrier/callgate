@@ -191,6 +191,9 @@ def _directory(tmp_path: Path, units: list[str], records: list[dict[str, Any]]) 
 def _attempt(task: str, condition: str, passed: bool) -> dict[str, Any]:
     record = copy.deepcopy(_reference())
     record.update(task_id=task, condition=condition, round="order-task-test", repetition=0)
+    # callgate's time is a figure in C2 and C3 only.
+    if condition not in ("C2", "C3"):
+        record["efficiency"]["callgate_ms"] = None
     record["success"] = {"passed": passed, "first_script_success": None}
     return record
 
