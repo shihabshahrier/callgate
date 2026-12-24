@@ -353,6 +353,12 @@ pub struct Detail {
     /// Its answers whose token authorized nothing: each `approval_invalid`
     /// record, its time as RFC 3339.
     pub approvals_invalid: Vec<Value>,
+    /// The scoped grants its answers made (APP-004): each `grant` record,
+    /// its times as RFC 3339.
+    pub grants: Vec<Value>,
+    /// Grant rows its calls read that failed their seal (R7 of the
+    /// re-check of #289): each `grant_invalid` record, its time as RFC 3339.
+    pub grants_invalid: Vec<Value>,
     /// Its changes of state (APP-001, APP-006): each `run_state` record,
     /// its time as RFC 3339. None for a run that never asked and had no
     /// plan preview.
@@ -500,6 +506,12 @@ impl Detail {
         if !self.approvals_invalid.is_empty() {
             document["approvals_invalid"] = json!(self.approvals_invalid);
         }
+        if !self.grants_invalid.is_empty() {
+            document["grants_invalid"] = json!(self.grants_invalid);
+        }
+        if !self.grants.is_empty() {
+            document["grants"] = json!(self.grants);
+        }
         if !self.joined.is_empty() {
             document["joined"] = json!(self.joined);
         }
@@ -582,7 +594,32 @@ pub async fn show(
             json!({"at_ms": join.at_ms, "conversation": join.conversation, "count": join.count})
         })
         .collect();
+    // A grant's revocation is in a chain of its own, the grant's: shown
+    // with the grant (F9 of the review of #289).
+    for grant in &mut detail.grants {
+        let Some(grant_id) = grant["grant_id"].as_str().map(str::to_owned) else {
+            continue;
+        };
+        if let Some(revoked) = revocation(reader, &grant_id).await? {
+            grant["revoked"] = revoked;
+        }
+    }
     Ok(Some(detail))
+}
+
+/// Grant `grant_id`'s revocation (`grant_revoked`, APP-004), as `runs show`
+/// shows it: who revoked it and when (`at`); `None` while it is not
+/// revoked.
+pub async fn revocation(
+    reader: &JournalReader,
+    grant_id: &str,
+) -> Result<Option<Value>, RunsError> {
+    let found = reader.entries(grant_id).await?;
+    Ok(found
+        .entries
+        .iter()
+        .find(|entry| entry.kind == EntryKind::GrantRevoked)
+        .map(|entry| with_times(&entry.data)))
 }
 
 fn strings(value: &Value) -> Vec<String> {
@@ -630,6 +667,8 @@ fn detail(summary: Summary, entries: &[Entry], unknown: usize) -> Detail {
     let mut calls: BTreeMap<u64, CallView> = BTreeMap::new();
     let mut approvals = Vec::new();
     let mut approvals_invalid = Vec::new();
+    let mut grants_invalid = Vec::new();
+    let mut grants = Vec::new();
     let mut states = Vec::new();
     for entry in entries {
         let data = &entry.data;
@@ -685,11 +724,16 @@ fn detail(summary: Summary, entries: &[Entry], unknown: usize) -> Detail {
             }
             EntryKind::Approval => approvals.push(with_times(data)),
             EntryKind::ApprovalInvalid => approvals_invalid.push(with_times(data)),
+            EntryKind::Grant => grants.push(with_times(data)),
+            EntryKind::GrantInvalid => grants_invalid.push(with_times(data)),
             EntryKind::RunState => states.push(with_times(data)),
             EntryKind::RunStarted
             | EntryKind::RunFinished
             | EntryKind::ReadOutput
-            | EntryKind::ApprovalDeliveryFailed => {}
+            | EntryKind::ApprovalDeliveryFailed
+            // A revocation is in a chain of its own, the grant's, never a
+            // run's.
+            | EntryKind::GrantRevoked => {}
         }
     }
     let rejected = (finished.and_then(|f| f["state"].as_str()) == Some("rejected")).then(|| {
@@ -722,6 +766,8 @@ fn detail(summary: Summary, entries: &[Entry], unknown: usize) -> Detail {
         calls: calls.into_values().collect(),
         approvals,
         approvals_invalid,
+        grants,
+        grants_invalid,
         states,
         joined: Vec::new(),
         state,
@@ -741,6 +787,10 @@ fn with_times(data: &Value) -> Value {
         match (key.strip_suffix("_ms"), value.as_u64()) {
             (Some(name), Some(ms)) if matches!(name, "at" | "expires_at") => {
                 shown.insert(name.to_owned(), json!(rfc3339(ms)));
+            }
+            // A run grant has no expiry: it ends with its run (APP-004).
+            (Some(name), None) if matches!(name, "at" | "expires_at") && value.is_null() => {
+                shown.insert(name.to_owned(), Value::Null);
             }
             _ => {
                 shown.insert(key.clone(), value.clone());

@@ -97,6 +97,16 @@ pub(crate) struct Ask<'a> {
     pub(crate) arguments: &'a Value,
     /// The gate's decision to ask.
     pub(crate) decision: &'a Decision,
+    /// The ids of the matching rules that ask, which a grant answers
+    /// (APP-004, ruling 4 on #216).
+    pub(crate) asking: Vec<String>,
+    /// The scopes a grant of it may take: those that can cover a later call
+    /// of its run (F1 and F7 of the review of #289).
+    pub(crate) scopes: Vec<String>,
+    /// The policy's hash the call was decided under, and its tool's pinned
+    /// definition hash, sealed with the item (R2 of the re-check of #289).
+    pub(crate) policy_hash: &'a str,
+    pub(crate) tool_hash: &'a str,
     /// For each label of the run's taint, the call that first added it
     /// (GAT-004; ruling 5 on #215).
     pub(crate) why: Vec<Taint>,
@@ -1228,6 +1238,10 @@ fn asked(ask: &Ask<'_>) -> Asked {
         labels,
         verdict: "ask".to_owned(),
         rules: ask.decision.rules.clone(),
+        asking: ask.asking.clone(),
+        scopes: ask.scopes.clone(),
+        policy_hash: ask.policy_hash.to_owned(),
+        tool_hash: ask.tool_hash.to_owned(),
         rule: ask.decision.rule.clone(),
         reason: ask.decision.reason.clone(),
         why: ask.why.clone(),
