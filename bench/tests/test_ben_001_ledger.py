@@ -575,3 +575,44 @@ def test_ben_001_ledger_add_regrade_once(tmp_path: Path) -> None:
     assert abs(_spent() - total) < 1e-9, (_spent(), total)
     _refused_adding_nothing(rerun, len(RERUN_481))
     assert abs(_spent() - total) < 1e-9, (_spent(), total)
+
+
+def test_ben_001_ledger_add_after_own_regrade_adds_nothing(
+    run_cli, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The tester's point 2 on #481: a regrade with the ledger present
+    # writes the ledger itself, one line per judge response; a later
+    # `add --from` of its results must not count its `regrade.jsonl` lines
+    # again.
+    from fakes import Answer, FakeProvider, replay
+    from test_ben_002_regrade import FAILURE, judged_results, of_round, regrade_round
+
+    results = judged_results(tmp_path, attempts=2)
+    monkeypatch.setenv(KEY, CANARY_KEYS[ANTHROPIC])
+    assert run_cli("ledger", "init").code == 0
+    with FakeProvider(replay(*[Answer(FAILURE)] * 2)) as fake:
+        path = of_round(results, regrade_round(tmp_path, fake))
+        # Totals beside the loopback round, so the regrade writes the ledger.
+        (path.parent / "caps.toml").write_text(dump_toml({KEY: 100.0}))
+        done = run_cli("regrade", "--results", results, path)
+    assert done.code == 0, done.err
+    lines = ledger_lines(home())
+    assert len(lines) == 2 and all(line["cost_usd"] > 0 for line in lines), lines
+    judge = {"provider": ANTHROPIC, "id": MODEL_IDS[ANTHROPIC], "key": KEY}
+    (results / "manifest.json").write_text(
+        json.dumps(
+            {
+                "round": json.loads((results / "results.jsonl").read_text().splitlines()[0])[
+                    "round"
+                ],
+                "models": [judge],
+                "judge": judge,
+            }
+        )
+    )
+
+    before = ledger_path(home()).read_bytes()
+    again = run_bench("ledger", "add", "--from", results)
+    assert again.code != 0, f"an own regrade's costs were added again\n{again.err}"
+    assert ledger_path(home()).read_bytes() == before
+    assert _names_count(again.err, 2), again.err
