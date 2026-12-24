@@ -33,7 +33,6 @@ import os
 import re
 import stat
 import tomllib
-from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -428,6 +427,7 @@ def lines_from_results(directory: Path) -> tuple[str, int, list[dict[str, Any]]]
     for record in records:
         model = f"{record['model']['provider']}/{record['model']['id']}"
         identity = record_identity(record)
+        span = _span(record)
         cost = record["efficiency"]["cost_usd"]
         if cost:
             lines.append(
@@ -438,13 +438,16 @@ def lines_from_results(directory: Path) -> tuple[str, int, list[dict[str, Any]]]
                     "model": model,
                     "cost_usd": cost,
                     ENTRY: f"model {identity}",
+                    SPAN: span,
                 }
             )
         # The judge's cost is the attempt's too, on the judge's key (M3 of
         # the review of #450).
         judged = record["efficiency"].get("judge_cost_usd")
         if judged:
-            lines.append(judge_line(record["started_at"], judged, f"judge {identity}"))
+            lines.append(
+                {**judge_line(record["started_at"], judged, f"judge {identity}"), SPAN: span}
+            )
     # And what each regrade spent judging again: known by the attempt it
     # judged and the judge record it moved aside (`previous`), each
     # regrade's own.
@@ -462,8 +465,10 @@ def lines_from_results(directory: Path) -> tuple[str, int, list[dict[str, Any]]]
             if not _is_number(cost) or cost < 0:
                 raise LedgerError(f"{regrades}: line {number} has no cost_usd >= 0")
             attempt, previous = entry.get("attempt"), entry.get("previous")
+            # A line that names no attempt or judge record is known by its
+            # place in its file, which no other line of it shares.
             if not isinstance(attempt, str) or not isinstance(previous, str):
-                raise LedgerError(f"{regrades}: line {number} names no attempt and previous")
+                attempt, previous = f"{directory.name}/regrade.jsonl", f"line {number}"
             if cost:
                 lines.append(
                     judge_line(
@@ -475,40 +480,125 @@ def lines_from_results(directory: Path) -> tuple[str, int, list[dict[str, Any]]]
     return round_name, len(records), lines
 
 
-def add_from(ledger: Ledger, directory: Path) -> int:
-    """Adds the costs of ``directory``'s records that the ledger does not
-    hold yet, making the ledger when there is none; how many lines it
-    added (#481). A cost is held when a line of its round has its `entry`,
-    or, for a line written before `entry` (no `entry`), the same round,
-    key, model, time and cost, each such line holding one cost. Adding
-    nothing is refused, naming how many records the directory has."""
+# A line's span while it is matched (`add_from`), never written.
+SPAN = "_span"
+# How far a ledger line's time may lie outside its attempt's span and
+# still be its: the record's start is cut to the millisecond.
+SPAN_SLACK_MS = 2
+# How far the old lines of a record may sum from its cost and still hold
+# it: the rounding of each line's cost (the ruling 8042999380).
+ROUNDING_USD = 1e-9
+
+
+def _span(record: dict[str, Any]) -> tuple[float, float] | None:
+    """When ``record``'s costs were written: from its start to its start
+    plus its latency and its judge's time, in milliseconds since the epoch;
+    None when its start or latency is not there."""
+    start = _ms(record.get("started_at"))
+    efficiency = record.get("efficiency") or {}
+    latency = efficiency.get("latency_ms")
+    if start is None or not _is_number(latency):
+        return None
+    judge = efficiency.get("judge_ms") if _is_number(efficiency.get("judge_ms")) else 0
+    return start - SPAN_SLACK_MS, start + latency + judge + SPAN_SLACK_MS
+
+
+def _ms(time: Any) -> float | None:
+    """An RFC 3339 UTC time (a record's, or a ledger line's) in milliseconds."""
+    if not isinstance(time, str):
+        return None
+    try:
+        return datetime.fromisoformat(time.replace("Z", "+00:00")).timestamp() * 1000
+    except ValueError:
+        return None
+
+
+def pending(ledger: Ledger, directory: Path) -> tuple[str, int, list[dict[str, Any]], list[str]]:
+    """What ``add_from`` would add of ``directory``: its round, its record
+    count, the new lines, and a note for each record whose cost is added
+    although old lines may hold some of it (#481; the ruling 8042999380).
+    A cost is held, in this order: by a line of its round with its
+    `entry`; by a line with no `entry` with the same round, key, model,
+    time and cost (as today's `add --from` writes them); or by the lines
+    with no `entry` a run wrote itself, one per response, each paired with
+    the one record of its round, key and model whose span holds its time
+    (the latest-started, where spans meet), when they sum to its cost
+    within the rounding. Any doubt adds, never skips: the ledger may read
+    more than was spent, never less."""
     round_name, count, lines = lines_from_results(directory)
+    held = ledger.lines() if ledger.exists() else []
+    known = {(line["round"], line[ENTRY]) for line in held if ENTRY in line}
+    old = [line for line in held if ENTRY not in line]
+    free = [True] * len(old)
+    five: dict[tuple[Any, ...], list[int]] = {}
+    for index, line in enumerate(old):
+        key = (line["round"], line["key"], line["model"], line["time"], line["cost_usd"])
+        five.setdefault(key, []).append(index)
+    left = []
+    for line in lines:
+        if (line["round"], line[ENTRY]) in known:
+            continue
+        key = (line["round"], line["key"], line["model"], line["time"], line["cost_usd"])
+        match = next((i for i in five.get(key, []) if free[i]), None)
+        if match is not None:
+            free[match] = False
+            continue
+        left.append(line)
+    # The span match, on the old lines left.
+    owned: dict[int, list[int]] = {}
+    for index, old_line in enumerate(old):
+        if not free[index]:
+            continue
+        time = _ms(old_line["time"])
+        if time is None:
+            continue
+        holders = [
+            (span[0], number)
+            for number, line in enumerate(left)
+            if (span := line.get(SPAN)) is not None
+            and (line["round"], line["key"], line["model"])
+            == (old_line["round"], old_line["key"], old_line["model"])
+            and span[0] <= time <= span[1]
+        ]
+        if holders:
+            owned.setdefault(max(holders)[1], []).append(index)
+    new, notes = [], []
+    for number, line in enumerate(left):
+        mine = owned.get(number, [])
+        summed = sum(old[i]["cost_usd"] for i in mine)
+        if mine and abs(summed - line["cost_usd"]) <= ROUNDING_USD * max(1, len(mine)):
+            for i in mine:
+                free[i] = False
+            continue
+        if mine:
+            notes.append(
+                f"{line[ENTRY]}: its old lines sum to ${summed:.6f} and its cost is"
+                f" ${line['cost_usd']:.6f}, so its whole cost is added"
+            )
+        new.append({name: value for name, value in line.items() if name != SPAN})
+    return round_name, count, new, notes
+
+
+def add_from(
+    ledger: Ledger, directory: Path, *, check: bool = False
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Adds the costs of ``directory``'s records that the ledger does not
+    hold yet (`pending`), making the ledger when there is none; the lines
+    added and the notes on doubt. With ``check``, writes nothing and gives
+    what it would add. Adding nothing is refused, naming how many records
+    the directory has and its round."""
     with ledger.hold(f"bench ledger add --from {directory}"):
-        if not ledger.exists():
-            ledger.init()
-        held = ledger.lines()
-        known = {(line["round"], line[ENTRY]) for line in held if ENTRY in line}
-        old = Counter(
-            (line["round"], line["key"], line["model"], line["time"], line["cost_usd"])
-            for line in held
-            if ENTRY not in line
-        )
-        new = []
-        for line in lines:
-            if (line["round"], line[ENTRY]) in known:
-                continue
-            five = (line["round"], line["key"], line["model"], line["time"], line["cost_usd"])
-            if old[five] > 0:
-                old[five] -= 1
-                continue
-            new.append(line)
+        round_name, count, new, notes = pending(ledger, directory)
         if not new:
             raise LedgerError(
                 f"nothing to add: every cost of the {count} records of {directory} (round"
                 f" {round_name!r}) is in the ledger already"
             )
-        ledger.append(new)
-    return len(new)
+        if not check:
+            if not ledger.exists():
+                ledger.init()
+            ledger.append(new)
+    return new, notes
 
 
 def no_ledger_message(path: Path) -> str:
