@@ -39,11 +39,13 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import stat
 import tomllib
 from pathlib import Path
 from typing import Any
 
+import pytest
 from fakes import (
     ANTHROPIC,
     CANARY_KEYS,
@@ -360,3 +362,216 @@ def test_ben_001_the_dry_run_refuses_an_estimate_past_whats_left(run_cli, tmp_pa
     write_ledger(home(), 0.5 * estimate)
     allowed = run_cli("run", "--dry-run", path)
     assert allowed.code == 0, f"exit {allowed.code}\n{allowed.out}\n{allowed.err}"
+
+
+# ---- #481: a record is counted once, not a round name ----------------------------------------
+#
+# The architect's issue #481: `ledger add --from DIR` adds every record of DIR
+# that is not in the ledger yet, and refuses (non-zero, naming how many records
+# were there already) only when it would add nothing. A record is known by
+# something a rerun cannot repeat: its round, its attempt and its start time.
+# Lines written before the attempt was on them are matched by round, key,
+# model, time and cost. A run's own lines, and `regrade.jsonl`'s lines, are
+# counted once too. Choices these tests leave to the fix: which fields name
+# the attempt, and how a ledger line carries them; they assert counts and
+# totals only.
+
+ROUND_481 = "rerun-round"
+JUDGE_481 = {"provider": ANTHROPIC, "id": "test-judge-1", "key": KEY}
+RECORD_FIXTURE = Path(__file__).parent / "fixtures" / "result-record.json"
+
+
+def _attempt(task_id: str, started_at: str, cost: float) -> dict[str, Any]:
+    """A valid record of round ``ROUND_481``: a dogfood attempt in C2 on the
+    Anthropic model, repetition 0, started at ``started_at``, costing
+    ``cost`` USD, with no judge cost."""
+    record = json.loads(RECORD_FIXTURE.read_text())
+    record.update(
+        round=ROUND_481,
+        suite="dogfood",
+        task_id=task_id,
+        condition="C2",
+        model={"provider": ANTHROPIC, "id": MODEL_IDS[ANTHROPIC]},
+        repetition=0,
+        started_at=started_at,
+    )
+    record["efficiency"]["cost_usd"] = cost
+    record["efficiency"].pop("judge_cost_usd", None)
+    return record
+
+
+def _results_481(directory: Path, records: list[dict[str, Any]]) -> Path:
+    """A results directory of ``records``, its manifest naming the round,
+    the model with its key, and the judge."""
+    directory.mkdir(parents=True)
+    with (directory / "results.jsonl").open("w") as out:
+        for record in records:
+            out.write(json.dumps(record) + "\n")
+    manifest = {
+        "round": ROUND_481,
+        "models": [{"provider": ANTHROPIC, "id": MODEL_IDS[ANTHROPIC], "key": KEY}],
+        "judge": JUDGE_481,
+    }
+    (directory / "manifest.json").write_text(json.dumps(manifest))
+    return directory
+
+
+def _spent() -> float:
+    return sum(line["cost_usd"] for line in ledger_lines(home()))
+
+
+def _cost(records: list[dict[str, Any]]) -> float:
+    return sum(record["efficiency"]["cost_usd"] for record in records)
+
+
+def _names_count(message: str, count: int) -> bool:
+    return re.search(rf"(?<![\d.]){count}(?![\d.])", message) is not None
+
+
+# A round stopped after two attempts, and the same round run again into a new
+# results directory, as the pilot was (`aborted-1-pilot-anthropic`, then
+# `pilot-anthropic`). The rerun repeats the first run's attempts, at new start
+# times; `t2` costs the same in both runs. Two of the rerun's attempts start in
+# the same second at the same cost (attempts run at once): neither is the
+# other.
+STOPPED_481 = [
+    _attempt("t1", "2026-12-24T09:30:00Z", 0.10),
+    _attempt("t2", "2026-12-24T09:31:00Z", 0.20),
+]
+RERUN_481 = [
+    _attempt("t1", "2026-12-24T10:00:00Z", 0.11),
+    _attempt("t2", "2026-12-24T10:01:00Z", 0.20),
+    _attempt("t3", "2026-12-24T10:02:00Z", 0.30),
+    _attempt("t4", "2026-12-24T10:02:00Z", 0.30),
+]
+
+
+def _refused_adding_nothing(directory: Path, count: int) -> None:
+    before = ledger_path(home()).read_bytes()
+    again = run_bench("ledger", "add", "--from", directory)
+    assert again.code != 0, f"{directory.name}: an add of nothing new exited 0\n{again.out}"
+    assert ledger_path(home()).read_bytes() == before, f"{directory.name}: the ledger changed"
+    assert _names_count(again.err, count), (
+        f"{directory.name}: the refusal does not name its {count} records already there: "
+        f"{again.err}"
+    )
+
+
+@pytest.mark.parametrize("order", ["stopped first", "rerun first"])
+def test_ben_001_ledger_add_two_directories_of_one_round(tmp_path: Path, order: str) -> None:
+    stopped = _results_481(tmp_path / "aborted-1-rerun-round", STOPPED_481)
+    rerun = _results_481(tmp_path / "rerun-round", RERUN_481)
+    first, second = (stopped, rerun) if order == "stopped first" else (rerun, stopped)
+    sizes = {stopped: len(STOPPED_481), rerun: len(RERUN_481)}
+
+    added = run_bench("ledger", "add", "--from", first)
+    assert added.code == 0, added.err
+    assert len(ledger_lines(home())) == sizes[first]
+    added = run_bench("ledger", "add", "--from", second)
+    assert added.code == 0, f"{order}: the round's second directory was refused: {added.err}"
+    assert len(ledger_lines(home())) == len(STOPPED_481) + len(RERUN_481), ledger_lines(home())
+    total = _cost(STOPPED_481) + _cost(RERUN_481)
+    assert abs(_spent() - total) < 1e-9, (order, _spent(), total)
+
+    # A third add, of either, adds nothing.
+    for directory in (first, second):
+        _refused_adding_nothing(directory, sizes[directory])
+    assert abs(_spent() - total) < 1e-9, (order, _spent(), total)
+
+
+def test_ben_001_ledger_add_after_own_run_adds_nothing(tmp_path: Path) -> None:
+    # The run writes the ledger itself, one line per response, through the
+    # real callgate against the recorded provider.
+    assert run_bench("ledger", "init").code == 0
+    done, out, requests, _ = paid_round(tmp_path, "own-run", total=100.0)
+    assert done.code == 0, f"exit {done.code}\n{done.err}"
+    records = results(out)
+    assert records and requests, "the run made no attempt"
+    spent = _spent()
+    assert abs(spent - _cost(records)) < 1e-6, (spent, _cost(records))
+
+    _refused_adding_nothing(out, len(records))
+    assert abs(_spent() - spent) < 1e-12
+
+
+def test_ben_001_ledger_add_old_lines_without_id(tmp_path: Path) -> None:
+    # A ledger made by today's code: `ledger add --from` the stopped run's
+    # directory wrote one line per record, of these five keys and no more,
+    # its time the record's start.
+    stopped = _results_481(tmp_path / "aborted-1-rerun-round", STOPPED_481)
+    rerun = _results_481(tmp_path / "rerun-round", RERUN_481)
+    old = [
+        {
+            "time": record["started_at"],
+            "round": ROUND_481,
+            "key": KEY,
+            "model": MODEL,
+            "cost_usd": record["efficiency"]["cost_usd"],
+        }
+        for record in STOPPED_481
+    ]
+    path = ledger_path(home())
+    path.parent.mkdir(parents=True)
+    path.parent.chmod(0o700)
+    path.write_text("".join(json.dumps(line) + "\n" for line in old))
+    path.chmod(0o600)
+
+    # The same directory with the new code: nothing added.
+    _refused_adding_nothing(stopped, len(STOPPED_481))
+    assert ledger_lines(home()) == old
+
+    # The round's second directory is added in full, and the old lines stay.
+    added = run_bench("ledger", "add", "--from", rerun)
+    assert added.code == 0, f"the round's second directory was refused: {added.err}"
+    lines = ledger_lines(home())
+    assert lines[: len(old)] == old, "an old line was changed"
+    assert len(lines) == len(old) + len(RERUN_481), lines
+    total = _cost(STOPPED_481) + _cost(RERUN_481)
+    assert abs(_spent() - total) < 1e-9, (_spent(), total)
+    _refused_adding_nothing(stopped, len(STOPPED_481))
+
+
+def _regrade_481(directory: Path, attempt: str, task_id: str, cost: float, previous: str) -> None:
+    """One line of ``regrade.jsonl`` as ``bench regrade`` writes it: the
+    attempt judged again, and what the judge cost. No time is on it."""
+    line = {
+        "attempt": attempt,
+        "suite": "dogfood",
+        "task_id": task_id,
+        "passed_before": False,
+        "passed_after": True,
+        "grade_error": None,
+        "judge_model": {"provider": JUDGE_481["provider"], "id": JUDGE_481["id"]},
+        "cost_usd": cost,
+        "config_hash": STOPPED_481[0]["config_hash"],
+        "record_sha256": f"{len(previous):064x}",
+        "previous": previous,
+    }
+    with (directory / "regrade.jsonl").open("a") as out:
+        out.write(json.dumps(line) + "\n")
+
+
+def test_ben_001_ledger_add_regrade_once(tmp_path: Path) -> None:
+    rerun = _results_481(tmp_path / "rerun-round", RERUN_481)
+    # The attempt's name as its raw directory has it (`runner.attempt_name`).
+    attempt = re.sub(
+        r"[^A-Za-z0-9._-]", "-", f"dogfood-t1-C2-{ANTHROPIC}-{MODEL_IDS[ANTHROPIC]}-r0"
+    ).strip("-.")
+    _regrade_481(rerun, attempt, "t1", 0.05, "judge.1.json")
+    added = run_bench("ledger", "add", "--from", rerun)
+    assert added.code == 0, added.err
+    total = _cost(RERUN_481) + 0.05
+    assert abs(_spent() - total) < 1e-9, (_spent(), total)
+    _refused_adding_nothing(rerun, len(RERUN_481))
+
+    # The same attempt judged again later, at the same cost: a second cost,
+    # added once, and only it.
+    _regrade_481(rerun, attempt, "t1", 0.05, "judge.2.json")
+    lines = len(ledger_lines(home()))
+    added = run_bench("ledger", "add", "--from", rerun)
+    assert added.code == 0, f"a later regrade's cost was refused: {added.err}"
+    assert len(ledger_lines(home())) == lines + 1, ledger_lines(home())[lines:]
+    total += 0.05
+    assert abs(_spent() - total) < 1e-9, (_spent(), total)
+    _refused_adding_nothing(rerun, len(RERUN_481))
+    assert abs(_spent() - total) < 1e-9, (_spent(), total)
