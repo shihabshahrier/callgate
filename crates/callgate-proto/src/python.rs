@@ -82,6 +82,24 @@ pub const KEYWORDS: &[&str] = &[
     "__debug__",
 ];
 
+/// The byte offset where each line of `text` starts, the first at 0. A
+/// line ends at `\r\n`, a lone `\r` or `\n`, as Python's tokenizer, ty and
+/// Monty count lines (D4 of the architect's review of #251). The one rule
+/// for the plan's sites, the checker's findings and the host's reading of
+/// them (D-5 of the delta read of #251).
+pub fn line_starts(text: &str) -> Vec<usize> {
+    let bytes = text.as_bytes();
+    let mut starts = vec![0];
+    for (at, byte) in bytes.iter().enumerate() {
+        match byte {
+            b'\n' => starts.push(at + 1),
+            b'\r' if bytes.get(at + 1) != Some(&b'\n') => starts.push(at + 1),
+            _ => {}
+        }
+    }
+    starts
+}
+
 /// One server's section of a run's stubs: its module name in scripts, and
 /// its stub source, a Python module of its own.
 #[derive(Debug, Clone, PartialEq, Eq)]
