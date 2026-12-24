@@ -153,9 +153,18 @@ pub async fn checks(flag: Option<&Path>, cwd: &Path, timeout: Duration) -> Vec<C
         Config::Loaded { loaded, .. } => Some(loaded.secrets.backend.clone()),
         Config::Missing(_) => None,
     };
-    checks.push(sandbox_check(&limits, backend.as_deref()).await);
+    let mut sandbox = sandbox_check(&limits, backend.as_deref()).await;
+    // The type checker, where scripts can run (EXE-005).
+    if sandbox.status != Status::Fail {
+        note_type_checker(&mut sandbox).await;
+    }
+    checks.push(sandbox);
     match config {
         Config::Loaded { loaded } => {
+            // `serve`'s type check backing off (C1 of the review of #251).
+            if let Some(backoff) = type_check_backoff(&loaded).await {
+                warn_type_check_backoff(&mut checks[1], &backoff);
+            }
             // Runs left suspended with nothing to resume them (Q4 on #280).
             if let Some(stranded) = stranded_runs(&loaded).await {
                 warn_stranded(&mut checks[0], stranded);
@@ -393,14 +402,91 @@ struct TypeCheckBackoff {
     run_id: String,
 }
 
-/// The backoff, when the journal shows one (not yet read: the tests of C1
-/// come first).
-async fn type_check_backoff(_loaded: &Loaded) -> Option<TypeCheckBackoff> {
-    None
+/// The backoff, when the journal shows one: `serve`'s latest script ran
+/// unchecked because the type checker failed to start again and again.
+/// `None` otherwise, or when the journal does not exist yet or cannot be
+/// read, which `serve` reports itself.
+async fn type_check_backoff(loaded: &Loaded) -> Option<TypeCheckBackoff> {
+    let path = loaded.journal.path.as_deref()?;
+    if !path.exists() {
+        return None;
+    }
+    let reader = callgate_journal::JournalReader::open(path).await.ok()?;
+    match reader.latest_script_type_check().await.ok()?? {
+        (run_id, Some(cause)) if cause == crate::typecheck::Cause::Unavailable.as_str() => {
+            Some(TypeCheckBackoff { run_id })
+        }
+        _ => None,
+    }
 }
 
-/// Notes `backoff` on `check` (not yet: the tests of C1 come first).
-fn warn_type_check_backoff(_check: &mut Check, _backoff: &TypeCheckBackoff) {}
+/// Notes `backoff` on `check`, the sandbox check: a warning, unless it
+/// fails already, with the fix, and the run in `details`.
+fn warn_type_check_backoff(check: &mut Check, backoff: &TypeCheckBackoff) {
+    let _ = write!(
+        check.message,
+        "; serve's latest script ({}) ran unchecked: the type checker failed to start again \
+         and again, and serve waits before it tries again",
+        backoff.run_id
+    );
+    if check.status == Status::Ok {
+        check.status = Status::Warn;
+    }
+    let fix = "serve's log (its stderr) says why the type checker did not start; once that is \
+               fixed, serve tries again within 5 minutes, or at once when it restarts";
+    check.fix = Some(match check.fix.take() {
+        Some(earlier) => format!("{earlier}; {fix}"),
+        None => fix.to_owned(),
+    });
+    if let Value::Object(details) = &mut check.details {
+        details.insert("type_check_backoff_run".into(), json!(backoff.run_id));
+    }
+}
+
+/// Starts the type checker as `serve` does and checks a trivial script
+/// with it (EXE-005), noting it on `check`, the sandbox check: its path
+/// and time in `details`, or, when it does not start, a warning with why
+/// and the fix. A checker that does not start leaves every script
+/// unchecked, which fails open (the rulings on #228), so it warns and
+/// does not fail.
+async fn note_type_checker(check: &mut Check) {
+    let path = match crate::serve::typecheck_path() {
+        Ok(path) => path,
+        Err(error) => {
+            warn_type_checker(check, &error);
+            return;
+        }
+    };
+    if let Value::Object(details) = &mut check.details {
+        details.insert("type_checker".into(), json!(path.display().to_string()));
+    }
+    let began = Instant::now();
+    let probed = crate::typecheck::TypeChecks::new(&path, 1).probe().await;
+    match probed {
+        Ok(()) => {
+            if let Value::Object(details) = &mut check.details {
+                details.insert("type_check_ms".into(), json!(millis(began.elapsed())));
+            }
+        }
+        Err(error) => warn_type_checker(check, &error),
+    }
+}
+
+fn warn_type_checker(check: &mut Check, error: &str) {
+    let _ = write!(
+        check.message,
+        "; the type checker, callgate-typecheck, did not start: {error}; scripts run unchecked \
+         (the gate still checks every call)"
+    );
+    if check.status == Status::Ok {
+        check.status = Status::Warn;
+    }
+    let fix = "check that callgate-typecheck sits next to callgate (or set CALLGATE_TYPECHECK)";
+    check.fix = Some(match check.fix.take() {
+        Some(earlier) => format!("{earlier}; {fix}"),
+        None => fix.to_owned(),
+    });
+}
 
 /// How long after a Case 1 or Case 2 event of the journal's WAL `doctor`
 /// still warns about it (#378): long enough to be seen on the next day's

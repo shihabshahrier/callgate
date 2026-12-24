@@ -9,6 +9,9 @@
 - `callgate-typecheck` ships with `callgate-cli` beside `callgate` and `callgate-worker`, and is
   found next to `callgate` or at `CALLGATE_TYPECHECK`.
 - `callgate runs show` shows `type_check` for a script that ran unchecked, and why.
+- `callgate doctor`'s sandbox check starts the type checker as `serve` does and checks a trivial
+  script with it; it warns when the checker does not start, and when `serve`'s latest script ran
+  unchecked because the checker failed to start again and again.
 - A tool called by its bare name through `call_tool` or as a direct call is `unknown_tool`, and
   its next step names the servers that offer it.
 
@@ -16,5 +19,8 @@
 
 - The type checker parses the model's script in a process of its own, confined as a worker is
   (sandbox, 2 GiB of memory, 600 s of CPU), one script at a time, with its own dependency
-  allowlist. A script past its bounds, a check over 10 s or a crash leaves the script
-  unchecked: it runs, the gate still decides every call, and the journal records why.
+  allowlist. A script past its bounds, a check over its budget (the smaller of 10 s and the run's
+  `wall_ms`, the wait for a checker and its start included) or a crash leaves the script
+  unchecked: it runs, the gate still decides every call, and the journal records why. After
+  three failed starts in a row `serve` stops starting checkers for a backoff that doubles up to
+  5 minutes, and scripts in it run unchecked (`unavailable`).

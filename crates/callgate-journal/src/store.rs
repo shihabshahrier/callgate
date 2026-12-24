@@ -1629,6 +1629,29 @@ impl JournalReader {
         self.count_suspended(now_ms, false).await
     }
 
+    /// The newest script run's id, and the cause its `type_check` record
+    /// gives when its script ran unchecked (EXE-005): `doctor` reads
+    /// `serve`'s type check state from it (C1 of the architect's review of
+    /// #251). A one-call run, whose `run_started` names mode `direct` or
+    /// `passthrough`, is no script run. `None` when the journal holds no
+    /// script run.
+    pub async fn latest_script_type_check(
+        &self,
+    ) -> Result<Option<(String, Option<String>)>, StoreError> {
+        sqlx::query_as(
+            "SELECT r.run_id,
+                    (SELECT json_extract(t.data, '$.cause') FROM journal_entries AS t
+                     WHERE t.run_id = r.run_id AND t.kind = 'type_check' LIMIT 1)
+             FROM journal_entries AS r
+             WHERE r.kind = 'run_started'
+               AND COALESCE(json_extract(r.data, '$.mode'), '') NOT IN ('direct', 'passthrough')
+             ORDER BY r.rowid DESC LIMIT 1",
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(sql)
+    }
+
     /// [`suspended_runs`](Self::suspended_runs), counting only script runs
     /// (#390, the architect's ruling on #396): a one-call run, whose
     /// `run_started` names mode `direct` or `passthrough`, is continued by

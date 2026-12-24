@@ -8,12 +8,23 @@
 //!   with one script in its database at a time, and a new one is started
 //!   after [`CHECKS_PER_PROCESS`] checks or past [`MEMORY_MARK_BYTES`], as
 //!   workers are.
-//! - **Fail open.** A check that passes its bounds, its wall time
-//!   ([`CHECK_WALL`], with the checker's `RLIMIT_CPU` behind it) or whose
+//! - **Fail open.** A check that passes its bounds, its budget or whose
 //!   checker crashes leaves the script unchecked: it runs, and the journal
 //!   says why (`type_check`). The gate still checks every call, so it is a
 //!   skipped convenience, not a bypass. A session that keeps hitting it
 //!   gets one warning in the log.
+//! - **One budget per script** (C1 of the architect's review of #251): the
+//!   wait for a checker, its start when none is idle, and the exchange
+//!   together take at most the smaller of [`CHECK_WALL`] and the run's
+//!   `wall_ms` (the checker's `RLIMIT_CPU` behind it). A checker that
+//!   replaces a retired or failed one starts in the background, never
+//!   under the script that just finished; one started for a script that
+//!   ran out of budget still joins the idle ones.
+//! - **Backoff.** After [`FAILED_STARTS`] starts in a row fail, scripts are
+//!   not checked (`unavailable`) for a backoff that starts at
+//!   [`BACKOFF_FIRST`] and doubles to [`BACKOFF_MOST`]; then one start is
+//!   tried again. The log warns once when checks stop and once when they
+//!   come back, not once per script.
 //! - **Untrusted answers.** The checker parses the model's text, so the
 //!   host reads its answers strictly
 //!   (`callgate_proto::typecheck::decode_checker_message`) and builds every
@@ -34,16 +45,26 @@ use callgate_proto::typecheck::{
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::process::{Child, ChildStdin, ChildStdout};
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
+use tokio::time::Instant;
 
 use crate::outputs::Scope;
 use crate::redaction::LoadedSecrets;
 
-/// The longest one check may take (the rulings on #228: a wall-time limit
-/// per script). The corpus's scripts take a few milliseconds, and its
-/// largest well under a second on a loaded box; past this the checker is
-/// stopped and the script runs unchecked.
+/// The longest one script's type check may take, the wait for a checker
+/// and its start included (the rulings on #228: a wall-time limit per
+/// script; C1 of the architect's review of #251), or the run's `wall_ms`
+/// if that is smaller. The corpus's scripts take a few milliseconds, and
+/// its largest well under a second on a loaded box; past this the script
+/// runs unchecked.
 pub(crate) const CHECK_WALL: Duration = Duration::from_secs(10);
+
+/// The first backoff after [`FAILED_STARTS`] failed starts; each start
+/// that fails after it doubles it, up to [`BACKOFF_MOST`].
+pub(crate) const BACKOFF_FIRST: Duration = Duration::from_secs(10);
+
+/// The longest backoff.
+pub(crate) const BACKOFF_MOST: Duration = Duration::from_secs(300);
 
 /// How long a new checker has to say `ready`: it builds its database and
 /// reads its built-in typeshed first.
@@ -113,7 +134,10 @@ struct Process {
     checks: u32,
 }
 
-/// The state of `serve`'s type check, as `doctor` and the log say it.
+/// The state of `serve`'s type check, as the tests read it. `doctor`, in
+/// a process of its own, reads it from the journal instead: the latest
+/// script's `type_check` cause `unavailable`.
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum State {
     /// Checkers start, or none was needed yet.
@@ -123,12 +147,27 @@ pub(crate) enum State {
     BackingOff { failed: u32, left: Duration },
 }
 
+/// Whether checkers start, as the backoff keeps it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Starts {
+    /// Starts in a row that failed.
+    failed: u32,
+    /// The next backoff.
+    backoff: Duration,
+    /// No start is tried before this.
+    until: Option<Instant>,
+}
+
 /// `serve`'s checkers.
 pub(crate) struct TypeChecks {
     sandbox: Sandbox,
     idle: Mutex<Vec<Process>>,
-    permits: Semaphore,
+    /// One per checker that may run: held while a checker checks, and
+    /// while one starts to replace it.
+    permits: Arc<Semaphore>,
     wall: Duration,
+    first_backoff: Duration,
+    starts: Mutex<Starts>,
     /// Unchecked scripts per session, for the one warning.
     unchecked: Mutex<HashMap<Scope, u32>>,
 }
@@ -145,85 +184,215 @@ impl TypeChecks {
         Self::with_wall(program, size, CHECK_WALL)
     }
 
-    /// [`with_wall`](Self::with_wall), with `_first_backoff` after
-    /// [`FAILED_STARTS`] failed starts (C1 of the review of #251; its API
-    /// only so far).
+    /// [`new`](Self::new), with `wall` for each check at most.
+    pub(crate) fn with_wall(program: impl Into<PathBuf>, size: usize, wall: Duration) -> Self {
+        Self::with_limits(program, size, wall, BACKOFF_FIRST)
+    }
+
+    /// [`with_wall`](Self::with_wall), with `first_backoff` after
+    /// [`FAILED_STARTS`] failed starts.
     pub(crate) fn with_limits(
         program: impl Into<PathBuf>,
         size: usize,
         wall: Duration,
-        _first_backoff: Duration,
+        first_backoff: Duration,
     ) -> Self {
-        Self::with_wall(program, size, wall)
-    }
-
-    /// Where the type check stands now (C1; its API only so far).
-    pub(crate) fn state(&self) -> State {
-        State::Up
-    }
-
-    /// [`new`](Self::new), with `wall` for each check.
-    pub(crate) fn with_wall(program: impl Into<PathBuf>, size: usize, wall: Duration) -> Self {
         Self {
             sandbox: Sandbox::new(program),
             idle: Mutex::new(Vec::new()),
-            permits: Semaphore::new(size.max(1)),
+            permits: Arc::new(Semaphore::new(size.max(1))),
             wall,
+            first_backoff,
+            starts: Mutex::new(Starts {
+                failed: 0,
+                backoff: first_backoff,
+                until: None,
+            }),
             unchecked: Mutex::new(HashMap::new()),
         }
     }
 
     /// Starts one checker in the background, so the first script does not
-    /// wait for it (`serve`'s start-up). A failure is left to the first
-    /// check, which says why.
+    /// wait for it (`serve`'s start-up). A failure counts toward the
+    /// backoff, and the first check says why.
     pub(crate) async fn warm(&self) {
-        if let Ok(process) = self.start().await {
+        if let Ok(process) = self.start_counted().await {
             lock(&self.idle).push(process);
         }
     }
 
-    /// The check of `request`, for a run whose `wall_ms` is `_budget`.
+    /// Where the type check stands now.
+    #[cfg(test)]
+    pub(crate) fn state(&self) -> State {
+        let starts = *lock(&self.starts);
+        match starts.until {
+            Some(until) if starts.failed >= FAILED_STARTS => State::BackingOff {
+                failed: starts.failed,
+                left: until.saturating_duration_since(Instant::now()),
+            },
+            _ => State::Up,
+        }
+    }
+
+    /// The check of `request`, within `budget` (the run's `wall_ms`) and
+    /// [`CHECK_WALL`], whichever is smaller: the wait for a checker, its
+    /// start when none is idle, and the exchange together. Past it the
+    /// script is unchecked (`timeout`), and the run goes on.
     pub(crate) async fn check(
         self: &Arc<Self>,
         request: &CheckRequest,
-        _budget: Duration,
+        budget: Duration,
     ) -> Checked {
-        let Ok(_permit) = self.permits.acquire().await else {
-            return Checked::Unchecked(Cause::Error);
-        };
+        let deadline = Instant::now() + budget.min(self.wall);
+        if self.backing_off() {
+            return Checked::Unchecked(Cause::Unavailable);
+        }
+        let permit =
+            match tokio::time::timeout_at(deadline, self.permits.clone().acquire_owned()).await {
+                Ok(Ok(permit)) => permit,
+                Ok(Err(_)) => return Checked::Unchecked(Cause::Error),
+                Err(_) => return Checked::Unchecked(Cause::Timeout),
+            };
         let idle = lock(&self.idle).pop();
-        let process = match idle {
-            Some(process) => process,
-            None => match self.start().await {
-                Ok(process) => process,
-                Err(error) => {
-                    tracing::warn!(error = %error, "the type checker could not start");
-                    return Checked::Unchecked(Cause::Crash);
-                }
+        let (process, permit) = match idle {
+            Some(process) => (process, permit),
+            None => match self.start_for(permit, deadline).await {
+                Ok(started) => started,
+                Err(cause) => return Checked::Unchecked(cause),
             },
         };
-        let (checked, kept) = exchange(process, request, self.wall).await;
-        let next = match kept {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            // Spent waiting: the checker is fine, and stays for the next.
+            lock(&self.idle).push(process);
+            return Checked::Unchecked(Cause::Timeout);
+        }
+        let (checked, kept) = exchange(process, request, left).await;
+        match kept {
             Some(process) if process.checks < CHECKS_PER_PROCESS && !over_mark(&process) => {
-                Some(process)
+                lock(&self.idle).push(process);
             }
             // Retired, or gone after a timeout, a crash or a failure of its
-            // own: a new checker takes its place now (the rulings on #228),
-            // so the checkers keep their number, as the workers do, and the
-            // next script does not wait for one to start. A retired one is
-            // stopped and reaped first, so neither it nor its descriptors
-            // outlive it. A start that fails is left to the next check.
-            retired => {
-                if let Some(process) = retired {
-                    stop(process).await;
-                }
-                self.start().await.ok()
-            }
-        };
-        if let Some(process) = next {
-            lock(&self.idle).push(process);
+            // own: a new checker takes its place (the rulings on #228), so
+            // the checkers keep their number, as the workers do. It starts
+            // in the background under this check's permit, never under the
+            // script that just finished (C1). A retired one is stopped and
+            // reaped first, so neither it nor its descriptors outlive it.
+            retired => self.replace(retired, permit),
         }
         checked
+    }
+
+    /// Whether no start may be tried now, after [`FAILED_STARTS`] failed
+    /// in a row.
+    fn backing_off(&self) -> bool {
+        lock(&self.starts)
+            .until
+            .is_some_and(|until| Instant::now() < until)
+    }
+
+    /// A checker started for a check that holds `permit`, by `deadline`:
+    /// the start runs in its own task, so a start past the deadline still
+    /// joins the idle ones, and the permit with it is let go then.
+    async fn start_for(
+        self: &Arc<Self>,
+        permit: OwnedSemaphorePermit,
+        deadline: Instant,
+    ) -> Result<(Process, OwnedSemaphorePermit), Cause> {
+        let (send, started) = oneshot::channel();
+        let checks = self.clone();
+        tokio::spawn(async move {
+            let process = checks.start_counted().await;
+            if let Err(Ok(process)) = send.send(process.map(|process| (process, permit))) {
+                lock(&checks.idle).push(process.0);
+            }
+        });
+        match tokio::time::timeout_at(deadline, started).await {
+            Ok(Ok(Ok(started))) => Ok(started),
+            Ok(Ok(Err(error))) => {
+                tracing::debug!(error = %error, "the type checker could not start");
+                Err(Cause::Crash)
+            }
+            Ok(Err(_)) => Err(Cause::Crash),
+            Err(_) => Err(Cause::Timeout),
+        }
+    }
+
+    /// Stops `retired`, if any, and starts its replacement, in the
+    /// background, holding `permit` until it is idle or failed.
+    fn replace(self: &Arc<Self>, retired: Option<Process>, permit: OwnedSemaphorePermit) {
+        let checks = self.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            if let Some(process) = retired {
+                stop(process).await;
+            }
+            if checks.backing_off() {
+                return;
+            }
+            if let Ok(process) = checks.start_counted().await {
+                lock(&checks.idle).push(process);
+            }
+        });
+    }
+
+    /// [`start`](Self::start), counted for the backoff: a start that
+    /// succeeds ends it, and the [`FAILED_STARTS`]th failure in a row, or
+    /// any after it, begins or doubles it. The log warns when checks stop
+    /// and when they come back.
+    async fn start_counted(&self) -> Result<Process, String> {
+        let started = self.start().await;
+        let mut starts = lock(&self.starts);
+        match &started {
+            Ok(_) => {
+                if starts.failed >= FAILED_STARTS {
+                    tracing::warn!("the type checker starts again; scripts are checked again");
+                }
+                *starts = Starts {
+                    failed: 0,
+                    backoff: self.first_backoff,
+                    until: None,
+                };
+            }
+            Err(error) => {
+                starts.failed = starts.failed.saturating_add(1);
+                if starts.failed >= FAILED_STARTS {
+                    if starts.failed == FAILED_STARTS {
+                        tracing::warn!(
+                            error = %error,
+                            failed = starts.failed,
+                            backoff_s = starts.backoff.as_secs(),
+                            "the type checker failed to start again and again; scripts run \
+                             unchecked until it starts (the gate still checks every call)"
+                        );
+                    }
+                    starts.until = Some(Instant::now() + starts.backoff);
+                    starts.backoff = (starts.backoff * 2).min(BACKOFF_MOST);
+                }
+            }
+        }
+        started
+    }
+
+    /// One checker started as for a script, and a trivial script checked
+    /// with it, then stopped (`doctor`): `Err` with why when it does not
+    /// start or does not answer the script clean. Not counted for the
+    /// backoff.
+    pub(crate) async fn probe(&self) -> Result<(), String> {
+        let process = self.start().await?;
+        let request = CheckRequest {
+            script: "x = 1\n".into(),
+            stubs: String::new(),
+            callable: Vec::new(),
+        };
+        let (checked, kept) = exchange(process, &request, self.wall).await;
+        if let Some(process) = kept {
+            stop(process).await;
+        }
+        match checked {
+            Checked::Clean => Ok(()),
+            other => Err(format!("it did not check a trivial script: {other:?}")),
+        }
     }
 
     /// Counts an unchecked script of `scope`'s session, and warns once when

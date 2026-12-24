@@ -1646,8 +1646,8 @@ impl Journal {
     }
 
     /// Records that run `run_id`'s script runs without its type check
-    /// (EXE-005; the rulings on #228), and why: `bounds`, `timeout`, `crash`
-    /// or `error`. Does not wait for the store; waits only while the queue
+    /// (EXE-005; the rulings on #228), and why: `bounds`, `timeout`, `crash`,
+    /// `error` or `unavailable`. Does not wait for the store; waits only while the queue
     /// is full.
     pub async fn type_check_skipped(&self, run_id: &str, cause: &'static str) {
         self.enqueue(run_id.to_owned(), Body::Unchecked(cause))
