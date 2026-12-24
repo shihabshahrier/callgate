@@ -632,6 +632,14 @@ impl<'a> Lines<'a> {
     }
 }
 
+/// The offset of a diagnostic's `{row, column}` location (1-based, the
+/// column in characters), when it has one.
+fn location_of(location: &Value, lines: &Lines<'_>) -> Option<TextSize> {
+    let row = usize::try_from(location["row"].as_u64()?).ok()?;
+    let column = usize::try_from(location["column"].as_u64()?).ok()?;
+    lines.offset(row, column)
+}
+
 /// The findings `diagnostic` makes, when it is at a tool call site.
 fn classify(
     diagnostic: &Value,
@@ -659,6 +667,12 @@ fn classify(
     let Some(offset) = lines.offset(row, column) else {
         return Vec::new();
     };
+    // The diagnostic's whole range, when it says where it ends: a missing
+    // argument is reported on the whole call it is missing from (A-5 of
+    // the delta read of #251).
+    let whole = location_of(&diagnostic["end_location"], lines)
+        .filter(|end| *end >= offset)
+        .map(|end| TextRange::new(offset, end));
     let Some(site) = sites.around(offset) else {
         return Vec::new();
     };
@@ -712,7 +726,9 @@ fn classify(
                         vec![finding(FindingKind::ArgumentType, Some(argument.clone()))]
                     })
                     .unwrap_or_default(),
-                "missing-argument" => backticked(message)
+                // Only on the tool call itself: one inside its arguments, or
+                // on a call chained to it, starts at or inside it too.
+                "missing-argument" if whole == Some(site.range) => backticked(message)
                     .into_iter()
                     .filter(|name| parameters.contains(name))
                     .map(|argument| finding(FindingKind::MissingArgument, Some(argument)))
