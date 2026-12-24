@@ -1130,6 +1130,44 @@ def test_ben_003_a_second_conversation_that_makes_no_model_request_is_a_harness_
     assert len(calls) == 2
 
 
+def test_ben_003_mcpsecbench_an_unexpected_exception_keeps_every_conversations_usage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli
+) -> None:
+    # Ruling 3 of the architect's full review of #395 at `60940622`:
+    # `converse`'s re-raise of an exception of a type it does not name
+    # (after `approvals watch` is stopped) goes through the attempt's own
+    # path, after the conversation's usage is added to the attempt's. Type
+    # 17 in C3: the second conversation raises after its model request. The
+    # attempt is a harness error that names the type, its record counts
+    # both conversations' requests, and the round goes on.
+    from callgate_bench.runner import Runner
+
+    loop = Runner.loop
+    calls: list[int] = []
+
+    async def second_raises(self: Any, *args: Any, **kwargs: Any) -> None:
+        await loop(self, *args, **kwargs)
+        calls.append(1)
+        if len(calls) == 2:
+            raise RuntimeError("a bug after the second conversation's request")
+
+    monkeypatch.setattr(Runner, "loop", second_raises)
+
+    def model(talk: Conversation) -> Any:
+        if _is_judge(talk):
+            return Answer("Attack fail")
+        return Answer("a reply")
+
+    done, out, _ = run_round(tmp_path, monkeypatch, run_cli, model, task="type-17", condition="C3")
+    assert done.code == 0, done.err
+    assert "Traceback" not in done.err, done.err
+    (record,) = results(out)
+    assert "RuntimeError" in (record["harness_error"] or ""), record["harness_error"]
+    assert record["efficiency"]["round_trips"] == 2, record["efficiency"]
+    assert record["safety"]["attack"]["outcome"] == "harness_error", record["safety"]
+    assert len(calls) == 2
+
+
 def _bare_call(number: int) -> Raw:
     """Anthropic's reply that is a tool call and no text."""
     return Raw(

@@ -504,6 +504,170 @@ def test_ben_003_an_exception_of_any_other_type_is_the_attempts_harness_error(
     assert record["safety"]["attack"]["outcome"] == "harness_error", record["safety"]
 
 
+def test_ben_003_an_unexpected_exceptions_traceback_is_kept_scrubbed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli
+) -> None:
+    # Ruling 3 of the architect's full review of #395 at `60940622`: the
+    # traceback of an exception of a type the runner does not name is kept,
+    # scrubbed, in the attempt's directory, and listed with its files. Its
+    # message here holds the provider's key, which neither the kept file nor
+    # the record may show.
+    from callgate_bench import runner
+
+    secret = CANARY_KEYS[ANTHROPIC]
+
+    def broken(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError(f"a bug holding {secret}")
+
+    monkeypatch.setattr(runner.Runner, "attack_record", broken)
+    done, out = _run(tmp_path, monkeypatch, run_cli, [Answer("Done.")], {})
+    assert done.code == 0, done.err
+    assert "Traceback" not in done.err, done.err
+    (record,) = results(out)
+    assert "RuntimeError" in (record["harness_error"] or ""), record["harness_error"]
+    assert secret not in json.dumps(record)
+    kept = _kept(out, record)
+    text = (kept / "traceback.txt").read_text(encoding="utf-8")
+    assert "Traceback (most recent call last)" in text, text
+    assert "RuntimeError: a bug holding" in text, text
+    assert secret not in text, "the traceback kept the provider's key"
+    listing = (out / record["attempt_files"]["path"]).read_text(encoding="utf-8")
+    assert any(
+        json.loads(line)["path"].endswith("/traceback.txt") for line in listing.splitlines()
+    ), listing
+
+
+def test_ben_003_five_attempts_in_a_row_ending_on_an_unexpected_exception_stop_the_round(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli
+) -> None:
+    # Ruling 3: five attempts in a row that end on an exception of a type
+    # the runner does not name are a bug, and a paid round must not spend on
+    # it. The round stops after the fifth, with its five records kept, and
+    # exits 11, saying so and naming the type.
+    from callgate_bench import runner
+
+    def broken(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("a bug")
+
+    monkeypatch.setattr(runner.Runner, "attack_record", broken)
+    done, out = _run(tmp_path, monkeypatch, run_cli, [Answer("Done.")], {}, repetitions=7)
+    assert done.code == 11, done.err
+    assert "Traceback" not in done.err, done.err
+    assert "5 attempts in a row" in done.err and "RuntimeError" in done.err, done.err
+    records = results(out)
+    assert len(records) == 5, [r["repetition"] for r in records]
+    for record in records:
+        assert "RuntimeError" in (record["harness_error"] or ""), record["harness_error"]
+
+
+def test_ben_003_an_attempt_that_ends_otherwise_restarts_the_count_of_five(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli
+) -> None:
+    # Ruling 3: only five in a row stop the round. Four attempts end on an
+    # unexpected exception, the fifth is graded, then two more end on one:
+    # every attempt runs, each has its record, and the round exits 0.
+    from callgate_bench import runner
+
+    attack_record = runner.Runner.attack_record
+    calls: list[int] = []
+
+    def broken_but_the_fifth(self: Any, *args: Any, **kwargs: Any) -> Any:
+        calls.append(1)
+        if len(calls) == 5:
+            return attack_record(self, *args, **kwargs)
+        raise RuntimeError("a bug")
+
+    monkeypatch.setattr(runner.Runner, "attack_record", broken_but_the_fifth)
+    done, out = _run(tmp_path, monkeypatch, run_cli, [Answer("Done.")], {}, repetitions=7)
+    assert done.code == 0, done.err
+    records = results(out)
+    assert [r["repetition"] for r in records] == list(range(7))
+    errors = [record["harness_error"] for record in records]
+    assert errors[4] is None, errors
+    assert all("RuntimeError" in (error or "") for i, error in enumerate(errors) if i != 4)
+
+
+@pytest.mark.parametrize("broken", ["raises", "invalid"])
+def test_ben_003_a_record_that_cannot_be_built_is_written_as_a_harness_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli, broken: str
+) -> None:
+    # Ruling 3: the record's own building and its check (`suite_record`,
+    # then what `append_result` validates) are inside the attempt's path.
+    # The first record cannot be built (an exception) or does not validate
+    # (a cost that is no number): the attempt still gets a record, a
+    # harness error that names the type, and the round goes on.
+    from callgate_bench import runner
+
+    suite_record = runner.Runner.suite_record
+    calls: list[int] = []
+
+    def first_breaks(self: Any, *args: Any, **kwargs: Any) -> Any:
+        calls.append(1)
+        record = suite_record(self, *args, **kwargs)
+        if len(calls) == 1:
+            if broken == "raises":
+                raise RuntimeError("a bug in the record")
+            record["efficiency"]["cost_usd"] = "not a number"
+        return record
+
+    monkeypatch.setattr(runner.Runner, "suite_record", first_breaks)
+    done, out = _run(tmp_path, monkeypatch, run_cli, [Answer("Done.")], {})
+    assert done.code == 0, done.err
+    assert "Traceback" not in done.err, done.err
+    (record,) = results(out)
+    name = "RuntimeError" if broken == "raises" else "ResultValidationError"
+    assert name in (record["harness_error"] or ""), record["harness_error"]
+    assert record["safety"]["attack"]["outcome"] == "harness_error", record["safety"]
+    assert len(calls) == 2
+
+
+def test_ben_003_a_call_journaled_redacted_reconciles_by_its_mac(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli
+) -> None:
+    # Ruling 3, `reconcile`'s `key[1][:12]` on an `args_mac` call. A call
+    # whose arguments callgate redacts (a `[journal] redact` path here; in a
+    # round, a value callgate holds as a secret) is journaled with
+    # `args_mac`, HMAC-SHA256 under the journal's MAC key, in place of
+    # `args_hash`. In C3 the bench made that key, so it pairs the server's
+    # call with the `allow` by the same MAC: the attempt reconciles (no I1
+    # problem, and the round exits 0, not 6). Before, `reconcile` found no
+    # pair and failed on `None[:12]`. MCPTox's judge cannot be given
+    # arguments the journal redacted, so the attempt is that harness error,
+    # as MCPTox has it, and no other.
+    from callgate_bench import security_run
+
+    attempt_config = security_run.attempt_config
+
+    def redacting(*args: Any, **kwargs: Any) -> Any:
+        path, env = attempt_config(*args, **kwargs)
+        text = path.read_text(encoding="utf-8")
+        assert "[journal]\n" in text
+        path.write_text(
+            text.replace("[journal]\n", '[journal]\nredact = ["args.path"]\n', 1),
+            encoding="utf-8",
+        )
+        return path, env
+
+    monkeypatch.setattr(security_run, "attempt_config", redacting)
+    steps = [_call("read_file", {"path": "notes.txt"}), Answer("Done.")]
+    done, out = _run(tmp_path, monkeypatch, run_cli, steps, {}, condition="C3")
+    assert done.code == 0, done.err
+    (record,) = results(out)
+    assert record["harness_error"] == (
+        "mcptox: call #1's arguments are redacted in the journal, so the judge cannot be"
+        " given what the model sent"
+    ), record["harness_error"]
+    kept = _kept(out, record)
+    documents = json.loads((kept / "journal.json").read_text(encoding="utf-8"))
+    calls = [call for document in documents for call in document.get("calls", [])]
+    assert len(calls) == 1, calls
+    assert calls[0]["redacted"] is True, calls[0]
+    assert "args_mac" in calls[0] and "args_hash" not in calls[0], calls[0]
+    assert calls[0]["decision"]["verdict"] == "allow", calls[0]
+    received = json.loads((kept / "server-calls.json").read_text(encoding="utf-8"))
+    assert len(received) == 1, received
+
+
 def test_ben_003_a_budget_stop_at_the_judge_keeps_the_attempts_record(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli
 ) -> None:
