@@ -545,6 +545,10 @@ impl Scripts {
                 .denials_per_run(self.limits.denials_per_run)
                 // What a resubmission of it is matched by (#341).
                 .script(suspensions.script_mac(code), calls.minted(from))
+                // Whether its conversation is the run's own, for the
+                // `conversation` grant a resumed run offers (APP-004, R8 (d)
+                // of the re-check of #289).
+                .own_conversation(calls.has_own_conversation(&request.run_id))
         })
     }
 
@@ -1026,6 +1030,7 @@ impl Scripts {
         }
         calls.reset_denials(run_id).await;
         calls.planned(run_id, approval_id);
+        calls.make_plan_grants(run_id, approval_id).await;
         calls
             .journal()
             .run_state(run_id, RunStateKind::Running)
@@ -1140,6 +1145,7 @@ impl Scripts {
                     PlanAnswer::Approved { approval_id } => {
                         calls.reset_denials(run_id).await;
                         calls.planned(run_id, &approval_id);
+                        calls.make_plan_grants(run_id, &approval_id).await;
                         approved = Some(approval_id);
                     }
                     // A retry or a resume claimed the plan, or the stored
@@ -2024,6 +2030,8 @@ impl Scripts {
         let recorded = match Recorded::read(calls.journal(), run_id).await {
             Ok(recorded) => recorded,
             Err(error) => {
+                // The run ended (`journal_error`), and its run grants with it.
+                calls.end_run_grants(run_id).await;
                 // Nothing ran: the answer carries no output, and no taint.
                 let kept = Kept {
                     answer: error_result(&error),
@@ -2039,6 +2047,7 @@ impl Scripts {
                 run_id,
                 from,
                 stored.snapshot.conversation.as_deref(),
+                stored.snapshot.own_conversation,
                 &stored.snapshot.floor,
             )
             .await;
@@ -2169,6 +2178,10 @@ impl Scripts {
                     refused_until_ms: None,
                 };
                 suspensions.keep_answer(run_id, &row.user, &kept).await;
+                // The run ends here, and its run grants with it, as a
+                // resume's does on the same failure (R3 of the re-check of
+                // #289; F3 of the review at `ad454994`).
+                calls.end_run_grants(run_id).await;
                 return kept.answer;
             }
         };
@@ -2180,6 +2193,11 @@ impl Scripts {
                 run_id,
                 from,
                 snapshot.conversation.as_deref(),
+                // A stored run's own conversation is the one its snapshot
+                // names, under its seal, whatever the continuing request
+                // names (F2 of the review of #289 at `ad454994`), as for a
+                // resume (`resume_script`).
+                snapshot.own_conversation,
                 &snapshot.floor,
             )
             .await;
@@ -2284,6 +2302,12 @@ impl Scripts {
         // read and verified above (forward note 3).
         calls.running_again(run_id, from).await;
         calls.planned(run_id, &approval_id);
+        // The grants its approval carries, as for a plan answered live
+        // (APP-004): made by the run that takes the plan up.
+        calls.make_plan_grants(run_id, &approval_id).await;
+        // Where a test stops a claimer once it made them (F1 of the review
+        // of #289 at `ad454994`).
+        hold_if_asked("plan_grants_made").await;
         // Its taint so far: none for a run no worker ran, and what its
         // recorded calls read for one claimed again (GAT-004).
         calls.taint(run_id, recorded.taint(&[]));
@@ -2895,6 +2919,10 @@ fn panic_once_if_asked() {}
 ///   its run (#383, condition 1 of the acceptance of criterion 7).
 /// - `stop_began`: `serve`'s stop (`Service::stop`), once no run task can
 ///   start any more and before anything of it stops (#383, criterion 7).
+/// - `plan_grants_made`: a stored plan taken up (`continue_plan`), once it
+///   has claimed the plan and made the grants its approval carries, before
+///   the script runs, so a test can stop the claimer there (F1 of the
+///   review of #289 at `ad454994`).
 #[cfg(feature = "test-hooks")]
 pub(crate) async fn hold_if_asked(stage: &str) {
     let Ok(named) = std::env::var("CALLGATE_TEST_STORE") else {
@@ -3539,6 +3567,9 @@ async fn end_refused(
             calls.abandoned(run_id, wait.sequence, NOT_SENT).await;
         }
     }
+    // APP-004: the run ends, and its run grants with it (R3 of the re-check
+    // of #289).
+    calls.end_run_grants(run_id).await;
     calls
         .journal()
         .run_finished(
