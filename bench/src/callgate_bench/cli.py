@@ -194,6 +194,26 @@ class Spending:
         return self
 
 
+def _timing_errors(path: Path) -> tuple[int, int]:
+    """How many of ``path``'s records have a ``timing_error``, and how many
+    records there are."""
+    untimed = written = 0
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return 0, 0
+    for line in lines:
+        if not line.strip():
+            continue
+        written += 1
+        try:
+            efficiency = json.loads(line).get("efficiency") or {}
+        except (ValueError, AttributeError):
+            continue
+        untimed += isinstance(efficiency.get("timing_error"), str)
+    return untimed, written
+
+
 def _uncached(config) -> list[str]:
     """The billed models whose requests are cached (Anthropic's, item 1 on
     #12) and whose price table gives no cache prices: every cost figure
@@ -533,6 +553,17 @@ def _run(config, results: Path, spending: Spending, profile: str | None = None) 
         return CONFIG_ERROR
     print(
         f"bench: wrote {outcome.records} records to {results / 'results.jsonl'}",
+        file=sys.stderr,
+    )
+    # The round's count of attempts with no callgate time because the
+    # journal and the runner disagree (the delta read of #473); their grades
+    # stand, so the exit code does not change.
+    untimed, written = _timing_errors(results / "results.jsonl")
+    print(
+        f"bench: {untimed} of {written} attempts have no callgate time: the journal and the"
+        " runner disagree"
+        if untimed
+        else f"bench: every attempt's callgate time was measured ({written} records)",
         file=sys.stderr,
     )
     if outcome.stopped is not None:

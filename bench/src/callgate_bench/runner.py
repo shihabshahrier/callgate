@@ -1768,6 +1768,9 @@ def load_1m() -> float | None:
 # The conditions callgate runs in, which alone have a `callgate_ms`; the
 # approvals' wait is C3's only (#445; fix 2 of the review of #473).
 CALLGATE_CONDITIONS = ("C2", "C3")
+# A run's state once its end is recorded (`RunEnd`, as `runs show` gives
+# `run.state`); any other state is a run that had not ended.
+ENDED_STATES = ("done", "failed", "denied", "rejected")
 # How far a remainder may fall below 0 per interval and still be 0: each
 # end of an interval is whole milliseconds, from callgate's wall clock and
 # its `Instant`, so about 1 ms an end (the ruling on #473).
@@ -1787,7 +1790,7 @@ def callgate_time(
     the union of the calls' intervals, which overlap when a script gathers
     them; the approvals' wait is the part of their union no call covers.
     ``callgate_ms`` is ``tool_ms`` less both. A call the gate denied was
-    never sent and adds nothing; a replayed result is not this attempt's;
+    never sent and adds nothing; a result later replayed counts once;
     a call allowed with no result, an unknown outcome, or a time that is
     not there gives null, never a guess, and an approval like it nulls both.
     Below 0 by no more than the rounding (2 ms an interval) is 0; below that
@@ -1799,6 +1802,12 @@ def callgate_time(
     waits: list[tuple[int, int]] = []
     known = True
     for document in documents:
+        run = document.get("run") if isinstance(document, dict) else None
+        if not isinstance(run, dict) or run.get("state") not in ENDED_STATES:
+            # A run that had not ended when the attempt did (a plan or a call
+            # waiting for approval, suspended, running): the time it was held
+            # is in tool_ms and no record gives it (the ruling on #473).
+            return None, None
         for call in document.get("calls") or []:
             interval, sent = _call_interval(call)
             if interval is not None:
@@ -1836,7 +1845,7 @@ def _call_interval(call: Any) -> tuple[tuple[int, int] | None, bool]:
     `allow` (a rule's, or an approved ask's). A call never sent adds
     nothing: refused before the gate (no decision, a `rejected` result),
     denied by the gate, or asked and denied, expired or unanswerable. A
-    replayed result is not this attempt's. A call let out with no result,
+    result later replayed counts its original send once. A call let out with no result,
     an unknown outcome or no usable time, and an ask still open, count and
     have no interval."""
     if not isinstance(call, dict):
@@ -1858,9 +1867,9 @@ def _call_interval(call: Any) -> tuple[tuple[int, int] | None, bool]:
     result = call.get("result")
     if not isinstance(result, dict):
         return None, True
-    replayed = result.get("replayed")
-    if isinstance(replayed, int) and not isinstance(replayed, bool) and replayed > 0:
-        return None, False
+    # A result later replayed still counts, once: a replay is a count on it,
+    # and its `at` and `duration_ms` stay the original send's (the delta
+    # read of #473).
     if result.get("status") == "unknown" or result.get("error_code") == "unknown_outcome":
         return None, True
     return _interval(result.get("at"), result.get("duration_ms")), True
@@ -1916,14 +1925,14 @@ def efficiency(
     # The parts are each floored to the millisecond and taken within the
     # attempt's own time, so the rest is never negative.
     latency_ms = max(latency_ms, usage.model_ms + usage.tool_ms)
+    timing_error: str | None = None
     try:
         own, waited = callgate_time(usage.tool_ms, condition, documents or [])
     except ValueError as err:
-        # The sources disagree: no figure, and the attempt says why (fix 1
-        # of the review of #473).
+        # The sources disagree: no figure, and the record says why, while
+        # the attempt keeps its grade (the delta read of #473).
         own, waited = None, None
-        if attempt.harness_error is None:
-            attempt.harness_error = f"callgate's own time: {err}"
+        timing_error = str(err)
     out: dict[str, Any] = {
         "input_tokens": usage.input_tokens,
         "output_tokens": usage.output_tokens,
@@ -1940,6 +1949,7 @@ def efficiency(
         "cached_input_tokens": usage.cache_read_tokens,
         "load_1m_start": attempt.load_start,
         "load_1m_end": load_1m(),
+        "timing_error": timing_error,
     }
     if usage.reported_cost_usd:
         out["reported_cost_usd"] = usage.reported_cost_usd

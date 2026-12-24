@@ -416,6 +416,11 @@ def _efficiency(records: list[dict[str, Any]]) -> dict[str, Any]:
     out["vs_c1"] = None
     # How many of its attempts ran above the CPU count, not only whether
     # one did: on a busy box most will (item 4 of the review of #473).
+    # Attempts whose callgate time the journal and the runner disagree on
+    # (the delta read of #473): their grade counts, their figure does not.
+    out["timing_errors"] = sum(
+        isinstance(r["efficiency"].get("timing_error"), str) for r in records
+    )
     out["loaded_attempts"] = sum(r.get("_loaded") is True for r in records)
     out["loaded"] = out["loaded_attempts"] > 0
     return out
@@ -518,6 +523,11 @@ def _efficiency_line(efficiency: dict[str, Any], attempts: int) -> str:
     if against is not None:
         parts.append(
             "vs C1 " + ", ".join(f"{name} x{_number(value)}" for name, value in against.items())
+        )
+    if efficiency["timing_errors"]:
+        parts.append(
+            f"{efficiency['timing_errors']} of {attempts} attempts have no callgate time:"
+            " the journal and the runner disagree"
         )
     if efficiency["loaded"]:
         parts.append(

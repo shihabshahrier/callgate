@@ -73,6 +73,9 @@ _TIMING: dict[str, Any] = {
     "cached_input_tokens": {"type": "integer", "minimum": 0},
     "load_1m_start": _LOAD,
     "load_1m_end": _LOAD,
+    # Why `callgate_ms` is null when the journal and the runner disagree;
+    # the record keeps its grade (the delta read of #473).
+    "timing_error": {"type": ["string", "null"]},
 }
 
 # What a model called through callgate in one attempt (#142): each meta-tool
