@@ -367,3 +367,48 @@ def test_ben_001_the_escalation_of_a_serve_gone_already_says_so() -> None:
     asyncio.run(runner._escalate(_Process(child), entry, 0.5))
     assert entry["stopped_by"] == "input_closed", entry
     assert "gone" in entry["escalation"], entry
+
+
+def test_ben_001_the_escalation_signals_the_group_of_a_leader_gone_already() -> None:
+    # Point 4, the architect's last word on it: the leader reaped, its
+    # children still in its group (a worker, a downstream server). The
+    # group is signalled as the client does, and the grandchild goes.
+    import asyncio
+    import os
+    import sys
+    import time
+
+    from callgate_bench import runner
+
+    code = (
+        "import subprocess, sys\n"
+        "child = subprocess.Popen([sys.executable, '-I', '-c', "
+        "'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)'])\n"
+        "print(child.pid, flush=True)\n"
+    )
+    leader = subprocess.Popen(
+        [sys.executable, "-I", "-c", code], stdout=subprocess.PIPE, start_new_session=True
+    )
+    assert leader.stdout is not None
+    grandchild = int(leader.stdout.readline())
+    leader.wait(timeout=10)
+    try:
+        assert os.getpgid(grandchild) == leader.pid, "the grandchild left its group"
+        entry: dict = {}
+        asyncio.run(runner._escalate(_Process(leader), entry, 0.5))
+        assert entry["stopped_by"] == "killed", entry
+        assert "group" in entry["escalation"], entry
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            try:
+                os.kill(grandchild, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.05)
+        else:
+            raise AssertionError(f"the grandchild {grandchild} is still running")
+    finally:
+        try:
+            os.killpg(leader.pid, 9)
+        except ProcessLookupError:
+            pass
