@@ -256,6 +256,17 @@ pub trait ApprovalStore: Send + Sync {
         now_ms: u64,
     ) -> Result<Option<ApprovalRow>, StoreError>;
 
+    /// Request `approval_id`, if it is still pending, made expired at
+    /// `now_ms` by compare-and-set whatever its expiry, and returned as
+    /// stored now. A decided request is left as it is: `None`. For a run
+    /// that ended with no decision on it, under that run's claim (#462): its
+    /// other requests can do nothing, so no person is shown them.
+    async fn close_approval(
+        &self,
+        approval_id: &str,
+        now_ms: u64,
+    ) -> Result<Option<ApprovalRow>, StoreError>;
+
     /// Every request pending and unexpired at `now_ms`, oldest first (by
     /// when it was made, then its id): what `callgate approvals list`
     /// shows (APP-005).
@@ -395,6 +406,21 @@ impl ApprovalStore for MemoryStore {
             } else {
                 None
             }
+        }))
+    }
+
+    async fn close_approval(
+        &self,
+        approval_id: &str,
+        now_ms: u64,
+    ) -> Result<Option<ApprovalRow>, StoreError> {
+        let mut approvals = self.approvals();
+        Ok(approvals.rows.get_mut(approval_id).and_then(|row| {
+            (row.state == ApprovalState::Pending).then(|| {
+                row.state = ApprovalState::Expired;
+                row.decided_ms = Some(now_ms);
+                row.clone()
+            })
         }))
     }
 
@@ -670,6 +696,45 @@ impl ApprovalStore for SqliteStore {
         Ok((done.rows_affected() == 1).then_some(row))
     }
 
+    async fn close_approval(
+        &self,
+        approval_id: &str,
+        now_ms: u64,
+    ) -> Result<Option<ApprovalRow>, StoreError> {
+        let _turn = self.write_turn().await?;
+        // `BEGIN IMMEDIATE`, as `expire_approval`: the write lock before
+        // the read.
+        let mut transaction = self
+            .pool()
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(sql)?;
+        let pending =
+            sqlx::query("SELECT data FROM approvals WHERE approval_id = ?1 AND state = 'pending'")
+                .bind(approval_id)
+                .fetch_optional(&mut *transaction)
+                .await
+                .map_err(sql)?;
+        let Some(pending) = pending else {
+            return Ok(None);
+        };
+        let mut row = ApprovalRow::from_json(&pending.get::<String, _>("data"))?;
+        row.state = ApprovalState::Expired;
+        row.decided_ms = Some(now_ms);
+        let done = sqlx::query(
+            "UPDATE approvals SET state = 'expired', data = ?1
+             WHERE approval_id = ?2 AND state = 'pending'",
+        )
+        .bind(row.to_json())
+        .bind(&row.approval_id)
+        .execute(&mut *transaction)
+        .await
+        .map_err(sql)?;
+        transaction.commit().await.map_err(sql)?;
+        // Decided meanwhile: it stays as it was decided.
+        Ok((done.rows_affected() == 1).then_some(row))
+    }
+
     async fn pending_approvals(&self, now_ms: u64) -> Result<Vec<ApprovalRow>, StoreError> {
         let rows = sqlx::query(
             "SELECT data FROM approvals WHERE state = 'pending' AND expires_at_ms > ?1",
@@ -914,6 +979,64 @@ mod tests {
                 "{name}: {what} stays"
             );
         }
+    }
+
+    /// Item 5 of the review of #466: `close_approval` makes a pending
+    /// request expired, whatever its expiry, and leaves a decided one, or
+    /// one closed already, as it is.
+    async fn closes_only_a_pending_request(store: &dyn ApprovalStore, name: &str) {
+        let mut pending = approved("apr_open");
+        pending.expires_at_ms = 1_000_000;
+        store.insert_approval(&pending).await.expect("insert");
+        approve(store, "apr_done").await;
+        let closed = store
+            .close_approval("apr_open", 2_000)
+            .await
+            .expect("close")
+            .unwrap_or_else(|| panic!("{name}: a pending request is closed"));
+        assert_eq!(closed.state, ApprovalState::Expired, "{name}");
+        assert_eq!(closed.decided_ms, Some(2_000), "{name}");
+        let stored = store
+            .approval("apr_open")
+            .await
+            .expect("read")
+            .expect("the row");
+        assert_eq!(stored.state, ApprovalState::Expired, "{name}: as stored");
+        assert!(
+            store
+                .pending_approvals(2_000)
+                .await
+                .expect("list")
+                .is_empty(),
+            "{name}: a closed request is not listed"
+        );
+        for id in ["apr_open", "apr_done", "apr_none"] {
+            assert_eq!(
+                store.close_approval(id, 3_000).await.expect("close"),
+                None,
+                "{name}: {id} is not pending"
+            );
+        }
+        let done = store
+            .approval("apr_done")
+            .await
+            .expect("read")
+            .expect("the row");
+        assert_eq!(
+            done.state,
+            ApprovalState::Approved,
+            "{name}: stays approved"
+        );
+    }
+
+    #[tokio::test]
+    async fn app_006_close_approval_closes_only_a_pending_request() {
+        closes_only_a_pending_request(&MemoryStore::new(), "memory").await;
+        let dir = tempfile::tempdir().expect("a directory");
+        let store = SqliteStore::open(dir.path().join("journal.db"))
+            .await
+            .expect("a SQLite store");
+        closes_only_a_pending_request(&store, "sqlite").await;
     }
 
     #[tokio::test]

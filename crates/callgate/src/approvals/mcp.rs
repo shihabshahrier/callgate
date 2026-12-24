@@ -545,7 +545,16 @@ impl Approver {
                 }
             };
         }
+        // A call kept here that no longer runs, whose request has no
+        // approval row (#462): there is no run to join from the request, and
+        // the stored run's claim, below, ends the run (item 1 of the review
+        // of #466). Without this, the retry on the `serve` whose call asked
+        // would be answered `taint_unavailable` until the request expired.
+        let running = waiting.as_ref().is_some_and(Waiting::running);
+        let missing =
+            waiting.is_some() && !running && matches!(self.engine().row(&id).await, Ok(None));
         if waiting.is_some()
+            && !missing
             && let Err(withheld) = self.joined(&id, from, joins).await
         {
             if let Some(waiting) = waiting {
@@ -558,7 +567,6 @@ impl Approver {
         // decides the request, and the retry resumes the run (Q3 on #280).
         // A script's run stored while it waited for its plan is one too
         // (#397).
-        let running = waiting.as_ref().is_some_and(Waiting::running);
         if let (Some(run_id), Some(resume), false) = (state.run_id.as_deref(), resume, running)
             && (!state.plan || stored_plan)
             && state.expires_at_ms > now
@@ -632,8 +640,12 @@ impl Approver {
         let id = state.approval_id.as_str();
         // A request with no approval row takes no answer: the store was
         // changed, and the stored run's claim, below, ends it with
-        // `journal_error` (#462).
-        if waiting.is_none() && matches!(self.engine().row(id).await, Ok(None)) {
+        // `journal_error` (#462). A call kept here for it no longer runs
+        // (this is only reached for one that does not): it is dropped, and
+        // its `approval_pending` is no answer to give (item 1 of the review
+        // of #466).
+        if matches!(self.engine().row(id).await, Ok(None)) {
+            drop(waiting);
             return self.stored_retry(mcp, from, resume, id, run_id).await;
         }
         match self.take(id, retry.responses.get(KEY)).await {
@@ -1837,6 +1849,13 @@ mod tests {
             now: u64,
         ) -> Result<Option<ApprovalRow>, callgate_journal::StoreError> {
             self.inner.expire_approval(id, now).await
+        }
+        async fn close_approval(
+            &self,
+            id: &str,
+            now: u64,
+        ) -> Result<Option<ApprovalRow>, callgate_journal::StoreError> {
+            self.inner.close_approval(id, now).await
         }
         async fn pending_approvals(
             &self,

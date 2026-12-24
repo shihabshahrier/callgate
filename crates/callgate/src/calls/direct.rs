@@ -37,7 +37,7 @@ use crate::recorded::{Recorded, Served};
 use crate::script::{
     BeforeClaim, RowKind, before_claim, claimed, end_claimed_missing, ended_answer, ending, joined,
     journal_decided_once, kept_refusal, let_go, lost_claim, missing_request, retried_row, take,
-    take_retried, waiting_run,
+    take_retried, unread_request, waiting_run,
 };
 use crate::sizes::Shaped;
 use crate::suspend::{
@@ -542,12 +542,47 @@ impl Calls {
                 .await;
         };
         // Its request with no approval row (#462): the run ends with
-        // `journal_error`, its call not sent, before its chain is read.
-        if let Some(missing) = missing_request(self, &stored.waits()).await {
-            if !ending(suspensions, &row).await {
-                return lost_claim(self, suspensions, run_id, claim, from).await;
+        // `journal_error`, its call not sent. A request that cannot be read
+        // sends nothing and ends nothing: the row goes back (item 4 of the
+        // review of #466).
+        let waits = stored.waits();
+        match missing_request(self, &waits).await {
+            Ok(None) => {}
+            Ok(Some(missing)) => {
+                if !ending(suspensions, &row).await {
+                    return lost_claim(self, suspensions, run_id, claim, from).await;
+                }
+                // A row claimed again whose earlier claimer sent the call:
+                // what was sent is checked first (item 8), so the run ends
+                // `unknown_outcome`, as below, and not `request_missing`,
+                // whose words are about calls not sent. A chain that cannot
+                // be read is left to `end_claimed_missing`, which reads it
+                // again and ends nothing.
+                if let Ok(recorded) = Recorded::read(&self.journal, run_id).await
+                    && let Served::Stop(error) = recorded
+                        .serve(&self.journal, SEQUENCE, &call.full_name(), &call.arguments)
+                        .await
+                    && error.code() == ErrorCode::UnknownOutcome
+                {
+                    let error = sent_before(run_id, &call.name, &call.full_name());
+                    return self
+                        .end_unsent(suspensions, &row, claim, &error, true, from)
+                        .await;
+                }
+                return end_claimed_missing(
+                    self,
+                    suspensions,
+                    &row,
+                    claim,
+                    &waits,
+                    &missing,
+                    false,
+                )
+                .await;
             }
-            return end_claimed_missing(self, suspensions, &row, claim, &missing, false).await;
+            Err(error) => {
+                return unread_request(self, suspensions, &row, claim, false, &error).await;
+            }
         }
         // What was sent is decided from the journal, so its chain is checked
         // first: a broken one refuses the resume, and nothing is sent.

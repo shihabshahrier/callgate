@@ -630,6 +630,15 @@ impl Suspensions {
         now_ms < row.live_until_ms || self.running().contains_key(&row.run_id)
     }
 
+    /// Whether this process runs run `run_id` now ([`running_here`]): for
+    /// a row that does not decode, whose `live_until_ms` the store compares
+    /// itself (item 6 of the review of #466).
+    ///
+    /// [`running_here`]: Self::running_here
+    pub(crate) fn runs_here(&self, run_id: &str) -> bool {
+        self.running().contains_key(run_id)
+    }
+
     /// Run `run_id` no longer runs: it suspended or ended, so it is
     /// released. A sweep on any process may end its row at once, and a
     /// resume anywhere may claim it (#383). A failure leaves the row to its
@@ -929,12 +938,24 @@ impl Suspensions {
     /// the claim, for the one caller that did (M2 of the re-check of
     /// #368), which its end is kept under (B of the review of #396). Its
     /// lease is [`LEASE_GRACE_MS`] from now, as every store sets it.
-    pub(crate) async fn claim_to_end(&self, run_id: &str) -> Result<Option<Held>, StoreError> {
+    /// `unless_live`: not a row whose run may still run (its
+    /// `live_until_ms` is later), for a caller that is not the run (item 6
+    /// of the review of #466); the run's own end claims its row whatever
+    /// that says.
+    pub(crate) async fn claim_to_end(
+        &self,
+        run_id: &str,
+        unless_live: bool,
+    ) -> Result<Option<Held>, StoreError> {
         let claim = Claim {
             claimer: self.claimer.clone(),
             now_ms: self.now_ms(),
         };
-        let claimed = self.store.claim_to_end(run_id, &claim).await?;
+        let claimed = if unless_live {
+            self.store.claim_to_end_unless_live(run_id, &claim).await?
+        } else {
+            self.store.claim_to_end(run_id, &claim).await?
+        };
         Ok(claimed.then(|| Held {
             claimer: claim.claimer,
             lease_until_ms: claim.now_ms.saturating_add(LEASE_GRACE_MS),
@@ -1430,7 +1451,7 @@ impl RowHold {
         }
         let holds = match self.held() {
             Some(held) => suspensions.still_holds(run_id, &held).await,
-            None => match suspensions.claim_to_end(run_id).await {
+            None => match suspensions.claim_to_end(run_id, false).await {
                 Ok(Some(held)) => {
                     self.hold(held);
                     true
@@ -1470,7 +1491,7 @@ impl RowHold {
         }
         let held = match self.held() {
             Some(held) => held,
-            None => match suspensions.claim_to_end(run_id).await {
+            None => match suspensions.claim_to_end(run_id, false).await {
                 Ok(Some(held)) => held,
                 Ok(None) => return false,
                 Err(error) => {
@@ -1752,7 +1773,7 @@ pub(crate) fn request_missing(run_id: &str) -> ModelError {
         ErrorCode::JournalError,
         "callgate could not find an approval request of the stored run, so the run stopped.",
         "A stored run whose approval request is not in the store is never resumed, and none \
-         of its calls is sent.",
+         of its remaining calls is sent.",
         "Tell the user an approval request of this run is missing from the store.",
     )
     .details(json!({"run_id": run_id, "cause": REQUEST_MISSING}))
@@ -2207,6 +2228,14 @@ impl SuspendedStore for FailingPut {
 
     async fn claim_to_end(&self, run_id: &str, claim: &Claim) -> Result<bool, StoreError> {
         self.0.claim_to_end(run_id, claim).await
+    }
+
+    async fn claim_to_end_unless_live(
+        &self,
+        run_id: &str,
+        claim: &Claim,
+    ) -> Result<bool, StoreError> {
+        self.0.claim_to_end_unless_live(run_id, claim).await
     }
 
     async fn give_back(&self, run_id: &str, held: &Held) -> Result<bool, StoreError> {
@@ -3242,7 +3271,7 @@ mod tests {
     /// under (B of the architect's review of #396).
     async fn ended(suspensions: &Suspensions, run_id: &str) -> Held {
         suspensions
-            .claim_to_end(run_id)
+            .claim_to_end(run_id, false)
             .await
             .expect("claim to end")
             .unwrap_or_else(|| panic!("{run_id} is not claimed"))

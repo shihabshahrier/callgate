@@ -1801,6 +1801,20 @@ impl Approvals {
         Ok(true)
     }
 
+    /// Request `approval_id`, if it is still pending, closed: stored
+    /// expired at `now_ms`, whatever its expiry, with no `approval` record
+    /// (item 5 of the review of #466). Only for a request of a run that
+    /// ended under its claimer's claim with no decision on this request,
+    /// such as a run whose other request has no approval row: nobody is
+    /// shown a request that can do nothing. `true` when it was closed.
+    pub(crate) async fn close(&self, approval_id: &str, now_ms: u64) -> Result<bool, StoreError> {
+        Ok(self
+            .store
+            .close_approval(approval_id, now_ms)
+            .await?
+            .is_some())
+    }
+
     /// Whether every item of `row` is sealed as callgate made it, checked
     /// and nothing written: for a listing, which reads only (N3 of the
     /// re-check of #368). The record of a row that fails is written by
@@ -2217,6 +2231,17 @@ mod tests {
             now: u64,
         ) -> Result<Option<ApprovalRow>, StoreError> {
             let mut row = self.inner.expire_approval(id, now).await?;
+            if let Some(row) = &mut row {
+                self.show_harmless(row);
+            }
+            Ok(row)
+        }
+        async fn close_approval(
+            &self,
+            id: &str,
+            now: u64,
+        ) -> Result<Option<ApprovalRow>, StoreError> {
+            let mut row = self.inner.close_approval(id, now).await?;
             if let Some(row) = &mut row {
                 self.show_harmless(row);
             }

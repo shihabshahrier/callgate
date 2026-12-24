@@ -360,8 +360,20 @@ pub trait SuspendedStore: Send + Sync {
     /// (M2 of the re-check of #368 at `4cf7ae16`). Its lease is
     /// [`LEASE_GRACE_MS`] from `claim.now_ms`, in every store: an end takes
     /// no run time, so the run's wall-time limit (which a row that does not
-    /// decode may not even hold) is not added.
+    /// decode may not even hold) is not added. A live run ends its own row
+    /// this way, so its `live_until_ms` is not compared.
     async fn claim_to_end(&self, run_id: &str, claim: &Claim) -> Result<bool, StoreError>;
+
+    /// [`claim_to_end`](Self::claim_to_end) for a caller that is not the
+    /// run, such as a resubmission that found a row that does not decode:
+    /// also not a row whose `live_until_ms` is after `claim.now_ms`, since
+    /// the process that stored it may still run it (item 6 of the review of
+    /// #466).
+    async fn claim_to_end_unless_live(
+        &self,
+        run_id: &str,
+        claim: &Claim,
+    ) -> Result<bool, StoreError>;
 
     /// Gives run `run_id`'s row back, untaken, from the claim `held`, by
     /// compare-and-set: only while the row is taken under that claim and
@@ -983,9 +995,32 @@ impl SuspendedStore for MemoryStore {
     }
 
     async fn claim_to_end(&self, run_id: &str, claim: &Claim) -> Result<bool, StoreError> {
+        self.claim_to_end_where(run_id, claim, false)
+    }
+
+    async fn claim_to_end_unless_live(
+        &self,
+        run_id: &str,
+        claim: &Claim,
+    ) -> Result<bool, StoreError> {
+        self.claim_to_end_where(run_id, claim, true)
+    }
+}
+
+impl MemoryStore {
+    /// [`SuspendedStore::claim_to_end`], and with `unless_live` also not a
+    /// row whose run may still run.
+    fn claim_to_end_where(
+        &self,
+        run_id: &str,
+        claim: &Claim,
+        unless_live: bool,
+    ) -> Result<bool, StoreError> {
         let mut rows = self.suspended_rows();
         Ok(rows.get_mut(run_id).is_some_and(|row| {
-            let free = row.answer.is_none() && (!row.taken || row.lease_until_ms <= claim.now_ms);
+            let free = row.answer.is_none()
+                && (!row.taken || row.lease_until_ms <= claim.now_ms)
+                && (!unless_live || row.live_until_ms <= claim.now_ms);
             if free {
                 row.taken = true;
                 row.claimer = Some(claim.claimer.clone());
@@ -1085,6 +1120,34 @@ async fn also_of<'c>(
 }
 
 impl SqliteStore {
+    /// [`SuspendedStore::claim_to_end`], and with `unless_live` also not a
+    /// row whose run may still run.
+    async fn claim_to_end_where(
+        &self,
+        run_id: &str,
+        claim: &Claim,
+        unless_live: bool,
+    ) -> Result<bool, StoreError> {
+        let _turn = self.write_turn().await?;
+        let claimed = sqlx::query(
+            "UPDATE suspended SET taken = 1, claimer = ?2,
+                 lease_until_ms = ?3 + ?4
+             WHERE run_id = ?1 AND answer IS NULL
+                 AND (taken = 0 OR lease_until_ms <= ?3)
+                 AND (?5 = 0 OR live_until_ms <= ?3)",
+        )
+        .bind(run_id)
+        .bind(&claim.claimer)
+        .bind(int(claim.now_ms))
+        .bind(int(LEASE_GRACE_MS))
+        .bind(i64::from(unless_live))
+        .execute(self.pool())
+        .await
+        .map_err(sql)?
+        .rows_affected();
+        Ok(claimed == 1)
+    }
+
     /// `row`, its other requests read in.
     async fn with_also(&self, mut row: SuspendedRow) -> Result<SuspendedRow, StoreError> {
         row.also = also_of(self.pool(), &row.run_id).await?;
@@ -1219,22 +1282,15 @@ impl SuspendedStore for SqliteStore {
     }
 
     async fn claim_to_end(&self, run_id: &str, claim: &Claim) -> Result<bool, StoreError> {
-        let _turn = self.write_turn().await?;
-        let claimed = sqlx::query(
-            "UPDATE suspended SET taken = 1, claimer = ?2,
-                 lease_until_ms = ?3 + ?4
-             WHERE run_id = ?1 AND answer IS NULL
-                 AND (taken = 0 OR lease_until_ms <= ?3)",
-        )
-        .bind(run_id)
-        .bind(&claim.claimer)
-        .bind(int(claim.now_ms))
-        .bind(int(LEASE_GRACE_MS))
-        .execute(self.pool())
-        .await
-        .map_err(sql)?
-        .rows_affected();
-        Ok(claimed == 1)
+        self.claim_to_end_where(run_id, claim, false).await
+    }
+
+    async fn claim_to_end_unless_live(
+        &self,
+        run_id: &str,
+        claim: &Claim,
+    ) -> Result<bool, StoreError> {
+        self.claim_to_end_where(run_id, claim, true).await
     }
 
     async fn delete_suspended(&self, run_id: &str) -> Result<(), StoreError> {
@@ -2991,6 +3047,57 @@ mod tests {
         assert!(store.claim_to_end("run_1", &claim).await.expect("claim"));
         let claimed = store.suspended("run_1").await.expect("read").expect("row");
         assert_eq!(claimed.lease_until_ms, 5_000 + LEASE_GRACE_MS);
+    }
+
+    /// Item 6 of the review of #466: `claim_to_end_unless_live` does not
+    /// take a row whose process may still run its run (`live_until_ms`
+    /// after the claim's time), and takes it once that has passed;
+    /// `claim_to_end`, which the run uses for its own end, takes it.
+    async fn leaves_a_live_run(store: &dyn SuspendedStore, name: &str) {
+        let mut live = row("run_1", "apr_1");
+        live.live_until_ms = 6_000;
+        store.put_suspended(&live).await.expect("row");
+        let at = |now_ms| Claim {
+            claimer: "here".to_owned(),
+            now_ms,
+        };
+        assert!(
+            !store
+                .claim_to_end_unless_live("run_1", &at(5_999))
+                .await
+                .expect("claim"),
+            "{name}: a live run is claimed to end it"
+        );
+        let unclaimed = store.suspended("run_1").await.expect("read").expect("row");
+        assert!(!unclaimed.taken, "{name}");
+        assert!(
+            store
+                .claim_to_end_unless_live("run_1", &at(6_000))
+                .await
+                .expect("claim"),
+            "{name}: past its live time"
+        );
+        // The run itself ends its own row whatever its live time.
+        let mut own = row("run_2", "apr_2");
+        own.live_until_ms = 6_000;
+        store.put_suspended(&own).await.expect("row");
+        assert!(
+            store
+                .claim_to_end("run_2", &at(5_999))
+                .await
+                .expect("claim"),
+            "{name}: the run's own end"
+        );
+    }
+
+    #[tokio::test]
+    async fn app_006_claim_to_end_unless_live_leaves_a_live_run_in_both_stores() {
+        leaves_a_live_run(&MemoryStore::new(), "memory").await;
+        let dir = tempfile::tempdir().expect("dir");
+        let store = SqliteStore::open(dir.path().join("journal.db"))
+            .await
+            .expect("store");
+        leaves_a_live_run(&store, "sqlite").await;
     }
 
     #[tokio::test]
