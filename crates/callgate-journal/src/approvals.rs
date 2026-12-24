@@ -1140,6 +1140,11 @@ mod tests {
         {
             let store = SqliteStore::open(&path).await.expect("a SQLite store");
             approve(&store, "apr_1").await;
+            // One connection for the four: another connection of the pool
+            // may still hold the schema from before the `DROP`, and SQLite
+            // checks a new statement against the schema its connection
+            // holds, so the rename would find `approvals` there.
+            let mut connection = store.pool().acquire().await.expect("a connection");
             for statement in [
                 "CREATE TABLE approvals_then (
                      approval_id   TEXT    NOT NULL PRIMARY KEY,
@@ -1153,10 +1158,11 @@ mod tests {
                 "ALTER TABLE approvals_then RENAME TO approvals",
             ] {
                 sqlx::query(statement)
-                    .execute(store.pool())
+                    .execute(&mut *connection)
                     .await
                     .expect("the table as it was");
             }
+            drop(connection);
             crate::Store::close(&store).await;
         }
         let store = SqliteStore::open(&path).await.expect("reopen");
