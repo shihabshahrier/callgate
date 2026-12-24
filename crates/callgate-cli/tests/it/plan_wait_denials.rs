@@ -699,9 +699,11 @@ async fn app_008_a_denial_a_stopped_retry_counted_is_not_counted_again_by_resume
     // once the denial's record is stored and before the run ends
     // (`approval_journaled`). `resume_run` on the next `serve` ends the
     // run (`end_refused`, claimed again): it finds the record in the chain
-    // and counts nothing. The one denial is the stopped claimer's.
+    // and counts nothing. The one denial is the stopped claimer's. No
+    // sweep ends the run on either `serve` (`sweep_held`): the claimer is
+    // the one the test names.
     let setup = Setup::new();
-    let (child, client) = setup.serve(Some("approval_journaled")).await;
+    let (child, client) = setup.serve(Some("approval_journaled,sweep_held")).await;
     let (run, request, state) = setup.stored_plan(&client).await;
     setup.stopped_claimer(&run, None).await;
     killed_at(
@@ -714,7 +716,7 @@ async fn app_008_a_denial_a_stopped_retry_counted_is_not_counted_again_by_resume
     .await;
     let at_stop = (setup.records(&run, &request).await, setup.denials().await);
     setup.lease_past(&run).await;
-    let (child, client) = setup.serve(None).await;
+    let (child, client) = setup.serve(Some("sweep_held")).await;
     let ended = resume_run(&client, &run).await;
     stop(child, client).await;
     assert_eq!(
@@ -738,9 +740,10 @@ async fn app_008_a_denial_a_stopped_resume_counted_is_not_counted_again_by_the_n
     // (`end_refused`); `serve` is killed where it holds once the denial's
     // record is stored, before the run ends. The next `serve`'s
     // `resume_run` claims the run again, finds the record in the chain and
-    // counts nothing.
+    // counts nothing. No sweep ends the run on either `serve`
+    // (`sweep_held`): the claimer is the one the test names.
     let setup = Setup::new();
-    let (child, client) = setup.serve(Some("approval_journaled")).await;
+    let (child, client) = setup.serve(Some("approval_journaled,sweep_held")).await;
     let (run, request, _) = setup.stored_plan(&client).await;
     setup.answer("deny", &request);
     killed_at(
@@ -753,7 +756,7 @@ async fn app_008_a_denial_a_stopped_resume_counted_is_not_counted_again_by_the_n
     .await;
     let at_stop = (setup.records(&run, &request).await, setup.denials().await);
     setup.lease_past(&run).await;
-    let (child, client) = setup.serve(None).await;
+    let (child, client) = setup.serve(Some("sweep_held")).await;
     let ended = resume_run(&client, &run).await;
     stop(child, client).await;
     assert_eq!(
@@ -1108,10 +1111,11 @@ async fn app_008_a_pending_plan_past_its_expiry_claimed_again_ends_as_an_expiry(
     // still pending past its expiry. It ends as an expiry does:
     // `approval_expired`, the expiry journaled once and counted once, not
     // `approval_unavailable` with no record and no count. (A sweep of this
-    // process that ends the run first gives the same answer, kept.)
+    // process that ends the run first would give the same answer, kept:
+    // its sweep is held, `sweep_held`, so the retry is what ends it.)
     let setup = Setup::with("60s", "0s", true);
     std::fs::create_dir_all(setup.hold()).expect("the hold dir");
-    let (child, client) = setup.serve(Some("answer_judging")).await;
+    let (child, client) = setup.serve(Some("answer_judging,sweep_held")).await;
     let (run, request, state) = setup.stored_plan(&client).await;
     setup.stopped_claimer(&run, None).await;
     let peer = client.peer().clone();
@@ -1226,13 +1230,14 @@ async fn app_008_a_sweep_that_ends_a_denied_plan_with_no_caller_counts_once() {
 async fn app_008_the_identical_script_sent_again_counts_a_denied_plan_once() {
     // A person denies the stored plan. The identical script, sent again,
     // joins the stored run and ends it with the denial: one record, one
-    // denial.
+    // denial. The second `serve`'s sweep, the one at its start included,
+    // is held (`sweep_held`), so the identical script is what ends it.
     let setup = Setup::new();
     let (child, client) = setup.serve(None).await;
     let (run, request, _) = setup.stored_plan(&client).await;
     stop(child, client).await;
     setup.answer("deny", &request);
-    let (child, client) = setup.serve(None).await;
+    let (child, client) = setup.serve(Some("sweep_held")).await;
     let ended = complete(once(&client, execute()).await);
     stop(child, client).await;
     denied(&ended, "the identical script sent again");
