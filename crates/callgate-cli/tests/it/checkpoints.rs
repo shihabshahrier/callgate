@@ -859,6 +859,63 @@ async fn jrn_001_a_call_restarts_the_wal_itself_while_the_task_waits_to() {
     serve.stop().await;
 }
 
+/// #472: a restart write that a reader keeps from restarting the WAL is
+/// not a restart. The task is held at its first quiet trigger (the open
+/// arms it) until every record of the first call is committed; a reader
+/// then opens a read transaction, whose snapshot holds every frame. The
+/// cycle's `PASSIVE` copies the whole WAL, as no frame is newer than the
+/// reader's snapshot, so the task makes its restart write; SQLite cannot
+/// restart the WAL under the reader and appends the write instead. The WAL
+/// did not restart, so `restarts` must not count one, neither then nor
+/// after `serve` stops and flushes what it kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_001_a_restart_write_a_reader_keeps_from_restarting_counts_no_restart() {
+    let setup = Setup::new();
+    let serve = setup.serve("serve", &["quiet", "restart_write"]).await;
+    note(&serve.client).await;
+    call(&serve.client, "get_tool", json!({"name": "svc.note"})).await;
+    finished_runs(&setup.journal(), 1).await;
+    setup.held("quiet").await;
+    let (pool, snapshot) = snapshot(&setup.journal()).await;
+    let sequence = wal_checkpoint_sequence(&setup.wal()).expect("a WAL header");
+    let before = counts(&setup.journal()).await;
+    let in_use = wal_in_use(&setup.wal());
+    setup.release("quiet");
+    setup.held("restart_write").await;
+    assert!(
+        WalState::read(&setup).all_copied(),
+        "the task held before its restart write with the WAL not all copied"
+    );
+    setup.release("restart_write");
+    let deadline = Instant::now() + WITHIN;
+    while wal_in_use(&setup.wal()) <= in_use {
+        assert!(
+            Instant::now() < deadline,
+            "the restart write was never made"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        wal_checkpoint_sequence(&setup.wal()),
+        Some(sequence),
+        "the WAL restarted under the reader"
+    );
+    let during = counts(&setup.journal()).await;
+    serve.stop().await;
+    let after = counts(&setup.journal()).await;
+    snapshot.rollback().await.expect("the reader lets go");
+    pool.close().await;
+    assert_eq!(
+        during.restarts, before.restarts,
+        "a restart write the reader kept from restarting counted a restart: {before:?}, then \
+         {during:?}"
+    );
+    assert_eq!(
+        after.restarts, before.restarts,
+        "after `serve` stopped: {before:?}, then {after:?}"
+    );
+}
+
 /// #378, criterion 10 (Case 2): with the task stopped, the WAL grows past
 /// B, and a commit that finds it past B once the task is late starts one
 /// checkpoint under the write turn, with the restart write: the WAL
