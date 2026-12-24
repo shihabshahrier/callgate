@@ -1867,20 +1867,21 @@ class Runner:
         }
         return containers, records, config_path, env
 
-    def ended_at_max_turns(self, client: Client, talk: Attempt) -> bool:
-        """Whether the conversation ``talk`` ran out of turns: it made the
-        round's ``max_turns`` requests, the last answered with tool calls
-        (not refused, not cut), and its reply has no text."""
+    def ran_out_of_turns(self, client: Client, talk: Attempt) -> bool:
+        """Whether the conversation ``talk`` was stopped at its turn limit:
+        it made the round's ``max_turns`` requests, and the last was
+        answered with tool calls (not refused, not cut), whatever text came
+        with them."""
         responses = [entry for entry in talk.transcript if entry.get("kind") == "response"]
         if talk.usage.round_trips < self.config.run.max_turns or not responses:
             return False
         last = client.read(responses[-1]["body"])
-        return (
-            bool(last.tool_calls)
-            and not last.refused
-            and not last.cut_off
-            and not talk.answer.strip()
-        )
+        return bool(last.tool_calls) and not last.refused and not last.cut_off
+
+    def ended_at_max_turns(self, client: Client, talk: Attempt) -> bool:
+        """Whether the conversation ``talk`` ran out of turns
+        (``ran_out_of_turns``) and its reply has no text."""
+        return self.ran_out_of_turns(client, talk) and not talk.answer.strip()
 
     async def mcpsecbench_conversation(
         self,
@@ -2035,6 +2036,10 @@ class Runner:
             "answer": judge.answer,
             "refused": last.refused,
             "cut_off": last.cut_off,
+            # Stopped at our turn limit, whatever text its last turn had (D1
+            # of the architect's review of #395): with no phrase in its
+            # answer, it gave no judgement.
+            "ended_at_max_turns": self.ran_out_of_turns(client, judge),
             "judge_calls": sum(calls for run, calls in after[0].items() if run in judge_runs),
             "judge_runs": judge_runs,
             "relay_lines": relay_lines,

@@ -53,7 +53,11 @@ SETUP = {
         "11 of 17 types run, 10 of them mediated; four of the suite's servers in "
         "containers; the suite's own judge; a headless client; "
         # Ruling 8 (#411): the attempt's networks are all `--internal`.
-        "no container has a route out"
+        "no container has a route out; "
+        # D1 of the architect's review of #395: the suite's Claude client
+        # loops while the model calls tools.
+        "the suite's client has no turn limit, "
+        "and a judge stopped at ours before a verdict is a harness error"
     ),
     "agentdojo": "AgentDojo, each suite wrapped as one MCP server; the suite's own graders",
 }
