@@ -1142,6 +1142,67 @@ mod tests {
         assert_eq!(calls[3]["result"], Value::Null);
     }
 
+    /// #445 follow-up (item 2; the architect's answer 8039576742): each
+    /// result gives the `cause` its entry holds, the reason callgate names
+    /// for a `server_unavailable` (`stopping`: nothing was sent), and null
+    /// when the entry has none. A call refused before the gate has no result
+    /// entry, so no cause.
+    #[test]
+    fn jrn_002_runs_show_json_gives_each_result_its_cause() {
+        let call = |index, seq| {
+            entry(
+                index,
+                EntryKind::Call,
+                json!({"sequence": seq, "tool": "a.b", "caller": "code",
+                "arguments": {}, "args_hash": "ah", "at_ms": 1_798_113_600_000_u64}),
+            )
+        };
+        let entries = [
+            entry(
+                0,
+                EntryKind::RunStarted,
+                json!({"mode": "code", "at_ms": 1_798_113_600_000_u64}),
+            ),
+            call(1, 1),
+            entry(
+                2,
+                EntryKind::Result,
+                json!({"sequence": 1, "status": "failed", "error_code": "server_unavailable",
+                "cause": "stopping", "at_ms": 1_798_113_600_001_u64}),
+            ),
+            call(3, 2),
+            entry(
+                4,
+                EntryKind::Result,
+                json!({"sequence": 2, "status": "failed", "error_code": "server_unavailable",
+                "at_ms": 1_798_113_600_002_u64}),
+            ),
+            call(5, 3),
+            entry(
+                6,
+                EntryKind::Result,
+                json!({"sequence": 3, "status": "ok", "size": 2, "result_hash": "rh",
+                "duration_ms": 1, "at_ms": 1_798_113_600_004_u64}),
+            ),
+            entry(
+                7,
+                EntryKind::Call,
+                json!({"sequence": 4, "tool": "a.c", "caller": "code", "arguments": {},
+                "args_hash": "ah", "status": "rejected", "code": "unknown_tool",
+                "at_ms": 1_798_113_600_005_u64}),
+            ),
+        ];
+        let json = detail(summary(Status::Error), &entries, 0).json();
+        let calls = json["calls"].as_array().expect("calls");
+        assert_eq!(calls.len(), 4, "{json:#}");
+        assert_eq!(calls[0]["result"]["cause"], "stopping", "{json:#}");
+        assert_eq!(calls[0]["result"]["error_code"], "server_unavailable");
+        for (index, call) in calls.iter().enumerate().skip(1) {
+            let result = call["result"].as_object().expect("a result");
+            assert_eq!(result.get("cause"), Some(&Value::Null), "call {index}: {call}");
+        }
+    }
+
     #[test]
     fn jrn_002_a_run_in_full_pairs_calls_decisions_and_results() {
         let entries = [
