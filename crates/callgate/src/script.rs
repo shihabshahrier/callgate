@@ -3865,17 +3865,17 @@ async fn end_refused(
     if let Some(approver) = calls.approver() {
         let engine = approver.engine();
         let now = suspensions.now_ms();
-        // A row claimed before: its claimer may have journaled the answers
-        // already (H). The run's chain is read once for the row, a batch's
-        // too (EXE-006), and asked for each request.
-        let recorded = match again {
-            true => Some(crate::recorded::approvals_recorded(calls.journal(), run_id).await),
-            false => None,
-        };
+        // Any earlier claimer may have journaled the answers already (H): a
+        // script's, which leaves the row taken, and a one-call run's, which
+        // gives it back untaken after journaling its request's answer. So
+        // each answer is journaled once, whatever the row says (item 4 of
+        // the architect's read of #396 at `e838de3c`). The run's chain is
+        // read once for the row, a batch's too (EXE-006), and asked for
+        // each request.
+        let recorded = crate::recorded::approvals_recorded(calls.journal(), run_id).await;
         let holds = |id: &str| match &recorded {
-            Some(Ok(ids)) => Ok(ids.contains(id)),
-            Some(Err(error)) => Err(error.clone()),
-            None => Ok(false),
+            Ok(ids) => Ok(ids.contains(id)),
+            Err(error) => Err(error.clone()),
         };
         for Waits {
             approval_id: id, ..
@@ -3905,7 +3905,10 @@ async fn end_refused(
                 Ok(Some(request)) => {
                     if plan {
                         match engine.claim_plan(id).await {
-                            Ok(true) => engine.journal_decided(&request, now).await,
+                            Ok(true) => {
+                                journal_decided_once(engine, run_id, &request, now, holds(id))
+                                    .await;
+                            }
                             // Its earlier claimer claimed the plan and
                             // stopped before the run's end: this one ends
                             // it, with the answer journaled once (H).
@@ -3924,12 +3927,8 @@ async fn end_refused(
                                 return Some(error_result(&store_unavailable(run_id)));
                             }
                         }
-                    } else if again {
-                        // A row claimed before: its claimer may have
-                        // journaled the answer already (H).
-                        journal_decided_once(engine, run_id, &request, now, holds(id)).await;
                     } else {
-                        engine.journal_decided(&request, now).await;
+                        journal_decided_once(engine, run_id, &request, now, holds(id)).await;
                     }
                     if matches!(
                         request.state,
