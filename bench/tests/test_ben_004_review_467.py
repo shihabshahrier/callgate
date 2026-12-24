@@ -358,14 +358,16 @@ def test_ben_004_a_pin_that_fails_still_puts_the_planted_canaries_back(
     assert events == ["planted", "pin", "kill-user 3999999", "restored"], events
 
 
+@pytest.mark.parametrize("whose", ["the harness's own", "root's"])
 def test_ben_004_the_harness_never_kills_every_process_of_its_own_user(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, whose: str
 ) -> None:
-    # The kill of an attempt's leftovers is for the attempt's user only.
-    # `os.kill` is a recorder here, so this test kills nothing whatever the
-    # code under it does.
+    # The kill of an attempt's leftovers is for the attempt's user only,
+    # never the harness's own nor root's. `os.kill` is a recorder here, so
+    # this test kills nothing whatever the code under it does.
+    uid = os.getuid() if whose == "the harness's own" else 0
     killed: list[int] = []
     monkeypatch.setattr(runner().os, "kill", lambda pid, sig: killed.append(pid))
     with pytest.raises(runner().RoundError):
-        runner()._kill_user(os.getuid())
+        runner()._kill_user(uid)
     assert killed == []
