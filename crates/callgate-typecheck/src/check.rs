@@ -1369,4 +1369,43 @@ mod tests {
             assert!(unchecked(&over), "{op} one over: {over:?}");
         }
     }
+
+    /// A-5 of the delta read of #251 at `23a1ae57`: a `missing-argument`
+    /// of a call that is no tool call refuses nothing, even when the name
+    /// it misses is one of the tool's parameters: `obj.size()` inside
+    /// `repo.count(...)`'s arguments, and `.index()` called on what
+    /// `kv.find(...)` returns. ty reports a missing argument on the whole
+    /// call it is missing from (`all_arguments_range` in ty's `bind.rs`),
+    /// so only a diagnostic whose range is the tool call's own is the tool
+    /// call's. The tool call's own missing argument still refuses.
+    #[test]
+    fn exe_005_a_missing_argument_of_a_call_that_is_no_site_refuses_nothing() {
+        const KV: &str = "# server: kv · 1 tool\n\
+                          \"\"\"Server `kv` is `kv` in scripts.\"\"\"\n\
+                          from typing import Any\n\n\
+                          class Found:\n    def index(self, value: str) -> int: ...\n\n\
+                          def find(*, value: str) -> Found: ...\n";
+        let mut checker = Checker::default();
+        let inner = "class Obj:\n    def size(self, limit: int) -> int:\n        return limit\n\n\
+                     obj = Obj()\nrepo.count(limit=obj.size())\n";
+        let found = findings(&checker.check(&request(inner, STUBS)));
+        assert!(found.is_empty(), "{found:?}");
+        let chained = CheckRequest {
+            script: "kv.find(value=\"x\").index()\n".into(),
+            stubs: KV.into(),
+            callable: vec!["kv.find".into()],
+        };
+        let found = findings(&checker.check(&chained));
+        assert!(found.is_empty(), "{found:?}");
+        let own = findings(&checker.check(&request("repo.count()\n", STUBS)));
+        assert_eq!(
+            own,
+            [(
+                1,
+                FindingKind::MissingArgument,
+                "repo.count".to_owned(),
+                Some("limit".to_owned())
+            )]
+        );
+    }
 }
