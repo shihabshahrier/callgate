@@ -23,6 +23,7 @@ mod closed_output;
 mod config_defaults;
 mod conventions;
 mod conversation_taint;
+mod corpus;
 mod decision_ids;
 mod denial_escalation;
 mod direct_waits;
