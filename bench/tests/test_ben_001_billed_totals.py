@@ -106,3 +106,5 @@ def test_ben_001_a_loopback_round_needs_no_totals_and_no_ledger(
     done = run_cli("run", "--results", tmp_path / "out", path)
     assert done.code != 3, f"exit {done.code}\n{done.err}"
     assert "ledger" not in done.err, done.err
+    # The message it stops at: past the spending checks, at CALLGATE_BIN.
+    assert "CALLGATE_BIN is not set" in done.err, done.err
