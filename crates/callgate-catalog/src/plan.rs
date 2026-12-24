@@ -25,16 +25,25 @@
 //!   [`MAX_SITES`] sites, more than [`MAX_NODES`] syntax nodes, or more
 //!   than [`MAX_CHAIN`] tokens in one statement that deepen an expression
 //!   without a bracket (`a + b + …`, `x.y.z…`, `--1`). Each is a
-//!   `script_error`, and so is a script the parser refuses. The chain bound
-//!   keeps every tree this module walks, or drops, shallow enough for its
-//!   own thread's stack ([`STACK_BYTES`]).
+//!   `script_error`, and so is a script the parser refuses. The scan's
+//!   bounds are a cheap first refusal, not a guarantee: the parser builds
+//!   a whole tree for a script with syntax errors too, and its error
+//!   recovery can make one as deep as the script is long (#486). So the
+//!   tree itself is measured after the parse, without recursion, before
+//!   its errors are read and before anything recursive touches it: a tree
+//!   deeper than [`MAX_DEPTH`] is refused like a nesting past
+//!   [`MAX_NESTING`], and is taken apart without recursion
+//!   ([`callgate_proto::tree`]). Every tree this module walks is then
+//!   shallow enough for its own thread's stack ([`STACK_BYTES`]), and the
+//!   parser grows its own stack where it recurses deep (its `stacker`
+//!   feature, named on the workspace dependency).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use ruff_python_ast::token::TokenKind;
 use ruff_python_ast::{
     self as ast, BoolOp, ElifElseClause, ExceptHandler, Expr, InterpolatedStringElement, Number,
-    Stmt, UnaryOp,
+    PySourceType, Stmt, UnaryOp,
 };
 use ruff_python_parser::{Mode, lexer};
 use ruff_text_size::{Ranged, TextRange};
@@ -54,7 +63,9 @@ pub const MAX_CHAIN: usize = 10_000;
 pub const STACK_BYTES: usize = 64 * 1024 * 1024;
 /// Deepest syntax tree the extractor walks, as
 /// [`callgate_proto::tree::measure`] counts it (#486): room for the chain
-/// bound twice over and ten nodes for each level of nesting.
+/// bound twice over and ten nodes for each level of nesting. Its walk at
+/// this depth fits [`STACK_BYTES`] in the debug and the release profile
+/// (`app_001_valid_python_is_refused_by_its_real_depth_past_max_depth`).
 pub const MAX_DEPTH: usize = 22_000;
 /// Most characters of an expression a dynamic argument shows. The request
 /// cuts it there once the text is redacted, so a cut never leaves part of
@@ -188,7 +199,8 @@ pub enum PlanError {
         column: usize,
         message: String,
     },
-    /// Its brackets and blocks nest deeper than [`MAX_NESTING`].
+    /// Its brackets and blocks nest deeper than [`MAX_NESTING`], or its
+    /// syntax tree is deeper than [`MAX_DEPTH`].
     TooDeep,
     /// One statement chains more than [`MAX_CHAIN`] operators.
     TooLong,
@@ -208,7 +220,8 @@ impl std::fmt::Display for PlanError {
             } => write!(f, "line {line}, column {column}: {message}"),
             Self::TooDeep => write!(
                 f,
-                "its brackets and blocks nest deeper than {MAX_NESTING} levels"
+                "it nests too deep: more than {MAX_NESTING} levels of brackets and blocks, \
+                 or a syntax tree more than {MAX_DEPTH} levels deep"
             ),
             Self::TooLong => write!(
                 f,
@@ -320,17 +333,32 @@ fn deepens(kind: TokenKind) -> bool {
     )
 }
 
-/// [`extract`]'s work, on its own thread.
+/// [`extract`]'s work, on its own thread. The tree is measured before its
+/// errors are read, and taken apart without recursion whatever the answer
+/// (#486).
 fn extract_here(source: &str, tools: &Tools) -> Result<Plan, PlanError> {
-    let parsed = ruff_python_parser::parse_module(source).map_err(|error| {
-        let (line, column) = Lines::new(source).at(error.location.start().to_usize());
-        PlanError::Syntax {
-            line,
-            column,
-            message: error.error.to_string(),
+    let parsed = ruff_python_parser::parse_unchecked_source(source, PySourceType::Python);
+    if callgate_proto::tree::measure(parsed.syntax()).depth > MAX_DEPTH {
+        callgate_proto::tree::teardown(parsed.into_syntax());
+        return Err(PlanError::TooDeep);
+    }
+    let answer = match parsed.errors().first() {
+        Some(error) => {
+            let (line, column) = Lines::new(source).at(error.location.start().to_usize());
+            Err(PlanError::Syntax {
+                line,
+                column,
+                message: error.error.to_string(),
+            })
         }
-    })?;
-    let module = parsed.syntax();
+        None => walk(source, tools, parsed.syntax()),
+    };
+    callgate_proto::tree::teardown(parsed.into_syntax());
+    answer
+}
+
+/// The plan of `module`, the tree of `source`, within [`MAX_DEPTH`].
+fn walk(source: &str, tools: &Tools, module: &ast::ModModule) -> Result<Plan, PlanError> {
     let mut walker = Walker {
         source,
         lines: Lines::new(source),

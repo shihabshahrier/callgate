@@ -12,7 +12,20 @@
 //! with the call stack.
 
 use ruff_python_ast::visitor::source_order::{SourceOrderVisitor, TraversalSignal};
-use ruff_python_ast::{AnyNodeRef, ModModule};
+use ruff_python_ast::{
+    AnyNodeRef, Arguments, Comprehension, DictItem, ElifElseClause, ExceptHandler,
+    ExceptHandlerExceptHandler, Expr, ExprAttribute, ExprAwait, ExprBinOp, ExprBoolOp, ExprCall,
+    ExprCompare, ExprDict, ExprDictComp, ExprFString, ExprGenerator, ExprIf, ExprLambda, ExprList,
+    ExprListComp, ExprNamed, ExprNoneLiteral, ExprSet, ExprSetComp, ExprSlice, ExprStarred,
+    ExprSubscript, ExprTString, ExprTuple, ExprUnaryOp, ExprYield, ExprYieldFrom, FStringPartMut,
+    InterpolatedElement, InterpolatedStringElement, InterpolatedStringElements, MatchCase,
+    ModModule, Parameters, Pattern, PatternArguments, PatternMatchAs, PatternMatchClass,
+    PatternMatchMapping, PatternMatchOr, PatternMatchSequence, PatternMatchValue, Stmt,
+    StmtAnnAssign, StmtAssert, StmtAssign, StmtAugAssign, StmtClassDef, StmtDelete, StmtExpr,
+    StmtFor, StmtFunctionDef, StmtIf, StmtMatch, StmtRaise, StmtReturn, StmtTry, StmtTypeAlias,
+    StmtWhile, StmtWith, TypeParam, TypeParamParamSpec, TypeParamTypeVar, TypeParamTypeVarTuple,
+    TypeParams, WithItem,
+};
 
 /// What [`measure`] found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,7 +73,429 @@ pub fn measure(module: &ModModule) -> Measured {
     measured
 }
 
-/// Drops `module`'s tree.
+/// Drops `module`'s tree without recursion, whatever its depth (rule 2 of
+/// 8045485017): each node is taken out of its parent onto a list on the
+/// heap, and dropped there once its own children are out, so no drop
+/// reaches more than one level down. Nothing is leaked.
 pub fn teardown(module: ModModule) {
-    drop(module);
+    let mut work = Work(Vec::new());
+    work.stmts(module.body);
+    while let Some(part) = work.0.pop() {
+        match part {
+            Part::Stmt(stmt) => work.stmt(stmt),
+            Part::Expr(expr) => work.expr(expr),
+            Part::Pattern(pattern) => work.pattern(pattern),
+            Part::Elements(elements) => work.elements(elements),
+        }
+    }
+}
+
+/// A part of a tree still to take apart.
+enum Part {
+    Stmt(Stmt),
+    Expr(Expr),
+    Pattern(Pattern),
+    Elements(InterpolatedStringElements),
+}
+
+/// The parts still to take apart. Each method moves a node's children
+/// onto the list and lets the node go, which drops nothing deeper than
+/// its own leaves: names, operators, literals' text.
+struct Work(Vec<Part>);
+
+impl Work {
+    fn stmts(&mut self, stmts: impl IntoIterator<Item = Stmt>) {
+        self.0.extend(stmts.into_iter().map(Part::Stmt));
+    }
+
+    fn exprs(&mut self, exprs: impl IntoIterator<Item = Expr>) {
+        self.0.extend(exprs.into_iter().map(Part::Expr));
+    }
+
+    /// Takes a parent's boxed child as the parent holds it, and frees the
+    /// box once the child is on the list.
+    #[allow(clippy::boxed_local)]
+    fn boxed(&mut self, expr: Box<Expr>) {
+        self.0.push(Part::Expr(*expr));
+    }
+
+    fn optional(&mut self, expr: Option<Box<Expr>>) {
+        if let Some(expr) = expr {
+            self.boxed(expr);
+        }
+    }
+
+    fn patterns(&mut self, patterns: impl IntoIterator<Item = Pattern>) {
+        self.0.extend(patterns.into_iter().map(Part::Pattern));
+    }
+
+    fn parameters(&mut self, parameters: Parameters) {
+        let Parameters {
+            posonlyargs,
+            args,
+            vararg,
+            kwonlyargs,
+            kwarg,
+            ..
+        } = parameters;
+        for with_default in posonlyargs.into_iter().chain(args).chain(kwonlyargs) {
+            self.optional(with_default.parameter.annotation);
+            self.optional(with_default.default);
+        }
+        for parameter in vararg.into_iter().chain(kwarg) {
+            self.optional(parameter.annotation);
+        }
+    }
+
+    fn type_params(&mut self, type_params: Option<Box<TypeParams>>) {
+        let Some(type_params) = type_params else {
+            return;
+        };
+        for type_param in type_params.type_params {
+            match type_param {
+                TypeParam::TypeVar(TypeParamTypeVar { bound, default, .. }) => {
+                    self.optional(bound);
+                    self.optional(default);
+                }
+                TypeParam::TypeVarTuple(TypeParamTypeVarTuple { default, .. })
+                | TypeParam::ParamSpec(TypeParamParamSpec { default, .. }) => {
+                    self.optional(default);
+                }
+            }
+        }
+    }
+
+    fn arguments(&mut self, arguments: Arguments) {
+        let Arguments { args, keywords, .. } = arguments;
+        self.exprs(args);
+        self.exprs(keywords.into_iter().map(|keyword| keyword.value));
+    }
+
+    fn comprehensions(&mut self, generators: impl IntoIterator<Item = Comprehension>) {
+        for Comprehension {
+            target, iter, ifs, ..
+        } in generators
+        {
+            self.exprs([target, iter]);
+            self.exprs(ifs);
+        }
+    }
+
+    fn stmt(&mut self, stmt: Stmt) {
+        match stmt {
+            Stmt::FunctionDef(StmtFunctionDef {
+                decorator_list,
+                type_params,
+                parameters,
+                returns,
+                body,
+                ..
+            }) => {
+                self.exprs(
+                    decorator_list
+                        .into_iter()
+                        .map(|decorator| decorator.expression),
+                );
+                self.type_params(type_params);
+                self.parameters(*parameters);
+                self.optional(returns);
+                self.stmts(body);
+            }
+            Stmt::ClassDef(StmtClassDef {
+                decorator_list,
+                type_params,
+                arguments,
+                body,
+                ..
+            }) => {
+                self.exprs(
+                    decorator_list
+                        .into_iter()
+                        .map(|decorator| decorator.expression),
+                );
+                self.type_params(type_params);
+                if let Some(arguments) = arguments {
+                    self.arguments(*arguments);
+                }
+                self.stmts(body);
+            }
+            Stmt::Return(StmtReturn { value, .. }) => self.optional(value),
+            Stmt::Delete(StmtDelete { targets, .. }) => self.exprs(targets),
+            Stmt::TypeAlias(StmtTypeAlias {
+                name,
+                type_params,
+                value,
+                ..
+            }) => {
+                self.boxed(name);
+                self.type_params(type_params);
+                self.boxed(value);
+            }
+            Stmt::Assign(StmtAssign { targets, value, .. }) => {
+                self.exprs(targets);
+                self.boxed(value);
+            }
+            Stmt::AugAssign(StmtAugAssign { target, value, .. }) => {
+                self.boxed(target);
+                self.boxed(value);
+            }
+            Stmt::AnnAssign(StmtAnnAssign {
+                target,
+                annotation,
+                value,
+                ..
+            }) => {
+                self.boxed(target);
+                self.boxed(annotation);
+                self.optional(value);
+            }
+            Stmt::For(StmtFor {
+                target,
+                iter,
+                body,
+                orelse,
+                ..
+            }) => {
+                self.boxed(target);
+                self.boxed(iter);
+                self.stmts(body);
+                self.stmts(orelse);
+            }
+            Stmt::While(StmtWhile {
+                test, body, orelse, ..
+            }) => {
+                self.boxed(test);
+                self.stmts(body);
+                self.stmts(orelse);
+            }
+            Stmt::If(StmtIf {
+                test,
+                body,
+                elif_else_clauses,
+                ..
+            }) => {
+                self.boxed(test);
+                self.stmts(body);
+                for ElifElseClause { test, body, .. } in elif_else_clauses {
+                    self.exprs(test);
+                    self.stmts(body);
+                }
+            }
+            Stmt::With(StmtWith { items, body, .. }) => {
+                for WithItem {
+                    context_expr,
+                    optional_vars,
+                    ..
+                } in items
+                {
+                    self.exprs([context_expr]);
+                    self.optional(optional_vars);
+                }
+                self.stmts(body);
+            }
+            Stmt::Match(StmtMatch { subject, cases, .. }) => {
+                self.boxed(subject);
+                for MatchCase {
+                    pattern,
+                    guard,
+                    body,
+                    ..
+                } in cases
+                {
+                    self.patterns([pattern]);
+                    self.optional(guard);
+                    self.stmts(body);
+                }
+            }
+            Stmt::Raise(StmtRaise { exc, cause, .. }) => {
+                self.optional(exc);
+                self.optional(cause);
+            }
+            Stmt::Try(StmtTry {
+                body,
+                handlers,
+                orelse,
+                finalbody,
+                ..
+            }) => {
+                self.stmts(body);
+                for ExceptHandler::ExceptHandler(ExceptHandlerExceptHandler {
+                    type_, body, ..
+                }) in handlers
+                {
+                    self.optional(type_);
+                    self.stmts(body);
+                }
+                self.stmts(orelse);
+                self.stmts(finalbody);
+            }
+            Stmt::Assert(StmtAssert { test, msg, .. }) => {
+                self.boxed(test);
+                self.optional(msg);
+            }
+            Stmt::Expr(StmtExpr { value, .. }) => self.boxed(value),
+            Stmt::Import(_)
+            | Stmt::ImportFrom(_)
+            | Stmt::Global(_)
+            | Stmt::Nonlocal(_)
+            | Stmt::Pass(_)
+            | Stmt::Break(_)
+            | Stmt::Continue(_)
+            | Stmt::IpyEscapeCommand(_) => {}
+        }
+    }
+
+    fn expr(&mut self, expr: Expr) {
+        match expr {
+            Expr::BoolOp(ExprBoolOp { values, .. }) => self.exprs(values),
+            Expr::Named(ExprNamed { target, value, .. }) => {
+                self.boxed(target);
+                self.boxed(value);
+            }
+            Expr::BinOp(ExprBinOp { left, right, .. }) => {
+                self.boxed(left);
+                self.boxed(right);
+            }
+            Expr::UnaryOp(ExprUnaryOp { operand, .. }) => self.boxed(operand),
+            Expr::Lambda(ExprLambda {
+                parameters, body, ..
+            }) => {
+                if let Some(parameters) = parameters {
+                    self.parameters(*parameters);
+                }
+                self.boxed(body);
+            }
+            Expr::If(ExprIf {
+                test, body, orelse, ..
+            }) => {
+                self.boxed(test);
+                self.boxed(body);
+                self.boxed(orelse);
+            }
+            Expr::Dict(ExprDict { items, .. }) => {
+                for DictItem { key, value } in items {
+                    self.exprs(key);
+                    self.exprs([value]);
+                }
+            }
+            Expr::Set(ExprSet { elts, .. })
+            | Expr::List(ExprList { elts, .. })
+            | Expr::Tuple(ExprTuple { elts, .. }) => self.exprs(elts),
+            Expr::ListComp(ExprListComp {
+                elt, generators, ..
+            })
+            | Expr::SetComp(ExprSetComp {
+                elt, generators, ..
+            })
+            | Expr::Generator(ExprGenerator {
+                elt, generators, ..
+            }) => {
+                self.boxed(elt);
+                self.comprehensions(generators);
+            }
+            Expr::DictComp(ExprDictComp {
+                key,
+                value,
+                generators,
+                ..
+            }) => {
+                self.optional(key);
+                self.boxed(value);
+                self.comprehensions(generators.into_vec());
+            }
+            Expr::Await(ExprAwait { value, .. })
+            | Expr::YieldFrom(ExprYieldFrom { value, .. })
+            | Expr::Starred(ExprStarred { value, .. }) => self.boxed(value),
+            Expr::Yield(ExprYield { value, .. }) => self.optional(value),
+            Expr::Compare(ExprCompare { operands, .. }) => self.exprs(operands.into_vec()),
+            Expr::Call(ExprCall {
+                func, arguments, ..
+            }) => {
+                self.boxed(func);
+                self.arguments(arguments);
+            }
+            Expr::FString(ExprFString { mut value, .. }) => {
+                for part in value.iter_mut() {
+                    if let FStringPartMut::FString(fstring) = part {
+                        self.0
+                            .push(Part::Elements(std::mem::take(&mut fstring.elements)));
+                    }
+                }
+            }
+            Expr::TString(ExprTString { mut value, .. }) => {
+                for tstring in value.iter_mut() {
+                    self.0
+                        .push(Part::Elements(std::mem::take(&mut tstring.elements)));
+                }
+            }
+            Expr::Attribute(ExprAttribute { value, .. }) => self.boxed(value),
+            Expr::Subscript(ExprSubscript { value, slice, .. }) => {
+                self.boxed(value);
+                self.boxed(slice);
+            }
+            Expr::Slice(ExprSlice {
+                lower, upper, step, ..
+            }) => {
+                self.optional(lower);
+                self.optional(upper);
+                self.optional(step);
+            }
+            Expr::StringLiteral(_)
+            | Expr::BytesLiteral(_)
+            | Expr::NumberLiteral(_)
+            | Expr::BooleanLiteral(_)
+            | Expr::NoneLiteral(_)
+            | Expr::EllipsisLiteral(_)
+            | Expr::Name(_)
+            | Expr::IpyEscapeCommand(_) => {}
+        }
+    }
+
+    fn pattern(&mut self, pattern: Pattern) {
+        match pattern {
+            Pattern::MatchValue(PatternMatchValue { value, .. }) => self.boxed(value),
+            Pattern::MatchSequence(PatternMatchSequence { patterns, .. })
+            | Pattern::MatchOr(PatternMatchOr { patterns, .. }) => self.patterns(patterns),
+            Pattern::MatchMapping(PatternMatchMapping { keys, patterns, .. }) => {
+                self.exprs(keys);
+                self.patterns(patterns);
+            }
+            Pattern::MatchClass(PatternMatchClass { cls, arguments, .. }) => {
+                self.boxed(cls);
+                let PatternArguments {
+                    patterns, keywords, ..
+                } = arguments;
+                self.patterns(patterns);
+                self.patterns(keywords.into_iter().map(|keyword| keyword.pattern));
+            }
+            Pattern::MatchAs(PatternMatchAs { pattern, .. }) => {
+                if let Some(pattern) = pattern {
+                    self.patterns([*pattern]);
+                }
+            }
+            Pattern::MatchSingleton(_) | Pattern::MatchStar(_) => {}
+        }
+    }
+
+    /// An f-string's or a t-string's parts: each interpolation's
+    /// expression, and its format spec's parts, are taken out first.
+    fn elements(&mut self, mut elements: InterpolatedStringElements) {
+        for element in elements.iter_mut() {
+            if let InterpolatedStringElement::Interpolation(InterpolatedElement {
+                expression,
+                format_spec,
+                ..
+            }) = element
+            {
+                let taken = std::mem::replace(
+                    &mut **expression,
+                    Expr::NoneLiteral(ExprNoneLiteral::default()),
+                );
+                self.0.push(Part::Expr(taken));
+                if let Some(spec) = format_spec.take() {
+                    self.0.push(Part::Elements(spec.elements));
+                }
+            }
+        }
+    }
 }
