@@ -179,6 +179,11 @@ if argv[:2] == ["image", "inspect"] or argv[:1] in (["network"], ["rm"]):
     if argv[:2] == ["network", "create"]:
         print("0123456789ab")
     sys.exit(0)
+# The listings an attempt makes before it creates anything (D6 of the
+# architect's review of #395): nothing carries its label, so it removes
+# nothing.
+if argv[:1] == ["ps"]:
+    sys.exit(0)
 if argv[:1] == ["wait"]:
     # The container's process ran in this stand-in's place and has ended;
     # with a `wait-fails` file, docker cannot wait on it.

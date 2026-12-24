@@ -93,6 +93,11 @@ if argv[:2] == ["image", "inspect"]:
         # The image's built id (F10 of the architect's review of #395).
         print(@IMAGE_ID@)
     sys.exit(0)
+# The listings an attempt makes before it creates anything (D6 of the
+# architect's review of #395): nothing carries its label, so it removes
+# nothing.
+if argv[:1] == ["ps"] or argv[:2] == ["network", "ls"]:
+    sys.exit(0)
 if argv[:1] != ["run"]:
     sys.exit(125)
 mounts = {}

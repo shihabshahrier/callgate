@@ -163,6 +163,11 @@ if argv[:2] == ["image", "inspect"]:
 if argv[:2] == ["network", "inspect"]:
     print(json.dumps([{"IPAM": {"Config": [{"Subnet": "172.17.0.0/16"}]}}]))
     sys.exit(0)
+# The listings an attempt makes before it creates anything (D6 of the
+# architect's review of #395): nothing carries its label, so it removes
+# nothing.
+if argv[:1] == ["ps"] or (argv[:2] == ["network", "ls"] and "--filter" in argv):
+    sys.exit(0)
 if argv[:2] == ["network", "ls"]:
     print("bridge-id")
     sys.exit(0)

@@ -63,6 +63,11 @@ with open(@LOG@, "a", encoding="utf-8") as log:
     log.write(json.dumps({"argv": argv}) + "\\n")
 if argv[:2] == ["image", "inspect"]:
     sys.exit(1 if @MISSING@ else 0)
+# The listings an attempt makes before it creates anything (D6 of the
+# architect's review of #395): nothing carries its label, so it removes
+# nothing.
+if argv[:1] == ["ps"] or argv[:2] == ["network", "ls"]:
+    sys.exit(0)
 if argv[:1] != ["run"]:
     sys.exit(125)
 valued = {"--network", "--cap-drop", "--security-opt", "--pids-limit", "--memory",
