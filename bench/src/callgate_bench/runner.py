@@ -2376,13 +2376,19 @@ def _inside_one(
     interval: tuple[int, int], windows: list[tuple[int, int]], cut: tuple[int, int] | None
 ) -> bool:
     """Whether call ``interval`` lies in one of ``windows``, each end to the
-    rounding (`ROUNDING_MS`): it starts no earlier than the window, and ends
-    no later, unless the window is ``cut``, the one the runner gave up on,
-    which a call that starts in it may outlast."""
+    rounding (`ROUNDING_MS`): it starts no earlier than the window, and
+    starts and ends no later, unless the window is ``cut``, the one the
+    runner gave up on, which callgate may have gone on with: a call that
+    starts in it or after it, before callgate stopped, may outlast it."""
     start, end = interval
     return any(
-        low - ROUNDING_MS <= start <= high + ROUNDING_MS
-        and (end <= high + ROUNDING_MS or (low, high) == cut)
+        low - ROUNDING_MS <= start
+        and (
+            # The call the runner gave up on: callgate may still have sent
+            # it, or waited on its answer, after the cut.
+            (low, high) == cut
+            or (start <= high + ROUNDING_MS and end <= high + ROUNDING_MS)
+        )
         for low, high in windows
     )
 
