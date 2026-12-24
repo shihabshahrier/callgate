@@ -198,11 +198,18 @@ def _attempt(task: str, condition: str, passed: bool) -> dict[str, Any]:
     return record
 
 
+def _stopped(record: dict[str, Any]) -> dict[str, Any]:
+    """``record`` as the attempt the cap stopped the round in: its sentence,
+    and the code the report reads, `stopped_round`."""
+    record["harness_error"] = "stopped at the budget: the next request could cost up to $1"
+    record["stopped_round"] = True
+    return record
+
+
 def test_ben_001_the_report_counts_complete_and_cut_tasks(run_cli, tmp_path: Path) -> None:
     # Of four tasks: t1 complete; t2 cut part-way (C1 stopped by the cap,
     # C2 not run); t3 and t4 cut before they started.
-    stopped = _attempt("t2", "C1", False)
-    stopped["harness_error"] = "stopped at the budget: the next request could cost up to $1"
+    stopped = _stopped(_attempt("t2", "C1", False))
     records = [
         _attempt("t1", "C1", True),
         _attempt("t1", "C2", True),
@@ -228,6 +235,31 @@ def test_ben_001_the_report_counts_complete_and_cut_tasks(run_cli, tmp_path: Pat
         "cut_part_way": 1,
         "not_run": 1,
     }, tasks
+
+
+def test_ben_001_a_stop_in_a_tasks_last_attempt_cuts_it_part_way(run_cli, tmp_path: Path) -> None:
+    # The cap stopped t1's last attempt: nothing of t1 is left to mark not
+    # run, and t1 is still cut part-way, by the stopped attempt's code.
+    records = [_attempt("t1", "C1", True), _stopped(_attempt("t1", "C2", False))]
+    directory = _directory(tmp_path / "r", ["t1", "t2"], records)
+    data = run_cli("report", "--json", directory)
+    assert data.code == 0, data.err
+    (tasks,) = json.loads(data.out)["tasks"]
+    assert (tasks["complete"], tasks["cut_before"], tasks["cut_part_way"], tasks["not_run"]) == (
+        0,
+        1,
+        1,
+        0,
+    ), tasks
+
+
+def test_ben_001_stopped_round_takes_only_true() -> None:
+    record = _reference()
+    record["stopped_round"] = False
+    with pytest.raises(ResultValidationError):
+        validate_record(record)
+    record["stopped_round"] = True
+    validate_record(record)
 
 
 def test_ben_001_only_complete_tasks_enter_the_comparison(run_cli, tmp_path: Path) -> None:
@@ -312,7 +344,9 @@ def test_ben_001_a_stop_part_way_leaves_a_record_for_every_condition_of_its_task
     ran, stopped, not_run = records
     assert ran["harness_error"] is None and ran["efficiency"]["cost_usd"] > 0, ran
     assert stopped["harness_error"].startswith("stopped at"), stopped
+    assert stopped["stopped_round"] is True, stopped
     assert stopped.get("not_run") is None, stopped
+    assert ran.get("stopped_round") is None and not_run.get("stopped_round") is None, records
     assert not_run["not_run"] == NOT_RUN, not_run
     assert not_run["transcript"] is None, not_run
     assert not_run["efficiency"]["cost_usd"] == 0, not_run
