@@ -2433,10 +2433,16 @@ async fn jrn_001_calls_are_answered_while_the_task_is_held_right_after_its_passi
 /// not by a writer's Case 2. The calls after the reader ends commit while
 /// `-wal` is still past B on disk; none of them checkpoints, no bound
 /// checkpoint is counted and none is logged, and the WAL restarts.
+///
+/// The writers leave the WAL to the task for `TASK_LATE` after the last
+/// reader event. `task_late` is named and never released, so that time
+/// does not run out on a loaded box before the task's next checkpoint, on
+/// its own 1 s timer, has copied the WAL and stamped the reader gone
+/// (#461). The test is about who restarts the WAL, not about the 2 s.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn jrn_001_a_reader_that_lets_go_past_b_leaves_the_checkpoint_to_the_live_task() {
     let setup = Setup::new();
-    let serve = setup.serve("serve", &[]).await;
+    let serve = setup.serve("serve", &["task_late"]).await;
     note(&serve.client).await;
     let (pool, snapshot) = snapshot(&setup.journal()).await;
     let mut scripts = 0;
@@ -2998,6 +3004,16 @@ async fn jrn_001_an_idle_serve_past_r_with_a_reader_holding_writes_nothing_until
 /// the WAL's size and the bound, and three more steps warn no more. No
 /// Case 1 or Case 2 warning comes, no Case 2 job starts (`bound_job` is
 /// named, so one would hold there), and the WAL never restarts.
+///
+/// A fresh reader event is the premise, and `task_late`, named and never
+/// released, keeps every reader event younger than `TASK_LATE` at the
+/// writers' reads (#461). Without it each step's write had to commit
+/// within 2 s of the checkpoint that stamped the event, a call's path
+/// through `serve` that a loaded box can stretch past 2 s; a writer then
+/// started a Case 2 job, as JRN-001 says it should. The warning's
+/// `reader_event_age_ms` is the event's real age, so the test bounds it by
+/// the time since its step began: the event is the one that step's
+/// checkpoint stamped.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn jrn_001_past_b_for_ten_seconds_serve_warns_once_though_no_case_warned() {
@@ -3006,7 +3022,13 @@ async fn jrn_001_past_b_for_ten_seconds_serve_warns_once_though_no_case_warned()
     let serve = setup
         .serve(
             "serve",
-            &["quiet", "checkpointed", "past_b_warn", "bound_job"],
+            &[
+                "quiet",
+                "checkpointed",
+                "past_b_warn",
+                "bound_job",
+                "task_late",
+            ],
         )
         .await;
     note(&serve.client).await;
@@ -3031,6 +3053,8 @@ async fn jrn_001_past_b_for_ten_seconds_serve_warns_once_though_no_case_warned()
     }
 
     setup.release("past_b_warn");
+    // Every reader event before this step is older than this.
+    let step_began = Instant::now();
     reader = hand_over(&setup, &serve, reader, StepWrite::Note).await;
     let deadline = Instant::now() + WITHIN;
     while warnings_that(&serve, PAST_B).is_empty() {
@@ -3052,9 +3076,11 @@ async fn jrn_001_past_b_for_ten_seconds_serve_warns_once_though_no_case_warned()
         "the WAL's size, past B: {warned:?}"
     );
     assert_eq!(number("bound"), Some(WAL_BOUND), "{warned:?}");
+    let step_ms = u64::try_from(step_began.elapsed().as_millis()).expect("ms");
     assert!(
-        number("reader_event_age_ms").is_some_and(|age| age < 2_000),
-        "the last reader event, younger than TASK_LATE: {warned:?}"
+        number("reader_event_age_ms").is_some_and(|age| age <= step_ms),
+        "the last reader event, the one the warning step's checkpoint stamped (at most \
+         {step_ms} ms old): {warned:?}"
     );
     assert_eq!(
         field(&warned[0], "last_elsewhere").and_then(Value::as_bool),
