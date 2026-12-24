@@ -1248,6 +1248,22 @@ mod tests {
             let broken = format!("x = (a{})\n", format!("{gap}.b").repeat(MAX_CHAIN + 1));
             assert_eq!(extract(&broken, &tools), Err(PlanError::TooLong), "{gap:?}");
         }
+        // Chains whose names are keywords, which the parser makes names of
+        // (D-1 of the delta read of #251 at `23a1ae57`): every `.`, call and
+        // subscript counts, so each is extracted at the bound and refused
+        // one over it. `.in` is no valid Python, but the parser builds the
+        // attribute before it reports the error: at the bound it is a
+        // syntax error, one over it is refused before anything is parsed.
+        for (unit, each) in [(".type", 1), (".type()", 2), (".match[0]", 2), (".in", 1)] {
+            let chain = unit.repeat(MAX_CHAIN / each);
+            let over = format!("x = a{chain}.b\n");
+            assert_eq!(extract(&over, &tools), Err(PlanError::TooLong), "{unit}");
+            match extract(&format!("x = a{chain}\n"), &tools) {
+                Ok(_) => assert_ne!(unit, ".in"),
+                Err(PlanError::Syntax { .. }) => assert_eq!(unit, ".in"),
+                Err(error) => panic!("{unit} at the bound: {error}"),
+            }
+        }
         // Just under the bound: walked and dropped on the extractor's stack.
         for code in [
             format!("x = {}1\n", "-".repeat(MAX_CHAIN)),
