@@ -284,18 +284,34 @@ def test_ben_001_only_complete_tasks_enter_the_comparison(run_cli, tmp_path: Pat
 
 
 @pytest.fixture(scope="module")
-def costs(tmp_path_factory: pytest.TempPathFactory) -> dict[str, float]:
+def costs(tmp_path_factory: pytest.TempPathFactory) -> dict[str, dict[str, float]]:
     """What one attempt of the first task costs in each condition, at one
-    request an attempt: the figures the budgets below are set from."""
+    request an attempt, and that request's worst case as the runner checks
+    it before sending (its bytes and framing at the dearest input price,
+    `max_tokens` at the output price): the figures the budgets below are
+    set from."""
+    from callgate_bench import runner
+
     run = real_run(
         tmp_path_factory.mktemp("calibrate"),
         _answering,
-        conditions=("C1", "C2", "C3"),
+        conditions=("C2", "C3"),
         task_ids=_task_ids(1),
         run=RUN,
     )
     assert run.done.code == 0, run.done.err
-    return {r["condition"]: r["efficiency"]["cost_usd"] for r in run.records()}
+    records = run.records()
+    assert len(run.fake.requests) == len(records), "an attempt made more than one request"
+    config = load_config(run.round_path)
+    price = config.prices[config.models[0]]
+    out = {}
+    for record, request in zip(records, run.fake.requests, strict=True):
+        worst = (
+            (len(request.raw) + runner.FRAMING_TOKENS) * price.worst_input_usd_per_mtok
+            + RUN["max_tokens"] * price.output_usd_per_mtok
+        ) / 1_000_000
+        out[record["condition"]] = {"cost": record["efficiency"]["cost_usd"], "worst": worst}
+    return out
 
 
 def test_ben_001_order_task_runs_each_task_through_its_conditions_first(tmp_path: Path) -> None:
@@ -303,17 +319,17 @@ def test_ben_001_order_task_runs_each_task_through_its_conditions_first(tmp_path
     run = real_run(
         tmp_path,
         _answering,
-        conditions=("C1", "C2"),
+        conditions=("C2", "C3"),
         task_ids=[first, second],
         run=RUN,
         order="task",
     )
     assert run.done.code == 0, run.done.err
     assert _units(run.records()) == [
-        (first, "C1"),
         (first, "C2"),
-        (second, "C1"),
+        (first, "C3"),
         (second, "C2"),
+        (second, "C3"),
     ]
     manifest = json.loads((run.out / "manifest.json").read_text())
     assert manifest["order"] == "task", manifest
@@ -324,60 +340,80 @@ def test_ben_001_order_task_runs_each_task_through_its_conditions_first(tmp_path
 
 
 def test_ben_001_a_stop_part_way_leaves_a_record_for_every_condition_of_its_task(
-    tmp_path: Path, costs: dict[str, float]
+    tmp_path: Path, costs: dict[str, dict[str, float]]
 ) -> None:
     # Estimated at 1 token an attempt, the round fits; its real use does
-    # not: C1 runs, C2's request could pass the cap, and C3 is not run.
-    first, second = _task_ids(2)
+    # not. Repetition 0 runs whole; in repetition 1, C2's request could
+    # pass the cap, and C3 is not run. The stop cuts a repetition, never a
+    # condition of one. The cap lets C3's request in repetition 0 go
+    # (C2's cost and C3's worst case fit) and not C2's in repetition 1
+    # (both costs and C2's worst case do not).
+    c2, c3 = costs["C2"], costs["C3"]
+    cap = c2["cost"] + c3["worst"] + c3["cost"] / 2
+    assert c2["worst"] <= cap < c2["cost"] + c3["cost"] + c2["worst"], costs
+    (first,) = _task_ids(1)
     run = real_run(
         tmp_path,
         _answering,
-        conditions=("C1", "C2", "C3"),
-        task_ids=[first, second],
+        conditions=("C2", "C3"),
+        task_ids=[first],
+        repetitions=2,
         run=RUN,
         order="task",
-        budget_usd=costs["C1"] + costs["C2"] / 2,
+        budget_usd=round(cap, 6),
     )
     assert run.done.code == BUDGET_STOP, f"exit {run.done.code}\n{run.done.err}"
     records = run.records()
-    assert _units(records) == [(first, "C1"), (first, "C2"), (first, "C3")], records
-    ran, stopped, not_run = records
-    assert ran["harness_error"] is None and ran["efficiency"]["cost_usd"] > 0, ran
+    assert [(r["repetition"], r["condition"]) for r in records] == [
+        (0, "C2"),
+        (0, "C3"),
+        (1, "C2"),
+        (1, "C3"),
+    ], records
+    ran, also_ran, stopped, not_run = records
+    for record in (ran, also_ran):
+        assert record["harness_error"] is None and record["efficiency"]["cost_usd"] > 0, record
     assert stopped["harness_error"].startswith("stopped at"), stopped
     assert stopped["stopped_round"] is True, stopped
     assert stopped.get("not_run") is None, stopped
-    assert ran.get("stopped_round") is None and not_run.get("stopped_round") is None, records
+    assert all(r.get("stopped_round") is None for r in (ran, also_ran, not_run)), records
     assert not_run["not_run"] == NOT_RUN, not_run
     assert not_run["transcript"] is None, not_run
     assert not_run["efficiency"]["cost_usd"] == 0, not_run
     assert not_run["efficiency"]["round_trips"] == 0, not_run
-    # The fake got C1's request and nothing after it.
-    assert len(run.fake.requests) == 1, len(run.fake.requests)
+    # The fake got repetition 0's two requests and nothing after them.
+    assert len(run.fake.requests) == 2, len(run.fake.requests)
 
 
 def test_ben_001_a_task_that_does_not_fit_what_is_left_is_not_started(
-    tmp_path: Path, costs: dict[str, float]
+    tmp_path: Path, costs: dict[str, dict[str, float]]
 ) -> None:
-    # Each attempt is estimated at a third of the first task's real cost,
-    # so the round (4 attempts) fits a cap of 1.5 times that cost, and so
-    # does the first task (2 attempts); after it, half its cost is left,
-    # less than the second task's estimate (two thirds of it).
+    # The cap lets the first task's two requests go (C2's cost and C3's
+    # worst case fit, with a tenth of the task's cost to spare). Each
+    # attempt is estimated so that the round's four fit the cap, and the
+    # second task's two do not fit what the first leaves.
     first, second = _task_ids(2)
-    spent = costs["C1"] + costs["C2"]
-    per_attempt = spent / 3
-    tokens = round(per_attempt * 1_000_000 / PRICES[ANTHROPIC]["input_usd_per_mtok"])
+    c2, c3 = costs["C2"], costs["C3"]
+    spent = c2["cost"] + c3["cost"]
+    cap = c2["cost"] + max(c3["worst"], c2["worst"] - c2["cost"]) + spent / 10
+    low, high = (cap - spent) / 2, cap / 4
+    assert low < high, costs
+    per_attempt = (low + high) / 2
+    # Each attempt's estimate also holds 1 output token.
+    output = PRICES[ANTHROPIC]["output_usd_per_mtok"] / 1_000_000
+    tokens = round((per_attempt - output) * 1_000_000 / PRICES[ANTHROPIC]["input_usd_per_mtok"])
     run = real_run(
         tmp_path,
         _answering,
-        conditions=("C1", "C2"),
+        conditions=("C2", "C3"),
         task_ids=[first, second],
         run=RUN,
         order="task",
-        budget_usd=round(spent * 1.5, 6),
+        budget_usd=round(cap, 6),
         estimate_input_tokens=tokens,
     )
     assert run.done.code == BUDGET_STOP, f"exit {run.done.code}\n{run.done.err}"
-    assert _units(run.records()) == [(first, "C1"), (first, "C2")], run.records()
+    assert _units(run.records()) == [(first, "C2"), (first, "C3")], run.records()
     assert all(r["harness_error"] is None for r in run.records()), run.records()
     assert second in run.done.err and "before" in run.done.err, run.done.err
     assert len(run.fake.requests) == 2, len(run.fake.requests)
