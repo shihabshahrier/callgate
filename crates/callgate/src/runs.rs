@@ -448,6 +448,10 @@ pub struct ResultView {
     pub hash_key: (&'static str, Value),
     /// How long it took.
     pub duration_ms: Option<u64>,
+    /// When the journal recorded it, RFC 3339 in UTC to the millisecond: the
+    /// call's end, so with `duration_ms` it gives the call's time on the
+    /// wall (#445).
+    pub at: Option<String>,
     /// The model-facing code of a call that did not succeed.
     pub error_code: Option<String>,
     /// How many times a resume served it from the recorded results
@@ -568,6 +572,7 @@ impl CallView {
                 result.insert("size".into(), json!(r.size));
                 result.insert(r.hash_key.0.into(), r.hash_key.1.clone());
                 result.insert("duration_ms".into(), json!(r.duration_ms));
+                result.insert("at".into(), json!(r.at));
                 result.insert("error_code".into(), json!(r.error_code));
                 result.insert("replayed".into(), json!(r.replayed));
                 if let Some(truncated) = &r.truncated {
@@ -841,6 +846,7 @@ fn call_view(seq: u64, data: &Value) -> CallView {
             size: None,
             hash_key: ("result_hash", Value::Null),
             duration_ms: None,
+            at: data["at_ms"].as_u64().and_then(rfc3339),
             error_code: text(&data["code"]),
             replayed: 0,
             truncated: None,
@@ -860,6 +866,7 @@ fn result_view(data: &Value) -> ResultView {
         size: data["size"].as_u64(),
         hash_key,
         duration_ms: data["duration_ms"].as_u64(),
+        at: data["at_ms"].as_u64().and_then(rfc3339),
         error_code: text(&data["error_code"]),
         replayed: 0,
         truncated: data.get("truncated").filter(|t| t.is_object()).cloned(),
@@ -1082,6 +1089,69 @@ mod tests {
         assert_eq!(calls[1]["result"]["size"], Value::Null);
     }
 
+    /// JRN-002 (#473): `runs show --json` gives each call's result the time
+    /// the journal recorded it, its entry's `at_ms` as `at` in RFC 3339 with
+    /// milliseconds, the form approvals and grants have theirs in. It is the
+    /// result's own time: a later replay of it does not move it. A call
+    /// with no result has no time. The bench takes a call's interval as
+    /// `[at - duration_ms, at]`.
+    #[test]
+    fn jrn_002_runs_show_json_gives_each_result_its_time_as_at() {
+        let call = |index, seq| {
+            entry(
+                index,
+                EntryKind::Call,
+                json!({"sequence": seq, "tool": "a.b", "caller": "code",
+                "arguments": {}, "args_hash": "ah", "at_ms": 1_798_113_600_000_u64}),
+            )
+        };
+        let entries = [
+            entry(
+                0,
+                EntryKind::RunStarted,
+                json!({"mode": "code", "at_ms": 1_798_113_600_000_u64}),
+            ),
+            call(1, 1),
+            call(2, 2),
+            entry(
+                3,
+                EntryKind::Result,
+                json!({"sequence": 1, "status": "ok", "size": 2, "result_hash": "rh",
+                "duration_ms": 300, "at_ms": 1_798_113_600_305_u64}),
+            ),
+            entry(
+                4,
+                EntryKind::Result,
+                json!({"sequence": 2, "status": "ok", "size": 2, "result_hash": "rh",
+                "duration_ms": 300, "at_ms": 1_798_113_600_310_u64}),
+            ),
+            entry(
+                5,
+                EntryKind::Replayed,
+                json!({"sequence": 1, "idempotency_key": "k", "result_hash": "rh",
+                "at_ms": 1_798_113_660_000_u64}),
+            ),
+            call(6, 3),
+            entry(
+                7,
+                EntryKind::Result,
+                json!({"sequence": 3, "status": "unknown", "error_code": "unknown_outcome",
+                "at_ms": 1_798_113_661_007_u64}),
+            ),
+            call(8, 4),
+        ];
+        let json = detail(summary(Status::Error), &entries, 0).json();
+        let calls = json["calls"].as_array().expect("calls");
+        assert_eq!(calls.len(), 4, "{json:#}");
+        assert_eq!(calls[0]["result"]["at"], "2026-12-24T12:00:00.305Z");
+        assert_eq!(calls[0]["result"]["duration_ms"], 300);
+        assert_eq!(calls[0]["result"]["replayed"], 1);
+        assert_eq!(calls[1]["result"]["at"], "2026-12-24T12:00:00.310Z");
+        assert_eq!(calls[2]["result"]["at"], "2026-12-24T12:01:01.007Z");
+        assert_eq!(calls[2]["result"]["duration_ms"], Value::Null);
+        assert_eq!(calls[3]["result"], Value::Null);
+    }
+
     #[test]
     fn jrn_002_a_run_in_full_pairs_calls_decisions_and_results() {
         let entries = [
@@ -1153,6 +1223,10 @@ mod tests {
         assert_eq!(calls[2]["decision"], Value::Null, "refused before the gate");
         assert_eq!(calls[2]["result"]["status"], "rejected");
         assert_eq!(calls[2]["result"]["error_code"], "unknown_tool");
+        assert_eq!(
+            calls[2]["result"]["at"], "1970-01-01T00:00:01.006Z",
+            "a call refused before the gate has its time too (#445)"
+        );
         assert_eq!(json["output"], "printed\n");
         assert_eq!(json["run"]["output_size"], 77);
         assert_eq!(json["run"]["started_at"], "1970-01-01T00:00:01.000Z");

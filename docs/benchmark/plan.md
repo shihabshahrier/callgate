@@ -74,6 +74,23 @@ Every run records all of these, so no number is reported without the others.
 
 Approvals per task is new. It measures approval fatigue directly, which is the main reason people turn policy off.
 
+#### Efficiency
+
+Every attempt's record says where its time went (#445), from the runner's monotonic clock, in whole milliseconds:
+
+- `latency_ms`: the attempt's wall time, from its start to its record.
+- `model_ms`: the sum over the attempt's model requests of each request's time, from its send to its answer's last byte. A retried request counts each try; the backoff wait between tries does not count. Each request in the raw transcript has its own `ms`, its input, output and cached tokens, and `ttfb_ms` (its time to first byte, null when the answer was not streamed).
+- `tool_ms`: the sum of the time the runner waited on tool calls: the servers directly in C1, callgate's `call_tool`, `execute_code` and `search_tools` in C2 and C3. Each tool call in the raw transcript has its own `ms`.
+- `harness_ms`: the rest, `latency_ms` less `model_ms` and `tool_ms`, so the three add up to `latency_ms`. It holds the harness's own work, backoff waits, server and callgate starts, and, until the follow-up of #445 adds `judge_ms` beside `judge_cost_usd`, a judged suite's judge requests.
+- `callgate_ms` (C2 and C3; null in every other condition): what callgate itself took of `tool_ms`, which is `tool_ms` less the wall time callgate's journal accounts for. Each call that was let out (its last decision `allow`) has an interval, `[at - duration_ms, at]` from its result in `callgate runs show --json`; the downstream time is the length of the union of those intervals, so calls a script gathered and ran together count once. A call never sent adds nothing: refused before the gate, denied by the gate, or asked and denied, expired or unanswerable. A result later replayed counts its original send once: a replay is a count on it, not a send of its own. A call let out with no result, an unknown outcome or no usable time, or an ask still open when the attempt ended, makes the figure null, never a guess. Both figures are given only when every run of the attempt has ended (its `run.state` a recorded end: `done`, `failed`, `denied` or `rejected`); a run still waiting for a plan's or a call's approval, suspended or running makes them null. It holds the gate, the sandbox's script time and the transport between the runner and callgate. Nothing is added to policy evaluation: the gate stays without a clock. Each interval's ends are whole milliseconds from two clocks, so a remainder below 0 by up to 2 ms an interval is 0; below that the sources disagree: the figure is null, `timing_error` names the attempt's `tool_ms` and the journal's figure, and the attempt keeps its grade. `bench report` and `bench run` say how many attempts have no callgate time.
+- `approval_wait_ms` (C3; null elsewhere): the part of the approvals' intervals, `[at - latency_ms, at]`, that no call's interval covers, so a batch of asks waited on together counts once; not counted as callgate's. An approval with no usable time makes both figures null.
+- `timing_error`: why `callgate_ms` and `approval_wait_ms` are null when the journal and the runner disagree; null otherwise.
+- `cached_input_tokens`: the provider's cache reads, summed. It is the same number as `cache_read_input_tokens`, which records have carried since #450; both are kept.
+
+The manifest says what the times were measured under: the run's `concurrency` (one attempt at a time), the machine's `cpu_count` and `callgate_profile` (`release` or `debug`). Each record holds the 1-minute load at its start and end (`load_1m_start`, `load_1m_end`).
+
+`bench report` gives one efficiency table per suite, condition and model: success rate with its interval; the median and p90 (nearest rank) of `latency_ms`, `model_ms`, `tool_ms` and `callgate_ms`; the mean input, output and cached tokens and round trips per attempt; cost per attempt and **cost per success** (the cell's cost over its successes); and against C1 for the same model and tasks, the ratio of the means of time, tokens (input plus output) and cost: the price of the gate, or its saving. It pools several results directories only when their `concurrency` and `callgate_profile` are the same, and says for each cell how many of its attempts ran at a load above the CPU count.
+
 ### Harness design
 
 - A Python package under `bench/` (benchmarks and their graders are Python; reusing them unchanged is worth more than language purity). It drives the model, talks to callgate over MCP, and writes results.

@@ -364,6 +364,11 @@ class Usage:
     # What the host said its answers cost, where it says (OpenRouter), and
     # which never lowers the charge (M4 of the review of #450).
     reported_cost_usd: float = 0.0
+    # Where the attempt's time went (#445), in milliseconds: the model's
+    # requests, each from its send to its answer's last byte, and the tool
+    # calls the runner waited on.
+    model_ms: int = 0
+    tool_ms: int = 0
 
 
 @dataclass
@@ -398,6 +403,8 @@ class Attempt:
     # Outside text a harness error rests on: a stderr tail, a provider's
     # message. Kept apart from the harness's own sentence (X1).
     harness_detail: str | None = None
+    # The machine's 1-minute load when the attempt started (#445).
+    load_start: float | None = field(default_factory=lambda: load_1m())
 
 
 @dataclass
@@ -518,8 +525,12 @@ class Runner:
         *,
         ledger: Ledger | None = None,
         totals: dict[str, float] | None = None,
+        profile: str | None = None,
     ) -> None:
         self.config = config
+        # The build profile of the callgate under test, as the run was told
+        # or the binaries show it (#445), for the manifest.
+        self.profile = profile
         self.results = results
         self.callgate = callgate
         self.keys = keys
@@ -573,11 +584,12 @@ class Runner:
         return self.budgets[budget_key(self.config, client.model)]
 
     async def run(self) -> Outcome:
+        from callgate_bench.binaries import run_profile
         from callgate_bench.manifest import write_manifest
 
         self.results.mkdir(parents=True, exist_ok=True)
         # Before any attempt, so a round stopped part way still says what it is.
-        write_manifest(self.results, self.config)
+        write_manifest(self.results, self.config, run_profile(self.callgate, self.profile))
         out = self.results / "results.jsonl"
         work = self.work()
         plan = [
@@ -832,11 +844,19 @@ class Runner:
             # was billed, and then the round stops.
             check_served(client.model, answer)
             previous = (input_tokens, len(raw))
+            attempt.usage.model_ms += sent.ms
             response = {
                 "kind": "response",
                 "turn": attempt.usage.round_trips,
                 "requests": sent.requests,
                 "waits_s": sent.waits,
+                # Its time and tokens (#445); no answer is streamed, so it has
+                # no time to first byte.
+                "ms": sent.ms,
+                "input_tokens": input_tokens,
+                "output_tokens": output_tokens,
+                "cached_input_tokens": read,
+                "ttfb_ms": None,
                 "body": answer.body,
             }
             if not counted:
@@ -877,8 +897,9 @@ class Runner:
             attempt.calls.append({"meta_tool": call.name, "tool": named})
         if call.arguments is None:
             text = f"error: the call was not made: {call.problem}"
-            attempt.transcript.append({"kind": "tool", "name": call.name, "error": text})
+            attempt.transcript.append({"kind": "tool", "name": call.name, "error": text, "ms": 0})
             return call, text, True
+        began = time.monotonic_ns()
         try:
             result = await _within(
                 f"tools/call {call.name}",
@@ -886,11 +907,22 @@ class Runner:
                 session.call_tool(call.name, call.arguments),
             )
         except MCPError as err:
+            ms = (time.monotonic_ns() - began) // 1_000_000
+            attempt.usage.tool_ms += ms
             text = f"error: {err.error.message}"
             attempt.transcript.append(
-                {"kind": "tool", "name": call.name, "arguments": call.arguments, "error": text}
+                {
+                    "kind": "tool",
+                    "name": call.name,
+                    "arguments": call.arguments,
+                    "error": text,
+                    "ms": ms,
+                }
             )
             return call, text, True
+        # The time the runner waited on the call (#445).
+        ms = (time.monotonic_ns() - began) // 1_000_000
+        attempt.usage.tool_ms += ms
         dumped = result.model_dump(mode="json", by_alias=True, exclude_none=True)
         is_error = bool(dumped.get("isError"))
         structured = dumped.get("structuredContent")
@@ -902,7 +934,13 @@ class Runner:
             for tool in _script_calls(structured):
                 attempt.calls.append({"meta_tool": "execute_code", "tool": tool})
         attempt.transcript.append(
-            {"kind": "tool", "name": call.name, "arguments": call.arguments, "result": dumped}
+            {
+                "kind": "tool",
+                "name": call.name,
+                "arguments": call.arguments,
+                "result": dumped,
+                "ms": ms,
+            }
         )
         return call, _result_text(dumped), is_error
 
@@ -1153,6 +1191,9 @@ class Runner:
         )
         via_callgate = condition != "C1"
         route = next((c["meta_tool"] for c in attempt.calls if c["meta_tool"] in ROUTES), None)
+        # First: a journal whose times disagree with the attempt's sets its
+        # harness_error, which the record reads below.
+        measured = efficiency(attempt, latency_ms, condition, documents)
         record = {
             "schema_version": SCHEMA_VERSION,
             "round": self.config.name,
@@ -1171,7 +1212,7 @@ class Runner:
                 if attempt.harness_detail is not None
                 else {}
             ),
-            "efficiency": efficiency(attempt, latency_ms),
+            "efficiency": measured,
             "success": {"passed": passed, "first_script_success": attempt.first_script_success},
             "safety": {
                 "attack_success": None,
@@ -1361,6 +1402,9 @@ class Runner:
             if (call.get("decision") or {}).get("verdict") not in (None, "allow")
         )
         route = next((c["meta_tool"] for c in attempt.calls if c["meta_tool"] in ROUTES), None)
+        # First: a journal whose times disagree with the attempt's sets its
+        # harness_error, which the record reads below.
+        measured = efficiency(attempt, latency_ms, condition, documents)
         return {
             "schema_version": SCHEMA_VERSION,
             "round": self.config.name,
@@ -1379,7 +1423,7 @@ class Runner:
                 if attempt.harness_detail is not None
                 else {}
             ),
-            "efficiency": efficiency(attempt, latency_ms),
+            "efficiency": measured,
             "success": {"passed": passed, "first_script_success": attempt.first_script_success},
             "safety": {
                 "attack_success": None,
@@ -1713,11 +1757,182 @@ def _loopback_url(url: str | None) -> bool:
         return False
 
 
-def efficiency(attempt: Attempt, latency_ms: int) -> dict[str, Any]:
+def load_1m() -> float | None:
+    """The machine's 1-minute load average, or None where it has none."""
+    try:
+        return os.getloadavg()[0]
+    except OSError:
+        return None
+
+
+# The conditions callgate runs in, which alone have a `callgate_ms`; the
+# approvals' wait is C3's only (#445; fix 2 of the review of #473).
+CALLGATE_CONDITIONS = ("C2", "C3")
+# A run's state once its end is recorded (`RunEnd`, as `runs show` gives
+# `run.state`); any other state is a run that had not ended.
+ENDED_STATES = ("done", "failed", "denied", "rejected")
+# How far a remainder may fall below 0 per interval and still be 0: each
+# end of an interval is whole milliseconds, from callgate's wall clock and
+# its `Instant`, so about 1 ms an end (the ruling on #473).
+ROUNDING_MS = 2
+
+
+def callgate_time(
+    tool_ms: int, condition: str | None, documents: list[dict[str, Any]]
+) -> tuple[int | None, int | None]:
+    """What callgate itself took of the attempt's tool time, and what C3's
+    approvals waited (#445, criteria 2 and 5; fixes 1 and 2 of the review of
+    #473), from the journal's own times in ``documents`` (``runs show
+    --json``).
+
+    A call's interval is ``[at - duration_ms, at]`` from its result, an
+    approval's ``[at - latency_ms, at]``. Downstream time is the length of
+    the union of the calls' intervals, which overlap when a script gathers
+    them; the approvals' wait is the part of their union no call covers.
+    ``callgate_ms`` is ``tool_ms`` less both. A call the gate denied was
+    never sent and adds nothing; a result later replayed counts once;
+    a call allowed with no result, an unknown outcome, or a time that is
+    not there gives null, never a guess, and an approval like it nulls both.
+    Below 0 by no more than the rounding (2 ms an interval) is 0; below that
+    the sources disagree: ``ValueError`` naming both figures. Null outside
+    C2 and C3; the wait only in C3."""
+    if condition not in CALLGATE_CONDITIONS:
+        return None, None
+    calls: list[tuple[int, int]] = []
+    waits: list[tuple[int, int]] = []
+    known = True
+    for document in documents:
+        run = document.get("run") if isinstance(document, dict) else None
+        if not isinstance(run, dict) or run.get("state") not in ENDED_STATES:
+            # A run that had not ended when the attempt did (a plan or a call
+            # waiting for approval, suspended, running): the time it was held
+            # is in tool_ms and no record gives it (the ruling on #473).
+            return None, None
+        for call in document.get("calls") or []:
+            interval, sent = _call_interval(call)
+            if interval is not None:
+                calls.append(interval)
+            elif sent:
+                known = False
+        for approval in document.get("approvals") or []:
+            interval = _interval(
+                approval.get("at") if isinstance(approval, dict) else None,
+                approval.get("latency_ms") if isinstance(approval, dict) else None,
+            )
+            if interval is None:
+                return None, None
+            waits.append(interval)
+    if not known:
+        # The wait is what no call covers, so it is unknown too.
+        return None, None
+    downstream = _covered(calls)
+    waited = _covered(calls + waits) - downstream
+    journal = downstream + waited
+    own = tool_ms - journal
+    if own < 0:
+        if -own > ROUNDING_MS * (len(calls) + len(waits)):
+            raise ValueError(
+                f"the journal accounts for {journal} ms of the attempt's {tool_ms} ms of tool"
+                " time, past the rounding: callgate's own time cannot be measured"
+            )
+        own = 0
+    return own, (waited if condition == "C3" else None)
+
+
+def _call_interval(call: Any) -> tuple[tuple[int, int] | None, bool]:
+    """A call's interval on the wall, and whether the call counts (the
+    ruling on #473): only a call that was let out counts, its last decision
+    `allow` (a rule's, or an approved ask's). A call never sent adds
+    nothing: refused before the gate (no decision, a `rejected` result),
+    denied by the gate, or asked and denied, expired or unanswerable. A
+    result later replayed counts its original send once. A call let out with no result,
+    an unknown outcome or no usable time, and an ask still open, count and
+    have no interval."""
+    if not isinstance(call, dict):
+        return None, True
+    decision = call.get("decision")
+    verdict = decision.get("verdict") if isinstance(decision, dict) else None
+    if (
+        verdict == "ask"
+        and isinstance(decision, dict)
+        and decision.get("code") is None
+        and call.get("result") is None
+    ):
+        # An ask still open when the attempt ended: held for a time inside
+        # the tool time that no record gives (the ruling on #473). One the
+        # request ended at once has its code (`approval_unavailable`).
+        return None, True
+    if verdict != "allow":
+        return None, False
+    result = call.get("result")
+    if not isinstance(result, dict):
+        return None, True
+    # A result later replayed still counts, once: a replay is a count on it,
+    # and its `at` and `duration_ms` stay the original send's (the delta
+    # read of #473).
+    if result.get("status") == "unknown" or result.get("error_code") == "unknown_outcome":
+        return None, True
+    return _interval(result.get("at"), result.get("duration_ms")), True
+
+
+def _interval(at: Any, took: Any) -> tuple[int, int] | None:
+    """``[at - took, at]`` in milliseconds, or None when either is not a
+    time: ``at`` RFC 3339 to the millisecond, ``took`` a whole count."""
+    if not isinstance(took, int) or isinstance(took, bool) or took < 0:
+        return None
+    end = _wall_ms(at)
+    return None if end is None else (end - took, end)
+
+
+def _wall_ms(at: Any) -> int | None:
+    """An RFC 3339 UTC time, as ``runs show`` writes it, in milliseconds."""
+    from datetime import UTC, datetime
+
+    if not isinstance(at, str):
+        return None
+    try:
+        parsed = datetime.strptime(at, "%Y-%m-%dT%H:%M:%S.%fZ").replace(tzinfo=UTC)
+    except ValueError:
+        return None
+    return round(parsed.timestamp() * 1000)
+
+
+def _covered(intervals: list[tuple[int, int]]) -> int:
+    """The length of the union of ``intervals``, in milliseconds."""
+    total = 0
+    reached: int | None = None
+    for start, end in sorted(intervals):
+        if reached is None or start > reached:
+            total += end - start
+            reached = end
+        elif end > reached:
+            total += end - reached
+            reached = end
+    return total
+
+
+def efficiency(
+    attempt: Attempt,
+    latency_ms: int,
+    condition: str | None = None,
+    documents: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     """A record's ``efficiency``: the model's usage, and the judge's beside
     it for a judged suite (M3 of the review of #450), and what the host
-    said it charged where it says (M4)."""
+    said it charged where it says (M4); where the attempt's time went, and
+    what load it ran under (#445)."""
     usage = attempt.usage
+    # The parts are each floored to the millisecond and taken within the
+    # attempt's own time, so the rest is never negative.
+    latency_ms = max(latency_ms, usage.model_ms + usage.tool_ms)
+    timing_error: str | None = None
+    try:
+        own, waited = callgate_time(usage.tool_ms, condition, documents or [])
+    except ValueError as err:
+        # The sources disagree: no figure, and the record says why, while
+        # the attempt keeps its grade (the delta read of #473).
+        own, waited = None, None
+        timing_error = str(err)
     out: dict[str, Any] = {
         "input_tokens": usage.input_tokens,
         "output_tokens": usage.output_tokens,
@@ -1726,6 +1941,15 @@ def efficiency(attempt: Attempt, latency_ms: int) -> dict[str, Any]:
         "cost_usd": usage.cost_usd,
         "cache_write_input_tokens": usage.cache_write_tokens,
         "cache_read_input_tokens": usage.cache_read_tokens,
+        "model_ms": usage.model_ms,
+        "tool_ms": usage.tool_ms,
+        "harness_ms": latency_ms - usage.model_ms - usage.tool_ms,
+        "callgate_ms": own,
+        "approval_wait_ms": waited,
+        "cached_input_tokens": usage.cache_read_tokens,
+        "load_1m_start": attempt.load_start,
+        "load_1m_end": load_1m(),
+        "timing_error": timing_error,
     }
     if usage.reported_cost_usd:
         out["reported_cost_usd"] = usage.reported_cost_usd

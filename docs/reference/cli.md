@@ -209,7 +209,7 @@ Without `--json`: the run, its script (redacted), each call in order with its ar
          "language": "python", "tier": 0, "script_hash": "9f2c…", "script": "issue = github.get_issue(owner=\"acme\", issue_number=7)\nprint(issue[\"title\"])\n", "output_size": 441},
  "calls": [{"seq": 1, "tool": "github.get_issue", "caller": "code", "arguments": {"owner": "acme", "issue_number": 7}, "redacted": false, "args_hash": "5b1e…",
             "decision": {"verdict": "allow", "code": null, "rules": ["github-read"], "labels": [], "policy_hash": "c0de…"},
-            "result": {"status": "ok", "size": 180, "result_hash": "77aa…", "duration_ms": 12, "error_code": null}}],
+            "result": {"status": "ok", "size": 180, "result_hash": "77aa…", "duration_ms": 12, "at": "2026-11-02T23:40:01.160Z", "error_code": null}}],
  "output": "Crash on start\n"}
 ```
 
@@ -221,6 +221,7 @@ Without `--json`: the run, its script (redacted), each call in order with its ar
 - `decision` is `null` for a call refused before the gate, whose `result` is then `{"status": "rejected", …, "error_code": "<code>"}`.
 - `result` is `null` for a call with no result: one the gate denied, or one still in flight. An abandoned call's result has `status: abandoned` and no size or hash (data.md, "Journal").
 - `error_code` is the model-facing code of a call that did not succeed (errors.md), such as `tool_error` or `timeout`.
+- `at` is when the journal recorded the result, RFC 3339 in UTC to the millisecond: the call's end. With `duration_ms` it gives the call's time on the wall, `[at - duration_ms, at]` to about a millisecond at each end, since the two come from different clocks (#445). `null` when the entry has no time.
 - `output` is what the client was shown of the script's output (cut at `output_kb`), or what a failed script printed before it failed; `null` for a direct or passthrough call, or when the worker failed.
 - `skipped_entries` appears when the run has entries of kinds this build does not know (a later phase's): it counts them, and the rest of the run is shown. The text view says so too.
 
