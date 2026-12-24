@@ -135,7 +135,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         ["npm-platform", name, binary, out] => {
-            package::npm_platform(name, Path::new(binary), Path::new(out))
+            package::npm_platform(&workspace_root(), name, Path::new(binary), Path::new(out))
         }
         _ => {
             eprintln!("{USAGE}");

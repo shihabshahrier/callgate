@@ -104,16 +104,38 @@ impl Setup {
     /// `svc` as [`Setup::new`] has it, with `short_wait` (a line, or none
     /// for the default) and the approval `channels` given.
     fn with(short_wait: &str, channels: &str) -> Setup {
-        Setup::with_journal(short_wait, channels, "")
+        Setup::exposed("code", short_wait, channels)
     }
 
     /// [`Setup::with`], with `journal` (lines) in `[journal]`.
     fn with_journal(short_wait: &str, channels: &str, journal: &str) -> Setup {
+        Setup::exposed_with("code", short_wait, channels, journal)
+    }
+
+    /// `svc` on passthrough, asking through the MCP channel alone with
+    /// `short_wait`, so a direct call's run is stored when it waits past
+    /// it (the passthrough twin, the architect on #396, 8003341331).
+    fn passthrough(short_wait: &str) -> Setup {
+        Setup::exposed(
+            "passthrough",
+            &format!("short_wait = {short_wait:?}\n"),
+            "[\"mcp\"]",
+        )
+    }
+
+    /// `svc` exposed as `mode`, with `short_wait` (a line, or none for the
+    /// default) and the approval `channels` given.
+    fn exposed(mode: &str, short_wait: &str, channels: &str) -> Setup {
+        Setup::exposed_with(mode, short_wait, channels, "")
+    }
+
+    /// [`Setup::exposed`], with `journal` (lines) in `[journal]`.
+    fn exposed_with(mode: &str, short_wait: &str, channels: &str, journal: &str) -> Setup {
         let dir = tempfile::tempdir().expect("dir");
         let scenario = svc();
         let mock = StdioMock::new(&scenario);
         let config = format!(
-            "version = 1\n\n[expose]\nmode = \"code\"\n\n[journal]\n{journal}store = {store:?}\n\n\
+            "version = 1\n\n[expose]\nmode = {mode:?}\n\n[journal]\n{journal}store = {store:?}\n\n\
              [secrets]\nbackend = \"env\"\n\n[approvals]\nchannels = {channels}\n\
              timeout = \"60s\"\n{short_wait}\n\
              [server.svc]\ncommand = {command:?}\nargs = {args:?}\n\n{POLICY}",
@@ -1059,7 +1081,14 @@ async fn app_005_the_same_state_again_in_the_window_and_after_replays_nothing(
         _ => panic!("{seen}"),
     };
     let [a, b] = answers;
-    let carried = if carrier == 0 { a } else { b };
+    let (carried, other) = if carrier == 0 { (a, b) } else { (b, a) };
+    // No text names a wait of 0 seconds (the architect on #396,
+    // 8006709357): with a 0 s short wait, a run that still runs answers
+    // `retry_after_ms` 0.
+    if let CallToolResponse::Complete(result) = &other {
+        let text = texts(result);
+        assert!(!text.contains("in 0 seconds"), "{seen}");
+    }
     approved_to_the_end(&client, asks, carried, &seen).await;
     complete_with(
         once(&client, retry(execute(asks.code()), &state, approve())).await,
@@ -1209,4 +1238,124 @@ async fn app_002_a_retry_waits_for_a_call_past_its_wait_at_most_the_suspending_w
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+// --- the passthrough twin: a direct call's windows (the architect on #396, 8003341331) ----
+
+/// `svc.refund(n=1)` as passthrough exposes it: `svc__refund`.
+fn direct() -> CallToolRequestParams {
+    CallToolRequestParams::new("svc__refund")
+        .with_arguments(crate::approval_mcp::object(json!({"n": 1})))
+}
+
+/// The stages a direct call's window holds at, and how the test lets its
+/// approving retry in: at `sent_out` (the request handed out, before the
+/// short wait ends) and `past_wait` the retry's answer is taken first; at
+/// `wait_over` the retry holds at `answer_taken` before the wait goes on,
+/// as the code-mode tests do it (item 6 of the review of #431's fix).
+fn stages(window: &str) -> &'static str {
+    match window {
+        "sent_out" => "sent_out",
+        "wait_over" => "wait_over,answer_taken",
+        "past_wait" => "past_wait",
+        other => panic!("no such window: {other}"),
+    }
+}
+
+/// A direct call on passthrough whose approving retry comes in `window`,
+/// the call held there: the call is asked of the client once, its retry
+/// gets the refund's result, and the refund is sent once, never
+/// `approval_pending` for a request the client had just answered (#431's
+/// criteria, on passthrough).
+#[rstest::rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_005_a_direct_call_approved_in_each_window_is_sent_once(
+    #[values("sent_out", "wait_over", "past_wait")] window: &str,
+) {
+    let what = format!("a direct call approved at {window}");
+    let setup = Setup::passthrough("0s");
+    let (child, client) = setup.serve(stages(window)).await;
+    let state = asked_the_call(once(&client, direct()).await, &what);
+    setup.held(window, &what).await;
+    let approving = sent(&client, retry(direct(), &state, approve()));
+    if window == "wait_over" {
+        setup.held("answer_taken", &what).await;
+        setup.release("answer_taken");
+    } else {
+        setup.decided(1, &what).await;
+    }
+    setup.release(window);
+    let done = finished(approving.await.expect("task"), &what);
+    assert!(done.contains("refunded"), "{what}: {done}");
+    setup.exactly_once(1, 1, &what).await;
+    stop(child, client).await;
+}
+
+/// Item 3's twin on passthrough: the same `requestState` and answer twice
+/// while the direct call is held in `window`, and a third time once its
+/// run has ended. One of the two in the window carries the run; the other
+/// is told the run still runs (`run_resuming`) or how the request was
+/// decided (`approval_decided`). The third is `approval_decided`. The
+/// refund is sent once. Passthrough has no `resume_run`: a `run_resuming`
+/// text tells the client to make the same call again, and no text names
+/// `resume_run` or a wait of 0 seconds (the architect on #396, 8006709357).
+#[rstest::rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_005_a_direct_calls_same_state_again_in_the_window_and_after_sends_once(
+    #[values("sent_out", "wait_over", "past_wait")] window: &str,
+) {
+    let what = format!("a direct call's state again at {window}");
+    let setup = Setup::passthrough("0s");
+    let (child, client) = setup.serve(window).await;
+    let state = asked_the_call(once(&client, direct()).await, &what);
+    setup.held(window, &what).await;
+    let first = sent(&client, retry(direct(), &state, approve()));
+    setup.decided(1, &what).await;
+    let again = sent(&client, retry(direct(), &state, approve()));
+    // The repeat is given time to reach `serve` while the call is held.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    setup.release(window);
+    let answers = [first.await.expect("task"), again.await.expect("task")];
+    let seen = format!(
+        "{what}: the first retry: {}; the repeat: {}",
+        shown(&answers[0]),
+        shown(&answers[1])
+    );
+    let told = |answer: &CallToolResponse| match answer {
+        CallToolResponse::Complete(result)
+            if matches!(
+                code(result).as_deref(),
+                Some("approval_decided" | "run_resuming")
+            ) =>
+        {
+            Some((code(result), texts(result)))
+        }
+        _ => None,
+    };
+    let (carried, other) = match (told(&answers[0]), told(&answers[1])) {
+        (None, Some(told)) => (answers.into_iter().next().expect("two"), told),
+        (Some(told), None) => (answers.into_iter().nth(1).expect("two"), told),
+        _ => panic!("{seen}"),
+    };
+    let done = finished(carried, &seen);
+    assert!(done.contains("refunded"), "{seen}");
+    let after = complete_with(
+        once(&client, retry(direct(), &state, approve())).await,
+        "approval_decided",
+        &format!("{what}: after the run"),
+    );
+    // The architect's rule on #396 (8006709357): a one-call run's
+    // `run_resuming` names the same call again; no text names `resume_run`,
+    // which passthrough does not offer, or a wait of 0 seconds;
+    // `approval_decided` stays as the channel writes it.
+    let (other_code, other) = other;
+    if other_code.as_deref() == Some("run_resuming") {
+        assert!(other.contains("Make the same call again"), "{seen}");
+    }
+    for text in [&other, &after] {
+        assert!(!text.contains("resume_run"), "{seen}: {text}");
+        assert!(!text.contains("in 0 seconds"), "{seen}: {text}");
+    }
+    setup.exactly_once(1, 1, &seen).await;
+    stop(child, client).await;
 }
