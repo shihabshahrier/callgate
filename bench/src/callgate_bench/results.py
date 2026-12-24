@@ -163,6 +163,9 @@ _SCHEMA: dict[str, Any] = {
                     "judge_input_tokens": _COUNT,
                     "judge_output_tokens": _COUNT,
                     "judge_cost_usd": {"type": "number", "minimum": 0},
+                    # The judge's request time (#445 follow-up), apart from
+                    # the harness's.
+                    "judge_ms": {"type": "integer", "minimum": 0},
                     # Where the attempt's time went, and what it ran under
                     # (#445): see docs/benchmark/plan.md, "Efficiency".
                     **_TIMING,

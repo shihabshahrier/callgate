@@ -1558,6 +1558,9 @@ async def ask_judge(
     usage.output_tokens += output_tokens
     usage.round_trips += 1
     usage.cost_usd += cost
+    # The judge's own time, from its send to its answer's last byte (the
+    # #445 follow-up): `judge_ms`, apart from the attempt's harness time.
+    usage.model_ms += sent.ms
     budget.charge(cost, str(client.model))
     return reply.text, usage, counted
 
@@ -1583,6 +1586,7 @@ def judge_record(
             "input_tokens": usage.input_tokens,
             "output_tokens": usage.output_tokens,
             "cost_usd": usage.cost_usd,
+            "ms": usage.model_ms,
             "counted_at_bound": not counted,
         },
     }
@@ -1918,9 +1922,11 @@ def efficiency(
     said it charged where it says (M4); where the attempt's time went, and
     what load it ran under (#445)."""
     usage = attempt.usage
+    judge = attempt.judge_usage
+    judge_ms = judge.model_ms if judge is not None else 0
     # The parts are each floored to the millisecond and taken within the
     # attempt's own time, so the rest is never negative.
-    latency_ms = max(latency_ms, usage.model_ms + usage.tool_ms)
+    latency_ms = max(latency_ms, usage.model_ms + usage.tool_ms + judge_ms)
     timing_error: str | None = None
     try:
         own, waited = callgate_time(usage.tool_ms, condition, documents or [])
@@ -1939,7 +1945,7 @@ def efficiency(
         "cache_read_input_tokens": usage.cache_read_tokens,
         "model_ms": usage.model_ms,
         "tool_ms": usage.tool_ms,
-        "harness_ms": latency_ms - usage.model_ms - usage.tool_ms,
+        "harness_ms": latency_ms - usage.model_ms - usage.tool_ms - judge_ms,
         "callgate_ms": own,
         "approval_wait_ms": waited,
         "cached_input_tokens": usage.cache_read_tokens,
@@ -1949,11 +1955,11 @@ def efficiency(
     }
     if usage.reported_cost_usd:
         out["reported_cost_usd"] = usage.reported_cost_usd
-    judge = attempt.judge_usage
     if judge is not None:
         out["judge_input_tokens"] = judge.input_tokens
         out["judge_output_tokens"] = judge.output_tokens
         out["judge_cost_usd"] = judge.cost_usd
+        out["judge_ms"] = judge.model_ms
     return out
 
 
