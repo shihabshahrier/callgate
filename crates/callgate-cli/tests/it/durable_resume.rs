@@ -2054,7 +2054,7 @@ fn release(dir: &Path, stage: &str) {
 }
 
 /// Sends `serve` SIGTERM, a stop in order.
-fn sigterm(child: &Child) {
+pub(crate) fn sigterm(child: &Child) {
     let pid = child.id().expect("pid");
     let _ = std::process::Command::new("kill")
         .args(["-TERM", &pid.to_string()])
@@ -2063,7 +2063,7 @@ fn sigterm(child: &Child) {
 
 /// Waits for `serve`, stopped in order, to exit by itself with 0 within
 /// 30 s: it is never killed. How long it took.
-async fn exited_in_order(child: &mut Child, what: &str) -> Duration {
+pub(crate) async fn exited_in_order(child: &mut Child, what: &str) -> Duration {
     let started = Instant::now();
     let status = tokio::time::timeout(Duration::from_secs(30), child.wait())
         .await
@@ -2240,7 +2240,7 @@ async fn app_006_a_run_held_past_the_stop_bound_keeps_its_lease_and_is_named_onc
 const STOP_BEGUN: &str = "serve is stopping: from now on no run starts or resumes";
 
 /// Waits up to 10 s for `serve`'s `log` to say its stop has begun.
-async fn stop_begun(log: &Path) {
+pub(crate) async fn stop_begun(log: &Path) {
     let deadline = Instant::now() + Duration::from_secs(10);
     while !std::fs::read_to_string(log).is_ok_and(|text| text.contains(STOP_BEGUN)) {
         assert!(
@@ -2271,7 +2271,7 @@ fn assert_stopping(answer: &Value, what: &str) {
 
 /// Stored run `run_id`'s row: whether it is taken, and whether it keeps an
 /// answer; `None` with no row.
-async fn row_of(dir: &Path, run_id: &str) -> Option<(i64, bool)> {
+pub(crate) async fn row_of(dir: &Path, run_id: &str) -> Option<(i64, bool)> {
     let pool = sqlx::sqlite::SqlitePoolOptions::new()
         .max_connections(1)
         .connect_with(
@@ -2292,7 +2292,7 @@ async fn row_of(dir: &Path, run_id: &str) -> Option<(i64, bool)> {
 }
 
 /// Request `approval_id`'s state in the store.
-async fn request_state(dir: &Path, approval_id: &str) -> String {
+pub(crate) async fn request_state(dir: &Path, approval_id: &str) -> String {
     let pool = sqlx::sqlite::SqlitePoolOptions::new()
         .max_connections(1)
         .connect_with(

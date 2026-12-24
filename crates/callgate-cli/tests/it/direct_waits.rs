@@ -31,7 +31,10 @@
 //!   the merge of main: a refused stored call is ended by the sweep (on its
 //!   timer, and at start) and counts once (APP-008); no sweep ends a call
 //!   its process still runs (`live_until_ms`, `may_run`, #291); a call
-//!   waiting live is released by a graceful stop (#383).
+//!   waiting live is released by a graceful stop (#383). Items 2 and 4 of
+//!   the architect's read of #396 at `e838de3c`: a resume of a one-call
+//!   run that lands once the stop began claims nothing (#383, criterion
+//!   7); the sweep journals a given-back call's answer once.
 //! - **Criterion 9:** gate.md no longer says a direct call waits live.
 
 use std::path::Path;
@@ -388,6 +391,41 @@ impl Setup {
             LIMIT,
             rmcp::serve_client_with_lifecycle(
                 answering_client(),
+                transport,
+                Revision::V2026_07_28.lifecycle(),
+            ),
+        )
+        .await
+        .expect("handshake in time")
+        .expect("handshake with callgate serve --stdio");
+        (child, client)
+    }
+
+    /// `serve --stdio` for a client with `handler`, with `env` over the
+    /// setup's, and `serve`'s stderr written to `log`.
+    async fn serve_logged<H: rmcp::ClientHandler>(
+        &self,
+        handler: H,
+        env: &[(&str, &str)],
+        log: &Path,
+    ) -> (Child, RunningService<RoleClient, H>) {
+        let file = std::fs::File::create(log).expect("the log file");
+        let mut child = self
+            .command(&["serve", "--stdio"])
+            .envs(env.iter().copied())
+            .stdin(Stdio::piped())
+            .stderr(Stdio::from(file))
+            .spawn()
+            .expect("start callgate serve");
+        let transport =
+            IntoTransport::<RoleClient, std::io::Error, TransportAdapterAsyncRW>::into_transport((
+                child.stdout.take().expect("stdout"),
+                child.stdin.take().expect("stdin"),
+            ));
+        let client = tokio::time::timeout(
+            LIMIT,
+            rmcp::serve_client_with_lifecycle(
+                handler,
                 transport,
                 Revision::V2026_07_28.lifecycle(),
             ),
@@ -3882,4 +3920,300 @@ async fn app_002_c8_a_call_waiting_live_is_released_when_serve_stops_in_order(
     );
     assert!(refunded(&resumed), "{how:?}: {resumed}");
     assert_eq!(setup.called("refund"), 1, "{how:?}");
+}
+
+// --- items 2 and 4 of the architect's read of #396 at `e838de3c` ----------------------------
+
+/// How many `running` states run `run`'s chain holds: one for each claim
+/// that went on with the run.
+async fn running_states(dir: &Path, run: &str) -> usize {
+    of_kind(dir, run, callgate_journal::EntryKind::RunState)
+        .await
+        .iter()
+        .filter(|state| state["state"] == "running")
+        .count()
+}
+
+/// How a resume of an approved one-call run lands once `serve`'s stop has
+/// begun (item 2 of the architect's read of #396 at `e838de3c`).
+#[derive(Debug, Clone, Copy)]
+enum LateResume {
+    /// The identical `call_tool` call, in code mode, its request approved
+    /// with `callgate approvals approve`. Held at the test stage
+    /// `call_landed`: in `Calls::run`, before the call begins its run task
+    /// and joins the stored run. A new stage, for builder 1 to add with
+    /// the fix.
+    IdenticalCall,
+    /// A 2026-07-28 client's `requestState` retry on a passthrough tool,
+    /// which approves the request. Held at `answer_taken`: its answer is
+    /// stored, and the run is not claimed yet.
+    RequestStateRetry,
+}
+
+/// Item 2 of the architect's read of #396 at `e838de3c` (#383, criterion
+/// 7: a resume claims nothing once the stop began). The one-call run's
+/// request is approved, and a resume of it lands once `serve`'s stop has
+/// begun. That is either the identical call or a passthrough `requestState`
+/// retry: each is held before it claims anything, `serve` gets SIGTERM, and
+/// once its log says the stop has begun the resume goes on, within rmcp's
+/// 2 s drain. It claims nothing:
+/// - the row is untouched (not taken, no answer kept);
+/// - the request stays approved, and the resume journals no `running`
+///   state and no `approval` record;
+/// - nothing is sent, and the run does not end;
+/// - the resume is answered as callgate stopping: `server_unavailable`
+///   with cause `stopping`, or `executor_unavailable` with the resume's
+///   "callgate is stopping" text (the builder says which).
+///
+/// `serve` exits 0 by itself. The next `serve` resumes the run at once with
+/// the same resume: the refund's result, sent once, and the run ends
+/// `done` once.
+///
+/// Before the fix, a passthrough claim begins no run task, and a joining
+/// call whose task could not begin still takes the row. The claimer's send
+/// is then refused with `stopping` and its `Failed` end is kept on the row,
+/// or the call is sent while `serve` stops.
+#[rstest::rstest]
+#[case::the_identical_call(LateResume::IdenticalCall)]
+#[case::a_passthrough_request_state_retry(LateResume::RequestStateRetry)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_002_i2_a_one_call_resume_landing_after_the_stop_began_claims_nothing(
+    #[case] late: LateResume,
+) {
+    let what = format!("{late:?}");
+    let (setup, stage) = match late {
+        LateResume::IdenticalCall => (Setup::new("code", "0s"), "call_landed"),
+        LateResume::RequestStateRetry => (Setup::mcp("passthrough", "0s"), "answer_taken"),
+    };
+    let holds = setup.path().join("holds");
+    std::fs::create_dir(&holds).expect("the holds directory");
+    let hook = format!("hold:{stage}:{}", holds.display());
+    let hook = [("CALLGATE_TEST_STORE", hook.as_str())];
+    let log = setup.path().join("serve-stopping.log");
+
+    // The stored run, its request approved, and the resume that lands once
+    // the stop began: its answer, or why there is none.
+    let (run, id, records_before, answer, state) = match late {
+        LateResume::IdenticalCall => {
+            let (child, client) = setup.serve().await;
+            let (run, id) = waiting(&refund(&client, Some("c1"), "o-1").await);
+            stop(child, client).await;
+            setup.approve(&id).await;
+            let records_before = approval_records(setup.path(), &run, &id).await;
+            let (mut child, client) = setup.serve_logged((), &hook, &log).await;
+            let peer = client.peer().clone();
+            let landing = tokio::spawn(async move {
+                peer.call_tool(params(
+                    "call_tool",
+                    json!({"tool": "svc.refund", "arguments": {"order": "o-1"}}),
+                    Some("c1"),
+                ))
+                .await
+            });
+            wait_held(&holds, stage).await;
+            crate::durable_resume::sigterm(&child);
+            crate::durable_resume::stop_begun(&log).await;
+            release(&holds, stage);
+            let answer = match tokio::time::timeout(LIMIT, landing).await {
+                Ok(Ok(Ok(answer))) => Ok(serde_json::to_value(answer).expect("json")),
+                Ok(Ok(Err(error))) => Err(error.to_string()),
+                Ok(Err(error)) => Err(error.to_string()),
+                Err(_) => Err("no answer within a minute".to_owned()),
+            };
+            crate::durable_resume::exited_in_order(&mut child, &what).await;
+            drop(client);
+            (run, id, records_before, answer, None)
+        }
+        LateResume::RequestStateRetry => {
+            let (mut child, client) = setup.serve_logged(answering_client(), &hook, &log).await;
+            let asked = input_required(once(&client, direct_refund("o-1")).await);
+            let (_, state) = the_request(&asked);
+            let pending = setup.wait_pending(1).await;
+            let id = pending[0]["id"].as_str().expect("an id").to_owned();
+            let run = pending[0]["run_id"].as_str().expect("a run id").to_owned();
+            setup.suspended(&run).await;
+            crate::approval_mcp::wait_until_stored_and_free(
+                &setup.path().join("journal.db"),
+                &run,
+                &asked,
+            )
+            .await;
+            let peer = client.peer().clone();
+            let approving = retry(direct_refund("o-1"), &state, approve());
+            let landing = tokio::spawn(async move { peer.call_tool_once(approving).await });
+            wait_held(&holds, stage).await;
+            // The retry's answer is stored: the request is approved.
+            let records_before = approval_records(setup.path(), &run, &id).await;
+            crate::durable_resume::sigterm(&child);
+            crate::durable_resume::stop_begun(&log).await;
+            release(&holds, stage);
+            let answer = match tokio::time::timeout(LIMIT, landing).await {
+                Ok(Ok(Ok(rmcp::model::CallToolResponse::Complete(answer)))) => {
+                    Ok(serde_json::to_value(answer).expect("json"))
+                }
+                Ok(Ok(Ok(other))) => Err(format!("not a complete result: {other:?}")),
+                Ok(Ok(Err(error))) => Err(error.to_string()),
+                Ok(Err(error)) => Err(error.to_string()),
+                Err(_) => Err("no answer within a minute".to_owned()),
+            };
+            crate::durable_resume::exited_in_order(&mut child, &what).await;
+            drop(client);
+            (run, id, records_before, answer, Some(state))
+        }
+    };
+
+    // It claimed nothing.
+    assert_eq!(
+        crate::durable_resume::row_of(setup.path(), &run).await,
+        Some((0, false)),
+        "{what}: a resume that landed once the stop began claimed the run, or its row was given \
+         an answer"
+    );
+    assert_eq!(
+        crate::durable_resume::request_state(setup.path(), &id).await,
+        "approved",
+        "{what}: the request is not approved"
+    );
+    assert_eq!(
+        running_states(setup.path(), &run).await,
+        0,
+        "{what}: a resume that landed once the stop began went on with the run"
+    );
+    assert_eq!(
+        approval_records(setup.path(), &run, &id).await,
+        records_before,
+        "{what}: a resume that landed once the stop began journaled the request's answer"
+    );
+    assert_eq!(setup.called("refund"), 0, "{what}: sent as serve stopped");
+    assert!(
+        ends(setup.path(), &run).await.is_empty(),
+        "{what}: the run ended as serve stopped: {:?}",
+        ends(setup.path(), &run).await
+    );
+    let answer = answer.unwrap_or_else(|why| {
+        panic!("{what}: the resume that landed once the stop began was not answered: {why}")
+    });
+    assert_eq!(answer["isError"], json!(true), "{what}: {answer}");
+    assert!(
+        ["server_unavailable", "executor_unavailable"].contains(&code_of(&answer)),
+        "{what}: {answer}"
+    );
+    assert!(
+        answer.to_string().contains("stopping"),
+        "{what}: the answer does not say callgate is stopping: {answer}"
+    );
+    let log_text = std::fs::read_to_string(&log).expect("the log");
+    assert!(
+        !log_text.contains("panicked"),
+        "{what}: serve panicked: {log_text}"
+    );
+
+    // The next `serve` resumes it at once, with the same resume.
+    let resumed = match state {
+        None => {
+            let (child, client) = setup.serve().await;
+            let resumed = refund(&client, Some("c1"), "o-1").await;
+            stop(child, client).await;
+            resumed
+        }
+        Some(state) => {
+            let (child, client) = setup.serve_answering().await;
+            let resumed =
+                complete(once(&client, retry(direct_refund("o-1"), &state, approve())).await);
+            stop_answering(child, client).await;
+            serde_json::to_value(resumed).expect("json")
+        }
+    };
+    assert!(
+        refunded(&resumed),
+        "{what}: the next serve did not resume it at once: {resumed}"
+    );
+    assert_eq!(setup.called("refund"), 1, "{what}: not sent once");
+    let ended = ends(setup.path(), &run).await;
+    assert_eq!(ended.len(), 1, "{what}: {ended:?}");
+    assert_eq!(ended[0]["state"], "done", "{what}: {ended:?}");
+}
+
+/// Item 4 of the architect's read of #396 at `e838de3c`. A one-call
+/// claimer journals the request's answer, then runs out of time before it
+/// sends: it gives the row back with `taken = 0`, as ruled. Nobody resumes
+/// it, and the approval lapses (the clock moves past the request's
+/// expiry). Then the sweep ends the run `approval_expired`: on its timer
+/// on the same `serve`, or at the next `serve`'s start. The chain holds
+/// the request's `approval` record once, and nothing is sent.
+///
+/// Before the ruling, `end_refused` took the `taken = 0` row for one never
+/// claimed and journaled the answer again (`journal_decided`, not
+/// `journal_decided_once`), so the chain held it twice.
+#[rstest::rstest]
+#[case::by_the_sweeps_timer(false)]
+#[case::by_the_next_serves_sweep_at_its_start(true)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_002_i4_the_sweep_journals_a_given_back_calls_answer_once(#[case] restart: bool) {
+    let setup = Setup::new("code", "0s");
+    let clock = setup.path().join("clock");
+    set_clock(&clock, 0);
+    let clock_env = ("CALLGATE_TEST_CLOCK", clock.to_str().expect("a UTF-8 path"));
+    let holds = setup.path().join("holds");
+    std::fs::create_dir(&holds).expect("the holds directory");
+    let hook = format!("hold:call_claimed:{}", holds.display());
+    let (mut child, mut client) = setup
+        .serve_with(&[clock_env, ("CALLGATE_TEST_STORE", &hook)])
+        .await;
+    let (run, id) = waiting(&refund(&client, Some("c1"), "o-1").await);
+    setup.approve(&id).await;
+    // The claimer is held after its claim; its lease (its claim plus the
+    // server's wall time, the pre-send time and the grace) passes, and it
+    // gives the row back.
+    let unheld = {
+        let resume = resume_run(&client, Some("c1"), &run);
+        tokio::pin!(resume);
+        until_held(&mut resume, &holds, "call_claimed").await;
+        set_clock(&clock, 61);
+        release(&holds, "call_claimed");
+        resume.await
+    };
+    assert_eq!(code_of(&unheld), "run_resuming", "{unheld}");
+    assert_eq!(
+        unheld["structuredContent"]["details"]["retry_after_ms"], 0,
+        "the claimer did not give its row back: {unheld}"
+    );
+    // What the test stands on: the claimer journaled the request's answer
+    // before it gave the row back, and the row is given back untaken.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while approval_records(setup.path(), &run, &id).await != 1 {
+        assert!(
+            Instant::now() < deadline,
+            "the claimer did not journal the request's answer once: {}",
+            approval_records(setup.path(), &run, &id).await
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(
+        crate::durable_resume::row_of(setup.path(), &run).await,
+        Some((0, false)),
+        "the one-call give-back left the row taken, or with an answer"
+    );
+
+    // The approval lapses, and the sweep ends the run.
+    if restart {
+        stop(child, client).await;
+        set_clock(&clock, 2 * 3600);
+        (child, client) = setup.serve_with(&[clock_env]).await;
+    } else {
+        set_clock(&clock, 2 * 3600);
+    }
+    let ended = ended_within_a_minute(setup.path(), &run).await;
+    stop(child, client).await;
+    assert_eq!(ended.len(), 1, "restart: {restart}: {ended:?}");
+    assert_eq!(
+        ended[0]["code"], "approval_expired",
+        "restart: {restart}: {ended:?}"
+    );
+    assert_eq!(
+        approval_records(setup.path(), &run, &id).await,
+        1,
+        "restart: {restart}: the sweep journaled the request's answer again"
+    );
+    assert_eq!(setup.called("refund"), 0, "restart: {restart}");
 }
