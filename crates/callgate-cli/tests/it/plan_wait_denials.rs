@@ -5,16 +5,18 @@
 //! 7987645961 on #291):
 //!
 //! - `continue_plan` (a `resume_run`, the identical script or a
-//!   `requestState` retry that goes on with the run) and `end_refused` (a
-//!   refusal's end, by a continuation or the sweep) meet at the request's
-//!   `approval` record. The claimer that writes it is the one that counts:
-//!   a denial (the person's `deny`, or the request's expiry) adds one, of
-//!   the plan's first site that asks; an approval resets.
-//! - A claimer that finds the record already in the run's chain (its row
-//!   claimed again, the earlier claimer stopped) counts nothing.
+//!   `requestState` retry that goes on with the run), `end_refused` (a
+//!   refusal's end, by a continuation or the sweep) and the live wait meet
+//!   at the request's `approval` record. Whoever sets the request's
+//!   `counted` mark, once the record is in the run's chain, is the one
+//!   that counts (the delta read of #444 at `4d07f52c`): a denial (the
+//!   person's `deny`, or the request's expiry) adds one, of the plan's
+//!   first site that asks; an approval resets.
+//! - A claimer that finds the mark set counts nothing; one that finds the
+//!   record with the mark unset counts, whoever wrote the record, so a
+//!   claimer stopped between the record and the count is counted by the
+//!   next.
 //! - A broken seal is no person's answer: it counts nothing.
-//! - What stays: a claimer stopped between the record and the count loses
-//!   that one count (data.md), and a later denial still counts.
 //!
 //! A claimer that stopped is built as the H tests of #419 build it: its
 //! row edited in the store (taken, its lease past, its plan spent or not),
