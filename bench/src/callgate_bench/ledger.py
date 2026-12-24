@@ -47,9 +47,55 @@ class LedgerError(ValueError):
 
 
 def ledger_path() -> Path:
-    """``~/.config/callgate-bench/spent.jsonl``, beside ``keys.env``."""
-    config = os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
-    return Path(config) / "callgate-bench" / "spent.jsonl"
+    """``~/.config/callgate-bench/spent.jsonl``, beside ``keys.env``, in the
+    one place both are: no variable can start a second ledger at zero (M9
+    of the review of #450)."""
+    from callgate_bench.keys import keys_file
+
+    return keys_file().parent / "spent.jsonl"
+
+
+class LedgerBusy(LedgerError):
+    """Another paid process holds the ledger."""
+
+
+class Hold:
+    """The ledger's lock (M1 of the review of #450): one paid process per
+    ledger at a time. Taken before a process's first billed request and held
+    until it exits; a second one refuses to start, naming the holder. An
+    exclusive, non-blocking ``flock`` on ``spent.lock`` beside the ledger:
+    the kernel lets it go when its holder exits, however it exits."""
+
+    def __init__(self, path: Path, who: str) -> None:
+        self.path = path
+        self.who = who
+        self.fd: int | None = None
+
+    def __enter__(self) -> Hold:
+        import fcntl
+
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        os.chmod(self.path.parent, 0o700)
+        fd = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            holder = os.pread(fd, 400, 0).decode("utf-8", "replace").strip() or "unknown"
+            os.close(fd)
+            raise LedgerBusy(
+                f"another paid process holds the ledger's lock {self.path} (pid {holder}):"
+                " one at a time, so the totals hold"
+            ) from None
+        os.ftruncate(fd, 0)
+        os.pwrite(fd, f"{os.getpid()} {self.who}\n".encode(), 0)
+        os.fsync(fd)
+        self.fd = fd
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        if self.fd is not None:
+            os.close(self.fd)
+            self.fd = None
 
 
 def read_caps(path: Path) -> dict[str, float]:
@@ -63,7 +109,9 @@ def read_caps(path: Path) -> dict[str, float]:
         if not _KEY_NAME.fullmatch(key):
             raise LedgerError(f"{path}: {key!r} is not a key variable's name")
         if not _is_number(total) or total < 0:
-            raise LedgerError(f"{path}: the total of {key} must be a number >= 0, got {total!r}")
+            raise LedgerError(
+                f"{path}: the total of {key} must be a finite number >= 0, got {total!r}"
+            )
         caps[key] = float(total)
     return caps
 
@@ -107,7 +155,9 @@ def totals_for(round_file: Path, models: Iterable[Any]) -> dict[str, float] | No
 
 
 def _is_number(value: Any) -> bool:
-    return isinstance(value, int | float) and not isinstance(value, bool) and value == value
+    import math
+
+    return isinstance(value, int | float) and not isinstance(value, bool) and math.isfinite(value)
 
 
 @dataclass
@@ -168,18 +218,41 @@ class Ledger:
         return {entry["round"] for entry in self.lines()}
 
     def init(self) -> None:
-        """An empty ledger; one that exists is never replaced."""
+        """An empty ledger; one that exists is never replaced. The file and
+        its directory are flushed to disk."""
         self.path.parent.mkdir(parents=True, exist_ok=True)
         os.chmod(self.path.parent, 0o700)
         try:
-            fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
         except FileExistsError:
             raise LedgerError(f"{self.path} exists already; it is never replaced") from None
-        os.close(fd)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        folder = os.open(self.path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(folder)
+        finally:
+            os.close(folder)
+
+    def hold(self, who: str) -> Hold:
+        """The ledger's lock, for a paid process (M1 of the review of #450)."""
+        return Hold(self.path.with_name("spent.lock"), who)
+
+    def round_spent(self, round_name: str, key: str) -> float:
+        """What round ``round_name`` has spent on ``key`` by the ledger: where
+        its cap starts when it runs again (M2 of the review of #450)."""
+        return sum(
+            entry["cost_usd"]
+            for entry in self.lines()
+            if entry["round"] == round_name and entry["key"] == key
+        )
 
     def append(self, entries: Iterable[dict[str, Any]]) -> None:
         """Appends ``entries``, then flushes them to disk, before anything
-        else is sent. The ledger must exist."""
+        else is sent. The ledger must exist, and is never followed through a
+        link (``O_NOFOLLOW``); a short write is an error."""
         self._check_file()
         data = "".join(
             json.dumps(_checked(entry, "a new line"), separators=(",", ":")) + "\n"
@@ -188,9 +261,11 @@ class Ledger:
         if not data:
             return
         try:
-            fd = os.open(self.path, os.O_WRONLY | os.O_APPEND)
+            fd = os.open(self.path, os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW)
             try:
-                os.write(fd, data)
+                written = os.write(fd, data)
+                if written != len(data):
+                    raise LedgerError(f"the ledger {self.path} took {written} of {len(data)} bytes")
                 os.fsync(fd)
             finally:
                 os.close(fd)
@@ -250,24 +325,61 @@ def lines_from_results(directory: Path) -> tuple[str, list[dict[str, Any]]]:
     for model in manifest.get("models", []) if isinstance(manifest, dict) else []:
         if isinstance(model, dict) and isinstance(model.get("key"), str):
             keys[f"{model.get('provider')}/{model.get('id')}"] = model["key"]
-    lines = []
-    for record in records:
-        model = f"{record['model']['provider']}/{record['model']['id']}"
-        key = keys.get(model) or PROVIDERS.get(record["model"]["provider"], (None, None))[1]
+    judge = manifest.get("judge") if isinstance(manifest, dict) else None
+
+    def key_of(provider: str, model: str) -> str:
+        key = keys.get(model) or PROVIDERS.get(provider, (None, None))[1]
         if key is None:
             raise LedgerError(
                 f"{directory}: the manifest names no key for {model}, and its provider has no"
                 " default"
             )
+        return key
+
+    def judge_line(time: str, cost: float) -> dict[str, Any]:
+        if not isinstance(judge, dict) or not isinstance(judge.get("provider"), str):
+            raise LedgerError(f"{directory}: a judge's cost, and the manifest names no judge")
+        model = f"{judge['provider']}/{judge.get('id')}"
+        key = judge.get("key") if isinstance(judge.get("key"), str) else None
+        return {
+            "time": time,
+            "round": round_name,
+            "key": key or key_of(judge["provider"], model),
+            "model": model,
+            "cost_usd": cost,
+        }
+
+    lines = []
+    for record in records:
+        model = f"{record['model']['provider']}/{record['model']['id']}"
         lines.append(
             {
                 "time": record["started_at"],
                 "round": round_name,
-                "key": key,
+                "key": key_of(record["model"]["provider"], model),
                 "model": model,
                 "cost_usd": record["efficiency"]["cost_usd"],
             }
         )
+        # The judge's cost is the attempt's too, on the judge's key (M3 of
+        # the review of #450).
+        judged = record["efficiency"].get("judge_cost_usd")
+        if judged:
+            lines.append(judge_line(record["started_at"], judged))
+    # And what each regrade spent judging again.
+    regrades = directory / "regrade.jsonl"
+    if regrades.exists():
+        for number, text in enumerate(regrades.read_text(encoding="utf-8").splitlines(), 1):
+            if not text.strip():
+                continue
+            try:
+                entry = json.loads(text)
+            except ValueError:
+                raise LedgerError(f"{regrades}: line {number} is not JSON") from None
+            cost = entry.get("cost_usd") if isinstance(entry, dict) else None
+            if not _is_number(cost) or cost < 0:
+                raise LedgerError(f"{regrades}: line {number} has no cost_usd >= 0")
+            lines.append(judge_line(str(entry.get("time") or records[-1]["started_at"]), cost))
     return round_name, lines
 
 
@@ -275,12 +387,13 @@ def add_from(ledger: Ledger, directory: Path) -> int:
     """Adds ``directory``'s records, making the ledger when there is none;
     a round in the ledger already is refused. How many lines it added."""
     round_name, lines = lines_from_results(directory)
-    if ledger.exists():
-        if round_name in ledger.rounds():
-            raise LedgerError(f"round {round_name!r} is in the ledger already")
-    else:
-        ledger.init()
-    ledger.append(lines)
+    with ledger.hold(f"bench ledger add --from {directory}"):
+        if ledger.exists():
+            if round_name in ledger.rounds():
+                raise LedgerError(f"round {round_name!r} is in the ledger already")
+        else:
+            ledger.init()
+        ledger.append(lines)
     return len(lines)
 
 

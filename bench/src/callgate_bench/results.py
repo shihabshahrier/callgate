@@ -136,6 +136,12 @@ _SCHEMA: dict[str, Any] = {
                     "cost_usd": {"type": "number", "minimum": 0},
                     "cache_write_input_tokens": _COUNT,
                     "cache_read_input_tokens": _COUNT,
+                    # What the host said it charged, where it says (M4 of
+                    # the review of #450), and the judge's own usage (M3).
+                    "reported_cost_usd": {"type": "number", "minimum": 0},
+                    "judge_input_tokens": _COUNT,
+                    "judge_output_tokens": _COUNT,
+                    "judge_cost_usd": {"type": "number", "minimum": 0},
                 },
             },
             "success": _object(
@@ -213,6 +219,11 @@ _SCHEMA["properties"]["attempt_files"] = {
     "anyOf": [_RAW_FILE, {"type": "null"}],
 }
 
+
+# Optional: the outside text a harness error rests on (a stderr tail, a
+# provider's message), kept apart from the harness's own sentence, and cut
+# to size and hash by `bench export` (X1 of the review of #450).
+_SCHEMA["properties"]["harness_detail"] = {"type": ["string", "null"]}
 
 # Optional, present only for an attempt that went through the egress proxy
 # (#450): the hosts it reached, and how many requests the proxy refused,

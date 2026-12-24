@@ -90,20 +90,31 @@ def export(results: Path, out: Path) -> dict[str, Any]:
         records = read_records(results)
     except ReportError as err:
         raise ExportError(str(err)) from None
+    _check_top_level(results)
     out.mkdir(parents=True)
     written: list[str] = []
     for name in TOP_LEVEL:
-        if (results / name).is_file():
+        if not (results / name).is_file():
+            continue
+        if name == "results.jsonl":
+            (out / name).write_bytes(_records_cut(results / name))
+        else:
             shutil.copyfile(results / name, out / name)
-            written.append(name)
+        written.append(name)
     transcripts = []
     for record in records:
         relative = record["transcript"]["path"]
         source = results / relative
         try:
-            text = source.read_text(encoding="utf-8")
+            raw = source.read_bytes()
+            text = raw.decode("utf-8")
         except (OSError, UnicodeDecodeError) as err:
             raise ExportError(f"cannot read {source}: {err}") from None
+        # The transcript the record names, or none (X2 of the review of #450).
+        if hashlib.sha256(raw).hexdigest() != record["transcript"]["sha256"]:
+            raise ExportError(
+                f"{source}'s SHA-256 is not the one its record names: it changed since the run"
+            )
         keep = redistributable(record["suite"])
         exported, count = export_transcript(text, keep)
         target = out / relative
@@ -133,3 +144,59 @@ def export(results: Path, out: Path) -> dict[str, Any]:
     }
     (out / "export.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
     return summary
+
+
+def _records_cut(path: Path) -> bytes:
+    """``results.jsonl`` with each record's ``harness_detail`` (outside text:
+    a stderr tail, a provider's message) cut to its size and hash, for every
+    suite (X1 of the review of #450). A record without one goes byte for
+    byte."""
+    out = []
+    for line in path.read_bytes().split(b"\n"):
+        if not line.strip():
+            out.append(line)
+            continue
+        record = json.loads(line)
+        detail = record.get("harness_detail")
+        if not isinstance(detail, str):
+            out.append(line)
+            continue
+        record["harness_detail"] = {"cut": cut(detail)}
+        out.append(json.dumps(record, ensure_ascii=False).encode("utf-8"))
+    return b"\n".join(out)
+
+
+def _check_top_level(results: Path) -> None:
+    """``manifest.json`` and ``regrade.jsonl`` as strictly as the records
+    are read, before anything is copied (X2 of the review of #450)."""
+    import math
+
+    manifest = results / "manifest.json"
+    if manifest.is_file():
+        try:
+            data = json.loads(manifest.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, ValueError) as err:
+            raise ExportError(f"cannot read {manifest}: {err}") from None
+        if not isinstance(data, dict) or not isinstance(data.get("round"), str):
+            raise ExportError(f"{manifest} is not a round's manifest")
+    regrades = results / "regrade.jsonl"
+    if regrades.is_file():
+        try:
+            lines = regrades.read_text(encoding="utf-8").splitlines()
+        except (OSError, UnicodeDecodeError) as err:
+            raise ExportError(f"cannot read {regrades}: {err}") from None
+        for number, text in enumerate(lines, start=1):
+            if not text.strip():
+                continue
+            try:
+                entry = json.loads(text)
+            except ValueError:
+                raise ExportError(f"{regrades}: line {number} is not JSON") from None
+            cost = entry.get("cost_usd") if isinstance(entry, dict) else None
+            if (
+                not isinstance(cost, int | float)
+                or isinstance(cost, bool)
+                or not math.isfinite(cost)
+                or cost < 0
+            ):
+                raise ExportError(f"{regrades}: line {number} has no cost_usd >= 0")

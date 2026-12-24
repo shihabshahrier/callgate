@@ -96,6 +96,7 @@ def main(argv: list[str] | None = None) -> int:
     plan = build_plan(config)
 
     spending = _spending(config, plan, real=not args.dry_run)
+    uncached = _uncached(config)
     if args.dry_run:
         if args.json:
             print(json.dumps(plan.to_json(), indent=2))
@@ -103,6 +104,11 @@ def main(argv: list[str] | None = None) -> int:
             print(plan.to_text())
             for line in spending.lines:
                 print(line)
+            for model in uncached:
+                print(
+                    f"cache prices:   {model} has none (cache_write_usd_per_mtok,"
+                    " cache_read_usd_per_mtok); a real run refuses"
+                )
         if spending.refused is not None:
             print(f"bench: error: round {config.name!r}: {spending.refused}", file=sys.stderr)
             return spending.code
@@ -110,6 +116,15 @@ def main(argv: list[str] | None = None) -> int:
 
     # Everything below is checked before anything that could reach the
     # network or spend money.
+    if uncached:
+        print(
+            f"bench: error: round {config.name!r} refused: {', '.join(uncached)} is billed and"
+            " its requests are cached, so its price table needs cache_write_usd_per_mtok and"
+            " cache_read_usd_per_mtok, from the provider's pricing page (M5 of the review of"
+            " #450)",
+            file=sys.stderr,
+        )
+        return CONFIG_ERROR
     if not plan.within_budget:
         budgets = plan.budgets
         over = ", ".join(
@@ -177,6 +192,25 @@ class Spending:
     def refuse(self, why: str, code: int = OVER_BUDGET) -> Spending:
         self.refused, self.code = why, code
         return self
+
+
+def _uncached(config) -> list[str]:
+    """The billed models whose requests are cached (Anthropic's, item 1 on
+    #12) and whose price table gives no cache prices: every cost figure
+    would price a cached token at the full input price (M5 of the review of
+    #450). A judge's requests are not cached."""
+    from callgate_bench.ledger import loopback
+
+    out = []
+    for model in config.models:
+        price = config.prices[model]
+        if (
+            model.provider == "anthropic"
+            and not loopback(model.base_url)
+            and (price.cache_write_usd_per_mtok is None or price.cache_read_usd_per_mtok is None)
+        ):
+            out.append(str(model))
+    return out
 
 
 def _spending(config, plan, *, real: bool) -> Spending:
@@ -365,7 +399,22 @@ def _regrade(args) -> int:
     except KeysError as err:
         print(f"bench: error: {err}", file=sys.stderr)
         return CONFIG_ERROR
-    outcome = asyncio.run(regrade(config, results, attempts, key, left, ledger=ledger, total=total))
+    import contextlib
+
+    from callgate_bench.ledger import LedgerError as HeldError
+
+    # One paid process per ledger (M1 of the review of #450).
+    hold = (
+        ledger.hold(f"bench regrade {results}") if ledger is not None else contextlib.nullcontext()
+    )
+    try:
+        with hold:
+            outcome = asyncio.run(
+                regrade(config, results, attempts, key, left, ledger=ledger, total=total)
+            )
+    except HeldError as err:
+        print(f"bench: error: {err}", file=sys.stderr)
+        return CONFIG_ERROR
     print(
         f"bench: regraded {outcome.regraded} attempts into {results / 'regrade.jsonl'},"
         f" {outcome.left} left",
@@ -431,16 +480,32 @@ def _run(config, results: Path, spending: Spending) -> int:
     except KeysError as err:
         print(f"bench: error: {err}", file=sys.stderr)
         return CONFIG_ERROR
-    outcome = asyncio.run(
-        Runner(
-            config,
-            results,
-            callgate.resolve(),
-            resolved,
-            ledger=spending.ledger,
-            totals=spending.totals,
-        ).run()
+    import contextlib
+
+    from callgate_bench.ledger import LedgerError
+
+    # One paid process per ledger, from before the first billed request to
+    # the end (M1 of the review of #450).
+    hold = (
+        spending.ledger.hold(f"bench run {config.name}")
+        if spending.ledger is not None
+        else contextlib.nullcontext()
     )
+    try:
+        with hold:
+            outcome = asyncio.run(
+                Runner(
+                    config,
+                    results,
+                    callgate.resolve(),
+                    resolved,
+                    ledger=spending.ledger,
+                    totals=spending.totals,
+                ).run()
+            )
+    except LedgerError as err:
+        print(f"bench: error: round {config.name!r} refused: {err}", file=sys.stderr)
+        return CONFIG_ERROR
     print(
         f"bench: wrote {outcome.records} records to {results / 'results.jsonl'}",
         file=sys.stderr,

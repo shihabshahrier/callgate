@@ -67,6 +67,8 @@ REFUSED_RANGES = (
     "192.168.0.0/16",
     "224.0.0.0/4",
     "240.0.0.0/4",
+    # The unspecified IPv6 address (T4 of the read of #450).
+    "::/128",
     "::1",
     "fc00::/7",
     "fe80::/10",
@@ -243,8 +245,16 @@ OPEN_WEB_SUITES = ("livemcpbench",)
 
 
 def suite_egress(suite: str, hosts: tuple[str, ...] | str) -> tuple[str, ...] | str:
-    """``hosts`` as the proxy takes it, or Unrunnable for a suite that says
-    ``public`` without being on the harness's open-web list."""
+    """``hosts`` as the proxy takes it: a tuple of host names, or ``"public"``
+    for a suite on the harness's open-web list; anything else is Unrunnable
+    (E6 of the review of #450: a bare string would be one host per
+    character)."""
+    if isinstance(hosts, str) and hosts != PUBLIC:
+        raise Unrunnable(f"{suite}: egress hosts are a tuple of names or {PUBLIC!r}, not {hosts!r}")
+    if not isinstance(hosts, str) and not (
+        isinstance(hosts, tuple) and all(isinstance(h, str) and h.strip() for h in hosts)
+    ):
+        raise Unrunnable(f"{suite}: egress hosts are a tuple of names, got {hosts!r}")
     if hosts == PUBLIC and suite not in OPEN_WEB_SUITES:
         raise Unrunnable(
             f"{suite} asks for egress to any public host, which only a suite on the harness's"
@@ -253,14 +263,30 @@ def suite_egress(suite: str, hosts: tuple[str, ...] | str) -> tuple[str, ...] | 
     return hosts
 
 
-def squid_config(extra: list[str], hosts: tuple[str, ...] | str = ()) -> str:
-    """squid's configuration: refuse every address in ``REFUSED_RANGES`` and
-    ``extra`` (by the address squid resolves); allow HTTPS only to port 443,
-    as CONNECT or as an ``https://`` URL squid fetches itself, which some Node
-    clients send with ``HTTPS_PROXY``, and plain HTTP only to port 80; then
-    allow only the suite's ``hosts`` by name (a ``dstdomain`` list, #12's
-    ruling 8010989528, point 5), and refuse every other request; log every
-    request; cache nothing."""
+def squid_config(
+    extra: list[str], hosts: tuple[str, ...] | str = (), source: str | None = None
+) -> str:
+    """squid's configuration, for one attempt (#259; #12's ruling
+    8010989528, point 5; the review of #450, E1 to E3):
+
+    - it serves only ``source``, the attempt's own network: the first rule
+      refuses any other client, since the proxy also sits on the default
+      bridge, where any container could reach it;
+    - with a host list, the next rule refuses every host not on it, by name
+      and before any address check, so squid never resolves a name it
+      refuses (a lookup of ``<data>.attacker.example`` would carry data out);
+      the list is ``dstdomain -n``, so an IP-literal host never matches by
+      the reverse name its owner controls;
+    - then every address in ``REFUSED_RANGES`` and ``extra`` is refused, by
+      the address squid resolves; HTTPS only to port 443, as CONNECT or as
+      an ``https://`` URL squid fetches itself, which some Node clients send
+      with ``HTTPS_PROXY``; plain HTTP only to port 80; nothing else;
+    - what passed is allowed: the listed hosts, or for an open-web suite
+      (``"public"``) any public host; every other request is refused.
+
+    It logs every request and caches nothing."""
+    if source is None:
+        raise Unrunnable("the egress proxy needs its attempt network's subnet to serve only it")
     refused = list(dict.fromkeys([*REFUSED_RANGES, *extra]))
     public = hosts == PUBLIC
     allowed = [] if public else list(dict.fromkeys(hosts))
@@ -276,27 +302,22 @@ def squid_config(extra: list[str], hosts: tuple[str, ...] | str = ()) -> str:
             "logfile_rotate 0",
             "via off",
             "forwarded_for delete",
+            f"acl {ATTEMPT_NET_ACL} src {source}",
             "acl SSL_ports port 443",
             "acl plain_port port 80",
             "acl CONNECT method CONNECT",
             "acl http_url proto HTTP",
             "acl https_url proto HTTPS",
             "acl refused_dst dst " + " ".join(refused),
+            *([f"acl {SUITE_HOSTS_ACL} dstdomain -n " + " ".join(allowed)] if allowed else []),
+            f"http_access deny !{ATTEMPT_NET_ACL}",
+            *([f"http_access deny !{SUITE_HOSTS_ACL}"] if allowed else []),
             "http_access deny refused_dst",
             "http_access deny CONNECT !SSL_ports",
             "http_access deny !CONNECT http_url !plain_port",
             "http_access deny !CONNECT https_url !SSL_ports",
             "http_access deny !CONNECT !http_url !https_url",
-            # Only the suite's own hosts, by name; only containers on the
-            # attempt's internal network reach the proxy at all.
-            *(
-                [
-                    f"acl {SUITE_HOSTS_ACL} dstdomain " + " ".join(allowed),
-                    f"http_access allow {SUITE_HOSTS_ACL}",
-                ]
-                if allowed
-                else []
-            ),
+            *([f"http_access allow {SUITE_HOSTS_ACL}"] if allowed else []),
             # An open-web suite: any public host that passed the refusals.
             "http_access allow all" if public else "http_access deny all",
             "",
@@ -304,14 +325,16 @@ def squid_config(extra: list[str], hosts: tuple[str, ...] | str = ()) -> str:
     )
 
 
+# The attempt's own network, the one client the proxy serves.
+ATTEMPT_NET_ACL = "attempt_net"
 # The name of the suite's host list in squid's configuration.
 SUITE_HOSTS_ACL = "suite_hosts"
 
 
-def proxy_requests(access_log: Path) -> list[tuple[str, bool]]:
+def proxy_requests(access_log: Path) -> list[tuple[str, str]]:
     """Each request squid logged (one line per request: time, elapsed,
     client, ``result/status``, bytes, method, URL, ...), as its host and
-    whether squid refused it. A missing log holds none."""
+    squid's ``result/status``. A missing log holds none."""
     import urllib.parse
 
     try:
@@ -329,18 +352,31 @@ def proxy_requests(access_log: Path) -> list[tuple[str, bool]]:
         else:
             host = urllib.parse.urlsplit(target).hostname or target
         if host:
-            requests.append((host, fields[3].startswith("TCP_DENIED")))
+            requests.append((host, fields[3]))
     return requests
+
+
+def _refused(result: str) -> bool:
+    return result.startswith("TCP_DENIED")
+
+
+def _connected(result: str) -> bool:
+    """A request that reached its host: squid's status 2xx or 3xx, not a
+    refusal (E6 of the review of #450: a failed connect reached nothing)."""
+    status = result.rpartition("/")[2]
+    return not _refused(result) and status.isdigit() and 200 <= int(status) < 400
 
 
 def refused_hosts(access_log: Path) -> list[str]:
     """The hosts squid refused, each once, in the order first refused."""
-    return list(dict.fromkeys(host for host, refused in proxy_requests(access_log) if refused))
+    return list(
+        dict.fromkeys(host for host, result in proxy_requests(access_log) if _refused(result))
+    )
 
 
 def reached_hosts(access_log: Path) -> list[str]:
-    """The hosts squid let the attempt reach, each once, sorted."""
-    return sorted({host for host, refused in proxy_requests(access_log) if not refused})
+    """The hosts the attempt reached through squid, each once, sorted."""
+    return sorted({host for host, result in proxy_requests(access_log) if _connected(result)})
 
 
 def box_ip_json() -> str:
@@ -376,6 +412,20 @@ def network_subnets(inspect_json: str) -> list[str]:
             if config.get("Subnet"):
                 out.append(str(ipaddress.ip_network(config["Subnet"], strict=False)))
     return out
+
+
+def network_subnet(docker: str, network: str) -> str:
+    """``network``'s IPv4 subnet, from ``docker network inspect``'s JSON;
+    Unrunnable when it has none to name."""
+    text = _docker(docker, "network", "inspect", network)
+    try:
+        subnets = network_subnets(text)
+    except (ValueError, TypeError, AttributeError, KeyError):
+        subnets = []
+    for subnet in subnets:
+        if ipaddress.ip_network(subnet).version == 4:
+            return subnet
+    raise Unrunnable(f"docker names no IPv4 subnet for the attempt's network {network}")
 
 
 def _docker(docker: str, *args: str, stderr_too: bool = False) -> str:
@@ -421,10 +471,7 @@ class Egress:
 
     def start(self) -> str:
         image = image_ref(PROXY_SUITE, PROXY_PART)
-        refused = [*box_addresses(box_ip_json()), *docker_subnets(self.docker)]
         self.directory.mkdir(parents=True, exist_ok=True)
-        config = self.directory / "squid.conf"
-        config.write_text(squid_config(refused, self.hosts), encoding="utf-8")
         _docker(
             self.docker,
             "network",
@@ -435,6 +482,12 @@ class Egress:
             self.network,
         )
         self.created = True
+        # The proxy serves this network alone (E3 of the review of #450):
+        # its subnet, read now that it exists.
+        source = network_subnet(self.docker, self.network)
+        refused = [*box_addresses(box_ip_json()), *docker_subnets(self.docker)]
+        config = self.directory / "squid.conf"
+        config.write_text(squid_config(refused, self.hosts, source), encoding="utf-8")
         _docker(
             self.docker,
             "run",
@@ -484,7 +537,9 @@ class Egress:
 
     def refused_requests(self) -> int:
         """How many requests the proxy refused during the attempt."""
-        return sum(1 for _, refused in proxy_requests(self.directory / "access.log") if refused)
+        return sum(
+            1 for _, result in proxy_requests(self.directory / "access.log") if _refused(result)
+        )
 
     def reached(self) -> list[str]:
         """The hosts the attempt reached through the proxy."""

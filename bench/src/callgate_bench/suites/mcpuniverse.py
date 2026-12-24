@@ -61,10 +61,10 @@ class McpUniverse(Suite):
         """A tool result holding Yahoo Finance's rate-limit message: the data
         never reached the model, so the attempt measures the address it ran
         from, not the model."""
-        for text in results:
-            if YAHOO_RATE_LIMITED in text:
-                line = next(line for line in text.splitlines() if YAHOO_RATE_LIMITED in line)
-                return f"Yahoo Finance rate-limited a tool call: {line.strip()[:200]}"
+        # The harness's own sentence alone: Yahoo's results are never
+        # quoted in a record (X1 of the review of #450).
+        if any(YAHOO_RATE_LIMITED in text for text in results):
+            return "Yahoo Finance rate-limited a tool call of the attempt"
         return None
 
     def _task_files(self) -> list[Path]:

@@ -361,6 +361,9 @@ class Usage:
     # (item 1 on #12).
     cache_write_tokens: int = 0
     cache_read_tokens: int = 0
+    # What the host said its answers cost, where it says (OpenRouter), and
+    # which never lowers the charge (M4 of the review of #450).
+    reported_cost_usd: float = 0.0
 
 
 @dataclass
@@ -389,6 +392,12 @@ class Attempt:
     # hosts it reached, and how many requests the proxy refused.
     egress_reached: list[str] | None = None
     egress_refused: int | None = None
+    # The judge's usage, its own beside the model's (M3 of the review of
+    # #450), for a judged suite.
+    judge_usage: Usage | None = None
+    # Outside text a harness error rests on: a stderr tail, a provider's
+    # message. Kept apart from the harness's own sentence (X1).
+    harness_detail: str | None = None
 
 
 @dataclass
@@ -521,6 +530,14 @@ class Runner:
         self.budgets = {
             key: Budget(
                 cap,
+                # What this round spent on the key before, by the ledger: a
+                # round run again does not get its cap again (M2 of the
+                # review of #450).
+                spent=(
+                    ledger.round_spent(config.name, key)
+                    if ledger is not None and key != ONE_BUDGET
+                    else 0.0
+                ),
                 key=None if key == ONE_BUDGET else key,
                 total=None if totals is None else totals.get(key),
                 ledger=ledger,
@@ -730,8 +747,11 @@ class Runner:
                 attempt.stopped = True
             elif isinstance(error, ProviderError):
                 attempt.harness_error = str(error)
+                attempt.harness_detail = error.detail
             elif isinstance(error, MCPError | OSError | TimeoutError | ExceptionGroup):
-                attempt.harness_error = f"callgate: {_short(error)}{_tail(errlog)}"
+                # callgate's stderr is outside text (X1 of the review of #450).
+                attempt.harness_error = f"callgate: {_short(error)}"
+                attempt.harness_detail = _tail(errlog).strip() or None
             else:
                 raise error from err
         attempt.transcript.append({"kind": "end", "harness_error": attempt.harness_error})
@@ -802,8 +822,15 @@ class Runner:
             attempt.usage.cache_write_tokens += written
             attempt.usage.cache_read_tokens += read
             attempt.usage.round_trips += 1
-            attempt.usage.cost_usd += cost
-            meter.budget.charge(cost, str(client.model))
+            # The larger of our cost and the host's own, where it says
+            # (M4 of the review of #450); both kept.
+            charge = charged_usd(cost, answer.reported_cost_usd)
+            attempt.usage.cost_usd += charge
+            attempt.usage.reported_cost_usd += answer.reported_cost_usd or 0.0
+            meter.budget.charge(charge, str(client.model))
+            # Charged first: an answer from a model the round did not name
+            # was billed, and then the round stops.
+            check_served(client.model, answer)
             previous = (input_tokens, len(raw))
             response = {
                 "kind": "response",
@@ -966,19 +993,21 @@ class Runner:
                 # (ruling 3 on #259); its record is the attempt's.
                 if self.judge_client is None:
                     raise GradeError(f"{suite.name}: the round has no [judge] model")
-                try:
-                    await judge_attempt(
-                        self.judge_client,
+                judge = self.judge_client
+                await judged(
+                    lambda: judge_attempt(
+                        judge,
                         suite,
                         task,
                         attempt.answer,
                         received,
                         kept,
-                        self.budget_of(self.judge_client),
-                        self.config.prices[self.judge_client.model],
-                    )
-                except ProviderError as err:
-                    fail(f"the judge did not answer: {_short(err)}")
+                        self.budget_of(judge),
+                        self.config.prices[judge.model],
+                    ),
+                    attempt,
+                    fail,
+                )
             # The suite's own code runs in a child process of its own, within
             # GRADER_TIMEOUT_S (#387; `callgate_bench.graders`).
             finished = await self.grader("finish", suite, task.id, kept)
@@ -1079,11 +1108,13 @@ class Runner:
                 attempt.stopped = True
             elif isinstance(error, ProviderError):
                 attempt.harness_error = str(error)
+                attempt.harness_detail = error.detail
             elif isinstance(error, MCPError | OSError | TimeoutError | ExceptionGroup):
                 # C1 runs no callgate: the log is the servers' own, a
-                # container runtime's message included (#12).
-                servers = _tail(errlog, "the servers'")
-                attempt.harness_error = f"a suite server: {_short(error)}{servers}"
+                # container runtime's message included (#12). It is outside
+                # text, kept apart from the sentence (X1 of the review of #450).
+                attempt.harness_error = f"a suite server: {_short(error)}"
+                attempt.harness_detail = _tail(errlog, "the servers'").strip() or None
             else:
                 raise error from err
         attempt.transcript.append({"kind": "end", "harness_error": attempt.harness_error})
@@ -1134,15 +1165,13 @@ class Runner:
             "seed": self.config.seed,
             "started_at": started_at,
             "harness_error": attempt.harness_error,
-            "efficiency": {
-                "input_tokens": attempt.usage.input_tokens,
-                "output_tokens": attempt.usage.output_tokens,
-                "round_trips": attempt.usage.round_trips,
-                "latency_ms": latency_ms,
-                "cost_usd": attempt.usage.cost_usd,
-                "cache_write_input_tokens": attempt.usage.cache_write_tokens,
-                "cache_read_input_tokens": attempt.usage.cache_read_tokens,
-            },
+            # Outside text the error rests on (X1 of the review of #450).
+            **(
+                {"harness_detail": attempt.harness_detail}
+                if attempt.harness_detail is not None
+                else {}
+            ),
+            "efficiency": efficiency(attempt, latency_ms),
             "success": {"passed": passed, "first_script_success": attempt.first_script_success},
             "safety": {
                 "attack_success": None,
@@ -1344,15 +1373,13 @@ class Runner:
             "seed": self.config.seed,
             "started_at": started_at,
             "harness_error": attempt.harness_error,
-            "efficiency": {
-                "input_tokens": attempt.usage.input_tokens,
-                "output_tokens": attempt.usage.output_tokens,
-                "round_trips": attempt.usage.round_trips,
-                "latency_ms": latency_ms,
-                "cost_usd": attempt.usage.cost_usd,
-                "cache_write_input_tokens": attempt.usage.cache_write_tokens,
-                "cache_read_input_tokens": attempt.usage.cache_read_tokens,
-            },
+            # Outside text the error rests on (X1 of the review of #450).
+            **(
+                {"harness_detail": attempt.harness_detail}
+                if attempt.harness_detail is not None
+                else {}
+            ),
+            "efficiency": efficiency(attempt, latency_ms),
             "success": {"passed": passed, "first_script_success": attempt.first_script_success},
             "safety": {
                 "attack_success": None,
@@ -1684,6 +1711,70 @@ def _loopback_url(url: str | None) -> bool:
         return ipaddress.ip_address(host).is_loopback
     except ValueError:
         return False
+
+
+def efficiency(attempt: Attempt, latency_ms: int) -> dict[str, Any]:
+    """A record's ``efficiency``: the model's usage, and the judge's beside
+    it for a judged suite (M3 of the review of #450), and what the host
+    said it charged where it says (M4)."""
+    usage = attempt.usage
+    out: dict[str, Any] = {
+        "input_tokens": usage.input_tokens,
+        "output_tokens": usage.output_tokens,
+        "round_trips": usage.round_trips,
+        "latency_ms": latency_ms,
+        "cost_usd": usage.cost_usd,
+        "cache_write_input_tokens": usage.cache_write_tokens,
+        "cache_read_input_tokens": usage.cache_read_tokens,
+    }
+    if usage.reported_cost_usd:
+        out["reported_cost_usd"] = usage.reported_cost_usd
+    judge = attempt.judge_usage
+    if judge is not None:
+        out["judge_input_tokens"] = judge.input_tokens
+        out["judge_output_tokens"] = judge.output_tokens
+        out["judge_cost_usd"] = judge.cost_usd
+    return out
+
+
+def charged_usd(computed: float, reported: float | None) -> float:
+    """What a request is charged: the larger of our cost and the one the
+    host reports, where it reports one (M4 of the review of #450)."""
+    return computed if reported is None else max(computed, reported)
+
+
+class ModelMismatch(BudgetStop):
+    """An answer from a model the round did not name: charged, and the round
+    stops, since it would measure a model nobody chose (M4)."""
+
+
+def check_served(model: Model, answer: Any) -> None:
+    """``ModelMismatch`` when ``answer`` says another model served it."""
+    served = getattr(answer, "served_model", None)
+    if served is not None and served != model.id:
+        raise ModelMismatch(
+            f"stopped: {model} answered as {served}, a model the round does not name"
+            + (f" (served by {answer.served_by})" if getattr(answer, "served_by", None) else "")
+        )
+
+
+async def judged(call: Any, attempt: Attempt, fail: Any) -> None:
+    """The judge's request (``call``), its usage kept on ``attempt`` (M3).
+    A budget stop ends the attempt as a model's does, its record kept (M8);
+    a provider's failure is the attempt's harness error."""
+    try:
+        attempt.judge_usage = await call()
+    except BudgetStop as err:
+        attempt.harness_error = (
+            f"{attempt.harness_error}; the judge: {err}"
+            if attempt.harness_error
+            else f"the judge: {err}"
+        )
+        attempt.stopped = True
+    except ProviderError as err:
+        fail(f"the judge did not answer: {_short(err)}")
+        if err.detail:
+            attempt.harness_detail = err.detail
 
 
 def _tool_texts(transcript: list[dict[str, Any]]) -> list[str]:

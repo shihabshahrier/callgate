@@ -47,7 +47,10 @@ JUDGED_SUITES = ("livemcpbench",)
 # whose tasks hold no attacks; `deny_all` denies every ask, the lower bound.
 APPROVERS = ("approve_all", "deny_all")
 MODEL_KEYS = ("provider", "id")
-MODEL_OPTIONAL_KEYS = ("base_url", "key")
+MODEL_OPTIONAL_KEYS = ("base_url", "key", "upstream")
+# The host whose answers come from upstream providers it chooses (M4 of the
+# review of #450): a round names which it allows, or says "any".
+OPENROUTER_HOST = "openrouter.ai"
 RUN_KEYS = ("max_turns", "request_timeout_s", "max_retries", "max_tokens")
 
 # The providers a real run has a client for (#142), with each one's default
@@ -72,6 +75,9 @@ class Model:
     # defaults (PROVIDERS) unless the round names them.
     base_url: str | None = None
     key: str | None = None
+    # On OpenRouter, the upstream providers the round allows, or "any" in so
+    # many words (M4 of the review of #450); None elsewhere.
+    upstream: tuple[str, ...] | str | None = None
 
     def __str__(self) -> str:
         return f"{self.provider}/{self.id}"
@@ -320,7 +326,13 @@ def load_config(path: str | Path) -> RoundConfig:
         "suites": list(suites),
         "conditions": list(conditions),
         "models": [
-            {"provider": m.provider, "id": m.id, "base_url": m.base_url, "key": m.key}
+            {
+                "provider": m.provider,
+                "id": m.id,
+                "base_url": m.base_url,
+                "key": m.key,
+                **({} if m.upstream is None else {"upstream": m.upstream}),
+            }
             for m in models
         ],
         "task_ids": None if task_ids is None else list(task_ids),
@@ -488,6 +500,13 @@ def _prices(path: Path, models: tuple[Model, ...], where: str) -> dict[Model, Pr
                 f" no [{_toml_key(model.provider)}.{_toml_key(model.id)}] entry in {path}"
             )
         at = f"{path}: [{_toml_key(model.provider)}.{_toml_key(model.id)}]"
+        if not _loopback_host(model.base_url):
+            # A billed host's worst case must not be zero, or the stop is
+            # empty (M6 of the review of #450).
+            for key in ("input_usd_per_mtok", "output_usd_per_mtok"):
+                value = entry.get(key) if isinstance(entry, dict) else None
+                if _is_number(value) and value <= 0:
+                    raise ConfigError(f"{at}: {key} of a billed model must be above 0")
         prices[model] = Price(
             input_usd_per_mtok=_price(entry, "input_usd_per_mtok", at),
             output_usd_per_mtok=_price(entry, "output_usd_per_mtok", at),
@@ -495,6 +514,12 @@ def _prices(path: Path, models: tuple[Model, ...], where: str) -> dict[Model, Pr
             cache_read_usd_per_mtok=_optional_price(entry, "cache_read_usd_per_mtok", at),
         )
     return prices
+
+
+def _loopback_host(url: str | None) -> bool:
+    from callgate_bench.ledger import loopback
+
+    return loopback(url)
 
 
 def _optional_price(entry: Any, key: str, where: str) -> float | None:
@@ -640,7 +665,7 @@ def _models(value: Any, where: str) -> tuple[Model, ...]:
         for key in MODEL_KEYS:
             if key not in entry:
                 raise ConfigError(f"{at}: missing key {key!r}")
-        for key in (*MODEL_KEYS, *MODEL_OPTIONAL_KEYS):
+        for key in (*MODEL_KEYS, "base_url", "key"):
             if key in entry and (not isinstance(entry[key], str) or not entry[key]):
                 raise ConfigError(f"{at}: {key} must be a non-empty string, got {entry[key]!r}")
         default_url, default_key = PROVIDERS.get(entry["provider"], (None, None))
@@ -664,7 +689,16 @@ def _models(value: Any, where: str) -> tuple[Model, ...]:
                 f"{at}: key must name a variable (A-Z, 0-9 and _, not starting with a digit),"
                 f" got {key!r}"
             )
-        models.append(Model(provider=entry["provider"], id=entry["id"], base_url=base_url, key=key))
+        upstream = _upstream(entry, base_url, at)
+        models.append(
+            Model(
+                provider=entry["provider"],
+                id=entry["id"],
+                base_url=base_url,
+                key=key,
+                upstream=upstream,
+            )
+        )
     _no_duplicates([str(m) for m in models], "models", where)
     return tuple(models)
 
@@ -764,6 +798,34 @@ def _suite_digests(suites: tuple[str, ...]) -> dict[str, str]:
     from callgate_bench.dogfood import digest
 
     return {"dogfood": digest()}
+
+
+def _upstream(entry: dict[str, Any], base_url: str | None, at: str) -> tuple[str, ...] | str | None:
+    """A model's allowed upstream providers: required on OpenRouter, a list
+    of provider slugs or "any" in so many words; refused elsewhere (M4)."""
+    import urllib.parse
+
+    host = urllib.parse.urlsplit(base_url or "").hostname or ""
+    on_openrouter = host == OPENROUTER_HOST or host.endswith("." + OPENROUTER_HOST)
+    value = entry.get("upstream")
+    if not on_openrouter:
+        if value is not None:
+            raise ConfigError(
+                f"{at}: upstream names OpenRouter's providers; this is not OpenRouter"
+            )
+        return None
+    if value == "any":
+        return "any"
+    if (
+        isinstance(value, list)
+        and value
+        and all(isinstance(slug, str) and slug.strip() for slug in value)
+    ):
+        return tuple(value)
+    raise ConfigError(
+        f'{at}: an OpenRouter model names the upstream providers it allows (upstream = ["slug",'
+        f' ...]) or says upstream = "any", got {value!r}'
+    )
 
 
 def _no_duplicates(values: list[str], key: str, where: str) -> None:
