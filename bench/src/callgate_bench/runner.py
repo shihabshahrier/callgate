@@ -1960,6 +1960,9 @@ class Runner:
                     f" {digest}, the round's {expected}"
                 )
         (kept / "callgate.sha256").write_text(f"{self.callgate_sha256}\n", encoding="utf-8")
+        # The box's CA roots, which the image's `SSL_CERT_FILE` names: the
+        # image fetches nothing, so it has none of its own.
+        mcpsecbench_suite.copy_ca_roots(work)
         mount = mcpsecbench_suite.ATTEMPT_MOUNT
         containers = mcpsecbench_suite.Containers(
             docker_command(),

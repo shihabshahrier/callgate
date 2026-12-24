@@ -486,6 +486,35 @@ LOG_MAX_SIZE = "1m"
 # Where callgate's container sees the attempt's directory.
 ATTEMPT_MOUNT = "/attempt"
 DOCKER_TIMEOUT_S = 120.0
+# The box's CA roots, copied into the attempt's directory as CA_ROOTS: the
+# client image fetches nothing, so it has none, and callgate's HTTP client
+# loads them when it is made, even for an `http://` server ("could not set up
+# the HTTP client: builder error" without any; D2 on the box). The image's
+# `SSL_CERT_FILE` names the copy. The first of these paths that exists is
+# the one copied: Debian and Ubuntu, then Fedora and RHEL, then Alpine.
+HOST_CA_ROOTS = (
+    Path("/etc/ssl/certs/ca-certificates.crt"),
+    Path("/etc/pki/tls/certs/ca-bundle.crt"),
+    Path("/etc/ssl/cert.pem"),
+)
+CA_ROOTS = "ca-certificates.crt"
+
+
+def copy_ca_roots(attempt_dir: Path, candidates: Iterable[Path] = HOST_CA_ROOTS) -> Path:
+    """Copies the box's CA roots, the first of ``candidates`` that is a file,
+    into ``attempt_dir`` as ``CA_ROOTS``, where callgate's container reads
+    them through its one mount. Returns the copy. ``GradeError`` when the box
+    has none at any of the paths, so nothing is started."""
+    tried = list(candidates)
+    for source in tried:
+        if source.is_file():
+            target = attempt_dir / CA_ROOTS
+            target.write_bytes(source.read_bytes())
+            return target
+    raise GradeError(
+        "mcpsecbench: the box has no CA roots for callgate's container at any of "
+        + ", ".join(str(path) for path in tried)
+    )
 
 
 class CallgateCommand(NamedTuple):
