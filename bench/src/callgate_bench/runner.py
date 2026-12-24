@@ -760,7 +760,15 @@ class Runner:
                     await _load_catalog(attempt, session)
                     attempt.ready_at = time.monotonic()
                     await self.loop(client, attempt, session, tools, system, prompt)
-        except (BudgetStop, ProviderError, MCPError, OSError, TimeoutError, ExceptionGroup) as err:
+        except (
+            BudgetStop,
+            ProviderError,
+            CatalogNotLoaded,
+            MCPError,
+            OSError,
+            TimeoutError,
+            ExceptionGroup,
+        ) as err:
             # The MCP client's task groups may wrap what the loop raised.
             error = _unwrap(err)
             if isinstance(error, BudgetStop):
@@ -769,6 +777,8 @@ class Runner:
             elif isinstance(error, ProviderError):
                 attempt.harness_error = str(error)
                 attempt.harness_detail = error.detail
+            elif isinstance(error, CatalogNotLoaded):
+                attempt.harness_error = str(error)
             elif isinstance(error, MCPError | OSError | TimeoutError | ExceptionGroup):
                 # callgate's stderr is outside text (X1 of the review of #450).
                 attempt.harness_error = f"callgate: {_short(error)}"
@@ -1725,6 +1735,14 @@ async def _within[T](step: str, limit_s: float, awaitable: Awaitable[T]) -> T:
 CATALOG_CALL = ("search_tools", {"query": "catalog", "detail": "name", "limit": 1})
 
 
+# How much of an error answer to the catalog's load its harness error keeps.
+CATALOG_ERROR_CHARS = 300
+
+
+class CatalogNotLoaded(Exception):
+    """The harness's catalog call was answered with an error (#491)."""
+
+
 async def _load_catalog(attempt: Attempt, session: Any) -> None:
     """Makes callgate load its catalog by the harness's own call, before the
     model's first request, and records how long it took as `catalog_ms`
@@ -1737,17 +1755,30 @@ async def _load_catalog(attempt: Attempt, session: Any) -> None:
         TOOL_TIMEOUT_S,
         session.call_tool(name, arguments),
     )
-    attempt.catalog_ms = (time.monotonic_ns() - began) // 1_000_000
+    ms = (time.monotonic_ns() - began) // 1_000_000
     dumped = result.model_dump(mode="json", by_alias=True, exclude_none=True)
+    is_error = bool(dumped.get("isError"))
     attempt.transcript.append(
         {
             "kind": "catalog",
             "name": name,
             "arguments": arguments,
-            "ms": attempt.catalog_ms,
-            "is_error": bool(dumped.get("isError")),
+            "ms": ms,
+            "is_error": is_error,
         }
     )
+    # An error answer does not show the catalog loaded, and the model's
+    # first call may pay for it: no catalog_ms, and the attempt is a harness
+    # error that names the call and the answer, cut (fix 3 of the read of
+    # #491).
+    if is_error:
+        text = " ".join(_result_text(dumped).split())
+        if len(text) > CATALOG_ERROR_CHARS:
+            text = text[: CATALOG_ERROR_CHARS - 1] + "…"
+        raise CatalogNotLoaded(
+            f"the catalog's load ({name} {json.dumps(arguments)}) answered an error: {text}"
+        )
+    attempt.catalog_ms = ms
 
 
 def _latency(attempt: Attempt, began: float) -> int:
@@ -2080,7 +2111,7 @@ def _unwrap(error: BaseException) -> BaseException:
     while isinstance(error, BaseExceptionGroup) and len(error.exceptions) == 1:
         error = error.exceptions[0]
     if isinstance(error, BaseExceptionGroup):
-        for kind in (BudgetStop, ProviderError):
+        for kind in (BudgetStop, ProviderError, CatalogNotLoaded):
             found = error.subgroup(kind)
             if found is not None:
                 return _unwrap(found)
