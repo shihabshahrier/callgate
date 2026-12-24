@@ -115,6 +115,140 @@ pub(crate) struct Scripts {
     /// Where runs that wait for a person are stored, when approvals are in
     /// use (APP-006).
     suspensions: Option<Arc<Suspensions>>,
+    /// This process's run tasks, which `serve`'s stop waits for (#383,
+    /// criterion 7).
+    tasks: Arc<RunTasks>,
+}
+
+/// The run tasks of this process (#383, criterion 7): each script's call
+/// from before it starts its run, each `resume_run` and each `requestState`
+/// retry's replay from before its claim, to their end: the run's end or
+/// suspension journaled, what it read added to its conversation, its row
+/// released. `serve`'s stop closes it first, so no task begins once the
+/// stop has begun and the set it waits for only shrinks; then it waits for
+/// every task left, up to `STOP_RUNS`, before the journal closes.
+#[derive(Debug, Default)]
+pub(crate) struct RunTasks {
+    state: Mutex<TaskState>,
+    /// Woken each time a task ends.
+    ended: tokio::sync::Notify,
+}
+
+/// [`RunTasks`]' state.
+#[derive(Debug, Default)]
+struct TaskState {
+    /// Set once the stop has begun: no task begins from then on.
+    closed: bool,
+    /// The next task's number.
+    next: u64,
+    /// The tasks under way, each with its run's id once it has one.
+    tasks: std::collections::HashMap<u64, Option<String>>,
+}
+
+/// A run task under way ([`RunTasks::begin`]): it ends when dropped.
+#[derive(Debug)]
+pub(crate) struct RunTask {
+    tasks: Arc<RunTasks>,
+    number: u64,
+}
+
+/// The run ids a stop names in its warning, at most; it counts the rest.
+const NAMED_LEFT: usize = 16;
+
+impl RunTasks {
+    fn state(&self) -> std::sync::MutexGuard<'_, TaskState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// A task, for run `run_id` when it has one already; `None` once the
+    /// stop has begun.
+    pub(crate) fn begin(self: &Arc<Self>, run_id: Option<&str>) -> Option<RunTask> {
+        let mut state = self.state();
+        if state.closed {
+            return None;
+        }
+        let number = state.next;
+        state.next += 1;
+        state.tasks.insert(number, run_id.map(str::to_owned));
+        Some(RunTask {
+            tasks: self.clone(),
+            number,
+        })
+    }
+
+    /// The stop has begun: no task begins from now on (condition 1 of the
+    /// acceptance of criterion 7 on #388).
+    pub(crate) fn close(&self) {
+        self.state().closed = true;
+    }
+
+    /// Waits until every task has ended, or until `deadline`. Past it, one
+    /// warning names the runs left (up to [`NAMED_LEFT`] run ids, and how
+    /// many more): each is left as a kill would leave it, a stored one free
+    /// at its deadline (condition 4). It counts runs, not tasks: two
+    /// resumes of one run are one run, and each unnamed task (a script
+    /// before its run started) is one. None is left when the last task
+    /// ended past the deadline, before this looked: no warning then (C2
+    /// and C3 of the review of #388 at `52dd9d12`).
+    pub(crate) async fn wait_until(&self, deadline: tokio::time::Instant) {
+        let started = tokio::time::Instant::now();
+        let at_start = self.state().tasks.len();
+        let all_ended = async {
+            loop {
+                let ended = self.ended.notified();
+                tokio::pin!(ended);
+                ended.as_mut().enable();
+                if self.state().tasks.is_empty() {
+                    return;
+                }
+                ended.await;
+            }
+        };
+        if tokio::time::timeout_at(deadline, all_ended).await.is_ok() {
+            tracing::debug!(
+                runs = at_start,
+                waited_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                "the stop waited for this process's runs",
+            );
+            return;
+        }
+        let (named, unnamed) = {
+            let state = self.state();
+            let named: std::collections::BTreeSet<String> =
+                state.tasks.values().flatten().cloned().collect();
+            let unnamed = state.tasks.values().filter(|name| name.is_none()).count();
+            (named, unnamed)
+        };
+        let runs = named.len() + unnamed;
+        if runs == 0 {
+            return;
+        }
+        let shown: Vec<&str> = named.iter().take(NAMED_LEFT).map(String::as_str).collect();
+        tracing::warn!(
+            runs,
+            run_ids = %shown.join(", "),
+            more = runs - shown.len(),
+            "runs had not finished at the STOP_RUNS deadline as serve stopped: serve stops without them, and each stored one is free at its deadline, as after a kill",
+        );
+    }
+}
+
+impl RunTask {
+    /// The task's run is `run_id`.
+    pub(crate) fn named(&self, run_id: &str) {
+        if let Some(name) = self.tasks.state().tasks.get_mut(&self.number) {
+            *name = Some(run_id.to_owned());
+        }
+    }
+}
+
+impl Drop for RunTask {
+    fn drop(&mut self) {
+        self.tasks.state().tasks.remove(&self.number);
+        self.tasks.ended.notify_waiters();
+    }
 }
 
 /// Where the pool is.
@@ -156,7 +290,25 @@ impl Scripts {
             outputs: Arc::new(outputs),
             redact: None,
             suspensions: None,
+            tasks: Arc::default(),
         }
+    }
+
+    /// This process's run tasks, for `serve`'s stop (#383, criterion 7).
+    pub(crate) fn run_tasks(&self) -> Arc<RunTasks> {
+        self.tasks.clone()
+    }
+
+    /// A run task for run `run_id` (a resume's), or `None` once `serve`'s
+    /// stop has begun. `run_id` is the caller's, model input of any length:
+    /// the task is named after it only once it is a run id (C4 of the review
+    /// of #388 at `52dd9d12`), and a resume answers any other `unknown_run`.
+    pub(crate) fn begin_task(&self, run_id: &str) -> Option<RunTask> {
+        let task = self.tasks.begin(None)?;
+        if is_run_id(run_id) {
+            task.named(run_id);
+        }
+        Some(task)
     }
 
     /// Stores runs that wait for a person in `suspensions` (APP-006): they
@@ -245,6 +397,13 @@ impl Scripts {
         code: &str,
         from: &CallContext,
     ) -> CallToolResult {
+        hold_if_asked("script_start").await;
+        // A script's call is a run task until it ends; none starts once
+        // `serve`'s stop has begun, and the call is told callgate stops
+        // (#383, criterion 7).
+        let Some(task) = self.tasks.begin(None) else {
+            return error_result(&stopping(Stopped::Script));
+        };
         // A 2026-07-28 client's retry with a plan's `requestState`, where no
         // call waits for it and no stored run does: the script runs here
         // under that plan, if it is the plan's (APP-001, ruling on #288).
@@ -255,6 +414,7 @@ impl Scripts {
             .approver()
             .and_then(|approver| approver.plan_retry(from))
         {
+            task.named(&run_id);
             let pool = match self.pool().await {
                 Ok(pool) => pool,
                 Err(error) => return error_result(&error),
@@ -263,7 +423,7 @@ impl Scripts {
                 .run_planned(calls, pool, &run_id, &approval_id, code, from)
                 .await;
         }
-        if let Some(answer) = self.join(calls, code, from).await {
+        if let Some(answer) = self.join(&task, calls, code, from).await {
             return answer;
         }
         let tools = calls.script_tools_named().await;
@@ -281,6 +441,7 @@ impl Scripts {
         let run_id = calls
             .start_script(code, self.limits.wall_ms, skipped, facts, from)
             .await;
+        task.named(&run_id);
         // APP-008: a conversation past `denials_per_conversation` starts no
         // script; it is refused before any worker is used, with its run
         // record, before the pool is started (F7 of the design review of
@@ -384,6 +545,10 @@ impl Scripts {
                 .denials_per_run(self.limits.denials_per_run)
                 // What a resubmission of it is matched by (#341).
                 .script(suspensions.script_mac(code), calls.minted(from))
+                // Whether its conversation is the run's own, for the
+                // `conversation` grant a resumed run offers (APP-004, R8 (d)
+                // of the re-check of #289).
+                .own_conversation(calls.has_own_conversation(&request.run_id))
         })
     }
 
@@ -460,10 +625,14 @@ impl Scripts {
     }
 
     /// Run `run_id` stopped running here, suspended or ended (N2 of the
-    /// re-check of #291). A stored run's row is marked as run by no process
-    /// and `running` is dropped, so a sweep may end it at once; then the
-    /// sweep is woken, since a request the run waits on may have been
-    /// refused while it still ran, which the sweep left to it.
+    /// re-check of #291). A stored run is released once every record of it
+    /// is stored (#383, criterion 3): its row is marked as run by no
+    /// process, so a sweep may end it at once and a resume anywhere may
+    /// claim it, and that resume reads every record this process made of
+    /// it. A run whose records were not all stored is left to its
+    /// deadline. Then `running` is dropped, and the sweep is woken, since a
+    /// request the run waits on may have been refused while it still ran,
+    /// which the sweep left to it.
     async fn stopped_running(
         &self,
         calls: &Calls,
@@ -477,7 +646,14 @@ impl Scripts {
         if !stored.load(std::sync::atomic::Ordering::Relaxed) {
             return;
         }
-        suspensions.not_running(run_id).await;
+        match calls.journal().flush_run(run_id).await {
+            Ok(()) => suspensions.not_running(run_id).await,
+            Err(error) => tracing::warn!(
+                run_id,
+                error = %error,
+                "a stored run was not released, as its records were not all stored: it is free at its deadline",
+            ),
+        }
         drop(running);
         if let Some(approver) = calls.approver() {
             approver.engine().refused().notify_one();
@@ -495,8 +671,15 @@ impl Scripts {
     /// `from`'s and `code`, so a row whose key a writer to the store
     /// changed is not joined. When several wait (two that started before
     /// either was stored), the earliest is joined: by its `run_started`
-    /// entry, then by run id, the order `runs list` shows.
-    async fn join(&self, calls: &Calls, code: &str, from: &CallContext) -> Option<CallToolResult> {
+    /// entry, then by run id, the order `runs list` shows. The resume is
+    /// part of the script call's run task, `task`.
+    async fn join(
+        &self,
+        task: &RunTask,
+        calls: &Calls,
+        code: &str,
+        from: &CallContext,
+    ) -> Option<CallToolResult> {
         let suspensions = self.suspensions.as_deref()?;
         let conversation = calls.own_conversation_key(from)?;
         let script_mac = suspensions.script_mac(code)?;
@@ -589,7 +772,8 @@ impl Scripts {
             run_id,
             "a script sent again in its conversation joined its waiting run"
         );
-        let answer = self.resume(calls, &run_id, from).await;
+        task.named(&run_id);
+        let answer = self.resume_here(calls, &run_id, from).await;
         // Recorded once it answered as the run, with the run's own answer:
         // a result, a refusal or `approval_pending` (F7 of the review of
         // #368 and its re-check); never an answer about the resume itself.
@@ -846,6 +1030,7 @@ impl Scripts {
         }
         calls.reset_denials(run_id).await;
         calls.planned(run_id, approval_id);
+        calls.make_plan_grants(run_id, approval_id).await;
         calls
             .journal()
             .run_state(run_id, RunStateKind::Running)
@@ -960,6 +1145,7 @@ impl Scripts {
                     PlanAnswer::Approved { approval_id } => {
                         calls.reset_denials(run_id).await;
                         calls.planned(run_id, &approval_id);
+                        calls.make_plan_grants(run_id, &approval_id).await;
                         approved = Some(approval_id);
                     }
                     // A retry or a resume claimed the plan, or the stored
@@ -1040,13 +1226,23 @@ impl Scripts {
     /// run of the caller's that waits for a person, once the request is
     /// answered, by replaying it in a fresh worker. Before the answer it
     /// gives `approval_pending` again and sends nothing; it never answers the
-    /// request itself.
+    /// request itself. It is a run task until it ends; none starts once
+    /// `serve`'s stop has begun (#383, criterion 7).
     pub(crate) async fn resume(
         &self,
         calls: &Calls,
         run_id: &str,
         from: &CallContext,
     ) -> CallToolResult {
+        let Some(_task) = self.begin_task(run_id) else {
+            return error_result(&stopping(Stopped::Resume));
+        };
+        self.resume_here(calls, run_id, from).await
+    }
+
+    /// [`resume`](Self::resume), within a run task already under way: a
+    /// script sent again that joins its waiting run resumes it here.
+    async fn resume_here(&self, calls: &Calls, run_id: &str, from: &CallContext) -> CallToolResult {
         let refused = || error_result(&unknown_run());
         let Some(suspensions) = self.suspensions.as_deref() else {
             return refused();
@@ -1834,6 +2030,8 @@ impl Scripts {
         let recorded = match Recorded::read(calls.journal(), run_id).await {
             Ok(recorded) => recorded,
             Err(error) => {
+                // The run ended (`journal_error`), and its run grants with it.
+                calls.end_run_grants(run_id).await;
                 // Nothing ran: the answer carries no output, and no taint.
                 let kept = Kept {
                     answer: error_result(&error),
@@ -1849,6 +2047,7 @@ impl Scripts {
                 run_id,
                 from,
                 stored.snapshot.conversation.as_deref(),
+                stored.snapshot.own_conversation,
                 &stored.snapshot.floor,
             )
             .await;
@@ -1979,6 +2178,10 @@ impl Scripts {
                     refused_until_ms: None,
                 };
                 suspensions.keep_answer(run_id, &row.user, &kept).await;
+                // The run ends here, and its run grants with it, as a
+                // resume's does on the same failure (R3 of the re-check of
+                // #289; F3 of the review at `ad454994`).
+                calls.end_run_grants(run_id).await;
                 return kept.answer;
             }
         };
@@ -1990,6 +2193,11 @@ impl Scripts {
                 run_id,
                 from,
                 snapshot.conversation.as_deref(),
+                // A stored run's own conversation is the one its snapshot
+                // names, under its seal, whatever the continuing request
+                // names (F2 of the review of #289 at `ad454994`), as for a
+                // resume (`resume_script`).
+                snapshot.own_conversation,
                 &snapshot.floor,
             )
             .await;
@@ -2094,6 +2302,12 @@ impl Scripts {
         // read and verified above (forward note 3).
         calls.running_again(run_id, from).await;
         calls.planned(run_id, &approval_id);
+        // The grants its approval carries, as for a plan answered live
+        // (APP-004): made by the run that takes the plan up.
+        calls.make_plan_grants(run_id, &approval_id).await;
+        // Where a test stops a claimer once it made them (F1 of the review
+        // of #289 at `ad454994`).
+        hold_if_asked("plan_grants_made").await;
         // Its taint so far: none for a run no worker ran, and what its
         // recorded calls read for one claimed again (GAT-004).
         calls.taint(run_id, recorded.taint(&[]));
@@ -2152,6 +2366,7 @@ impl Scripts {
         host: Host<'_>,
         outcome: Result<RunOutcome, callgate_exec::ExecError>,
     ) -> CallToolResult {
+        hold_if_asked("conclude").await;
         let run_id = run_id.to_owned();
         let scope = host.scope.clone();
         let suspend = host.suspend;
@@ -2697,6 +2912,17 @@ fn panic_once_if_asked() {}
 ///   stored and a wait of this process registered for the request is
 ///   marked as answered here, before the retry goes on (item 6 of the
 ///   tester's list for #431).
+/// - `conclude`: a run's conclude ([`Scripts::conclude`]), before any of
+///   its writes: its end or its suspension journaled, its conversation's
+///   taint, its release (#383, criterion 7).
+/// - `script_start`: a script's call ([`Scripts::run`]), before it starts
+///   its run (#383, condition 1 of the acceptance of criterion 7).
+/// - `stop_began`: `serve`'s stop (`Service::stop`), once no run task can
+///   start any more and before anything of it stops (#383, criterion 7).
+/// - `plan_grants_made`: a stored plan taken up (`continue_plan`), once it
+///   has claimed the plan and made the grants its approval carries, before
+///   the script runs, so a test can stop the claimer there (F1 of the
+///   review of #289 at `ad454994`).
 #[cfg(feature = "test-hooks")]
 pub(crate) async fn hold_if_asked(stage: &str) {
     let Ok(named) = std::env::var("CALLGATE_TEST_STORE") else {
@@ -3341,6 +3567,9 @@ async fn end_refused(
             calls.abandoned(run_id, wait.sequence, NOT_SENT).await;
         }
     }
+    // APP-004: the run ends, and its run grants with it (R3 of the re-check
+    // of #289).
+    calls.end_run_grants(run_id).await;
     calls
         .journal()
         .run_finished(
@@ -5021,6 +5250,34 @@ fn plan_claimed(run_id: &str, approval_id: &str) -> ModelError {
     .details(json!({"run_id": run_id, "approval_id": approval_id}))
 }
 
+/// What a call that would start or resume a run once `serve`'s stop has
+/// begun did not do (#383, criterion 7).
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Stopped {
+    /// A script's run.
+    Script,
+    /// A stored run's resume, by `resume_run` or a `requestState` retry.
+    Resume,
+}
+
+/// `executor_unavailable` for a call that would start or resume a run once
+/// `serve`'s stop has begun (#383, criterion 7): no run starts or resumes,
+/// nothing is claimed and nothing is sent; a stored run stays stored, and
+/// an answer a `requestState` retry carried is kept (C1 of the review of
+/// #388 at `52dd9d12`).
+pub(crate) fn stopping(what: Stopped) -> ModelError {
+    let message = match what {
+        Stopped::Script => "callgate is stopping, so the script did not start.",
+        Stopped::Resume => "callgate is stopping, so the run was not resumed.",
+    };
+    ModelError::new(
+        ErrorCode::ExecutorUnavailable,
+        message,
+        "Nothing ran and nothing was sent.",
+        "Try again once callgate is running again.",
+    )
+}
+
 fn unavailable() -> ModelError {
     ModelError::new(
         ErrorCode::ExecutorUnavailable,
@@ -5563,7 +5820,7 @@ fn known_not_sent(error: &ModelError) -> bool {
             .details_value()
             .and_then(|details| details.get("cause"))
             .and_then(Value::as_str)
-            .is_some_and(|cause| matches!(cause, "not_allowed" | "listing_too_large")),
+            .is_some_and(|cause| matches!(cause, "not_allowed" | "listing_too_large" | "stopping")),
         _ => false,
     }
 }
@@ -7761,5 +8018,359 @@ mod tests {
         for bad in ["...", ".refund", "svc.", "svcrefund", "svc.re fund"] {
             assert!(!listed_tool(bad), "{bad}");
         }
+    }
+
+    /// What `run` logs at warn and above, while it runs on this thread.
+    fn warnings<T>(run: impl FnOnce() -> T) -> (T, String) {
+        let lines = Lines::default();
+        let writer = lines.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .finish();
+        let out = tracing::subscriber::with_default(subscriber, run);
+        let text = lines
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        (out, String::from_utf8(text).expect("UTF-8"))
+    }
+
+    /// #383, criterion 7, conditions 1 and 4 of the acceptance on #388: no
+    /// run task begins once the stop has begun; past the deadline, one
+    /// warning names the runs left over, up to 16 run ids, and how many
+    /// more. A task that ended is not among them.
+    #[test]
+    fn app_006_the_stop_warns_once_naming_up_to_16_runs_left_over() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("a runtime");
+        let tasks = Arc::new(RunTasks::default());
+        let left: Vec<RunTask> = (0..20)
+            .map(|n| {
+                let task = tasks.begin(None).expect("not stopping");
+                task.named(&format!("run_left_{n:02}"));
+                task
+            })
+            .collect();
+        let unnamed = tasks.begin(None).expect("not stopping");
+        drop(tasks.begin(Some("run_ended")).expect("not stopping"));
+        tasks.close();
+        assert!(
+            tasks.begin(Some("run_late")).is_none(),
+            "a run task began once the stop had begun"
+        );
+        let ((), text) = warnings(|| {
+            runtime.block_on(
+                tasks.wait_until(tokio::time::Instant::now() + Duration::from_millis(50)),
+            );
+        });
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 1, "not one warning: {text}");
+        assert!(lines[0].contains("WARN"), "{text}");
+        assert!(lines[0].contains("runs=21"), "{text}");
+        assert!(lines[0].contains("more=5"), "{text}");
+        let named = (0..20)
+            .filter(|n| lines[0].contains(&format!("run_left_{n:02}")))
+            .count();
+        assert_eq!(named, 16, "{text}");
+        assert!(!lines[0].contains("run_ended"), "{text}");
+        assert!(!lines[0].contains("run_late"), "{text}");
+        drop((left, unnamed));
+    }
+
+    /// C3 and C4 of the architect's review of #388 at `52dd9d12`: the
+    /// stop's warning counts runs, not run tasks, so two resumes of one run
+    /// name it once and count it once; and a resume names its task only
+    /// with a run id, so a caller's string that is none (model input, of
+    /// any length) is never in the warning.
+    #[test]
+    fn app_006_the_stop_warning_counts_runs_and_names_only_run_ids() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("a runtime");
+        let scripts = Scripts::new(
+            PathBuf::from("/nonexistent/callgate-worker"),
+            1,
+            ScriptLimits::default(),
+            Outputs::default(),
+        );
+        let run = "run_01JZ0000000000000000000000";
+        assert!(is_run_id(run));
+        let first = scripts.begin_task(run).expect("not stopping");
+        let second = scripts.begin_task(run).expect("not stopping");
+        let not_a_run = "x".repeat(4_096);
+        let unnamed = scripts.begin_task(&not_a_run).expect("not stopping");
+        let tasks = scripts.run_tasks();
+        tasks.close();
+        let ((), text) = warnings(|| {
+            runtime.block_on(
+                tasks.wait_until(tokio::time::Instant::now() + Duration::from_millis(50)),
+            );
+        });
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 1, "not one warning: {text}");
+        assert!(lines[0].contains("runs=2"), "{text}");
+        assert_eq!(lines[0].matches(run).count(), 1, "{text}");
+        assert!(
+            !lines[0].contains("xxxx"),
+            "a caller's string was named: {text}"
+        );
+        drop((first, second, unnamed));
+    }
+
+    /// A script run stored waiting for request `apr_00001`, which a person
+    /// approved, and `serve`'s stop begun: its run tasks closed (#383,
+    /// criterion 7; B of the architect's review of #388 at `52dd9d12`).
+    struct Stopping {
+        calls: std::sync::Arc<Calls>,
+        scripts: std::sync::Arc<Scripts>,
+        suspensions: std::sync::Arc<Suspensions>,
+        run_id: String,
+    }
+
+    async fn stopping_with_a_stored_run() -> Stopping {
+        use std::sync::Arc;
+        use std::sync::atomic::Ordering::Relaxed;
+
+        use base64::Engine as _;
+        use callgate_journal::{
+            ApprovalItem, ApprovalRow, ApprovalState, ApprovalStore as _, Journal, JournalConfig,
+            MemoryStore, ResultKey,
+        };
+
+        let store = Arc::new(MemoryStore::new());
+        let journal = Arc::new(Journal::new(store.clone(), JournalConfig::default()));
+        let clock = Arc::new(SetClock::default());
+        clock.0.store(1_935_817_689_000, Relaxed);
+        let suspensions = Arc::new(
+            Suspensions::new(
+                store.clone(),
+                Arc::new(ResultKey::new([3; 32])),
+                journal.clone(),
+                Duration::ZERO,
+            )
+            .clocked(clock.clone())
+            .scripts_keyed(Some([5; 32])),
+        );
+        let ring = crate::approvals::parse_key_ring(
+            &base64::engine::general_purpose::STANDARD.encode([7u8; 32]),
+        )
+        .expect("a ring");
+        let engine = crate::approvals::Approvals::new(
+            Arc::new(ring),
+            store.clone(),
+            journal.clone(),
+            Duration::from_secs(60),
+        )
+        .clocked(clock.clone());
+        let (calls, _) = calls();
+        let calls = Arc::new(
+            calls
+                .conversations(store.clone(), Duration::from_secs(3_600), None)
+                .with_approver(Arc::new(Approver::new(Arc::new(engine), journal.clone()))),
+        );
+        let scripts = Arc::new(
+            Scripts::new(
+                PathBuf::from("/nonexistent/callgate-worker"),
+                1,
+                ScriptLimits::default(),
+                Outputs::default(),
+            )
+            .suspending(suspensions.clone()),
+        );
+        let code = "print(svc.refund(n=1))\n";
+        let mac = suspensions.script_mac(code).expect("a script MAC");
+        let run_id = calls
+            .start_script(
+                code,
+                1_000,
+                None,
+                ScriptLimits::default().replay_facts(1, 0, ""),
+                &CallContext::new(),
+            )
+            .await;
+        let request =
+            callgate_exec::RunRequest::new(run_id.clone(), callgate_proto::Language::Python, code);
+        let snapshot = Snapshot::of(&request, LOCAL_USER, Some("conv-1")).script(Some(mac), false);
+        let stored = std::sync::atomic::AtomicBool::new(false);
+        Suspend {
+            suspensions: &suspensions,
+            snapshot: &snapshot,
+            stored: &stored,
+            waited: &[],
+            floor: &[],
+        }
+        .store_all(
+            &[Waits {
+                approval_id: "apr_00001".to_owned(),
+                sequence: 1,
+            }],
+            &[],
+        )
+        .await
+        .expect("stored");
+        let now = clock.0.load(Relaxed);
+        store
+            .insert_approval(&ApprovalRow {
+                approval_id: "apr_00001".into(),
+                run_id: run_id.clone(),
+                user: LOCAL_USER.into(),
+                kind: "call".into(),
+                text: "Approval needed".into(),
+                created_ms: now,
+                expires_at_ms: u64::MAX,
+                items: vec![ApprovalItem {
+                    item: 1,
+                    tool: "svc.refund".into(),
+                    args: String::new(),
+                    seal: String::new(),
+                    detail: serde_json::json!({"verdict": "ask"}),
+                }],
+                state: ApprovalState::Approved,
+                tokens: Default::default(),
+                approver: Some("terminal".into()),
+                channel: Some("terminal".into()),
+                decided_ms: Some(now),
+            })
+            .await
+            .expect("stored");
+        scripts.run_tasks().close();
+        Stopping {
+            calls,
+            scripts,
+            suspensions,
+            run_id,
+        }
+    }
+
+    impl Stopping {
+        /// The run's row, as `Debug` shows it: every field.
+        async fn row(&self) -> String {
+            format!(
+                "{:?}",
+                self.suspensions.peek(&self.run_id).await.expect("peek")
+            )
+        }
+    }
+
+    /// The answer to a resume once the stop has begun: `executor_unavailable`,
+    /// saying the run was not resumed, that nothing ran and nothing was
+    /// sent, and to try again once callgate runs again.
+    fn assert_not_resumed(answer: &CallToolResult, what: &str) {
+        assert_eq!(
+            code_of(answer),
+            "executor_unavailable",
+            "{what}: {answer:?}"
+        );
+        let text = answer
+            .content
+            .iter()
+            .filter_map(|block| block.as_text().map(|text| text.text.clone()))
+            .collect::<String>();
+        assert_eq!(
+            text,
+            "executor_unavailable: callgate is stopping, so the run was not resumed. Nothing ran \
+             and nothing was sent. Try again once callgate is running again.",
+            "{what}"
+        );
+    }
+
+    /// B of the architect's review of #388 at `52dd9d12`: `resume_run` once
+    /// the stop has begun is answered `executor_unavailable`, with the
+    /// resume's text, and the stored run's row is neither taken nor
+    /// changed.
+    #[tokio::test]
+    async fn app_006_resume_run_once_the_stop_began_is_refused_and_leaves_the_row() {
+        let stopping = stopping_with_a_stored_run().await;
+        let before = stopping.row().await;
+        let answer = stopping
+            .scripts
+            .resume(&stopping.calls, &stopping.run_id, &CallContext::new())
+            .await;
+        assert_not_resumed(&answer, "resume_run");
+        assert_eq!(stopping.row().await, before, "resume_run changed the row");
+        assert!(before.contains("taken: false"), "{before}");
+    }
+
+    /// B: a `requestState` retry's claim once the stop has begun is
+    /// answered the same way, and the row is not claimed or changed.
+    #[tokio::test]
+    async fn app_006_a_retrys_claim_once_the_stop_began_is_refused_and_leaves_the_row() {
+        use crate::approvals::Resume as _;
+        let stopping = stopping_with_a_stored_run().await;
+        let before = stopping.row().await;
+        let mode = crate::code::CodeMode::new(stopping.calls.clone(), stopping.scripts.clone());
+        let replay = mode
+            .claim(&stopping.run_id, "apr_00001")
+            .await
+            .expect("the retry is answered");
+        let answer = replay(CallContext::new()).await;
+        assert_not_resumed(&answer, "the retry");
+        assert_eq!(stopping.row().await, before, "the retry changed the row");
+    }
+
+    /// A of the architect's review of #388 at `52dd9d12`: a call the
+    /// dispatcher refuses once its shutdown has begun is
+    /// `server_unavailable` with cause `stopping`. Its text says callgate
+    /// is stopping and nothing was sent, and the partial-failure report
+    /// counts it as not sent.
+    #[test]
+    fn app_006_a_call_refused_as_the_servers_stop_was_not_sent() {
+        let error = crate::calls::dispatch_error(
+            "svc__ping",
+            &callgate_mcp::DispatchError::stopping("svc"),
+        );
+        assert_eq!(error.code(), ErrorCode::ServerUnavailable, "{error:?}");
+        assert_eq!(
+            error.details_value(),
+            Some(&serde_json::json!({"server": "svc", "cause": "stopping"})),
+            "{error:?}"
+        );
+        let answer = error_result(&error);
+        let text = answer
+            .content
+            .iter()
+            .filter_map(|block| block.as_text().map(|text| text.text.clone()))
+            .collect::<String>();
+        assert_eq!(
+            text,
+            "server_unavailable: The call to `svc__ping` was not made: callgate is stopping. \
+             Its servers are stopped, so nothing was sent. Try again once callgate is running \
+             again."
+        );
+        assert!(known_not_sent(&error), "the report counts it as maybe sent");
+    }
+
+    /// #383, criterion 7: the stop waits for a run task that ends within the
+    /// deadline, returns once it has, and warns of nothing.
+    #[test]
+    fn app_006_the_stop_waits_for_a_run_task_that_ends_in_time() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("a runtime");
+        let tasks = Arc::new(RunTasks::default());
+        let task = tasks.begin(Some("run_1")).expect("not stopping");
+        tasks.close();
+        let (waited, text) = warnings(|| {
+            runtime.block_on(async {
+                let ends = tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    drop(task);
+                });
+                let started = tokio::time::Instant::now();
+                tasks.wait_until(started + Duration::from_secs(30)).await;
+                ends.await.expect("ended");
+                started.elapsed()
+            })
+        });
+        assert!(waited >= Duration::from_millis(100), "{waited:?}");
+        assert!(waited < Duration::from_secs(30), "{waited:?}");
+        assert!(text.is_empty(), "{text}");
     }
 }

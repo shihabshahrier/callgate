@@ -46,7 +46,9 @@ async fn app_005_a_grant_constrains_by_key_whatever_value_it_echoes() {
         serde_json::from_slice(&receiver.delivery(1).await.body).expect("a JSON request");
     let id = request["id"].as_str().expect("id").to_owned();
 
-    let not_offered = json!({"id": id, "answer": "grant", "item": 1, "scope": "run",
+    // A direct call is offered its conversation's grant only, since a run
+    // grant would cover no later call (F7 of the review of #289).
+    let not_offered = json!({"id": id, "answer": "grant", "item": 1, "scope": "conversation",
                              "constraints": {"amount": 5}});
     let (status, body) = answer(&listen, &id, &not_offered).await;
     assert_eq!(
@@ -56,7 +58,7 @@ async fn app_005_a_grant_constrains_by_key_whatever_value_it_echoes() {
     );
     assert_eq!(setup.received("refund"), 0);
 
-    let other_value = json!({"id": id, "answer": "grant", "item": 1, "scope": "run",
+    let other_value = json!({"id": id, "answer": "grant", "item": 1, "scope": "conversation",
                              "constraints": {"order": "o-2"}});
     let (status, body) = answer(&listen, &id, &other_value).await;
     assert_eq!(status, 204, "an offered key with another value: {body}");

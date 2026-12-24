@@ -48,6 +48,31 @@ fn on_worker<T: Send + 'static>(
     rx.recv_timeout(limit).ok()
 }
 
+/// Criterion 1's stub, made five times on a worker of its own, 100 ms
+/// apart: the last stub, once the fastest of the five took under 2 s (#415;
+/// testing.md, "Budget tests"). Slower code is slower every time; a busy
+/// box slows some of the five, not the fastest.
+fn fastest_of_five<F: FnOnce() -> String + Send + 'static>(make: impl Fn() -> F) -> String {
+    let mut times = Vec::with_capacity(5);
+    let mut stub = String::new();
+    for _ in 0..5 {
+        std::thread::sleep(Duration::from_millis(100));
+        let (made, took) =
+            on_worker(Duration::from_secs(30), make()).expect("the stub within 30 s");
+        times.push(took);
+        stub = made;
+    }
+    times.sort();
+    // Shown with `--success-output`, for the numbers a run had.
+    eprintln!("each stub, fastest first: {times:?}");
+    assert!(
+        times[0] < Duration::from_secs(2),
+        "took {:?} in the fastest of five ({times:?})",
+        times[0]
+    );
+    stub
+}
+
 fn tool(name: &str, input: Value) -> Tool {
     serde_json::from_value(json!({"name": name, "description": "A tool.", "inputSchema": input}))
         .expect("a tool")
@@ -107,10 +132,13 @@ fn typ_001_a_fan_over_the_budget_is_any_with_the_reason_and_the_next_stub_is_rig
     // definition) stops at the budget: the tool's stub is `Any` with the
     // reason, in under 2 s in a debug build, and the next tool's stub in
     // the same module is right.
-    let tools = vec![tool("fanned", fan(5)), plain()];
-    let (stub, took) = on_worker(Duration::from_secs(30), move || python_stub("svc", &tools))
-        .expect("the stub within 30 s");
-    assert!(took < Duration::from_secs(2), "took {took:?}");
+    //
+    // The 2 s is a budget test's (#415; testing.md, "Budget tests"): each
+    // stub is made five times, 100 ms apart, and the fastest is held to it.
+    let stub = fastest_of_five(|| {
+        let tools = vec![tool("fanned", fan(5)), plain()];
+        move || python_stub("svc", &tools)
+    });
     let fanned = function(&stub, "fanned");
     assert!(fanned.contains("def fanned() -> Any:"), "{fanned}");
     assert!(fanned.contains(REASON), "{fanned}");
@@ -139,12 +167,10 @@ fn typ_001_a_fan_over_the_budget_is_any_with_the_reason_and_the_next_stub_is_rig
     );
 
     // One tool alone (`get_tool`'s stub) is the same.
-    let alone = tool("fanned", fan(5));
-    let (stub, took) = on_worker(Duration::from_secs(30), move || {
-        python_tool_stub("svc", &alone)
-    })
-    .expect("the stub within 30 s");
-    assert!(took < Duration::from_secs(2), "took {took:?}");
+    let stub = fastest_of_five(|| {
+        let alone = tool("fanned", fan(5));
+        move || python_tool_stub("svc", &alone)
+    });
     assert!(stub.contains("def fanned() -> Any:"), "{stub}");
     assert!(stub.contains(REASON), "{stub}");
 }
