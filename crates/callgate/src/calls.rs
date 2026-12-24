@@ -1525,6 +1525,30 @@ impl Calls {
         self.add_denial(run_id, key, tool).await;
     }
 
+    /// A person approved the plan of stored run `run_id`, and this claimer
+    /// wrote its record (APP-008; F2 of the review of #444): `key`, the
+    /// conversation the run started in as its sealed state names it,
+    /// counts its denials from none again, and no other, as
+    /// [`count_stored_denial`](Self::count_stored_denial) counts there.
+    /// Never a principal's. The run need not have joined a conversation in
+    /// this process: an end that never used the approval resets too.
+    pub(crate) async fn reset_stored_denials(&self, run_id: &str, key: Option<&str>) {
+        let Some(key) = key.filter(|key| !is_principal_conversation(key)) else {
+            return;
+        };
+        if let Err(error) = self
+            .conversations
+            .reset_conversation_denials(key, self.conversation_now(), self.conversation_ttl_ms)
+            .await
+        {
+            tracing::warn!(
+                run_id = %run_id,
+                error = %error,
+                "a conversation's denials could not be reset",
+            );
+        }
+    }
+
     /// A person approved a request of run `run_id` (APP-008; ruling 2 on
     /// #219), its plan's included (ruling 3 on the merge of #288 into
     /// #291): the run's own conversation ([`denial_key`](Self::denial_key))

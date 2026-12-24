@@ -1828,8 +1828,14 @@ impl Scripts {
             }
         };
         // APP-008: the claimer that wrote the record counts its refusal, or
-        // resets on its approval, before the run ends or goes on.
+        // resets on its approval, before the run ends or goes on: once the
+        // record is stored, and not at all when the store did not take it
+        // (F1 of the review of #444).
         if wrote {
+            if !plan_record_stored(calls, run_id).await {
+                calls.release(run_id, claim);
+                return error_result(&store_unavailable(run_id));
+            }
             hold_if_asked("plan_recorded").await;
             count_plan_answer(calls, run_id, snapshot.conversation.as_deref(), &request).await;
         }
@@ -3156,7 +3162,11 @@ pub(crate) async fn retried_row(
             .map(Err);
     }
     let now = suspensions.now_ms();
-    if !row.taken
+    // A row taken by a claimer whose lease passed is read as a free one is:
+    // a request it waits on that was refused, or expired, ends the run as
+    // it would have, with its record and its count (F4 of the review of
+    // #444), rather than reaching a continuation that cannot use it.
+    if (!row.taken || row.lease_until_ms <= now)
         && let Some(approver) = calls.approver()
         && let Some(waits) = &waits
     {
@@ -3801,14 +3811,38 @@ pub(crate) async fn journal_decided_once(
     }
 }
 
+/// Whether stored run `run_id`'s records are stored, the plan's `approval`
+/// record this claimer just wrote among them (`flush_run`; F1 of the
+/// review of #444): a claimer counts a plan's answer only then, so one
+/// answer never counts twice. A store that did not take them counts
+/// nothing: the claimer gives up, the row stays claimed until its lease,
+/// and a later claimer, finding no record in the run's chain, writes it
+/// and counts.
+async fn plan_record_stored(calls: &Calls, run_id: &str) -> bool {
+    match calls.journal().flush_run(run_id).await {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::warn!(
+                run_id,
+                error = %error,
+                "a plan's answer could not be recorded; it is not counted, and the run is left to a later claimer"
+            );
+            false
+        }
+    }
+}
+
 /// A plan wait's answer, `request`, whose `approval` record this claimer
 /// of stored run `run_id` wrote (APP-008; rule 1 of 7987645961 on #291):
 /// a denial, the person's or the request's expiry, counts one denial of
 /// the plan's first site that asks in `conversation`, the one the run
-/// started in; an approval resets the run's own conversation, which a
-/// resumed run's is too. Counted here, at the record, once: a claimer
-/// that finds the record in the run's chain counts nothing, and one that
-/// stopped between the record and this loses that one count (data.md).
+/// started in, as its sealed state names it; an approval resets that same
+/// conversation, whether a continuation or an end that never used it
+/// writes the record (F2 of the review of #444; ruling 2 on #219).
+/// Counted here, at the record, once it is stored: a claimer that finds
+/// the record in the run's chain counts nothing, and one that stopped
+/// between the record and this loses that one count, or that one reset
+/// (data.md).
 async fn count_plan_answer(
     calls: &Calls,
     run_id: &str,
@@ -3816,7 +3850,7 @@ async fn count_plan_answer(
     request: &ApprovalRow,
 ) {
     match request.state {
-        ApprovalState::Approved => calls.reset_denials(run_id).await,
+        ApprovalState::Approved => calls.reset_stored_denials(run_id, conversation).await,
         ApprovalState::Denied | ApprovalState::Expired => {
             if let Some(tool) = plan_request_tool(request) {
                 calls.count_stored_denial(run_id, conversation, &tool).await;
@@ -3999,7 +4033,12 @@ async fn end_refused(
                         && let Some(tool) = plan_request_tool(&request)
                     {
                         // The expiry this claimer journaled: it counts the
-                        // plan's one denial, at its record (APP-008).
+                        // plan's one denial, at its record (APP-008), once
+                        // the record is stored (F1 of the review of #444).
+                        if !plan_record_stored(calls, run_id).await {
+                            calls.release(run_id, claim);
+                            return Some(error_result(&store_unavailable(run_id)));
+                        }
                         hold_if_asked("plan_recorded").await;
                         calls
                             .count_stored_denial(run_id, conversation.as_deref(), &tool)
@@ -4029,9 +4068,14 @@ async fn end_refused(
                             }
                         };
                         // A plan's answer counts at its record, by the
-                        // claimer that wrote it (APP-008), never again at
-                        // `run_finished`.
+                        // claimer that wrote it (APP-008), once the record
+                        // is stored (F1 of the review of #444), never
+                        // again at `run_finished`.
                         if wrote {
+                            if !plan_record_stored(calls, run_id).await {
+                                calls.release(run_id, claim);
+                                return Some(error_result(&store_unavailable(run_id)));
+                            }
                             hold_if_asked("plan_recorded").await;
                             count_plan_answer(calls, run_id, conversation.as_deref(), &request)
                                 .await;
@@ -4436,8 +4480,11 @@ async fn answer_claimed(
 /// between the wait and the second read: a sweep this caller's own
 /// decline woke, while the row first read was a stopped claimer's,
 /// whose past lease made the wait none (#219). The second read then
-/// finds the run claimed under a newer lease, with that end under way:
-/// it is waited for too, once, at most until its lease.
+/// finds the run claimed under a newer lease with no answer: the caller
+/// goes round once more, at most until that lease, whether or not an end
+/// is still under way here. An end that finished between the read and
+/// now is read then; with no end here, the wait returns at once (F3 of
+/// the review of #444).
 async fn after_ending_here(
     calls: &Calls,
     suspensions: &Suspensions,
@@ -4460,12 +4507,7 @@ async fn after_ending_here(
             }
         };
         hold_if_asked("ending_peeked").await;
-        if first
-            && row.taken
-            && row.answer.is_none()
-            && row.lease_until_ms > until
-            && suspensions.ending_now(&run_id)
-        {
+        if first && row.taken && row.answer.is_none() && row.lease_until_ms > until {
             first = false;
             until = row.lease_until_ms;
             continue;
