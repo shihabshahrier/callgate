@@ -166,3 +166,166 @@ async fn exe_005_a_keyword_to_a_closed_tool_without_properties_is_still_refused(
     );
     assert_eq!(setup.calls_to("ping"), Vec::<Value>::new());
 }
+
+// --- E2 of the architect's review of #251: answer (B)'s open rows, end to end ---------------
+
+/// `svc` for E2: `search` declares `q` (required) and is open
+/// (`additionalProperties: true`, row 4 of answer (B)); `tag` declares a
+/// property named `kwargs` and is open, so its `**` parameter is
+/// `kwargs_2`; `refund` is `{"type": "object"}` (row 1); `lookup`
+/// requires `id` and declares no `properties`.
+fn open_scenario() -> Scenario {
+    Scenario::from_json(
+        &json!({
+            "name": "svc",
+            "tools": [
+                {"name": "search", "description": "Searches.",
+                 "inputSchema": {"type": "object", "properties": {"q": {"type": "string"}},
+                                 "required": ["q"], "additionalProperties": true}},
+                {"name": "tag", "description": "Tags.",
+                 "inputSchema": {"type": "object", "properties": {"kwargs": {"type": "string"}},
+                                 "additionalProperties": true}},
+                {"name": "refund", "description": "Refunds an order.",
+                 "inputSchema": {"type": "object"}},
+                {"name": "lookup", "description": "Looks one up.",
+                 "inputSchema": {"type": "object", "required": ["id"]}}
+            ],
+            "responses": {"search": {"text": "found"}, "tag": {"text": "tagged"},
+                          "refund": {"text": "refunded"}, "lookup": {"text": "looked"}}
+        })
+        .to_string(),
+    )
+    .expect("a valid scenario")
+}
+
+impl Setup {
+    /// [`open_scenario`] in code mode, with no approval channel and every
+    /// call allowed: what is checked is the type check's verdict and the
+    /// arguments the server gets.
+    fn open() -> Setup {
+        let dir = tempfile::tempdir().expect("dir");
+        let svc = StdioMock::new(&open_scenario());
+        let config = format!(
+            "version = 1\n\n[expose]\nmode = \"code\"\n\n[journal]\nstore = {journal:?}\n\n\
+             [secrets]\nbackend = \"env\"\n\n\
+             [server.svc]\ncommand = {command:?}\nargs = {args:?}\n\n\
+             [[rule]]\nid = \"all\"\nverdict = \"allow\"\n",
+            journal = format!("sqlite:{}", dir.path().join("journal.db").display()),
+            command = svc.program().display().to_string(),
+            args = svc.args(),
+        );
+        callgate_testkit::home::write_config(&dir.path().join("callgate.toml"), &config);
+        Setup { dir, svc }
+    }
+}
+
+/// Each script's answer, in order, on one `serve`.
+async fn answers(setup: &Setup, scripts: &[&str]) -> Vec<callgate_testkit::model::Answer> {
+    let (child, client) = setup.serve().await;
+    let mut answers = Vec::new();
+    for script in scripts {
+        answers.push(
+            script_in_background(&client, script)
+                .await
+                .expect("the script's task"),
+        );
+    }
+    stop(child, client).await;
+    answers
+}
+
+/// Row 4 of answer (B): the declared parameters, then `**kwargs`. Keywords
+/// the schema does not declare pass the check and reach the server as
+/// written; a positional argument and a missing required one are refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn typ_001_an_open_tool_with_properties_takes_its_names_and_any_other() {
+    let setup = Setup::open();
+    let answers = answers(
+        &setup,
+        &[
+            "print(svc.search(q='x', page=2, sort='new'))\n",
+            "print(svc.search('x'))\n",
+            "print(svc.search(page=2))\n",
+        ],
+    )
+    .await;
+    assert!(!answers[0].failed(), "{}", text(&answers[0]));
+    assert!(text(&answers[0]).contains("found"), "{}", text(&answers[0]));
+    for refused in &answers[1..] {
+        assert!(
+            refused.failed() && text(refused).starts_with("type_error:"),
+            "{}",
+            text(refused)
+        );
+    }
+    assert_eq!(
+        setup.calls_to("search"),
+        [json!({"q": "x", "page": 2, "sort": "new"})]
+    );
+}
+
+/// A tool with a property named `kwargs` takes its other keywords through
+/// `**kwargs_2`: `kwargs=` is the property, and `color=` and even
+/// `kwargs_2=` reach the server as written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn typ_001_a_property_named_kwargs_leaves_the_others_to_kwargs_2() {
+    let setup = Setup::open();
+    let answers = answers(
+        &setup,
+        &[
+            "print(svc.tag(kwargs='a', color='red'))\n",
+            "print(svc.tag(kwargs_2='b'))\n",
+        ],
+    )
+    .await;
+    for answer in &answers {
+        assert!(!answer.failed(), "{}", text(answer));
+    }
+    assert_eq!(
+        setup.calls_to("tag"),
+        [
+            json!({"kwargs": "a", "color": "red"}),
+            json!({"kwargs_2": "b"})
+        ]
+    );
+}
+
+/// A key that is no identifier reaches an open tool through `**{...}`,
+/// which the check does not read, as written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn typ_001_a_key_that_is_no_identifier_reaches_an_open_tool() {
+    let setup = Setup::open();
+    let answers = answers(
+        &setup,
+        &["print(svc.refund(**{'pull-request': 1, 'order': 'o-1'}))\n"],
+    )
+    .await;
+    assert!(!answers[0].failed(), "{}", text(&answers[0]));
+    assert_eq!(
+        setup.calls_to("refund"),
+        [json!({"pull-request": 1, "order": "o-1"})]
+    );
+}
+
+/// A tool that requires `id` and declares no `properties`: `id` is a
+/// required parameter of any type, and the rest is open. Left out, the
+/// check refuses the script; given, any other keyword goes with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn typ_001_a_required_name_without_properties_is_a_parameter_and_the_rest_open() {
+    let setup = Setup::open();
+    let answers = answers(
+        &setup,
+        &[
+            "print(svc.lookup(id=7, extra=True))\n",
+            "print(svc.lookup(extra=True))\n",
+        ],
+    )
+    .await;
+    assert!(!answers[0].failed(), "{}", text(&answers[0]));
+    assert!(
+        answers[1].failed() && text(&answers[1]).starts_with("type_error:"),
+        "{}",
+        text(&answers[1])
+    );
+    assert_eq!(setup.calls_to("lookup"), [json!({"id": 7, "extra": true})]);
+}

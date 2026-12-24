@@ -344,6 +344,26 @@ async fn exe_005_the_journal_records_a_refused_script() {
     );
 }
 
+/// The run's states, in order (`runs show --json`).
+fn states(shown: &Value) -> Vec<&str> {
+    shown["run"]["states"]
+        .as_array()
+        .map(|states| states.iter().filter_map(|s| s["state"].as_str()).collect())
+        .unwrap_or_default()
+}
+
+/// Criterion 8 with no approval channel (E2 of the architect's review of
+/// #251): a script the check lets through is `analyzing`, then `running`,
+/// as with a channel.
+#[tokio::test(flavor = "multi_thread")]
+async fn exe_005_a_checked_script_with_no_channel_is_analyzing_then_running() {
+    let project = Project::new("code");
+    let (_serve, client) = project.serve().await;
+    run(&client, "print(1)\n").await;
+    let shown = project.newest_run();
+    assert_eq!(states(&shown), ["analyzing", "running"], "{shown:#}");
+}
+
 // --- criterion 9: hostile input ----------------------------------------------------------------
 
 /// Deep nesting, a 1 MiB script and a huge literal end promptly, as a pass
