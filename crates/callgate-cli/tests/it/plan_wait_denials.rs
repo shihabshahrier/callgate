@@ -189,6 +189,16 @@ impl Setup {
         self.serve_env(stage, &[]).await
     }
 
+    /// [`serve`](Self::serve) holding `stage` while the store fails what
+    /// `fails` names (`fail:<operation>` items, comma-separated): one
+    /// `CALLGATE_TEST_STORE` value with both, the failures first
+    /// (`callgate_journal::hold::named_hold`).
+    async fn serve_failing(&self, stage: &str, fails: &str) -> (Child, Client) {
+        let hook = format!("{fails},hold:{stage}:{}", self.hold().display());
+        self.serve_env(None, &[("CALLGATE_TEST_STORE", hook.as_str())])
+            .await
+    }
+
     /// [`serve`](Self::serve), with `extra` in its environment.
     async fn serve_env(&self, stage: Option<&str>, extra: &[(&str, &str)]) -> (Child, Client) {
         let mut command = Command::new(env!("CARGO_BIN_EXE_callgate"));
@@ -960,7 +970,8 @@ async fn app_008_a_claimer_killed_between_its_stored_record_and_its_count_is_cou
 async fn app_008_a_plan_record_the_store_did_not_take_counts_nothing_until_a_claimer_stores_it(
     #[case] action: &str,
 ) {
-    // F1: the claimer that the retry's answer leads to writes the plan's
+    // F1: the retry claims the run (its `serve`'s sweep held, so a decline
+    // does not wake a sweep that claims it first) and writes the plan's
     // record, and the store does not take it (`fail:approval_record`): a
     // decline's claimer ends the run (`end_refused`), an accept's goes on
     // with it (`continue_plan`). Either counts nothing (no denial added,
@@ -972,7 +983,7 @@ async fn app_008_a_plan_record_the_store_did_not_take_counts_nothing_until_a_cla
     // reset of the denial counted before.
     let setup = Setup::new();
     let (child, client) = setup
-        .serve_env(None, &[("CALLGATE_TEST_STORE", "fail:approval_record")])
+        .serve_failing("sweep_held", "fail:approval_record")
         .await;
     let before = if action == "accept" {
         blocked(&client).await;
@@ -1422,10 +1433,16 @@ async fn app_008_a_claimer_whose_record_is_stored_late_counts_nothing_another_co
     // on a second `serve`, B, claims the run again, finds no record in
     // the chain, writes one, counts it, and holds before it ends the run
     // (`run_ending`). A's record is then stored, late. A finds a record
-    // in the chain and the mark B set: it counts nothing. One count; two
-    // records (a late claimer can still leave a second record, never a
-    // second count); one end, B's. No sweep takes the run on any `serve`.
-    let setup = Setup::new();
+    // in the chain and the mark B set: it counts nothing, and, its lease
+    // past, it finds B's claim and ends nothing. One count; two records (a
+    // late claimer can still leave a second record, never a second count);
+    // one end, B's. No sweep takes the run on any `serve`. The lease
+    // passes on the test clock, which every `serve` reads, so A's own
+    // reading of its lease agrees with the store's (a claimer trusts its
+    // lease until its clock passes it: `Suspensions::still_holds`). A's
+    // lease is its claim's time plus the run's wall time (30 s, the
+    // default) plus the 30 s grace: the clock moves to 120 s.
+    let setup = Setup::with("1h", "0s", true);
     let (child, client) = setup.serve(Some("sweep_held")).await;
     let (run, request, state) = setup.stored_plan(&client).await;
     stop(child, client).await;
@@ -1436,7 +1453,7 @@ async fn app_008_a_claimer_whose_record_is_stored_late_counts_nothing_another_co
             .await
     });
     setup.held("approval_storing").await;
-    setup.lease_past(&run).await;
+    setup.set_clock(120);
     let (b_child, b_client) = setup.serve(Some("run_ending,sweep_held")).await;
     let peer = b_client.peer().clone();
     let run_id = run.clone();
@@ -1475,22 +1492,18 @@ async fn app_008_a_claimer_whose_record_is_stored_late_counts_nothing_another_co
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_008_a_record_the_store_failed_once_is_counted_by_the_next_claimer_in_that_serve() {
     // Item 1: the store fails the first `approval` record of this `serve`
-    // (`fail:approval_record_once`), the declining retry's. Its claimer
-    // counts nothing, answers `journal_error` and leaves the row to its
-    // lease. Once the lease passed, `resume_run` on the same `serve`
-    // claims the run again, finds no record in the chain and writes it,
-    // and the store takes it: it counts the one denial and ends the run,
-    // `approval_denied`, not a second `journal_error`. No restart: what
-    // the failure left in this process does not decide the count. (This
-    // `serve`'s sweep cannot be held with a failing store; one that ended
-    // the run first would count the same one denial, and `resume_run`
-    // would get the kept refusal.)
+    // (`fail:approval_record_once`), the declining retry's, which claims
+    // the run (the `serve`'s sweep held, so none claims it first). Its
+    // claimer counts nothing, answers `journal_error` and leaves the row
+    // to its lease. Once the lease passed, `resume_run` on the same
+    // `serve` claims the run again, finds no record in the chain and
+    // writes it, and the store takes it: it counts the one denial and
+    // ends the run, `approval_denied`, not a second `journal_error`. No
+    // restart: what the failure left in this process does not decide the
+    // count.
     let setup = Setup::new();
     let (child, client) = setup
-        .serve_env(
-            None,
-            &[("CALLGATE_TEST_STORE", "fail:approval_record_once")],
-        )
+        .serve_failing("sweep_held", "fail:approval_record_once")
         .await;
     let (run, request, state) = setup.stored_plan(&client).await;
     let failed = complete(once(&client, retry(execute(), &state, decline())).await);
