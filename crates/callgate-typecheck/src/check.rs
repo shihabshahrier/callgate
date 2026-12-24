@@ -1552,4 +1552,21 @@ mod tests {
             "kept once"
         );
     }
+
+    /// D-5 of the delta read of #251 at `23a1ae57`: `\r\n` ends one line,
+    /// as the plan counts it too.
+    #[test]
+    fn exe_005_a_crlf_ends_one_line() {
+        let script = "x = 1\r\nrepo.count(limit=1, wrong=1)\r\n";
+        let found = findings(&Checker::default().check(&request(script, STUBS)));
+        assert_eq!(
+            found,
+            [(
+                2,
+                FindingKind::UnknownArgument,
+                "repo.count".to_owned(),
+                Some("wrong".to_owned())
+            )]
+        );
+    }
 }

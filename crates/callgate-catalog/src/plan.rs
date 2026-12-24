@@ -1541,4 +1541,16 @@ mod tests {
             assert!(calls <= 6 * n, "{n} calls: {calls} steps");
         }
     }
+
+    /// D-5 of the delta read of #251 at `23a1ae57`: a site's line is counted
+    /// as Python, ty, Monty and the type check count lines, a line ending
+    /// at `\r\n`, a lone `\r` or `\n`, so a plan's site line and a
+    /// `type_error`'s line for the same call agree.
+    #[test]
+    fn app_001_a_sites_line_ends_as_pythons_lines_do() {
+        let lone = plan("s = '''a\rb'''\nshop.refund(order='o-1')\n");
+        assert_eq!(site(&lone, 3).column, 1);
+        let crlf = plan("x = 1\r\nshop.refund(order='o-1')\r\n");
+        assert_eq!(site(&crlf, 2).column, 1);
+    }
 }

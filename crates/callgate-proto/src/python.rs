@@ -235,4 +235,12 @@ mod tests {
         assert_eq!(identifier("type"), "type");
         assert_eq!(identifier("__debug"), "__debug");
     }
+
+    /// D-5 of the delta read of #251: the one line rule.
+    #[test]
+    fn exe_005_lines_end_at_crlf_a_lone_cr_or_lf() {
+        assert_eq!(line_starts(""), [0]);
+        assert_eq!(line_starts("a\r\nb\rc\nd"), [0, 3, 5, 7]);
+        assert_eq!(line_starts("a\n\r\n"), [0, 2, 4]);
+    }
 }
