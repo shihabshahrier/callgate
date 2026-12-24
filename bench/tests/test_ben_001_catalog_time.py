@@ -310,3 +310,195 @@ def test_ben_001_report_shows_setup_where_records_have_it(tmp_path: Path) -> Non
     assert _cell(shown.json(), "C2")["efficiency"]["setup_ms"] == {"median": 500, "p90": 600}
     text = run_bench("report", new)
     _one_line(text.out, "setup_ms 500 (p90 600)")
+
+
+# ---- the architect's read of #491 (8050067611): four fixes ---------------------------------
+
+
+def _rewrite(directory: Path, condition: str, task: str, change: Any) -> None:
+    """Rewrites the transcript of ``condition``'s attempt at ``task`` in a
+    ``_fixed`` directory to ``change(entries)``, and its record to match."""
+    from callgate_bench.results import write_raw
+
+    rows = [json.loads(line) for line in (directory / "results.jsonl").read_text().splitlines()]
+    (row,) = [r for r in rows if r["condition"] == condition and r["task_id"] == task]
+    entries = _transcript(directory, row)
+    (directory / row["transcript"]["path"]).unlink()
+    row["transcript"] = write_raw(directory, f"rewritten-{condition}-{task}", change(entries))
+    (directory / "results.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+
+
+# A call the model's arguments did not allow, as `Runner.call` writes it:
+# never sent, so no `arguments`, and `ms` 0.
+NOT_MADE = {
+    "kind": "tool",
+    "name": "call_tool",
+    "error": "error: the call was not made: the arguments are not a JSON object",
+    "ms": 0,
+}
+
+
+def test_ben_001_a_call_never_made_is_not_in_the_meta_tool_median(tmp_path: Path) -> None:
+    # Fix 1: only calls that were sent are timed. Two not-made calls would
+    # pull call_tool's median from 10 to 8 (of 0, 0, 8, 10, 12).
+    out, records = _slow_start_run(tmp_path / "run", 0.1, ("C1", "C2"))
+    new = _fixed(tmp_path / "new", out, records, catalog=True)
+    for task in ("t1", "t3"):
+        _rewrite(new, "C2", task, lambda entries: [*entries, dict(NOT_MADE)])
+    shown = run_bench("report", "--json", new)
+    assert shown.code == 0, shown.err
+    entry = _cell(shown.json(), "C2")["efficiency"]["meta_tool_ms"]["call_tool"]
+    assert entry["median"] == 10, entry
+    assert entry["calls"] == 3, entry
+
+
+def test_ben_001_a_call_never_made_is_written_without_arguments() -> None:
+    # The shape fix 1's rule reads: the runner writes a call it did not make
+    # with no `arguments`, as records already written have it.
+    import asyncio
+
+    from callgate_bench import runner
+    from callgate_bench.providers import ToolCall
+
+    attempt = runner.Attempt()
+    call = ToolCall(id="1", name="call_tool", arguments=None, problem="not a JSON object")
+    _, text, is_error = asyncio.run(runner.Runner.call(None, attempt, None, call))
+    assert is_error and "not made" in text, text
+    (event,) = attempt.transcript
+    assert event["kind"] == "tool" and "arguments" not in event, event
+
+
+def test_ben_001_meta_tool_medians_say_what_they_are_over(tmp_path: Path) -> None:
+    # Fix 2: each median has the number of calls it is over, and the cell
+    # the number of its attempts' transcripts read; the text says so when
+    # fewer than all were read.
+    out, records = _slow_start_run(tmp_path / "run", 0.1, ("C1", "C2"))
+    new = _fixed(tmp_path / "new", out, records, catalog=True)
+    shown = run_bench("report", "--json", new)
+    assert shown.code == 0, shown.err
+    c2 = _cell(shown.json(), "C2")["efficiency"]
+    calls = {name: entry["calls"] for name, entry in c2["meta_tool_ms"].items()}
+    assert calls == {"search_tools": 3, "call_tool": 3, "execute_code": 1}, c2
+    assert c2["transcripts_read"] == 3, c2
+    text = run_bench("report", new)
+    assert text.code == 0, text.err
+    _one_line(text.out, "call_tool 10 (3 calls)")
+    _one_line(text.out, "execute_code 20 (1 call)")
+    assert " transcripts" not in text.out, text.out
+
+    # A partly copied raw/: one C2 transcript is missing.
+    rows = [json.loads(line) for line in (new / "results.jsonl").read_text().splitlines()]
+    (t2,) = [r for r in rows if r["condition"] == "C2" and r["task_id"] == "t2"]
+    (new / t2["transcript"]["path"]).unlink()
+    part = run_bench("report", "--json", new)
+    assert part.code == 0, part.err
+    c2 = _cell(part.json(), "C2")["efficiency"]
+    assert c2["transcripts_read"] == 2, c2
+    assert c2["meta_tool_ms"]["call_tool"] == {"median": 10, "calls": 1}, c2
+    part_text = run_bench("report", new)
+    _one_line(part_text.out, "call_tool 10 (1 call)", "from 2 of 3 transcripts")
+
+    # No raw/ at all, as a committed results directory: nothing is shown.
+    shutil.rmtree(new / "raw")
+    bare = run_bench("report", "--json", new)
+    assert bare.code == 0, bare.err
+    c2 = _cell(bare.json(), "C2")["efficiency"]
+    assert c2["transcripts_read"] == 0, c2
+    assert all(e == {"median": None, "calls": 0} for e in c2["meta_tool_ms"].values()), c2
+    bare_text = run_bench("report", new)
+    assert "transcripts" not in bare_text.out and "call_tool" not in bare_text.out, bare_text.out
+
+
+def test_ben_001_a_catalog_load_that_answers_an_error_is_a_harness_error(
+    tmp_path: Path, monkeypatch: Any, run_cli: Any
+) -> None:
+    # Fix 3: the catalog was not shown to be loaded, so there is no
+    # catalog_ms, and the attempt is a harness error naming the call and
+    # the answer. callgate answers a search whose query is not a string
+    # with an error.
+    from callgate_bench import runner
+
+    monkeypatch.setattr(runner, "CATALOG_CALL", ("search_tools", {"query": 5}))
+    wrapper, _ = callgate_wrapper(tmp_path / "bin", real_callgate())
+    docker = _slow_start_docker(tmp_path / "docker", 0.1)
+    with FakeProvider(_list_work) as fake:
+        round_path = suite_round(tmp_path / "round", fake, conditions=("C2",))
+        out = tmp_path / "results"
+        monkeypatch.setenv("CALLGATE_BIN", str(wrapper))
+        monkeypatch.setenv("CALLGATE_BENCH_DOCKER", str(docker))
+        monkeypatch.setenv(KEY_VARIABLES[ANTHROPIC], CANARY_KEYS[ANTHROPIC])
+        run_cli("run", "--results", out, round_path)
+        requests = fake.model_requests()
+    (record,) = results(out)
+    error = record["harness_error"]
+    assert isinstance(error, str), record
+    assert "search_tools" in error and "catalog" in error, error
+    assert len(error) < 1000, error
+    assert record["efficiency"]["catalog_ms"] is None, record["efficiency"]
+    assert record["efficiency"]["setup_ms"] is None, record["efficiency"]
+    assert requests == [], "the model was asked though the catalog did not load"
+    (event,) = [e for e in _transcript(out, record) if e["kind"] == "catalog"]
+    assert event["is_error"] is True, event
+
+
+def test_ben_001_a_catalog_load_answering_a_long_error_is_cut() -> None:
+    # Fix 3: the answer's text in the harness error is cut.
+    import asyncio
+
+    from mcp.types import CallToolResult, TextContent
+
+    from callgate_bench import runner
+
+    class Session:
+        async def call_tool(self, name: str, arguments: dict[str, Any]) -> CallToolResult:
+            return CallToolResult(
+                content=[TextContent(type="text", text="x" * 50_000)], isError=True
+            )
+
+    attempt = runner.Attempt()
+    try:
+        asyncio.run(runner._load_catalog(attempt, Session()))
+    except Exception as error:  # the harness's own error, whatever its class
+        text = str(error)
+    else:
+        raise AssertionError("an error answer was taken as the catalog's load")
+    assert "search_tools" in text and "x" * 100 in text and len(text) < 1000, text[:200]
+    assert attempt.catalog_ms is None
+
+
+def test_ben_001_a_transcript_path_outside_the_directory_is_refused(tmp_path: Path) -> None:
+    # Fix 4: results directories are data. A `..`, an absolute path or one
+    # that is not a string is not a valid record (the schema's
+    # `_RELATIVE_PATH`), so the report refuses it and names the line.
+    out, records = _slow_start_run(tmp_path / "run", 0.1, ("C1", "C2"))
+    for name, path in (("up", "../outside.jsonl"), ("absolute", "/etc/hostname"), ("number", 5)):
+        directory = _fixed(tmp_path / name, out, records, catalog=True)
+        rows = [json.loads(x) for x in (directory / "results.jsonl").read_text().splitlines()]
+        rows[-1]["transcript"]["path"] = path
+        (directory / "results.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+        shown = run_bench("report", "--json", directory)
+        assert shown.code != 0, (name, shown.out)
+        assert f"line {len(rows)} is not a valid record" in shown.err, (name, shown.err)
+        assert "Traceback" not in shown.err, (name, shown.err)
+
+
+def test_ben_001_a_transcript_linked_outside_the_directory_is_not_read(tmp_path: Path) -> None:
+    # Fix 4: a path the schema takes may still lead outside once resolved
+    # (a link): it gives no times, and one warning line.
+    out, records = _slow_start_run(tmp_path / "run", 0.1, ("C1", "C2"))
+    new = _fixed(tmp_path / "new", out, records, catalog=True)
+    rows = [json.loads(line) for line in (new / "results.jsonl").read_text().splitlines()]
+    (t1,) = [r for r in rows if r["condition"] == "C2" and r["task_id"] == "t1"]
+    inside = new / t1["transcript"]["path"]
+    outside = tmp_path / "outside.jsonl"
+    shutil.move(inside, outside)
+    inside.symlink_to(outside)
+    shown = run_bench("report", "--json", new)
+    assert shown.code == 0, shown.err
+    c2 = _cell(shown.json(), "C2")["efficiency"]
+    assert c2["transcripts_read"] == 2, c2
+    assert c2["transcripts_outside"] == 1, c2
+    assert c2["meta_tool_ms"]["call_tool"]["calls"] == 2, c2
+    text = run_bench("report", new)
+    assert text.code == 0, text.err
+    _one_line(text.out, "1 transcript", "outside its results directory")
