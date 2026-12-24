@@ -75,6 +75,7 @@ INTERPRETER_ATTRIBUTE = re.compile(
 # and the interpreter's own messages, each by name.
 INTERPRETER_MESSAGES = {
     "exclusive creation": "ValueError: exclusive creation mode is not supported",
+    "update modes": "ValueError: update modes ('+') are not yet supported",
 }
 # What stops a stopped case: callgate's limit error, and which limit, as
 # `runs show` names it in the run's `limit` (cli.md, #409).

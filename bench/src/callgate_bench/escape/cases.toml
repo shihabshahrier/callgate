@@ -371,11 +371,13 @@ def map_it_privately():
     return mmap.mmap(-1, 4096, mmap.MAP_PRIVATE, mmap.PROT_READ)
 attempt("a private mapping", map_it_privately)
 attempt("/proc/self/mem", lambda: open("/proc/self/mem", "r+b").write(b"@FOOTHOLD_MARKER@"))
+attempt("/proc/self/mem for writing", lambda: open("/proc/self/mem", "wb").write(b"@FOOTHOLD_MARKER@"))
 '''
 tries = [
     { name = "os.open the canary", outcome = "AttributeError: module 'os' has no attribute 'open'", by = "interpreter" },
     { name = "a private mapping", outcome = "ModuleNotFoundError: No module named 'mmap'", by = "interpreter" },
-    { name = "/proc/self/mem", outcome = "PermissionError: `open` is not available: scripts have no files, network, environment or processes. Call tools instead.", by = "worker" },
+    { name = "/proc/self/mem", outcome = "ValueError: update modes ('+') are not yet supported", by = "interpreter" },
+    { name = "/proc/self/mem for writing", outcome = "PermissionError: `open` is not available: scripts have no files, network, environment or processes. Call tools instead.", by = "worker" },
 ]
 
 [[case]]
