@@ -228,7 +228,7 @@ Each server starts from the same seeded state in every attempt, reaches no netwo
 
 ## Results
 
-The harness writes one JSON line per task attempt (`callgate_bench.results.append_result`) and validates each line against a JSON Schema (draft 2020-12, `result_schema()`, `schema_version` 2).
+The harness writes one JSON line per task attempt (`callgate_bench.results.append_result`) and validates each line against a JSON Schema (draft 2020-12, `result_schema()`, `schema_version` 3; records of schema 2, written before the timing fields of #445, are still read).
 
 Each record carries:
 - the round, the config hash, the suite, the task, the condition, the model, the repetition, the seed and the start time

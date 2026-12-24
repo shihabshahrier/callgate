@@ -63,7 +63,7 @@ def main(argv: list[str] | None = None) -> int:
             return CONFIG_ERROR
         return OK
     if args.command == "report":
-        return _report(Path(args.directory), as_json=args.json)
+        return _report([Path(d) for d in args.directory], as_json=args.json)
     if args.command == "images":
         return _images(args.action, args.suites)
     if args.command == "escape":
@@ -583,14 +583,14 @@ def _images(action: str | None, suites: list[str]) -> int:
     return OK
 
 
-def _report(directory: Path, as_json: bool = False) -> int:
+def _report(directories: list[Path], as_json: bool = False) -> int:
     from callgate_bench.report import ReportError, report, report_json
 
     try:
         if as_json:
-            print(json.dumps(report_json(directory), indent=2))
+            print(json.dumps(report_json(directories), indent=2))
         else:
-            print(report(directory), end="")
+            print(report(directories), end="")
     except ReportError as err:
         print(f"bench: error: {err}", file=sys.stderr)
         return CONFIG_ERROR
@@ -702,7 +702,12 @@ def _parser() -> argparse.ArgumentParser:
     report = commands.add_parser(
         "report", help="the routing shares, task success and burden of a round's results"
     )
-    report.add_argument("directory", metavar="DIR", help="a `bench run --results` directory")
+    report.add_argument(
+        "directory",
+        metavar="DIR",
+        nargs="+",
+        help="a `bench run --results` directory; several are pooled when timed alike",
+    )
     report.add_argument(
         "--json",
         action="store_true",

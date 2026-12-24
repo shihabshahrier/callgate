@@ -55,6 +55,22 @@ Every run records all of these, so no number is reported without the others.
 
 Approvals per task is new. It measures approval fatigue directly, which is the main reason people turn policy off.
 
+#### Efficiency
+
+Every attempt's record says where its time went (#445), from the runner's monotonic clock, in whole milliseconds:
+
+- `latency_ms`: the attempt's wall time, from its start to its record.
+- `model_ms`: the sum over the attempt's model requests of each request's time, from its send to its answer's last byte. A retried request counts each try; the backoff wait between tries does not count. Each request in the raw transcript has its own `ms`, its input, output and cached tokens, and `ttfb_ms` (its time to first byte, null when the answer was not streamed).
+- `tool_ms`: the sum of the time the runner waited on tool calls: the servers directly in C1, callgate's `call_tool`, `execute_code` and `search_tools` in C2 and C3. Each tool call in the raw transcript has its own `ms`.
+- `harness_ms`: the rest, `latency_ms` less `model_ms` and `tool_ms`, so the three add up to `latency_ms`. It holds the harness's own work, backoff waits, server and callgate starts, and the judge.
+- `callgate_ms` (C2 and C3): what callgate itself took of `tool_ms`. It is `tool_ms` less the time the downstream servers took by callgate's journal (each call's `duration_ms`, from the dispatcher's send to the server to its answer) and less `approval_wait_ms`. It holds the gate, the sandbox's script time and the transport between the runner and callgate. Nothing is added to policy evaluation: the gate stays without a clock. Null in C1.
+- `approval_wait_ms` (C3): the time calls waited for the approver, by the journal's approvals (`latency_ms`); not counted as callgate's. Null in C1 and C2.
+- `cached_input_tokens`: the provider's cache reads, summed.
+
+The manifest says what the times were measured under: the run's `concurrency` (one attempt at a time), the machine's `cpu_count` and `callgate_profile` (`release` or `debug`). Each record holds the 1-minute load at its start and end (`load_1m_start`, `load_1m_end`).
+
+`bench report` gives one efficiency table per suite, condition and model: success rate with its interval; the median and p90 (nearest rank) of `latency_ms`, `model_ms`, `tool_ms` and `callgate_ms`; the mean input, output and cached tokens and round trips per attempt; cost per attempt and **cost per success** (the cell's cost over its successes); and against C1 for the same model and tasks, the ratio of the means of time, tokens (input plus output) and cost: the price of the gate, or its saving. It pools several results directories only when their `concurrency` and `callgate_profile` are the same, and marks a cell any of whose attempts ran at a load above the CPU count.
+
 ### Harness design
 
 - A Python package under `bench/` (benchmarks and their graders are Python; reusing them unchanged is worth more than language purity). It drives the model, talks to callgate over MCP, and writes results.

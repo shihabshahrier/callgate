@@ -226,12 +226,12 @@ def regraded_records(directory: Path) -> list[dict[str, Any]]:
 BOOTSTRAP_RESAMPLES = 10_000
 
 
-def report(directory: Path) -> str:
-    """The report of the round in ``directory``, as text."""
+def report(directories: Path | list[Path]) -> str:
+    """The report of the rounds in ``directories``, pooled, as text."""
     from callgate_bench.dogfood import load_tasks
 
     kinds = {task.id: task.kind for task in load_tasks()}
-    records = regraded_records(directory)
+    records = pooled_records(directories)
     # Records of different configs (another policy, another C3) are never
     # pooled (decision on #142).
     by_config: dict[str, list[dict[str, Any]]] = defaultdict(list)
@@ -248,9 +248,59 @@ def report(directory: Path) -> str:
     return "\n".join(out) + "\n"
 
 
-def report_json(directory: Path) -> dict[str, Any]:
-    """Task success and burden per config, suite, condition and model."""
-    return {"cells": cells(regraded_records(directory))}
+def report_json(directories: Path | list[Path]) -> dict[str, Any]:
+    """Task success, burden and efficiency per config, suite, condition and
+    model, over ``directories`` pooled."""
+    return {"cells": cells(pooled_records(directories))}
+
+
+# What a run's times were measured under, which runs pooled in one report
+# must share (#445, criterion 3): two runs at a different concurrency or of
+# a differently built callgate do not time alike.
+TIMED_ALIKE = ("concurrency", "callgate_profile")
+
+
+def pooled_records(directories: Path | list[Path]) -> list[dict[str, Any]]:
+    """The records of every directory, pooled (#445), each marked when it
+    ran at a load above its run's CPU count (`_loaded`). Directories whose
+    manifests differ in ``TIMED_ALIKE`` are refused."""
+    if isinstance(directories, Path):
+        directories = [directories]
+    seen: dict[str, tuple[Any, Path]] = {}
+    records: list[dict[str, Any]] = []
+    for directory in directories:
+        manifest = _manifest(directory)
+        for name in TIMED_ALIKE:
+            value = manifest.get(name)
+            if name in seen and seen[name][0] != value:
+                raise ReportError(
+                    f"{directory} was timed with {name} {value!r} and {seen[name][1]} with"
+                    f" {seen[name][0]!r}: their times do not compare; report them apart"
+                )
+            seen.setdefault(name, (value, directory))
+        cpus = manifest.get("cpu_count")
+        for record in regraded_records(directory):
+            efficiency = record["efficiency"]
+            loads = [efficiency.get("load_1m_start"), efficiency.get("load_1m_end")]
+            record["_loaded"] = isinstance(cpus, int) and any(
+                isinstance(load, int | float) and load > cpus for load in loads
+            )
+            records.append(record)
+    return records
+
+
+def _manifest(directory: Path) -> dict[str, Any]:
+    """``directory``'s manifest, or nothing when it has none."""
+    path = directory / "manifest.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    except (OSError, UnicodeDecodeError, ValueError) as err:
+        raise ReportError(f"cannot read {path}: {err}") from None
+    if not isinstance(data, dict):
+        raise ReportError(f"{path} is not a round's manifest")
+    return data
 
 
 def cells(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -279,7 +329,11 @@ def cells(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
             "model": {"provider": provider, "id": model_id},
             **_measures(key, finished),
             "harness_errors": len(group) - len(finished),
+            "efficiency": _efficiency(finished),
         }
+        if condition != "C1":
+            c1 = (config_hash, suite, "C1", provider, model_id)
+            cell["efficiency"]["vs_c1"] = _vs_c1(finished, groups[c1]) if c1 in groups else None
         regraded = sum(r.get("regraded") is True for r in finished)
         if regraded:
             cell["regraded"] = regraded
@@ -319,6 +373,73 @@ def _measures(key: tuple[str, ...], records: list[dict[str, Any]]) -> dict[str, 
 
 def _mean(values: list[float]) -> float | None:
     return sum(values) / len(values) if values else None
+
+
+# The times a cell gives the median and p90 of (#445, criterion 4).
+TIMES = ("latency_ms", "model_ms", "tool_ms", "callgate_ms")
+# The counts it gives the mean per attempt of.
+COUNTS = ("input_tokens", "output_tokens", "cached_input_tokens", "round_trips")
+
+
+def nearest_rank(values: list[float], share: float) -> float | None:
+    """The nearest-rank percentile ``share`` of ``values``; None when empty."""
+    if not values:
+        return None
+    ordered = sorted(values)
+    return ordered[max(0, math.ceil(share * len(ordered)) - 1)]
+
+
+def _efficiency(records: list[dict[str, Any]]) -> dict[str, Any]:
+    """A cell's efficiency (#445, criterion 4): the median and p90 of each
+    time, the mean per attempt of each count, the cost per attempt and per
+    success, and whether an attempt ran above its run's CPU count. A field
+    a record does not have (schema 2) is left out of its figure."""
+
+    def values(name: str) -> list[float]:
+        return [
+            r["efficiency"][name]
+            for r in records
+            if isinstance(r["efficiency"].get(name), int | float)
+            and not isinstance(r["efficiency"].get(name), bool)
+        ]
+
+    out: dict[str, Any] = {
+        name: {"median": nearest_rank(values(name), 0.5), "p90": nearest_rank(values(name), 0.9)}
+        for name in TIMES
+    }
+    for name in COUNTS:
+        out[name] = _mean(values(name))
+    costs = values("cost_usd")
+    successes = sum(r["success"]["passed"] is True for r in records)
+    out["cost_per_attempt"] = _mean(costs)
+    out["cost_per_success"] = sum(costs) / successes if successes and costs else None
+    out["vs_c1"] = None
+    out["loaded"] = any(r.get("_loaded") is True for r in records)
+    return out
+
+
+def _vs_c1(records: list[dict[str, Any]], c1: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """This cell's means over C1's, over the tasks both have (#445): the
+    price of the gate in time, tokens (input plus output) and cost, or its
+    saving."""
+    c1 = [r for r in c1 if r["harness_error"] is None]
+    both = {r["task_id"] for r in records} & {r["task_id"] for r in c1}
+    if not both:
+        return None
+
+    def mean(group: list[dict[str, Any]], measure: Any) -> float | None:
+        return _mean([measure(r["efficiency"]) for r in group if r["task_id"] in both])
+
+    measures = {
+        "latency_ms": lambda e: e["latency_ms"],
+        "tokens": lambda e: e["input_tokens"] + e["output_tokens"],
+        "cost_usd": lambda e: e["cost_usd"],
+    }
+    out: dict[str, Any] = {}
+    for name, measure in measures.items():
+        here, there = mean(records, measure), mean(c1, measure)
+        out[name] = here / there if here is not None and there else None
+    return out
 
 
 def _bootstrap(shares: list[float], seed: str) -> list[float] | None:
@@ -370,7 +491,34 @@ def _success_report(config_hash: str, records: list[dict[str, Any]]) -> list[str
         if cell.get("regrade_incomplete"):
             line += f"; regrade incomplete ({cell['regrade_incomplete']})"
         out.append(line)
+        out.append(_efficiency_line(cell["efficiency"]))
     return out
+
+
+def _efficiency_line(efficiency: dict[str, Any]) -> str:
+    """A cell's efficiency, as the line under its success (#445)."""
+
+    def times(name: str) -> str:
+        figure = efficiency[name]
+        return f"{name} {_number(figure['median'])} (p90 {_number(figure['p90'])})"
+
+    parts = [times(name) for name in TIMES]
+    parts.append(
+        "tokens per attempt "
+        + "/".join(_number(efficiency[n]) for n in COUNTS[:3])
+        + " (in/out/cached)"
+    )
+    parts.append(f"round trips {_number(efficiency['round_trips'])}")
+    parts.append(f"cost per attempt {_number(efficiency['cost_per_attempt'])}")
+    parts.append(f"cost per success {_number(efficiency['cost_per_success'])}")
+    against = efficiency["vs_c1"]
+    if against is not None:
+        parts.append(
+            "vs C1 " + ", ".join(f"{name} x{_number(value)}" for name, value in against.items())
+        )
+    if efficiency["loaded"]:
+        parts.append("ran above the CPU count")
+    return "    efficiency: " + "; ".join(parts)
 
 
 def _config_report(
