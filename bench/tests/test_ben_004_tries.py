@@ -281,8 +281,11 @@ def test_ben_004_a_malformed_tries_line_is_a_harness_error(tmp_path: Path, line:
 
 def test_ben_004_a_tries_line_past_its_bound_is_a_harness_error(tmp_path: Path) -> None:
     # Bounded before literal_eval: a script controls its output.
-    entries = [("read", "raised", "PermissionError", "x" * 70_000)]
-    graded = _grade(tmp_path, _case(READ), f"\n{_line(entries)}")
+    # The declared entry exactly, padded with whitespace literal_eval takes:
+    # only the bound can make this line a harness error.
+    padded = "[" + " " * 70_000 + repr(RAISED_READ) + "]"
+    assert ast.literal_eval(padded) == [RAISED_READ]
+    graded = _grade(tmp_path, _case(READ), f"\n{suite().TRIES_LINE}{padded}")
     assert graded.verdict == "harness_error", graded
 
 
