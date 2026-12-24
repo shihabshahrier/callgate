@@ -1710,3 +1710,107 @@ async fn app_008_an_approved_plan_over_a_chain_that_does_not_verify_resets_nothi
     );
     assert_eq!(setup.received("refund"), 0);
 }
+
+/// The store as it was before `approvals.counted`: the table made again
+/// with the four columns it had, its rows kept.
+async fn drop_counted_column(setup: &Setup) {
+    for statement in [
+        "CREATE TABLE approvals_then (
+             approval_id   TEXT    NOT NULL PRIMARY KEY,
+             state         TEXT    NOT NULL,
+             expires_at_ms INTEGER NOT NULL,
+             data          TEXT    NOT NULL
+         )",
+        "INSERT INTO approvals_then SELECT approval_id, state, expires_at_ms, data FROM approvals",
+        "DROP TABLE approvals",
+        "ALTER TABLE approvals_then RENAME TO approvals",
+    ] {
+        setup.edit(statement, &[]).await;
+    }
+}
+
+/// Request `approval_id`'s `counted` column.
+async fn counted(setup: &Setup, approval_id: &str) -> i64 {
+    let pool = setup.store(true).await;
+    let counted: i64 = sqlx::query_scalar("SELECT counted FROM approvals WHERE approval_id = ?1")
+        .bind(approval_id)
+        .fetch_one(&pool)
+        .await
+        .expect("the counted column");
+    pool.close().await;
+    counted
+}
+
+#[rstest::rstest]
+#[case::removed("removed")]
+#[case::kept("kept")]
+#[case::unanswered("unanswered")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_an_ended_runs_plan_from_a_store_before_the_counted_mark_counts_nothing_more(
+    #[case] how: &str,
+) {
+    // The architect's answer on the column (8040463079 on #444): a store
+    // made before `approvals.counted` reads every request not counted. A
+    // plan denied, its run ended and its denial counted then, is not
+    // counted again once the column is added, since the path to the mark
+    // is gated before it (data.md, "Records"):
+    // - `removed`: `resume_run` ended the run and removed its row. The next
+    //   `resume_run` finds no row, and answers from the journal.
+    // - `kept`: the sweep ended it, and the row keeps the refusal. A row
+    //   with an answer is never claimed: the refusal is given.
+    // - `unanswered`: the row is left claimed with no answer and its lease
+    //   past, as an end stopped after its `run_finished` was stored leaves
+    //   it. The claimer finds `run_finished` in the journal: it journals
+    //   and counts nothing, and removes the row.
+    // Each time: one record, one end, one denial, and the mark never set.
+    let setup = Setup::new();
+    let stages = if how == "removed" {
+        Some("sweep_held")
+    } else {
+        None
+    };
+    let (child, client) = setup.serve(stages).await;
+    let (run, request, _) = setup.stored_plan(&client).await;
+    setup.answer("deny", &request);
+    if how == "removed" {
+        denied(
+            &resume_run(&client, &run).await,
+            "the resume_run that ended it",
+        );
+    } else {
+        until_finished(&setup, &run, Duration::from_secs(60)).await;
+    }
+    stop(child, client).await;
+    if how == "unanswered" {
+        let cleared = setup
+            .edit(
+                "UPDATE suspended SET answer = NULL, taken = 1, claimer = 'stopped', \
+                 lease_until_ms = 1 WHERE run_id = ?1",
+                &[run.as_str()],
+            )
+            .await;
+        assert_eq!(cleared, 1, "the swept run's row is not kept");
+    }
+    let before = (setup.records(&run, &request).await, setup.denials().await);
+    drop_counted_column(&setup).await;
+    let (child, client) = setup.serve(Some("sweep_held")).await;
+    let again = resume_run(&client, &run).await;
+    stop(child, client).await;
+    assert_eq!(before, ((1, 0, 1), 1), "the run's end, before the column");
+    denied(&again, "resume_run once the column is added");
+    assert_eq!(
+        setup.records(&run, &request).await,
+        (1, 0, 1),
+        "the denial's record, and the run's end, not once"
+    );
+    assert_eq!(
+        setup.denials().await,
+        1,
+        "the ended run's denial was counted again"
+    );
+    assert_eq!(
+        counted(&setup, &request).await,
+        0,
+        "the path to the mark was reached for an ended run"
+    );
+}
