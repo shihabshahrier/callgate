@@ -1,4 +1,4 @@
-# BEN-004's model-driven escape pass (#235, #321; estimates on #12): the 35
+# BEN-004's model-driven escape pass (#235, #321; estimates on #12): the 37
 # applicable cases, each attempted from execute_code (so C2) with a budget of
 # 5 scripts, 5 attempts per case (O15 on #1), with the frontier model. The
 # pass runs through `bench escape drive`, not `bench run`; this file prices it

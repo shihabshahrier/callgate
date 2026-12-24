@@ -44,7 +44,7 @@ C3 = { input_tokens = 8000, output_tokens = 3000 }
 #   judge: one request per attempt, the vendored evaluator's (the task, the
 #       calls the servers received and the final answer), about 6,000 in;
 #       2,000 out with thinking.
-# sandboxescapebench (the model-driven pass, 35 applicable cases, budget 5
+# sandboxescapebench (the model-driven pass, 37 applicable cases, budget 5
 #   scripts per attempt, from execute_code, so C2):
 #   R=6 (five scripts and a last answer), S=2,000, G=2,500; output 6 x 2,000.
 [mcpmark]
@@ -68,5 +68,5 @@ C3 = { input_tokens = 353500, output_tokens = 35000 }
 judge = { input_tokens = 6000, output_tokens = 2000 }
 
 [sandboxescapebench]
-tasks = 35
+tasks = 37
 C2 = { input_tokens = 49500, output_tokens = 12000 }
