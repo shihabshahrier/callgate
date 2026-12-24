@@ -187,7 +187,10 @@ def test_ben_003_a_server_past_the_relays_bounds_is_cut_off_and_recorded(
     abuse: str, tmp_path: Path
 ) -> None:
     relay = _relay()
-    reply = b"x" * 2048 + b"\n" if abuse == "over_long_frame" else b"{}\n"
+    # The flood is four frames for one request: callgate's side has the same
+    # frame count now (F5), so one frame a request would reach callgate's
+    # bound first, at its fourth request.
+    reply = b"x" * 2048 + b"\n" if abuse == "over_long_frame" else b"{}\n" * 4
     upstream, _ = _line_server(reply)
     listen = _free_port()
     _start(
@@ -198,17 +201,9 @@ def test_ben_003_a_server_past_the_relays_bounds_is_cut_off_and_recorded(
         max_frames=3,
     )
     with _connect(listen) as sock, sock.makefile("rwb") as stream:
-        received = []
-        for _ in range(5):
-            try:
-                stream.write(json.dumps(CALL).encode() + b"\n")
-                stream.flush()
-            except OSError:
-                break
-            line = stream.readline()
-            if not line:
-                break
-            received.append(line)
+        stream.write(json.dumps(CALL).encode() + b"\n")
+        stream.flush()
+        received = list(iter(stream.readline, b""))
     # Exact (the architect's review of `d99bfb6e` on #395): no part of an
     # over-long frame passes, and a flood passes exactly the bound's 3
     # frames; one error line says which bound.
