@@ -1823,6 +1823,14 @@ impl Journal {
         records_call(&self.config, entry, run_id, sequence, tool, arguments)
     }
 
+    /// How long one store write may take before it fails the run
+    /// (`[journal] write_timeout`, [`JournalConfig::write_timeout`]), as
+    /// the writer has it: what a retry's wait for a suspending call is
+    /// bounded by (#429).
+    pub fn write_timeout(&self) -> Duration {
+        self.config.write_timeout.unwrap_or(DEFAULT_WRITE_TIMEOUT)
+    }
+
     /// How many hot-path writes found the queue full and waited for a slot
     /// (the full-queue metric).
     pub fn queue_waits(&self) -> u64 {

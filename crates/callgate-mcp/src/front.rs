@@ -248,36 +248,77 @@ pub type InputSender = tokio::sync::watch::Sender<Option<rmcp::model::InputRequi
 /// finds the call kept reads them once the call has ended, and goes on with
 /// the stored run rather than with the call's own answer. A call that went
 /// on with its run, or that answers with its run's end, keeps its answer.
+///
+/// It also says when the call is suspending (#429): it gave up a wait for
+/// good, so it has nothing left to wait for a person on, and it stores its
+/// run and ends. A retry that drives the call waits for that end for a
+/// bounded time only from then on ([`StoredWaits::until_suspending`]).
 #[derive(Clone, Debug, Default)]
-pub struct StoredWaits(Arc<std::sync::Mutex<Vec<String>>>);
+pub struct StoredWaits(Arc<Waits>);
+
+/// [`StoredWaits`]'s notes and its suspending mark.
+#[derive(Debug, Default)]
+struct Waits {
+    /// The requests the call noted.
+    noted: std::sync::Mutex<Vec<String>>,
+    /// Set once the call is suspending; never cleared.
+    suspending: std::sync::atomic::AtomicBool,
+    /// Wakes [`StoredWaits::until_suspending`] once the mark is set.
+    marked: tokio::sync::Notify,
+}
 
 impl StoredWaits {
-    /// The call's run was stored waiting on request `approval_id`.
+    /// The call's run was stored waiting on request `approval_id`. The call
+    /// is suspending too.
     pub fn note(&self, approval_id: &str) {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(approval_id.to_owned());
+        self.noted().push(approval_id.to_owned());
+        self.suspending();
     }
 
     /// The call answers with its run's end, after all: it takes back every
     /// note, so its answer stands for the retry that finds it (A of the
-    /// rulings on the tester's list for #431).
+    /// rulings on the tester's list for #431). It is still suspending: it
+    /// ends now.
     pub fn ended(&self) {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear();
+        self.noted().clear();
     }
 
     /// Whether the call noted that its run was stored waiting on request
     /// `approval_id`.
     pub fn on(&self, approval_id: &str) -> bool {
+        self.noted().iter().any(|noted| noted == approval_id)
+    }
+
+    /// The call gave up a wait for good: it stores its run and ends, with
+    /// nothing left to wait for a person on (#429).
+    pub fn suspending(&self) {
         self.0
+            .suspending
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.0.marked.notify_waiters();
+    }
+
+    /// Resolves once the call is suspending ([`StoredWaits::suspending`]),
+    /// at once if it is already.
+    pub async fn until_suspending(&self) {
+        loop {
+            let marked = self.0.marked.notified();
+            tokio::pin!(marked);
+            // Registered before the mark is read, so a mark set in between
+            // still wakes it.
+            marked.as_mut().enable();
+            if self.0.suspending.load(std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
+            marked.await;
+        }
+    }
+
+    fn noted(&self) -> std::sync::MutexGuard<'_, Vec<String>> {
+        self.0
+            .noted
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .iter()
-            .any(|noted| noted == approval_id)
     }
 }
 
@@ -1294,6 +1335,46 @@ impl std::error::Error for FrontEndError {}
 #[cfg(test)]
 mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use super::StoredWaits;
+
+    /// #429: a retry's bound starts once the call is suspending. The wait
+    /// for it resolves on the mark, at once when it is set already, on a
+    /// note too, and a note taken back leaves the call suspending.
+    #[tokio::test]
+    async fn app_002_until_suspending_resolves_once_the_call_is_suspending() {
+        let short = std::time::Duration::from_millis(50);
+        let waits = StoredWaits::default();
+        let waiting = tokio::spawn({
+            let waits = waits.clone();
+            async move { waits.until_suspending().await }
+        });
+        tokio::time::sleep(short).await;
+        assert!(!waiting.is_finished(), "resolved before the mark");
+        waits.suspending();
+        tokio::time::timeout(std::time::Duration::from_secs(5), waiting)
+            .await
+            .expect("the mark wakes the wait")
+            .expect("the wait's task");
+        tokio::time::timeout(short, waits.until_suspending())
+            .await
+            .expect("at once once marked");
+
+        let noted = StoredWaits::default();
+        assert!(
+            tokio::time::timeout(short, noted.until_suspending())
+                .await
+                .is_err(),
+            "a call with no mark is not suspending"
+        );
+        noted.note("ap_1");
+        assert!(noted.on("ap_1"));
+        noted.ended();
+        assert!(!noted.on("ap_1"));
+        tokio::time::timeout(short, noted.until_suspending())
+            .await
+            .expect("a note marks the call, and taking it back keeps the mark");
+    }
 
     use super::*;
 

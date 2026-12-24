@@ -48,6 +48,12 @@ use crate::suspend::{LiveWait, Open, Suspend, Waits};
 /// process stored.
 pub(crate) const POLL: Duration = Duration::from_millis(100);
 
+/// What `suspending_wait` adds to `[journal] write_timeout` (#429,
+/// interface.md's `requestState` bullet): a retry that took its answer
+/// waits for a call that is suspending at most that long
+/// ([`Approver::suspending_wait`]).
+pub(crate) const SUSPENDING_MARGIN: Duration = Duration::from_secs(5);
+
 /// The time a run has spent waiting for people: what its wall time does not
 /// count (ruling 1 on #217).
 #[derive(Debug, Default)]
@@ -309,6 +315,16 @@ impl Approver {
         self.mcp.as_ref()
     }
 
+    /// `suspending_wait` (#429): how long a retry that took its answer
+    /// waits at most for the call it drives once that call is suspending.
+    /// The call has nothing left to wait for a person on; it stores its run
+    /// and ends, with writes bounded by `[journal] write_timeout`, so the
+    /// bound is that plus [`SUSPENDING_MARGIN`], read from the journal in
+    /// effect.
+    pub(crate) fn suspending_wait(&self) -> Duration {
+        self.journal.write_timeout() + SUSPENDING_MARGIN
+    }
+
     /// Signs the `requestState` of a run that is stored while it asks
     /// under `keys`, so a retry resumes it (Q3 on #280).
     pub(crate) fn resuming(mut self, keys: Arc<KeyRing>) -> Self {
@@ -437,7 +453,7 @@ impl Approver {
             self.send_out(&pending, ask.client, ask.suspend.is_some(), true);
         self.sent_out().await;
         let live = ask.suspend.as_ref().map(Suspend::live_wait);
-        let end = self.waited(&registered, live.as_ref()).await;
+        let end = self.waited(&registered, live.as_ref(), ask.client).await;
         let stopping = live.as_ref().is_some_and(LiveWait::stopped);
         drop(live);
         let waited = match end {
@@ -602,7 +618,7 @@ impl Approver {
             {
                 self.ask_input(pending, client, true);
             }
-            ends.push(self.waited(&registered[index], Some(&live)).await);
+            ends.push(self.waited(&registered[index], Some(&live), client).await);
         }
         let stopping = live.stopped();
         drop(live);
@@ -744,8 +760,13 @@ impl Approver {
     }
 
     /// [`waited_here`](Self::waited_here)'s end.
-    async fn waited(&self, registered: &Registered<'_>, live: Option<&LiveWait>) -> WaitEnd {
-        self.waited_here(registered, live).await.0
+    async fn waited(
+        &self,
+        registered: &Registered<'_>,
+        live: Option<&LiveWait>,
+        client: Option<&CallContext>,
+    ) -> WaitEnd {
+        self.waited_here(registered, live, client).await.0
     }
 
     /// Waits for `registered`'s request ([`wait`](Self::wait)), and gives
@@ -760,10 +781,15 @@ impl Approver {
     /// reaches no wait here: the call notes that its run was stored
     /// ([`note_stored`]), and the retry that carried the answer goes on
     /// with the stored run.
+    ///
+    /// A wait given up for good marks `client`'s call as suspending (#429):
+    /// it stores its run and ends, so the retry that drives it waits for
+    /// that end for `suspending_wait` at most.
     async fn waited_here(
         &self,
         registered: &Registered<'_>,
         live: Option<&LiveWait>,
+        client: Option<&CallContext>,
     ) -> (WaitEnd, bool) {
         let approval_id = registered.approval_id.as_str();
         let until = live.map(|live| live.until);
@@ -777,6 +803,11 @@ impl Approver {
                 .await;
         }
         if matches!(end, WaitEnd::ShortWaitOver) {
+            // Given up for good: no answer reaches this wait now. The mark
+            // comes before the stage, so a retry held behind it is bounded.
+            if let Some(waits) = client.and_then(CallContext::stored_waits) {
+                waits.suspending();
+            }
             crate::script::hold_if_asked("past_wait").await;
         }
         (end, here)
@@ -855,7 +886,9 @@ impl Approver {
         let (delivery, elicitation) = self.send_out(&pending, ask.client, false, true);
         self.sent_out().await;
         let live = ask.suspend.as_ref().map(Suspend::live_wait);
-        let (end, here) = self.waited_here(&registered, live.as_ref()).await;
+        let (end, here) = self
+            .waited_here(&registered, live.as_ref(), ask.client)
+            .await;
         let stopping = live.as_ref().is_some_and(LiveWait::stopped);
         drop(live);
         if matches!(end, WaitEnd::ShortWaitOver) {

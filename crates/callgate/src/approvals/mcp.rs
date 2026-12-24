@@ -594,7 +594,23 @@ impl Approver {
             }
         };
         let stored = waiting.stored.clone();
-        let answer = self.drive(mcp, waiting).await?;
+        // A call that is suspending has nothing left to wait for: the retry
+        // waits for its end for `suspending_wait` at most, and past it
+        // answers `run_resuming` for the run, never the call's
+        // `approval_pending` (#429). Not on a `cancel`, which leaves the
+        // request pending, so the call's answer is right.
+        let bound = match (&took, state.run_id.as_deref()) {
+            (Took::Left, _) | (_, None) => None,
+            (Took::Stored | Took::Decided, Some(run_id)) => Some(Suspending {
+                approval_id: &id,
+                run_id,
+                script: script.is_some(),
+            }),
+        };
+        let answer = match self.drive_within(mcp, waiting, bound).await? {
+            Driven::Answer(answer) => answer,
+            Driven::Bounded(still) => return Ok(still),
+        };
         // The call gave up its wait before the answer could reach it, and
         // says so (#431): past its short wait, it stored its run and ended
         // with `approval_pending`, the request now decided. The retry goes
@@ -751,8 +767,36 @@ impl Approver {
     async fn drive(
         self: &Arc<Self>,
         mcp: &McpChannel,
-        mut waiting: Waiting,
+        waiting: Waiting,
     ) -> Result<CallToolResponse, ErrorData> {
+        match self.drive_within(mcp, waiting, None).await? {
+            Driven::Answer(answer) | Driven::Bounded(answer) => Ok(answer),
+        }
+    }
+
+    /// [`drive`](Self::drive), for a retry that took its answer: with
+    /// `bound`, a call that is suspending (it gave up a wait for good, and
+    /// stores its run and ends) is waited for `suspending_wait` at most
+    /// from when it says so (#429). Past it, the call is kept for the next
+    /// retry, as a call that asks is, and the answer is `run_resuming` for
+    /// its run ([`Driven::Bounded`]).
+    async fn drive_within(
+        self: &Arc<Self>,
+        mcp: &McpChannel,
+        mut waiting: Waiting,
+        bound: Option<Suspending<'_>>,
+    ) -> Result<Driven, ErrorData> {
+        let suspending_wait = self.suspending_wait();
+        let marks = waiting.stored.clone();
+        let bounded = bound.is_some();
+        let past = async {
+            if !bounded {
+                return std::future::pending::<()>().await;
+            }
+            marks.until_suspending().await;
+            tokio::time::sleep(suspending_wait).await;
+        };
+        tokio::pin!(past);
         let mut asking = true;
         loop {
             tokio::select! {
@@ -800,21 +844,44 @@ impl Approver {
                     lock(&mcp.waiting).insert(state.approval_id, waiting);
                     // Calls no longer kept go as one is added.
                     mcp.sweep(now);
-                    return Ok(CallToolResponse::InputRequired(asked));
+                    return Ok(Driven::Answer(CallToolResponse::InputRequired(asked)));
                 }
                 joined = &mut waiting.task => return match joined {
-                    Ok(result) => result.map(Into::into),
+                    Ok(result) => result.map(|result| Driven::Answer(result.into())),
                     Err(error) => {
                         tracing::warn!(panicked = error.is_panic(), "a waiting call's task ended");
-                        Ok(error_result(&ModelError::new(
+                        Ok(Driven::Answer(error_result(&ModelError::new(
                             ErrorCode::InternalError,
                             "The call failed inside callgate.",
                             "This is not caused by the call.",
                             "Tell the user; callgate's log has the details.",
                         ))
-                        .into())
+                        .into()))
                     }
                 },
+                () = &mut past => {
+                    let Some(bound) = bound else {
+                        unreachable!("`past` never ends without a bound");
+                    };
+                    tracing::warn!(
+                        run_id = %bound.run_id,
+                        approval_id = %bound.approval_id,
+                        waited_ms = suspending_wait.as_millis(),
+                        "a suspending call did not end within suspending_wait"
+                    );
+                    // The next retry finds the call: ended by then, it goes
+                    // on with the stored run, as a retry of an ended call
+                    // does.
+                    lock(&mcp.waiting).insert(bound.approval_id.to_owned(), waiting);
+                    let retry_after_ms =
+                        u64::try_from(suspending_wait.as_millis()).unwrap_or(u64::MAX);
+                    let still = if bound.script {
+                        crate::suspend::still_runs(bound.run_id, retry_after_ms)
+                    } else {
+                        crate::suspend::still_runs_call(bound.run_id, retry_after_ms)
+                    };
+                    return Ok(Driven::Bounded(error_result(&still).into()));
+                }
             }
         }
     }
@@ -1144,6 +1211,26 @@ impl Approver {
 }
 
 /// What became of a client's answer.
+/// A retry's call, whose wait is bounded once it is suspending (#429).
+struct Suspending<'a> {
+    /// The request the retry answered: the call is kept under it.
+    approval_id: &'a str,
+    /// The run the call is part of.
+    run_id: &'a str,
+    /// Whether the run is a script's, which `resume_run` resumes, or a
+    /// one-call run, which the same call again resumes.
+    script: bool,
+}
+
+/// How [`Approver::drive_within`] ended.
+enum Driven {
+    /// The call's result, or `input_required` for its next request.
+    Answer(CallToolResponse),
+    /// The call is suspending and did not end within `suspending_wait`:
+    /// `run_resuming` for its run (#429).
+    Bounded(CallToolResponse),
+}
+
 enum Took {
     /// It decided the request.
     Stored,
