@@ -77,6 +77,14 @@ def test_ben_002_the_proxy_serves_only_its_attempts_network(hosts) -> None:
     assert _rules(config)[0] == "http_access deny !attempt_net", _rules(config)
 
 
+@pytest.mark.parametrize("hosts", [PUBLIC, ("example.org",)], ids=["public", "host-list"])
+def test_ben_002_the_proxy_answers_a_host_that_does_not_accept_within_15_s(hosts) -> None:
+    # #465, criterion 2: squid's own connect_timeout is one minute, so a
+    # host that never accepts would hold a request (and a test) that long.
+    lines = squid_config([], hosts, SUBNET).splitlines()
+    assert "connect_timeout 15 seconds" in lines, lines
+
+
 def test_ben_002_a_proxy_without_its_networks_subnet_is_refused() -> None:
     with pytest.raises(Unrunnable, match="subnet"):
         squid_config([], ("example.org",), None)
