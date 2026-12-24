@@ -87,6 +87,11 @@ impl Project {
     }
 
     async fn serve(&self) -> (Child, Client) {
+        self.serve_with(&[]).await
+    }
+
+    /// [`serve`](Self::serve), with `extra` set in its environment too.
+    async fn serve_with(&self, extra: &[(&str, &std::ffi::OsStr)]) -> (Child, Client) {
         let dir = self.dir.path();
         let mut command = Command::new(env!("CARGO_BIN_EXE_callgate"));
         command
@@ -102,6 +107,9 @@ impl Project {
             .stderr(Stdio::inherit())
             .kill_on_drop(true);
         for (name, value) in self.env() {
+            command.env(name, value);
+        }
+        for (name, value) in extra {
             command.env(name, value);
         }
         let mut child = command.spawn().expect("start callgate serve");
