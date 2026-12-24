@@ -445,6 +445,10 @@ pub struct ResultView {
     pub hash_key: (&'static str, Value),
     /// How long it took.
     pub duration_ms: Option<u64>,
+    /// When the journal recorded it, RFC 3339 in UTC to the millisecond: the
+    /// call's end, so with `duration_ms` it gives the call's time on the
+    /// wall (#445).
+    pub at: Option<String>,
     /// The model-facing code of a call that did not succeed.
     pub error_code: Option<String>,
     /// How many times a resume served it from the recorded results
@@ -561,6 +565,7 @@ impl CallView {
                 result.insert("size".into(), json!(r.size));
                 result.insert(r.hash_key.0.into(), r.hash_key.1.clone());
                 result.insert("duration_ms".into(), json!(r.duration_ms));
+                result.insert("at".into(), json!(r.at));
                 result.insert("error_code".into(), json!(r.error_code));
                 result.insert("replayed".into(), json!(r.replayed));
                 if let Some(truncated) = &r.truncated {
@@ -831,6 +836,7 @@ fn call_view(seq: u64, data: &Value) -> CallView {
             size: None,
             hash_key: ("result_hash", Value::Null),
             duration_ms: None,
+            at: data["at_ms"].as_u64().and_then(rfc3339),
             error_code: text(&data["code"]),
             replayed: 0,
             truncated: None,
@@ -850,6 +856,7 @@ fn result_view(data: &Value) -> ResultView {
         size: data["size"].as_u64(),
         hash_key,
         duration_ms: data["duration_ms"].as_u64(),
+        at: data["at_ms"].as_u64().and_then(rfc3339),
         error_code: text(&data["error_code"]),
         replayed: 0,
         truncated: data.get("truncated").filter(|t| t.is_object()).cloned(),
