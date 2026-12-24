@@ -237,3 +237,133 @@ def test_ben_001_a_suite_attempts_log_is_kept_on_every_harness_error(tmp_path: P
     assert record["harness_error"] is not None, record
     kept = list((out / "kept").glob("*/callgate.log"))
     assert kept, f"no callgate.log kept: {sorted(str(p.relative_to(out)) for p in out.rglob('*'))}"
+
+
+# ---- the architect's delta read of 5a10fe8a, points 1 to 4 -------------------------------------
+
+
+def test_ben_001_a_suite_attempts_serve_is_recorded_too(tmp_path: Path) -> None:
+    # Point 3: a utility suite's attempt in C2 starts its serve through the
+    # same client as a dogfood attempt, and its record names it.
+    from fakes import (
+        ANTHROPIC,
+        CANARY_KEYS,
+        KEY_VARIABLES,
+        Answer,
+        FakeProvider,
+        RealRun,
+        callgate_wrapper,
+        real_callgate,
+        results,
+        run_bench,
+    )
+    from test_ben_002_run import fake_docker, suite_round
+
+    wrapper, _ = callgate_wrapper(tmp_path / "bin", real_callgate())
+    docker, _ = fake_docker(tmp_path / "docker")
+    out = tmp_path / "results"
+    with FakeProvider(lambda talk: Answer()) as fake:
+        path = suite_round(tmp_path / "round", fake, conditions=("C2",))
+        done = run_bench(
+            "run",
+            "--results",
+            out,
+            path,
+            env={
+                "CALLGATE_BIN": str(wrapper),
+                "CALLGATE_BENCH_DOCKER": str(docker),
+                KEY_VARIABLES[ANTHROPIC]: CANARY_KEYS[ANTHROPIC],
+            },
+        )
+    assert done.code == 0, done.err
+    (record,) = results(out)
+    (serve,) = RealRun(done, out, fake, tmp_path / "bin", path).raw(record["serves"])
+    assert serve["stopped_by"] in ("input_closed", "terminated", "killed"), serve
+    assert serve["running"] is False, serve
+
+
+def _child(*, own_group: bool, ignore_term: bool) -> subprocess.Popen:
+    import sys
+
+    code = "import signal, time\n"
+    if ignore_term:
+        code += "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+    code += "print('ready', flush=True)\ntime.sleep(60)\n"
+    child = subprocess.Popen(
+        [sys.executable, "-I", "-c", code], stdout=subprocess.PIPE, start_new_session=own_group
+    )
+    assert child.stdout is not None and child.stdout.readline() == b"ready\n"
+    return child
+
+
+class _Process:
+    """What the escalation reads of the client's process."""
+
+    def __init__(self, child: subprocess.Popen) -> None:
+        self.child, self.pid = child, child.pid
+
+    @property
+    def returncode(self):
+        return self.child.poll()
+
+
+def test_ben_001_the_escalation_signals_a_group_leaders_group(monkeypatch) -> None:
+    # Point 4: a serve the client started in a session of its own (its pid
+    # is its group): SIGTERM, ignored, then SIGKILL, to its group.
+    import asyncio
+    import os
+
+    from callgate_bench import runner
+
+    child = _child(own_group=True, ignore_term=True)
+    try:
+        assert os.getpgid(child.pid) == child.pid
+        entry: dict = {}
+        asyncio.run(runner._escalate(_Process(child), entry, 0.5))
+        assert entry["stopped_by"] == "killed", entry
+        assert child.wait(timeout=5) == -9
+    finally:
+        if child.poll() is None:
+            child.kill()
+
+
+def test_ben_001_the_escalation_never_signals_a_group_the_serve_does_not_lead(
+    monkeypatch,
+) -> None:
+    # Point 4: were the client to start serve in the runner's own group,
+    # the group is not signalled (it is the runner's), the process alone is.
+    import asyncio
+    import os
+
+    from callgate_bench import runner
+
+    child = _child(own_group=False, ignore_term=False)
+    groups: list[int] = []
+    real_killpg = os.killpg
+    monkeypatch.setattr(runner.os, "killpg", lambda g, s: groups.append(g) or real_killpg(g, s))
+    try:
+        assert os.getpgid(child.pid) == os.getpgrp() != child.pid
+        entry: dict = {}
+        asyncio.run(runner._escalate(_Process(child), entry, 2.0))
+        assert entry["stopped_by"] == "terminated", entry
+        assert child.wait(timeout=5) == -15
+        assert os.getpgrp() not in groups, groups
+    finally:
+        if child.poll() is None:
+            child.kill()
+
+
+def test_ben_001_the_escalation_of_a_serve_gone_already_says_so() -> None:
+    # Point 4: a serve that ended before the escalation (its group gone) is
+    # noted, not skipped without a word.
+    import asyncio
+
+    from callgate_bench import runner
+
+    child = _child(own_group=True, ignore_term=False)
+    child.kill()
+    child.wait(timeout=5)
+    entry: dict = {}
+    asyncio.run(runner._escalate(_Process(child), entry, 0.5))
+    assert entry["stopped_by"] == "input_closed", entry
+    assert "gone" in entry["escalation"], entry

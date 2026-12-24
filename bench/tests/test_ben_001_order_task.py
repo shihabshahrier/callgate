@@ -524,3 +524,72 @@ def test_ben_001_the_runner_writes_the_rounds_stop(
     whole = real_run(tmp_path / "whole", _answering, conditions=("C2",), task_ids=[first], run=RUN)
     assert whole.done.code == 0, whole.done.err
     assert not (whole.out / "stopped.json").exists()
+
+
+# ---- the architect's delta read of 5a10fe8a, points 1 and 2 ------------------------------------
+
+
+def test_ben_001_a_run_into_a_directory_with_an_old_stop_removes_it(
+    run_cli, tmp_path: Path
+) -> None:
+    # Point 1: a round cut before its first task leaves `stopped.json` and
+    # no records, and may be run again into the same directory. A run that
+    # then ends another way removes the old stop as it starts, and the
+    # report says nothing of a cut.
+    from fakes import (
+        ANTHROPIC,
+        CANARY_KEYS,
+        KEY_VARIABLES,
+        FakeProvider,
+        callgate_wrapper,
+        real_callgate,
+        run_bench,
+    )
+
+    (first,) = _task_ids(1)
+    out = tmp_path / "results"
+    out.mkdir()
+    (out / "stopped.json").write_text(json.dumps({"code": "budget", "reason": "stopped at"}))
+    wrapper, _ = callgate_wrapper(tmp_path / "bin", real_callgate())
+    with FakeProvider(_answering) as fake:
+        path = dogfood_round(
+            tmp_path / "round", fake, conditions=("C2",), task_ids=[first], run=RUN, order="task"
+        )
+        done = run_bench(
+            "run",
+            "--results",
+            out,
+            path,
+            env={"CALLGATE_BIN": str(wrapper), KEY_VARIABLES[ANTHROPIC]: CANARY_KEYS[ANTHROPIC]},
+        )
+    assert done.code == 0, done.err
+    assert not (out / "stopped.json").exists(), "the old stop stayed"
+    shown = run_cli("report", out)
+    assert shown.code == 0, shown.err
+    assert "cut by the budget" not in shown.out and "1 of 1 tasks complete" in shown.out, shown.out
+
+
+def test_ben_001_a_stop_with_no_code_is_written_as_null(tmp_path: Path) -> None:
+    # Point 2: no code is not "budget".
+    from callgate_bench import runner
+
+    class _Runner:
+        results = tmp_path
+
+    runner.Runner.stop(_Runner(), runner.Outcome(1, "stopped: something else", 0, None))  # type: ignore[arg-type]
+    assert json.loads((tmp_path / "stopped.json").read_text())["code"] is None
+
+
+def test_ben_001_short_of_says_its_code_with_its_sentence(tmp_path: Path) -> None:
+    # Point 2: the code comes with the sentence, never from its words.
+    from callgate_bench import runner
+    from callgate_bench.ledger import Ledger
+
+    code, sentence = runner.Budget(limit=1.0).short_of(2.0)
+    assert code == "budget" and "spent" in sentence, (code, sentence)
+    unreadable = tmp_path / "spent.jsonl"
+    unreadable.mkdir()
+    budget = runner.Budget(limit=10.0, key="K", total=5.0, ledger=Ledger(unreadable))
+    code, sentence = budget.short_of(1.0)
+    assert code == "ledger" and "ledger" in sentence, (code, sentence)
+    assert runner.Budget(limit=10.0).short_of(1.0) is None
