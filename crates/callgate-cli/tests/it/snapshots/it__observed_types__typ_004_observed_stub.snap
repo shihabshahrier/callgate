@@ -12,9 +12,11 @@ class ShapeResult(TypedDict):  # observed from 3 results; may be incomplete
     pair: NotRequired[int]
 
 
-def shape() -> ShapeResult:
+def shape(**kwargs: Any) -> ShapeResult:
     """The shape tool.
 
     Calls `svc.shape`.
+
+    The server does not declare this tool's arguments.
     """
     ...

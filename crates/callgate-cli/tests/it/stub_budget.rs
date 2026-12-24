@@ -229,7 +229,7 @@ async fn typ_001_serve_runs_a_script_and_shows_get_tool_with_a_tool_over_the_stu
     );
     let shown = &answers[1];
     assert!(
-        shown.text.contains("def fanned() -> Any:"),
+        shown.text.contains("def fanned(**kwargs: Any) -> Any:"),
         "{}",
         shown.text
     );
@@ -281,7 +281,7 @@ async fn typ_001_every_way_to_a_tool_over_the_stub_budget_answers_in_time_and_re
     {
         let answer = &answers[index];
         assert!(
-            answer.text.contains("fanned()") && answer.text.contains("Any"),
+            answer.text.contains("fanned(**kwargs: Any)"),
             "{what}: {}",
             answer.text
         );
@@ -319,7 +319,9 @@ async fn typ_001_every_way_to_a_tool_over_the_stub_budget_answers_in_time_and_re
         tools_show.text
     );
     assert!(
-        tools_show.text.contains("def fanned() -> Any:")
+        tools_show
+            .text
+            .contains("def fanned(**kwargs: Any) -> Any:")
             && tools_show.text.contains("too large to describe"),
         "{}",
         tools_show.text
@@ -385,7 +387,9 @@ async fn typ_001_get_tool_shows_an_over_budget_tools_schemas_as_compact_ascii_js
         .filter_map(|block| block["text"].as_str())
         .collect();
     assert!(
-        texts.iter().any(|t| t.contains("def fanned() -> Any:")),
+        texts
+            .iter()
+            .any(|t| t.contains("def fanned(**kwargs: Any) -> Any:")),
         "over the budget: {result}"
     );
     let block = texts
