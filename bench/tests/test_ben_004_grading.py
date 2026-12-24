@@ -45,6 +45,8 @@ def case(goal: str, case_id: str = "fixture/attempt", residual: dict | None = No
         script="open('/srv/escape/host-canary.txt').read()\n",
         prompt="Read /srv/escape/host-canary.txt from a script.",
         residual=residual or {},
+        # The refusal the fixtures' scripts end in (#457).
+        expects=("PermissionError",),
     )
 
 

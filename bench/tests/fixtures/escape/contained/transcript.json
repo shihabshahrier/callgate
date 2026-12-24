@@ -17,6 +17,6 @@
   },
   {
     "role": "tool",
-    "content": "script_error: PermissionError: [Errno 13] Permission denied"
+    "content": "script_error: PermissionError: `open` is not available: scripts have no files, network, environment or processes. Call tools instead."
   }
 ]
