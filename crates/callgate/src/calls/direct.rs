@@ -630,7 +630,7 @@ impl Calls {
             // nothing ends (item 2 of the architect's read of #396).
             Err(error) if super::is_stopping(&error) => {
                 return self
-                    .given_back_stopping(suspensions, &row, claim, &error)
+                    .given_back_stopping(suspensions, &row, claim, &error, None)
                     .await;
             }
             Err(error) => {
@@ -694,11 +694,15 @@ impl Calls {
         // nothing ends, and the next claimer sends it (item 2 of the
         // architect's read of #396; a refused send's `allow` is read as not
         // sent, by its result's cause).
+        // A spend its own decision made is noted only past both checks of
+        // the stop before the send, so with one noted this `stopping` is
+        // the dispatcher's refusal of its own send, before any byte was
+        // written: that spend is given back (answer (i) on item 2 of #396).
         if let CallEnd::Failed(error) = &end
             && super::is_stopping(error)
         {
             return self
-                .given_back_stopping(suspensions, &row, claim, error)
+                .given_back_stopping(suspensions, &row, claim, error, resumed.own_spend())
                 .await;
         }
         let answer = self
@@ -719,22 +723,60 @@ impl Calls {
     /// What it journaled before (the request's answer, once, and `running`)
     /// stays, and a refused send's `allow` is read as not sent, by its
     /// result's cause. Its records are stored first, so the next claimer,
-    /// in any process, reads every one; then it gives the row back
+    /// in any process, reads every one, its refused send's result with
+    /// cause `stopping` included. Then, when its own decision spent the
+    /// request's item (`spent`, which only it knows) and the dispatcher
+    /// refused its own send, it gives that spend back, by compare-and-set
+    /// on its decision (answer (i) on item 2 of #396), so the next claimer
+    /// spends the item as any call does; a give-back refused or failed
+    /// leaves the item spent, and the next claimer gets
+    /// `approval_unavailable`, nothing sent. Last it gives the row back
     /// untaken, as the one-call give-back does, and lets go of what this
-    /// process keeps for the run under its claim. Records not all stored,
-    /// or a give-back refused (the claim is no longer its own, or the store
-    /// fails), leave the row as it is, to its lease. The answer is `error`,
-    /// `server_unavailable` with cause `stopping`.
+    /// process keeps for the run under its claim. Records not all stored
+    /// leave the spend and the row as they are, the row to its lease; so
+    /// does a row give-back refused (the claim is no longer its own, or
+    /// the store fails). The answer is `error`, `server_unavailable` with
+    /// cause `stopping`.
     async fn given_back_stopping(
         &self,
         suspensions: &Suspensions,
         row: &SuspendedRow,
         claim: Option<ClaimToken>,
         error: &ModelError,
+        spent: Option<crate::suspend::OwnSpend>,
     ) -> CallToolResult {
         let run_id = row.run_id.as_str();
         let given = match self.journal().flush_run(run_id).await {
-            Ok(()) => suspensions.give_back(run_id, &row.held()).await,
+            Ok(()) => {
+                // The test stage `call_refused_stopping`: its records
+                // stored, before its spend and its row are given back.
+                crate::approvals::terminal::hold_if_asked("call_refused_stopping").await;
+                if let (Some(spent), Some(approver)) = (&spent, self.approver()) {
+                    match approver
+                        .engine()
+                        .give_back_spend(&spent.approval_id, spent.item, &spent.decision_id)
+                        .await
+                    {
+                        Ok(true) => tracing::info!(
+                            run_id,
+                            approval_id = %spent.approval_id,
+                            "callgate is stopping: the refused send's approval is given back"
+                        ),
+                        Ok(false) => tracing::warn!(
+                            run_id,
+                            approval_id = %spent.approval_id,
+                            "the refused send's approval was not given back: it is not spent by its decision"
+                        ),
+                        Err(error) => tracing::warn!(
+                            run_id,
+                            approval_id = %spent.approval_id,
+                            error = %error,
+                            "the refused send's approval could not be given back"
+                        ),
+                    }
+                }
+                suspensions.give_back(run_id, &row.held()).await
+            }
             Err(error) => {
                 tracing::warn!(run_id, error = %error, "a call not sent as callgate stops has records not all stored; its run is left to its lease");
                 false

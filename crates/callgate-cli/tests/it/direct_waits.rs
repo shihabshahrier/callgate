@@ -4354,3 +4354,244 @@ async fn app_002_i4_the_sweep_journals_a_given_back_calls_answer_once(#[case] re
     );
     assert_eq!(setup.called("refund"), 0, "restart: {restart}");
 }
+
+// --- answer (i) on item 2 of #396: the spender gives its spend back --------------------------
+
+/// The spends of request `approval_id`'s items in the store, each with the
+/// decision kept with it (`NULL` for none), by item.
+async fn spends_of(dir: &Path, approval_id: &str) -> Vec<(i64, Option<String>)> {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(dir.join("journal.db"))
+                .read_only(true),
+        )
+        .await
+        .expect("open the store");
+    let spends: Vec<(i64, Option<String>)> = sqlx::query_as(
+        "SELECT item, decision_id FROM approval_spends WHERE approval_id = ?1 ORDER BY item",
+    )
+    .bind(approval_id)
+    .fetch_all(&pool)
+    .await
+    .expect("the spends");
+    pool.close().await;
+    spends
+}
+
+/// The first half of the tester's fifth case of item 2 (`call_allowed`),
+/// on the test clock `clock`, with `stages` held as well: a one-call run
+/// stored and approved, then the identical call, held once its `allow` is
+/// journaled, sends while `serve` stops, and the dispatcher refuses the
+/// send with `stopping`. `stages` held past `call_allowed` are left to the
+/// caller, with `serve` and the landing call: `(run, id, serve, call)`.
+async fn refused_as_stopping(
+    setup: &Setup,
+    clock: &Path,
+    holds: &Path,
+    stages: &str,
+    log: &Path,
+) -> (
+    String,
+    String,
+    Child,
+    tokio::task::JoinHandle<Result<rmcp::model::CallToolResult, rmcp::ServiceError>>,
+    RunningService<RoleClient, ()>,
+) {
+    let clock_env = ("CALLGATE_TEST_CLOCK", clock.to_str().expect("a UTF-8 path"));
+    let (child, client) = setup.serve_with(&[clock_env]).await;
+    let (run, id) = waiting(&refund(&client, Some("c1"), "o-1").await);
+    stop(child, client).await;
+    setup.approve(&id).await;
+    let hook = format!("hold:{stages}:{}", holds.display());
+    let (child, client) = setup
+        .serve_logged((), &[clock_env, ("CALLGATE_TEST_STORE", &hook)], log)
+        .await;
+    let peer = client.peer().clone();
+    let landing = tokio::spawn(async move {
+        peer.call_tool(params(
+            "call_tool",
+            json!({"tool": "svc.refund", "arguments": {"order": "o-1"}}),
+            Some("c1"),
+        ))
+        .await
+    });
+    wait_held(holds, "call_allowed").await;
+    crate::durable_resume::sigterm(&child);
+    crate::durable_resume::stop_begun(log).await;
+    server_stopped(log).await;
+    release(holds, "call_allowed");
+    (run, id, child, landing, client)
+}
+
+/// Answer (i) on item 2 of #396, condition 5, the crash window. The
+/// claimer whose send the dispatcher refused with `stopping` stores its
+/// records (the result with cause `stopping`), and `serve` is killed
+/// before it gives its spend back (`call_refused_stopping`). The item
+/// stays spent by its decision, and the row taken until its lease. Once
+/// the lease has passed, the next `serve`'s identical call decides the
+/// call again, finds the item spent, and answers `approval_unavailable`:
+/// nothing is sent, and the run ends once. It fails safe: one approval is
+/// asked again, and nothing is sent twice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_002_i2_a_serve_killed_before_the_spend_is_given_back_sends_nothing() {
+    let setup = Setup::new("code", "0s");
+    let clock = setup.path().join("clock");
+    set_clock(&clock, 0);
+    let holds = setup.path().join("holds");
+    std::fs::create_dir(&holds).expect("the holds directory");
+    let log = setup.path().join("serve-stopping.log");
+    let (run, id, mut child, landing, client) = refused_as_stopping(
+        &setup,
+        &clock,
+        &holds,
+        "call_allowed,call_refused_stopping",
+        &log,
+    )
+    .await;
+    wait_held(&holds, "call_refused_stopping").await;
+    let _ = child.start_kill();
+    let _ = child.wait().await;
+    landing.abort();
+    drop(client);
+
+    // What the test stands on: killed between the result record and the
+    // spend's give-back.
+    let results = of_kind(setup.path(), &run, callgate_journal::EntryKind::Result).await;
+    assert_eq!(results.len(), 1, "the call's results: {results:#?}");
+    assert_eq!(
+        (&results[0]["error_code"], &results[0]["cause"]),
+        (&json!("server_unavailable"), &json!("stopping")),
+        "{results:#?}"
+    );
+    let spends = spends_of(setup.path(), &id).await;
+    assert_eq!(spends.len(), 1, "the item is not spent: {spends:?}");
+    assert!(
+        spends[0]
+            .1
+            .as_deref()
+            .is_some_and(|d| d.starts_with("dec_")),
+        "the spend names no decision: {spends:?}"
+    );
+    assert_eq!(
+        crate::durable_resume::row_of(setup.path(), &run).await,
+        Some((1, false)),
+        "the row was given back before the kill"
+    );
+    assert_eq!(setup.called("refund"), 0);
+
+    // The killed claimer's lease passes: 60 s to send, the server's 60 s
+    // and the 30 s grace.
+    set_clock(&clock, 151);
+    let clock_env = ("CALLGATE_TEST_CLOCK", clock.to_str().expect("a UTF-8 path"));
+    let (child, client) = setup.serve_with(&[clock_env]).await;
+    let resumed = refund(&client, Some("c1"), "o-1").await;
+    stop(child, client).await;
+    assert_eq!(code_of(&resumed), "approval_unavailable", "{resumed}");
+    assert_eq!(setup.called("refund"), 0, "sent with a spent approval");
+    let ended = ends(setup.path(), &run).await;
+    assert_eq!(ended.len(), 1, "the run's ends: {ended:?}");
+    assert_eq!(
+        approval_records(setup.path(), &run, &id).await,
+        1,
+        "the request's answer is not in the chain once"
+    );
+    assert_eq!(
+        spends_of(setup.path(), &id).await,
+        spends,
+        "the killed claimer's spend changed"
+    );
+}
+
+/// Answer (i) on item 2 of #396, condition 5: two claimers after a spend
+/// given back, one of them stale. The tester's fifth case gives the row
+/// and the spend back as `serve` stops. On the next `serve`, claimer A
+/// claims the run and holds after its lookup (`call_looked_up`) while its
+/// whole lease passes; claimer B takes the run and holds after its claim
+/// (`call_claimed`). A goes on, out of time, and B then sends: the refund
+/// is sent once, the run ends `done` once, and the item is spent by B's
+/// decision alone (the `ask` its approval answers).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_002_i2_two_claimers_after_a_given_back_spend_send_once() {
+    let setup = Setup::new("code", "0s");
+    let clock = setup.path().join("clock");
+    set_clock(&clock, 0);
+    let holds = setup.path().join("holds");
+    std::fs::create_dir(&holds).expect("the holds directory");
+    let log = setup.path().join("serve-stopping.log");
+    let (run, id, mut child, landing, client) =
+        refused_as_stopping(&setup, &clock, &holds, "call_allowed", &log).await;
+    let _ = tokio::time::timeout(LIMIT, landing).await;
+    crate::durable_resume::exited_in_order(&mut child, "the first serve").await;
+    drop(client);
+    // What the test stands on: the row and the spend given back.
+    assert_eq!(
+        crate::durable_resume::row_of(setup.path(), &run).await,
+        Some((0, false)),
+        "the row was not given back"
+    );
+    assert_eq!(
+        spends_of(setup.path(), &id).await,
+        [],
+        "the spend was not given back"
+    );
+    assert_eq!(setup.called("refund"), 0);
+
+    let holds = setup.path().join("holds-2");
+    std::fs::create_dir(&holds).expect("the holds directory");
+    let hook = format!("hold:call_claimed,call_looked_up:{}", holds.display());
+    let (child, client) = setup
+        .serve_with(&[
+            ("CALLGATE_TEST_CLOCK", clock.to_str().expect("a UTF-8 path")),
+            ("CALLGATE_TEST_STORE", &hook),
+        ])
+        .await;
+    let (stale, resumed) = {
+        // A claims, passes `call_claimed`, and holds after its lookup.
+        let a = resume_run(&client, Some("c1"), &run);
+        tokio::pin!(a);
+        until_held(&mut a, &holds, "call_claimed").await;
+        std::fs::write(holds.join("call_claimed-release"), b"").expect("release");
+        until_held(&mut a, &holds, "call_looked_up").await;
+        // `call_claimed` holds the next claimer again.
+        std::fs::remove_file(holds.join("call_claimed-release")).expect("re-arm");
+        std::fs::remove_file(holds.join("call_claimed-held")).expect("re-arm");
+        // A's whole lease passes: its 60 s to send, the server's 60 s and
+        // the 30 s grace.
+        set_clock(&clock, 151);
+        let b = resume_run(&client, Some("c1"), &run);
+        tokio::pin!(b);
+        until_held(&mut b, &holds, "call_claimed").await;
+        std::fs::write(holds.join("call_looked_up-release"), b"").expect("release");
+        let stale = a.await;
+        std::fs::write(holds.join("call_claimed-release"), b"").expect("release");
+        (stale, b.await)
+    };
+    stop(child, client).await;
+    assert_eq!(code_of(&stale), "run_resuming", "{stale}");
+    assert!(refunded(&resumed), "{resumed}");
+    assert_eq!(setup.called("refund"), 1, "not sent once");
+    let ended = ends(setup.path(), &run).await;
+    assert_eq!(ended.len(), 1, "{ended:?}");
+    assert_eq!(ended[0]["state"], "done", "{ended:?}");
+    let spends = spends_of(setup.path(), &id).await;
+    assert_eq!(spends.len(), 1, "{spends:?}");
+    let decisions = of_kind(setup.path(), &run, callgate_journal::EntryKind::Decision).await;
+    let allows: Vec<usize> = decisions
+        .iter()
+        .enumerate()
+        .filter(|(_, d)| d["tool"] == "svc.refund" && d["verdict"] == "allow")
+        .map(|(at, _)| at)
+        .collect();
+    assert_eq!(allows.len(), 2, "the call's decisions: {decisions:#?}");
+    // The spend is kept under the decision whose `ask` the approval
+    // answers: B's, right before B's `allow`.
+    let asked = &decisions[allows[1] - 1];
+    assert_eq!(asked["verdict"], "ask", "{decisions:#?}");
+    assert_eq!(
+        spends[0].1.as_deref(),
+        asked["decision_id"].as_str(),
+        "the item is not spent by B's decision: {decisions:#?}"
+    );
+}

@@ -105,7 +105,7 @@ On Linux a worker cannot do this: Landlock and the seccomp filter refuse every w
 
 | Threat | Mitigation | Features |
 |---|---|---|
-| Replay an approval for different arguments or another run | Approval bound to tool, arguments hash, run, user and expiry; single use | APP-003 |
+| Replay an approval for different arguments or another run | Approval bound to tool, arguments hash, run, user and expiry; single use: one compare-and-set in the store spends an item, whatever the journal says or who holds the run. A spend is given back only by the claimer whose own decision made it, by compare-and-set on that decision's id, when the dispatcher refused that claimer's own send with `stopping` before any byte was written; never from a reading of the journal, so a forged `stopping` result gets a second claimer nothing (answer (i) on item 2 of #396) | APP-003 |
 | Approval fatigue: people approve everything | Plan preview (one decision per script), ask only on violations, narrowing grants, measured approvals per task | APP-001, APP-004, APP-009 |
 | Forged approval over a webhook | Signed callbacks with replay protection; approver identity recorded in the receipt | APP-005, APP-007 |
 | Forged or replayed answer through the local callback | The listener is on loopback only and refuses any `Host` that is not loopback and any `Origin`, so a browser page cannot post to it. Both directions are signed with HMAC-SHA256 under `[approvals.callback] secret`, over the direction, the time and the body, so a signed request is never an answer and an answer older than 5 minutes is refused. The callback URL is a literal loopback address: nothing is resolved, and redirects are not followed | APP-005 |

@@ -308,6 +308,10 @@ fn unknown(id: &str) -> Refusal {
 ///   the store and before the run goes on or ends; a one-call run's claimer
 ///   too (C of the architect's review of #396 at `d3c445c1`). So a test can
 ///   stop a claimer after its record was stored (H of the review of #419).
+/// - `call_landed`: a direct call, as it reaches `Calls::run`, before it
+///   begins its run task and joins a stored run. So a test can begin the
+///   stop while the call is there (item 2 of the architect's read of #396
+///   at `e838de3c`).
 /// - `call_claimed`: a stored one-call run's claimer (a `resume_run`, a
 ///   `requestState` retry or the identical call), after its claim and its
 ///   chain's check, before the tool is looked up. So a test can make the
@@ -330,6 +334,11 @@ fn unknown(id: &str) -> Refusal {
 ///   journals the result. So a test can let another claimer take the run
 ///   while the call is out (W of the architect's review of #396 at
 ///   `d3c445c1`).
+/// - `call_refused_stopping`: a stored one-call run's claimer whose send
+///   the dispatcher refused because callgate is stopping, once its records
+///   are stored (the result with cause `stopping` included), before it
+///   gives its approval's spend and its row back. So a test can kill
+///   `serve` between the two (answer (i) on item 2 of #396).
 /// - `run_ending`: any claimer of a stored run (a script's replay, a plan's
 ///   continuation, a one-call send, an end of a refused run), and a live
 ///   run that has a row, right before it checks that its claim still holds

@@ -1799,8 +1799,17 @@ mod tests {
             &self,
             id: &str,
             item: u32,
+            spender: Option<&str>,
         ) -> Result<bool, callgate_journal::StoreError> {
-            self.inner.spend_approval(id, item).await
+            self.inner.spend_approval(id, item, spender).await
+        }
+        async fn unspend_approval(
+            &self,
+            id: &str,
+            item: u32,
+            spender: &str,
+        ) -> Result<bool, callgate_journal::StoreError> {
+            self.inner.unspend_approval(id, item, spender).await
         }
         async fn approval_spent(
             &self,

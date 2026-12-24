@@ -46,6 +46,12 @@
   (`listing_changed`, `listing_too_large`, `message_too_large`, `not_allowed`,
   `not_sent_in_time`, `stopping`). An `allow` whose result has cause `stopping` reads as not
   sent: nothing was written to the server.
+- A resumed one-call run's claimer whose send the dispatcher refused because callgate is
+  stopping gives back the approval it spent, so the next `serve` sends the call once with the
+  same approval. Only the decision that spent an approval can give it back (the store keeps the
+  decision with the spend), and nothing read from the journal does. If the give-back does not
+  happen (a crash, a store failure), the approval stays spent: the next resume answers
+  `approval_unavailable` and sends nothing.
 - `callgate runs list` and `runs show` read a stored run's status from its row, as `doctor`
   counts it. A run given back by its claimer, which waits for the next resume, is `waiting`
   (its state in `runs show` is `suspended`), not `running` and later `interrupted`. A claimed

@@ -378,10 +378,14 @@ impl Approver {
 
     /// [`ask`](Self::ask), before the call notes a stored wait.
     async fn ask_and_wait(self: &Arc<Self>, ask: Ask<'_>) -> Waited {
+        // The decision a spend of its approval is kept under (answer (i) on
+        // item 2 of #396).
+        let decision_id = ask.decision.id.to_string();
         let call = Called {
             run_id: ask.run_id,
             tool: ask.tool,
             arguments: ask.arguments,
+            decision: Some(&decision_id),
         };
         if let Some(approval_id) = ask.resume {
             return self.resumed(approval_id, &call, ask.seq, ask.suspend).await;
@@ -651,6 +655,7 @@ impl Approver {
                 run_id,
                 tool: ask.tool,
                 arguments: ask.arguments,
+                decision: None,
             };
             answers.push(match end {
                 // Journaled as decided now; spent only at the call's turn

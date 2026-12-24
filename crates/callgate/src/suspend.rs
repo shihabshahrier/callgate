@@ -1295,6 +1295,22 @@ pub(crate) struct RowHold {
     /// removal of that state, its decisions and its end are given it, and
     /// do nothing (or are refused) once a newer claim here took the run.
     claim: std::sync::Mutex<Option<ClaimToken>>,
+    /// The approval item its call's own decision spent, as a resume of a
+    /// one-call run: the request, the item and the decision's id (answer
+    /// (i) on item 2 of #396). Only this claimer knows it, and only it gives
+    /// that spend back, when its own send was refused with `stopping`.
+    spent: std::sync::Mutex<Option<OwnSpend>>,
+}
+
+/// The approval item a claimer's own decision spent ([`RowHold`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OwnSpend {
+    /// The request.
+    pub(crate) approval_id: String,
+    /// Its item.
+    pub(crate) item: u32,
+    /// The decision that spent it, which the spend row keeps.
+    pub(crate) decision_id: String,
 }
 
 impl RowHold {
@@ -1311,7 +1327,25 @@ impl RowHold {
             held: std::sync::Mutex::new(Some(row.held())),
             answer_journaled: AtomicBool::new(false),
             claim: std::sync::Mutex::new(None),
+            spent: std::sync::Mutex::new(None),
         }
+    }
+
+    /// Its call's own decision spent `spend` (answer (i) on item 2 of
+    /// #396).
+    pub(crate) fn note_spend(&self, spend: OwnSpend) {
+        *self
+            .spent
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(spend);
+    }
+
+    /// The approval item its call's own decision spent, if it spent one.
+    pub(crate) fn own_spend(&self) -> Option<OwnSpend> {
+        self.spent
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     /// The claim its runner holds on what this process keeps for the run;

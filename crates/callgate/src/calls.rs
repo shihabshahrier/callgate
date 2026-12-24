@@ -2834,6 +2834,9 @@ impl Calls {
                 run_id,
                 tool: &namespaced,
                 arguments: call.args(),
+                // A plan's site is never given back (answer (i) on item 2
+                // of #396): its spend names no decision.
+                decision: None,
             };
             match engine
                 .plan_answer(&plan, &called, &asking, engine.now_ms())
@@ -3031,6 +3034,21 @@ impl Calls {
                     // the run that asked, once it sees the answer (APP-004).
                     Waited::Answered(answered @ Answered::Approved(_)) => {
                         self.reset_denials(run_id).await;
+                        // A resumed one-call run's call spent its request's
+                        // one item under this decision: its claimer notes
+                        // it, the only one that may give it back, should
+                        // its send be refused with `stopping` (answer (i) on
+                        // item 2 of #396).
+                        if let (Some(_), Some(suspend), Answered::Approved(approval)) =
+                            (resume, &suspend, &answered)
+                            && suspend.snapshot.call.is_some()
+                        {
+                            suspend.stored.note_spend(crate::suspend::OwnSpend {
+                                approval_id: approval.approval_id().to_owned(),
+                                item: 1,
+                                decision_id: ticket.decision().id.to_string(),
+                            });
+                        }
                         if let Answered::Approved(approval) = &answered {
                             self.make_grants(
                                 run_id,
@@ -3054,6 +3072,7 @@ impl Calls {
                                     run_id,
                                     tool: &namespaced,
                                     arguments: call.args(),
+                                    decision: None,
                                 };
                                 approver.spend(&approval_id, &called).await
                             }

@@ -337,6 +337,10 @@ pub(crate) struct Called<'c> {
     pub(crate) tool: &'c str,
     /// The call's real arguments, bound again as the request bound them.
     pub(crate) arguments: &'c Value,
+    /// The id of the decision the call's approval answers, when it is
+    /// known: kept with the item's spend, so that decision alone can give
+    /// the spend back (answer (i) on item 2 of #396).
+    pub(crate) decision: Option<&'c str>,
 }
 
 /// Why a request was not made.
@@ -1738,7 +1742,10 @@ impl Approvals {
         };
         // The store spends the item by compare-and-set; then the gate makes
         // the proof, only if it did.
-        let spent = self.store.spend_approval(approval_id, item).await?;
+        let spent = self
+            .store
+            .spend_approval(approval_id, item, call.decision)
+            .await?;
         match approve(&self.keys, token, &bound, called, now_ms, &mut Spent(spent)) {
             Ok(approval) => Ok(approval),
             Err(Invalid::Expired) => {
@@ -1755,6 +1762,23 @@ impl Approvals {
                 Err(PermitError::Invalid(invalid))
             }
         }
+    }
+
+    /// Gives back the spend of item `item` of request `approval_id` that
+    /// decision `decision_id` made, by compare-and-set on that decision
+    /// ([`ApprovalStore::unspend_approval`]): only the claimer whose own
+    /// call it was, when its send was refused with `stopping` before any
+    /// byte was written (answer (i) on item 2 of #396). `true` when the
+    /// item is unused again.
+    pub(crate) async fn give_back_spend(
+        &self,
+        approval_id: &str,
+        item: u32,
+        decision_id: &str,
+    ) -> Result<bool, StoreError> {
+        self.store
+            .unspend_approval(approval_id, item, decision_id)
+            .await
     }
 
     /// Expires request `approval_id` if it is still pending at its expiry,
@@ -2165,8 +2189,21 @@ mod tests {
         async fn decide_approval(&self, row: &ApprovalRow, now: u64) -> Result<bool, StoreError> {
             self.inner.decide_approval(row, now).await
         }
-        async fn spend_approval(&self, id: &str, item: u32) -> Result<bool, StoreError> {
-            self.inner.spend_approval(id, item).await
+        async fn spend_approval(
+            &self,
+            id: &str,
+            item: u32,
+            spender: Option<&str>,
+        ) -> Result<bool, StoreError> {
+            self.inner.spend_approval(id, item, spender).await
+        }
+        async fn unspend_approval(
+            &self,
+            id: &str,
+            item: u32,
+            spender: &str,
+        ) -> Result<bool, StoreError> {
+            self.inner.unspend_approval(id, item, spender).await
         }
         async fn approval_spent(&self, id: &str, item: u32) -> Result<bool, StoreError> {
             self.inner.approval_spent(id, item).await
@@ -2310,6 +2347,7 @@ mod tests {
             run_id: "run_1",
             tool: "github.create_pull_request",
             arguments,
+            decision: None,
         }
     }
 
@@ -2713,7 +2751,7 @@ mod tests {
                 );
             }
             assert_eq!(
-                fixture.store.spend_approval(&id, 1).await,
+                fixture.store.spend_approval(&id, 1, None).await,
                 Ok(true),
                 "{name}: the item was never spent"
             );
@@ -3071,7 +3109,7 @@ mod tests {
                 "{name}"
             );
             assert_eq!(
-                fixture.store.spend_approval(&id, 1).await,
+                fixture.store.spend_approval(&id, 1, None).await,
                 Ok(true),
                 "{name}: nothing was spent"
             );
@@ -3361,6 +3399,7 @@ mod tests {
             run_id: "run_1",
             tool: "shop.refund",
             arguments,
+            decision: None,
         }
     }
 
