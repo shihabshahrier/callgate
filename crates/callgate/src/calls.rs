@@ -1517,7 +1517,9 @@ impl Calls {
 
     /// A refused request of a stored run that ended unreplayed (F1 of the
     /// design review of #291): one denial of `tool` in `key`, the
-    /// conversation the run started in. Never in a principal's.
+    /// conversation the run started in. Never in a principal's. A call's
+    /// requests count so at `run_finished`; a plan's count by its
+    /// request's `counted` mark ([`count_plan_answer`](Self::count_plan_answer)).
     pub(crate) async fn count_stored_denial(&self, run_id: &str, key: Option<&str>, tool: &str) {
         let Some(key) = key.filter(|key| !is_principal_conversation(key)) else {
             return;
@@ -1525,28 +1527,46 @@ impl Calls {
         self.add_denial(run_id, key, tool).await;
     }
 
-    /// A person approved the plan of stored run `run_id`, and this claimer
-    /// wrote its record (APP-008; F2 of the review of #444): `key`, the
-    /// conversation the run started in as its sealed state names it,
-    /// counts its denials from none again, and no other, as
-    /// [`count_stored_denial`](Self::count_stored_denial) counts there.
-    /// Never a principal's. The run need not have joined a conversation in
-    /// this process: an end that never used the approval resets too.
-    pub(crate) async fn reset_stored_denials(&self, run_id: &str, key: Option<&str>) {
-        let Some(key) = key.filter(|key| !is_principal_conversation(key)) else {
-            return;
-        };
-        if let Err(error) = self
+    /// Plan request `approval_id`'s answer in run `run_id`, counted in
+    /// `key`, the conversation the run started in as its sealed state
+    /// names it, or as it joined it while live here
+    /// ([`plan_key`](Self::plan_key)): `count`, a denial of the plan's
+    /// first site that asks or the reset of an approval, made only when
+    /// this call sets the request's `counted` mark, in the one transaction
+    /// that sets it (APP-008; the rule of the delta read of #444,
+    /// 8032492977; F2 of the review of #444). Never in a principal's
+    /// conversation: the mark is still set there, so the answer counts
+    /// nowhere else. `true` when this call set the mark; the store's error
+    /// when it could not say, and nothing was marked or counted.
+    pub(crate) async fn count_plan_answer(
+        &self,
+        run_id: &str,
+        approval_id: &str,
+        key: Option<&str>,
+        count: &callgate_journal::PlanCount,
+    ) -> Result<bool, callgate_journal::StoreError> {
+        let key = key.filter(|key| !is_principal_conversation(key));
+        let marked = self
             .conversations
-            .reset_conversation_denials(key, self.conversation_now(), self.conversation_ttl_ms)
-            .await
-        {
-            tracing::warn!(
-                run_id = %run_id,
-                error = %error,
-                "a conversation's denials could not be reset",
-            );
+            .count_plan_answer(
+                approval_id,
+                key,
+                count,
+                self.conversation_now(),
+                self.conversation_ttl_ms,
+            )
+            .await?;
+        if marked {
+            tracing::debug!(run_id = %run_id, approval_id, "a plan's answer was counted here");
         }
+        Ok(marked)
+    }
+
+    /// The conversation a live run's plan answer counts in
+    /// ([`count_plan_answer`](Self::count_plan_answer)): the run's own
+    /// ([`denial_key`](Self::denial_key)), as for its calls' denials.
+    pub(crate) fn plan_key(&self, run_id: &str) -> Option<String> {
+        self.denial_key(run_id)
     }
 
     /// A person approved a request of run `run_id` (APP-008; ruling 2 on

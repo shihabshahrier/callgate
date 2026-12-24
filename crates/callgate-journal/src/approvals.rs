@@ -7,7 +7,7 @@
 //! The store keeps what the engine (`callgate`'s approvals) tells it and
 //! checks nothing about tokens: binding and verifying are the engine's.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use async_trait::async_trait;
 use serde_json::{Map, Value, json};
@@ -291,6 +291,41 @@ pub(crate) struct MemoryApprovals {
     /// it is known.
     spent: HashMap<(String, u32), Option<String>>,
     failures: BTreeMap<(String, String), u32>,
+    /// The requests whose answer was counted (APP-008; the column
+    /// `counted`).
+    counted: HashSet<String>,
+}
+
+impl MemoryApprovals {
+    /// Sets request `approval_id`'s `counted` mark if it is decided and
+    /// unmarked: whether this call set it
+    /// ([`Conversations::count_plan_answer`](crate::Conversations::count_plan_answer)).
+    pub(crate) fn mark_counted(&mut self, approval_id: &str) -> bool {
+        let decided = self
+            .rows
+            .get(approval_id)
+            .is_some_and(|row| row.state != ApprovalState::Pending);
+        decided && self.counted.insert(approval_id.to_owned())
+    }
+}
+
+/// Sets request `approval_id`'s `counted` mark in transaction `tx`, by
+/// compare-and-set, if it is decided and unmarked: whether this statement
+/// set it
+/// ([`Conversations::count_plan_answer`](crate::Conversations::count_plan_answer)).
+pub(crate) async fn mark_counted_on(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    approval_id: &str,
+) -> Result<bool, StoreError> {
+    let done = sqlx::query(
+        "UPDATE approvals SET counted = 1
+         WHERE approval_id = ?1 AND counted = 0 AND state != 'pending'",
+    )
+    .bind(approval_id)
+    .execute(&mut **tx)
+    .await
+    .map_err(sql)?;
+    Ok(done.rows_affected() == 1)
 }
 
 #[async_trait]
@@ -459,12 +494,25 @@ pub(crate) const ADDED: &[(&str, &str)] = &[(
     "ALTER TABLE approval_spends ADD COLUMN decision_id TEXT",
 )];
 
+/// The columns added to `approvals` since it was made, each with the
+/// statement that adds it to a table made before them: `counted`, whether
+/// a plan's answer was counted (APP-008; the delta read of #444). A
+/// request from then is not counted, and is counted once by the next
+/// claimer that finds its record in the run's chain.
+pub(crate) const APPROVALS_ADDED: &[(&str, &str)] = &[(
+    "counted",
+    "ALTER TABLE approvals ADD COLUMN counted INTEGER NOT NULL DEFAULT 0",
+)];
+
 pub(crate) const SCHEMA: &[&str] = &[
+    // `counted`: 1 once a plan's answer was counted, by the one claimer
+    // whose compare-and-set set it (APP-008; the delta read of #444).
     "CREATE TABLE IF NOT EXISTS approvals (
         approval_id   TEXT    NOT NULL PRIMARY KEY,
         state         TEXT    NOT NULL,
         expires_at_ms INTEGER NOT NULL,
-        data          TEXT    NOT NULL
+        data          TEXT    NOT NULL,
+        counted       INTEGER NOT NULL DEFAULT 0
     )",
     // `decision_id`: the decision that spent the item, so that it alone can
     // give the spend back (answer (i) on item 2 of #396); NULL for a plan's

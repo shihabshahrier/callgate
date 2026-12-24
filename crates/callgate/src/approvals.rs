@@ -713,9 +713,9 @@ impl Approvals {
     /// process answered (finding 4 of the review of #273). A request whose
     /// seals do not verify is journaled as `approval_invalid` instead.
     /// Whether the `approval` record was written: not for a broken seal,
-    /// which is no person's answer, nor without a journal (APP-008: a
-    /// plan's claimer counts its answer only when it wrote it, rule 1 of
-    /// 7987645961 on #291).
+    /// which is no person's answer, nor without a journal. (A plan's answer
+    /// counts by its request's `counted` mark once the record is in the
+    /// run's chain, whoever wrote it: APP-008, the delta read of #444.)
     pub(crate) async fn journal_decided(&self, row: &ApprovalRow, now_ms: u64) -> bool {
         let Some(journal) = &self.journal else {
             return false;

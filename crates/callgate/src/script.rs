@@ -66,7 +66,7 @@ use crate::redaction::LoadedSecrets;
 use crate::sizes::json_len;
 use crate::suspend::{
     AtStop, Kept, Open, RowHold, Snapshot, Stored, StoredCall, Suspend, Suspensions, Unopened,
-    Waits, pending_call, plan_waiting, resuming, resuming_call, state_unreadable,
+    Waits, pending_call, plan_waiting, record_unstored, resuming, resuming_call, state_unreadable,
     store_unavailable, unknown_run, waiting_all,
 };
 
@@ -942,12 +942,9 @@ impl Scripts {
         let claim = Some(token);
         // The same script, analyzed again with the catalog and policy now,
         // must give the plan the person answered.
-        let (same, tool) = match crate::plan::analyze(calls, run_id, code).await {
-            Ok(Decided::Ask { items, summary }) => (
-                engine.plan_matches(&row, &items, &summary),
-                asking_tool(&items),
-            ),
-            _ => (false, String::new()),
+        let same = match crate::plan::analyze(calls, run_id, code).await {
+            Ok(Decided::Ask { items, summary }) => engine.plan_matches(&row, &items, &summary),
+            _ => false,
         };
         if !same {
             calls.release(run_id, claim);
@@ -976,19 +973,19 @@ impl Scripts {
                 approval_id: approval_id.to_owned(),
             }),
         };
-        // Claimed once, so its refusal counts once in the run's
-        // conversation, and its approval resets it once (APP-008; ruling 3
-        // on the merge of #288): a retry that finds it claimed counts
-        // nothing.
+        // Its refusal counts once in the run's conversation, and its
+        // approval resets it once, by the request's `counted` mark (APP-008;
+        // ruling 3 on the merge of #288; the delta read of #444). No row
+        // stores this run, so no later claimer can count it: a count the
+        // store could not take is lost here, and logged, never doubled.
+        let key = calls.plan_key(run_id);
+        let _ = count_plan_answer(calls, engine, run_id, key.as_deref(), &row).await;
         if let Some(refused) = refused {
-            let error = plan_refused(run_id, &refused);
-            calls.count_refused_plan(run_id, &error, &tool).await;
-            let answer = error_result(&error);
+            let answer = error_result(&plan_refused(run_id, &refused));
             return calls
                 .refuse_script(run_id, claim, RunEnd::Denied, &answer)
                 .await;
         }
-        calls.reset_denials(run_id).await;
         calls.planned(run_id, claim, approval_id);
         calls.make_plan_grants(run_id, claim, approval_id).await;
         calls
@@ -1100,6 +1097,9 @@ impl Scripts {
                 journal
                     .run_state(run_id, RunStateKind::AwaitingPlanApproval)
                     .await;
+                // Whether a row stores the run while it waits: a later
+                // claimer can then count what this process gives up on.
+                let stores = self.suspend(snapshot, stored, &[]).is_some();
                 let answer = approver
                     .ask_plan(PlanAsk {
                         run_id,
@@ -1114,7 +1114,20 @@ impl Scripts {
                     .await;
                 match answer {
                     PlanAnswer::Approved { approval_id } => {
-                        calls.reset_denials(run_id).await;
+                        // The reset, by the request's `counted` mark, once
+                        // its record is stored (the delta read of #444).
+                        if let Err(error) = live_plan_counted(
+                            calls,
+                            approver.engine(),
+                            run_id,
+                            &approval_id,
+                            stores,
+                        )
+                        .await
+                        {
+                            let_go(calls, run_id, stored.claim());
+                            return Err(error_result(&error));
+                        }
                         calls.planned(run_id, stored.claim(), &approval_id);
                         calls
                             .make_plan_grants(run_id, stored.claim(), &approval_id)
@@ -1148,6 +1161,22 @@ impl Scripts {
                     PlanAnswer::Failed(error) => {
                         return refuse(error, RunEnd::Failed).await;
                     }
+                    // A person's denial, or the request's expiry: one
+                    // denial, by the request's `counted` mark, once its
+                    // record is stored (the delta read of #444).
+                    PlanAnswer::Denied { ref approval_id }
+                    | PlanAnswer::Expired { ref approval_id } => {
+                        if let Err(error) =
+                            live_plan_counted(calls, approver.engine(), run_id, approval_id, stores)
+                                .await
+                        {
+                            let_go(calls, run_id, stored.claim());
+                            return Err(error_result(&error));
+                        }
+                        return refuse(plan_refused(run_id, &answer), RunEnd::Denied).await;
+                    }
+                    // No request a person could answer: one denial, as
+                    // before, with no record to count at.
                     refused => {
                         let error = plan_refused(run_id, &refused);
                         calls.count_refused_plan(run_id, &error, &tool).await;
@@ -1795,12 +1824,14 @@ impl Scripts {
         // does a plan this claimer claims first in a run claimed again: a
         // claimer that ended the run on its expiry journaled the expiry
         // with no claim of the plan.
-        let wrote = match engine.claim_plan(&approval_id).await {
+        match engine.claim_plan(&approval_id).await {
             Ok(_) if again => {
                 let chain = Ok(recorded.holds_approval(&approval_id));
-                journal_decided_once(engine, run_id, &request, engine.now_ms(), chain).await
+                journal_decided_once(engine, run_id, &request, engine.now_ms(), chain).await;
             }
-            Ok(true) => engine.journal_decided(&request, engine.now_ms()).await,
+            Ok(true) => {
+                engine.journal_decided(&request, engine.now_ms()).await;
+            }
             // Another `serve` ran the script under this plan, with no
             // stored run (APP-001's retry): it ends the run there, and
             // nothing is replayed here.
@@ -1826,18 +1857,22 @@ impl Scripts {
                 calls.release(run_id, claim);
                 return error_result(&store_unavailable(run_id));
             }
-        };
-        // APP-008: the claimer that wrote the record counts its refusal, or
-        // resets on its approval, before the run ends or goes on: once the
-        // record is stored, and not at all when the store did not take it
-        // (F1 of the review of #444).
-        if wrote {
-            if !plan_record_stored(calls, run_id).await {
-                calls.release(run_id, claim);
-                return error_result(&store_unavailable(run_id));
-            }
-            hold_if_asked("plan_recorded").await;
-            count_plan_answer(calls, run_id, snapshot.conversation.as_deref(), &request).await;
+        }
+        // APP-008: the plan's refusal counts, or its approval resets, before
+        // the run ends or goes on, by whoever sets the request's `counted`
+        // mark once the record is in the run's chain; a record the store
+        // did not take leaves the run to its lease (the delta read of #444).
+        if let Err(error) = count_plan_answer(
+            calls,
+            engine,
+            run_id,
+            snapshot.conversation.as_deref(),
+            &request,
+        )
+        .await
+        {
+            calls.release(run_id, claim);
+            return error_result(&error);
         }
         approval_journaled(calls).await;
         // A person refused the plan, or nobody answered it in time.
@@ -2528,15 +2563,16 @@ fn panic_once_if_asked() {}
 /// - `end_begin`: [`end_refused`] as it begins, before it marks its end
 ///   under way here and claims the run. So a test can let another claimer
 ///   read the run before this end takes it (#219).
-/// - `plan_recorded`: a claimer of a stored plan wait that wrote the plan's
-///   `approval` record ([`Scripts::continue_plan`], [`end_refused`]), or
-///   journaled its expiry, before it counts the answer for APP-008
-///   ([`count_plan_answer`]). So a test can stop it between its record and
-///   its count (F1 of the review of #444).
+/// - `plan_recorded`: [`count_plan_answer`], a plan's answer for APP-008,
+///   once it found the request's `approval` record in the run's chain and
+///   before it sets the request's `counted` mark and counts: a claimer of
+///   a stored plan wait ([`Scripts::continue_plan`], [`end_refused`]) or
+///   the live run. So a test can stop it between the record and the mark
+///   (F1 of the review of #444; the delta read at `4d07f52c`).
 /// - `ending_peeked`: [`after_ending_here`], once it has read the run again
-///   after its wait and before it checks for an end under way here. So a
-///   test can let that end finish between the two (F3 of the review of
-///   #444).
+///   after its wait and before it decides whether to wait once more, for
+///   a claim newer than the one it waited for. So a test can let that end
+///   finish between the two (F3 of the review of #444).
 /// - `claim`: a `requestState` retry's [`Scripts::claim`], before it reads
 ///   the stored run.
 /// - `claim_reread`: a `requestState` retry's [`Scripts::claim`] that found
@@ -3827,14 +3863,15 @@ async fn standing(
 /// record is better than none; [`Scripts::continue_plan`] and
 /// [`Calls::send_claimed`] end a run over such a chain before this.
 /// `send_claimed` journals a one-call run's answer here, once, whatever
-/// way the run ends after (E of the review of #396). A claimer that outlived its lease, and whose
-/// queued record is stored late, can still leave a second record: the
-/// lease already counts it as stopped.
+/// way the run ends after (E of the review of #396). A claimer that
+/// outlived its lease, and whose queued record is stored late, can still
+/// leave a second record: the lease already counts it as stopped. It
+/// cannot count a plan's answer a second time: who wrote the record does
+/// not decide that, the request's `counted` mark does
+/// ([`count_plan_answer`]; the delta read of #444 at `4d07f52c`).
 ///
-/// Whether this call wrote the record, so that its caller is the claimer
-/// that counts a plan's answer (APP-008; rule 1 of 7987645961 on #291):
-/// not when the chain holds it already, nor for a broken seal, nor over a
-/// chain that does not verify, which is no person's answer.
+/// Whether this call wrote the record: not when the chain holds it
+/// already, nor for a broken seal, nor over a chain that does not verify.
 pub(crate) async fn journal_decided_once(
     engine: &Approvals,
     run_id: &str,
@@ -3853,52 +3890,131 @@ pub(crate) async fn journal_decided_once(
     }
 }
 
-/// Whether stored run `run_id`'s records are stored, the plan's `approval`
-/// record this claimer just wrote among them (`flush_run`; F1 of the
-/// review of #444): a claimer counts a plan's answer only then, so one
-/// answer never counts twice. A store that did not take them counts
-/// nothing: the claimer gives up, the row stays claimed until its lease,
-/// and a later claimer, finding no record in the run's chain, writes it
-/// and counts.
-async fn plan_record_stored(calls: &Calls, run_id: &str) -> bool {
-    match calls.journal().flush_run(run_id).await {
-        Ok(()) => true,
+/// A live run's plan answer, request `approval_id` of run `run_id`,
+/// counted by [`count_plan_answer`] in the run's own conversation, as
+/// every claimer counts (the delta read of #444 at `4d07f52c`). `Err`
+/// when it gave up while a row stores the run (`stores`): the caller lets
+/// the run go, and a later claimer counts it. With no row, nobody else
+/// can count it: a count the store could not take is lost, and logged,
+/// never doubled, and the run goes on or ends as answered.
+async fn live_plan_counted(
+    calls: &Calls,
+    engine: &Approvals,
+    run_id: &str,
+    approval_id: &str,
+    stores: bool,
+) -> Result<(), ModelError> {
+    let request = match engine.row(approval_id).await {
+        Ok(Some(request)) => request,
+        Ok(None) => return Ok(()),
         Err(error) => {
-            tracing::warn!(
-                run_id,
-                error = %error,
-                "a plan's answer could not be recorded; it is not counted, and the run is left to a later claimer"
-            );
-            false
+            tracing::warn!(run_id, approval_id, error = %error, "a plan's request cannot be read; its answer is not counted here");
+            return if stores {
+                Err(record_unstored(run_id))
+            } else {
+                Ok(())
+            };
         }
+    };
+    let key = calls.plan_key(run_id);
+    match count_plan_answer(calls, engine, run_id, key.as_deref(), &request).await {
+        Err(error) if stores => Err(error),
+        _ => Ok(()),
     }
 }
 
-/// A plan wait's answer, `request`, whose `approval` record this claimer
-/// of stored run `run_id` wrote (APP-008; rule 1 of 7987645961 on #291):
-/// a denial, the person's or the request's expiry, counts one denial of
-/// the plan's first site that asks in `conversation`, the one the run
-/// started in, as its sealed state names it; an approval resets that same
-/// conversation, whether a continuation or an end that never used it
-/// writes the record (F2 of the review of #444; ruling 2 on #219).
-/// Counted here, at the record, once it is stored: a claimer that finds
-/// the record in the run's chain counts nothing, and one that stopped
-/// between the record and this loses that one count, or that one reset
-/// (data.md).
-async fn count_plan_answer(
+/// Plan request `request`'s answer in run `run_id`, counted by whoever
+/// sets the request's `counted` mark, and by nobody else (APP-008; the
+/// rule of the delta read of #444, 8032492977, which amends rule 1 of
+/// 7987645961 on #291 and F1 of 8025202700). A claimer of a stored run,
+/// the live run and the expiry arm of [`end_refused`] all count here,
+/// once the record is journaled or found journaled, in this order:
+///
+/// - (a) the request's `approval` record is in the run's chain as the
+///   store holds it, read once every record queued before this call is
+///   stored or failed. Not taken from what this process wrote, or failed
+///   to write: the record of a claimer that outlived its lease may be
+///   stored late, and one that failed may be stored by a later claimer of
+///   this process.
+/// - (b) the chain verifies and the request's seals hold.
+/// - (c) the compare-and-set of the mark returns `true`
+///   ([`Calls::count_plan_answer`]): a denial or an expiry counts one
+///   denial of the plan's first site that asks, an approval the reset, in
+///   `key`, the conversation the run started in, in the transaction that
+///   sets the mark.
+///
+/// `Err` with the store's error when the record is not in the chain, or
+/// the store cannot read the chain or count: nothing is marked or
+/// counted, and the caller gives up, its run left to its lease. The next
+/// claimer, in this process or another, writes the record if the chain
+/// lacks it and counts by this rule. A broken seal, checked first since
+/// it never has a record, and a chain that does not verify count
+/// nothing, and the caller goes on: neither is a person's answer. A run
+/// whose `run_finished` is in the chain counts nothing either: it was
+/// counted before it ended.
+pub(crate) async fn count_plan_answer(
     calls: &Calls,
+    engine: &Approvals,
     run_id: &str,
-    conversation: Option<&str>,
+    key: Option<&str>,
     request: &ApprovalRow,
-) {
-    match request.state {
-        ApprovalState::Approved => calls.reset_stored_denials(run_id, conversation).await,
-        ApprovalState::Denied | ApprovalState::Expired => {
-            if let Some(tool) = plan_request_tool(request) {
-                calls.count_stored_denial(run_id, conversation, &tool).await;
-            }
+) -> Result<(), ModelError> {
+    let count = match request.state {
+        ApprovalState::Approved => callgate_journal::PlanCount::Reset,
+        ApprovalState::Denied | ApprovalState::Expired => match plan_request_tool(request) {
+            Some(tool) => callgate_journal::PlanCount::Denial(tool),
+            None => return Ok(()),
+        },
+        ApprovalState::Pending => return Ok(()),
+    };
+    if !engine.seals_hold_read_only(request, engine.now_ms()) {
+        return Ok(());
+    }
+    let journal = calls.journal();
+    journal.wait_stored().await;
+    let entries = match journal.entries(run_id).await {
+        Ok(entries) => entries,
+        Err(error) => {
+            tracing::warn!(run_id, error = %error, "a run's journal cannot be read; its plan's answer is not counted, and the run is left to a later claimer");
+            return Err(record_unstored(run_id));
         }
-        ApprovalState::Pending => {}
+    };
+    if let Err(error) = callgate_journal::verify_chain(&entries) {
+        tracing::warn!(run_id, error = %error, "a run's journal does not verify; its plan's answer counts nothing");
+        return Ok(());
+    }
+    // Every claimer counts before it ends its run, so a run whose end is
+    // stored was counted then: nothing is counted after it, even for a
+    // request of a store made before the mark, which reads it unset (the
+    // architect's answer 8040463079 on #444).
+    if entries
+        .iter()
+        .any(|entry| entry.kind == callgate_journal::EntryKind::RunFinished)
+    {
+        return Ok(());
+    }
+    let recorded = entries.iter().any(|entry| {
+        entry.kind == callgate_journal::EntryKind::Approval
+            && entry.data["approval_id"].as_str() == Some(request.approval_id.as_str())
+    });
+    if !recorded {
+        tracing::warn!(
+            run_id,
+            approval_id = %request.approval_id,
+            "a plan's answer is not recorded in its run's journal; it is not counted, and the run is left to a later claimer"
+        );
+        return Err(record_unstored(run_id));
+    }
+    hold_if_asked("plan_recorded").await;
+    match calls
+        .count_plan_answer(run_id, &request.approval_id, key, &count)
+        .await
+    {
+        Ok(_) => Ok(()),
+        Err(error) => {
+            tracing::warn!(run_id, error = %error, "a plan's answer could not be counted; the run is left to a later claimer");
+            Err(record_unstored(run_id))
+        }
     }
 }
 
@@ -3982,7 +4098,7 @@ async fn end_refused(
     row: &SuspendedRow,
     waits: &[Waits],
     approval_id: &str,
-    refusal: Refusal,
+    mut refusal: Refusal,
     answering: bool,
 ) -> Option<CallToolResult> {
     let run_id = row.run_id.as_str();
@@ -4056,48 +4172,97 @@ async fn end_refused(
             let tool = |request: &callgate_journal::ApprovalRow| {
                 request.items.first().map(|item| item.tool.clone())
             };
-            match engine.row(id).await {
-                // Past its expiry, a plan's retry is answered how its
-                // request ended, and never runs the script: it needs no
-                // claim.
+            let mut read = engine.row(id).await;
+            // A plan's request still pending past its expiry: expired here,
+            // its record journaled by the expiry, and counted by the
+            // request's `counted` mark; or, when the expiry did not take
+            // effect here, read again and ended as it was decided (item 4
+            // of the delta read of #444 at `4d07f52c`). A store that
+            // cannot expire it gives up, as a plan that cannot be claimed
+            // does.
+            if plan
+                && let Ok(Some(request)) = &read
+                && request.state == ApprovalState::Pending
+            {
+                hold_if_asked("expiry_read").await;
+                match engine.expire(id, now).await {
+                    Ok(true) => {
+                        let expired = match engine.row(id).await {
+                            Ok(Some(expired)) => expired,
+                            Ok(None) => {
+                                tracing::warn!(
+                                    run_id,
+                                    approval_id = id,
+                                    "an expired plan's request is gone from the store"
+                                );
+                                calls.release(run_id, claim);
+                                return Some(error_result(&store_unavailable(run_id)));
+                            }
+                            Err(error) => {
+                                tracing::warn!(run_id, error = %error, "an expired plan's request cannot be read");
+                                calls.release(run_id, claim);
+                                return Some(error_result(&store_unavailable(run_id)));
+                            }
+                        };
+                        if let Err(error) = count_plan_answer(
+                            calls,
+                            engine,
+                            run_id,
+                            conversation.as_deref(),
+                            &expired,
+                        )
+                        .await
+                        {
+                            calls.release(run_id, claim);
+                            return Some(error_result(&error));
+                        }
+                        continue;
+                    }
+                    Ok(false) => read = engine.row(id).await,
+                    Err(error) => {
+                        tracing::warn!(run_id, error = %error, "a plan's request could not be expired");
+                        calls.release(run_id, claim);
+                        return Some(error_result(&store_unavailable(run_id)));
+                    }
+                }
+            }
+            match read {
+                // A plan's request still pending once its expiry did not
+                // take effect: its row was changed in the store.
+                Ok(Some(request)) if plan && request.state == ApprovalState::Pending => {
+                    tracing::warn!(
+                        run_id,
+                        approval_id = id,
+                        "a plan's request is still pending past its expiry"
+                    );
+                    calls.release(run_id, claim);
+                    return Some(error_result(&store_unavailable(run_id)));
+                }
+                // Past its expiry, a call's request is expired here, and its
+                // refusal counts at the run's end.
                 Ok(Some(request)) if request.state == ApprovalState::Pending => {
                     hold_if_asked("expiry_read").await;
-                    let expired = match engine.expire(id, now).await {
-                        Ok(expired) => expired,
-                        Err(error) => {
-                            tracing::warn!(run_id, error = %error, "an approval request could not be expired");
-                            false
-                        }
-                    };
-                    if !plan {
-                        refused_tools.extend(tool(&request));
-                    } else if expired
-                        && engine.seals_hold_read_only(&request, now)
-                        && let Some(tool) = plan_request_tool(&request)
-                    {
-                        // The expiry this claimer journaled: it counts the
-                        // plan's one denial, at its record (APP-008), once
-                        // the record is stored (F1 of the review of #444).
-                        if !plan_record_stored(calls, run_id).await {
-                            calls.release(run_id, claim);
-                            return Some(error_result(&store_unavailable(run_id)));
-                        }
-                        hold_if_asked("plan_recorded").await;
-                        calls
-                            .count_stored_denial(run_id, conversation.as_deref(), &tool)
-                            .await;
+                    if let Err(error) = engine.expire(id, now).await {
+                        tracing::warn!(run_id, error = %error, "an approval request could not be expired");
                     }
+                    refused_tools.extend(tool(&request));
                 }
                 Ok(Some(request)) => {
                     if plan {
-                        let wrote = match engine.claim_plan(id).await {
+                        // Decided after the sweep or the resume read it
+                        // past its expiry: it ends as it was decided.
+                        if request.state == ApprovalState::Denied {
+                            refusal = Refusal::Denied;
+                        }
+                        match engine.claim_plan(id).await {
                             // Claimed here, or by its earlier claimer, which
                             // stopped before the run's end or ended the run
                             // on its expiry, journaled with no claim: this
                             // one ends it, with the answer journaled once
                             // (H).
                             Ok(claimed) if claimed || again => {
-                                journal_decided_once(engine, run_id, &request, now, holds(id)).await
+                                journal_decided_once(engine, run_id, &request, now, holds(id))
+                                    .await;
                             }
                             Ok(_) => {
                                 suspensions.remove(run_id).await;
@@ -4109,19 +4274,22 @@ async fn end_refused(
                                 calls.release(run_id, claim);
                                 return Some(error_result(&store_unavailable(run_id)));
                             }
-                        };
-                        // A plan's answer counts at its record, by the
-                        // claimer that wrote it (APP-008), once the record
-                        // is stored (F1 of the review of #444), never
-                        // again at `run_finished`.
-                        if wrote {
-                            if !plan_record_stored(calls, run_id).await {
-                                calls.release(run_id, claim);
-                                return Some(error_result(&store_unavailable(run_id)));
-                            }
-                            hold_if_asked("plan_recorded").await;
-                            count_plan_answer(calls, run_id, conversation.as_deref(), &request)
-                                .await;
+                        }
+                        // A plan's answer counts by the request's `counted`
+                        // mark, once its record is in the run's chain (the
+                        // delta read of #444), never again at
+                        // `run_finished`.
+                        if let Err(error) = count_plan_answer(
+                            calls,
+                            engine,
+                            run_id,
+                            conversation.as_deref(),
+                            &request,
+                        )
+                        .await
+                        {
+                            calls.release(run_id, claim);
+                            return Some(error_result(&error));
                         }
                         continue;
                     }
