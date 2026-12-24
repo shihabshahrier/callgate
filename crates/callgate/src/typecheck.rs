@@ -835,10 +835,13 @@ mod tests {
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
             path
         };
-        let request = CheckRequest {
-            script: "x = 1\n".into(),
-            stubs: String::new(),
-            callable: Vec::new(),
+        let request = TypeCheck {
+            request: CheckRequest {
+                script: "x = 1\n".into(),
+                stubs: String::new(),
+                callable: Vec::new(),
+            },
+            functions: Functions::new(),
         };
         let slow = Arc::new(TypeChecks::with_wall(
             fake("slow", "sleep 30"),
