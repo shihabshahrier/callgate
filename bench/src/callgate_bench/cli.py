@@ -175,7 +175,7 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         return USAGE_ERROR
-    return _run(config, Path(args.results), spending)
+    return _run(config, Path(args.results), spending, args.callgate_profile)
 
 
 class Spending:
@@ -433,8 +433,9 @@ def _regrade(args) -> int:
     return OK
 
 
-def _run(config, results: Path, spending: Spending) -> int:
+def _run(config, results: Path, spending: Spending, profile: str | None = None) -> int:
     from callgate_bench.keys import Keys, KeysError
+    from callgate_bench.ledger import loopback
     from callgate_bench.runner import Runner
 
     # Absolute from the start: every container's bind mount names the
@@ -444,6 +445,17 @@ def _run(config, results: Path, spending: Spending) -> int:
     if (results / "results.jsonl").exists():
         print(
             f"bench: error: {results} holds the results of another run; give a new directory",
+            file=sys.stderr,
+        )
+        return CONFIG_ERROR
+    # A paid round's times say what they were measured under: the build
+    # it was told, which the binaries must show too (#445, criterion 3).
+    judged = [config.judge] if config.judge is not None else []
+    billed = any(not loopback(model.base_url) for model in (*config.models, *judged))
+    if billed and profile is None:
+        print(
+            f"bench: error: round {config.name!r} is paid, so it names the build profile of"
+            " CALLGATE_BIN: --callgate-profile release or debug (#445)",
             file=sys.stderr,
         )
         return CONFIG_ERROR
@@ -473,9 +485,16 @@ def _run(config, results: Path, spending: Spending) -> int:
             file=sys.stderr,
         )
         return CONFIG_ERROR
+    shown = binaries.profile_of(callgate)
+    if profile is not None and shown is not None and shown != profile:
+        print(
+            f"bench: error: --callgate-profile {profile}, but CALLGATE_BIN={value} and its"
+            f" workers show a {shown} build",
+            file=sys.stderr,
+        )
+        return CONFIG_ERROR
     try:
         keys = Keys(os.environ)
-        judged = [config.judge] if config.judge is not None else []
         resolved = {model: keys.for_model(model) for model in (*config.models, *judged)}
     except KeysError as err:
         print(f"bench: error: {err}", file=sys.stderr)
@@ -501,6 +520,7 @@ def _run(config, results: Path, spending: Spending) -> int:
                     resolved,
                     ledger=spending.ledger,
                     totals=spending.totals,
+                    profile=profile or shown,
                 ).run()
             )
     except LedgerError as err:
@@ -670,6 +690,11 @@ def _parser() -> argparse.ArgumentParser:
         "--results",
         metavar="DIR",
         help="where a real run writes results.jsonl and raw/ (a new directory)",
+    )
+    run.add_argument(
+        "--callgate-profile",
+        choices=("release", "debug"),
+        help="the cargo profile CALLGATE_BIN was built with; a paid round needs it (#445)",
     )
     vendor = commands.add_parser(
         "vendor", help="pin a suite under bench/suites/ at a commit (fetches)"

@@ -39,7 +39,7 @@ EXP-008 needs a benchmark that shows single-call tasks routed to `call_tool` at 
 3. Run:
 
 ```sh
-CALLGATE_BIN=../target/release/callgate uv run bench run --results results/phase1-routing rounds/phase1-routing.toml
+CALLGATE_BIN=../target/release/callgate uv run bench run --callgate-profile release --results results/phase1-routing rounds/phase1-routing.toml
 ```
 
 Then `uv run bench report results/phase1-routing` prints the shares and EXP-008's verdict: it passes when the route share of single-call tasks is at least 80% over attempts and over tasks. Post the report on #22.
@@ -80,6 +80,7 @@ A real run exists for the `dogfood` suite in conditions `C2` and `C3`, and for t
 - Its output goes to a file outside the attempt directory, so the attempt's listed files are unchanged.
 - It is not a sandbox. It runs as the harness's user, so it can read whatever that user can read, the keys file included: #387 bounds its time and its environment, not its filesystem.
 
+- **`--callgate-profile release|debug`** says how `CALLGATE_BIN` was built, for the manifest (#445): a paid round (any model or judge not on this machine) refuses to start without it, and any run refuses it when the binaries show the other profile (a debug build has DWARF sections; else its path says). Without it, a round on this machine records what the binaries show.
 - **`CALLGATE_BIN`** names the callgate binary to benchmark; `callgate-worker` and `callgate-schema-worker` must be next to it, executable. Without any of them a real run stops before any call, naming the file and the build line. The harness starts `serve` with an environment of its own, so `CALLGATE_WORKER` and `CALLGATE_SCHEMA_WORKER` from your shell are not used: the files beside `CALLGATE_BIN` are the ones that run.
 - **Keys.** A model's key is the variable its `key` names (default `ANTHROPIC_API_KEY` for `anthropic`), from the environment or else from `~/.config/callgate-bench/keys.env`. That file holds `NAME=value` lines, blank lines and `#` comments, with no quoting, `export` or `$` expansion; it must be a regular file of yours with mode `0600`. A bad line is named by its number, never shown. A key goes only into its provider's request header: never into a result, a log, a command line, or callgate's environment. Every key the run holds is removed from every file it writes, should a provider or a proxy echo one. A provider on this machine (`localhost`, a loopback address) is reached without any proxy (`HTTP_PROXY` is ignored for it).
 - **Providers.** `anthropic`: the Messages API, at `base_url` (default `https://api.anthropic.com`). `openai-compatible`: Chat Completions at `{base_url}/chat/completions`, for OpenAI, OpenRouter, vLLM or llama.cpp's server; it needs `base_url` and `key`. A `base_url` is `https://`, or `http://` to this machine only. A model at `openrouter.ai` names the upstream providers OpenRouter may route it to, `upstream = ["anthropic"]` (sent as `provider.only` with `allow_fallbacks: false`), or says `upstream = "any"` in so many words; the manifest records which, and the round's hash covers it. `upstream` on any other host is refused. An answer that names a model other than the one asked for is charged, recorded as a `harness_error`, and stops the round (exit 5): the round would measure a model nobody named.
