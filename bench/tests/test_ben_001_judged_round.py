@@ -13,7 +13,9 @@ file in the test's home. The round, in order:
 - task B: the model's request is refused (400), a harness error with a
   `harness_detail`, which the judge grades all the same;
 - task C: the model answers at length, so the judge's request could pass
-  the judge key's cap: the round stops there (exit 5).
+  the judge key's cap: the round stops there (exit 5);
+- task D: never started, no record and no request (fix 8 of the read of
+  449a10ae: the stop is not in the round's last attempt).
 
 Then a regrade of what was judged, ``bench ledger add --from`` twice on a
 copy of the results in another home, and ``bench export``. One run, and
@@ -77,12 +79,12 @@ class _Shaped(LiveMcpBench):
 
 
 def _tasks() -> list[Any]:
-    return SUITES["livemcpbench"].load_tasks()[:3]
+    return SUITES["livemcpbench"].load_tasks()[:4]
 
 
 def _stand_in(tasks: list[Any]):
     """The model and the judge: the judge's requests have no tools."""
-    _, second, third = tasks
+    _, second, third, _ = tasks
 
     def model(talk: Any) -> Any:
         if not talk.tools:
@@ -180,7 +182,7 @@ def _spent() -> dict[str, float]:
 def test_ben_001_a_judged_round_end_to_end(
     judged, run_cli, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    first, second, third = _tasks()
+    first, second, third, fourth = _tasks()
     assert run_cli("ledger", "init").code == 0
 
     # A first run with room for every judge request: what A's and B's
@@ -188,9 +190,10 @@ def test_ben_001_a_judged_round_end_to_end(
     # price. B's attempt ended in a harness error and is judged all the same.
     path, out, done, _, requests = judged("calibrate", 100.0)
     assert done.code == 0, done.err
-    judges = [r for r in requests if r.provider == OPENAI]
+    judges = [r for r in requests if r.provider == OPENAI][:3]
     assert len(judges) == 3, [r.provider for r in requests]
     calibrated = [json.loads(line) for line in (out / "results.jsonl").read_text().splitlines()]
+    assert len(calibrated) == 4, calibrated
     paid_a, paid_b = (r["efficiency"]["judge_cost_usd"] for r in calibrated[:2])
     config = load_config(path)
     assert config.judge is not None
@@ -218,7 +221,10 @@ def test_ben_001_a_judged_round_end_to_end(
     assert c["harness_error"].startswith("the judge: stopped at the budget"), c
     assert c["stopped_round"] is True, c
     assert regraded is not None and regraded.code == 0, regraded.err
-    # C's model request was sent; its judge's was not.
+    # C's model request was sent; its judge's was not; nothing of D was.
+    assert not any(
+        r.conversation is not None and fourth.prompt in r.conversation.prompt for r in requests
+    ), "a request of the task after the stop was sent"
     sent = [(r.provider, r.status) for r in requests]
     assert sent.count((OPENAI, 200)) == 4, sent  # A's and B's judges, and their regrades
     # 1. Each record's model and judge figures; per key, they sum to what
@@ -258,6 +264,11 @@ def test_ben_001_a_judged_round_end_to_end(
     again = run_cli("ledger", "add", "--from", copy)
     assert again.code != 0, again.err
     assert _spent() == elsewhere
+
+    # The report reads the directory, regrade and all.
+    reported = run_cli("report", out)
+    assert reported.code == 0, reported.err
+    assert "livemcpbench" in reported.out, reported.out
 
     # 4. The export cuts every harness_detail and keeps the judge fields.
     exported = tmp_path / "export"
