@@ -465,10 +465,14 @@ def lines_from_results(directory: Path) -> tuple[str, int, list[dict[str, Any]]]
             if not _is_number(cost) or cost < 0:
                 raise LedgerError(f"{regrades}: line {number} has no cost_usd >= 0")
             attempt, previous = entry.get("attempt"), entry.get("previous")
-            # A line that names no attempt or judge record is known by its
-            # place in its file, which no other line of it shares.
+            # A regrade's cost is known by the attempt it judged and the
+            # judge record it moved aside; a line naming neither cannot be
+            # counted once (the architect's read of #484).
             if not isinstance(attempt, str) or not isinstance(previous, str):
-                attempt, previous = f"{directory.name}/regrade.jsonl", f"line {number}"
+                raise LedgerError(
+                    f"{regrades}: line {number} names no attempt or no previous judge record,"
+                    " so its cost cannot be counted once"
+                )
             if cost:
                 lines.append(
                     judge_line(
