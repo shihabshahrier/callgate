@@ -450,36 +450,21 @@ async fn exe_005_concurrent_checks_give_the_same_diagnostics() {
 
 // --- criterion 5: no false refusals (the Phase 1 corpus) --------------------------------------
 
-/// Scripts of the kinds the Phase 1 end-to-end suite runs, and the shapes
-/// models write, pass the check: none is a `type_error`. Criterion 5's
-/// corpus is the end-to-end suite's scripts and the bench dogfood corpus
-/// (ruling on #228 under D6). The suite's own scripts all run through the
-/// check, so a false `type_error` fails the test that runs it. The dogfood
-/// corpus joins this test when the O7 round's `execute_code` scripts are
-/// committed (asked on #228). BikroyBuddy's rendered scripts are checked
-/// at the integration gate, not here.
+/// Criterion 5 (the architect's ruling 8032422003 on #251): every script of
+/// the Phase 1 corpus (`corpus.rs`: the end-to-end flows' scripts, which
+/// they take from it, and the scripts written for this test) passes the
+/// check, and the journal shows that each one was checked, not skipped. A
+/// false `type_error` fails the test, and prints the script. The dogfood
+/// corpus is checked by the bench suite; BikroyBuddy's rendered scripts at
+/// the integration gate.
 #[tokio::test(flavor = "multi_thread")]
 async fn exe_005_the_corpus_passes_the_check() {
     let project = Project::new("code");
     let (_serve, client) = project.serve().await;
-    let corpus = [
-        "print(repo.list_issues(owner=\"acme\", repo=\"docs\"))\n",
-        "issues = repo.list_issues(owner=\"acme\", repo=\"docs\")\nfor issue in issues:\n    print(issue)\n",
-        "files = [repo.read_file(owner=\"acme\", repo=\"docs\", path=p) for p in [\"a.md\", \"b.md\"]]\nprint(len(files))\n",
-        "def get(path):\n    return repo.read_file(owner=\"acme\", repo=\"docs\", path=path)\n\nprint(get(\"README.md\"))\n",
-        "try:\n    crm.get_customer(id=\"c1\")\nexcept Exception as e:\n    print(\"failed\", e)\n",
-        "rows = crm.list_customers(limit=5)\nprint(sorted(str(r) for r in [rows]))\n",
-        "crm.list_customers()\n",
-        "crm.update_customer(id=\"c1\", fields={\"name\": \"Rahima\"})\n",
-        "args = {\"owner\": \"acme\", \"repo\": \"docs\"}\nprint(repo.list_issues(**args))\n",
-        "title = f\"Sync {1 + 1}\"\nrepo.create_pull_request(owner=\"acme\", repo=\"docs\", title=title, head=\"h\", base=\"main\", body=\"\")\n",
-        "print(tools.repo.list_issues(owner=\"acme\", repo=\"docs\"))\n",
-        "x = alpha.lookup(key=\"k\")\ny = beta.lookup(key=\"k\")\nprint(x == y)\n",
-        "result = callgate.read_output(\"out_00000000000000000000000000\", offset=0)\n",
-        "n = 0\nwhile n < 3:\n    n += 1\nprint(n)\n",
-    ];
+    let corpus = crate::corpus::all();
+    assert_eq!(corpus.len(), 2 + crate::corpus::CHECKED.len());
     let mut refused = Vec::new();
-    for script in corpus {
+    for script in &corpus {
         let result = run(&client, script).await;
         if code(&result).as_deref() == Some("type_error") {
             refused.push(format!("{script}\n=> {}", text(&result)));
@@ -490,6 +475,21 @@ async fn exe_005_the_corpus_passes_the_check() {
         "false refusals:\n{}",
         refused.join("\n\n")
     );
+    let list = project.callgate(&["runs", "list", "--json", "--limit", "1000"]);
+    assert_eq!(list.code, Some(0), "runs list: {}", list.stderr);
+    let runs: Value = serde_json::from_str(&list.stdout).expect("runs list --json");
+    let runs = runs["runs"].as_array().expect("runs");
+    assert_eq!(runs.len(), corpus.len(), "{runs:?}");
+    for run in runs {
+        let id = run["id"].as_str().expect("a run id");
+        let show = project.callgate(&["runs", "show", id, "--json"]);
+        assert_eq!(show.code, Some(0), "runs show: {}", show.stderr);
+        let shown: Value = serde_json::from_str(&show.stdout).expect("runs show --json");
+        assert!(
+            shown["run"].get("type_check").is_none(),
+            "the check skipped a script: {shown:#}"
+        );
+    }
 }
 
 // --- the bare-name hints (comments on #228) ----------------------------------------------------
