@@ -6,8 +6,10 @@ seed = 7
 repetitions = 3
 # Sized after the pilot (ruling of 8008107000 on #12): the tester proposes
 # the tasks, repetitions and cap that fit the owner's budget, and the
-# architect reads them. Until then a real run refuses this round.
-budget_usd = 0.0
+# architect reads them. Until then a real run refuses this round. One cap
+# per key (ruling 3 on #12): the model's on OpenRouter, the judge's on
+# Anthropic.
+budget_usd = { OPENROUTER_API_KEY = 0.0, ANTHROPIC_API_KEY = 0.0 }
 suites = ["livemcpbench"]
 conditions = ["C2", "C3"]
 approver = "approve_all"
@@ -18,6 +20,9 @@ estimates = "estimates.toml"
 provider = "openai-compatible"
 id = "qwen/qwen4-35b-a3b"
 base_url = "https://openrouter.ai/api/v1"
+# Any upstream until the sizes table proposes pins (#450 made the
+# choice explicit; the manifest records it).
+upstream = "any"
 key = "OPENROUTER_API_KEY"
 
 [judge]

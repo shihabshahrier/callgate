@@ -1,0 +1,14 @@
+# The owner's totals per provider key, in USD, across every round (#12, the
+# architect's ruling of 2026-12-23 on a stop across rounds): what each key
+# may spend in all, not per round. They are the owner's ruling; a change to
+# them is a commit that cites the owner's words.
+#
+# The owner (2026-12-24, on #12): "we can increase the limit for openrouter
+# a little bit but not more than 6usd in total!"; and all Anthropic rounds
+# together stay within 200 USD (the architect's record of the owner's
+# decision, #12, 2026-12-24).
+#
+# A round reads the caps.toml beside its round file. What each key has spent
+# is the ledger on this machine (`bench ledger show`).
+ANTHROPIC_API_KEY = 200
+OPENROUTER_API_KEY = 6

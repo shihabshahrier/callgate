@@ -17,6 +17,9 @@ estimates = "estimates.toml"
 provider = "openai-compatible"
 id = "qwen/qwen4-35b-a3b"
 base_url = "https://openrouter.ai/api/v1"
+# Any upstream until the sizes table proposes pins (#450 made the
+# choice explicit; the manifest records it).
+upstream = "any"
 key = "OPENROUTER_API_KEY"
 
 [run]

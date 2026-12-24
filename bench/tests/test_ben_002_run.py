@@ -24,6 +24,7 @@ import hashlib
 import itertools
 import json
 import os
+import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -515,3 +516,117 @@ def test_ben_002_a_suites_finish_and_grader_may_run_their_own_event_loop(
     (record,) = results(out)
     assert record["harness_error"] is None, record["harness_error"]
     assert record["success"]["passed"] is True
+
+
+# ---- found running the #12 pilot (8009497727; ruled in #12's 21:29 comment) ----------------
+
+
+def _mount_sources(start: list[str]) -> list[str]:
+    return [
+        dict(part.split("=", 1) for part in start[i + 1].split(","))["src"]
+        for i, flag in enumerate(start)
+        if flag == "--mount"
+    ]
+
+
+def test_ben_002_a_relative_results_directory_is_made_absolute_at_the_runs_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Found running the #12 pilot: with ``--results`` relative to the
+    working directory (as the README's own example is), each container's
+    bind mount had a relative source, which docker refuses ("mount path must
+    be absolute"). The server never started, and the attempt ended
+    ``Connection closed`` before any model request. The runner makes the
+    results directory absolute when the run starts: the mounts name the
+    attempt's state by an absolute path, and the attempt runs as it does
+    with an absolute ``--results``."""
+    steps = [Call("filesystem__create_directory", {"path": "/work/uppercase"})]
+    for path, content in solution():
+        steps.append(Call("filesystem__write_file", {"path": path, "content": content}))
+
+    def model(talk: Conversation):
+        return steps[talk.turns] if talk.turns < len(steps) else Answer("Done.")
+
+    wrapper, _ = callgate_wrapper(tmp_path / "bin", real_callgate())
+    docker, docker_log = fake_docker(tmp_path / "docker")
+    with FakeProvider(model) as fake:
+        round_path = suite_round(tmp_path / "round", fake)
+        monkeypatch.chdir(tmp_path)
+        env = {
+            "CALLGATE_BIN": str(wrapper),
+            "CALLGATE_BENCH_DOCKER": str(docker),
+            KEY_VARIABLES[ANTHROPIC]: CANARY_KEYS[ANTHROPIC],
+        }
+        done = run_bench("run", "--results", "results", round_path, env=env)
+    assert done.code == 0, done.err
+    (start,) = [a for a in docker_starts(docker_log) if a[:1] == ["run"]]
+    sources = _mount_sources(start)
+    assert sources, start
+    assert all(Path(source).is_absolute() for source in sources), sources
+    (record,) = results(tmp_path / "results")
+    assert record["harness_error"] is None, record["harness_error"]
+    assert record["success"]["passed"] is True
+
+
+_FAILING_DOCKER = """#!@PYTHON@
+# A stand-in for docker whose `run` fails as the daemon does on a bad mount.
+import sys
+argv = sys.argv[1:]
+if argv[:2] == ["image", "inspect"]:
+    sys.exit(0)
+sys.stderr.write(
+    'docker: Error response from daemon: invalid mount config for type "bind": '
+    "invalid mount path: 'state/x' mount path must be absolute\\n"
+    "See 'docker run --help'.\\n"
+)
+sys.exit(125)
+"""
+
+
+def _server_that_cannot_start(tmp_path: Path) -> tuple[dict[str, Any], int]:
+    """One MCPMark C1 attempt whose server's container does not start: the
+    record, and how many requests the model got."""
+    docker = tmp_path / "docker" / "docker"
+    docker.parent.mkdir(parents=True)
+    docker.write_text(_FAILING_DOCKER.replace("@PYTHON@", sys.executable))
+    docker.chmod(0o755)
+    wrapper, _ = callgate_wrapper(tmp_path / "bin", real_callgate())
+    with FakeProvider(replay(Answer("Done."))) as fake:
+        round_path = suite_round(tmp_path / "round", fake)
+        env = {
+            "CALLGATE_BIN": str(wrapper),
+            "CALLGATE_BENCH_DOCKER": str(docker),
+            KEY_VARIABLES[ANTHROPIC]: CANARY_KEYS[ANTHROPIC],
+        }
+        run_bench("run", "--results", tmp_path / "results", round_path, env=env)
+        asked = len(fake.model_requests())
+    (record,) = results(tmp_path / "results")
+    return record, asked
+
+
+def test_ben_002_a_suite_server_that_cannot_start_says_what_the_runtime_said(
+    tmp_path: Path,
+) -> None:
+    """Found running the #12 pilot: a server whose container did not start
+    ended the attempt ``a suite server: Connection closed``, and docker's own
+    message was nowhere in the record. The attempt is a ``harness_error``
+    that carries the container runtime's message, and the model is not
+    asked."""
+    record, asked = _server_that_cannot_start(tmp_path)
+    # The runtime's own text is the record's `harness_detail`, outside text
+    # kept out of `harness_error` (X1 of the review of #450).
+    error = record["harness_error"] or ""
+    detail = record.get("harness_detail") or ""
+    assert "mount path must be absolute" in detail, (error, detail)
+    assert asked == 0, "the model was asked although no server started"
+
+
+def test_ben_002_a_c1_attempts_harness_error_names_no_callgate(tmp_path: Path) -> None:
+    """Found running the #12 pilot: a C1 attempt's error read ``(callgate's
+    last log line: <no Python frame>)``, though C1 runs no callgate. A C1
+    attempt's ``harness_error`` does not name callgate (the harness's own
+    name, ``callgate-bench``, may appear)."""
+    record, _ = _server_that_cannot_start(tmp_path)
+    error = record["harness_error"] or ""
+    assert error, record
+    assert not re.search(r"\bcallgate\b(?![-_])", error), error

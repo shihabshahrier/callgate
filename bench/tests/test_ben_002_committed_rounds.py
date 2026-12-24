@@ -18,7 +18,9 @@ from callgate_bench.config import load_config, suite_task_ids
 from callgate_bench.plan import build_plan
 
 ROUNDS = Path(__file__).resolve().parents[1] / "rounds"
-TABLES = {"prices.toml", "estimates.toml"}
+# Tables beside the rounds, not rounds: prices, estimates, and the owner's
+# totals per key that a real run reads (`caps.toml`, #450).
+TABLES = {"prices.toml", "estimates.toml", "caps.toml"}
 COMMITTED = sorted(p for p in ROUNDS.glob("*.toml") if p.name not in TABLES)
 
 
@@ -111,14 +113,16 @@ def _keys(config) -> set[str]:
 
 def test_ben_002_the_committed_caps_fit_the_owners_budget() -> None:
     """The sum of every committed round's cap, per key, is within the
-    owner's limit. A round whose one cap covers more than one key counts it
-    against each of them, since it could spend it on either."""
+    owner's limit, and the limits are the ones `caps.toml` gives a real run.
+    A round of two keys gives each its own cap (ruling 3 on #12)."""
+    assert tomllib.loads((ROUNDS / "caps.toml").read_text()) == LIMITS
     spent = dict.fromkeys(LIMITS, 0.0)
     for path in COMMITTED:
         config = load_config(path)
         keys = _keys(config)
         assert keys <= set(LIMITS), (path.name, keys)
+        assert set(config.budgets) == keys, (path.name, config.budgets, keys)
         for key in keys:
-            spent[key] += config.budget_usd
+            spent[key] += config.budgets[key]
     for key, limit in LIMITS.items():
         assert spent[key] <= limit, (key, spent[key], limit)

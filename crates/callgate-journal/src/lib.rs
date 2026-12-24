@@ -5223,6 +5223,193 @@ mod tests {
         }
     }
 
+    /// #459: a stored run's request with no row in `approvals` has not
+    /// refused its call. A resume reads it as unanswered and replays the
+    /// run, and nothing else ends the run (the builder's read on #459,
+    /// criterion 1), so the request is open. `runs list`, `runs show` and
+    /// both of `doctor`'s counts of runs waiting for a resume read every
+    /// pair of states two requests can be in the same way, either request
+    /// the row's own: `waiting` while any request is open (no row
+    /// included), `denied` once none is and one was denied, else
+    /// `expired`. One request alone reads the same, in a script's run and
+    /// a one-call run (which only the count of all stored runs counts),
+    /// and in a journal from before `suspended_requests`.
+    #[tokio::test]
+    async fn app_006_runs_list_and_doctor_agree_on_every_pair_of_request_states() {
+        use crate::{AlsoWaits, SuspendedRow, SuspendedStore as _};
+
+        #[derive(Debug, Clone, Copy, PartialEq)]
+        enum Request {
+            Pending,
+            Approved,
+            Denied,
+            Expired,
+            ApprovalPastExpiry,
+            NoRow,
+        }
+        const ALL: [Request; 6] = [
+            Request::Pending,
+            Request::Approved,
+            Request::Denied,
+            Request::Expired,
+            Request::ApprovalPastExpiry,
+            Request::NoRow,
+        ];
+        let past = NOW_MS - 1;
+        let later = NOW_MS + 60_000;
+        // data.md, "Several requests": what a run with these requests lists
+        // as at `NOW_MS`.
+        let expected = |requests: &[Request]| {
+            if requests.iter().any(|request| {
+                matches!(
+                    request,
+                    Request::Pending | Request::Approved | Request::NoRow
+                )
+            }) {
+                "waiting"
+            } else if requests.contains(&Request::Denied) {
+                "denied"
+            } else {
+                "expired"
+            }
+        };
+        // Each case: the run's requests, the row's own first, and its mode.
+        let mut cases: Vec<(Vec<Request>, &str)> =
+            ALL.iter().map(|&request| (vec![request], "code")).collect();
+        cases.push((vec![Request::NoRow], "direct"));
+        for first in ALL {
+            for second in ALL {
+                cases.push((vec![first, second], "code"));
+            }
+        }
+        for (requests, mode) in cases {
+            let dir = tempfile::tempdir().expect("dir");
+            let path = dir.path().join("journal.db");
+            let store = Arc::new(SqliteStore::open(&path).await.expect("store"));
+            let journal = Journal::new(
+                store.clone(),
+                JournalConfig::default().clock(Arc::new(Stopped)),
+            );
+            let run_id = "run_R";
+            journal
+                .run_started(RunRecord::new(run_id, "python").wall_ms(1000).mode(mode))
+                .await;
+            journal.run_state(run_id, RunStateKind::Suspended).await;
+            let id = |n: usize| format!("apr_R_{n}");
+            store
+                .put_suspended(&SuspendedRow {
+                    run_id: run_id.to_owned(),
+                    user: "local".to_owned(),
+                    approval_id: id(0),
+                    sequence: 1,
+                    taken: false,
+                    wall_ms: 1000,
+                    claimer: None,
+                    lease_until_ms: 0,
+                    live_until_ms: 0,
+                    sealed: vec![1],
+                    answer: None,
+                    also: (1..requests.len())
+                        .map(|n| AlsoWaits {
+                            approval_id: id(n),
+                            sequence: u64::try_from(n).expect("small") + 1,
+                        })
+                        .collect(),
+                })
+                .await
+                .expect("stored");
+            for (n, request) in requests.iter().enumerate() {
+                let (state, expires) = match request {
+                    Request::Pending => ("pending", later),
+                    Request::Approved => ("approved", later),
+                    Request::Denied => ("denied", later),
+                    Request::Expired => ("expired", past),
+                    Request::ApprovalPastExpiry => ("approved", past),
+                    Request::NoRow => continue,
+                };
+                sqlx::query(
+                    "INSERT INTO approvals (approval_id, state, expires_at_ms, data) \
+                     VALUES (?1, ?2, ?3, '{}')",
+                )
+                .bind(id(n))
+                .bind(state)
+                .bind(i64::try_from(expires).expect("ms"))
+                .execute(store.pool())
+                .await
+                .expect("a request");
+            }
+            journal.flush().await.expect("flush");
+            let status = expected(&requests);
+            let waiting = u64::from(status == "waiting");
+            let script_waiting = if mode == "code" { waiting } else { 0 };
+            let journals: &[bool] = if requests.len() == 1 {
+                &[false, true]
+            } else {
+                &[false]
+            };
+            for &before in journals {
+                if before {
+                    sqlx::query("DROP TABLE suspended_requests")
+                        .execute(store.pool())
+                        .await
+                        .expect("dropped");
+                }
+                let case = format!(
+                    "{requests:?} ({mode}){}",
+                    if before {
+                        ", before suspended_requests"
+                    } else {
+                        ""
+                    }
+                );
+                let reader = JournalReader::open(&path).await.expect("reader");
+                let query = RunQuery {
+                    now_ms: NOW_MS,
+                    since_ms: None,
+                    status: None,
+                    run_id: Some(run_id.to_owned()),
+                    limit: 1,
+                };
+                let seen = (
+                    reader.runs(&query).await.expect("runs")[0].status.clone(),
+                    reader
+                        .run(run_id, NOW_MS)
+                        .await
+                        .expect("run")
+                        .expect("shown")
+                        .0
+                        .status,
+                    reader.interrupted_runs(NOW_MS).await.expect("count"),
+                    reader.suspended_runs(NOW_MS).await.expect("count"),
+                    reader.suspended_script_runs(NOW_MS).await.expect("count"),
+                );
+                assert_eq!(
+                    seen,
+                    (
+                        status.to_owned(),
+                        status.to_owned(),
+                        0,
+                        waiting,
+                        script_waiting
+                    ),
+                    "{case}: runs list, runs show, and doctor's counts"
+                );
+                for other in ["waiting", "denied", "expired"] {
+                    let filtered = RunQuery {
+                        status: Some(other.to_owned()),
+                        run_id: None,
+                        ..query.clone()
+                    };
+                    assert_eq!(
+                        reader.runs(&filtered).await.expect("runs").len(),
+                        usize::from(other == status),
+                        "{case}: --status {other}"
+                    );
+                }
+            }
+        }
+    }
+
     /// APP-006 criterion 9: a run whose last state waits for a person lists
     /// as `waiting`, never `abandoned`, however long it waits; once resumed,
     /// its wall time counts from the resume.
