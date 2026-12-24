@@ -1864,6 +1864,7 @@ mod tests {
             sentence: "Calling mode: code only.".to_owned(),
             tag: "code only".to_owned(),
             observed: None,
+            direct_only: false,
         };
 
         let stub = python_noted_tool_stub("svc", &tool, Some(&note));
