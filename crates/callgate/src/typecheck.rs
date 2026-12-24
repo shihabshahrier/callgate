@@ -1328,4 +1328,40 @@ mod tests {
             describe(&long, &Functions::new(), &secrets)
         );
     }
+
+    /// A-2 of the delta read of #251 at `23a1ae57`: what an argument
+    /// takes is said from the host's own stubs, never from the checker's
+    /// answer: the parameter's annotation, or, for a keyword no parameter
+    /// names, the `**` parameter's. A function the stubs do not hold
+    /// (which `check_answer` refuses first) gets no type.
+    #[test]
+    fn exe_005_the_type_an_argument_takes_is_the_stubs() {
+        let functions = Functions::from([(
+            "repo.create_pull_request".to_owned(),
+            callgate_proto::typecheck::Signature {
+                parameters: vec![("limit".to_owned(), "int".to_owned())],
+                keywords: Some(("kwargs".to_owned(), "str | None".to_owned())),
+            },
+        )]);
+        let secrets = LoadedSecrets::default();
+        for (tool, argument, takes) in [
+            ("repo.create_pull_request", "limit", "int"),
+            ("repo.create_pull_request", "labels", "str | None"),
+            ("tools.repo.create_pull_request", "limit", "int"),
+        ] {
+            let mut typed = finding(4, FindingKind::ArgumentType, Some(argument));
+            typed.tool = tool.into();
+            assert_eq!(
+                describe(&typed, &functions, &secrets),
+                format!(
+                    "{tool}() got the wrong type for argument \"{argument}\"; it takes {takes}"
+                ),
+            );
+        }
+        let typed = finding(4, FindingKind::ArgumentType, Some("limit"));
+        assert_eq!(
+            describe(&typed, &Functions::new(), &secrets),
+            "repo.create_pull_request() got the wrong type for argument \"limit\""
+        );
+    }
 }

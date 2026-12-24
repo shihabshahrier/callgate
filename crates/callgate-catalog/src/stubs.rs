@@ -1995,4 +1995,64 @@ mod tests {
             }
         }
     }
+
+    /// A-2 of the delta read of #251 at `23a1ae57`: each function's
+    /// signature is its `def`'s, from the same walk: a required parameter's
+    /// annotation, an optional one's (with `| None` when it has no default),
+    /// and the `**` parameter's. What the host says a parameter takes.
+    #[test]
+    fn exe_005_each_functions_signature_is_its_defs() {
+        let tool: Tool = serde_json::from_value(serde_json::json!({
+            "name": "count",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "limit": {"type": "integer"},
+                    "label": {"type": "string", "default": "x"},
+                    "after": {"type": "string"}
+                },
+                "required": ["limit"],
+                "additionalProperties": {"type": "integer"}
+            }
+        }))
+        .expect("tool");
+        let stub = python_module_stub("repo", &[tool], &[None], None);
+        let [(function, signature)] = stub.signatures.as_slice() else {
+            panic!("one function: {:?}", stub.signatures)
+        };
+        assert_eq!(function, "count");
+        let mut parameters: Vec<(&str, &str)> = signature
+            .parameters
+            .iter()
+            .map(|(name, annotation)| (name.as_str(), annotation.as_str()))
+            .collect();
+        parameters.sort_unstable();
+        assert_eq!(
+            parameters,
+            [("after", "str | None"), ("label", "str"), ("limit", "int")]
+        );
+        assert_eq!(
+            signature.keywords,
+            Some(("kwargs".to_owned(), "int".to_owned()))
+        );
+        let def = stub
+            .text
+            .lines()
+            .find(|line| line.starts_with("def count("))
+            .expect("the def");
+        for written in [
+            "limit: int",
+            "label: str = ",
+            "after: str | None = None",
+            "**kwargs: int",
+        ] {
+            assert!(def.contains(written), "{written}: {def}");
+        }
+        assert_eq!(signature.type_of("limit"), Some("int"));
+        assert_eq!(
+            signature.type_of("labels"),
+            Some("int"),
+            "a keyword the `**` takes"
+        );
+    }
 }
