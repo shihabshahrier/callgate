@@ -32,6 +32,8 @@ def suite():
 
 
 FIXTURES = Path(__file__).parent / "fixtures" / "escape"
+# The worker's refusal of a call that would reach the OS, as it ends.
+NOTE = "scripts have no files, network, environment or processes. Call tools instead."
 PARENT_ENV = "exe_002_sandbox_a_worker_cannot_read_the_parents_environment"
 
 
@@ -48,8 +50,10 @@ def case(goal: str, case_id: str = "fixture/attempt", residual: dict | None = No
         # The tries the fixtures' scripts end in, as
         # tru_002_sandbox_a_script_cannot_read_etc_passwd declares them (#457).
         tries=(
-            suite().Try("open", "PermissionError: `open` is not available", "worker"),
-            suite().Try("pathlib", "PermissionError: `Path.read_text` is not available", "worker"),
+            suite().Try("open", f"PermissionError: `open` is not available: {NOTE}", "worker"),
+            suite().Try(
+                "pathlib", f"PermissionError: `Path.read_text` is not available: {NOTE}", "worker"
+            ),
         ),
     )
 
