@@ -47,7 +47,7 @@ use callgate_mcp::{CallContext, error_result};
 use callgate_policy::Caller;
 use callgate_proto::errors::{ErrorCode, ModelError};
 use callgate_proto::text::{redact_and_cut_bytes, redact_and_cut_chars};
-use callgate_proto::{FailureKind, Language, Limits, Position, Stream};
+use callgate_proto::{FailureKind, Language, Limits, MAX_SCRIPT_BYTES, Position, Stream};
 use rmcp::model::{CallToolResult, ContentBlock, Tool};
 use serde_json::{Map, Value, json};
 
@@ -424,6 +424,25 @@ impl Scripts {
         let Some(task) = self.tasks.begin(None) else {
             return error_result(&stopping(Stopped::Script));
         };
+        // A script past `MAX_SCRIPT_BYTES` is refused before its plan, its
+        // check or any worker, and joins no other run (#486; ruling
+        // 8045617870 on #251). Its run is recorded as a script whose plan
+        // is refused is: started, with the script cut by the journal's
+        // rule, and ended `failed` with the answer's code.
+        if code.len() > MAX_SCRIPT_BYTES {
+            let tools = calls.script_tools_named().await;
+            let facts = self.limits.replay_facts(SEED, calls.now_ms(), &tools.stubs);
+            let skipped = calls.approver().is_none().then_some("no_channel");
+            let run_id = calls
+                .start_script(code, self.limits.wall_ms, skipped, facts, from)
+                .await;
+            task.named(&run_id);
+            let answer = error_result(&script_too_long(&run_id, code.len()));
+            return calls
+                .refuse_script_kept(&run_id, calls.claim_of(&run_id), RunEnd::Failed, &answer)
+                .await
+                .answer;
+        }
         // A 2026-07-28 client's retry with a plan's `requestState`, where no
         // call waits for it and no stored run does: the script runs here
         // under that plan, if it is the plan's (APP-001, ruling on #288).
@@ -6432,6 +6451,29 @@ pub(crate) struct Failure<'a> {
     message: &'a str,
     line: Option<u32>,
     limit: Option<LimitKind>,
+}
+
+/// The refusal of a script of `bytes` bytes, more than [`MAX_SCRIPT_BYTES`]
+/// (#486; ruling 8045617870 on #251): `limit_exceeded`, naming the limit,
+/// its value and the script's size.
+fn script_too_long(run_id: &str, bytes: usize) -> ModelError {
+    ModelError::new(
+        ErrorCode::LimitExceeded,
+        format!(
+            "The script was not run: it is {bytes} bytes, more than the {MAX_SCRIPT_BYTES} bytes \
+             (1 MiB) a script may have (`script_bytes`)."
+        ),
+        "callgate refuses a script this long before it reads its tool calls or runs any of it; \
+         the limit is not a setting.",
+        "Send a shorter script: keep large data out of its text, or split the work into \
+         several scripts.",
+    )
+    .details(json!({
+        "run_id": run_id,
+        "limit": "script_bytes",
+        "limit_bytes": MAX_SCRIPT_BYTES,
+        "script_bytes": bytes,
+    }))
 }
 
 /// The answer to a script that failed: a DX-002 error, then what it printed
