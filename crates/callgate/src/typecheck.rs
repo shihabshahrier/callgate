@@ -693,4 +693,219 @@ mod tests {
             Checked::Unchecked(Cause::Crash)
         );
     }
+
+    // --- C1 of the architect's review of #251: one budget per script --------------------
+
+    /// A fake checker at `dir/name`: a shell script that, when `ready` is
+    /// set, first says `ready` at the protocol version, then runs `then`.
+    #[cfg(target_os = "linux")]
+    fn fake_checker(dir: &std::path::Path, name: &str, ready: bool, then: &str) -> PathBuf {
+        let json = format!(
+            r#"{{"type":"ready","protocol":{}}}"#,
+            callgate_proto::PROTOCOL_VERSION
+        );
+        let say_ready = if ready {
+            format!(r"printf '\000\000\000\{:03o}{json}'", json.len())
+        } else {
+            String::new()
+        };
+        let path = dir.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{say_ready}\n{then}\n")).expect("script");
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        path
+    }
+
+    #[cfg(target_os = "linux")]
+    fn a_request() -> CheckRequest {
+        CheckRequest {
+            script: "x = 1\n".into(),
+            stubs: String::new(),
+            callable: Vec::new(),
+        }
+    }
+
+    /// `checks.check` within `limit`, or the test fails saying it took
+    /// longer: with the time it took.
+    #[cfg(target_os = "linux")]
+    async fn check_within(
+        checks: &Arc<TypeChecks>,
+        budget: Duration,
+        limit: Duration,
+    ) -> (Checked, Duration) {
+        let began = std::time::Instant::now();
+        let checked = tokio::time::timeout(limit, checks.check(&a_request(), budget))
+            .await
+            .unwrap_or_else(|_| panic!("the check took longer than {limit:?}"));
+        (checked, began.elapsed())
+    }
+
+    /// A checker that never says `ready`: the script waits its budget at
+    /// most, not the 30 s a start may take, and runs unchecked.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn exe_005_a_checker_that_never_says_ready_costs_a_script_its_budget_at_most() {
+        let dir = tempfile::tempdir().expect("dir");
+        let checks = Arc::new(TypeChecks::new(
+            fake_checker(dir.path(), "mute", false, "sleep 60"),
+            1,
+        ));
+        let (checked, took) =
+            check_within(&checks, Duration::from_millis(500), Duration::from_secs(5)).await;
+        assert_eq!(checked, Checked::Unchecked(Cause::Timeout));
+        assert!(took < Duration::from_secs(2), "{took:?}");
+    }
+
+    /// A checker that hangs on every script: each script waits its own
+    /// budget (the run's `wall_ms` when it is under `CHECK_WALL`), not
+    /// `CHECK_WALL`, and the next one is not held up by a replacement's
+    /// start.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn exe_005_a_checker_that_hangs_on_every_script_costs_each_its_budget() {
+        let dir = tempfile::tempdir().expect("dir");
+        let checks = Arc::new(TypeChecks::new(
+            fake_checker(dir.path(), "hang", true, "sleep 60"),
+            1,
+        ));
+        checks.warm().await;
+        for _ in 0..3 {
+            let (checked, took) =
+                check_within(&checks, Duration::from_millis(400), Duration::from_secs(5)).await;
+            assert_eq!(checked, Checked::Unchecked(Cause::Timeout));
+            assert!(took < Duration::from_millis(1500), "{took:?}");
+        }
+    }
+
+    /// Eight scripts at once with one checker slot and a checker that
+    /// hangs: each keeps its own budget, the wait for the slot included,
+    /// so all eight are answered within about one budget, not eight.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn exe_005_eight_scripts_at_once_with_one_slot_each_keep_their_budget() {
+        let dir = tempfile::tempdir().expect("dir");
+        let checks = Arc::new(TypeChecks::new(
+            fake_checker(dir.path(), "hang", true, "sleep 60"),
+            1,
+        ));
+        checks.warm().await;
+        let began = std::time::Instant::now();
+        let mut all = Vec::new();
+        for _ in 0..8 {
+            let checks = checks.clone();
+            all.push(tokio::spawn(async move {
+                checks.check(&a_request(), Duration::from_millis(500)).await
+            }));
+        }
+        for one in all {
+            let checked = tokio::time::timeout(Duration::from_secs(5), one)
+                .await
+                .expect("a script waited past five budgets")
+                .expect("task");
+            assert_eq!(checked, Checked::Unchecked(Cause::Timeout));
+        }
+        let took = began.elapsed();
+        assert!(took < Duration::from_secs(2), "eight scripts took {took:?}");
+    }
+
+    /// Starts that fail three times in a row stop the checks for a
+    /// backoff: the fourth script tries no start, runs unchecked
+    /// (`unavailable`) at once, and `state()` says so. Once the backoff
+    /// passes, one start is tried again; it fails, and the backoff doubles.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn exe_005_three_failed_starts_back_off_then_one_start_is_tried_again() {
+        let dir = tempfile::tempdir().expect("dir");
+        let starts = dir.path().join("starts");
+        let program = fake_checker(
+            dir.path(),
+            "broken",
+            false,
+            &format!("echo started >> '{}'\nexit 1", starts.display()),
+        );
+        let counted = || {
+            std::fs::read_to_string(&starts)
+                .unwrap_or_default()
+                .lines()
+                .count()
+        };
+        let checks = Arc::new(TypeChecks::with_limits(
+            program,
+            1,
+            CHECK_WALL,
+            Duration::from_millis(800),
+        ));
+        let budget = Duration::from_secs(5);
+        for n in 1..=3 {
+            let (checked, _) = check_within(&checks, budget, Duration::from_secs(10)).await;
+            assert_eq!(checked, Checked::Unchecked(Cause::Crash), "start {n}");
+        }
+        assert_eq!(counted(), 3);
+        assert!(
+            matches!(checks.state(), State::BackingOff { failed: 3, .. }),
+            "{:?}",
+            checks.state()
+        );
+        let (checked, took) = check_within(&checks, budget, Duration::from_secs(10)).await;
+        assert_eq!(checked, Checked::Unchecked(Cause::Unavailable));
+        assert!(took < Duration::from_millis(200), "{took:?}");
+        assert_eq!(counted(), 3, "a start was tried during the backoff");
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        let (checked, _) = check_within(&checks, budget, Duration::from_secs(10)).await;
+        assert_eq!(checked, Checked::Unchecked(Cause::Crash));
+        assert_eq!(counted(), 4, "one start once the backoff passed");
+        let (checked, _) = check_within(&checks, budget, Duration::from_secs(10)).await;
+        assert_eq!(checked, Checked::Unchecked(Cause::Unavailable));
+        match checks.state() {
+            State::BackingOff { failed: 4, left } => {
+                assert!(left > Duration::from_millis(1000), "not doubled: {left:?}");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// A start that succeeds ends the backoff: the state is `Up` again.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn exe_005_a_start_that_succeeds_ends_the_backoff() {
+        let dir = tempfile::tempdir().expect("dir");
+        let flag = dir.path().join("works");
+        // Fails until the file `works` exists, then is a checker that
+        // answers nothing (a crash after the start, which is no failed
+        // start).
+        let script = format!(
+            "if [ ! -e '{flag}' ]; then exit 1; fi\nprintf '\\000\\000\\000\\{len:03o}{json}'\nexit 0",
+            flag = flag.display(),
+            len = format!(
+                r#"{{"type":"ready","protocol":{}}}"#,
+                callgate_proto::PROTOCOL_VERSION
+            )
+            .len(),
+            json = format!(
+                r#"{{"type":"ready","protocol":{}}}"#,
+                callgate_proto::PROTOCOL_VERSION
+            ),
+        );
+        let program = fake_checker(dir.path(), "flaky", false, &script);
+        let checks = Arc::new(TypeChecks::with_limits(
+            program,
+            1,
+            CHECK_WALL,
+            Duration::from_millis(300),
+        ));
+        for _ in 0..3 {
+            check_within(&checks, Duration::from_secs(5), Duration::from_secs(10)).await;
+        }
+        assert!(matches!(checks.state(), State::BackingOff { .. }));
+        std::fs::write(&flag, "").expect("flag");
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        let (checked, _) =
+            check_within(&checks, Duration::from_secs(5), Duration::from_secs(10)).await;
+        assert_eq!(
+            checked,
+            Checked::Unchecked(Cause::Crash),
+            "it started, then answered nothing"
+        );
+        assert_eq!(checks.state(), State::Up);
+    }
 }
