@@ -264,3 +264,56 @@ def test_ben_001_report_shows_cold_and_per_tool_times(tmp_path: Path) -> None:
     old_text = run_bench("report", before)
     assert old_text.code == 0, old_text.err
     _one_line(old_text.out, "callgate_ms", "first load")
+
+
+# ---- the architect's ruling on the red step (#482, 20:13): setup_ms ----------------------------
+
+
+def test_ben_001_setup_and_catalog_are_outside_the_attempts_latency(tmp_path: Path) -> None:
+    # What is done once before the model's first request (the pin, which
+    # starts and lists the slow server; serve's start and handshake) is
+    # `setup_ms`, and the catalog's load is `catalog_ms`: neither is in
+    # `latency_ms` nor `harness_ms`, and the parts still add up. Both slow
+    # listings are outside the attempt's clock, so its latency is below
+    # one of them.
+    out, records = _slow_list_run(tmp_path, SLOW_LIST_S, ("C2",))
+    efficiency = records["C2"]["efficiency"]
+    setup = efficiency.get("setup_ms")
+    assert isinstance(setup, int) and setup >= SLOW_LIST_MS, efficiency
+    assert efficiency["catalog_ms"] >= SLOW_LIST_MS, efficiency
+    parts = efficiency["model_ms"] + efficiency["tool_ms"] + efficiency["harness_ms"]
+    assert parts == efficiency["latency_ms"], efficiency
+    assert efficiency["latency_ms"] < SLOW_LIST_MS, efficiency
+    # The harness's own call that loads the catalog is not the model's.
+    routing = records["C2"]["routing"]
+    assert [c["meta_tool"] for c in routing["calls"]] == ["call_tool"], routing
+    assert routing["route"] == "call_tool", routing
+    events = _transcript(out, records["C2"])
+    (loaded,) = [e for e in events if e["kind"] == "catalog"]
+    assert loaded["ms"] == efficiency["catalog_ms"], loaded
+    assert all(e["name"] != "search_tools" for e in events if e["kind"] == "tool"), events
+
+
+def test_ben_001_a_c1_attempt_has_setup_and_no_catalog(tmp_path: Path) -> None:
+    # C1 talks to the servers directly: their start and listing are its
+    # setup, and there is no callgate catalog.
+    _, records = _slow_list_run(tmp_path, 0.1, ("C1",))
+    efficiency = records["C1"]["efficiency"]
+    assert efficiency["catalog_ms"] is None, efficiency
+    assert isinstance(efficiency["setup_ms"], int), efficiency
+    parts = efficiency["model_ms"] + efficiency["tool_ms"] + efficiency["harness_ms"]
+    assert parts == efficiency["latency_ms"], efficiency
+
+
+def test_ben_001_report_shows_setup_where_records_have_it(tmp_path: Path) -> None:
+    out, records = _slow_list_run(tmp_path / "run", 0.1, ("C1", "C2"))
+    new = _fixed(tmp_path / "new", out, records, catalog=True)
+    rows = [json.loads(line) for line in (new / "results.jsonl").read_text().splitlines()]
+    for row, setup in zip(rows, (100, 200, 300, 400, 500, 600), strict=True):
+        row["efficiency"]["setup_ms"] = setup
+    (new / "results.jsonl").write_text("".join(json.dumps(r) + "\n" for r in rows))
+    shown = run_bench("report", "--json", new)
+    assert shown.code == 0, shown.err
+    assert _cell(shown.json(), "C2")["efficiency"]["setup_ms"] == {"median": 500, "p90": 600}
+    text = run_bench("report", new)
+    _one_line(text.out, "setup_ms 500 (p90 600)")
