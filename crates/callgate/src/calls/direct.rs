@@ -260,6 +260,10 @@ impl Calls {
                 wall_ms,
             )
             .script(key, self.minted(from))
+            // Whether its conversation is the run's own, for the
+            // `conversation` grant a resumed run offers (APP-004, R8 (d)
+            // of the re-check of #289), as a script's snapshot keeps it.
+            .own_conversation(self.has_own_conversation(run_id))
         });
         // The run's start took its claim on what this process keeps for it
         // (C of the architect's review of #396 at `d3c445c1`).
@@ -465,6 +469,9 @@ impl Calls {
                 }
                 Recorded::refuse(&self.journal, run_id).await;
                 self.release(run_id, claim);
+                // The run ended (`journal_error`), and its run grants with
+                // it, as a script's resume does (R3 of the re-check of #289).
+                self.end_run_grants(run_id).await;
                 let kept = Kept {
                     answer: error_result(&error),
                     taint: Vec::new(),
@@ -503,6 +510,7 @@ impl Calls {
                 claim,
                 from,
                 stored.snapshot.conversation.as_deref(),
+                stored.snapshot.own_conversation,
                 &stored.snapshot.floor,
                 &call.mode,
             )

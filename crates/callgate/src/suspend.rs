@@ -91,6 +91,13 @@ pub(crate) struct Snapshot {
     /// had seen (J2 of the delta re-review of #281).
     #[serde(default)]
     pub(crate) floor: Vec<String>,
+    /// Whether `conversation` is the run's own: a client's, or one minted
+    /// and returned to it, never one minted for a context that named none,
+    /// which nobody gets back. A resumed run offers a `conversation` grant
+    /// only then (R8 (d) of the re-check of #289 at `ca1ab657`); a run
+    /// stored before this was kept offers none.
+    #[serde(default)]
+    pub(crate) own_conversation: bool,
     /// The script's MAC under the script key, derived from the result key
     /// (#341), which a
     /// resubmission of the same script in the same conversation is matched
@@ -162,6 +169,7 @@ impl Snapshot {
             conversation: conversation.map(str::to_owned),
             plan: None,
             floor: Vec::new(),
+            own_conversation: false,
             script_mac: None,
             minted: false,
             call: None,
@@ -204,10 +212,18 @@ impl Snapshot {
             conversation: conversation.map(str::to_owned),
             plan: None,
             floor: Vec::new(),
+            // Set by its builder (`own_conversation`), as a script's is.
+            own_conversation: false,
             script_mac: None,
             minted: false,
             call: Some(call),
         }
+    }
+
+    /// This snapshot, whose conversation is the run's own when `own`.
+    pub(crate) fn own_conversation(mut self, own: bool) -> Self {
+        self.own_conversation = own;
+        self
     }
 
     /// This snapshot, for a script whose MAC is `mac`, in a conversation

@@ -12,10 +12,11 @@ use callgate_gate::approvals::{
 use callgate_journal::{ApprovalItem, ApprovalRow, ApprovalState};
 use serde_json::{Map, Value, json};
 
-use super::answer::offer;
+use super::answer::{Scope, offer, offered_scopes};
 
-/// Most bytes of compact JSON a listed plan site's `arguments`, and its
-/// `offer`, take in the body (ruling 9 of the review of #288).
+/// Most bytes of compact JSON a listed plan site's `arguments` take in the
+/// body (ruling 9 of the review of #288). Its `offer` is never cut: it is
+/// whole or absent (G3 of the review of `8d148ea7` on #289).
 pub(crate) const LISTED_ARGUMENT_BYTES: usize = 256;
 
 /// Most bytes of compact JSON an item's `arguments_json` takes (#428).
@@ -42,9 +43,11 @@ pub const MAX_ARGUMENTS_JSON_BYTES: usize = 8_192;
 /// `bound`, `dynamic` (the names of the arguments it shows that are known
 /// only when it runs, as `arguments` names them) and `literal`. Only a site
 /// the plan binds has a binding (finding 10 of the review of #288). A site it does not bind is listed on one line, so its
-/// `arguments` and `offer` are shown in at most [`LISTED_ARGUMENT_BYTES`]
-/// each, keys in sorted order, with `more_arguments` counting the keys
-/// left out (ruling 9): the body stays under the callback's 1 MiB.
+/// `arguments` are shown in at most [`LISTED_ARGUMENT_BYTES`], keys in
+/// sorted order, with `more_arguments` counting the keys left out (ruling
+/// 9): the body stays under the callback's 1 MiB. Its `offer` is whole, or
+/// absent: an offer is bounded by `MAX_OFFER_BYTES` when it is made (G2 of
+/// the review of `8d148ea7` on #289).
 pub(crate) fn request_body(row: &ApprovalRow) -> Value {
     let plan = row.kind == "plan";
     let items: Vec<Value> = row
@@ -98,19 +101,37 @@ pub(crate) fn request_body(row: &ApprovalRow) -> Value {
             }
             fields.insert("labels".into(), detail["labels"].clone());
             fields.insert("rule".into(), detail["rule"].clone());
+            // Every rule that matched (#288's meaning), and, apart, the rules
+            // a grant of this item answers (APP-004), as the text names them
+            // (item 5 of the review of `2d47678b` on #289).
+            fields.insert("rules".into(), detail["rules"].clone());
+            fields.insert("answering".into(), detail["asking"].clone());
             fields.insert("reason".into(), detail["reason"].clone());
             fields.insert("why".into(), why_text(&detail["why"], &row.run_id, plan));
-            let offered = Value::Object(offer(detail));
-            let offered = if listed {
-                shown_arguments_within(&offered, LISTED_ARGUMENT_BYTES).0
-            } else {
-                shown_arguments(&offered)
-            };
-            fields.insert("offer".into(), offered);
+            // APP-004: the scopes a grant may take, and the equalities it
+            // may keep; no scopes and no `offer` when the item offers no
+            // grant (F5 to F7 of the review of #289, and the tester's
+            // finding at `27bc922d`).
+            fields.insert(
+                "scopes".into(),
+                json!(
+                    offered_scopes(detail)
+                        .into_iter()
+                        .map(|scope| match scope {
+                            Scope::Run => "run",
+                            Scope::Conversation => "conversation",
+                        })
+                        .collect::<Vec<_>>()
+                ),
+            );
+            // The offer the text shows and the engine takes, whole: a plan
+            // site's is shown whole or not made (G2 and G3 of the review of
+            // `8d148ea7` on #289), so it is never cut here.
+            if let Some(offered) = offer(detail) {
+                fields.insert("offer".into(), shown_arguments(&Value::Object(offered)));
+            }
             if plan {
-                for key in [
-                    "verdict", "rules", "site", "context", "depends", "bound", "literal",
-                ] {
+                for key in ["verdict", "site", "context", "depends", "bound", "literal"] {
                     fields.insert(key.into(), detail[key].clone());
                 }
                 // `dynamic` and `literal` tell a dynamic argument from a
@@ -144,6 +165,16 @@ pub(crate) fn request_body(row: &ApprovalRow) -> Value {
         for key in ["sites_total", "sites_shown", "unresolved"] {
             body[key] = first.detail["plan"][key].clone();
         }
+    }
+    // The offers the request's size left out, when it left any (the
+    // architect's addition on #289, 15:30).
+    let left_out = row
+        .items
+        .iter()
+        .filter(|item| item.detail["offer_left_out"] == Value::Bool(true))
+        .count();
+    if left_out > 0 {
+        body["offers_left_out"] = json!(left_out);
     }
     body
 }
