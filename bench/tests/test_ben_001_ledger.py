@@ -616,3 +616,97 @@ def test_ben_001_ledger_add_after_own_regrade_adds_nothing(
     assert again.code != 0, f"an own regrade's costs were added again\n{again.err}"
     assert ledger_path(home()).read_bytes() == before
     assert _names_count(again.err, 2), again.err
+
+
+# ---- #481, the ruling on old lines a run wrote itself (8042999380) ----------------------------
+#
+# A ledger written by a run before #481 has one line per response, at the
+# response's time and with no `entry`: neither `entry` nor the five-key match
+# pairs those lines with records, timed at the attempt's start. An old line
+# belongs to the record of its round, key and model whose span (its start
+# to its start plus its latency, and its judge's time) holds its time; a
+# record is held when its old lines sum to its cost, within the rounding.
+# Any doubt adds, never skips.
+
+FIXTURES_481 = Path(__file__).parent / "fixtures" / "ledger-481"
+
+
+def _install(ledger: Path, lines: list[str] | None = None) -> None:
+    """``ledger``'s lines (or ``lines``) as this home's ledger, 0600 in 0700."""
+    path = ledger_path(home())
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.parent.chmod(0o700)
+    path.write_text(ledger.read_text() if lines is None else "".join(lines))
+    path.chmod(0o600)
+
+
+def test_ben_001_ledger_add_after_a_run_that_wrote_old_lines_adds_nothing() -> None:
+    # (a) A ledger written by a run at main's code (85e13ceb), then `add
+    # --from` its directory: nothing added.
+    _install(FIXTURES_481 / "own-run" / "spent.jsonl")
+    _refused_adding_nothing(FIXTURES_481 / "own-run" / "results", 3)
+
+
+@pytest.mark.parametrize("order", ["stopped first", "rerun first"])
+def test_ben_001_ledger_add_of_a_stopped_run_and_its_rerun_both_self_written(order: str) -> None:
+    # (b) A stopped run and its rerun into a second directory, both writing
+    # the ledger: nothing added for either, in either order.
+    _install(FIXTURES_481 / "rerun" / "spent.jsonl")
+    stopped, rerun = FIXTURES_481 / "rerun" / "stopped", FIXTURES_481 / "rerun" / "rerun"
+    for directory, count in ((stopped, 2), (rerun, 3))[:: 1 if order == "stopped first" else -1]:
+        _refused_adding_nothing(directory, count)
+
+
+def test_ben_001_ledger_add_adds_a_record_whose_old_lines_do_not_sum_to_its_cost() -> None:
+    # (c) One old line removed: that record's whole cost is added, and the
+    # message names the record and both sums. The ledger may read more than
+    # was spent, never less.
+    lines = (FIXTURES_481 / "own-run" / "spent.jsonl").read_text().splitlines(keepends=True)
+    records = results(FIXTURES_481 / "own-run" / "results")
+    removed = json.loads(lines[2])
+    _install(FIXTURES_481 / "own-run" / "spent.jsonl", lines[:2] + lines[3:])
+    added = run_bench("ledger", "add", "--from", FIXTURES_481 / "own-run" / "results")
+    assert added.code == 0, added.err
+    (new,) = ledger_lines(home())[len(lines) - 1 :]
+    record = records[1]
+    assert new["cost_usd"] == record["efficiency"]["cost_usd"], (new, record)
+    assert record["task_id"] in added.err, added.err
+    held = record["efficiency"]["cost_usd"] - removed["cost_usd"]
+    assert f"{held:.6f}" in added.err and f"{record['efficiency']['cost_usd']:.6f}" in added.err
+    spent = sum(json.loads(line)["cost_usd"] for line in lines)
+    assert _spent() >= spent - 1e-12, (_spent(), spent)
+
+
+def test_ben_001_ledger_add_holds_a_stopped_runs_last_record_before_the_reruns_lines() -> None:
+    # (d) The stopped directory's last record that cost something is
+    # followed in time by the rerun's lines: its span ends at its own end,
+    # so those lines are not its, and it is held, not added again.
+    _install(FIXTURES_481 / "rerun" / "spent.jsonl")
+    stopped = results(FIXTURES_481 / "rerun" / "stopped")
+    last = max((r for r in stopped if r["efficiency"]["cost_usd"]), key=lambda r: r["started_at"])
+    later = [
+        line
+        for line in ledger_lines(home())
+        if line["time"] > last["started_at"] and line["time"][:19] > "2026-12-24T19:43:26"
+    ]
+    assert later, "the fixture has no line of the rerun after the stopped run"
+    _refused_adding_nothing(FIXTURES_481 / "rerun" / "stopped", 2)
+
+
+def test_ben_001_ledger_add_check_says_what_it_would_add_and_writes_nothing() -> None:
+    # Condition 5: `--check` prints what `add --from` would add and writes
+    # nothing: exit 0 when it would add something, the refusal's exit when
+    # nothing.
+    lines = (FIXTURES_481 / "own-run" / "spent.jsonl").read_text().splitlines(keepends=True)
+    _install(FIXTURES_481 / "own-run" / "spent.jsonl", lines[:2] + lines[3:])
+    before = ledger_path(home()).read_bytes()
+    checked = run_bench("ledger", "add", "--from", FIXTURES_481 / "own-run" / "results", "--check")
+    assert checked.code == 0, checked.err
+    assert ledger_path(home()).read_bytes() == before, "--check wrote the ledger"
+    assert "would add 1 line" in checked.out + checked.err, (checked.out, checked.err)
+    _install(FIXTURES_481 / "own-run" / "spent.jsonl")
+    before = ledger_path(home()).read_bytes()
+    nothing = run_bench("ledger", "add", "--from", FIXTURES_481 / "own-run" / "results", "--check")
+    assert nothing.code != 0, nothing.out
+    assert ledger_path(home()).read_bytes() == before
+    assert _names_count(nothing.err, 3), nothing.err
