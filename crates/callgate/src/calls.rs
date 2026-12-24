@@ -4575,22 +4575,22 @@ pub(crate) const MAX_HINTED_SERVERS: usize = 5;
 
 /// The `next` of `unknown_tool` for a bare tool name that `servers` offer
 /// (the comments on #228): the names to call it by, as `form` writes a
-/// server's tool, and `how`, where to call it; `None` when no server
-/// offers it.
-pub(crate) fn bare_name_next(
+/// server's tool for how it is hinted (`K`, the surface's own), and `how`,
+/// where to call it; `None` when no server offers it.
+pub(crate) fn bare_name_next<K: Copy + PartialEq>(
     bare: &str,
-    servers: &[(String, Ways)],
-    form: impl Fn(&str, &str) -> String,
-    how: impl Fn(Ways) -> &'static str,
+    servers: &[(String, K)],
+    form: impl Fn(&str, &str, K) -> String,
+    how: impl Fn(K) -> &'static str,
 ) -> Option<String> {
-    // The servers by how their tool can be called, each group in the order
-    // its first server comes (B2 of the architect's review of #251).
-    let mut groups: Vec<(Ways, Vec<String>)> = Vec::new();
-    for (server, ways) in servers {
-        let name = format!("`{}`", form(server, bare));
-        match groups.iter_mut().find(|(group, _)| group == ways) {
+    // The servers by how their tool is hinted, each group in the order its
+    // first server comes (B2 of the architect's review of #251).
+    let mut groups: Vec<(K, Vec<String>)> = Vec::new();
+    for (server, hint) in servers {
+        let name = format!("`{}`", form(server, bare, *hint));
+        match groups.iter_mut().find(|(group, _)| group == hint) {
             Some((_, names)) => names.push(name),
-            None => groups.push((*ways, vec![name])),
+            None => groups.push((*hint, vec![name])),
         }
     }
     let said: Vec<String> = groups
@@ -4610,6 +4610,18 @@ pub(crate) fn bare_name_next(
 pub(crate) struct Ways {
     pub(crate) direct: bool,
     pub(crate) script: bool,
+}
+
+/// Where code mode's hint says to call a tool of `ways`, named
+/// `server.tool`: with `call_tool`, from a script, or either. `hybrid`'s
+/// direct tools say the same of a tool they cannot call by a direct name
+/// (A-1 of the delta read of #251).
+pub(crate) fn code_mode_how(ways: Ways) -> &'static str {
+    match (ways.direct, ways.script) {
+        (true, true) => " with `call_tool`, or from a script",
+        (true, false) => " with `call_tool`",
+        _ => " from a script",
+    }
 }
 
 /// A direct call to `tool` (`server.tool`), which is code only (EXP-004).

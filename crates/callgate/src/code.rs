@@ -35,7 +35,7 @@ use serde_json::{Value, json};
 
 use crate::approvals::{Replay, Resume};
 use crate::calls::{
-    Calls, Retried, Shaper, bare_name_next, dispatch_error, not_allowed, not_listed,
+    Calls, Retried, Shaper, bare_name_next, code_mode_how, dispatch_error, not_allowed, not_listed,
     quarantined_tool, quotable, unknown_tool,
 };
 use crate::listing::Lookup;
@@ -229,12 +229,8 @@ impl CodeMode {
             let next = bare_name_next(
                 name,
                 &offering,
-                |server, tool| format!("{server}.{tool}"),
-                |ways| match (ways.direct, ways.script) {
-                    (true, true) => " with `call_tool`, or from a script",
-                    (true, false) => " with `call_tool`",
-                    _ => " from a script",
-                },
+                |server, tool, _| format!("{server}.{tool}"),
+                code_mode_how,
             );
             let error = unknown_tool(
                 name,
