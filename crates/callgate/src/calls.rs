@@ -2120,8 +2120,9 @@ impl Calls {
     /// a listing limit left out (CON-004), and not one its calling mode
     /// (EXP-004) leaves no way to call here (a code-only tool where scripts
     /// are not offered). A name the model's text cannot be quoted for has
-    /// none. Each server's kept listing is read, and none is listed again
-    /// for a hint (B1 of the architect's review of #251).
+    /// none. Each server's kept listing is read, and nothing is sent to any
+    /// server for a hint: one with no listing kept is not hinted (B1 of the
+    /// architect's review of #251, A-3 of the delta read of it).
     pub(crate) async fn offering(&self, bare: &str) -> Vec<(String, Ways)> {
         if bare.is_empty() || !quotable(bare) {
             return Vec::new();
