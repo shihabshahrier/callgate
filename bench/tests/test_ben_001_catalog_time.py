@@ -1,0 +1,266 @@
+"""BEN-001 (#482): the cold start of a ``serve`` is ``catalog_ms``, apart from
+the tool time, and the report shows it beside per-meta-tool times.
+
+Round ``phase1-routing`` (#22) read ``callgate_ms`` at about 700 ms, nearly
+all of it the first tool call of each attempt: the first use of a new
+``serve``, not the gate. #482 asks:
+
+1. After ``serve`` answers ``initialize`` and before the model's first
+   request, the runner waits until the catalog is loaded and records that
+   time as ``efficiency.catalog_ms``, outside ``tool_ms`` and outside
+   ``latency_ms``. ``callgate_ms`` is then callgate's own time on the calls
+   the model made.
+2. ``bench report`` shows ``catalog_ms`` (median, p90) per cell beside
+   ``callgate_ms``, and the median time of each meta-tool (``search_tools``,
+   ``call_tool``, ``execute_code``) over the calls in the cell's
+   transcripts.
+3. Records from before are reported as they are, with a line saying their
+   ``callgate_ms`` includes the first load.
+
+The serve test uses the BEN-002 stand-ins: a docker stand-in that starts
+the fake filesystem server, here with its ``tools/list`` slowed by
+``SLOW_LIST_S``. The report test writes fixed records and transcripts, so
+its numbers are exact.
+
+Choices these tests make that #482 leaves open (a ``test-change:`` commit
+may move them):
+
+- ``bench report --json``: each cell's ``efficiency`` has ``catalog_ms``
+  as ``{"median", "p90"}`` (nearest rank, as the other times), and
+  ``meta_tool_ms``, one entry per meta-tool with its ``median`` over the
+  calls (null when the cell has none).
+- The text report: ``catalog_ms <median> (p90 <p90>)`` in the style of the
+  other times, ``<meta-tool> <median>`` for each meta-tool, and a line
+  holding ``callgate_ms`` and ``first load`` for records with no
+  ``catalog_ms``.
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import re
+import shutil
+import sys
+from pathlib import Path
+from typing import Any
+
+from fakes import (
+    ANTHROPIC,
+    CANARY_KEYS,
+    KEY_VARIABLES,
+    FakeProvider,
+    callgate_wrapper,
+    real_callgate,
+    results,
+    run_bench,
+)
+from test_ben_001_timing import _list_work
+from test_ben_002_run import _DOCKER, TESTS, suite_round
+
+REPO = Path(__file__).resolve().parents[2]
+# How long the stand-in filesystem server takes to answer `tools/list`. The
+# acceptance in #482 names 500 ms; 2 s leaves the one fast call a wide gap
+# below it on a loaded box.
+SLOW_LIST_S = 2.0
+SLOW_LIST_MS = int(SLOW_LIST_S * 1000)
+
+_SLOW_LIST_SERVER = """\
+# The fake filesystem server, its tools/list answered after @DELAY@ s.
+import json, runpy, sys, time
+
+import anyio
+from mcp.server.mcpserver import MCPServer
+
+_listed = MCPServer.list_tools
+
+
+async def _slow(self):
+    with open(@LOG@, "a", encoding="utf-8") as log:
+        log.write(json.dumps({"listed_at": time.time()}) + "\\n")
+    await anyio.sleep(@DELAY@)
+    return await _listed(self)
+
+
+MCPServer.list_tools = _slow
+sys.argv = [@FAKE@, *sys.argv[1:]]
+runpy.run_path(@FAKE@, run_name="__main__")
+"""
+
+
+def _slow_list_docker(directory: Path, delay_s: float) -> Path:
+    """A docker stand-in whose filesystem server answers ``tools/list``
+    after ``delay_s`` seconds; each listing is logged to ``lists.jsonl``."""
+    directory.mkdir(parents=True, exist_ok=True)
+    server = directory / "slow_list_server.py"
+    server.write_text(
+        _SLOW_LIST_SERVER.replace("@DELAY@", repr(delay_s))
+        .replace("@LOG@", repr(str(directory / "lists.jsonl")))
+        .replace("@FAKE@", repr(str(TESTS / "fake_fs_server.py")))
+    )
+    path = directory / "docker"
+    path.write_text(
+        _DOCKER.replace("@PYTHON@", sys.executable)
+        .replace("@LOG@", repr(str(directory / "docker-starts.jsonl")))
+        .replace("@MISSING@", "False")
+        .replace("@SERVER@", repr(str(server)))
+    )
+    path.chmod(0o755)
+    return path
+
+
+def _slow_list_run(
+    tmp_path: Path, delay_s: float, conditions: tuple[str, ...]
+) -> tuple[Path, dict[str, dict]]:
+    """An MCPMark task whose one call is ``list_directory``, through a
+    server slow to list: the results directory and each condition's record."""
+    wrapper, _ = callgate_wrapper(tmp_path / "bin", real_callgate())
+    docker = _slow_list_docker(tmp_path / "docker", delay_s)
+    with FakeProvider(_list_work) as fake:
+        round_path = suite_round(tmp_path / "round", fake, conditions=conditions)
+        out = tmp_path / "results"
+        env = {
+            "CALLGATE_BIN": str(wrapper),
+            "CALLGATE_BENCH_DOCKER": str(docker),
+            KEY_VARIABLES[ANTHROPIC]: CANARY_KEYS[ANTHROPIC],
+        }
+        done = run_bench("run", "--results", out, round_path, env=env)
+    assert done.code == 0, f"exit {done.code}\n{done.err}"
+    records = {r["condition"]: r for r in results(out)}
+    assert set(records) == set(conditions), list(records)
+    for record in records.values():
+        assert record["harness_error"] is None, record["harness_error"]
+    return out, records
+
+
+def _transcript(directory: Path, record: dict[str, Any]) -> list[dict[str, Any]]:
+    path = directory / record["transcript"]["path"]
+    return [json.loads(line) for line in path.read_text().splitlines() if line]
+
+
+# ---- item 1: the record ---------------------------------------------------------------------
+
+
+def test_ben_001_catalog_ms_is_outside_tool_time(tmp_path: Path) -> None:
+    out, records = _slow_list_run(tmp_path, SLOW_LIST_S, ("C2",))
+    assert (tmp_path / "docker" / "lists.jsonl").exists(), "the slow server was never listed"
+    efficiency = records["C2"]["efficiency"]
+    catalog = efficiency.get("catalog_ms")
+    assert isinstance(catalog, int) and not isinstance(catalog, bool), efficiency
+    # The runner waited for the slow listing before the model's first request.
+    assert catalog >= SLOW_LIST_MS, efficiency
+    # ... and none of it is tool time or callgate's own time: the model's
+    # first call does not pay the load. (latency_ms is not bounded here: an
+    # MCPMark attempt's clock also holds its pin, `callgate tools list` and
+    # `tools accept --all` with their own start of the slow server, and the
+    # graders; reported on #482.)
+    assert efficiency["tool_ms"] < SLOW_LIST_MS, efficiency
+    assert isinstance(efficiency["callgate_ms"], int), efficiency
+    assert 0 <= efficiency["callgate_ms"] <= efficiency["tool_ms"], efficiency
+    parts = efficiency["model_ms"] + efficiency["tool_ms"] + efficiency["harness_ms"]
+    assert parts == efficiency["latency_ms"], efficiency
+    calls = [e for e in _transcript(out, records["C2"]) if e["kind"] == "tool"]
+    assert calls and calls[0]["name"] == "call_tool", calls
+    assert calls[0]["ms"] < SLOW_LIST_MS, calls[0]
+
+
+def test_ben_001_plan_md_defines_catalog_ms() -> None:
+    # Item 1: "say which" ready signal the runner waits for.
+    text = (REPO / "docs" / "benchmark" / "plan.md").read_text()
+    found = re.search(r"^(#+) Efficiency\s*$", text, re.MULTILINE)
+    assert found, "plan.md has no Efficiency section"
+    assert "catalog_ms" in text[found.end() :], "plan.md does not define catalog_ms"
+
+
+# ---- items 2 and 3: the report ---------------------------------------------------------------
+
+# Each attempt's meta-tool calls: (name, ms). The medians over the calls
+# (nearest rank) are search_tools 650 (of 6, 650, 700), call_tool 10 (of 8,
+# 10, 12) and execute_code 20.
+C2_CALLS = {
+    "t1": [("search_tools", 700), ("call_tool", 10)],
+    "t2": [("search_tools", 650), ("call_tool", 8), ("call_tool", 12)],
+    "t3": [("search_tools", 6), ("execute_code", 20)],
+}
+C2_CATALOG = {"t1": 900, "t2": 1200, "t3": 700}
+C2_CALLGATE = {"t1": 12, "t2": 30, "t3": 20}
+
+
+def _fixed(directory: Path, source: Path, records: dict[str, dict], *, catalog: bool) -> Path:
+    """Three C1 and three C2 attempts with fixed times and transcripts;
+    without ``catalog``, as records from before #482 (no ``catalog_ms``)."""
+    directory.mkdir(parents=True)
+    shutil.copy(source / "manifest.json", directory / "manifest.json")
+    shutil.copytree(source / "raw", directory / "raw")
+    from callgate_bench.results import write_raw
+
+    fixed = []
+    for condition in ("C1", "C2"):
+        template = records[condition]
+        kept = [e for e in _transcript(source, template) if e["kind"] != "tool"]
+        for task in ("t1", "t2", "t3"):
+            record = copy.deepcopy(template)
+            record["task_id"] = task
+            if condition == "C1":
+                calls = [("filesystem__list_directory", 300)]
+            else:
+                calls = C2_CALLS[task]
+                record["efficiency"]["callgate_ms"] = C2_CALLGATE[task]
+            if catalog and condition == "C2":
+                record["efficiency"]["catalog_ms"] = C2_CATALOG[task]
+            elif not catalog:
+                record["efficiency"].pop("catalog_ms", None)
+                record["schema_version"] = 3
+            entries = [
+                *kept,
+                *({"kind": "tool", "name": n, "arguments": {}, "ms": ms} for n, ms in calls),
+            ]
+            record["transcript"] = write_raw(directory, f"fixed-{condition}-{task}", entries)
+            fixed.append(record)
+    (directory / "results.jsonl").write_text("".join(json.dumps(r) + "\n" for r in fixed))
+    return directory
+
+
+def _cell(report: dict[str, Any], condition: str) -> dict[str, Any]:
+    (cell,) = [c for c in report["cells"] if c["condition"] == condition]
+    return cell
+
+
+def _one_line(out: str, *needles: str) -> str:
+    found = [text for text in out.splitlines() if all(n in text for n in needles)]
+    assert len(found) == 1, f"{len(found)} lines hold {needles}:\n{out}"
+    return found[0]
+
+
+def test_ben_001_report_shows_cold_and_per_tool_times(tmp_path: Path) -> None:
+    out, records = _slow_list_run(tmp_path / "run", 0.1, ("C1", "C2"))
+
+    new = _fixed(tmp_path / "new", out, records, catalog=True)
+    shown = run_bench("report", "--json", new)
+    assert shown.code == 0, shown.err
+    c2 = _cell(shown.json(), "C2")["efficiency"]
+    assert c2["catalog_ms"] == {"median": 900, "p90": 1200}, c2
+    assert c2["callgate_ms"] == {"median": 20, "p90": 30}, c2
+    medians = {name: entry["median"] for name, entry in c2["meta_tool_ms"].items()}
+    assert medians == {"search_tools": 650, "call_tool": 10, "execute_code": 20}, c2
+    c1 = _cell(shown.json(), "C1")["efficiency"]
+    assert all(entry["median"] is None for entry in c1["meta_tool_ms"].values()), c1
+    assert set(c1["meta_tool_ms"]) == {"search_tools", "call_tool", "execute_code"}, c1
+
+    text = run_bench("report", new)
+    assert text.code == 0, text.err
+    _one_line(text.out, "catalog_ms 900 (p90 1200)")
+    for needle in ("search_tools 650", "call_tool 10", "execute_code 20"):
+        _one_line(text.out, needle)
+    assert "first load" not in text.out, text.out
+
+    # Item 3: the same attempts as records from before, reported as they are.
+    before = _fixed(tmp_path / "before", out, records, catalog=False)
+    old = run_bench("report", "--json", before)
+    assert old.code == 0, old.err
+    c2 = _cell(old.json(), "C2")["efficiency"]
+    assert c2["catalog_ms"] == {"median": None, "p90": None}, c2
+    assert c2["callgate_ms"] == {"median": 20, "p90": 30}, c2
+    old_text = run_bench("report", before)
+    assert old_text.code == 0, old_text.err
+    _one_line(old_text.out, "callgate_ms", "first load")
