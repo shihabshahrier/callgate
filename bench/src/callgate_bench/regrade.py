@@ -43,6 +43,7 @@ import httpx2
 
 from callgate_bench.config import RoundConfig
 from callgate_bench.keys import Key
+from callgate_bench.ledger import Ledger
 from callgate_bench.providers import CLIENTS, ProviderError
 from callgate_bench.report import ReportError, read_records
 from callgate_bench.runner import Budget, BudgetStop, _loopback_url, ask_judge, judge_record
@@ -205,7 +206,14 @@ def _replace(directory: Path, text: str, old: Path) -> None:
 
 
 async def regrade(
-    config: RoundConfig, results: Path, attempts: list[Judged], key: Key, limit_usd: float
+    config: RoundConfig,
+    results: Path,
+    attempts: list[Judged],
+    key: Key,
+    limit_usd: float,
+    *,
+    ledger: Ledger | None = None,
+    total: float | None = None,
 ) -> Outcome:
     """Regrades ``attempts`` in order, spending at most ``limit_usd``, what
     the round has left (ruling 1)."""
@@ -213,7 +221,9 @@ async def regrade(
     if judge is None:
         raise RegradeError(f"{config.path.name} has no [judge]: name the model to judge with")
     price = config.prices[judge]
-    budget = Budget(limit_usd)
+    # Within the judge key's total across rounds too, each cost in the
+    # ledger (#12), when the round has totals.
+    budget = Budget(limit_usd, key=judge.key, total=total, ledger=ledger, round=config.name)
     done = 0
     async with httpx2.AsyncClient(
         timeout=None, trust_env=not _loopback_url(judge.base_url)
