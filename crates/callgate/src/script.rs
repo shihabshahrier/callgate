@@ -8986,6 +8986,55 @@ mod tests {
         assert!(!shown.contains("/home/"), "{shown}");
     }
 
+    /// Condition 5 of the ruling on #495 (8072097425): a script the worker
+    /// finds deeper than `MAX_DEPTH` is answered as the plan refuses one,
+    /// in the plan's words with the measured depth and the bound between
+    /// them: `details` hold only `run_id`, there is no second or third text
+    /// block, and `run_finished` records no `failure`, as the plan's own
+    /// refusal does. errors.md shows the answer, after the section's other
+    /// examples.
+    #[test]
+    fn exe_003_a_script_the_worker_finds_too_deep_is_answered_as_the_plan_refuses_one() {
+        let limits = ScriptLimits::default();
+        let answer = failed(
+            "run_1",
+            &failure(FailureKind::TooDeep, "22001", None),
+            &limits,
+            show(String::new(), limits.output_bytes(), never),
+            &summary()[..1],
+        );
+        assert_eq!(answer.is_error, Some(true));
+        let expected = "script_error: The script was not run: it nests too deep: its syntax tree \
+                        is 22001 levels deep, more than 22000. Every script's tool calls are read \
+                        before it runs, and this one cannot be read. Split the work into smaller, \
+                        simpler scripts.";
+        assert_eq!(texts(&answer), vec![expected.to_owned()]);
+        assert_eq!(
+            crate::suspend::errors_md_example("script_error", 2),
+            expected,
+            "errors.md's example"
+        );
+        let mut ours = answer.structured_content.clone().expect("structured");
+        assert_eq!(ours["details"], json!({"run_id": "run_1"}));
+        // The plan's refusal differs in its first sentence only, which names
+        // both of the plan's bounds where this one names the depth found.
+        let plan = error_result(&crate::plan::script_error(
+            "run_1",
+            &callgate_catalog::plan::PlanError::TooDeep,
+        ));
+        let mut theirs = plan.structured_content.clone().expect("structured");
+        assert!(
+            texts(&plan)[0]
+                .starts_with("script_error: The script was not run: it nests too deep: "),
+            "{:?}",
+            texts(&plan)
+        );
+        ours.as_object_mut().expect("an object").remove("message");
+        theirs.as_object_mut().expect("an object").remove("message");
+        assert_eq!(ours, theirs);
+        assert_eq!(failure_kind(FailureKind::TooDeep), None);
+    }
+
     /// G1 of the architect's review of #292: a call's outcome is unknown
     /// unless it completed or is known not to have been sent.
     #[test]

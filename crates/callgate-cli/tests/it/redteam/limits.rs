@@ -363,14 +363,43 @@ impl Session {
             .rev()
             .take_while(char::is_ascii_digit)
             .collect();
-        Some(
-            digits
-                .chars()
-                .rev()
-                .collect::<String>()
-                .parse()
-                .expect("a depth"),
-        )
+        let depth: usize = digits
+            .chars()
+            .rev()
+            .collect::<String>()
+            .parse()
+            .expect("a depth");
+        // The plan's answer, in its words, with the depth and the bound
+        // (condition 5 of the ruling on #495, 8072097425): one text block,
+        // and `details` with only `run_id`.
+        let callgate_testkit::model::Answer::Result(result) = &ran.answer else {
+            panic!("{name} at {n} steps: not a tool result: {text}");
+        };
+        let blocks: Vec<String> = result
+            .content
+            .iter()
+            .filter_map(|block| block.as_text().map(|t| t.text.clone()))
+            .collect();
+        assert_eq!(
+            blocks,
+            vec![format!(
+                "script_error: The script was not run: it nests too deep: its syntax tree is \
+                 {depth} levels deep, more than {}. Every script's tool calls are read before \
+                 it runs, and this one cannot be read. Split the work into smaller, simpler \
+                 scripts.",
+                callgate_worker::MAX_DEPTH
+            )],
+            "{name} at {n} steps"
+        );
+        let details = ran.answer.value().expect("structured")["details"].clone();
+        assert_eq!(
+            details
+                .as_object()
+                .map(|d| d.keys().cloned().collect::<Vec<_>>()),
+            Some(vec!["run_id".to_owned()]),
+            "{name} at {n} steps: {details}"
+        );
+        Some(depth)
     }
 
     async fn stop(mut self) {
