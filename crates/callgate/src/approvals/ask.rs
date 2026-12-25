@@ -1481,6 +1481,13 @@ mod tests {
                 !live.contains("Expired"),
                 "{name}: a live call reads the closed request as expired: {live}"
             );
+            // Nor as unavailable, which refuses the call and counts a
+            // denial (item 3 of the read at `1564b28a`): `act_each` is asked
+            // here past the checks its callers make first.
+            assert!(
+                !live.contains("Unavailable"),
+                "{name}: a closed request refuses the call, a counted denial: {live}"
+            );
             journal.flush().await.expect("flushed");
             let records = journal
                 .entries("run_1")

@@ -3218,6 +3218,95 @@ async fn app_006_n10_a_live_script_whose_run_a_join_ended_answers_its_end() {
     assert_eq!(setup.called("refund"), 0);
 }
 
+/// Item 4 of the architect's read of #466 at `1564b28a`: N10's live call and
+/// live script, whose run a join ended while they held at `run_stopping`,
+/// with a journal that cannot be read when they go on. Whether the run
+/// ended is not known, so the answer is that callgate could not read it:
+/// not `approval_pending`, and no `suspended` state is journaled after the
+/// run's end.
+#[rstest::rstest]
+#[case::script(Stored::Script)]
+#[case::call(Stored::Call)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_live_run_that_cannot_read_its_end_is_not_answered_as_waiting(
+    #[case] kind: Stored,
+) {
+    let setup = Setup::new("code", "0s");
+    let clock = setup.path().join("clock");
+    set_clock(&clock, 0);
+    let clock_env = ("CALLGATE_TEST_CLOCK", clock.to_str().expect("a UTF-8 path"));
+    let holds = setup.path().join("holds");
+    std::fs::create_dir(&holds).expect("the holds directory");
+    let hook = format!("hold:run_stopping:{}", holds.display());
+    let (child, client) = setup
+        .serve_with(&[clock_env, ("CALLGATE_TEST_STORE", &hook)])
+        .await;
+    let (other, joiner) = setup.serve_with(&[clock_env]).await;
+    let execute = |client| {
+        call_within(
+            PAST_THE_SHORT_WAIT,
+            client,
+            Some("c1"),
+            "execute_code",
+            json!({"code": SCRIPT}),
+        )
+    };
+    let script = matches!(kind, Stored::Script);
+    // The script waits at its plan first, with no worker: no `run_stopping`.
+    let planned = if script {
+        let (run, plan) = waiting(&execute(&client).await);
+        setup.approve(&plan).await;
+        Some(run)
+    } else {
+        None
+    };
+    let (live, run, before) = {
+        let live = async {
+            match &planned {
+                Some(run) => resume_run(&client, Some("c1"), run).await,
+                None => refund(&client, Some("c1"), "o-1").await,
+            }
+        };
+        tokio::pin!(live);
+        until_held(&mut live, &holds, "run_stopping").await;
+        let pending = setup.wait_pending(1).await;
+        let run = pending[0]["run_id"].as_str().expect("a run id").to_owned();
+        setup.deny(pending[0]["id"].as_str().expect("an id")).await;
+        // Past the run's `live_until_ms`.
+        set_clock(&clock, 600);
+        let joined = if script {
+            execute(&joiner).await
+        } else {
+            refund(&joiner, Some("c1"), "o-1").await
+        };
+        assert_eq!(code_of(&joined), "approval_denied", "{kind:?}: {joined}");
+        let before = chain(setup.path(), &run).await;
+        EndFault::ReadFailsWritesWork
+            .begin(setup.path(), &run, "a live run")
+            .await;
+        std::fs::write(holds.join("run_stopping-release"), b"").expect("release");
+        (live.await, run, before)
+    };
+    stop(other, joiner).await;
+    stop(child, client).await;
+    let restored = update_entries(
+        setup.path(),
+        "UPDATE journal_entries SET kind = substr(kind, 9) WHERE run_id = ?1 \
+         AND kind LIKE 'unknown_%'",
+        &run,
+    )
+    .await;
+    assert_eq!(restored, 1, "{kind:?}: the entry was not put back");
+    assert_eq!(code_of(&live), "journal_error", "{kind:?}: {live}");
+    assert!(
+        text_of(&live).contains(STORE_UNAVAILABLE),
+        "{kind:?}: {live}"
+    );
+    let after = chain(setup.path(), &run).await;
+    assert_eq!(after, before, "{kind:?}: something was journaled: {live}");
+    assert_eq!(setup.called("refund"), 0, "{kind:?}");
+}
+
 /// N11 of the architect's review of #396 at `7f02e192`: a claimer whose
 /// read of its request fails in `journal_answer_once` journals nothing
 /// there, and the call it then decides journals no `approval` record

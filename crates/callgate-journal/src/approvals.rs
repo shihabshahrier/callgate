@@ -1111,6 +1111,37 @@ mod tests {
         closes_only_what_was_closed(&store, "sqlite").await;
     }
 
+    /// Item 3 of the architect's read of #466 at `1564b28a`: a closed
+    /// request permits nothing, so its plan is not claimed; each decided
+    /// state's is, once.
+    async fn claims_no_closed_request(store: &dyn ApprovalStore, name: &str) {
+        let mut open = approved("apr_open");
+        open.expires_at_ms = 1_000_000;
+        store.insert_approval(&open).await.expect("insert");
+        let claim = || async { store.claim_approval("apr_open", 0).await.expect("claim") };
+        assert!(!claim().await, "{name}: a pending request was claimed");
+        store
+            .close_approval("apr_open", 2_000)
+            .await
+            .expect("close")
+            .unwrap_or_else(|| panic!("{name}: a pending request is closed"));
+        assert!(!claim().await, "{name}: a closed request was claimed");
+        approve(store, "apr_done").await;
+        let done = |claim| async move { store.claim_approval("apr_done", claim).await };
+        assert_eq!(done(0).await, Ok(true), "{name}: a decided one");
+        assert_eq!(done(0).await, Ok(false), "{name}: a decided one, again");
+    }
+
+    #[tokio::test]
+    async fn app_001_a_closed_request_is_never_claimed() {
+        claims_no_closed_request(&MemoryStore::new(), "memory").await;
+        let dir = tempfile::tempdir().expect("a directory");
+        let store = SqliteStore::open(dir.path().join("journal.db"))
+            .await
+            .expect("a SQLite store");
+        claims_no_closed_request(&store, "sqlite").await;
+    }
+
     /// A closed request's row reads back `closed`; a state no version
     /// writes does not parse.
     #[test]
