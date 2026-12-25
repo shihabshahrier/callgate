@@ -56,13 +56,14 @@ async fn app_005_a_script_whose_asks_nobody_answers_ends_within_its_timeouts() {
     // ping never came.
     //
     // `wall_ms` holds the asks to pausing the run's wall time: 9 s of waits
-    // would pass 5 s by 4 s if they counted. What the script does outside
-    // its asks has the rest, about half a second on a quiet box: 1 s or
-    // more of room on both sides at the box's load (#497, the rule of
-    // #488). With 1 s asks and `wall_ms = 1500` it failed at load 37 to 44.
+    // would pass 8 s by 1 s if they counted. The waits are timers, so that
+    // side does not move with the box's load; the room goes to the side
+    // that does. What the script does outside its asks has 8 s, of which it
+    // uses about half a second on a quiet box (#497, the rule of #488).
+    // With 1 s asks and `wall_ms = 1500` it failed at load 37 to 44.
     let setup = Setup::new(
         "channels = [\"mcp\"]\ntimeout = \"3s\"",
-        "[execute.limits]\nwall_ms = 5000\n",
+        "[execute.limits]\nwall_ms = 8000\n",
     );
     let (child, client) = setup
         .serve_with(answering_client(), Revision::V2026_07_28)
@@ -82,7 +83,7 @@ async fn app_005_a_script_whose_asks_nobody_answers_ends_within_its_timeouts() {
     assert_eq!(
         setup.received("ping"),
         1,
-        "the script never got past its asks (timeout 3 s each, wall_ms 5000)"
+        "the script never got past its asks (timeout 3 s each, wall_ms 8000)"
     );
     assert_eq!(setup.received("refund"), 0);
 
