@@ -3815,6 +3815,90 @@ mod tests {
         }
     }
 
+    /// B of the architect's delta read of #509 at `67cdeb25` (8077092496):
+    /// a site's `positional` and `mapping` reach the record as the stored
+    /// row holds them, so an entry may be any JSON value, not the
+    /// `{"value", "dynamic"}` object the engine writes. An object entry has
+    /// its `value` redacted; any other entry is redacted whole. A record
+    /// whose site has `"positional": ["<secret>", 5]` and a mapping that is
+    /// a bare `"<secret>"` is written, the secret redacted in both, with
+    /// `redacted: true`, and the writer goes on.
+    #[tokio::test]
+    async fn app_001_a_records_position_that_is_no_object_is_redacted_whole() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = SqliteStore::open(dir.path().join("journal.db"))
+            .await
+            .expect("store");
+        let journal = Journal::new(
+            Arc::new(store),
+            JournalConfig::default()
+                .secret_values(Arc::new(Canary))
+                .mac_key([5; 32]),
+        );
+        let run = "run_NOOBJ1";
+        journal
+            .run_started(RunRecord::without_script(run).mode("code"))
+            .await;
+        let site = SiteRecord {
+            line: 1,
+            column: 1,
+            context: "once".to_owned(),
+            depends: false,
+            bound: false,
+            dynamic: Vec::new(),
+            literal: true,
+            positional: vec![json!("ghp-secret"), json!(5)],
+            mapping: vec![json!("ghp-secret")],
+        };
+        journal
+            .approval(ApprovalRecord {
+                run_id: run.to_owned(),
+                approval_id: "apr_1".to_owned(),
+                kind: "plan".to_owned(),
+                text: "Plan approval needed".to_owned(),
+                items: vec![ApprovalRecordItem {
+                    item: 1,
+                    tool: "auth.login".to_owned(),
+                    arguments: json!({}),
+                    args: None,
+                    verdict: "ask".to_owned(),
+                    rules: Vec::new(),
+                    why: Vec::new(),
+                    sequence: None,
+                    site: Some(site),
+                }],
+                expires_at_ms: 60_000,
+                channel: Some("terminal".to_owned()),
+                approver: Some("local".to_owned()),
+                response: "deny".to_owned(),
+                latency_ms: 0,
+                plan: None,
+                delivery_failures: std::collections::BTreeMap::new(),
+            })
+            .await;
+        journal
+            .run_started(RunRecord::without_script("run_NOOBJ2").mode("direct"))
+            .await;
+        journal.flush().await.expect("flush");
+        let entries = journal.entries(run).await.expect("entries");
+        let approval = entries
+            .iter()
+            .find(|entry| entry.kind == EntryKind::Approval)
+            .unwrap_or_else(|| panic!("no `approval` record: {entries:?}"));
+        let item = &approval.data["items"][0];
+        assert_eq!(item["positional"], json!(["[REDACTED:gh]", 5]), "{item}");
+        assert_eq!(item["mapping"], json!(["[REDACTED:gh]"]), "{item}");
+        assert_eq!(item["redacted"], json!(true), "{item}");
+        assert!(
+            !approval.data.to_string().contains("ghp-secret"),
+            "{}",
+            approval.data
+        );
+        // The writer went on: a later run's record is stored.
+        let later = journal.entries("run_NOOBJ2").await.expect("entries");
+        assert_eq!(later.len(), 1, "{later:?}");
+    }
+
     /// Condition 1 of the architect's answer (a) on item 2 of #396: a
     /// `server_unavailable` result keeps its `cause` when it is one callgate
     /// names, and only then. A server's text, a cause beside another code,
