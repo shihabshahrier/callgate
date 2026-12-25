@@ -1377,14 +1377,16 @@ impl Shared {
     }
 
     /// Run `run_id`'s records are no longer written under `held`.
-    fn leave(&self, run_id: &str, held: &Held) {
+    /// `false` when they were not, or `held` was lost.
+    fn leave(&self, run_id: &str, held: &Held) -> bool {
         let mut claims = lock(&self.claims);
-        if claims
+        let under = claims
             .get(run_id)
-            .is_some_and(|claim| claim.held == *held && !claim.lost)
-        {
+            .is_some_and(|claim| claim.held == *held && !claim.lost);
+        if under {
             claims.remove(run_id);
         }
+        under
     }
 
     /// Counts a `what` (a call, a rejected call, a decision, a result)
@@ -1836,9 +1838,23 @@ impl Journal {
     }
 
     /// Run `run_id`'s records are no longer written under `held`, which its
-    /// claimer gave up. Records queued already still are.
-    pub fn leave_claim(&self, run_id: &str, held: &Held) {
-        self.shared.leave(run_id, held);
+    /// claimer gave up. Records queued already still are. `false`, and
+    /// nothing changed, when they were not written under `held`: a newer
+    /// claim of this process has the run, or `held` was lost.
+    pub fn leave_claim(&self, run_id: &str, held: &Held) -> bool {
+        self.shared.leave(run_id, held)
+    }
+
+    /// `held`, left by [`leave_claim`](Self::leave_claim), was not given up
+    /// after all: the run's records are written under it again, unless this
+    /// process claimed the run anew meanwhile.
+    pub fn keep_claim(&self, run_id: &str, held: &Held) {
+        lock(&self.shared.claims)
+            .entry(run_id.to_owned())
+            .or_insert_with(|| RunClaim {
+                held: held.clone(),
+                lost: false,
+            });
     }
 
     /// This process's claimer of run `run_id` let go of it: its records

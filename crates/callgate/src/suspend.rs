@@ -435,13 +435,15 @@ struct Leaving<'a> {
     journal: &'a Journal,
     run_id: &'a str,
     held: &'a Held,
+    /// Nothing to undo: the claim is given up, or was not the one the
+    /// run's records were written under (a newer claim's of this process).
     left: bool,
 }
 
 impl Drop for Leaving<'_> {
     fn drop(&mut self) {
         if !self.left {
-            self.journal.under_claim(self.run_id, self.held);
+            self.journal.keep_claim(self.run_id, self.held);
         }
     }
 }
@@ -901,12 +903,11 @@ impl Suspensions {
     /// its run again, gives it back or ends its lease loses no record
     /// itself (condition 1 of the architect's 8075889508 on #435).
     fn leaving<'a>(&'a self, run_id: &'a str, held: &'a Held) -> Leaving<'a> {
-        self.journal.leave_claim(run_id, held);
         Leaving {
             journal: &self.journal,
             run_id,
             held,
-            left: false,
+            left: !self.journal.leave_claim(run_id, held),
         }
     }
 
@@ -1098,7 +1099,7 @@ impl Suspensions {
         let _ = self.journal.flush_run(run_id).await;
         match self.store.give_back(run_id, held).await {
             Ok(given) => {
-                leaving.left = given;
+                leaving.left |= given;
                 given
             }
             Err(error) => {
@@ -1121,7 +1122,7 @@ impl Suspensions {
         let _ = self.journal.flush_run(run_id).await;
         match self.store.end_lease(run_id, held).await {
             Ok(ended) => {
-                leaving.left = ended;
+                leaving.left |= ended;
                 ended
             }
             Err(error) => {

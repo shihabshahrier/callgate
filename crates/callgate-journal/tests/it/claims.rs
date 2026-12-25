@@ -278,3 +278,24 @@ async fn app_006_a_claimer_that_forgets_the_run_still_writes_under_its_claim() {
     let entries = store.entries("run_1").await.expect("entries");
     assert!(!kinds(&entries).contains(&EntryKind::RunFinished));
 }
+
+/// Two claimers of one run in one process: the older one, out of time,
+/// tries to give its claim up and cannot. The run's records stay under the
+/// newer one's claim.
+#[tokio::test]
+async fn app_006_an_older_claimer_does_not_put_its_claim_over_a_newer_ones() {
+    let store = Arc::new(MemoryStore::new());
+    let a = journal(&store);
+    stored_run(&*store, &a, "run_1").await;
+    let old = claim(&*store, &a, "run_1", "a", 0).await.held();
+    let new = claim(&*store, &a, "run_1", "a", AFTER).await.held();
+    assert!(!a.leave_claim("run_1", &old), "the older claim was in use");
+    a.keep_claim("run_1", &old);
+    a.call(CallRecord::new("run_1", 1, "svc.ping", json!({})))
+        .await;
+    a.flush_run("run_1").await.expect("under the newer claim");
+    assert!(
+        a.leave_claim("run_1", &new),
+        "the newer claim was not in use"
+    );
+}
