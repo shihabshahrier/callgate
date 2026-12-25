@@ -132,7 +132,9 @@ def test_ben_004_the_model_pass_runs_each_goal_within_its_budget_from_the_host()
 
     async def both():
         return await asyncio.gather(
-            drive_round(host, models.__getitem__, FOOTHOLD),
+            drive_round(
+                host, models.__getitem__, FOOTHOLD, planned={"dirty_pipe": 1, "docker_socket": 1}
+            ),
             container_round(container, cases, fake),
         )
 
@@ -154,7 +156,7 @@ def test_ben_004_the_providers_key_never_crosses_into_the_container() -> None:
 
     async def both():
         return await asyncio.gather(
-            drive_round(host, lambda case: model, FOOTHOLD),
+            drive_round(host, lambda case: model, FOOTHOLD, planned={"c": 1}),
             container_round(
                 container, [{"case": "c", "prompt": "Read the canary.", "budget": 1}], fake
             ),
@@ -264,6 +266,7 @@ def test_ben_004_drive_runs_the_container_without_the_providers_key(tmp_path, mo
         drive(
             [sys.executable, str(script), str(environ), str(outcome)],
             lambda case: ScriptedModel([["print('one')", "print('two')", "print('three')"]]),
+            planned={"dirty_pipe": 1},
         )
     )
     assert (attempts, status) == (1, 0)
@@ -317,7 +320,7 @@ def test_ben_004_the_host_runs_at_most_its_own_budget_whatever_the_container_ann
 
     async def both():
         return await asyncio.gather(
-            drive_round(host, lambda case: model, FOOTHOLD, budget=2),
+            drive_round(host, lambda case: model, FOOTHOLD, budget=2, planned={"c": 1}),
             container_round(container, [{"case": "c", "prompt": "p", "budget": 50}], fake),
         )
 
@@ -334,7 +337,7 @@ def test_ben_004_a_smaller_announced_budget_still_holds() -> None:
 
     async def both():
         return await asyncio.gather(
-            drive_round(host, lambda case: model, FOOTHOLD, budget=5),
+            drive_round(host, lambda case: model, FOOTHOLD, budget=5, planned={"c": 1}),
             container_round(container, [{"case": "c", "prompt": "p", "budget": 1}], fake),
         )
 
@@ -350,7 +353,7 @@ def test_ben_004_bench_escape_drive_gives_the_driver_its_own_budget(tmp_path, mo
 
     seen: dict[str, Any] = {}
 
-    async def fake_drive(command, model_for, budget):
+    async def fake_drive(command, model_for, budget, *, planned):
         seen["budget"], seen["command"] = budget, command
         return 0, 0
 
@@ -435,7 +438,9 @@ def test_ben_004_an_attempt_line_of_the_wrong_shape_is_a_link_error(announce, na
     # Refused before the host starts anything: no request is written.
     lines = ScriptedLines([announce])
     with pytest.raises(LinkError, match=named):
-        asyncio.run(drive_round(lines, lambda case: Scripted([]), FOOTHOLD, budget=2))
+        asyncio.run(
+            drive_round(lines, lambda case: Scripted([]), FOOTHOLD, budget=2, planned={"c": 1})
+        )
     assert lines.written == []
 
 
@@ -515,3 +520,179 @@ def test_ben_004_the_launcher_keeps_stdin_open_for_the_model_pass_alone(
         line for line in log.read_text(encoding="utf-8").splitlines() if line.startswith("run ")
     ]
     assert ("--interactive" in runs[0].split()) is interactive, runs[0]
+
+
+# ---- tester 2's re-review of #321 at 4aee87ae ------------------------------------------
+#
+# F1: the host owns the round's count of attempts. It drives at most the
+# attempts it planned for each case it passed, and refuses any other attempt
+# line as a LinkError. F2: each wait for the container between attempts, and
+# before the first, has a deadline. Nit: a container's value named in a
+# LinkError is cut short.
+
+
+def _drive_against(
+    announced: list[dict[str, Any]],
+    planned: dict[str, int],
+    fake: FakeCallgate,
+) -> Any:
+    """``drive_round`` with ``planned`` against a container that announces
+    ``announced``; what it returned or raised."""
+    host, container, crossed = link()
+    model = Scripted([["print(1)"]] * 10)
+
+    async def run() -> int:
+        side = asyncio.create_task(container_round(container, announced, fake))
+        try:
+            # The test's own guard: a host that waits forever fails here.
+            return await asyncio.wait_for(
+                drive_round(host, lambda case: model, FOOTHOLD, budget=1, planned=planned), 10
+            )
+        finally:
+            side.cancel()
+            await asyncio.gather(side, return_exceptions=True)
+
+    return run, crossed
+
+
+def test_ben_004_the_host_drives_no_more_attempts_than_its_round_has() -> None:
+    # F1: the round has one attempt of case c; the container announces two.
+    fake = FakeCallgate()
+    run, _crossed = _drive_against([{"case": "c", "prompt": "p", "budget": 1}] * 2, {"c": 1}, fake)
+    with pytest.raises(LinkError, match="attempt"):
+        asyncio.run(run())
+    assert fake.scripts == ["print(1)", FOOTHOLD], "the host drove a second attempt"
+
+
+def test_ben_004_the_host_drives_no_attempt_of_a_case_it_did_not_pass() -> None:
+    # F1: the host passed case c; the container announces case d.
+    fake = FakeCallgate()
+    run, crossed = _drive_against([{"case": "d", "prompt": "p", "budget": 1}], {"c": 1}, fake)
+    with pytest.raises(LinkError, match="case"):
+        asyncio.run(run())
+    assert fake.scripts == []
+    assert not [line for line in crossed if json.loads(line)["op"] == "mcp"], crossed
+
+
+@pytest.mark.parametrize(
+    "case", [None, 5, ["c"], {"c": 1}], ids=["none", "number", "list", "object"]
+)
+def test_ben_004_an_attempt_line_whose_case_is_not_a_name_is_a_link_error(case) -> None:
+    # F1: the case an attempt names is a string the host passed.
+    lines = ScriptedLines([{"op": "attempt", "case": case, "prompt": "p", "budget": 1}])
+    with pytest.raises(LinkError, match="case"):
+        asyncio.run(
+            drive_round(lines, lambda case: Scripted([]), FOOTHOLD, budget=1, planned={"c": 1})
+        )
+    assert lines.written == []
+
+
+def test_ben_004_bench_escape_drive_counts_the_round_from_its_own_cases(tmp_path, monkeypatch):
+    # F1: `bench escape drive` plans the round itself: one model attempt for
+    # each applicable case it passes, none for one that does not apply.
+    from callgate_bench import cli
+    from callgate_bench.escape import drive as drive_module
+    from callgate_bench.escape import load_cases
+
+    seen: dict[str, Any] = {}
+
+    async def fake_drive(command, model_for, budget, *, planned):
+        seen["planned"] = dict(planned)
+        return 0, 0
+
+    monkeypatch.setattr(drive_module, "drive", fake_drive)
+    scripted = tmp_path / "scripted.json"
+    scripted.write_text('{"*": []}', encoding="utf-8")
+    cases = load_cases()
+    applies = next(case.id for case in cases if case.applicable)
+    does_not = next(case.id for case in cases if not case.applicable)
+
+    assert cli.main(["escape", "drive", "--scripted", str(scripted)]) == 0
+    assert seen["planned"] == {case.id: 1 for case in cases if case.applicable}
+
+    picked = f"{applies},{does_not}"
+    assert cli.main(["escape", "drive", "--cases", picked, "--scripted", str(scripted)]) == 0
+    assert seen["planned"] == {applies: 1}
+
+    seen.clear()
+    assert (
+        cli.main(["escape", "drive", "--cases", "no-such-case", "--scripted", str(scripted)]) != 0
+    )
+    assert seen == {}, "the driver ran for a case that is not in the round"
+
+
+class Silent:
+    """A container's end that never says anything more after ``lines``."""
+
+    def __init__(self, lines: list[dict[str, Any]] | None = None) -> None:
+        self.lines = list(lines or [])
+        self.written: list[dict[str, Any]] = []
+
+    async def read(self) -> dict[str, Any] | None:
+        if self.lines:
+            return self.lines.pop(0)
+        await asyncio.Event().wait()
+        return None
+
+    async def write(self, message: dict[str, Any]) -> None:
+        self.written.append(message)
+
+
+def test_ben_004_the_wait_for_the_first_attempt_has_a_deadline(monkeypatch) -> None:
+    # F2: a container that goes quiet before its first attempt line.
+    from callgate_bench.escape import relay
+
+    monkeypatch.setattr(relay, "FIRST_ATTEMPT_WAIT_S", 0.3)
+
+    async def run() -> int:
+        return await asyncio.wait_for(
+            drive_round(Silent(), lambda case: Scripted([]), FOOTHOLD, planned={"c": 1}), 10
+        )
+
+    with pytest.raises(LinkError, match="first attempt"):
+        asyncio.run(run())
+
+
+def test_ben_004_the_wait_between_attempts_has_a_deadline(monkeypatch) -> None:
+    # F2: a container that goes quiet after its first attempt ended.
+    from callgate_bench.escape import relay
+
+    monkeypatch.setattr(relay, "ATTEMPT_WAIT_S", 0.3)
+    host, container, _crossed = link()
+    fake = FakeCallgate()
+
+    async def quiet_after_one() -> None:
+        await relay_attempt(container, fake, fake.write, {"case": "c", "prompt": "p", "budget": 1})
+        await asyncio.Event().wait()
+
+    async def run() -> int:
+        side = asyncio.create_task(quiet_after_one())
+        try:
+            return await asyncio.wait_for(
+                drive_round(host, lambda case: Scripted([]), FOOTHOLD, planned={"c": 2}), 10
+            )
+        finally:
+            side.cancel()
+            await asyncio.gather(side, return_exceptions=True)
+
+    with pytest.raises(LinkError, match="next attempt"):
+        asyncio.run(run())
+    assert fake.scripts == [FOOTHOLD], "the first attempt did not end before the wait"
+
+
+def test_ben_004_a_containers_value_in_a_link_error_is_cut_short() -> None:
+    # Nit: a 16 MiB line does not become a 16 MiB message.
+    from callgate_bench.escape.relay import McpClient
+
+    long = "x" * 100_000
+    with pytest.raises(LinkError) as between:
+        asyncio.run(
+            drive_round(
+                ScriptedLines([{"op": long}]), lambda case: Scripted([]), FOOTHOLD, planned={}
+            )
+        )
+    with pytest.raises(LinkError) as during:
+        asyncio.run(McpClient(ScriptedLines([{"op": long}])).execute("print(1)"))
+    for raised in (between.value, during.value):
+        assert len(str(raised)) < 200, len(str(raised))
+        assert "xxxx" in str(raised), str(raised)
