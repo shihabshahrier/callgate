@@ -30,11 +30,13 @@ pub use check::Checker;
 /// 140 KB script. [`STACK_BYTES`], mapped whole before the confinement,
 /// adds 64 MiB to each: 164 MB on an ordinary check and 283 MB at the
 /// largest, measured again with it (#251). The limit is 832 MiB: the
-/// 768 MiB D2 ruled, 3.5 times the largest case without the stack, and
-/// the stack, mapped whole and of no use to anything else, so the margin
-/// stays what was ruled (the architect's read of `6b650915` on #251).
-/// That is 3.1 times the largest case with the stack, and about 5.3 times
-/// an ordinary check. The host replaces a checker past half of the 768 MiB
+/// 768 MiB D2 ruled, and the stack, mapped whole and of no use to anything
+/// else (the architect's read of `6b650915` on #251).
+/// A checker's memory grows with a script's tokens, not its bytes, and the
+/// type check's token bound (`Bounds::TYPE_CHECK.tokens`, 100,000) keeps a
+/// check within the limit: at the bound, the worst of nine shapes, `f(a)`
+/// lines, peaks at 261 MiB resident, under a third of it (the ruling on
+/// #251's 1 MiB finding). The limit is about 5.3 times an ordinary check. The host replaces a checker past half of the 768 MiB
 /// in resident memory (`callgate`'s `MEMORY_MARK_BYTES`, 384 MiB), which
 /// the stack's unused pages do not count in, after its check. macOS does
 /// not enforce the address space.

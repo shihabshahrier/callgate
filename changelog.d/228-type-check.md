@@ -28,7 +28,9 @@
   `start_failed`, `budget` or `crash`).
 - The type checker measures a script's tree after the parse, without recursion, before its
   syntax errors are read and before its type engine sees it: a tree deeper than 2,000 levels is
-  not checked, and every tree is taken apart without recursion, so a script whose syntax errors
+  not checked, nor is a script of more than 100,000 tokens (comments, blank lines and line breaks
+  inside brackets are not counted), whose check would outgrow the checker's memory; such a script
+  runs unchecked (`bounds`), and counts no failure toward the backoff, and every tree is taken apart without recursion, so a script whose syntax errors
   make a deep tree (`x = yield 1, yield 1, …`) cannot abort the checker (#486). It checks on a
   64 MiB stack of its own, whatever stack limit its process inherits. Each server's stub section
   passes the same bounds before it is read, so a schema with a huge union is left out and the
