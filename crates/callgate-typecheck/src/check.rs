@@ -29,6 +29,7 @@ use callgate_proto::prescan::{Bounds, prescan};
 use callgate_proto::python::{
     HOST_MODULE, READ_OUTPUT_LIMIT, StubSection, line_starts, stub_sections,
 };
+use callgate_proto::tree;
 use callgate_proto::typecheck::{
     CheckRequest, CheckerMessage, Finding, FindingKind, LONG_NAME, MAX_CANDIDATES, MAX_EXPECTED,
     MAX_FINDINGS, MAX_FINDINGS_COUNTED, MAX_NAME_BYTES, Unchecked,
@@ -36,7 +37,7 @@ use callgate_proto::typecheck::{
 use monty_type_checking::{SourceFile, TypeCheckContext, TypeChecker};
 use monty_types::{ModuleStub, TypeCheckingConfig, TypeCheckingFormat};
 use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
-use ruff_python_ast::{Expr, FStringPartRef, Stmt, UnaryOp};
+use ruff_python_ast::{Expr, FStringPartRef, ModModule, Stmt, UnaryOp};
 use ruff_text_size::{Ranged, TextRange, TextSize};
 use serde_json::Value;
 
@@ -67,18 +68,43 @@ impl std::fmt::Debug for Checker {
 }
 
 impl Checker {
-    /// The answer to `request`.
+    /// The answer to `request`. The scan's bounds are a cheap first
+    /// refusal, not a guarantee: the parser builds a whole tree for a
+    /// script with syntax errors too, as deep as its error recovery makes
+    /// it (#486). So the tree is measured after the parse, without
+    /// recursion, before its errors are read and before ty (which parses
+    /// the script again), the sites' walk or a drop touches it, and a tree
+    /// deeper than the type check's depth bound is not checked. Every tree
+    /// is taken apart without recursion (rules 1 and 2 of 8045485017).
     pub fn check(&mut self, request: &CheckRequest) -> CheckerMessage {
         if prescan(&request.script, &Bounds::TYPE_CHECK).is_err() {
             return CheckerMessage::Unchecked {
                 cause: Unchecked::Bounds,
             };
         }
-        // A script that does not parse is the worker's to report, with its
-        // line, as a `script_error`: no call site of it can be checked.
-        let Ok(parsed) = ruff_python_parser::parse_module(&request.script) else {
-            return clean();
+        let parsed = ruff_python_parser::parse_unchecked_source(
+            &request.script,
+            ruff_python_ast::PySourceType::Python,
+        );
+        let answer = if tree::measure(parsed.syntax()).depth > Bounds::TYPE_CHECK.depth {
+            CheckerMessage::Unchecked {
+                cause: Unchecked::Bounds,
+            }
+        } else if !parsed.has_valid_syntax() {
+            // A script that does not parse is the worker's to report, with
+            // its line, as a `script_error`: no call site of it can be
+            // checked.
+            clean()
+        } else {
+            self.check_tree(request, parsed.syntax())
         };
+        tree::teardown(parsed.into_syntax());
+        answer
+    }
+
+    /// The answer to `request`, whose script parsed to `module`, within the
+    /// type check's bounds.
+    fn check_tree(&mut self, request: &CheckRequest, module: &ModModule) -> CheckerMessage {
         let stubs = Stubs::new(&request.stubs);
         if self.stubs.as_deref() != Some(request.stubs.as_str()) {
             // New stubs, a new database: no module of earlier stubs stays.
@@ -113,7 +139,7 @@ impl Checker {
                 cause: Unchecked::Error,
             };
         };
-        let sites = Sites::of(parsed.syntax(), &stubs);
+        let sites = Sites::of(module, &stubs);
         let callable = Callable::new(&request.callable);
         let lines = Lines::new(&request.script);
         let mut found = Found::default();
