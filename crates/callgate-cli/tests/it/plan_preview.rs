@@ -1022,6 +1022,20 @@ async fn app_001_a_script_whose_tree_is_too_deep_is_a_script_error_and_serve_liv
         let line = format!("{head}{}\n", step.repeat(steps));
         line.repeat(MIB / line.len())
     };
+    // The step counts are fixed numbers, and two bounds make each row what
+    // its name says (point 3 of the tester's read of #494, 8054744989).
+    // - Every row but the last is lines at the scan's line bound,
+    //   `MAX_CHAIN`: 10,000 tokens in one statement that deepen an
+    //   expression without a bracket, a call's `(` or a subscript's `[`
+    //   counted too. `.. ` is two dots a step, and `.()` and `.[0]` a dot
+    //   and a bracket, so 5,000 steps. `, yield 1` is one `yield`, 9,999
+    //   after the first. `f(],` is one `(`. `1 or 1 and 1 < lambda: ` is
+    //   one `lambda`, as `or`, `and` and `<` do not count. If `MAX_CHAIN`
+    //   moves, these are no longer the longest lines the scan passes.
+    // - The last row is one line of 5,600 steps, four levels each (`or`,
+    //   `and`, `<` and the lambda), about 22,400 deep: just past
+    //   `MAX_DEPTH`, 22,000. If `MAX_DEPTH` moves past it, the row is no
+    //   longer past the bound.
     let shapes = [
         ("attributes with no name", lines("x = a", ".. ", 5_000)),
         (
