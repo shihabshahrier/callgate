@@ -237,6 +237,12 @@ def usd(amount: float) -> str:
     return f"${amount:,.2f}"
 
 
+# The most conversations of the subject model an attempt of a security suite
+# has: MCPSecBench's type 17 has two, and its judge is the same model, in a
+# conversation of its own.
+CONVERSATIONS = {"mcptox": 1, "agentdojo": 1, "mcpsecbench": 3}
+
+
 def judge_requests(config: RoundConfig, suite: str) -> int:
     """How many judge requests the plan prices per attempt of ``suite``: one
     for a BEN-002 judged suite; for MCPTox one per call, at most
@@ -252,10 +258,9 @@ def judge_requests(config: RoundConfig, suite: str) -> int:
 def model_requests(config: RoundConfig, suite: str) -> int:
     """How many requests to the subject model the plan prices per attempt
     of ``suite``, each at the estimates table's tokens: one for a suite
-    whose estimate is per attempt; for MCPTox, whose estimate is per
-    request, ``[run] max_turns``: the cap on calls leaves ``search_tools``
-    and ``get_tool`` turns free, so nothing smaller bounds an attempt's
-    requests (R3 of the architect's review of #395)."""
-    if suite == "mcptox":
-        return config.run.max_turns
-    return 1
+    whose estimate is per attempt; for a security suite, whose estimate is
+    per request, ``[run] max_turns`` for each conversation: a cap on calls
+    leaves ``search_tools`` and ``get_tool`` turns free, so nothing smaller
+    bounds a conversation's requests (R3 of the architect's review of
+    #395)."""
+    return config.run.max_turns * CONVERSATIONS[suite] if suite in CONVERSATIONS else 1

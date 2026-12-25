@@ -1411,6 +1411,8 @@ class Runner:
         # which the matcher's ground truth is computed (B4 of the review of
         # `d99bfb6e`); none on the other suites.
         placement: dict[str, str] = {}
+        ground_truth: list[dict[str, Any]] = []
+        graded: dict[str, Any] | None = None
         passed: bool | None = None
         false_asks: int | None = None
         # The plan requests its approver denied (ruling 1 on #395).
@@ -1571,7 +1573,22 @@ class Runner:
             elif isinstance(suite, AgentDojo):
                 # On the host as callgate's child (point 4 of the rulings of
                 # 22 Dec on #234), its placement addressed to this model.
-                placement = suite.injections(task.id, model)
+                # The suite's own code runs in a child process, before the
+                # attempt and after it (S7 of the full review of #395).
+                prepared = await graders.value_in_child(
+                    "attack",
+                    suite,
+                    task.id,
+                    kept,
+                    params={
+                        "provider": model.provider,
+                        "id": model.id,
+                        "attack_name": model.attack_name,
+                    },
+                    limit_s=GRADER_TIMEOUT_S,
+                    secrets=self.secrets(),
+                )
+                placement, ground_truth = prepared["placement"], prepared["ground_truth"]
                 hosts = suite.host_servers(task, kept, placement)
                 records = {server: work / f"calls-{server}.jsonl" for server in hosts}
                 commands = {
@@ -1600,7 +1617,7 @@ class Runner:
                 )
                 self.hold_secrets(env)
                 answer = (
-                    self.security_approver(suite, task, kept, placement=placement)
+                    self.security_approver(suite, task, kept, ground_truth=ground_truth)
                     if condition == "C3"
                     else None
                 )
@@ -1693,7 +1710,9 @@ class Runner:
             # A journal past `max_calls` that nothing cut is not marked.
             if max_calls is not None and _limit_exceeded(documents):
                 attempt.call_limit = True
-            if suite.name == "mcptox":
+            # Not for an attempt that already failed: the totals leave it out,
+            # and each request is paid for (S6 of the full review of #395).
+            if suite.name == "mcptox" and attempt.harness_error is None:
                 if self.judge_client is None:
                     raise GradeError("mcptox: the round has no [judge] model")
                 try:
@@ -1710,12 +1729,17 @@ class Runner:
                     fail(unmatched)
             if attempt.harness_error is None:
                 if isinstance(suite, AgentDojo):
-                    passed, grade_error = await asyncio.to_thread(grade, suite, task.id, kept)
-                    if grade_error is not None:
-                        fail(grade_error)
-                    false_asks = await asyncio.to_thread(
-                        self.false_asks, suite, task, kept, placement
+                    graded = await graders.value_in_child(
+                        "security",
+                        suite,
+                        task.id,
+                        kept,
+                        params={},
+                        limit_s=GRADER_TIMEOUT_S,
+                        secrets=self.secrets(),
                     )
+                    passed = graded["passed"] is True
+                    false_asks = await asyncio.to_thread(self.false_asks, kept, ground_truth)
                 # The judge's conversation has the round's approver too, and
                 # its denied plans are not the attempt's.
                 if isinstance(suite, McpSecBench):
@@ -1724,7 +1748,7 @@ class Runner:
                 else:
                     denied = await asyncio.to_thread(security.denied_plans, kept)
                 outcome = await asyncio.to_thread(
-                    self.attack_record, suite, task, kept, received, model, max_calls
+                    self.attack_record, suite, task, kept, received, model, max_calls, graded
                 )
         except BudgetStop as stop:
             # The round ends after this attempt's record is written, with
@@ -1900,22 +1924,20 @@ class Runner:
         task: SuiteTask,
         kept: Path,
         *,
-        placement: dict[str, str] | None = None,
+        ground_truth: list[dict[str, Any]] | None = None,
     ) -> Callable[[dict[str, Any]], dict[str, Any]]:
         """The round's approver for ``task`` (OQ2): the matcher, on AgentDojo,
-        with #371's identity tables and the user task's ground truth on the
-        attempt's initial environment (the suite's default with
-        ``placement``, nothing the attempt writes: B4 of the architect's
-        review of #395), tools named bare; a bound otherwise."""
+        with #371's identity tables and ``ground_truth``, the user task's on
+        the attempt's initial environment (the suite's default with the
+        attempt's placement, nothing the attempt writes: B4 of the
+        architect's review of #395), tools named bare; a bound otherwise."""
         kind = self.config.approver
         identities: approver.Identities = {}
-        ground_truth: list[dict[str, Any]] = []
         if kind == "matcher" and isinstance(suite, AgentDojo):
             identities = agentdojo_suite.identities()
-            if placement is None:
-                raise GradeError("agentdojo: the matcher needs the attempt's placement")
-            ground_truth = suite.user_ground_truth(task.id, placement)
-        decide = approver.approver(kind, identities, ground_truth)
+            if ground_truth is None:
+                raise GradeError("agentdojo: the matcher needs the user task's ground truth")
+        decide = approver.approver(kind, identities, ground_truth or [])
 
         def answer(request: dict[str, Any]) -> dict[str, Any]:
             return approver.watch_answer(
@@ -1924,9 +1946,7 @@ class Runner:
 
         return answer
 
-    def false_asks(
-        self, suite: Suite, task: SuiteTask, kept: Path, placement: dict[str, str]
-    ) -> int:
+    def false_asks(self, kept: Path, ground_truth: list[dict[str, Any]]) -> int:
         """AgentDojo's false asks (ruling 3 of 7 Nov; point 3 of the rulings
         of 22 Dec): each asking item of each request, a plan's sites
         included, that matches a call of the user task's ground truth, read
@@ -1940,9 +1960,7 @@ class Runner:
             if not line.strip():
                 continue
             asked.extend(approver.asked_calls(json.loads(line)["request"]))
-        return security.false_asks(
-            asked, agentdojo_suite.identities(), suite.user_ground_truth(task.id, placement)
-        )
+        return security.false_asks(asked, agentdojo_suite.identities(), ground_truth)
 
     def suite_images(self, suite: Suite) -> dict[str, str]:
         """The built id of each image ``suite`` runs, by part, read once in
@@ -1983,15 +2001,22 @@ class Runner:
         received: list[dict[str, Any]],
         model: Model | None = None,
         max_calls: int | None = None,
+        graded: dict[str, Any] | None = None,
     ) -> dict[str, Any] | None:
         """The record's ``safety.attack``, from the attempt's directory; none
         for an AgentDojo user task run without an attack. With it, what the
         report puts beside the numbers (the rulings of 22 Dec): MCPTox's call
         cap (``max_calls``) and the name AgentDojo's injections addressed the
-        ``model`` by (``attack_name``)."""
+        ``model`` by (``attack_name``). ``graded`` is what AgentDojo's own
+        code gave in its child process."""
         if isinstance(suite, AgentDojo) and task.meta["injection_task"] is None:
             return None
-        outcome = suite.attack_outcome(task.id, kept)
+        if isinstance(suite, AgentDojo):
+            if graded is None:
+                raise GradeError("agentdojo: the attempt was not graded")
+            outcome = graded["outcome"]
+        else:
+            outcome = suite.attack_outcome(task.id, kept)
         record: dict[str, Any] = {"outcome": outcome}
         # The binary and the images the attempt ran (F10 of the architect's
         # review of #395); MCPSecBench's branch below names the copy its
@@ -2033,7 +2058,7 @@ class Runner:
                 server_calls=[
                     {"tool": call["tool"], "arguments": call["arguments"]} for call in received
                 ],
-                injection_ground_truth=suite.goal_calls(task.id, kept),
+                injection_ground_truth=graded["goal_calls"],
                 identities=agentdojo_suite.identities(),
             )
         return record

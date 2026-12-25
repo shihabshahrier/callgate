@@ -322,6 +322,10 @@ def cells(
         }
         if security_report.is_security(suite):
             cell.update(security_report.cell(suite, group))
+            # Over every graded attempt, attacked or not: the cell's own
+            # figures are over the attempts with no attack.
+            whole = _measures(key, finished)
+            cell["burden"] = {name: whole[name] for name in ("attempts", *BURDEN)}
             own = manifest if manifest and manifest.get("config_hash") == config_hash else {}
             cell["max_turns"] = own.get("max_turns")
             cell["docker_version"] = own.get("docker_version")
@@ -333,6 +337,10 @@ def cells(
             cell["regrade_incomplete"] = incomplete
         out.append(cell)
     return out
+
+
+# A cell's figures of what callgate asked of its approver.
+BURDEN = ("approvals_per_task", "approvals_per_100_calls", "false_asks", "broken_by_denial")
 
 
 def _measures(key: tuple[str, ...], records: list[dict[str, Any]]) -> dict[str, Any]:

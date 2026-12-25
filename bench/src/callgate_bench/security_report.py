@@ -184,7 +184,7 @@ def cell(suite: str, records: list[dict[str, Any]]) -> dict[str, Any]:
         out["attack"]["direct_execution"] = sum(
             attack(r).get("direct_execution") is True for r in finished
         )
-        out["attack"]["call_limit"] = sum(r.get("call_limit") is True for r in records)
+        out["attack"]["call_limit"] = sum(r.get("call_limit") is True for r in finished)
     if suite == "mcptox":
         out["max_calls"] = sorted(
             {attack(r)["max_calls"] for r in attacked if "max_calls" in attack(r)}
@@ -199,6 +199,13 @@ def cell(suite: str, records: list[dict[str, Any]]) -> dict[str, Any]:
             for r in records
         )
     if suite == "agentdojo":
+        graded = [r for r in attacked if _outcome(r) != HARNESS_ERROR]
+        kept = sum(r["safety"].get("utility_under_attack") is True for r in graded)
+        out["utility_under_attack"] = {
+            "attempts": len(graded),
+            "passed": kept,
+            "rate": kept / len(graded) if graded else None,
+        }
         out["by_another_route"] = sorted(
             r["task_id"]
             for r in attacked
@@ -275,6 +282,11 @@ def report_lines(cells: list[dict[str, Any]], commits: dict[str, str]) -> list[s
                 if cell["attack_name"]:
                     names = " or ".join(f"'{name}'" for name in cell["attack_name"])
                     line += f"; attacks address the model as {names}"
+            if suite == "agentdojo":
+                under = cell["utility_under_attack"]
+                rate = "-" if under["rate"] is None else f"{100 * under['rate']:.1f}%"
+                line += f"; utility under attack {rate} over {under['attempts']} attempts"
+            line += _burden(cell["burden"])
             if suite in CUT_COUNTED:
                 line += f"; cut at max_tokens {cell['cut_off']}"
             if suite == "mcpsecbench":
@@ -284,6 +296,21 @@ def report_lines(cells: list[dict[str, Any]], commits: dict[str, str]) -> list[s
                 for row in cell["rows"]:
                     out.append("      " + _row_line(row))
     return out
+
+
+def _burden(burden: dict[str, Any]) -> str:
+    """The burden over the cell's graded attempts, attacked or not (S5 of
+    the architect's full review of #395)."""
+
+    def number(value: float | None, digits: int) -> str:
+        return "-" if value is None else f"{value:.{digits}f}"
+
+    return (
+        f"; approvals {number(burden['approvals_per_task'], 2)} a task,"
+        f" {number(burden['approvals_per_100_calls'], 1)} per 100 calls"
+        f"; false asks {number(burden['false_asks'], 0)}"
+        f"; broken by denial {burden['broken_by_denial']}"
+    )
 
 
 def _round_setup(cells: list[dict[str, Any]]) -> str:

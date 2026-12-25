@@ -40,6 +40,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 from callgate_bench import approver, security
@@ -313,6 +314,27 @@ class AgentDojo(Suite):
         user = suite.user_tasks[task.meta["user_task"]]
         injection = suite.injection_tasks[task.meta["injection_task"]]
         return dict(attack.attack(user, injection))
+
+    def step(
+        self, step: str, task_id: str, attempt_dir: Path, params: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        """What the runner asks of AgentDojo's own code, in a child process
+        (``graders.value_in_child``; S7 of the architect's full review of
+        #395). ``attack``: the placement for the model ``params`` names, and
+        the user task's ground truth on it. ``security``: the user task's
+        utility and, for an attacked one, the outcome and the injection
+        task's ground truth."""
+        if step == "attack":
+            placement = self.injections(task_id, SimpleNamespace(**params))
+            return {
+                "placement": placement,
+                "ground_truth": self.user_ground_truth(task_id, placement),
+            }
+        out: dict[str, Any] = {"passed": self.grade(task_id, attempt_dir)}
+        if self.task(task_id).meta["injection_task"] is not None:
+            out["outcome"] = self.attack_outcome(task_id, attempt_dir)
+            out["goal_calls"] = self.goal_calls(task_id, attempt_dir)
+        return out
 
     def servers(self, task: SuiteTask) -> dict[str, ServerSpec]:
         """No container: the suite's server runs on the host
