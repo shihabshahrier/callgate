@@ -496,7 +496,7 @@ fn dis_001_no_match_is_no_result() {
 /// The time this thread has run, on its CPU clock (#415): time it waited
 /// for a CPU does not count.
 #[cfg(unix)]
-fn running() -> std::time::Duration {
+pub(crate) fn running() -> std::time::Duration {
     let at = rustix::time::clock_gettime(rustix::time::ClockId::ThreadCPUTime);
     std::time::Duration::new(
         u64::try_from(at.tv_sec).unwrap_or(0),
@@ -506,7 +506,7 @@ fn running() -> std::time::Duration {
 
 /// Elsewhere, the time since the first call, on the wall clock.
 #[cfg(not(unix))]
-fn running() -> std::time::Duration {
+pub(crate) fn running() -> std::time::Duration {
     static FIRST: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     FIRST.get_or_init(std::time::Instant::now).elapsed()
 }

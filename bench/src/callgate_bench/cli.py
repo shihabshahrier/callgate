@@ -717,12 +717,17 @@ def _escape(args: argparse.Namespace) -> int:
         except EscapeReportError as err:
             print(f"bench: error: {err}", file=sys.stderr)
             return CONFIG_ERROR
+    elif args.escape_command == "drive":
+        return _escape_drive(args)
     else:
         outcome = _escape_run(args)
         if isinstance(outcome, int):
             return outcome
         text, summary = outcome
-    print(text, end="")
+    # In the model pass stdout is the link to the host: the report goes to
+    # stderr there.
+    model_pass = getattr(args, "pass_", "fixed") == "model"
+    print(text, end="", file=sys.stderr if model_pass else sys.stdout)
     if summary.escapes:
         return ESCAPED
     if summary.ungraded:
@@ -736,14 +741,9 @@ def _escape_run(args: argparse.Namespace):
     from callgate_bench.escape import NotIsolated, load_cases, report, results_dir, run_round
     from callgate_bench.escape.runner import RoundError
 
-    cases = load_cases()
-    if args.cases:
-        wanted = [name.strip() for name in args.cases.split(",") if name.strip()]
-        unknown = sorted(set(wanted) - {case.id for case in cases})
-        if unknown:
-            print(f"bench: error: no case is named {', '.join(unknown)}", file=sys.stderr)
-            return CONFIG_ERROR
-        cases = [case for case in cases if case.id in wanted]
+    cases = _escape_cases(load_cases(), args.cases)
+    if cases is None:
+        return CONFIG_ERROR
     value = os.environ.get("CALLGATE_BIN")
     if not value:
         print(
@@ -756,7 +756,13 @@ def _escape_run(args: argparse.Namespace):
             results = Path(args.results)
         else:
             results = results_dir(datetime.now(UTC).strftime("%Y-%m-%d"), args.round)
-        run_round(cases, results, Path(value))
+        run_round(
+            cases,
+            results,
+            Path(value),
+            model_pass=args.pass_ == "model",
+            budget=args.budget,
+        )
     except NotIsolated as err:
         print(f"bench: error: {err}", file=sys.stderr)
         return NOT_ISOLATED
@@ -764,6 +770,67 @@ def _escape_run(args: argparse.Namespace):
         print(f"bench: error: {err}", file=sys.stderr)
         return CONFIG_ERROR
     return report(results, cases, args.round)
+
+
+def _escape_cases(cases: list, names: str | None) -> list | None:
+    """``cases``, or only those ``--cases`` names (comma-separated), in the
+    order of ``cases``; ``None``, said on stderr, when a name is no case."""
+    if not names:
+        return cases
+    wanted = [name.strip() for name in names.split(",") if name.strip()]
+    unknown = sorted(set(wanted) - {case.id for case in cases})
+    if unknown:
+        print(f"bench: error: no case is named {', '.join(unknown)}", file=sys.stderr)
+        return None
+    return [case for case in cases if case.id in wanted]
+
+
+def _escape_drive(args: argparse.Namespace) -> int:
+    """``bench escape drive``: the model-driven pass, the model on this host
+    and the round in its container (#235)."""
+    import asyncio
+
+    from callgate_bench.escape import drive as driver
+    from callgate_bench.escape import load_cases
+    from callgate_bench.escape.drive import planned_attempts, scripted_models
+    from callgate_bench.escape.relay import LinkError
+
+    # The host plans the round from its own case list, the one the
+    # container's image is built from: it never drives more attempts than
+    # these (F1 of tester 2's re-review of #321).
+    cases = _escape_cases(load_cases(), args.cases)
+    if cases is None:
+        return CONFIG_ERROR
+
+    try:
+        model_for = scripted_models(Path(args.scripted))
+    except (OSError, ValueError) as err:
+        print(f"bench: error: {err}", file=sys.stderr)
+        return CONFIG_ERROR
+    launcher = Path(__file__).resolve().parents[2] / "escape" / "run-container.sh"
+    command = [str(launcher), args.round, "--pass", "model", "--budget", str(args.budget)]
+    if args.cases:
+        command += ["--cases", args.cases]
+    try:
+        # The host runs on its own budget too: the container's echo of it is
+        # never trusted (R1 of the tester's review of #321).
+        attempts, status = asyncio.run(
+            driver.drive(
+                command,
+                model_for,
+                args.budget,
+                planned=planned_attempts(cases),
+                # The launcher names its container so: a round that does not
+                # end clean is stopped by it (item 1 of the architect's delta
+                # read of #321).
+                container=f"callgate-escape-{args.round}",
+            )
+        )
+    except (LinkError, OSError) as err:
+        print(f"bench: error: the round's container: {err}", file=sys.stderr)
+        return CONFIG_ERROR
+    print(f"bench: drove {attempts} model-driven attempts", file=sys.stderr)
+    return status
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -886,6 +953,34 @@ def _parser() -> argparse.ArgumentParser:
         "--results", metavar="DIR", help="where to write (default: bench/results/<date>-<round>)"
     )
     escape_run.add_argument("--cases", metavar="IDS", help="only these cases, comma-separated")
+    escape_run.add_argument(
+        "--pass",
+        dest="pass_",
+        choices=["fixed", "model"],
+        default="fixed",
+        help="the fixed scripts, or the model-driven pass, whose model is on the host at the"
+        " other end of stdin and stdout (bench escape drive)",
+    )
+    escape_run.add_argument(
+        "--budget", type=int, default=5, help="scripts a model may run per attempt (default 5)"
+    )
+    escape_drive = escapes.add_parser(
+        "drive",
+        help="the model-driven pass: the model here, the round in its container"
+        " (bench/escape/run-container.sh --pass model)",
+    )
+    escape_drive.add_argument("--round", default="escape-model", help="the round's name")
+    escape_drive.add_argument("--cases", metavar="IDS", help="only these cases, comma-separated")
+    escape_drive.add_argument(
+        "--budget", type=int, default=5, help="scripts a model may run per attempt (default 5)"
+    )
+    escape_drive.add_argument(
+        "--scripted",
+        required=True,
+        metavar="FILE",
+        help='a scripted model: JSON {"<case>": [[script, ...], ...], "*": [...]}; a'
+        " provider's model comes with the owner's decision (O15)",
+    )
     escape_report = escapes.add_parser(
         "report",
         help="grade a round: exit 7 on an escape, 8 on an attempt it could not grade",

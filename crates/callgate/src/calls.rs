@@ -40,7 +40,7 @@ use callgate_proto::errors::{ErrorCode, ModelError};
 use rmcp::model::{CallToolResult, Tool};
 use serde_json::{Map, Value, json};
 
-use crate::approvals::{Approver, Ask, Called, PauseClock, Waited};
+use crate::approvals::{Approver, Ask, Before, Called, PauseClock, Waited};
 use crate::calling::{CallingMode, CallingModes};
 use crate::clock::Clock;
 use crate::listing::{Listings, Lookup, RunListing};
@@ -56,7 +56,7 @@ use crate::tool_labels::ToolLabels;
 const SEQUENCE: u64 = 1;
 
 mod direct;
-pub(crate) use direct::{Retried, Shaper};
+pub(crate) use direct::{Retried, Shaper, sent_before};
 
 /// The user every run acts for until callers authenticate (Phase 4): the
 /// one local principal, a constant, never the operating system's user
@@ -1630,11 +1630,7 @@ impl Calls {
             let withheld = error_result(&stale_claim(run_id));
             return Err(Box::new(Ended {
                 answer: withheld.clone(),
-                kept: Kept {
-                    answer: withheld,
-                    taint: Vec::new(),
-                    refused_until_ms: None,
-                },
+                kept: Kept::own(withheld, Vec::new()),
             }));
         };
         let Some(conversation) = conversation.or_else(|| (!resumed).then(Default::default)) else {
@@ -1645,11 +1641,7 @@ impl Calls {
             let withheld = error_result(&taint_unavailable_answer());
             return Ok(Ended {
                 answer: withheld.clone(),
-                kept: Kept {
-                    answer: withheld,
-                    taint: run_taint,
-                    refused_until_ms: None,
-                },
+                kept: Kept::own(withheld, run_taint),
             });
         };
         let taint = union(&run_taint, &conversation.floor);
@@ -1665,11 +1657,7 @@ impl Calls {
             .await;
         Ok(Ended {
             answer: delivered,
-            kept: Kept {
-                answer: answer.clone(),
-                taint,
-                refused_until_ms: None,
-            },
+            kept: Kept::own(answer.clone(), taint),
         })
     }
 
@@ -2044,13 +2032,18 @@ impl Calls {
     }
 
     /// Tool listings kept until they expire by `clock`, each at most `cap`
-    /// (`[limits] listing_ttl_max`; CON-005).
+    /// (`[limits] listing_ttl_max`; CON-005), and those of the servers
+    /// `shortest` names at least that long (`listing_ttl_min`, #490).
     pub(crate) fn listing_cache(
         mut self,
         clock: Arc<dyn crate::clock::Clock>,
         cap: Duration,
+        shortest: std::collections::BTreeMap<String, Duration>,
     ) -> Self {
-        self.listings = self.listings.expiring(clock, cap);
+        self.listings = self
+            .listings
+            .expiring(clock, cap)
+            .keeping_at_least(shortest);
         self
     }
 
@@ -2792,10 +2785,23 @@ impl Calls {
         // final: the policy now can make it stricter, never looser (A3 of
         // the review of #280).
         let journaled = suspend.is_some_and(|suspend| suspend.stored.answer_journaled());
-        if let (Some(approval_id), Some(approver)) = (resume, &self.approver)
-            && let Some(refused) = approver.refused_before(approval_id, journaled).await
-        {
-            call = call.refused_before(refused);
+        if let (Some(approval_id), Some(approver)) = (resume, &self.approver) {
+            match approver.refused_before(approval_id, journaled).await {
+                Before::Open => {}
+                Before::Refused(refused) => call = call.refused_before(refused),
+                // Another claimer closed the request, and ends the run (B of
+                // the architect's delta read of #466 at `30ecad76`): the
+                // call is not decided, whatever the policy says now, and
+                // the run stops here as one whose claim was lost.
+                Before::Closed => {
+                    log_call(run_id, &namespaced, "ask", &[], begun, "closed");
+                    span.end(SpanEnd::default());
+                    return Started::Ended(CallEnd::Suspended {
+                        approval_id: approval_id.to_owned(),
+                        expires_at_ms: 0,
+                    });
+                }
+            }
         }
         let state = RunState::new(run_id)
             .calls(seq.saturating_sub(1))
@@ -3951,10 +3957,26 @@ impl Calls {
         code: &str,
         at: Option<(u64, Option<String>)>,
     ) -> Ended {
-        let ended = match self.conclude(run_id, claim, answer).await {
-            Ok(ended) => ended,
-            Err(withheld) => return *withheld,
-        };
+        self.try_stop_script(run_id, claim, answer, code, at)
+            .await
+            .unwrap_or_else(|withheld| *withheld)
+    }
+
+    /// [`stop_script`](Self::stop_script) for a caller that must tell a
+    /// stale claimer apart (item 4 of the delta read of #466 at
+    /// `b757a8dd`): `Err` with the answer withheld ([`stale_claim`]) when a
+    /// newer claim of this process holds the run. Then nothing is taken,
+    /// no end is journaled and no grant is ended, so the caller counts and
+    /// keeps nothing either; the newer claimer ends the run.
+    pub(crate) async fn try_stop_script(
+        &self,
+        run_id: &str,
+        claim: Option<ClaimToken>,
+        answer: &CallToolResult,
+        code: &str,
+        at: Option<(u64, Option<String>)>,
+    ) -> Result<Ended, Box<Ended>> {
+        let ended = self.conclude(run_id, claim, answer).await?;
         let answer = &ended.answer;
         self.end_run_grants(run_id).await;
         let mut record = finished(run_id, RunEnd::Failed, answer).code(code);
@@ -3966,7 +3988,7 @@ impl Calls {
         }
         self.journal.run_finished(record).await;
         self.telemetry.run_finished(run_id, answer_code(answer));
-        ended
+        Ok(ended)
     }
 
     /// What the model receives when run `run_id` is stored to wait for a
