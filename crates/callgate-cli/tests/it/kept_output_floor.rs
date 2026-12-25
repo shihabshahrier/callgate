@@ -26,7 +26,7 @@ use serde_json::{Value, json};
 use tokio::io::AsyncBufReadExt as _;
 use tokio::process::{Child, Command};
 
-use crate::support::journal_entries;
+use crate::support::{ServeStderr, journal_entries, with_sandbox};
 
 type Client = rmcp::service::RunningService<RoleClient, ()>;
 
@@ -96,6 +96,9 @@ reason  = "This run read untrusted content, and this call sends data out."
 struct Setup {
     dir: tempfile::TempDir,
     svc: StdioMock,
+    /// Every `serve`'s stderr: a script that never gets the sandbox quotes
+    /// its "could not start" line (#497).
+    stderr: ServeStderr,
 }
 
 impl Setup {
@@ -119,7 +122,11 @@ impl Setup {
             args = svc.args(),
         );
         callgate_testkit::home::write_config(&dir.path().join("callgate.toml"), &config);
-        Setup { dir, svc }
+        Setup {
+            dir,
+            svc,
+            stderr: ServeStderr::default(),
+        }
     }
 
     fn path(&self) -> &Path {
@@ -155,8 +162,10 @@ impl Setup {
             .command(&["serve", "--stdio"])
             .envs(env.iter().copied())
             .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
             .spawn()
             .expect("start callgate serve");
+        self.stderr.keep(&mut child);
         let transport =
             IntoTransport::<RoleClient, std::io::Error, TransportAdapterAsyncRW>::into_transport((
                 child.stdout.take().expect("stdout"),
@@ -206,45 +215,54 @@ async fn call_in(client: &Client, conversation: &str, tool: &str, arguments: Val
     serde_json::to_value(answer).expect("json")
 }
 
-/// `execute_code` with `code` in `conversation`.
-async fn script_in(client: &Client, conversation: &str, code: &str) -> Value {
-    call_in(client, conversation, "execute_code", json!({"code": code})).await
+/// `execute_code` with `code` in `conversation`, sent again while `serve`
+/// has no sandbox for it ([`with_sandbox`], #497).
+async fn script_in(setup: &Setup, client: &Client, conversation: &str, code: &str) -> Value {
+    with_sandbox(&setup.stderr, async || {
+        call_in(client, conversation, "execute_code", json!({"code": code})).await
+    })
+    .await
 }
 
 /// [`script_in`] past its plan (APP-001, ruling on #288): the plan request
 /// the script raises before it runs is approved, so the script goes on and
 /// asks at runtime; its answer.
 async fn planned_in(setup: &Setup, client: &Client, conversation: &str, code: &str) -> Value {
-    let Value::Object(arguments) = json!({"code": code}) else {
-        unreachable!("an object")
-    };
-    let mut params = CallToolRequestParams::new("execute_code").with_arguments(arguments);
-    let mut meta = serde_json::Map::new();
-    meta.insert(META_KEY.to_owned(), json!(conversation));
-    params.meta = Some(RequestMetaObject(MetaObject::from(meta)));
-    let peer = client.peer().clone();
-    let run =
-        tokio::spawn(async move { tokio::time::timeout(LIMIT, peer.call_tool(params)).await });
     let mut answered = std::collections::BTreeSet::new();
-    while !run.is_finished() {
-        let listed = approvals(setup, &["list", "--json"]).await;
-        if let Ok(Value::Array(pending)) = serde_json::from_slice::<Value>(&listed.stdout) {
-            for one in pending.iter().filter(|one| one["kind"] == "plan") {
-                let id = one["id"].as_str().unwrap_or_default().to_owned();
-                if answered.insert(id.clone()) {
-                    assert!(approvals(setup, &["approve", &id]).await.status.success());
+    // Sent again while `serve` has no sandbox for it (#497): a pool that
+    // cannot start fails the run before its plan is asked.
+    let mut answer = with_sandbox(&setup.stderr, async || {
+        let Value::Object(arguments) = json!({"code": code}) else {
+            unreachable!("an object")
+        };
+        let mut params = CallToolRequestParams::new("execute_code").with_arguments(arguments);
+        let mut meta = serde_json::Map::new();
+        meta.insert(META_KEY.to_owned(), json!(conversation));
+        params.meta = Some(RequestMetaObject(MetaObject::from(meta)));
+        let peer = client.peer().clone();
+        let run =
+            tokio::spawn(async move { tokio::time::timeout(LIMIT, peer.call_tool(params)).await });
+        while !run.is_finished() {
+            let listed = approvals(setup, &["list", "--json"]).await;
+            if let Ok(Value::Array(pending)) = serde_json::from_slice::<Value>(&listed.stdout) {
+                for one in pending.iter().filter(|one| one["kind"] == "plan") {
+                    let id = one["id"].as_str().unwrap_or_default().to_owned();
+                    if answered.insert(id.clone()) {
+                        assert!(approvals(setup, &["approve", &id]).await.status.success());
+                    }
                 }
             }
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    let mut answer = serde_json::to_value(
-        run.await
-            .expect("task")
-            .expect("execute_code: an answer in time")
-            .expect("execute_code"),
-    )
-    .expect("json");
+        serde_json::to_value(
+            run.await
+                .expect("task")
+                .expect("execute_code: an answer in time")
+                .expect("execute_code"),
+        )
+        .expect("json")
+    })
+    .await;
     // #397: under `"0s"` a plan not answered at once is stored with its
     // run, and the call answers `approval_pending` for it before any worker
     // ran the script. That plan approved (here, when it is still pending),
@@ -301,8 +319,8 @@ async fn taint_a(client: &Client, mode: &str) {
 }
 
 /// A run in A that reads nothing and prints [`LONG`]: its handle.
-async fn kept_script_output(client: &Client) -> String {
-    let answer = script_in(client, A, LONG).await;
+async fn kept_script_output(setup: &Setup, client: &Client) -> String {
+    let answer = script_in(setup, client, A, LONG).await;
     answer["structuredContent"]["truncated"]["handle"]
         .as_str()
         .unwrap_or_else(|| panic!("the output was not kept: {answer}"))
@@ -353,7 +371,7 @@ async fn read_in_c(
     handle: &str,
     page: &str,
 ) -> (String, Value, Value) {
-    let answer = script_in(client, C, &read_then_send(handle, page)).await;
+    let answer = script_in(setup, client, C, &read_then_send(handle, page)).await;
     assert_ne!(
         answer["isError"],
         json!(true),
@@ -387,7 +405,7 @@ async fn gat_005_a_kept_output_carries_its_conversations_floor_to_another_conver
     let setup = Setup::new("code", None);
     let (child, client) = setup.serve().await;
     taint_a(&client, "code").await;
-    let handle = kept_script_output(&client).await;
+    let handle = kept_script_output(&setup, &client).await;
     let (output, read, decision) =
         read_in_c(&setup, &client, &handle, ", offset=0, limit=10").await;
     stop(child, client).await;
@@ -401,7 +419,7 @@ async fn gat_005_a_kept_output_from_an_untainted_conversation_adds_nothing() {
     // carries nothing and C's send goes out.
     let setup = Setup::new("code", None);
     let (child, client) = setup.serve().await;
-    let handle = kept_script_output(&client).await;
+    let handle = kept_script_output(&setup, &client).await;
     let (output, read, decision) =
         read_in_c(&setup, &client, &handle, ", offset=0, limit=10").await;
     stop(child, client).await;
@@ -423,7 +441,7 @@ async fn gat_005_the_floor_is_carried_by_every_page(#[case] page: &str) {
     let setup = Setup::new("code", None);
     let (child, client) = setup.serve().await;
     taint_a(&client, "code").await;
-    let handle = kept_script_output(&client).await;
+    let handle = kept_script_output(&setup, &client).await;
     let (output, read, decision) = read_in_c(&setup, &client, &handle, page).await;
     stop(child, client).await;
     assert_carried(&output, &read, &decision);
@@ -477,7 +495,7 @@ async fn gat_005_a_reader_is_told_the_label_came_from_the_printing_runs_conversa
     let setup = Setup::new("code", Some("channels = [\"terminal\"]\ntimeout = \"60s\""));
     let (child, client) = setup.serve().await;
     taint_a(&client, "code").await;
-    let kept = script_in(&client, A, LONG).await;
+    let kept = script_in(&setup, &client, A, LONG).await;
     let printing_run = kept["structuredContent"]["run_id"]
         .as_str()
         .expect("run_id")
@@ -650,7 +668,13 @@ fn kept(answer: &Value) -> (String, String) {
 /// read record and send decision, and the request `watch` saw.
 async fn read_in_c_asking(setup: &Setup, client: &Client, handle: &str) -> (Value, Value, Value) {
     let mut watch = Watch::start(setup);
-    let reading = script_in(client, C, &read_then_send(handle, ", offset=0, limit=10")).await;
+    let reading = script_in(
+        setup,
+        client,
+        C,
+        &read_then_send(handle, ", offset=0, limit=10"),
+    )
+    .await;
     let request = watch.next().await;
     watch.stop().await;
     assert_eq!(
@@ -732,7 +756,12 @@ async fn gat_005_a_resumed_runs_kept_output_carries_the_floor_from_its_sealed_st
         set_clock(&clock, 200);
         (child, client)
     };
-    let resumed = call_in(&client, A, "resume_run", json!({"run_id": run_id})).await;
+    // After a restart the resume is the new `serve`'s first script: a pool
+    // that cannot start leaves the run stored, unclaimed (#497).
+    let resumed = with_sandbox(&setup.stderr, async || {
+        call_in(&client, A, "resume_run", json!({"run_id": run_id})).await
+    })
+    .await;
     let (printing, handle) = kept(&resumed);
     assert_eq!(printing, run_id, "{resumed}");
     let (read, decision, request) = read_in_c_asking(&setup, &client, &handle).await;
@@ -755,11 +784,11 @@ async fn gat_005_a_floor_label_carries_across_two_hops() {
     let setup = Setup::new("code", Some(ASKING));
     let (child, client) = setup.serve_with(&[]).await;
     taint_a(&client, "code").await;
-    let (r1, h1) = kept(&script_in(&client, A, LONG).await);
+    let (r1, h1) = kept(&script_in(&setup, &client, A, LONG).await);
     let second = format!(
         "callgate.read_output({h1:?}, offset=0, limit=10)\nprint('A second hop. ' * 20000)\n"
     );
-    let (r2, h2) = kept(&script_in(&client, "conv-b", &second).await);
+    let (r2, h2) = kept(&script_in(&setup, &client, "conv-b", &second).await);
     let (read, decision, request) = read_in_c_asking(&setup, &client, &h2).await;
     stop(child, client).await;
     assert_carried_and_named(&read, &decision, &request, &[&r1, &r2]);
