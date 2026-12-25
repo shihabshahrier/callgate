@@ -5345,6 +5345,36 @@ async fn retry_kept(
     Some(answer_kept(calls, suspensions, row, &CallContext::new()).await)
 }
 
+/// [`Resume::unknown_end`]: the answer of run `run_id`, which waited on
+/// request `approval_id`, kept on its row, when it is `unknown_outcome`. A
+/// row that cannot be read is no such answer: the retry is told how its
+/// request was decided.
+///
+/// [`Resume::unknown_end`]: crate::approvals::Resume::unknown_end
+pub(crate) async fn unknown_end(
+    calls: &Calls,
+    run_id: &str,
+    approval_id: &str,
+    from: &CallContext,
+) -> Option<CallToolResult> {
+    let suspensions = calls.suspensions()?;
+    if !is_run_id(run_id) {
+        return None;
+    }
+    let row = suspensions
+        .peek(run_id)
+        .await
+        .map_err(|error| tracing::warn!(run_id, error = %error, "a stored run cannot be read"))
+        .ok()??;
+    retried(suspensions, &row, approval_id)?;
+    let kept = suspensions.answer_of(&row)?;
+    let code = kept.answer.structured_content.as_ref()?["code"].as_str()?;
+    if code != ErrorCode::UnknownOutcome.as_str() {
+        return None;
+    }
+    Some(answer_kept(calls, suspensions, &row, from).await)
+}
+
 /// The answer run `row` keeps, to a caller answered with it: `from`'s
 /// `resume_run` or join, the run's own caller, or a `requestState`
 /// retry (with no conversation of its own). A finished run's final

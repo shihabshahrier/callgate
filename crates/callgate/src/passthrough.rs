@@ -174,6 +174,16 @@ impl Resume for Passthrough {
         None
     }
 
+    async fn unknown_end(
+        &self,
+        run_id: &str,
+        approval_id: &str,
+        from: &CallContext,
+    ) -> Option<CallToolResult> {
+        let answer = crate::script::unknown_end(&self.calls, run_id, approval_id, from).await?;
+        Some(self.calls.secrets().result(answer))
+    }
+
     async fn claim(&self, run_id: &str, approval_id: &str) -> Option<Replay> {
         let suspensions = Arc::clone(self.calls.suspensions()?);
         // A run task from before the claim to the call's end, as a script's
