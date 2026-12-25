@@ -80,6 +80,23 @@ def test_ben_003_a_round_stopped_by_harness_errors_still_says_what_did_not_recon
     assert "in 5 attempts what the servers received did not" in done.err, done.err
 
 
+def test_ben_003_another_suites_attempt_neither_counts_nor_resets_the_stop() -> None:
+    from callgate_bench.runner import harness_errors_in_a_row
+
+    causes: list[str] = []
+    for suite, error in (
+        ("mcptox", "one"),
+        ("mcpmark", "a utility suite's"),
+        ("mcpsecbench", "two"),
+        ("dogfood", None),
+        ("agentdojo", "three"),
+    ):
+        causes = harness_errors_in_a_row(causes, suite, error)
+    assert causes == ["one", "two", "three"]
+    # A security attempt that did not end as a harness error does reset it.
+    assert harness_errors_in_a_row(causes, "mcptox", None) == []
+
+
 # ---- R-b: one live run per attempt label -------------------------------------------------
 
 
