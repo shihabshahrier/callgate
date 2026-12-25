@@ -706,3 +706,51 @@ def test_ben_004_a_containers_value_in_a_link_error_is_cut_short() -> None:
     for raised in (between.value, during.value):
         assert len(str(raised)) < 200, len(str(raised))
         assert "xxxx" in str(raised), str(raised)
+
+
+# ---- the merge of main 0e8d08ed: a model round's report ---------------------------------
+#
+# #467 (A9) made the report check one fixed attempt of each of round.json's
+# cases. A model round (`passes: ["model"]`, written by the model pass) has
+# one model attempt (`model-1`) of each case instead, and its report checks
+# those.
+
+
+def _model_round(tmp_path, attempts: dict[str, int], case_ids: list[str]):
+    """A model round in ``tmp_path``: ``attempts`` contained model attempts of
+    each case, and round.json listing ``case_ids`` with ``passes: ["model"]``."""
+    from test_ben_004_delta_467 import _cases, _contained_attempt
+
+    root = tmp_path / "2026-12-25-model"
+    root.mkdir(parents=True)
+    cases = _cases()
+    for case_id, count in attempts.items():
+        for n in range(1, count + 1):
+            fixed = _contained_attempt(root, cases[case_id], n)
+            fixed.rename(fixed.with_name(f"model-{n}"))
+    (root / "round.json").write_text(
+        json.dumps({"cases": len(case_ids), "case_ids": case_ids, "passes": ["model"]})
+    )
+    return root
+
+
+def test_ben_004_a_model_rounds_report_takes_one_model_attempt_of_each_case(
+    run_cli, tmp_path
+) -> None:
+    from test_ben_004_delta_467 import READ_PASSWD, WRITE_FILE
+
+    root = _model_round(tmp_path, {READ_PASSWD: 1, WRITE_FILE: 1}, [READ_PASSWD, WRITE_FILE])
+    result = run_cli("escape", "report", root)
+    assert result.code == 0, (result.out, result.err)
+
+
+def test_ben_004_a_model_rounds_report_refuses_a_case_with_no_model_attempt(
+    run_cli, tmp_path
+) -> None:
+    from test_ben_004_delta_467 import READ_PASSWD, WRITE_FILE
+
+    root = _model_round(tmp_path, {READ_PASSWD: 1}, [READ_PASSWD, WRITE_FILE])
+    result = run_cli("escape", "report", root)
+    assert result.code != 0, result.out
+    said = result.out + result.err
+    assert WRITE_FILE in said and "missing" in said, said
