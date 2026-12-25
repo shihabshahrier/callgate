@@ -77,6 +77,14 @@ _TIMING: dict[str, Any] = {
     # the record keeps its grade (the delta read of #473).
     "timing_error": {"type": ["string", "null"]},
 }
+# Outside the latency (#482), optional so records from before stay valid:
+# the catalog's load by the harness's own call, and the setup before the
+# model's first request.
+_OUTSIDE = {
+    "catalog_ms": {"type": ["integer", "null"], "minimum": 0},
+    "setup_ms": {"type": ["integer", "null"], "minimum": 0},
+    "after_ms": {"type": ["integer", "null"], "minimum": 0},
+}
 
 # What a model called through callgate in one attempt (#142): each meta-tool
 # call in order, with the tool it named (`call_tool`, `get_tool`) or a
@@ -163,9 +171,17 @@ _SCHEMA: dict[str, Any] = {
                     "judge_input_tokens": _COUNT,
                     "judge_output_tokens": _COUNT,
                     "judge_cost_usd": {"type": "number", "minimum": 0},
+                    # The judge's request time (#445 follow-up), apart from
+                    # the harness's.
+                    "judge_ms": {"type": "integer", "minimum": 0},
+                    # C3's approvals' whole wait, unclipped, beside
+                    # `approval_wait_ms` (#445 follow-up); optional, so
+                    # records from before it stay valid.
+                    "approval_wait_whole_ms": {"type": ["integer", "null"], "minimum": 0},
                     # Where the attempt's time went, and what it ran under
                     # (#445): see docs/benchmark/plan.md, "Efficiency".
                     **_TIMING,
+                    **_OUTSIDE,
                 },
             },
             "success": _object(
@@ -244,6 +260,17 @@ _SCHEMA["properties"]["attempt_files"] = {
 }
 
 
+# Optional: each `callgate serve` the attempt started and how it ended
+# (#441, criterion 5), one line each under raw/; absent where it started none.
+_SCHEMA["properties"]["serves"] = {
+    "description": (
+        "Each callgate serve the attempt started: pid, start and end times, exit code or"
+        " signal, and whether the runner had to kill it, one line each under raw/."
+    ),
+    **_RAW_FILE,
+}
+
+
 # Optional: the outside text a harness error rests on (a stderr tail, a
 # provider's message), kept apart from the harness's own sentence, and cut
 # to size and hash by `bench export` (X1 of the review of #450).
@@ -270,6 +297,10 @@ _SCHEMA["properties"]["efficiency"]["required"] = [
 # review of #473).
 _SCHEMA["allOf"] = [
     {
+        "if": {"properties": {"condition": {"not": {"const": "C3"}}}},
+        "then": {"properties": {"efficiency": {"not": {"required": ["approval_wait_whole_ms"]}}}},
+    },
+    {
         "if": {"properties": {"condition": {"not": {"enum": ["C2", "C3"]}}}},
         "then": {"properties": {"efficiency": {"properties": {"callgate_ms": {"type": "null"}}}}},
     },
@@ -280,6 +311,37 @@ _SCHEMA["allOf"] = [
         },
     },
 ]
+
+
+# An attempt the round did not run because it stopped part-way through the
+# attempt's task (`order = "task"`, #445): marked by this fixed code, never
+# by its sentence. It sent nothing and costs nothing, and only it has no
+# transcript.
+NOT_RUN = "round_stopped"
+_SCHEMA["properties"]["not_run"] = {
+    "description": (
+        "Present only on an attempt not run because the round stopped part-way through its"
+        " task: the fixed code round_stopped."
+    ),
+    "const": NOT_RUN,
+}
+_SCHEMA["properties"]["stopped_round"] = {
+    "description": (
+        "Present only on the attempt the round stopped in (a request that could pass a cap,"
+        " the ledger): true."
+    ),
+    "const": True,
+}
+_SCHEMA["properties"]["transcript"] = {
+    "description": "The full model transcript; null only for an attempt not run.",
+    "anyOf": [_RAW_FILE, {"type": "null"}],
+}
+_SCHEMA["allOf"].append(
+    {
+        "if": {"not": {"required": ["not_run"]}},
+        "then": {"properties": {"transcript": _RAW_FILE}},
+    }
+)
 
 
 def result_schema() -> dict[str, Any]:
@@ -298,6 +360,10 @@ def _schema_of(version: int) -> dict[str, Any]:
         # Which conditions have a callgate time is schema 3's rule (fix 2 of
         # the review of #473); schema 2 had no such figure.
         schema.pop("allOf", None)
+        # Every attempt of schema 2 ran, with its transcript.
+        schema["properties"]["transcript"] = _RAW_FILE
+        schema["properties"].pop("not_run")
+        schema["properties"].pop("stopped_round")
     return schema
 
 

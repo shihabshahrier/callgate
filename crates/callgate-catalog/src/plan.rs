@@ -26,23 +26,29 @@
 //!   than [`MAX_CHAIN`] operators, or postfix operations, chained in one
 //!   expression (`a + b + …`, `x.y.z…`, `--1`), counted as the type check
 //!   counts them, by the one scanner both use (`callgate_proto::prescan`; D3
-//!   of the architect's review of #251), at this module's bounds, or a
-//!   syntax tree deeper than [`MAX_DEPTH`], which the same scan bounds
-//!   before anything is parsed. Each is a `script_error`, and so is a
-//!   script the parser refuses. The scan keeps every tree this module
-//!   parses, walks or drops within its own thread's stack ([`STACK_BYTES`]),
-//!   and the walk does not rely on the scan alone: it carries its depth and
-//!   refuses a tree deeper than [`MAX_DEPTH`] itself, and it resolves a run
-//!   of attributes (`a.b.c`) once, from its base up, without recursion (D-1
-//!   of the delta read of #251 at `23a1ae57`). A long flat list is not
-//!   deep, and is extracted.
+//!   of the architect's review of #251), at this module's bounds. Each is a
+//!   `script_error`, and so is a script the parser refuses. The scan's
+//!   bounds are a cheap first refusal, not a guarantee: the parser builds
+//!   a whole tree for a script with syntax errors too, and its error
+//!   recovery can make one as deep as the script is long (#486). So the
+//!   tree itself is measured after the parse, without recursion, before
+//!   its errors are read and before anything recursive touches it: a tree
+//!   deeper than [`MAX_DEPTH`] is refused like a nesting past
+//!   [`MAX_NESTING`], and is taken apart without recursion
+//!   ([`callgate_proto::tree`]). Every tree this module walks is then
+//!   shallow enough for its own thread's stack ([`STACK_BYTES`]), and the
+//!   parser grows its own stack where it recurses deep (its `stacker`
+//!   feature, named on the workspace dependency). The walk carries its
+//!   depth too, and resolves a run of attributes (`a.b.c`) once, from its
+//!   base up, without recursion (D-1 of the delta read of #251 at
+//!   `23a1ae57`). A long flat list is not deep, and is extracted.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use callgate_proto::prescan::{Bounds, Exceeded};
 use ruff_python_ast::{
     self as ast, BoolOp, ElifElseClause, ExceptHandler, Expr, InterpolatedStringElement, Number,
-    Stmt, UnaryOp,
+    PySourceType, Stmt, UnaryOp,
 };
 use ruff_text_size::{Ranged, TextRange};
 use serde_json::{Map, Value};
@@ -57,14 +63,16 @@ pub const MAX_NODES: usize = 1_000_000;
 /// Most operators, and most postfix operations, an expression may chain,
 /// summed over the brackets open around them (`callgate_proto::prescan`).
 pub const MAX_CHAIN: usize = 10_000;
-/// Deepest syntax tree a script may have: its parse, its walk and its drop
-/// stay within the extractor's stack ([`STACK_BYTES`]). The scan bounds the
-/// tree's depth before anything parses it ([`Bounds::depth`]), and the walk
-/// refuses a deeper tree itself, so a tree the scan missed is refused, not
-/// walked off the stack (D-1 of the delta read of #251 at `23a1ae57`).
-pub const MAX_DEPTH: usize = 22_000;
 /// The stack of the thread a script is parsed, walked and dropped on.
 pub const STACK_BYTES: usize = 64 * 1024 * 1024;
+/// Deepest syntax tree the extractor walks, as
+/// [`callgate_proto::tree::measure`] counts it (#486). The tests that
+/// carry the bound are in `plan/depth_tests.rs`, run in the debug and the
+/// release profile: `app_001_valid_python_is_refused_by_its_real_depth_past_max_depth`
+/// and the `app_001_every_…_is_walked_at_max_depth` tests walk every kind
+/// of node that holds others on the extractor's thread at one step under
+/// this depth, within [`STACK_BYTES`], and refuse it one step over.
+pub const MAX_DEPTH: usize = 22_000;
 /// Most characters of an expression a dynamic argument shows. The request
 /// cuts it there once the text is redacted, so a cut never leaves part of
 /// a secret (finding 3 of the review of #288).
@@ -240,9 +248,14 @@ pub fn extract(source: &str, tools: &Tools) -> Result<Plan, PlanError> {
 }
 
 /// [`extract`] with the scan at `bounds`: the plan's own in every caller
-/// but the tests, which raise them to reach the walk's own bound.
+/// but the tests, which raise them to reach the measured bound alone.
 fn extract_within(source: &str, tools: &Tools, bounds: &Bounds) -> Result<Plan, PlanError> {
-    prescan(source, bounds)?;
+    prescan_at(source, bounds)?;
+    on_plan_thread(source, tools)
+}
+
+/// [`extract_here`] on the extractor's own thread, past the scan.
+fn on_plan_thread(source: &str, tools: &Tools) -> Result<Plan, PlanError> {
     std::thread::scope(|scope| {
         std::thread::Builder::new()
             .name("callgate-plan".into())
@@ -264,11 +277,19 @@ fn extract_within(source: &str, tools: &Tools, bounds: &Bounds) -> Result<Plan, 
     })
 }
 
+/// [`prescan_at`] at the plan's own bounds, [`Bounds::PLAN`], as the tests
+/// of `plan/depth_tests.rs` scan.
+#[cfg(test)]
+fn prescan(source: &str) -> Result<(), PlanError> {
+    prescan_at(source, &Bounds::PLAN)
+}
+
 /// The bounds a token scan can check before anything is parsed: the type
 /// check's scanner (`callgate_proto::prescan`, the one scanner of both; D3
-/// of the architect's review of #251) at the plan's bounds,
-/// [`Bounds::PLAN`]. Past them the plan is refused (fail closed).
-fn prescan(source: &str, bounds: &Bounds) -> Result<(), PlanError> {
+/// of the architect's review of #251) at `bounds`. Past them the plan is
+/// refused (fail closed). A cheap first refusal, not a guarantee: the
+/// tree's depth is measured after the parse (#486).
+fn prescan_at(source: &str, bounds: &Bounds) -> Result<(), PlanError> {
     match callgate_proto::prescan::prescan(source, bounds) {
         Ok(()) => Ok(()),
         Err(Exceeded::Nesting | Exceeded::Depth) => Err(PlanError::TooDeep),
@@ -284,17 +305,32 @@ const _: () = assert!(
         && Bounds::PLAN.depth == MAX_DEPTH
 );
 
-/// [`extract`]'s work, on its own thread.
+/// [`extract`]'s work, on its own thread. The tree is measured before its
+/// errors are read, and taken apart without recursion whatever the answer
+/// (#486).
 fn extract_here(source: &str, tools: &Tools) -> Result<Plan, PlanError> {
-    let parsed = ruff_python_parser::parse_module(source).map_err(|error| {
-        let (line, column) = Lines::new(source).at(error.location.start().to_usize());
-        PlanError::Syntax {
-            line,
-            column,
-            message: error.error.to_string(),
+    let parsed = ruff_python_parser::parse_unchecked_source(source, PySourceType::Python);
+    if callgate_proto::tree::measure(parsed.syntax()).depth > MAX_DEPTH {
+        callgate_proto::tree::teardown(parsed.into_syntax());
+        return Err(PlanError::TooDeep);
+    }
+    let answer = match parsed.errors().first() {
+        Some(error) => {
+            let (line, column) = Lines::new(source).at(error.location.start().to_usize());
+            Err(PlanError::Syntax {
+                line,
+                column,
+                message: error.error.to_string(),
+            })
         }
-    })?;
-    let module = parsed.syntax();
+        None => walk(source, tools, parsed.syntax()),
+    };
+    callgate_proto::tree::teardown(parsed.into_syntax());
+    answer
+}
+
+/// The plan of `module`, the tree of `source`, within [`MAX_DEPTH`].
+fn walk(source: &str, tools: &Tools, module: &ast::ModModule) -> Result<Plan, PlanError> {
     let mut walker = Walker::new(source, tools, &module.body);
     walker.stmts(&module.body, Context::Once)?;
     Ok(walker.plan)
@@ -1091,6 +1127,9 @@ fn number_value(number: &Number, negative: bool) -> Option<Value> {
         Number::Complex { .. } => None,
     }
 }
+
+#[cfg(test)]
+mod depth_tests;
 
 #[cfg(test)]
 mod tests {

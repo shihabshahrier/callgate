@@ -3715,6 +3715,24 @@ async fn ended_within_a_minute(dir: &Path, run: &str) -> Vec<Value> {
     }
 }
 
+/// Waits until conversation `key` has counted `denials`, within a minute: a
+/// run's denial is counted only once its end is stored, so a call made as
+/// soon as the end shows may be decided before the count (#488).
+async fn counted_within_a_minute(dir: &Path, key: &str, denials: i64) {
+    let deadline = Instant::now() + LIMIT;
+    loop {
+        let counted = crate::support::denials_counted(dir, key).await;
+        if counted.is_some_and(|counted| counted >= denials) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{key} did not count {denials} denials within a minute: {counted:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 /// How a stored call's request is refused.
 #[derive(Debug, Clone, Copy)]
 enum Refused {
@@ -3769,6 +3787,8 @@ async fn app_002_c8_a_refused_stored_call_is_ended_by_the_sweep_and_counts_once(
         let ended = ended_within_a_minute(setup.path(), &run).await;
         assert_eq!(ended.len(), 1, "{how:?}, call {n}: {ended:?}");
         assert_eq!(ended[0]["code"], code, "{how:?}, call {n}: {ended:?}");
+        let denials = i64::try_from(n + 1).expect("a count");
+        counted_within_a_minute(setup.path(), "c1", denials).await;
         if n == 0 {
             let again = refund(&client, Some("c1"), order).await;
             assert_eq!(code_of(&again), code, "{how:?}: {again}");
@@ -3856,6 +3876,8 @@ async fn app_002_c8_a_sweep_never_ends_a_stored_call_its_process_still_runs(
         (call.await, run)
     };
     let ended = ended_within_a_minute(setup.path(), &run).await;
+    // Else the call below could be answered before the count it checks.
+    counted_within_a_minute(setup.path(), "c1", 1).await;
     let ping = call_tool(&client, Some("c1"), "svc.ping", json!({})).await;
     stop(child, client).await;
     assert!(
@@ -4575,6 +4597,58 @@ async fn app_002_i2_a_serve_killed_before_the_spend_is_given_back_sends_nothing(
         spends,
         "the killed claimer's spend changed"
     );
+}
+
+/// #445 follow-up (item 2; the architect's answer 8039576742): the run of
+/// the case above, its claimer's send refused with `stopping` once its
+/// `allow` was journaled, read back through `runs show --json`. The call
+/// was let out (its decision `allow`) and nothing was sent: its result is
+/// `server_unavailable` with `cause: "stopping"`, which the bench reads as
+/// a call never sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_002_runs_show_gives_the_cause_of_a_call_refused_as_callgate_stopped() {
+    let setup = Setup::new("code", "0s");
+    let clock = setup.path().join("clock");
+    set_clock(&clock, 0);
+    let holds = setup.path().join("holds");
+    std::fs::create_dir(&holds).expect("the holds directory");
+    let log = setup.path().join("serve-stopping.log");
+    let (run, _id, mut child, landing, client) =
+        refused_as_stopping(&setup, &clock, &holds, "call_allowed", &log).await;
+    let _ = tokio::time::timeout(LIMIT, landing).await;
+    crate::durable_resume::exited_in_order(&mut child, "the serve").await;
+    drop(client);
+    assert_eq!(setup.called("refund"), 0, "the call was sent");
+
+    let shown = setup
+        .command(&["runs", "show", &run, "--json"])
+        .output()
+        .await
+        .expect("run callgate runs show");
+    assert!(shown.status.success(), "runs show failed");
+    let document: Value = serde_json::from_slice(&shown.stdout).expect("JSON");
+    let calls = document["calls"].as_array().expect("calls");
+    let refund = calls
+        .iter()
+        .rev()
+        .find(|call| call["tool"].as_str().is_some_and(|t| t.ends_with("refund")))
+        .unwrap_or_else(|| panic!("no refund call: {document:#}"));
+    assert_eq!(refund["decision"]["verdict"], "allow", "{refund:#}");
+    assert_eq!(
+        refund["result"]["error_code"], "server_unavailable",
+        "{refund:#}"
+    );
+    assert_eq!(refund["result"]["cause"], "stopping", "{refund:#}");
+    for call in calls {
+        let cause = &call["result"]["cause"];
+        assert!(
+            cause.is_null()
+                || cause
+                    .as_str()
+                    .is_some_and(|c| callgate_journal::SERVER_UNAVAILABLE_CAUSES.contains(&c)),
+            "{call:#}"
+        );
+    }
 }
 
 /// Answer (i) on item 2 of #396, condition 5: two claimers after a spend

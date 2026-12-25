@@ -54,13 +54,20 @@ pub(crate) async fn once<H: ClientHandler>(
     client: &RunningService<RoleClient, H>,
     params: CallToolRequestParams,
 ) -> CallToolResponse {
-    tokio::time::timeout(
-        std::time::Duration::from_secs(60),
-        client.peer().call_tool_once(params),
-    )
-    .await
-    .expect("an answer in time")
-    .expect("a tools/call answer")
+    once_within(client, params, std::time::Duration::from_secs(60)).await
+}
+
+/// [`once`] with its own bound, for a call whose work grows with the test's
+/// size (#497): the bound only stops a hang.
+pub(crate) async fn once_within<H: ClientHandler>(
+    client: &RunningService<RoleClient, H>,
+    params: CallToolRequestParams,
+    limit: std::time::Duration,
+) -> CallToolResponse {
+    tokio::time::timeout(limit, client.peer().call_tool_once(params))
+        .await
+        .expect("an answer in time")
+        .expect("a tools/call answer")
 }
 
 pub(crate) fn input_required(response: CallToolResponse) -> InputRequiredResult {

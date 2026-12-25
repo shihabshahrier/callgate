@@ -580,8 +580,9 @@ fn note_wal(check: &mut Check, wal: &WalState, now_ms: u64) {
         Ok(counts) => {
             let _ = write!(
                 check.message,
-                "; journal WAL {size}: {} restart writes, {} closes at {} tried ({} fell \
-                 short), {} bound checkpoints, {} reader warnings",
+                "; journal WAL {size}: {} WAL restart writes, {} WAL restarts, {} closes at {} \
+                 tried ({} fell short), {} bound checkpoints, {} reader warnings",
+                counts.restart_writes,
                 counts.restarts,
                 counts.closes,
                 mib(callgate_journal::WAL_CLOSE_AT),
@@ -662,6 +663,7 @@ fn note_wal(check: &mut Check, wal: &WalState, now_ms: u64) {
                 "close_at_bytes": callgate_journal::WAL_CLOSE_AT,
                 "totals_read": wal.counts.is_ok(),
                 "totals_error": wal.counts.as_ref().err(),
+                "restart_writes": wal.counts.as_ref().ok().map(|c| c.restart_writes),
                 "restarts": wal.counts.as_ref().ok().map(|c| c.restarts),
                 "closes": wal.counts.as_ref().ok().map(|c| c.closes),
                 "short_closes": wal.counts.as_ref().ok().map(|c| c.short_closes),

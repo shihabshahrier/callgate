@@ -440,9 +440,21 @@ def test_ben_001_timing_a_journal_claiming_more_than_the_tool_time_keeps_the_gra
     assert durations and min(durations) >= 600000, durations
     efficiency = record["efficiency"]
     assert record["harness_error"] is None, record
+    # The grade stands, and the round ends as it would (the follow-up's
+    # item 4, from the tester's read 8039177476).
+    assert run.done.code == 0, run.done.err
+    assert record["success"]["passed"] is True, record["success"]
     error = efficiency["timing_error"]
     assert isinstance(error, str), record
     assert str(efficiency["tool_ms"]) in error, error
+    # And the journal's own figure: the union of its doctored intervals.
+    intervals = [
+        (_ms(call["result"]["at"]) - call["result"]["duration_ms"], _ms(call["result"]["at"]))
+        for document in run.raw(record["journal"])
+        for call in document["calls"]
+        if call["result"] is not None
+    ]
+    assert str(_union(intervals)) in error, (error, intervals)
     assert efficiency["callgate_ms"] is None, efficiency
     assert efficiency["approval_wait_ms"] is None, efficiency
     # The run and the report say how many attempts have no callgate time.
