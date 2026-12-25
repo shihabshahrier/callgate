@@ -3715,6 +3715,24 @@ async fn ended_within_a_minute(dir: &Path, run: &str) -> Vec<Value> {
     }
 }
 
+/// Waits until conversation `key` has counted `denials`, within a minute: a
+/// run's denial is counted only once its end is stored, so a call made as
+/// soon as the end shows may be decided before the count (#488).
+async fn counted_within_a_minute(dir: &Path, key: &str, denials: i64) {
+    let deadline = Instant::now() + LIMIT;
+    loop {
+        let counted = crate::support::denials_counted(dir, key).await;
+        if counted.is_some_and(|counted| counted >= denials) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{key} did not count {denials} denials within a minute: {counted:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 /// How a stored call's request is refused.
 #[derive(Debug, Clone, Copy)]
 enum Refused {
@@ -3769,6 +3787,8 @@ async fn app_002_c8_a_refused_stored_call_is_ended_by_the_sweep_and_counts_once(
         let ended = ended_within_a_minute(setup.path(), &run).await;
         assert_eq!(ended.len(), 1, "{how:?}, call {n}: {ended:?}");
         assert_eq!(ended[0]["code"], code, "{how:?}, call {n}: {ended:?}");
+        let denials = i64::try_from(n + 1).expect("a count");
+        counted_within_a_minute(setup.path(), "c1", denials).await;
         if n == 0 {
             let again = refund(&client, Some("c1"), order).await;
             assert_eq!(code_of(&again), code, "{how:?}: {again}");
@@ -3856,6 +3876,8 @@ async fn app_002_c8_a_sweep_never_ends_a_stored_call_its_process_still_runs(
         (call.await, run)
     };
     let ended = ended_within_a_minute(setup.path(), &run).await;
+    // Else the call below could be answered before the count it checks.
+    counted_within_a_minute(setup.path(), "c1", 1).await;
     let ping = call_tool(&client, Some("c1"), "svc.ping", json!({})).await;
     stop(child, client).await;
     assert!(

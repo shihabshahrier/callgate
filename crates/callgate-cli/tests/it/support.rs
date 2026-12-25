@@ -412,3 +412,24 @@ pub fn left_after(pattern: &str, within: std::time::Duration) -> Vec<String> {
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
 }
+
+/// The denials conversation `key` has counted, as the store in `dir` holds
+/// them.
+pub async fn denials_counted(dir: &std::path::Path, key: &str) -> Option<i64> {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(dir.join("journal.db"))
+                .read_only(true),
+        )
+        .await
+        .expect("open the store read-only");
+    let counted = sqlx::query_scalar("SELECT denials FROM conversations WHERE key = ?")
+        .bind(key)
+        .fetch_optional(&pool)
+        .await
+        .expect("read the conversation");
+    pool.close().await;
+    counted
+}
