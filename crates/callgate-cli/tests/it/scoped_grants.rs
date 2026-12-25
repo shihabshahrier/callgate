@@ -5075,3 +5075,165 @@ async fn app_004_an_approved_stored_one_call_run_allowed_outright_journals_its_a
         "request 1 was spent"
     );
 }
+
+// --- #503: a resumed call after the denial that ended its run gets one record ---------------
+//
+// Blocker 1 of the architect's read of `53d28816` on #503 (8060751476). A
+// stored batch `[ask 1, ask 2]`, both approved after the short wait, in a run
+// that one denial ends (`denials_per_run = 1`). Before it resumes, rule
+// `updates` denies ask 1's call: at the resume, that is a certain deny at
+// decision, so the run's end is certain before the batch acts on any call,
+// and ask 2 comes after it. Ask 2 is not acted on: not sent, its approval
+// not spent, and its request journaled as decided once (R4 of the re-check
+// of #291; gate.md, "every request a person answered gets its `approval`
+// record once, whether or not its call is sent"). That holds whether ask 2
+// would now be asked again, or a grant now covers it, or a rule now allows
+// it: the two last are where #503's new journaling and `journal_unacted`
+// could each write the record.
+
+/// How ask 2 stands when the run resumes.
+#[derive(Clone, Copy, Debug)]
+enum Ask2 {
+    /// A conversation grant made for another run in `c-1` covers it.
+    Granted,
+    /// Rule `prs` allows pull requests, from the restart of `serve`.
+    Allowed,
+    /// The gate would ask again (R4's own case, a guard).
+    StillAsked,
+}
+
+/// `[ask 1, ask 2]` through aliases, so each asks at runtime: a repository
+/// update, then a pull request titled `title`.
+fn update_then_pr(title: &str) -> Value {
+    json!({"code": format!(
+        "import asyncio\n\
+         up = gh.update_repo\n\
+         pr = gh.create_pull_request\n\
+         try:\n\
+         \x20   await asyncio.gather(up(owner='acme', name='docs'), pr(owner='acme', title='{title}'))\n\
+         except Exception:\n\
+         \x20   pass\n"
+    )})
+}
+
+/// [`POLICY`]'s rule `updates` denies repository updates from now on.
+fn updates_denied(setup: &Setup) {
+    rewrite(
+        setup,
+        "tools   = [\"gh.update_repo\"]\nverdict = \"ask\"\n",
+        "tools   = [\"gh.update_repo\"]\nverdict = \"deny\"\nreason  = \"Updates are closed.\"\n",
+    );
+}
+
+/// Run `run_id`'s chain, one line an entry (kind, tool, call sequence,
+/// verdict or answer), for a failure's message.
+fn chain_of(entries: &[Entry], run_id: &str) -> Vec<String> {
+    entries
+        .iter()
+        .filter(|e| e.run_id == run_id)
+        .map(|e| {
+            format!(
+                "{:?} {} seq={} {}{}",
+                e.kind,
+                e.data["tool"].as_str().unwrap_or(""),
+                e.data["sequence"],
+                e.data["verdict"].as_str().unwrap_or(""),
+                e.data["response"].as_str().unwrap_or("")
+            )
+        })
+        .collect()
+}
+
+#[rstest::rstest]
+#[case::a_grant_now_covers_it(Ask2::Granted)]
+#[case::a_rule_now_allows_it(Ask2::Allowed)]
+#[case::it_would_still_ask(Ask2::StillAsked)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_004_an_approved_stored_call_after_the_denial_that_ends_its_run_journals_its_approval_once(
+    #[case] ask_2: Ask2,
+) {
+    let setup = Setup::new("code", "[limits]\ndenials_per_run = 1");
+    stored_at_once(&setup);
+    let (child, client) = setup.serve(&[]).await;
+    let mut watch = setup.watch();
+    let first = direct(&client, "c-1", "execute_code", update_then_pr("first"))
+        .await
+        .expect("task");
+    assert_eq!(code_of(&first), "approval_pending", "{first}");
+    let (a, b) = (watch.next().await, watch.next().await);
+    let (update, pr) = if a.to_string().contains("gh.update_repo") {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    let run_one = run_of(&pr);
+    assert_eq!(run_of(&update), run_one, "one batch: {update} {pr}");
+    for request in [&update, &pr] {
+        watch
+            .answer(json!({"id": request["id"], "answer": "approve"}))
+            .await;
+    }
+    until_answered(&setup).await;
+    if let Ask2::Granted = ask_2 {
+        let second = direct(&client, "c-1", "execute_code", pr_script("second"))
+            .await
+            .expect("task");
+        assert_eq!(code_of(&second), "approval_pending", "{second}");
+        let two = watch.next().await;
+        let run_two = run_of(&two);
+        watch.grant(&two, "conversation", &["owner"], None).await;
+        until_answered(&setup).await;
+        let made = resume_in(&client, "c-1", &run_two).await;
+        assert_ne!(made["isError"], json!(true), "run 2: {made}");
+        assert_eq!(
+            setup.grants().len(),
+            1,
+            "no live grant covers ask 2: {:?}",
+            setup.grants()
+        );
+    }
+    stop(child, client).await;
+    updates_denied(&setup);
+    if let Ask2::Allowed = ask_2 {
+        prs_allowed(&setup);
+    }
+    let before = titles(&setup);
+    let (child, client) = setup.serve(&[]).await;
+    let resumed = resume_in(&client, "c-1", &run_one).await;
+    stop(child, client).await;
+
+    let entries = journal_entries(setup.path()).await;
+    let chain = chain_of(&entries, &run_one);
+    assert_eq!(
+        code_of(&resumed),
+        "too_many_denials",
+        "{ask_2:?}: {resumed}; run 1: {chain:#?}"
+    );
+    let records = records_of(&entries, &pr["id"]);
+    assert_eq!(
+        records.len(),
+        1,
+        "{ask_2:?}: ask 2's `approval` records: {records:?}; run 1: {chain:#?}"
+    );
+    assert_eq!(records[0]["response"], "approved", "{ask_2:?}: {records:?}");
+    assert_eq!(
+        titles(&setup),
+        before,
+        "{ask_2:?}: ask 2's pull request was sent; run 1: {chain:#?}"
+    );
+    assert_eq!(
+        spends_of(&setup, &pr["id"]).await,
+        0,
+        "{ask_2:?}: ask 2's approval was spent"
+    );
+    assert_eq!(
+        records_of(&entries, &update["id"]).len(),
+        1,
+        "{ask_2:?}: ask 1's `approval` records; run 1: {chain:#?}"
+    );
+    assert_eq!(
+        setup.received("update_repo"),
+        Vec::<Value>::new(),
+        "{ask_2:?}: ask 1's update was sent"
+    );
+}
