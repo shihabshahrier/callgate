@@ -1906,6 +1906,68 @@ async fn app_008_an_expiry_whose_record_is_not_stored_leaves_the_run_to_a_later_
     assert_eq!(setup.denials().await, 1, "the expiry was not counted once");
 }
 
+#[rstest::rstest]
+#[case::denial("deny", "fail:add_conversation_denial")]
+#[case::reset("approve", "fail:reset_conversation_denials")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_a_plan_answer_the_store_cannot_count_leaves_the_run_to_a_later_claimer(
+    #[case] verdict: &str,
+    #[case] fails: &str,
+) {
+    // Item 2b. One denial in c1 for the approval's case. A person answers
+    // the stored plan; `resume_run` journals the answer, finds its record
+    // in the chain and the mark unset, and the store cannot count it
+    // (`fail:add_conversation_denial` for the denial, `fail:reset_…` for
+    // the approval's reset). The claimer marks nothing, answers
+    // `journal_error` and leaves the row to its lease: the run neither
+    // goes on nor ends. (Mutant: the count's `Err` becomes `Ok(())`, and
+    // the run ends or runs with its answer never counted.) The next
+    // `serve`'s `resume_run`, once the lease passed, counts it once, and
+    // the run ends denied or runs.
+    let approve = verdict == "approve";
+    let setup = Setup::new();
+    let (child, client) = setup.serve_failing("sweep_held", fails).await;
+    if approve {
+        blocked(&client).await;
+    }
+    let (run, request, _) = setup.stored_plan(&client).await;
+    setup.answer(verdict, &request);
+    let failed = resume_run(&client, &run).await;
+    let at_failure = (setup.records(&run, &request).await, setup.denials().await);
+    stop(child, client).await;
+    setup.lease_past(&run).await;
+    let (child, client) = setup.serve(Some("sweep_held")).await;
+    let ended = resume_run(&client, &run).await;
+    stop(child, client).await;
+    assert_eq!(
+        code(&failed).as_deref(),
+        Some("journal_error"),
+        "resume_run whose count the store could not make: {}",
+        texts(&failed)
+    );
+    assert_eq!(
+        at_failure,
+        ((1, 0, 0), i64::from(approve)),
+        "a count the store could not make, yet the run ended, or the count changed"
+    );
+    if approve {
+        refunded(&ended, "resume_run once the lease passed");
+    } else {
+        denied(&ended, "resume_run once the lease passed");
+    }
+    assert_eq!(
+        setup.records(&run, &request).await,
+        (1, 0, 1),
+        "the answer's record, and the run's end, not once"
+    );
+    assert_eq!(
+        setup.denials().await,
+        i64::from(!approve),
+        "the answer was not counted once"
+    );
+    assert_eq!(setup.received("refund"), usize::from(approve));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_008_an_approved_plan_over_a_chain_that_does_not_verify_resets_nothing() {
     // One denial in c1. A person approves the stored plan while `serve` is
