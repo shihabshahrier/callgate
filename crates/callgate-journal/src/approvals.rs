@@ -1209,4 +1209,91 @@ mod tests {
         crate::Store::close(&store).await;
         SqliteStore::open(&path).await.expect("open again");
     }
+
+    /// APP-008, item 2e of the delta read of #444 at `e1aa31fa`: in SQLite
+    /// a request's `counted` mark and the count it carries are one
+    /// transaction. A count that fails inside it, here on a conversation
+    /// row whose refused tools do not parse, leaves the mark unset and the
+    /// count as it was; once the row parses, the next count marks and
+    /// counts once. (Mutant: the mark committed, then the count made in a
+    /// second transaction, so a failed count leaves the mark set and the
+    /// answer never counted.)
+    #[tokio::test]
+    async fn app_008_a_count_that_fails_in_sqlite_leaves_the_mark_unset() {
+        const MINUTE: i64 = 60_000;
+        let dir = tempfile::tempdir().expect("a directory");
+        let store = SqliteStore::open(dir.path().join("journal.db"))
+            .await
+            .expect("a SQLite store");
+        approve(&store, "apr_1").await;
+        crate::Conversations::add_conversation_denial(&store, "c1", "svc.ping", 1_000, MINUTE)
+            .await
+            .expect("one denial");
+        let refused = |text: &'static str| {
+            let store = &store;
+            async move {
+                sqlx::query("UPDATE conversations SET refused = ?1 WHERE key = 'c1'")
+                    .bind(text)
+                    .execute(store.pool())
+                    .await
+                    .expect("the refused tools");
+            }
+        };
+        let counted = || async {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT counted FROM approvals WHERE approval_id = 'apr_1'",
+            )
+            .fetch_one(store.pool())
+            .await
+            .expect("the counted column")
+        };
+        let denial = crate::PlanCount::Denial("svc.refund".to_owned());
+        let count = |now: i64| {
+            crate::Conversations::count_plan_answer(
+                &store,
+                "apr_1",
+                Some("c1"),
+                &denial,
+                now,
+                MINUTE,
+            )
+        };
+        refused("not a list").await;
+        let failed = count(1_001).await;
+        assert!(
+            failed.is_err(),
+            "a count on a row that does not parse: {failed:?}"
+        );
+        assert_eq!(
+            counted().await,
+            0,
+            "the mark of a count that failed was set"
+        );
+        refused("[\"svc.ping\"]").await;
+        assert_eq!(
+            crate::Conversations::conversation_denials(&store, "c1", 1_002, MINUTE)
+                .await
+                .expect("read")
+                .count,
+            1,
+            "the count that failed changed the conversation"
+        );
+        assert!(
+            count(1_003).await.expect("count"),
+            "the count once the row parses did not mark"
+        );
+        assert!(
+            !count(1_004).await.expect("count"),
+            "the request was marked twice"
+        );
+        assert_eq!(counted().await, 1);
+        assert_eq!(
+            crate::Conversations::conversation_denials(&store, "c1", 1_005, MINUTE)
+                .await
+                .expect("read")
+                .count,
+            2,
+            "the answer was not counted once"
+        );
+    }
 }
