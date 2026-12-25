@@ -459,6 +459,10 @@ async fn ended(reader: &JournalReader, run_id: &str, entries: &[Entry]) -> Resul
             }
             Some("abandoned") => "it was abandoned: callgate stopped before it recorded the end",
             Some("expired") => "its approval request expired, and no serve has ended it yet",
+            Some("closed") => {
+                "one of its approval requests is missing from the store, and no serve has ended \
+                 it yet"
+            }
             Some("denied") => {
                 "a person denied the request it waits for, and no serve has ended it yet"
             }
