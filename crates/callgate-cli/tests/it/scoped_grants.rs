@@ -1989,60 +1989,64 @@ async fn app_004_the_offer_is_bounded_as_the_shown_arguments_are() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn app_004_no_grant_is_offered_when_two_keys_show_the_same() {
-    // F6: what the person reads and what is granted must be the same list.
-    // Two keys of 206 characters with the same first 200, cut there, and the
-    // same first 8 hex digits of their SHA-256 (`f9887999`, found by a
-    // birthday search) show as the same text, so the item offers no grant,
-    // and a grant answer for it is refused (the request stays pending;
-    // denied here). Since #403 a key's own backslash is escaped and a cut
-    // key names its digest, so this is the one way two keys still show
-    // alike: `k<ESC>` and the text `k\u{1b}`, this test's keys before, show
-    // apart.
+async fn app_004_two_keys_once_shown_alike_are_shown_apart() {
+    // F6 of the review of #289: what the person reads and what is granted
+    // must be the same list, so two keys that show as one text offer no
+    // grant. A of the architect's delta read of #509 at `67cdeb25`
+    // (8077092496) makes a key's shown name one-to-one instead: a key's own
+    // backslash is escaped, and a cut key ends `…` and 32 hex digits of its
+    // SHA-256. So each pair that showed alike, or could be made to, is
+    // shown apart, both arguments present, in the request's body (which the
+    // callback gets too) and in its text:
+    // - `k<ESC>` and the text `k\u{1b}`;
+    // - two keys alike in their first 200 characters;
+    // - a key cut at its 192nd unit (U+10FFFF shows as 10 characters), and
+    //   the 200 characters an 8-digit cut showed for it, which are not cut.
     let base = "k".repeat(200);
-    let (one, two) = (format!("{base}0131cc"), format!("{base}013deb"));
+    let cut = format!("{}\u{10ffff}tail", "k".repeat(191));
+    let digest8: String = <sha2::Sha256 as sha2::Digest>::digest(cut.as_bytes())
+        .iter()
+        .take(4)
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let pairs = [
+        ("k\u{1b}".to_owned(), "k\\u{1b}".to_owned()),
+        (format!("{base}1"), format!("{base}2")),
+        (cut.clone(), format!("{}…{digest8}", "k".repeat(191))),
+    ];
     let setup = Setup::new("passthrough", "");
     let (child, client) = setup.serve(&[]).await;
     let mut watch = setup.watch();
-    let asked = direct(
-        &client,
-        "c-1",
-        "gh__create_pull_request",
-        json!({one.as_str(): "a", two.as_str(): "b"}),
-    );
-    let request = watch.next().await;
-    // The body `watch` prints, which the callback gets too, offers nothing
-    // either: no scope and no `offer` (the MCP form is
-    // `app_004_the_flat_form_offers_no_grant_when_two_keys_show_the_same`).
-    let offered = (
-        request["items"][0]["scopes"].clone(),
-        request["items"][0].get("offer").cloned(),
-    );
-    watch
-        .answer(
-            json!({"id": request["id"], "answer": "grant", "item": 1, "scope": "conversation",
-                       "constraints": request["items"][0]["offer"]}),
-        )
-        .await;
-    watch
-        .answer(
-            json!({"id": request["id"], "answer": "grant", "item": 1, "scope": "conversation",
-                       "constraints": {}}),
-        )
-        .await;
-    watch.deny(&request).await;
-    let asked = asked.await.expect("task");
+    let mut wrong = Vec::new();
+    for (one, two) in &pairs {
+        let asked = direct(
+            &client,
+            "c-1",
+            "gh__create_pull_request",
+            json!({one.as_str(): "a", two.as_str(): "b"}),
+        );
+        let request = watch.next().await;
+        watch.deny(&request).await;
+        let asked = asked.await.expect("task");
+        let case = format!("{one:?} and {two:?}");
+        let mut values: Vec<&Value> = request["items"][0]["arguments"]
+            .as_object()
+            .map(|shown| shown.values().collect())
+            .unwrap_or_default();
+        values.sort_by_key(|value| value.to_string());
+        if values != [&json!("a"), &json!("b")] {
+            wrong.push(format!("{case}: the body shows {values:?}: {request}"));
+        }
+        let text = request["text"].as_str().unwrap_or_default();
+        if !(text.contains("=\"a\"") && text.contains("=\"b\"")) {
+            wrong.push(format!("{case}: the text shows one: {text:?}"));
+        }
+        if code_of(&asked) != "approval_denied" {
+            wrong.push(format!("{case}: {asked}"));
+        }
+    }
     stop(child, client).await;
-    let kept: Vec<serde_json::Map<String, Value>> = rows(&setup)
-        .await
-        .into_iter()
-        .map(|g| g.constraints)
-        .collect();
-    let text = request["text"].as_str().unwrap_or_default();
-    assert!(!text.contains("[grant"), "a grant is offered: {text:?}");
-    assert_eq!(offered, (json!([]), None), "a grant is offered: {request}");
-    assert!(kept.is_empty(), "a grant was made: {kept:?}");
-    assert_eq!(code_of(&asked), "approval_denied", "{asked}");
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 // F7: a run grant ends with its run.
