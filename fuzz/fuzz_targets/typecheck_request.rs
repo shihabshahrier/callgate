@@ -6,10 +6,14 @@
 //! a server's stubs, gives an answer: no panic, no hang past the pre-scan's
 //! bounds, whatever the script holds. A tree deeper than the type check's
 //! depth bound, as `callgate_proto::tree` measures it, never reaches ty:
-//! the answer is "not checked (bounds)" (test f of 8045485017).
+//! the answer is "not checked (bounds)" (test f of 8045485017). Nor does a
+//! stub section past the type check's bounds: a checked answer names it in
+//! `left_out` (F2 of the architect's read of `6b650915` on #251). The input
+//! is also read as a server's stub section, under a script that calls it.
 #![no_main]
 
-use callgate_proto::prescan::Bounds;
+use callgate_proto::prescan::{Bounds, prescan};
+use callgate_proto::python::stub_sections;
 use callgate_proto::typecheck::{CheckRequest, CheckerMessage, Unchecked, decode_check_request};
 use libfuzzer_sys::fuzz_target;
 
@@ -27,7 +31,8 @@ fuzz_target!(|data: &[u8]| {
     stacker::grow(callgate_typecheck::STACK_BYTES, || checked(data));
 });
 
-/// The target's work: `data` as frames, then as a script.
+/// The target's work: `data` as frames, then as a script, then as a stub
+/// section.
 fn checked(data: &[u8]) {
     let mut checker = callgate_typecheck::Checker::default();
     // As frames, as the checker reads its stdin.
@@ -45,6 +50,34 @@ fn checked(data: &[u8]) {
             callable: vec!["repo.list_issues".into(), "repo.count".into()],
         });
         checked_within_the_bound(script, &answer);
+        // As a server's stub section, under a script that calls it.
+        let stubs = format!("{STUBS}# server: fuzzed · 1 tool\n{script}");
+        let answer = checker.check(&CheckRequest {
+            script: "print(fuzzed.pick(choice='v1'))\nrepo.count(limit=1)\n".into(),
+            stubs: stubs.clone(),
+            callable: vec!["repo.count".into(), "fuzzed.pick".into()],
+        });
+        sections_within_the_bounds(&stubs, &answer);
+    }
+}
+
+/// F2 of the architect's read of `6b650915` on #251: a stub section past
+/// the type check's bounds never reaches the signatures' parse or ty, so a
+/// checked answer names its module in `left_out`. For a script the checker
+/// reads whole, as the fixed one here is: a script past its bounds, or
+/// one that does not parse, is answered before any section is read.
+fn sections_within_the_bounds(stubs: &str, answer: &CheckerMessage) {
+    let CheckerMessage::Checked { left_out, .. } = answer else {
+        return;
+    };
+    for section in stub_sections(stubs) {
+        let past = prescan(&section.source, &Bounds::TYPE_CHECK).is_err()
+            || callgate_proto::tree::depth_of(&section.source) > Bounds::TYPE_CHECK.depth;
+        assert!(
+            !past || left_out.contains(&section.module),
+            "section {} past the bounds was read: {answer:?}",
+            section.module
+        );
     }
 }
 

@@ -6,6 +6,10 @@
 //!   refuses a script that nests or chains past [`Bounds::TYPE_CHECK`]
 //!   before anything recurses over it: the checker would overflow its stack
 //!   or run for minutes. Such a script is not checked, and runs unchecked.
+//!   Each stub section passes the same scan, measure and teardown before
+//!   its signatures are read or ty sees it, since its text comes from
+//!   server schemas: one past them is left out, and the others are checked
+//!   (F2 of the architect's read of `6b650915` on #251).
 //! - **One script at a time.** The checker's database keeps the stubs while
 //!   they stay the same (a new database for new stubs), and the script is
 //!   always written to the same path, so no earlier script can be resolved
@@ -144,6 +148,12 @@ impl Checker {
         let lines = Lines::new(&request.script);
         let mut found = Found::default();
         for diagnostic in &diagnostics {
+            // Past the count's bound the total says "at least", and the
+            // rest are counted in it, not located (F3 of the architect's
+            // read of `6b650915` on #251).
+            if found.more {
+                break;
+            }
             for finding in classify(diagnostic, &sites, &stubs, &callable, &lines) {
                 found.add(finding);
             }
@@ -154,7 +164,10 @@ impl Checker {
 
 /// The findings of one check: at most [`MAX_FINDINGS`] kept, the first by
 /// line, and every distinct one counted (D2 of the architect's review of
-/// #251: never all built, then cut). By line; on a line, the cause before
+/// #251: never all built, then cut), up to [`MAX_FINDINGS_COUNTED`]. Once
+/// one more comes, the check reads no further diagnostic: the total says
+/// "at least", and the findings kept are the first by line of those read
+/// (F3 of the architect's read of `6b650915`). By line; on a line, the cause before
 /// its consequences: a misnamed argument (`repository=`) also leaves the
 /// right one (`repo`) missing, and the text names the first.
 #[derive(Default)]
@@ -270,7 +283,9 @@ impl Stubs {
     /// differently: its source does not parse here (the worker still binds
     /// its functions), or its module's name is one the checker cannot take,
     /// such as a module the sandbox provides (`json`, `time`, `re`), which a
-    /// script may import in its place.
+    /// script may import in its place. A section past the type check's
+    /// bounds is left out too, so neither its signatures' parse nor ty ever
+    /// reads it ([`read_section`]).
     fn new(text: &str) -> Stubs {
         let mut sections = Vec::new();
         let mut functions = BTreeMap::new();
@@ -283,7 +298,7 @@ impl Stubs {
                 left_out.push(section.module);
                 continue;
             }
-            let Some(signatures) = signatures(&section.source) else {
+            let Some(signatures) = read_section(&section.source) else {
                 left_out.push(section.module);
                 continue;
             };
@@ -349,13 +364,33 @@ impl Stubs {
     }
 }
 
-/// The functions a stub section defines at its top level: each one's
-/// parameters' names, in order, and its `**` parameter last, as
-/// `**<name>`.
-fn signatures(source: &str) -> Option<BTreeMap<String, Parameters>> {
+/// The functions stub section `source` defines, read as a script is
+/// ([`Checker::check`]; F2 of the architect's read of `6b650915` on #251).
+/// The section's text comes from server schemas: an `anyOf` of constants
+/// is one `|` per member in one annotation. So the token pre-scan comes
+/// first, then the parse, and the tree is measured without recursion
+/// before anything reads it. `None`, and the section is left out (D-3),
+/// when it is past the type check's bounds or does not parse. Its tree is
+/// taken apart without recursion either way.
+fn read_section(source: &str) -> Option<BTreeMap<String, Parameters>> {
+    if prescan(source, &Bounds::TYPE_CHECK).is_err() {
+        return None;
+    }
+    let parsed =
+        ruff_python_parser::parse_unchecked_source(source, ruff_python_ast::PySourceType::Python);
+    let read = (tree::measure(parsed.syntax()).depth <= Bounds::TYPE_CHECK.depth
+        && parsed.has_valid_syntax())
+    .then(|| signatures(parsed.syntax()));
+    tree::teardown(parsed.into_syntax());
+    read
+}
+
+/// The functions a stub section's tree, `module`, defines at its top
+/// level: each one's parameters' names, in order, and its `**` parameter
+/// last, as `**<name>`.
+fn signatures(module: &ModModule) -> BTreeMap<String, Parameters> {
     let mut functions = BTreeMap::new();
-    let parsed = ruff_python_parser::parse_module(source).ok()?;
-    for statement in &parsed.syntax().body {
+    for statement in &module.body {
         let Stmt::FunctionDef(function) = statement else {
             continue;
         };
@@ -375,7 +410,7 @@ fn signatures(source: &str) -> Option<BTreeMap<String, Parameters>> {
         }
         functions.insert(function.name.to_string(), named);
     }
-    Some(functions)
+    functions
 }
 
 // --- the script's call sites ----------------------------------------------------------
@@ -412,11 +447,42 @@ struct Site {
     keywords: Vec<(String, TextRange, bool)>,
 }
 
-/// The script's calls, under every name the worker binds.
+/// The script's calls, under every name the worker binds, kept for
+/// lookups whose work does not grow with the number of calls (F3 of the
+/// architect's read of `6b650915` on #251): one diagnostic is placed by a
+/// binary search and a walk up the calls around it, at most as many as
+/// the tree is deep, which the type check's depth bound bounds.
 struct Sites {
+    /// By start, and of one start, the longer first: a call before the
+    /// calls inside it.
     sites: Vec<Site>,
-    /// The arguments of every call in the script, a tool call's or not.
+    /// Each site's nearest site around it, by index in `sites`.
+    site_parents: Vec<Option<usize>>,
+    /// The arguments of every call in the script, a tool call's or not, by
+    /// start (no two start at one `(`).
     arguments: Vec<TextRange>,
+    /// Each arguments' nearest arguments around them, by index.
+    argument_parents: Vec<Option<usize>>,
+}
+
+/// Each range's nearest range around it, by index, for `ranges` sorted by
+/// start and, of one start, the longer first. Ranges of a syntax tree's
+/// nodes are nested or apart; two that touch (one ending where the next
+/// starts) are apart.
+fn parents(ranges: impl Iterator<Item = TextRange>) -> Vec<Option<usize>> {
+    let mut parents = Vec::new();
+    let mut open: Vec<(usize, TextRange)> = Vec::new();
+    for (index, range) in ranges.enumerate() {
+        while open
+            .last()
+            .is_some_and(|(_, around)| !around.contains_range(range))
+        {
+            open.pop();
+        }
+        parents.push(open.last().map(|(around, _)| *around));
+        open.push((index, range));
+    }
+    parents
 }
 
 impl Sites {
@@ -444,30 +510,61 @@ impl Sites {
         for statement in &module.body {
             calls.visit_stmt(statement);
         }
+        let mut sites = calls.sites;
+        sites.sort_by_key(|site| (site.range.start(), std::cmp::Reverse(site.range.end())));
+        let mut arguments = calls.arguments;
+        arguments.sort_by_key(|arguments| (arguments.start(), std::cmp::Reverse(arguments.end())));
         Sites {
-            sites: calls.sites,
-            arguments: calls.arguments,
+            site_parents: parents(sites.iter().map(|site| site.range)),
+            argument_parents: parents(arguments.iter().copied()),
+            sites,
+            arguments,
         }
     }
 
     /// Whether `offset` falls in the arguments of another call inside
     /// `site`'s arguments (A2 of the review of #251): a diagnostic there is
     /// about that call, such as `names.index(key)` in `limit=`, not about
-    /// the tool call around it.
+    /// the tool call around it. Such arguments start inside `site`'s, at or
+    /// before `offset`, and end at or after it; the last arguments to start
+    /// there is one of them, or inside one, so the walk up from it finds
+    /// one if any is there.
     fn in_inner_call(&self, site: &Site, offset: TextSize) -> bool {
-        self.arguments.iter().any(|arguments| {
-            *arguments != site.arguments
-                && site.arguments.contains_range(*arguments)
-                && arguments.contains_inclusive(offset)
-        })
+        let within = site.arguments;
+        let last = offset.min(within.end() - TextSize::from(1));
+        let mut at = self
+            .arguments
+            .partition_point(|arguments| arguments.start() <= last)
+            .checked_sub(1);
+        while let Some(index) = at {
+            let arguments = self.arguments[index];
+            if arguments.start() <= within.start() {
+                return false;
+            }
+            if arguments.end() >= offset {
+                return true;
+            }
+            at = self.argument_parents[index];
+        }
+        false
     }
 
-    /// The innermost call to a tool, or by a bare name, around `offset`.
+    /// The innermost call to a tool, or by a bare name, around `offset`:
+    /// the last site to start at or before it, or the nearest site around
+    /// that one which holds `offset`.
     fn around(&self, offset: TextSize) -> Option<&Site> {
-        self.sites
-            .iter()
-            .filter(|site| site.range.contains_inclusive(offset))
-            .min_by_key(|site| site.range.len())
+        let mut at = self
+            .sites
+            .partition_point(|site| site.range.start() <= offset)
+            .checked_sub(1);
+        while let Some(index) = at {
+            let site = &self.sites[index];
+            if site.range.contains_inclusive(offset) {
+                return Some(site);
+            }
+            at = self.site_parents[index];
+        }
+        None
     }
 }
 
@@ -662,39 +759,68 @@ impl Callable {
 }
 
 /// The script's lines, to turn a line and a column in characters into a
-/// byte offset.
-struct Lines<'a> {
-    text: &'a str,
+/// byte offset in constant time, whatever the column (F3 of the
+/// architect's read of `6b650915` on #251).
+struct Lines {
+    /// The byte offset where each line starts.
     starts: Vec<usize>,
+    /// For a text that is not all ASCII: the byte offset of each character,
+    /// then the text's length, and the character each line starts at. An
+    /// ASCII text's characters are its bytes.
+    chars: Option<(Vec<u32>, Vec<u32>)>,
+    len: usize,
 }
 
-impl<'a> Lines<'a> {
+impl Lines {
     /// Lines end at `\r\n`, a lone `\r` or `\n`, as Python's tokenizer, ty
     /// and Monty count them (D4 of the architect's review of #251), by the
     /// rule the plan counts them with too (D-5 of its delta read).
-    fn new(text: &'a str) -> Lines<'a> {
+    fn new(text: &str) -> Lines {
+        let starts = line_starts(text);
+        let chars = (!text.is_ascii()).then(|| {
+            let mut offsets: Vec<u32> = text
+                .char_indices()
+                .map(|(at, _)| u32::try_from(at).unwrap_or(u32::MAX))
+                .collect();
+            offsets.push(u32::try_from(text.len()).unwrap_or(u32::MAX));
+            let firsts = starts
+                .iter()
+                .map(|start| {
+                    let start = u32::try_from(*start).unwrap_or(u32::MAX);
+                    let first = offsets.partition_point(|offset| *offset < start);
+                    u32::try_from(first).unwrap_or(u32::MAX)
+                })
+                .collect();
+            (offsets, firsts)
+        });
         Lines {
-            text,
-            starts: line_starts(text),
+            starts,
+            chars,
+            len: text.len(),
         }
     }
 
-    /// The offset of 1-based `line` and `column` (in characters).
+    /// The offset of 1-based `line` and `column` (in characters): past the
+    /// text's end, its end.
     fn offset(&self, line: usize, column: usize) -> Option<TextSize> {
-        let start = *self.starts.get(line.checked_sub(1)?)?;
-        let rest = self.text.get(start..)?;
-        let within: usize = rest
-            .chars()
-            .take(column.checked_sub(1)?)
-            .map(char::len_utf8)
-            .sum();
-        TextSize::try_from(start + within).ok()
+        let line = line.checked_sub(1)?;
+        let start = *self.starts.get(line)?;
+        let within = column.checked_sub(1)?;
+        let at = match &self.chars {
+            None => start.saturating_add(within).min(self.len),
+            Some((offsets, firsts)) => {
+                let first = usize::try_from(*firsts.get(line)?).ok()?;
+                let index = first.saturating_add(within).min(offsets.len() - 1);
+                usize::try_from(offsets[index]).ok()?
+            }
+        };
+        TextSize::try_from(at).ok()
     }
 }
 
 /// The offset of a diagnostic's `{row, column}` location (1-based, the
 /// column in characters), when it has one.
-fn location_of(location: &Value, lines: &Lines<'_>) -> Option<TextSize> {
+fn location_of(location: &Value, lines: &Lines) -> Option<TextSize> {
     let row = usize::try_from(location["row"].as_u64()?).ok()?;
     let column = usize::try_from(location["column"].as_u64()?).ok()?;
     lines.offset(row, column)
@@ -706,7 +832,7 @@ fn classify(
     sites: &Sites,
     stubs: &Stubs,
     callable: &Callable,
-    lines: &Lines<'_>,
+    lines: &Lines,
 ) -> Vec<Finding> {
     let code = diagnostic["code"]
         .as_str()
@@ -764,11 +890,15 @@ fn classify(
                 expected: expected.clone(),
                 ..at(kind, tool.clone())
             };
-            // ty marks a keyword argument's whole range, from its name.
+            // ty marks a keyword argument's whole range, from its name. The
+            // keywords are in the source's order, and apart.
             let keyword_at = || {
-                site.keywords
-                    .iter()
-                    .find(|(_, range, _)| range.contains_inclusive(offset))
+                let after = site
+                    .keywords
+                    .partition_point(|(_, range, _)| range.start() <= offset);
+                site.keywords[..after]
+                    .last()
+                    .filter(|(_, range, _)| range.contains_inclusive(offset))
             };
             match code {
                 "unknown-argument" => keyword_at()
@@ -1570,6 +1700,82 @@ mod tests {
         );
     }
 
+    /// F3 of the architect's read of `6b650915` on #251: the lookups that
+    /// place a diagnostic, by binary search and a walk up the calls around
+    /// it, give what a scan of every call gives, at every offset of scripts
+    /// of nested, chained and side by side calls. A line and a column give
+    /// the offset a walk along the line's characters gives, on lines of
+    /// ASCII, of other scripts, and ended each way, past their end too.
+    #[test]
+    fn exe_005_the_lookups_agree_with_a_scan() {
+        let scripts = [
+            "repo.count(limit=f(g(1), h(2)(3)), x=k(1))\n",
+            "repo.list_issues(owner=a.b(c).d(e), repo=f(1)(2)(3))\nlookup(key=repo.count(limit=1))\n",
+            "x = [repo.count(limit=i) for i in f(g(h(1)))]\ny = repo.count(limit=(1, f(2), g(h(3), 4)))\n",
+            "repo.count(limit=1)(2)(repo.count(limit=f()))\nprint(repo.count(limit=1), lookup(key=2))\n",
+        ];
+        let stubs = Stubs::new(STUBS);
+        for script in scripts {
+            let parsed = ruff_python_parser::parse_module(script).expect("it parses");
+            let sites = Sites::of(parsed.syntax(), &stubs);
+            for offset in 0..=script.len() {
+                let offset = TextSize::try_from(offset).expect("small");
+                let scanned = sites
+                    .sites
+                    .iter()
+                    .filter(|site| site.range.contains_inclusive(offset))
+                    .min_by_key(|site| site.range.len());
+                assert_eq!(
+                    sites.around(offset).map(|site| site.range),
+                    scanned.map(|site| site.range),
+                    "{script:?} at {offset:?}"
+                );
+                for site in &sites.sites {
+                    let scanned = sites.arguments.iter().any(|arguments| {
+                        *arguments != site.arguments
+                            && site.arguments.contains_range(*arguments)
+                            && arguments.contains_inclusive(offset)
+                    });
+                    assert_eq!(
+                        sites.in_inner_call(site, offset),
+                        scanned,
+                        "{script:?}, site {:?}, at {offset:?}",
+                        site.range
+                    );
+                }
+            }
+        }
+        for text in [
+            "abc\ndef\r\nghi\rjk",
+            "x = 'ชื่อ'\r\ny = 'নাম্বার'\rz = 1\n\u{1F600}a\n",
+        ] {
+            let lines = Lines::new(text);
+            let starts = line_starts(text);
+            for line in 0..=starts.len() + 1 {
+                for column in 0..text.chars().count() + 3 {
+                    let walked = line
+                        .checked_sub(1)
+                        .and_then(|line| starts.get(line))
+                        .zip(column.checked_sub(1))
+                        .map(|(start, within)| {
+                            let at = start
+                                + text[*start..]
+                                    .chars()
+                                    .take(within)
+                                    .map(char::len_utf8)
+                                    .sum::<usize>();
+                            TextSize::try_from(at).expect("small")
+                        });
+                    assert_eq!(
+                        lines.offset(line, column),
+                        walked,
+                        "{text:?}: line {line}, column {column}"
+                    );
+                }
+            }
+        }
+    }
+
     /// D-4 of the delta read of #251 at `23a1ae57`: the cap bounds what the
     /// count holds, not only the findings kept. Past `MAX_FINDINGS_COUNTED`
     /// distinct findings the count holds no more, the total is one more,
@@ -1825,8 +2031,7 @@ mod tests {
             ("a conditional chain at the bound", "1 if 1 else "),
         ] {
             let shape = |n: usize| format!("x = {}1\n", link.repeat(n));
-            let admitted =
-                |n: usize| prescan(&shape(n), &b).is_ok() && depth(&shape(n)) <= b.depth;
+            let admitted = |n: usize| prescan(&shape(n), &b).is_ok() && depth(&shape(n)) <= b.depth;
             let (mut low, mut high) = (0, b.depth + 1);
             assert!(!admitted(high), "{name}: a link adds no level");
             while high - low > 1 {
