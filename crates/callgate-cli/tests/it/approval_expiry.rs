@@ -49,13 +49,20 @@ async fn until(limit: Duration, done: impl Fn() -> bool) {
 async fn app_005_a_script_whose_asks_nobody_answers_ends_within_its_timeouts() {
     // A 2026-07-28 client gets `input_required` for the script's first ask
     // and does not retry yet. Nobody answers anywhere, so each of the three
-    // asks ends at `timeout` (1 s), each refusal is caught, and the script
-    // reaches `svc.ping()` in about 3 s. Today the third ask blocks on the
-    // full input channel, before its wait, with wall time paused, so neither
-    // `timeout` nor `wall_ms` ends it and the ping never comes.
+    // asks ends at `timeout` (3 s), each refusal is caught, and the script
+    // reaches `svc.ping()` in about 9 s. Before APP-005's fix (#217) the
+    // third ask blocked on the full input channel, before its wait, with
+    // wall time paused, so neither `timeout` nor `wall_ms` ended it and the
+    // ping never came.
+    //
+    // `wall_ms` holds the asks to pausing the run's wall time: 9 s of waits
+    // would pass 5 s by 4 s if they counted. What the script does outside
+    // its asks has the rest, about half a second on a quiet box: 1 s or
+    // more of room on both sides at the box's load (#497, the rule of
+    // #488). With 1 s asks and `wall_ms = 1500` it failed at load 37 to 44.
     let setup = Setup::new(
-        "channels = [\"mcp\"]\ntimeout = \"1s\"",
-        "[execute.limits]\nwall_ms = 1500\n",
+        "channels = [\"mcp\"]\ntimeout = \"3s\"",
+        "[execute.limits]\nwall_ms = 5000\n",
     );
     let (child, client) = setup
         .serve_with(answering_client(), Revision::V2026_07_28)
@@ -70,11 +77,12 @@ async fn app_005_a_script_whose_asks_nobody_answers_ends_within_its_timeouts() {
     let plan_state = plan.request_state.clone().expect("the plan's requestState");
     let asked = input_required(once(&client, retry(script.clone(), &plan_state, approve())).await);
     let state = asked.request_state.clone().expect("a requestState");
-    until(Duration::from_secs(20), || setup.received("ping") == 1).await;
+    // A stop for a hang only: the ping comes after about 9 s.
+    until(Duration::from_secs(40), || setup.received("ping") == 1).await;
     assert_eq!(
         setup.received("ping"),
         1,
-        "the script never got past its asks (timeout 1 s each, wall_ms 1500)"
+        "the script never got past its asks (timeout 3 s each, wall_ms 5000)"
     );
     assert_eq!(setup.received("refund"), 0);
 
