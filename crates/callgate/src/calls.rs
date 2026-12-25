@@ -7443,7 +7443,9 @@ mod tests {
         let (calls, approval_id, grant, _kept) = approved_plan_grant(run).await;
         let stale = Some(calls.take_claim(run));
         let holder = Some(calls.take_claim(run));
-        calls.make_plan_grants(run, holder, &approval_id).await;
+        calls
+            .make_plan_grants(run, holder, None, &approval_id)
+            .await;
         assert_eq!(
             live_grant_ids(&calls).await,
             std::slice::from_ref(&grant),
@@ -7453,7 +7455,7 @@ mod tests {
         // Its end, under the holder's claim, ends its run grants.
         calls.end_run_grants(run).await;
         assert!(live_grant_ids(&calls).await.is_empty());
-        calls.make_plan_grants(run, stale, &approval_id).await;
+        calls.make_plan_grants(run, stale, None, &approval_id).await;
         assert!(
             live_grant_ids(&calls).await.is_empty(),
             "a stale claimer made a grant for a finished run"
@@ -7470,7 +7472,9 @@ mod tests {
         let (calls, approval_id, grant, _kept) = approved_plan_grant(run).await;
         let stale = Some(calls.take_claim(run));
         let holder = Some(calls.take_claim(run));
-        calls.make_plan_grants(run, holder, &approval_id).await;
+        calls
+            .make_plan_grants(run, holder, None, &approval_id)
+            .await;
         assert_eq!(
             live_grant_ids(&calls).await,
             std::slice::from_ref(&grant),
@@ -7485,7 +7489,7 @@ mod tests {
                 .expect("revoke")
                 .is_some()
         );
-        calls.make_plan_grants(run, stale, &approval_id).await;
+        calls.make_plan_grants(run, stale, None, &approval_id).await;
         assert!(
             live_grant_ids(&calls).await.is_empty(),
             "the revoked grant is live again"
