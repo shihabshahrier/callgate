@@ -1366,16 +1366,22 @@ mod tests {
         let dir = tempfile::tempdir().expect("dir");
         let flag = dir.path().join("works");
         // Fails until the file `works` exists, then is a checker that
-        // answers nothing (a crash after the start, which is no failed
-        // start).
+        // answers its check, clean, and stays. One that answered nothing
+        // would be a crash after the start, which now counts toward the
+        // backoff too (F4 of the architect's read of `6b650915`).
         let ready = format!(
             r#"{{"type":"ready","protocol":{}}}"#,
             callgate_proto::PROTOCOL_VERSION
         );
+        let clean = r#"{"type":"checked","findings":[],"findings_total":0,"left_out":[]}"#;
         let script = format!(
-            "if [ ! -e '{flag}' ]; then exit 1; fi\nprintf '\\000\\000\\000\\{len:03o}{ready}'\nexit 0",
+            "if [ ! -e '{flag}' ]; then exit 1; fi\n\
+             printf '\\000\\000\\000\\{len:03o}{ready}'\n\
+             printf '\\000\\000\\000\\{clean_len:03o}{clean}'\n\
+             exec cat >/dev/null",
             flag = flag.display(),
             len = ready.len(),
+            clean_len = clean.len(),
         );
         let program = fake_checker(dir.path(), "flaky", false, &script);
         let checks = Arc::new(TypeChecks::with_limits(
@@ -1392,11 +1398,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(400)).await;
         let (checked, _) =
             check_within(&checks, Duration::from_secs(5), Duration::from_secs(10)).await;
-        assert_eq!(
-            checked,
-            Checked::Unchecked(Cause::Crash),
-            "it started, then answered nothing"
-        );
+        assert_eq!(checked, Checked::Clean, "it started, then answered");
         assert_eq!(checks.state(), State::Up);
     }
 
