@@ -24,3 +24,8 @@
   unchecked: it runs, the gate still decides every call, and the journal records why. After
   three failed starts in a row `serve` stops starting checkers for a backoff that doubles up to
   5 minutes, and scripts in it run unchecked (`unavailable`).
+- The type checker measures a script's tree after the parse, without recursion, before its
+  syntax errors are read and before its type engine sees it: a tree deeper than 2,000 levels is
+  not checked, and every tree is taken apart without recursion, so a script whose syntax errors
+  make a deep tree (`x = yield 1, yield 1, …`) cannot abort the checker (#486). It checks on a
+  64 MiB stack of its own, whatever stack limit its process inherits.

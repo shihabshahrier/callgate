@@ -51,19 +51,20 @@
 //!   each, a comprehension, a slice's or a dict's `:`, an `as`), and its
 //!   deepest bracket level, or a leaf; a bracket level adds the nodes its
 //!   kind may put above its items ([`Frame`]); a statement adds the module,
-//!   itself, and two for each block around it. [`tree_depth`] measures the
-//!   real depth, without recursion, for the tests and the fuzz targets'
-//!   invariant: a script within its bounds has a tree within
-//!   [`Bounds::depth`].
+//!   itself, and two for each block around it. This estimate is an early
+//!   exit, not a guarantee (rule 5 of 8045485017): the parser builds a
+//!   whole tree for a script with syntax errors too, and its error recovery
+//!   can make one deeper than any count of tokens (`x = yield 1, yield 1,
+//!   …`). So each caller measures the tree after the parse, without
+//!   recursion ([`crate::tree::measure`]), and refuses it past
+//!   [`Bounds::depth`] (#486).
 //!
 //! The operator and chain counts are summed over the open brackets: a chain
 //! inside a call inside a chain deepens the tree by both. Every bound is
 //! deterministic: the same script passes or fails on any machine.
 
-use ruff_python_ast::AnyNodeRef;
 use ruff_python_ast::token::TokenKind;
-use ruff_python_ast::visitor::source_order::{SourceOrderVisitor, TraversalSignal};
-use ruff_python_parser::{Mode, ParseOptions, lexer};
+use ruff_python_parser::{Mode, lexer};
 
 /// The most a script may nest and chain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,17 +75,20 @@ pub struct Bounds {
     pub operators: usize,
     /// Postfix operations in a chain, summed over the open brackets.
     pub postfix: usize,
-    /// The depth of the tree the parser builds, as the scan bounds it.
+    /// The depth of the tree the parser builds: the scan's estimate is an
+    /// early exit, and the caller measures the tree itself against it.
     pub depth: usize,
 }
 
 impl Bounds {
-    /// The type checker's bounds (#228: the ruling on the spike). At these,
-    /// nothing overflows the checker's 8 MiB stack: 200 nested calls around
-    /// a 999-term chain (a tree about 1,400 deep) check in 0.02 s, where 3000
-    /// terms in one chain abort it and an attribute chain of 2000 takes 10 s.
-    /// The depth bound sits under the abort, and over that spike's shape,
-    /// which the scan bounds at 1,804.
+    /// The type checker's bounds (#228: the ruling on the spike). The spike
+    /// found 200 nested calls around a 999-term chain (a tree about 1,400
+    /// deep) checked in 0.02 s, where 3000 terms in one chain aborted an
+    /// 8 MiB stack and an attribute chain of 2000 took 10 s. The depth bound
+    /// sits under the abort, and over that spike's shape, which the scan
+    /// estimates at 1,804. The checker checks on a stack of its own named
+    /// size (`callgate_typecheck::STACK_BYTES`), proven against the deepest
+    /// scripts these bounds admit (ruling 8044945570 on #251).
     pub const TYPE_CHECK: Bounds = Bounds {
         nesting: 200,
         operators: 1000,
@@ -417,7 +421,7 @@ pub fn prescan(source: &str, bounds: &Bounds) -> Result<(), Exceeded> {
 }
 
 /// [`prescan`]'s work: the deepest tree its statements may have, as the
-/// scan bounds it, once every bound held.
+/// scan estimates it, once every bound held.
 fn scan(source: &str, bounds: &Bounds) -> Result<usize, Exceeded> {
     let mut lexer = lexer::lex(source, Mode::Module);
     let mut counts = Counts {
@@ -732,33 +736,6 @@ fn cannot_end_primary(kind: TokenKind) -> bool {
             | T::With
             | T::Yield
     )
-}
-
-/// The depth of the tree the parser builds of `source`, errors included:
-/// the most nodes on a path from the module down, every node `ruff`'s
-/// source-order visitor enters counted. Measured without recursion, for the
-/// tests and the fuzz targets' invariant (D-1 of the delta read of #251).
-/// The parser and the tree's drop recurse, so call it on a thread whose
-/// stack holds the tree.
-pub fn tree_depth(source: &str) -> usize {
-    /// Collects a node's children, and enters none of them.
-    struct Children<'a>(Vec<AnyNodeRef<'a>>);
-    impl<'a> SourceOrderVisitor<'a> for Children<'a> {
-        fn enter_node(&mut self, node: AnyNodeRef<'a>) -> TraversalSignal {
-            self.0.push(node);
-            TraversalSignal::Skip
-        }
-    }
-    let parsed = ruff_python_parser::parse_unchecked(source, ParseOptions::from(Mode::Module));
-    let mut deepest = 0;
-    let mut stack = vec![(AnyNodeRef::from(parsed.syntax()), 1)];
-    while let Some((node, at)) = stack.pop() {
-        deepest = deepest.max(at);
-        let mut children = Children(Vec::new());
-        node.visit_source_order(&mut children);
-        stack.extend(children.0.into_iter().map(|child| (child, at + 1)));
-    }
-    deepest
 }
 
 #[cfg(test)]
