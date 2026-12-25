@@ -21,8 +21,9 @@
 //!   under the script that just finished; one started for a script that
 //!   ran out of budget still joins the idle ones.
 //! - **Backoff.** After [`FAILED_STARTS`] failures in a row, starts that
-//!   failed or checks that ended by their budget (A-7 of the delta read of
-//!   #251), scripts are not checked (`unavailable`) for a backoff that
+//!   failed, checks that ended by their budget (A-7 of the delta read of
+//!   #251) or checkers that stopped mid-check or answered what their
+//!   request cannot hold (F4 of the read of `6b650915`), scripts are not checked (`unavailable`) for a backoff that
 //!   starts at [`BACKOFF_FIRST`] and doubles to [`BACKOFF_MOST`]. Then one
 //!   check is tried, and no other until it ends: a start that succeeds
 //!   ends the backoff, and a failure begins the next, doubled. Only a check
@@ -95,8 +96,9 @@ const EXPECTED_SHOWN: usize = 16;
 /// fails says why with (D1 of the architect's review of #251).
 const STDERR_TAIL_BYTES: usize = 2048;
 
-/// Failures in a row, starts that fail or checks that end by their
-/// budget, before checks stop for a backoff.
+/// Failures in a row, starts that fail, checks that end by their budget,
+/// or checkers that stop mid-check or answer what their request cannot
+/// hold, before checks stop for a backoff.
 pub(crate) const FAILED_STARTS: u32 = 3;
 
 /// Unchecked scripts in one session before the log warns, once.
@@ -162,8 +164,9 @@ struct Process {
 }
 
 /// The state of `serve`'s type check, as the tests read it. `doctor`, in
-/// a process of its own, reads it from the journal instead: the latest
-/// script's `type_check` cause `unavailable`.
+/// a process of its own, reads it from the journal instead: the newest
+/// `type_check` record of cause `unavailable`, when no script run after it
+/// was checked (F5 of the architect's read of `6b650915` on #251).
 #[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum State {
@@ -340,6 +343,14 @@ impl TypeChecks {
         } else if checked == Checked::Unchecked(Cause::Timeout) {
             // It ended by its budget: a failure, as a failed start is (A-7).
             self.failed("a check ran out of its budget", PauseReason::Budget);
+        } else if checked == Checked::Unchecked(Cause::Crash) {
+            // A checker that started and then stopped, or answered what its
+            // request cannot hold: a failure too, of its own reason (F4 of
+            // the architect's read of `6b650915`).
+            self.failed(
+                "a checker stopped mid-check, or answered what its request cannot hold",
+                PauseReason::Crash,
+            );
         }
         drop(trial);
         match kept {
@@ -384,8 +395,9 @@ impl TypeChecks {
         starts.trying || starts.until.is_some_and(|until| Instant::now() < until)
     }
 
-    /// One failure more in a row, a start that failed or a check that
-    /// ended by its budget (A-7), for `reason`: the [`FAILED_STARTS`]th, or
+    /// One failure more in a row, a start that failed, a check that ended
+    /// by its budget (A-7) or a checker that crashed in a check (F4), for
+    /// `reason`: the [`FAILED_STARTS`]th, or
     /// any after it once the window has passed, begins a window of the next
     /// backoff, which doubles, and names its reason. A failure within a
     /// window does not lengthen it.
@@ -809,7 +821,13 @@ pub(crate) fn type_error(
         "run_id": run_id,
         "line": first.map(|(line, _)| line),
         "column": first.map(|(_, column)| column),
-        "tool": findings.first().map(|finding| shown(&finding.tool, secrets)),
+        // Cut as the other names are, so a name that grows when it is
+        // redacted and escaped never pushes the first error out of
+        // `errors` (F6 of the architect's read of `6b650915`).
+        "tool": findings.first().map(|finding| cut_bytes(
+            &shown(&finding.tool, secrets),
+            callgate_proto::typecheck::MAX_NAME_BYTES
+        )),
         "errors": [],
         "errors_total": total,
     });

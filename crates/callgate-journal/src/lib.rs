@@ -1463,6 +1463,10 @@ pub enum PauseReason {
     StartFailed,
     /// Checks ran out of their budget.
     Budget,
+    /// Checkers that started stopped mid-check, or answered what their
+    /// request cannot hold (F4 of the architect's read of `6b650915` on
+    /// #251): neither a failed start nor a spent budget.
+    Crash,
 }
 
 impl PauseReason {
@@ -1471,6 +1475,7 @@ impl PauseReason {
         match self {
             PauseReason::StartFailed => "start_failed",
             PauseReason::Budget => "budget",
+            PauseReason::Crash => "crash",
         }
     }
 }

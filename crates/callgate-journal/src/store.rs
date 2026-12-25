@@ -166,7 +166,7 @@ pub struct PauseSeen {
     pub run_id: String,
     /// Failures in a row when it was refused.
     pub failures: Option<u64>,
-    /// Why checks were paused: `start_failed` or `budget`.
+    /// Why checks were paused: `start_failed`, `budget` or `crash`.
     pub reason: Option<String>,
     /// When the pause was to end, by the host's clock.
     pub until_ms: Option<u64>,
@@ -1688,8 +1688,9 @@ impl JournalReader {
                 run_id,
                 failures: failures.and_then(|n| u64::try_from(n).ok()),
                 // A closed list: anything else is not shown.
-                reason: reason
-                    .filter(|reason| matches!(reason.as_str(), "start_failed" | "budget")),
+                reason: reason.filter(|reason| {
+                    matches!(reason.as_str(), "start_failed" | "budget" | "crash")
+                }),
                 until_ms: until_ms.and_then(|n| u64::try_from(n).ok()),
                 checked_since: checked != 0,
             }),
