@@ -238,7 +238,7 @@ class McpClient:
                 said = error.get("message") if isinstance(error, dict) else None
                 if not isinstance(said, str):
                     raise LinkError(f"callgate refused {method}, with an error of the wrong shape")
-                raise LinkError(f"callgate refused {method}: {said}")
+                raise LinkError(f"callgate refused {method}: {_named(said)}")
             result = message.get("result")
             if not isinstance(result, dict):
                 raise LinkError(f"callgate's answer to {method} has no result object")
