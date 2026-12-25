@@ -34,8 +34,10 @@ const SERVE_AS_KIB: u64 = 4_000_000;
 /// `serve`'s own resident memory, at most (criterion 1).
 const SERVE_RSS: u64 = 200 * 1024 * 1024;
 
-/// How long a call to another tool may take while a check grows.
-const OTHER_CALL: Duration = Duration::from_millis(500);
+/// The CPU time, in clock ticks of `/proc` (`CLK_TCK`, 100 a second on
+/// Linux), `serve`'s schema workers must have used on the check before the
+/// other call is sent: then the check is running (#497).
+const CHECK_RUNNING_TICKS: u64 = 5;
 
 /// The `anyOf` ring of the measurement on #338: 9 containers, and a value
 /// `depth` deep under `c`, whose innermost `{}` fails `required`.
@@ -207,10 +209,50 @@ fn direct(mode: &str, tool: &str, arguments: Value) -> (String, Value) {
     }
 }
 
+/// The CPU time `serve`'s schema workers (its children named for
+/// `callgate-schema-worker`) have used, in clock ticks.
+fn workers_cpu(serve: u32) -> u64 {
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return 0;
+    };
+    entries
+        .filter_map(|entry| {
+            let stat = std::fs::read_to_string(entry.ok()?.path().join("stat")).ok()?;
+            // `pid (comm) state ppid ...`: the name may hold spaces, so the
+            // fields are read after its last `)`.
+            let (head, rest) = stat.rsplit_once(')')?;
+            let comm = head.split_once('(')?.1;
+            let fields: Vec<&str> = rest.split_whitespace().collect();
+            let ppid: u32 = fields.get(1)?.parse().ok()?;
+            if ppid != serve || !comm.starts_with("callgate-schema") {
+                return None;
+            }
+            let utime: u64 = fields.get(11)?.parse().ok()?;
+            let stime: u64 = fields.get(12)?.parse().ok()?;
+            Some(utime + stime)
+        })
+        .sum()
+}
+
+/// Waits until `serve`'s schema workers have used [`CHECK_RUNNING_TICKS`]
+/// of CPU since `baseline`, within [`DEADLINE`]; false if they never did.
+async fn check_running(serve: u32, baseline: u64) -> bool {
+    let started = Instant::now();
+    while started.elapsed() < DEADLINE {
+        if workers_cpu(serve).saturating_sub(baseline) >= CHECK_RUNNING_TICKS {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    false
+}
+
 /// While the call of `evil` with `arguments` is checked, a `ping` is
-/// answered within [`OTHER_CALL`]; the `evil` call fails closed, naming a
-/// limit, and is never sent; the next `ping` works; `serve`'s own memory
-/// stays under [`SERVE_RSS`] and it is still running.
+/// answered: sent once the check is running (its worker has used CPU on
+/// it), its answer comes before the `evil` call's (#497: the order of the
+/// answers, not a wall bound that load breaks). The `evil` call fails
+/// closed, naming a limit, and is never sent; the next `ping` works;
+/// `serve`'s own memory stays under [`SERVE_RSS`] and it is still running.
 async fn assert_fails_closed(mode: &str, input: Value, arguments: Value) {
     let setup = Setup::new(mode, &input, &json!({"type": "object"}));
     let (mut child, client) = setup.serve().await;
@@ -218,17 +260,25 @@ async fn assert_fails_closed(mode: &str, input: Value, arguments: Value) {
     let (evil, evil_arguments) = direct(mode, "evil", arguments);
     let (ping, ping_arguments) = direct(mode, "ping", json!({}));
     let peer = client.peer().clone();
+    let baseline = workers_cpu(pid);
     let checked = tokio::spawn(async move {
         let started = Instant::now();
         let answer =
             tokio::time::timeout(DEADLINE, peer.call_tool(params(&evil, evil_arguments))).await;
-        (answer, started.elapsed())
+        let answered = Instant::now();
+        (answer, answered - started, answered)
     });
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    let check_ran = check_running(pid, baseline).await;
     let started = Instant::now();
     let other = call(&client, &ping, ping_arguments.clone()).await;
-    let other_took = started.elapsed();
-    let (answer, took) = checked.await.expect("the call's task");
+    let pinged = Instant::now();
+    let other_took = pinged - started;
+    let (answer, took, checked_at) = checked.await.expect("the call's task");
+    eprintln!(
+        "schema_worker {mode}: the check took {took:?}; the ping, sent while it ran, \
+         took {other_took:?}; its answer came {:?} before the check's",
+        checked_at.saturating_duration_since(pinged)
+    );
     let next = call(&client, &ping, ping_arguments).await;
     let grew = peak(pid);
     let running = child.try_wait().expect("status").is_none();
@@ -256,11 +306,29 @@ async fn assert_fails_closed(mode: &str, input: Value, arguments: Value) {
         "the refusal names no limit: {answer}"
     );
     assert!(took < DEADLINE, "took {took:?}");
+    if !text.contains("512 MiB") {
+        // A time limit was hit (#497): the check ran at least the smallest,
+        // 1 s of CPU, so the ping had a running check to be answered in.
+        assert!(
+            took >= Duration::from_secs(1),
+            "a time limit hit after {took:?}: {answer}"
+        );
+    }
     assert_eq!(setup.called("evil"), 0, "the server received the call");
-    let other = other.unwrap_or_else(|why| panic!("a ping while the check grew: {why}"));
     assert!(
-        other.to_string().contains("pong") && other_took < OTHER_CALL,
-        "a ping while the check grew took {other_took:?}: {other}"
+        check_ran,
+        "the schema workers used no CPU on the check within {DEADLINE:?}"
+    );
+    let other = other.unwrap_or_else(|why| panic!("a ping while the check grew: {why}"));
+    assert!(other.to_string().contains("pong"), "{other}");
+    // The property (#497): `serve` answered the ping while the check was
+    // still running, so the check is not on the task that answers. The
+    // ping was sent once the check ran, and its answer came first.
+    assert!(
+        pinged < checked_at,
+        "the ping, sent while the check ran, was answered {:?} after the check's answer \
+         (the check took {took:?}, the ping {other_took:?})",
+        pinged - checked_at
     );
     let next = next.unwrap_or_else(|why| panic!("the next ping: {why}"));
     assert!(next.to_string().contains("pong"), "{next}");

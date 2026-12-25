@@ -833,9 +833,10 @@ impl SqliteStore {
 /// its own commit, and the first commit after a restart cuts `-wal` back to
 /// [`WAL_FILE_LIMIT`](crate::WAL_FILE_LIMIT).
 pub(crate) fn serving_options(options: SqliteConnectOptions) -> SqliteConnectOptions {
-    options
-        .pragma("wal_autocheckpoint", "0")
-        .pragma("journal_size_limit", crate::WAL_FILE_LIMIT.to_string())
+    options.pragma("wal_autocheckpoint", "0").pragma(
+        "journal_size_limit",
+        crate::checkpoint::wal_bounds().file_limit.to_string(),
+    )
 }
 
 /// `<path>-wal`, where SQLite keeps the WAL of the database at `path`:
