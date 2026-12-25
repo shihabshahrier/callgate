@@ -26,23 +26,38 @@ pub enum ApprovalState {
     Denied,
     /// Expired unanswered.
     Expired,
+    /// Closed by [`ApprovalStore::close_approval`], still pending, for a run
+    /// that ended with no decision on it (item 1 of the architect's delta
+    /// read of #466 at `b757a8dd`; B of its read at `30ecad76`): nobody
+    /// decided it and it did not expire. No path journals an `approval`
+    /// record for it or counts it as a denial, and whoever finds its own
+    /// request closed reads its run as ended elsewhere. Stored as
+    /// `closed`; no store from before has one.
+    Closed,
 }
 
 impl ApprovalState {
-    /// `pending`, `approved`, `denied` or `expired`.
+    /// `pending`, `approved`, `denied`, `expired` or `closed`.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Pending => "pending",
             Self::Approved => "approved",
             Self::Denied => "denied",
             Self::Expired => "expired",
+            Self::Closed => "closed",
         }
     }
 
     fn parse(text: &str) -> Option<Self> {
-        [Self::Pending, Self::Approved, Self::Denied, Self::Expired]
-            .into_iter()
-            .find(|state| state.as_str() == text)
+        [
+            Self::Pending,
+            Self::Approved,
+            Self::Denied,
+            Self::Expired,
+            Self::Closed,
+        ]
+        .into_iter()
+        .find(|state| state.as_str() == text)
     }
 }
 
@@ -239,7 +254,8 @@ pub trait ApprovalStore: Send + Sync {
 
     /// Claims decided request `approval_id` once, as `claim`, by
     /// compare-and-set, whatever its answer: `true` for the first claim, and
-    /// `false` for any later one or while it is pending (APP-001: a plan's
+    /// `false` for any later one, or while it is pending or once it is
+    /// [`Closed`](ApprovalState::Closed) (APP-001: a plan's
     /// run goes on once, where its script waits or for a retry on another
     /// `serve`). A claim is kept beside the spends, under a number no item
     /// has.
@@ -251,6 +267,17 @@ pub trait ApprovalStore: Send + Sync {
     /// Only the process whose call waits for the request expires it, so no
     /// process writes into another's run (APP-005).
     async fn expire_approval(
+        &self,
+        approval_id: &str,
+        now_ms: u64,
+    ) -> Result<Option<ApprovalRow>, StoreError>;
+
+    /// Request `approval_id`, if it is still pending, made
+    /// [`Closed`](ApprovalState::Closed) at `now_ms` by compare-and-set,
+    /// whatever its expiry, and returned as stored now. A decided request is left as it is: `None`. For a run
+    /// that ended with no decision on it, under that run's claim (#462): its
+    /// other requests can do nothing, so no person is shown them.
+    async fn close_approval(
         &self,
         approval_id: &str,
         now_ms: u64,
@@ -369,10 +396,12 @@ impl ApprovalStore for MemoryStore {
 
     async fn claim_approval(&self, approval_id: &str, claim: u32) -> Result<bool, StoreError> {
         let mut approvals = self.approvals();
-        let decided = approvals
-            .rows
-            .get(approval_id)
-            .is_some_and(|row| row.state != ApprovalState::Pending);
+        let decided = approvals.rows.get(approval_id).is_some_and(|row| {
+            matches!(
+                row.state,
+                ApprovalState::Approved | ApprovalState::Denied | ApprovalState::Expired
+            )
+        });
         let key = (approval_id.to_owned(), claim);
         if !decided || approvals.spent.contains_key(&key) {
             return Ok(false);
@@ -395,6 +424,21 @@ impl ApprovalStore for MemoryStore {
             } else {
                 None
             }
+        }))
+    }
+
+    async fn close_approval(
+        &self,
+        approval_id: &str,
+        now_ms: u64,
+    ) -> Result<Option<ApprovalRow>, StoreError> {
+        let mut approvals = self.approvals();
+        Ok(approvals.rows.get_mut(approval_id).and_then(|row| {
+            (row.state == ApprovalState::Pending).then(|| {
+                row.state = ApprovalState::Closed;
+                row.decided_ms = Some(now_ms);
+                row.clone()
+            })
         }))
     }
 
@@ -609,12 +653,14 @@ impl ApprovalStore for SqliteStore {
         // (#373): a plan's claim never sleeps in SQLite's busy handler
         // behind another write of this `serve`.
         let _turn = self.write_turn().await?;
-        // As a spend, in one statement, for a request in any state but
-        // pending.
+        // As a spend, in one statement, for a request that was decided or
+        // expired: never a pending one, nor a closed one, which permits
+        // nothing.
         let done = sqlx::query(
             "INSERT INTO approval_spends (approval_id, item)
              SELECT ?1, ?2 WHERE EXISTS
-                 (SELECT 1 FROM approvals WHERE approval_id = ?1 AND state != 'pending')
+                 (SELECT 1 FROM approvals WHERE approval_id = ?1
+                  AND state IN ('approved', 'denied', 'expired'))
              ON CONFLICT DO NOTHING",
         )
         .bind(approval_id)
@@ -658,6 +704,45 @@ impl ApprovalStore for SqliteStore {
         row.decided_ms = Some(now_ms);
         let done = sqlx::query(
             "UPDATE approvals SET state = 'expired', data = ?1
+             WHERE approval_id = ?2 AND state = 'pending'",
+        )
+        .bind(row.to_json())
+        .bind(&row.approval_id)
+        .execute(&mut *transaction)
+        .await
+        .map_err(sql)?;
+        transaction.commit().await.map_err(sql)?;
+        // Decided meanwhile: it stays as it was decided.
+        Ok((done.rows_affected() == 1).then_some(row))
+    }
+
+    async fn close_approval(
+        &self,
+        approval_id: &str,
+        now_ms: u64,
+    ) -> Result<Option<ApprovalRow>, StoreError> {
+        let _turn = self.write_turn().await?;
+        // `BEGIN IMMEDIATE`, as `expire_approval`: the write lock before
+        // the read.
+        let mut transaction = self
+            .pool()
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(sql)?;
+        let pending =
+            sqlx::query("SELECT data FROM approvals WHERE approval_id = ?1 AND state = 'pending'")
+                .bind(approval_id)
+                .fetch_optional(&mut *transaction)
+                .await
+                .map_err(sql)?;
+        let Some(pending) = pending else {
+            return Ok(None);
+        };
+        let mut row = ApprovalRow::from_json(&pending.get::<String, _>("data"))?;
+        row.state = ApprovalState::Closed;
+        row.decided_ms = Some(now_ms);
+        let done = sqlx::query(
+            "UPDATE approvals SET state = 'closed', data = ?1
              WHERE approval_id = ?2 AND state = 'pending'",
         )
         .bind(row.to_json())
@@ -914,6 +999,168 @@ mod tests {
                 "{name}: {what} stays"
             );
         }
+    }
+
+    /// Item 5 of the review of #466: `close_approval` makes a pending
+    /// request [`Closed`](ApprovalState::Closed), whatever its expiry, and leaves a decided one, or
+    /// one closed already, as it is.
+    async fn closes_only_a_pending_request(store: &dyn ApprovalStore, name: &str) {
+        let mut pending = approved("apr_open");
+        pending.expires_at_ms = 1_000_000;
+        store.insert_approval(&pending).await.expect("insert");
+        approve(store, "apr_done").await;
+        let closed = store
+            .close_approval("apr_open", 2_000)
+            .await
+            .expect("close")
+            .unwrap_or_else(|| panic!("{name}: a pending request is closed"));
+        assert_eq!(closed.state, ApprovalState::Closed, "{name}");
+        assert_eq!(closed.decided_ms, Some(2_000), "{name}");
+        let stored = store
+            .approval("apr_open")
+            .await
+            .expect("read")
+            .expect("the row");
+        assert_eq!(stored.state, ApprovalState::Closed, "{name}: as stored");
+        assert!(
+            store
+                .pending_approvals(2_000)
+                .await
+                .expect("list")
+                .is_empty(),
+            "{name}: a closed request is not listed"
+        );
+        for id in ["apr_open", "apr_done", "apr_none"] {
+            assert_eq!(
+                store.close_approval(id, 3_000).await.expect("close"),
+                None,
+                "{name}: {id} is not pending"
+            );
+        }
+        let done = store
+            .approval("apr_done")
+            .await
+            .expect("read")
+            .expect("the row");
+        assert_eq!(
+            done.state,
+            ApprovalState::Approved,
+            "{name}: stays approved"
+        );
+    }
+
+    #[tokio::test]
+    async fn app_006_close_approval_closes_only_a_pending_request() {
+        closes_only_a_pending_request(&MemoryStore::new(), "memory").await;
+        let dir = tempfile::tempdir().expect("a directory");
+        let store = SqliteStore::open(dir.path().join("journal.db"))
+            .await
+            .expect("a SQLite store");
+        closes_only_a_pending_request(&store, "sqlite").await;
+    }
+
+    /// Item 1 of the architect's delta read of #466 at `b757a8dd`: closing
+    /// is a stored fact, a state of its own (B of its read at `30ecad76`). The
+    /// request `close_approval` closes is `Closed`, as returned and as
+    /// stored; one that expired with nobody answering, one decided, and one
+    /// still pending are not.
+    async fn closes_only_what_was_closed(store: &dyn ApprovalStore, name: &str) {
+        let mut open = approved("apr_open");
+        open.expires_at_ms = 1_000_000;
+        store.insert_approval(&open).await.expect("insert");
+        let mut due = approved("apr_due");
+        due.expires_at_ms = 1_000;
+        store.insert_approval(&due).await.expect("insert");
+        let mut waiting = approved("apr_waiting");
+        waiting.expires_at_ms = 1_000_000;
+        store.insert_approval(&waiting).await.expect("insert");
+        approve(store, "apr_done").await;
+        let closed = store
+            .close_approval("apr_open", 2_000)
+            .await
+            .expect("close")
+            .unwrap_or_else(|| panic!("{name}: a pending request is closed"));
+        assert_eq!(
+            closed.state,
+            ApprovalState::Closed,
+            "{name}: the closed request, as returned"
+        );
+        let expired = store
+            .expire_approval("apr_due", 2_000)
+            .await
+            .expect("expire")
+            .unwrap_or_else(|| panic!("{name}: a request past its expiry expires"));
+        assert_eq!(expired.state, ApprovalState::Expired, "{name}");
+        for (id, want) in [
+            ("apr_open", ApprovalState::Closed),
+            ("apr_due", ApprovalState::Expired),
+            ("apr_waiting", ApprovalState::Pending),
+            ("apr_done", ApprovalState::Approved),
+        ] {
+            let stored = store
+                .approval(id)
+                .await
+                .expect("read")
+                .unwrap_or_else(|| panic!("{name}: no {id}"));
+            assert_eq!(stored.state, want, "{name}: {id}, as stored");
+        }
+    }
+
+    #[tokio::test]
+    async fn app_006_only_a_closed_request_is_in_the_closed_state() {
+        closes_only_what_was_closed(&MemoryStore::new(), "memory").await;
+        let dir = tempfile::tempdir().expect("a directory");
+        let store = SqliteStore::open(dir.path().join("journal.db"))
+            .await
+            .expect("a SQLite store");
+        closes_only_what_was_closed(&store, "sqlite").await;
+    }
+
+    /// Item 3 of the architect's read of #466 at `1564b28a`: a closed
+    /// request permits nothing, so its plan is not claimed; each decided
+    /// state's is, once.
+    async fn claims_no_closed_request(store: &dyn ApprovalStore, name: &str) {
+        let mut open = approved("apr_open");
+        open.expires_at_ms = 1_000_000;
+        store.insert_approval(&open).await.expect("insert");
+        let claim = || async { store.claim_approval("apr_open", 0).await.expect("claim") };
+        assert!(!claim().await, "{name}: a pending request was claimed");
+        store
+            .close_approval("apr_open", 2_000)
+            .await
+            .expect("close")
+            .unwrap_or_else(|| panic!("{name}: a pending request is closed"));
+        assert!(!claim().await, "{name}: a closed request was claimed");
+        approve(store, "apr_done").await;
+        let done = |claim| async move { store.claim_approval("apr_done", claim).await };
+        assert_eq!(done(0).await, Ok(true), "{name}: a decided one");
+        assert_eq!(done(0).await, Ok(false), "{name}: a decided one, again");
+    }
+
+    #[tokio::test]
+    async fn app_001_a_closed_request_is_never_claimed() {
+        claims_no_closed_request(&MemoryStore::new(), "memory").await;
+        let dir = tempfile::tempdir().expect("a directory");
+        let store = SqliteStore::open(dir.path().join("journal.db"))
+            .await
+            .expect("a SQLite store");
+        claims_no_closed_request(&store, "sqlite").await;
+    }
+
+    /// A closed request's row reads back `closed`; a state no version
+    /// writes does not parse.
+    #[test]
+    fn app_006_a_closed_row_reads_back_closed() {
+        let mut row = approved("apr_closed");
+        row.state = ApprovalState::Closed;
+        let mut value: Value = serde_json::from_str(&row.to_json()).expect("json");
+        assert_eq!(value["state"], json!("closed"));
+        assert_eq!(
+            ApprovalRow::from_json(&value.to_string()).expect("parses"),
+            row
+        );
+        value["state"] = json!("shut");
+        assert!(ApprovalRow::from_json(&value.to_string()).is_err());
     }
 
     #[tokio::test]
