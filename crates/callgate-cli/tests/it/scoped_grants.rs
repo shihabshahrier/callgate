@@ -2023,7 +2023,7 @@ async fn app_004_two_keys_once_shown_alike_are_shown_apart() {
             &client,
             "c-1",
             "gh__create_pull_request",
-            json!({one.as_str(): "a", two.as_str(): "b"}),
+            json!({one.as_str(): "value_one", two.as_str(): "value_two"}),
         );
         let request = watch.next().await;
         watch.deny(&request).await;
@@ -2034,11 +2034,11 @@ async fn app_004_two_keys_once_shown_alike_are_shown_apart() {
             .map(|shown| shown.values().collect())
             .unwrap_or_default();
         values.sort_by_key(|value| value.to_string());
-        if values != [&json!("a"), &json!("b")] {
+        if values != [&json!("value_one"), &json!("value_two")] {
             wrong.push(format!("{case}: the body shows {values:?}: {request}"));
         }
         let text = request["text"].as_str().unwrap_or_default();
-        if !(text.contains("=\"a\"") && text.contains("=\"b\"")) {
+        if !(text.contains("=value_one") && text.contains("=value_two")) {
             wrong.push(format!("{case}: the text shows one: {text:?}"));
         }
         if code_of(&asked) != "approval_denied" {
