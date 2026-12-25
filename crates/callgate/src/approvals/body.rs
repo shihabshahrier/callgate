@@ -160,13 +160,17 @@ pub(crate) fn request_body(row: &ApprovalRow) -> Value {
                 // with `more_positional` and `more_mapping` counting the
                 // ones left out, so the body stays bounded (F1 of the
                 // tester's read of #509).
-                let mut used = 0;
-                for key in ["positional", "mapping"] {
+                let lists = ["positional", "mapping"];
+                let has = |key: &str| detail[key].as_array().is_some_and(|had| !had.is_empty());
+                // The `[]` of each list the site has, reserved before any
+                // entry is fitted, so a list left empty still fits (item 4
+                // of the architect's source read of #509); then each entry
+                // and a comma.
+                let mut used = 2 * lists.iter().filter(|key| has(key)).count();
+                for key in lists {
                     let Some(entries) = detail[key].as_array().filter(|had| !had.is_empty()) else {
                         continue;
                     };
-                    // `[]`, then each entry and a comma.
-                    used += 2;
                     let mut shown = Vec::new();
                     let mut more = 0usize;
                     for entry in entries {
