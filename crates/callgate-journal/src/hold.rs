@@ -175,11 +175,32 @@ fn named_dir(stage: &str) -> Option<std::path::PathBuf> {
         .or_else(|| std::env::var("CALLGATE_TEST_STORE").ok())?;
     #[cfg(not(test))]
     let named = std::env::var("CALLGATE_TEST_STORE").ok()?;
-    let (stages, dir) = named.strip_prefix("hold:")?.split_once(':')?;
+    let (stages, dir) = named_hold(&named)?;
     stages
         .split(',')
         .any(|named| named == stage)
         .then(|| std::path::PathBuf::from(dir))
+}
+
+/// The stages and the directory that the `hold:<stages>:<dir>` item of
+/// `CALLGATE_TEST_STORE`'s value `value` names (test-hooks builds only).
+/// The item comes first, or after `fail:<operation>` items, each followed
+/// by a comma, so one `serve` can hold a stage while the store fails an
+/// operation (#444: a failing store with its sweep held); the directory is
+/// the rest of the value. `None` when the value names no hold.
+#[cfg(feature = "test-hooks")]
+pub fn named_hold(value: &str) -> Option<(&str, &str)> {
+    let mut rest = value;
+    loop {
+        if let Some(hold) = rest.strip_prefix("hold:") {
+            return hold.split_once(':');
+        }
+        let (item, after) = rest.split_once(',')?;
+        if !item.starts_with("fail:") {
+            return None;
+        }
+        rest = after;
+    }
 }
 
 /// [`hold_if_asked`] in a build without test hooks: it never holds.
@@ -198,4 +219,27 @@ pub async fn hold_each_time(_stage: &str) -> bool {
 #[cfg(not(feature = "test-hooks"))]
 pub fn wait_over(_stage: &str, _since: tokio::time::Instant) -> Option<bool> {
     None
+}
+
+#[cfg(all(test, feature = "test-hooks"))]
+mod named_hold_tests {
+    use super::named_hold;
+
+    /// A hold is read first in the value, or after `fail:` items, and its
+    /// stages may be a list; a value with an item of another kind before
+    /// it, or with no hold, names none.
+    #[test]
+    fn app_008_a_hold_may_follow_the_failures_of_one_value() {
+        assert_eq!(named_hold("hold:a:/d"), Some(("a", "/d")));
+        assert_eq!(named_hold("hold:a,b:/d"), Some(("a,b", "/d")));
+        assert_eq!(
+            named_hold("fail:approval_record,hold:sweep_held:/d"),
+            Some(("sweep_held", "/d"))
+        );
+        assert_eq!(named_hold("fail:x,fail:y,hold:a,b:/d"), Some(("a,b", "/d")));
+        assert_eq!(named_hold("fail:approval_record"), None);
+        assert_eq!(named_hold("other,hold:a:/d"), None);
+        assert_eq!(named_hold("hold:a"), None);
+        assert_eq!(named_hold(""), None);
+    }
 }

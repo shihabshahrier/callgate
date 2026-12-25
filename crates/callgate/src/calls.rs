@@ -1517,7 +1517,9 @@ impl Calls {
 
     /// A refused request of a stored run that ended unreplayed (F1 of the
     /// design review of #291): one denial of `tool` in `key`, the
-    /// conversation the run started in. Never in a principal's.
+    /// conversation the run started in. Never in a principal's. A call's
+    /// requests count so at `run_finished`; a plan's count by its
+    /// request's `counted` mark ([`count_plan_answer`](Self::count_plan_answer)).
     pub(crate) async fn count_stored_denial(&self, run_id: &str, key: Option<&str>, tool: &str) {
         let Some(key) = key.filter(|key| !is_principal_conversation(key)) else {
             return;
@@ -1525,10 +1527,54 @@ impl Calls {
         self.add_denial(run_id, key, tool).await;
     }
 
-    /// A person approved a request of run `run_id` (APP-008; ruling 2 on
-    /// #219), its plan's included (ruling 3 on the merge of #288 into
-    /// #291): the run's own conversation ([`denial_key`](Self::denial_key))
-    /// counts its denials from none again, and no other.
+    /// Plan request `approval_id`'s answer in run `run_id`, counted in
+    /// `key`, the conversation the run started in as its sealed state
+    /// names it, or as it joined it while live here
+    /// ([`plan_key`](Self::plan_key)): `count`, a denial of the plan's
+    /// first site that asks or the reset of an approval, made only when
+    /// this call sets the request's `counted` mark, in the one transaction
+    /// that sets it (APP-008; the rule of the delta read of #444,
+    /// 8032492977; F2 of the review of #444). Never in a principal's
+    /// conversation: the mark is still set there, so the answer counts
+    /// nowhere else. `true` when this call set the mark; the store's error
+    /// when it could not say, and nothing was marked or counted.
+    pub(crate) async fn count_plan_answer(
+        &self,
+        run_id: &str,
+        approval_id: &str,
+        key: Option<&str>,
+        count: &callgate_journal::PlanCount,
+    ) -> Result<bool, callgate_journal::StoreError> {
+        let key = key.filter(|key| !is_principal_conversation(key));
+        let marked = self
+            .conversations
+            .count_plan_answer(
+                approval_id,
+                key,
+                count,
+                self.conversation_now(),
+                self.conversation_ttl_ms,
+            )
+            .await?;
+        if marked {
+            tracing::debug!(run_id = %run_id, approval_id, "a plan's answer was counted here");
+        }
+        Ok(marked)
+    }
+
+    /// The conversation a live run's plan answer counts in
+    /// ([`count_plan_answer`](Self::count_plan_answer)): the run's own
+    /// ([`denial_key`](Self::denial_key)), as for its calls' denials.
+    pub(crate) fn plan_key(&self, run_id: &str) -> Option<String> {
+        self.denial_key(run_id)
+    }
+
+    /// A person approved a call's request of run `run_id` (APP-008;
+    /// ruling 2 on #219): the run's own conversation
+    /// ([`denial_key`](Self::denial_key)) counts its denials from none
+    /// again, and no other. A plan's approval resets by its request's
+    /// `counted` mark instead ([`count_plan_answer`](Self::count_plan_answer);
+    /// the delta read of #444).
     pub(crate) async fn reset_denials(&self, run_id: &str) {
         let Some(key) = self.denial_key(run_id) else {
             return;
@@ -5419,6 +5465,19 @@ mod tests {
         ) -> Result<(), callgate_journal::StoreError> {
             self.0.reset_conversation_denials(key, now_ms, ttl_ms).await
         }
+
+        async fn count_plan_answer(
+            &self,
+            approval_id: &str,
+            key: Option<&str>,
+            count: &callgate_journal::PlanCount,
+            now_ms: i64,
+            ttl_ms: i64,
+        ) -> Result<bool, callgate_journal::StoreError> {
+            self.0
+                .count_plan_answer(approval_id, key, count, now_ms, ttl_ms)
+                .await
+        }
     }
 
     fn untrusted(tool: &str) -> Taint {
@@ -5604,6 +5663,19 @@ mod tests {
                 .reset_conversation_denials(key, now_ms, ttl_ms)
                 .await
         }
+
+        async fn count_plan_answer(
+            &self,
+            approval_id: &str,
+            key: Option<&str>,
+            count: &callgate_journal::PlanCount,
+            now_ms: i64,
+            ttl_ms: i64,
+        ) -> Result<bool, callgate_journal::StoreError> {
+            self.inner
+                .count_plan_answer(approval_id, key, count, now_ms, ttl_ms)
+                .await
+        }
     }
 
     /// A store whose next conversation read, once armed, says it has
@@ -5677,6 +5749,19 @@ mod tests {
         ) -> Result<(), callgate_journal::StoreError> {
             self.inner
                 .reset_conversation_denials(key, now_ms, ttl_ms)
+                .await
+        }
+
+        async fn count_plan_answer(
+            &self,
+            approval_id: &str,
+            key: Option<&str>,
+            count: &callgate_journal::PlanCount,
+            now_ms: i64,
+            ttl_ms: i64,
+        ) -> Result<bool, callgate_journal::StoreError> {
+            self.inner
+                .count_plan_answer(approval_id, key, count, now_ms, ttl_ms)
                 .await
         }
     }
@@ -6147,6 +6232,19 @@ mod tests {
         ) -> Result<(), callgate_journal::StoreError> {
             self.0.reset_conversation_denials(key, now_ms, ttl_ms).await
         }
+
+        async fn count_plan_answer(
+            &self,
+            approval_id: &str,
+            key: Option<&str>,
+            count: &callgate_journal::PlanCount,
+            now_ms: i64,
+            ttl_ms: i64,
+        ) -> Result<bool, callgate_journal::StoreError> {
+            self.0
+                .count_plan_answer(approval_id, key, count, now_ms, ttl_ms)
+                .await
+        }
     }
 
     /// A store that counts the conversation reads and writes that reach it
@@ -6269,6 +6367,19 @@ mod tests {
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.inner
                 .reset_conversation_denials(key, now_ms, ttl_ms)
+                .await
+        }
+
+        async fn count_plan_answer(
+            &self,
+            approval_id: &str,
+            key: Option<&str>,
+            count: &callgate_journal::PlanCount,
+            now_ms: i64,
+            ttl_ms: i64,
+        ) -> Result<bool, callgate_journal::StoreError> {
+            self.inner
+                .count_plan_answer(approval_id, key, count, now_ms, ttl_ms)
                 .await
         }
     }
@@ -6683,6 +6794,17 @@ mod tests {
             _ttl_ms: i64,
         ) -> Result<(), callgate_journal::StoreError> {
             Ok(())
+        }
+
+        async fn count_plan_answer(
+            &self,
+            _approval_id: &str,
+            _key: Option<&str>,
+            _count: &callgate_journal::PlanCount,
+            _now_ms: i64,
+            _ttl_ms: i64,
+        ) -> Result<bool, callgate_journal::StoreError> {
+            Ok(false)
         }
     }
 

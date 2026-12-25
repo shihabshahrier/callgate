@@ -13,6 +13,10 @@
 //! with its stored activity. `conversation_denials` fails `conversation`
 //! as well as itself: since the single read on #291 that read gives the
 //! denials too, so a store that cannot return the count cannot return it.
+//!
+//! The journal fails its own `approval_record` and `approval_record_once`
+//! (`callgate-journal`), and the approval engine its `expire_approval`
+//! ([`fails`]; item 4 of the delta read of #444 at `4d07f52c`).
 
 use std::sync::Arc;
 
@@ -21,6 +25,25 @@ use callgate_journal::{ConversationRead, Conversations, StoreError};
 
 /// The variable that names the operations to fail.
 const VARIABLE: &str = "CALLGATE_TEST_STORE";
+
+/// The operations the journal's own hook fails (`callgate-journal`), which
+/// this one leaves to it: `approval_record` (F1 of the review of #444).
+const JOURNAL_OPERATIONS: &[&str] = &["approval_record", "approval_record_once"];
+
+/// The operations the approval engine fails itself ([`fails`]), which this
+/// hook leaves to it: `expire_approval` (item 4 of the delta read of #444
+/// at `4d07f52c`).
+const ENGINE_OPERATIONS: &[&str] = &["expire_approval"];
+
+/// Whether `CALLGATE_TEST_STORE` names `fail:<operation>`: for an
+/// operation that is not the conversation store's ([`ENGINE_OPERATIONS`]).
+pub(crate) fn fails(operation: &str) -> bool {
+    std::env::var(VARIABLE).is_ok_and(|value| {
+        value
+            .split(',')
+            .any(|item| item.strip_prefix("fail:") == Some(operation))
+    })
+}
 
 /// The operations this hook can fail.
 const OPERATIONS: &[&str] = &[
@@ -47,6 +70,9 @@ pub(crate) fn from_env(store: Arc<dyn Conversations>) -> Arc<dyn Conversations> 
             Some(operation) if OPERATIONS.contains(&operation) => {
                 failing.push(operation.to_owned())
             }
+            Some(operation)
+                if JOURNAL_OPERATIONS.contains(&operation)
+                    || ENGINE_OPERATIONS.contains(&operation) => {}
             _ => tracing::warn!(
                 item = %item,
                 "{VARIABLE}: not `fail:<operation>` with an operation this hook can fail",
@@ -150,6 +176,26 @@ impl Conversations for Failing {
         self.check("reset_conversation_denials")?;
         self.inner
             .reset_conversation_denials(key, now_ms, ttl_ms)
+            .await
+    }
+
+    /// Fails as the count it would make fails: a denial's as
+    /// `add_conversation_denial`, a reset's as
+    /// `reset_conversation_denials`.
+    async fn count_plan_answer(
+        &self,
+        approval_id: &str,
+        key: Option<&str>,
+        count: &callgate_journal::PlanCount,
+        now_ms: i64,
+        ttl_ms: i64,
+    ) -> Result<bool, StoreError> {
+        self.check(match count {
+            callgate_journal::PlanCount::Denial(_) => "add_conversation_denial",
+            callgate_journal::PlanCount::Reset => "reset_conversation_denials",
+        })?;
+        self.inner
+            .count_plan_answer(approval_id, key, count, now_ms, ttl_ms)
             .await
     }
 }

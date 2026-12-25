@@ -1818,6 +1818,22 @@ pub(crate) fn store_unavailable(run_id: &str) -> ModelError {
     .details(json!({"run_id": run_id}))
 }
 
+/// `journal_error`: the record of a plan's answer is not in its run's
+/// chain as the store holds it, or the store could not count it, so the
+/// answer is not counted and the run neither goes on nor ends here
+/// (APP-008; the delta read of #444 at `4d07f52c`). The run is left to its
+/// lease: a later continuation writes the record if the chain lacks it,
+/// and counts it.
+pub(crate) fn record_unstored(run_id: &str) -> ModelError {
+    ModelError::new(
+        ErrorCode::JournalError,
+        "callgate could not store the record of the plan's answer, read it back, or count it, so it did not go on with the run or end it.",
+        "A plan's answer counts, and its run goes on or ends, only once its record is stored and the answer counted.",
+        "Try again later; if it keeps failing, tell the user the journal is unavailable.",
+    )
+    .details(json!({"run_id": run_id}))
+}
+
 /// `journal_error`: the stored run does not open (changed, moved from
 /// another run or user, or sealed under another key), so it is not
 /// resumed and nothing is sent.
