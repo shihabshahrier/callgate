@@ -4684,8 +4684,10 @@ async fn sealed_by_a_killed_claimer(
         Vec::<(String, Option<i64>)>::new(),
         "a row before the record"
     );
+    // A grant's id is the request's without its `apr_`, and the item.
+    let request = approval_id.strip_prefix("apr_").expect("a request's id");
     (
-        format!("grt_{approval_id}_3"),
+        format!("grt_{request}_3"),
         sealed.expect("A held at `grant_sealed` with no expiry sealed"),
     )
 }
