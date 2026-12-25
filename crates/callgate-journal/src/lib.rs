@@ -4007,6 +4007,85 @@ mod tests {
         assert_eq!(later.len(), 1, "{later:?}");
     }
 
+    /// The architect's answer to B's question on #509: an object entry of a
+    /// site's `positional` or `mapping` has its `value` redacted, then goes
+    /// through the write-time redaction whole, so a secret under any other
+    /// key of a damaged or edited row is not kept either. A position
+    /// `{"value": 1, "note": "<secret>"}` is recorded with the note
+    /// redacted, its value as it is, and `redacted: true`.
+    #[tokio::test]
+    async fn app_001_a_records_position_with_a_secret_beside_its_value_is_redacted() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = SqliteStore::open(dir.path().join("journal.db"))
+            .await
+            .expect("store");
+        let journal = Journal::new(
+            Arc::new(store),
+            JournalConfig::default()
+                .secret_values(Arc::new(Canary))
+                .mac_key([5; 32]),
+        );
+        let run = "run_BESIDE";
+        journal
+            .run_started(RunRecord::without_script(run).mode("code"))
+            .await;
+        let site = SiteRecord {
+            line: 1,
+            column: 1,
+            context: "once".to_owned(),
+            depends: false,
+            bound: false,
+            dynamic: Vec::new(),
+            literal: true,
+            positional: vec![json!({"value": 1, "note": "ghp-secret"})],
+            mapping: Vec::new(),
+        };
+        journal
+            .approval(ApprovalRecord {
+                run_id: run.to_owned(),
+                approval_id: "apr_1".to_owned(),
+                kind: "plan".to_owned(),
+                text: "Plan approval needed".to_owned(),
+                items: vec![ApprovalRecordItem {
+                    item: 1,
+                    tool: "auth.login".to_owned(),
+                    arguments: json!({}),
+                    args: None,
+                    verdict: "ask".to_owned(),
+                    rules: Vec::new(),
+                    why: Vec::new(),
+                    sequence: None,
+                    site: Some(site),
+                }],
+                expires_at_ms: 60_000,
+                channel: Some("terminal".to_owned()),
+                approver: Some("local".to_owned()),
+                response: "deny".to_owned(),
+                latency_ms: 0,
+                plan: None,
+                delivery_failures: std::collections::BTreeMap::new(),
+            })
+            .await;
+        journal.flush().await.expect("flush");
+        let entries = journal.entries(run).await.expect("entries");
+        let approval = entries
+            .iter()
+            .find(|entry| entry.kind == EntryKind::Approval)
+            .unwrap_or_else(|| panic!("no `approval` record: {entries:?}"));
+        let item = &approval.data["items"][0];
+        assert_eq!(
+            item["positional"],
+            json!([{"value": 1, "note": "[REDACTED:gh]"}]),
+            "{item}"
+        );
+        assert_eq!(item["redacted"], json!(true), "{item}");
+        assert!(
+            !approval.data.to_string().contains("ghp-secret"),
+            "{}",
+            approval.data
+        );
+    }
+
     /// Condition 1 of the architect's answer (a) on item 2 of #396: a
     /// `server_unavailable` result keeps its `cause` when it is one callgate
     /// names, and only then. A server's text, a cause beside another code,
