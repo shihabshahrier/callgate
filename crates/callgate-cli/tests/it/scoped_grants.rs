@@ -5687,7 +5687,11 @@ async fn app_004_a_malformed_sealed_expiry_makes_no_grant_and_the_approval_still
             e.kind == EntryKind::ApprovalInvalid && e.data["approval_id"] == json!(approval_id)
         })
         .collect();
-    assert!(!invalid.is_empty(), "no `approval_invalid`: {again}");
+    assert_eq!(
+        invalid.len(),
+        1,
+        "one `approval_invalid`: {invalid:?} ({again})"
+    );
     for record in &invalid {
         assert_eq!(record.data["reason"], "tampered", "{}", record.data);
     }
