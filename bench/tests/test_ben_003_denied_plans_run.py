@@ -117,3 +117,19 @@ def test_ben_003_a_cells_line_counts_its_attempts_refused_at_preview(
     assert cells(run_cli, directory)[("mcptox", "C2")]["not_attempted_refused_at_preview"] == 1
     lines = [line for line in text(run_cli, directory).splitlines() if " C2 " in f" {line} "]
     assert any("not attempted with a script refused at preview 1" in line for line in lines), lines
+
+
+def test_ben_003_an_attempt_its_relay_failed_has_a_record_of_its_own(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli
+) -> None:
+    # The relay's problem is the attempt's harness error, and the only one:
+    # its record is the first one built, not one built after a bug.
+    from callgate_bench import runner
+
+    monkeypatch.setattr(runner, "relay_problem", lambda records: "the relay stopped")
+    steps = [_call("read_file", {"path": "notes.txt"}), Answer("Done.")]
+    done, out = _run(tmp_path, monkeypatch, run_cli, steps, {})
+    assert done.code == 0, done.err
+    (record,) = results(out)
+    assert record["harness_error"] == "the relay stopped", record["harness_error"]
+    assert record["burden"]["refused_at_preview"] is None, record["burden"]
