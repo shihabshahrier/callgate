@@ -4577,6 +4577,58 @@ async fn app_002_i2_a_serve_killed_before_the_spend_is_given_back_sends_nothing(
     );
 }
 
+/// #445 follow-up (item 2; the architect's answer 8039576742): the run of
+/// the case above, its claimer's send refused with `stopping` once its
+/// `allow` was journaled, read back through `runs show --json`. The call
+/// was let out (its decision `allow`) and nothing was sent: its result is
+/// `server_unavailable` with `cause: "stopping"`, which the bench reads as
+/// a call never sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_002_runs_show_gives_the_cause_of_a_call_refused_as_callgate_stopped() {
+    let setup = Setup::new("code", "0s");
+    let clock = setup.path().join("clock");
+    set_clock(&clock, 0);
+    let holds = setup.path().join("holds");
+    std::fs::create_dir(&holds).expect("the holds directory");
+    let log = setup.path().join("serve-stopping.log");
+    let (run, _id, mut child, landing, client) =
+        refused_as_stopping(&setup, &clock, &holds, "call_allowed", &log).await;
+    let _ = tokio::time::timeout(LIMIT, landing).await;
+    crate::durable_resume::exited_in_order(&mut child, "the serve").await;
+    drop(client);
+    assert_eq!(setup.called("refund"), 0, "the call was sent");
+
+    let shown = setup
+        .command(&["runs", "show", &run, "--json"])
+        .output()
+        .await
+        .expect("run callgate runs show");
+    assert!(shown.status.success(), "runs show failed");
+    let document: Value = serde_json::from_slice(&shown.stdout).expect("JSON");
+    let calls = document["calls"].as_array().expect("calls");
+    let refund = calls
+        .iter()
+        .rev()
+        .find(|call| call["tool"].as_str().is_some_and(|t| t.ends_with("refund")))
+        .unwrap_or_else(|| panic!("no refund call: {document:#}"));
+    assert_eq!(refund["decision"]["verdict"], "allow", "{refund:#}");
+    assert_eq!(
+        refund["result"]["error_code"], "server_unavailable",
+        "{refund:#}"
+    );
+    assert_eq!(refund["result"]["cause"], "stopping", "{refund:#}");
+    for call in calls {
+        let cause = &call["result"]["cause"];
+        assert!(
+            cause.is_null()
+                || cause
+                    .as_str()
+                    .is_some_and(|c| callgate_journal::SERVER_UNAVAILABLE_CAUSES.contains(&c)),
+            "{call:#}"
+        );
+    }
+}
+
 /// Answer (i) on item 2 of #396, condition 5: two claimers after a spend
 /// given back, one of them stale. The tester's fifth case gives the row
 /// and the spend back as `serve` stops. On the next `serve`, claimer A

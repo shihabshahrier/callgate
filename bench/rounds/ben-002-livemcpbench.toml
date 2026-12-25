@@ -13,6 +13,9 @@ repetitions = 1
 budget_usd = 8.0
 suites = ["livemcpbench"]
 conditions = ["C2", "C3"]
+# Each task through its conditions before the next (#445): a stop at the
+# cap, which is below this round's upper bound, cuts tasks, never a condition.
+order = "task"
 task_ids = [
     "6265fd4a-a790-4be1-9806-d27b69bc6468",
     "2f8db365-6b8b-4188-8812-4efcf91a40bd",
