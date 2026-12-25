@@ -2643,6 +2643,10 @@ fn panic_once_if_asked() {}
 ///   has claimed the plan and made the grants its approval carries, before
 ///   the script runs, so a test can stop the claimer there (F1 of the
 ///   review of #289 at `ad454994`).
+/// - `ending_chain_read`: a claimer that ends a stored run it does not run
+///   ([`end_refused`], [`end_claimed_missing`]), once its chain is read and
+///   before it writes anything of the run or its requests, so a test can
+///   let another claimer settle them there (#435, part 3).
 #[cfg(feature = "test-hooks")]
 pub(crate) async fn hold_if_asked(stage: &str) {
     let Ok(named) = std::env::var("CALLGATE_TEST_STORE") else {
@@ -4325,6 +4329,7 @@ pub(crate) async fn end_claimed_missing(
 ) -> Option<CallToolResult> {
     let run_id = row.run_id.as_str();
     let held = row.held();
+    hold_if_asked("ending_chain_read").await;
     // A newer claim of this process runs the run: this claimer writes
     // nothing, not even the other requests' answers (C of the delta read
     // of #466 at `30ecad76`). Another process's claim is asked about right
@@ -4693,6 +4698,7 @@ async fn end_refused(
             return None;
         }
     };
+    hold_if_asked("ending_chain_read").await;
     let held = taken.held();
     // The conversation the run started in, as its stored run names it (F2),
     // and whether it waited for its plan: such a run ran nothing, and its
