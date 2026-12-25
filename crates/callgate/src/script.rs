@@ -2390,6 +2390,10 @@ impl Scripts {
                                 let_go(calls, &run_id, claim);
                                 return error_result(&store_unavailable(&run_id));
                             }
+                            AtStop::Broken => {
+                                let_go(calls, &run_id, claim);
+                                return error_result(&crate::recorded::unresumable(&run_id));
+                            }
                             AtStop::Waiting => {}
                         },
                         None => {

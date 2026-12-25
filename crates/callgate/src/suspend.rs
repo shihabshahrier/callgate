@@ -422,6 +422,10 @@ pub(crate) enum AtStop {
     /// is not known (item 4 of the architect's read of #466 at
     /// `1564b28a`). Nothing is journaled.
     Unread,
+    /// Its row is gone, and its journal does not verify and shows no end
+    /// (the architect's answer on that item): there is no run to resume,
+    /// and nothing is journaled onto that chain.
+    Broken,
 }
 
 /// Where suspended runs are kept, and what seals them.
@@ -887,7 +891,8 @@ impl Suspensions {
     /// when its row is gone and its `run_finished` is journaled, so no state
     /// follows its end; else waiting. A row that cannot be read is taken as
     /// waiting, as before; with the row gone, a journal that cannot be read
-    /// is [`AtStop::Unread`].
+    /// is [`AtStop::Unread`], and one that does not verify and shows no end
+    /// is [`AtStop::Broken`].
     pub(crate) async fn at_stop(&self, run_id: &str) -> AtStop {
         match self.peek(run_id).await {
             Ok(Some(row)) if row.taken => return AtStop::Claimed(Box::new(row)),
@@ -897,7 +902,11 @@ impl Suspensions {
                     tracing::warn!(run_id, error = %error, "a stopped run's journal cannot be read");
                     return AtStop::Unread;
                 }
-                EndRead::None | EndRead::Broken { ended: false } => {}
+                EndRead::Broken { ended: false } => {
+                    tracing::warn!(run_id, "a stopped run's journal does not verify");
+                    return AtStop::Broken;
+                }
+                EndRead::None => {}
             },
             Ok(Some(_)) | Err(_) => {}
         }
