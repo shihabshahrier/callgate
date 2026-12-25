@@ -1012,6 +1012,36 @@ mod tests {
         assert_eq!(error.code(), ErrorCode::TypeError);
     }
 
+    /// F6 of the architect's read of `6b650915` on #251: `details.tool` is
+    /// cut as the other names are, so a long tool name that grows when it
+    /// is escaped (512 control characters, each written as an escape)
+    /// never pushes the first error out of `details.errors`.
+    #[test]
+    fn exe_005_a_long_tool_name_never_pushes_the_first_error_out_of_the_details() {
+        let mut long = finding(1, FindingKind::UnknownArgument, Some("wrong"));
+        long.tool = "\u{1}".repeat(callgate_proto::typecheck::MAX_NAME_BYTES);
+        let error = type_error(
+            "run_1",
+            &[long],
+            1,
+            &Functions::new(),
+            &LoadedSecrets::default(),
+        );
+        let details = error.structured()["details"].clone();
+        assert!(details.to_string().len() <= MAX_DETAILS_BYTES, "{details}");
+        assert_eq!(
+            details["errors"].as_array().map(Vec::len),
+            Some(1),
+            "the first error was pushed out: {details}"
+        );
+        let tool = details["tool"].as_str().expect("a tool");
+        assert!(
+            tool.len() <= callgate_proto::typecheck::MAX_NAME_BYTES,
+            "{} bytes",
+            tool.len()
+        );
+    }
+
     /// Ruling 5 of the testability review: as many errors as fit in 4,096
     /// bytes of details, in order, with the total; the details stay JSON.
     #[test]
