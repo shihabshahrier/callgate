@@ -332,6 +332,23 @@ def test_exe_005_transcript_text_in_a_refusal_is_escaped_and_cut(
         assert "k" * 81 not in message, repr(message)
 
 
+def test_exe_005_a_kind_that_is_no_string_shows_its_type_name_only(tmp_path: Path) -> None:
+    # The architect's delta read of #520 (8077463462): `repr` of a value
+    # nested deep can raise `RecursionError` where `json.loads` did not, and
+    # a refusal shows no value that is not a string, only its type's name.
+    results = tmp_path / "results"
+    made = one_round(results, [START, END])
+    deep = "[" * 900 + "]" * 900
+    lines = [json.dumps(START), f'{{"kind": {deep}}}', json.dumps(END)]
+    raw_text(results, made, "".join(f"{line}\n" for line in lines).encode())
+    write_round(results, [made])
+    with pytest.raises(corpus.CorpusError) as refusal:
+        corpus.extract(results)
+    message = str(refusal.value)
+    assert "a list" in message and "line 2" in message, message[:200]
+    assert "[[" not in message, message[:200]
+
+
 def test_exe_005_a_key_given_twice_is_escaped_in_its_refusal(tmp_path: Path) -> None:
     results = tmp_path / "results"
     made = one_round(results, [START, END])
