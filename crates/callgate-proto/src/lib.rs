@@ -350,6 +350,9 @@ pub enum FailureKind {
     Limit,
     /// The worker itself failed.
     Internal,
+    /// The script's syntax tree is deeper than callgate reads, so it was not
+    /// run (#495): `message` is the depth, in decimal.
+    TooDeep,
 }
 
 /// The outcome of one tool call: `{"value": ...}` or

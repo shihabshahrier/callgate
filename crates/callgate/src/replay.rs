@@ -325,7 +325,7 @@ pub async fn replay(
             partial_output,
             End {
                 state: "failed".to_owned(),
-                failure: Some(crate::script::failure_kind(kind).to_owned()),
+                failure: crate::script::failure_kind(kind).map(str::to_owned),
                 limit: limit.map(|limit| limit.as_str().to_owned()),
             },
         ),

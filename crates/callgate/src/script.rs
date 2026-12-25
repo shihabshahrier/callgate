@@ -2223,8 +2223,8 @@ impl Scripts {
                                 shown: &shown.0,
                                 redacted: shown.1,
                             }),
-                            Some(Failing {
-                                kind: failure_kind(kind),
+                            failure_kind(kind).map(|kind| Failing {
+                                kind,
                                 limit: Some(limit),
                             }),
                             None,
@@ -2235,12 +2235,7 @@ impl Scripts {
                     }
                     return ended.answer;
                 }
-                (
-                    answer,
-                    RunEnd::Failed,
-                    Some(shown),
-                    Some(failure_kind(kind)),
-                )
+                (answer, RunEnd::Failed, Some(shown), failure_kind(kind))
             }
             // APP-008: the host ended the run at its `denials_per_run`th
             // denial. It ends `denied`, with the error's code and no
@@ -6435,14 +6430,14 @@ fn done_redacted(
 /// `kind` as `run_finished.failure` records it (F1 of the review of
 /// #277): `syntax`, `unsupported_feature`, `runtime`, `limit` or
 /// `internal`.
-pub(crate) fn failure_kind(kind: FailureKind) -> &'static str {
-    match kind {
-        FailureKind::Syntax => "syntax",
+pub(crate) fn failure_kind(kind: FailureKind) -> Option<&'static str> {
+    Some(match kind {
+        FailureKind::Syntax | FailureKind::TooDeep => "syntax",
         FailureKind::UnsupportedFeature => "unsupported_feature",
         FailureKind::Runtime => "runtime",
         FailureKind::Limit => "limit",
         FailureKind::Internal => "internal",
-    }
+    })
 }
 
 /// How a script failed, as the executor reported it.
@@ -6509,7 +6504,7 @@ fn failed(
             },
             "Do less in one script: fewer calls, smaller values, or print only what you need.",
         ),
-        FailureKind::Syntax => (
+        FailureKind::Syntax | FailureKind::TooDeep => (
             ErrorCode::ScriptError,
             format!("The script does not parse{place}: {}", stop(message)),
             "It must be valid Python.".to_owned(),
