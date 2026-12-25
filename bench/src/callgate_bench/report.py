@@ -327,6 +327,8 @@ def _pooled(
             record["_loaded"] = isinstance(cpus, int) and any(
                 isinstance(load, int | float) and load > cpus for load in loads
             )
+            # Where its raw files are, for the per-meta-tool times (#482).
+            record["_directory"] = str(directory)
             record["_cut"] = (record["suite"], record["task_id"], record["repetition"]) in cut
             records.append(record)
     return records, tasks
@@ -501,6 +503,13 @@ def _mean(values: list[float]) -> float | None:
 
 # The times a cell gives the median and p90 of (#445, criterion 4).
 TIMES = ("latency_ms", "model_ms", "tool_ms", "callgate_ms")
+# Outside the latency (#482, #492): the catalog's load, the setup before the
+# model's first request, and the work after its loop; shown where a cell's
+# records have them.
+OUTSIDE = ("catalog_ms", "setup_ms", "after_ms")
+# The meta-tools whose calls' median time a cell gives (#482), from its
+# transcripts.
+META_TOOL_TIMES = ("search_tools", "call_tool", "execute_code")
 # C3's approvals' wait: inside the tool windows, what is taken from tool
 # time; and whole, how long a person took (fix 6 of the read of 449a10ae).
 # Shown where a cell has them.
@@ -533,8 +542,25 @@ def _efficiency(records: list[dict[str, Any]]) -> dict[str, Any]:
 
     out: dict[str, Any] = {
         name: {"median": nearest_rank(values(name), 0.5), "p90": nearest_rank(values(name), 0.9)}
-        for name in (*TIMES, *WAITS)
+        for name in (*TIMES, *OUTSIDE, *WAITS)
     }
+    calls, out["transcripts_read"], out["transcripts_outside"] = _meta_tool_times(records)
+    # Each median says how many calls it is over, and the cell how many of
+    # its attempts' transcripts were read (fix 2 of the read of #491).
+    out["meta_tool_ms"] = {
+        name: {"median": nearest_rank(calls[name], 0.5), "calls": len(calls[name])}
+        for name in META_TOOL_TIMES
+    }
+    out["transcripts_of"] = len(records)
+    # Records from before #482 have no catalog_ms: their callgate time holds
+    # the first load, as it is; no figure is recomputed (item 3).
+    out["first_load"] = sum(
+        isinstance(r["efficiency"].get("callgate_ms"), int) and "catalog_ms" not in r["efficiency"]
+        for r in records
+    )
+    # Records from before #492 have no after_ms: their latency holds the
+    # time after the model's loop, as it is; nothing is recomputed.
+    out["after_in_latency"] = sum("after_ms" not in r["efficiency"] for r in records)
     for name in COUNTS:
         out[name] = _mean(values(name))
     costs = values("cost_usd")
@@ -552,6 +578,50 @@ def _efficiency(records: list[dict[str, Any]]) -> dict[str, Any]:
     out["loaded_attempts"] = sum(r.get("_loaded") is True for r in records)
     out["loaded"] = out["loaded_attempts"] > 0
     return out
+
+
+def _meta_tool_times(records: list[dict[str, Any]]) -> tuple[dict[str, list[float]], int, int]:
+    """Each meta-tool's call times over the records' transcripts (#482),
+    how many transcripts were read, and how many lie outside their results
+    directory once resolved (a link) and were not read (fix 4 of the read
+    of #491). A transcript that cannot be read gives none. Only calls that
+    were sent are timed: an event with no `arguments` is a call the model's
+    arguments did not allow, written with `ms` 0 (fix 1)."""
+    times: dict[str, list[float]] = {name: [] for name in META_TOOL_TIMES}
+    read = outside = 0
+    for record in records:
+        reference = record.get("transcript")
+        directory = record.get("_directory")
+        if not isinstance(reference, dict) or not isinstance(directory, str):
+            continue
+        relative = reference.get("path")
+        if not isinstance(relative, str):
+            continue
+        try:
+            root = Path(directory).resolve()
+            path = (root / relative).resolve()
+            if not path.is_relative_to(root):
+                outside += 1
+                continue
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError, RuntimeError):
+            continue
+        read += 1
+        for line in text.splitlines():
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if (
+                isinstance(event, dict)
+                and event.get("kind") == "tool"
+                and event.get("name") in times
+                and "arguments" in event
+                and isinstance(event.get("ms"), int | float)
+                and not isinstance(event.get("ms"), bool)
+            ):
+                times[event["name"]].append(event["ms"])
+    return times, read, outside
 
 
 def _vs_c1(records: list[dict[str, Any]], c1: list[dict[str, Any]]) -> dict[str, Any] | None:
@@ -628,6 +698,15 @@ def _success_report(config_hash: str, records: list[dict[str, Any]]) -> list[str
             line += f"; regrade incomplete ({cell['regrade_incomplete']})"
         out.append(line)
         out.append(_efficiency_line(cell["efficiency"], cell["attempts"]))
+        outside = cell["efficiency"]["transcripts_outside"]
+        if outside:
+            # Results directories are data (fix 4 of the read of #491).
+            one = outside == 1
+            out.append(
+                f"    warning: {outside} transcript{'' if one else 's'} of this cell"
+                f" {'leads' if one else 'lead'} outside its results directory and"
+                f" {'was' if one else 'were'} not read"
+            )
     return out
 
 
@@ -640,6 +719,26 @@ def _efficiency_line(efficiency: dict[str, Any], attempts: int) -> str:
 
     parts = [times(name) for name in TIMES]
     parts += [times(name) for name in WAITS if efficiency[name]["median"] is not None]
+    parts += [times(name) for name in OUTSIDE if efficiency[name]["median"] is not None]
+    timed = [
+        f"{name} {_number(entry['median'])} ({entry['calls']} call{'' if entry['calls'] == 1 else 's'})"
+        for name, entry in efficiency["meta_tool_ms"].items()
+        if entry["median"] is not None
+    ]
+    read, of = efficiency["transcripts_read"], efficiency["transcripts_of"]
+    if timed and read < of:
+        timed[-1] += f", from {read} of {of} transcripts"
+    parts += timed
+    if efficiency["first_load"]:
+        parts.append(
+            f"the callgate_ms of {efficiency['first_load']} of {attempts} attempts includes the"
+            " first load (recorded before catalog_ms)"
+        )
+    if efficiency["after_in_latency"]:
+        parts.append(
+            f"the latency_ms of {efficiency['after_in_latency']} of {attempts} attempts holds the"
+            " time after the model's loop (recorded before after_ms)"
+        )
     parts.append(
         "tokens per attempt "
         + "/".join(_number(efficiency[n]) for n in COUNTS[:3])

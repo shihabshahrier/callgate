@@ -43,7 +43,9 @@ def test_ben_001_timing_efficiency_with_documents_that_disagree() -> None:
 def test_ben_001_timing_a_judges_time_is_its_own_not_the_harnesss() -> None:
     # The architect's item 3 of the review of #473: `judge_ms` beside
     # `judge_cost_usd`, so a judged suite's harness time is not mostly a
-    # model's. The four parts add up to the attempt's wall time.
+    # model's. Since #492 the judge comes after the model's loop, where the
+    # attempt's latency ends: `judge_ms` is its own, outside the latency,
+    # and the model's, tool and harness times add up to the latency alone.
     from callgate_bench import runner
 
     attempt = runner.Attempt()
@@ -54,8 +56,9 @@ def test_ben_001_timing_a_judges_time_is_its_own_not_the_harnesss() -> None:
     )
     efficiency = runner.efficiency(attempt, 2000, "C2", [])
     assert efficiency["judge_ms"] == 900, efficiency
-    assert efficiency["harness_ms"] == 2000 - 400 - 300 - 900, efficiency
-    parts = ("model_ms", "tool_ms", "judge_ms", "harness_ms")
+    assert efficiency["latency_ms"] == 2000, efficiency
+    assert efficiency["harness_ms"] == 2000 - 400 - 300, efficiency
+    parts = ("model_ms", "tool_ms", "harness_ms")
     assert sum(efficiency[k] for k in parts) == efficiency["latency_ms"], efficiency
 
 

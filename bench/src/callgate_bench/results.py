@@ -77,6 +77,14 @@ _TIMING: dict[str, Any] = {
     # the record keeps its grade (the delta read of #473).
     "timing_error": {"type": ["string", "null"]},
 }
+# Outside the latency (#482), optional so records from before stay valid:
+# the catalog's load by the harness's own call, and the setup before the
+# model's first request.
+_OUTSIDE = {
+    "catalog_ms": {"type": ["integer", "null"], "minimum": 0},
+    "setup_ms": {"type": ["integer", "null"], "minimum": 0},
+    "after_ms": {"type": ["integer", "null"], "minimum": 0},
+}
 
 # What a model called through callgate in one attempt (#142): each meta-tool
 # call in order, with the tool it named (`call_tool`, `get_tool`) or a
@@ -173,6 +181,7 @@ _SCHEMA: dict[str, Any] = {
                     # Where the attempt's time went, and what it ran under
                     # (#445): see docs/benchmark/plan.md, "Efficiency".
                     **_TIMING,
+                    **_OUTSIDE,
                 },
             },
             "success": _object(
