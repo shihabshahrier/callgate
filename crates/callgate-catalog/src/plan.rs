@@ -1503,6 +1503,7 @@ mod tests {
         operators: usize::MAX,
         postfix: usize::MAX,
         depth: usize::MAX,
+        tokens: usize::MAX,
     };
 
     /// D-1 of the delta read of #251 at `23a1ae57`, and #486: the walk

@@ -901,6 +901,7 @@ mod tests {
         operators: usize::MAX,
         postfix: usize::MAX,
         depth: usize::MAX,
+        tokens: usize::MAX,
     };
 
     /// Every kind of token the lexer has, from lexing texts that hold each
