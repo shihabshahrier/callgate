@@ -179,23 +179,65 @@ pub(crate) enum ChainRead {
 }
 
 /// Reads run `run_id`'s chain, once, and says which of the four it is.
-/// Journals nothing.
+/// Journals nothing. Only for the claimer of the run
+/// (`script::claimed_chain`).
 pub(crate) async fn read_chain(journal: &Journal, run_id: &str) -> ChainRead {
-    let entries = match journal.entries(run_id).await {
-        Ok(entries) => entries,
-        Err(error) => return ChainRead::Unread(error.to_string()),
+    let (entries, broken) = match verdict(journal, run_id).await {
+        Ok(read) => read,
+        Err(error) => return ChainRead::Unread(error),
     };
-    let ended = entries
-        .iter()
-        .any(|entry| entry.kind == EntryKind::RunFinished);
-    match verify_chain(&entries) {
-        Err(error) => ChainRead::Broken {
-            ended,
-            error: error.to_string(),
-        },
-        Ok(()) if ended => ChainRead::Ended(entries),
-        Ok(()) => ChainRead::Open(Chain { entries }),
+    let ended = has_end(&entries);
+    match broken {
+        Some(error) => ChainRead::Broken { ended, error },
+        None if ended => ChainRead::Ended(entries),
+        None => ChainRead::Open(Chain { entries }),
     }
+}
+
+/// What [`read_end`] finds.
+#[derive(Debug)]
+pub(crate) enum EndRead {
+    /// The chain could not be read, for this reason: it says nothing.
+    Unread(String),
+    /// It was read and does not verify. `ended`: the entries as read hold
+    /// a `run_finished`.
+    Broken { ended: bool },
+    /// It verifies, and holds the run's end: its entries.
+    Ended(Vec<Entry>),
+    /// It verifies, and holds no end.
+    None,
+}
+
+/// How run `run_id` ended, by its chain, for a caller that holds no claim on
+/// it (item 4 of the architect's read of #466 at `1564b28a`): what
+/// [`read_chain`] says, with no [`Chain`] to go on from.
+pub(crate) async fn read_end(journal: &Journal, run_id: &str) -> EndRead {
+    match verdict(journal, run_id).await {
+        Err(error) => EndRead::Unread(error),
+        Ok((entries, Some(_))) => EndRead::Broken {
+            ended: has_end(&entries),
+        },
+        Ok((entries, None)) if has_end(&entries) => EndRead::Ended(entries),
+        Ok((_, None)) => EndRead::None,
+    }
+}
+
+/// Run `run_id`'s entries as read, with why they do not verify; or why they
+/// cannot be read.
+async fn verdict(journal: &Journal, run_id: &str) -> Result<(Vec<Entry>, Option<String>), String> {
+    let entries = journal
+        .entries(run_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    let broken = verify_chain(&entries).err().map(|error| error.to_string());
+    Ok((entries, broken))
+}
+
+/// Whether `entries` hold a run's end.
+fn has_end(entries: &[Entry]) -> bool {
+    entries
+        .iter()
+        .any(|entry| entry.kind == EntryKind::RunFinished)
 }
 
 /// How [`Recorded::serve`] answers a call.

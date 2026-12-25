@@ -41,8 +41,8 @@ use crate::script::{
 };
 use crate::sizes::Shaped;
 use crate::suspend::{
-    AtStop, CALL_PRE_SEND_MS, RowHold, Snapshot, StoredCall, Suspend, Suspensions, call_run_gone,
-    pending_call, resuming_call, state_unreadable,
+    AtStop, CALL_PRE_SEND_MS, KeptFor, RowHold, Snapshot, StoredCall, Suspend, Suspensions,
+    call_run_gone, pending_call, resuming_call, state_unreadable, store_unavailable,
 };
 
 /// What a surface makes of a direct call's result, and how it says a
@@ -524,7 +524,9 @@ impl Calls {
         // The run's chain, before its state is opened and before anything
         // is journaled: a run that ended is answered there, and what was
         // sent is decided from it.
-        let chain = match claimed_chain(self, suspensions, HeldRun::of(&row), claim, false).await {
+        let chain = match claimed_chain(self, suspensions, HeldRun::of(&row), claim, KeptFor::Every)
+            .await
+        {
             Ok(chain) => chain,
             Err(Some(answer)) => return answer,
             Err(None) => return lost_claim(self, suspensions, run_id, claim, from).await,
@@ -574,7 +576,7 @@ impl Calls {
                     &chain,
                     &waits,
                     &missing,
-                    false,
+                    KeptFor::Every,
                     true,
                 )
                 .await
@@ -967,6 +969,12 @@ impl Calls {
                     AtStop::Ended => {
                         let_go(self, run_id, claim);
                         return ended_call_answer(self, run_id).await;
+                    }
+                    // Whether it ended cannot be read: never
+                    // `approval_pending` for it.
+                    AtStop::Unread => {
+                        let_go(self, run_id, claim);
+                        return error_result(&store_unavailable(run_id));
                     }
                     AtStop::Waiting => {}
                 }

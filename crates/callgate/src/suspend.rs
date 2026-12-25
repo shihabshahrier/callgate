@@ -37,6 +37,8 @@ use callgate_journal::{
 
 use crate::calls::ClaimToken;
 use crate::clock::Clock;
+use crate::given_once::Rebuilt;
+use crate::recorded::{EndRead, read_end};
 use callgate_proto::errors::{ErrorCode, ModelError};
 use callgate_proto::{Language, Limits};
 use rmcp::model::CallToolResult;
@@ -359,9 +361,50 @@ pub(crate) struct Kept {
     /// the first caller answered with it takes it, a resubmission of its
     /// script, a `resume_run`, a join or a `requestState` retry (point 3 of
     /// the re-check of #368; ruling 2 on #291's merge of #417), under the
-    /// seal. `None` for a run's own answer, which stays.
+    /// seal. `None` for a run's own answer, which stays. Set by
+    /// [`again`](Self::again) alone.
     #[serde(default)]
-    pub(crate) refused_until_ms: Option<u64>,
+    refused_until_ms: Option<u64>,
+}
+
+/// Whom an ended run's answer is kept for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum KeptFor {
+    /// A caller got it, and every later one gets it from the row.
+    Every,
+    /// A sweep, which answers nobody: the first asker takes it, until this
+    /// time.
+    TheFirst { until_ms: u64 },
+}
+
+impl Kept {
+    /// An answer every asker gets from the row, however late: any answer
+    /// the journal could not give again.
+    pub(crate) fn own(answer: CallToolResult, taint: Vec<String>) -> Self {
+        Self {
+            answer,
+            taint,
+            refused_until_ms: None,
+        }
+    }
+
+    /// An answer the journal can give again ([`Rebuilt`]), so it may be
+    /// given once.
+    pub(crate) fn again(answer: &Rebuilt, taint: Vec<String>, kept_for: KeptFor) -> Self {
+        Self {
+            answer: answer.answer(),
+            taint,
+            refused_until_ms: match kept_for {
+                KeptFor::Every => None,
+                KeptFor::TheFirst { until_ms } => Some(until_ms),
+            },
+        }
+    }
+
+    /// Until when the first asker takes it, for an answer given once.
+    pub(crate) fn given_once_until(&self) -> Option<u64> {
+        self.refused_until_ms
+    }
 }
 
 /// What a run stopped for a person finds of itself, a script's run or a
@@ -375,6 +418,10 @@ pub(crate) enum AtStop {
     Ended,
     /// It waits, stored; its `suspended` state is journaled.
     Waiting,
+    /// Its row is gone, and its journal cannot be read, so whether it ended
+    /// is not known (item 4 of the architect's read of #466 at
+    /// `1564b28a`). Nothing is journaled.
+    Unread,
 }
 
 /// Where suspended runs are kept, and what seals them.
@@ -751,7 +798,9 @@ impl Suspensions {
         };
         for run_id in due {
             let sealed_end = match self.peek(&run_id).await {
-                Ok(Some(row)) => self.answer_of(&row).and_then(|kept| kept.refused_until_ms),
+                Ok(Some(row)) => self
+                    .answer_of(&row)
+                    .and_then(|kept| kept.given_once_until()),
                 Ok(None) => None,
                 // A row that does not decode shows no sealed refusal, so its
                 // end is dropped as for a run that keeps none: else rows
@@ -836,27 +885,26 @@ impl Suspensions {
     /// and its journal, and journals `suspended` when it waits (point 2 of
     /// the re-check of #368): claimed, when a resume took its row; ended,
     /// when its row is gone and its `run_finished` is journaled, so no state
-    /// follows its end; else waiting. A row or a journal that cannot be read
-    /// is taken as waiting, as before.
+    /// follows its end; else waiting. A row that cannot be read is taken as
+    /// waiting, as before; with the row gone, a journal that cannot be read
+    /// is [`AtStop::Unread`].
     pub(crate) async fn at_stop(&self, run_id: &str) -> AtStop {
         match self.peek(run_id).await {
             Ok(Some(row)) if row.taken => return AtStop::Claimed(Box::new(row)),
-            Ok(None) if self.finished(run_id).await => return AtStop::Ended,
-            _ => {}
+            Ok(None) => match read_end(&self.journal, run_id).await {
+                EndRead::Ended(_) | EndRead::Broken { ended: true } => return AtStop::Ended,
+                EndRead::Unread(error) => {
+                    tracing::warn!(run_id, error = %error, "a stopped run's journal cannot be read");
+                    return AtStop::Unread;
+                }
+                EndRead::None | EndRead::Broken { ended: false } => {}
+            },
+            Ok(Some(_)) | Err(_) => {}
         }
         self.journal
             .run_state(run_id, RunStateKind::Suspended)
             .await;
         AtStop::Waiting
-    }
-
-    /// Whether run `run_id`'s journal has its `run_finished`.
-    async fn finished(&self, run_id: &str) -> bool {
-        self.journal.entries(run_id).await.is_ok_and(|entries| {
-            entries
-                .iter()
-                .any(|entry| entry.kind == callgate_journal::EntryKind::RunFinished)
-        })
     }
 
     /// The rows no claim holds now whose run id sorts after `after`, at

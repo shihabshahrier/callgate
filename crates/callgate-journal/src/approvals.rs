@@ -254,7 +254,8 @@ pub trait ApprovalStore: Send + Sync {
 
     /// Claims decided request `approval_id` once, as `claim`, by
     /// compare-and-set, whatever its answer: `true` for the first claim, and
-    /// `false` for any later one or while it is pending (APP-001: a plan's
+    /// `false` for any later one, or while it is pending or once it is
+    /// [`Closed`](ApprovalState::Closed) (APP-001: a plan's
     /// run goes on once, where its script waits or for a retry on another
     /// `serve`). A claim is kept beside the spends, under a number no item
     /// has.
@@ -395,10 +396,12 @@ impl ApprovalStore for MemoryStore {
 
     async fn claim_approval(&self, approval_id: &str, claim: u32) -> Result<bool, StoreError> {
         let mut approvals = self.approvals();
-        let decided = approvals
-            .rows
-            .get(approval_id)
-            .is_some_and(|row| row.state != ApprovalState::Pending);
+        let decided = approvals.rows.get(approval_id).is_some_and(|row| {
+            matches!(
+                row.state,
+                ApprovalState::Approved | ApprovalState::Denied | ApprovalState::Expired
+            )
+        });
         let key = (approval_id.to_owned(), claim);
         if !decided || approvals.spent.contains_key(&key) {
             return Ok(false);
@@ -650,12 +653,14 @@ impl ApprovalStore for SqliteStore {
         // (#373): a plan's claim never sleeps in SQLite's busy handler
         // behind another write of this `serve`.
         let _turn = self.write_turn().await?;
-        // As a spend, in one statement, for a request in any state but
-        // pending.
+        // As a spend, in one statement, for a request that was decided or
+        // expired: never a pending one, nor a closed one, which permits
+        // nothing.
         let done = sqlx::query(
             "INSERT INTO approval_spends (approval_id, item)
              SELECT ?1, ?2 WHERE EXISTS
-                 (SELECT 1 FROM approvals WHERE approval_id = ?1 AND state != 'pending')
+                 (SELECT 1 FROM approvals WHERE approval_id = ?1
+                  AND state IN ('approved', 'denied', 'expired'))
              ON CONFLICT DO NOTHING",
         )
         .bind(approval_id)

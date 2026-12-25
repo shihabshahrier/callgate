@@ -1630,11 +1630,7 @@ impl Calls {
             let withheld = error_result(&stale_claim(run_id));
             return Err(Box::new(Ended {
                 answer: withheld.clone(),
-                kept: Kept {
-                    answer: withheld,
-                    taint: Vec::new(),
-                    refused_until_ms: None,
-                },
+                kept: Kept::own(withheld, Vec::new()),
             }));
         };
         let Some(conversation) = conversation.or_else(|| (!resumed).then(Default::default)) else {
@@ -1645,11 +1641,7 @@ impl Calls {
             let withheld = error_result(&taint_unavailable_answer());
             return Ok(Ended {
                 answer: withheld.clone(),
-                kept: Kept {
-                    answer: withheld,
-                    taint: run_taint,
-                    refused_until_ms: None,
-                },
+                kept: Kept::own(withheld, run_taint),
             });
         };
         let taint = union(&run_taint, &conversation.floor);
@@ -1665,11 +1657,7 @@ impl Calls {
             .await;
         Ok(Ended {
             answer: delivered,
-            kept: Kept {
-                answer: answer.clone(),
-                taint,
-                refused_until_ms: None,
-            },
+            kept: Kept::own(answer.clone(), taint),
         })
     }
 
