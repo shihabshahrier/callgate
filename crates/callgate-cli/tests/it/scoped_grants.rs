@@ -5055,6 +5055,87 @@ async fn app_004_two_makers_of_a_grant_seal_one_expiry() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_004_a_claimer_that_lost_its_run_to_another_serve_seals_and_journals_nothing() {
+    // Item 2 of the architect's read of #508 at `584a32fd` (8071850343), as
+    // ruled (8072905271). A (`conversation_ttl` 10 minutes) takes the plan
+    // up and is held at `grant_claim_checking`, past its reads and before
+    // the store's check of its claim. The clock passes A's lease (2
+    // minutes; the request was asked under an hour, so it is still usable),
+    // and B (5 minutes) claims the run and is held at the same stage, in a
+    // hold directory of its own. Released, A finds in the store that the run is B's: before
+    // B goes on, A has sealed no expiry, journaled no `grant` and no
+    // `approval_invalid`, and written no row. Then B is released and makes
+    // the grant with its own 5 minutes. A's own claim in its process
+    // (`still()`) cannot see B: without the store's check A seals its
+    // 10 minutes, journals them, and B finds them sealed.
+    let (setup, clock) = sealing_setup();
+    let clock_env = clock.display().to_string();
+    let env = [("CALLGATE_TEST_CLOCK", clock_env.as_str())];
+    rewrite(&setup, ASKED_FOR_AN_HOUR.0, ASKED_FOR_AN_HOUR.1);
+    let (run_id, approval_id) = plan_answered(&setup, "conversation", &env).await;
+    let (hold_a, mut child_a, client_a, resumed_a) =
+        held_claimer(&setup, &run_id, "grant_claim_checking", &env).await;
+    // Past A's lease, as A's clock reads it too: A's check of the store
+    // trusts its own lease while it lasts.
+    set_clock(&clock, 2 * 60);
+    rewrite(&setup, TTL_10M, "conversation_ttl = \"5m\"");
+    let hold_b = setup.path().join("hold-b");
+    std::fs::create_dir_all(&hold_b).expect("B's hold directory");
+    let held_b = format!("hold:grant_claim_checking:{}", hold_b.display());
+    let (child_b, client_b) = setup
+        .serve(&[env[0], ("CALLGATE_TEST_STORE", held_b.as_str())])
+        .await;
+    let resumed_b = direct(&client_b, "c-1", "resume_run", json!({"run_id": run_id}));
+    let started = std::time::Instant::now();
+    while !hold_b.join("grant_claim_checking-held").exists() {
+        assert!(
+            started.elapsed() < LIMIT,
+            "B never held at `grant_claim_checking`"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    std::fs::write(hold_a.join("grant_claim_checking-release"), "").expect("release A");
+    let a = tokio::time::timeout(LIMIT, resumed_a).await;
+    let sealed = sealed_expiry(&setup, &approval_id).await;
+    let made = stored_grants(&setup).await;
+    let entries = journal_entries(setup.path()).await;
+    child_a.start_kill().expect("kill A");
+    let _ = child_a.wait().await;
+    drop(client_a);
+    assert!(a.is_ok(), "A did not return in time");
+    assert_eq!(sealed, None, "A sealed an expiry in B's run (A: {a:?})");
+    assert_eq!(
+        grant_records(&entries),
+        Vec::<Value>::new(),
+        "A journaled a grant in B's run"
+    );
+    let invalid: Vec<&Entry> = entries
+        .iter()
+        .filter(|e| e.kind == EntryKind::ApprovalInvalid)
+        .collect();
+    assert!(invalid.is_empty(), "A journaled {invalid:?}");
+    assert_eq!(made, Vec::<(String, Option<i64>)>::new(), "A wrote a row");
+
+    std::fs::write(hold_b.join("grant_claim_checking-release"), "").expect("release B");
+    let b = tokio::time::timeout(LIMIT, resumed_b)
+        .await
+        .expect("B in time")
+        .expect("B's task");
+    stop(child_b, client_b).await;
+    let entries = journal_entries(setup.path()).await;
+    let records = grant_records(&entries);
+    assert_eq!(records.len(), 1, "B's grant, once: {b}");
+    let answered = records[0]["at_ms"].as_u64().expect("its answer time");
+    let b_expiry = answered + 5 * 60 * 1000;
+    assert_eq!(records[0]["expires_at_ms"], json!(b_expiry), "{b}");
+    assert_eq!(sealed_expiry(&setup, &approval_id).await, Some(b_expiry));
+    let stored = stored_grants(&setup).await;
+    assert_eq!(stored.len(), 1, "{stored:?}");
+    assert_eq!(stored[0].1, Some(i64::try_from(b_expiry).expect("ms")));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_004_a_grant_row_from_before_the_seal_seals_from_its_own_expiry() {
     // Criterion 5. A store from before this change: the grant's row is there
     // and its request's item holds no sealed expiry (removed here). The
