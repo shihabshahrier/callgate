@@ -39,7 +39,7 @@ A config is at most 1 MiB of UTF-8.
 
 ## `[server.<name>]`
 
-One downstream MCP server. `<name>` is letters, digits, `_` and `-`, with no `__` (passthrough mode puts `__` between a server and its tool). Scripts name each server by its Python identifier (`my-server` is `my_server`), so two servers with the same identifier are refused, as are `callgate` and `tools`, which scripts use for callgate's own modules. Each server has exactly one of `command` (stdio) and `url` (Streamable HTTP).
+One downstream MCP server. `<name>` is at most 64 letters, digits, `_` and `-`, with no `__` (passthrough mode puts `__` between a server and its tool). Scripts name each server by its Python identifier (`my-server` is `my_server`), so two servers with the same identifier are refused, as are `callgate` and `tools`, which scripts use for callgate's own modules. Each server has exactly one of `command` (stdio) and `url` (Streamable HTTP).
 
 | Key | Type | Default | Values | Notes |
 |---|---|---|---|---|
@@ -153,11 +153,11 @@ One policy rule (gate.md, "How a decision is made"). Order does not matter: ever
 
 | Key | Type | Default | Values | Notes |
 |---|---|---|---|---|
-| `id` | string | required | non-empty, at most 64 characters, unique across files, no `/` | Names the rule in decisions, the journal and errors. `/` is reserved for preset rule ids (`<preset>/<rule>`), whether or not a preset is loaded. |
+| `id` | string | required | non-empty, at most 64 bytes of UTF-8, no control character, unique across files, no `/` | Names the rule in decisions, the journal and errors. `/` is reserved for preset rule ids (`<preset>/<rule>`), whether or not a preset is loaded. |
 | `tools` | array of tool patterns | every tool | non-empty | |
 | `when` | string | none | a CEL condition | Over `tool`, `args`, `caller` and `run` (gate.md, "Expression context"). `run.seen` is the run's taint (GAT-004) and `conv.seen` the conversation's (GAT-005). A condition that calls `seen()` on anything else is evaluated fail-closed, and `check` warns for it. |
 | `verdict` | string | required | `allow`, `ask`, `deny` | `ask` waits for a person's answer on a channel `[approvals] channels` names (APP-005); with no channel, the call is refused at once with `approval_unavailable`. |
-| `reason` | string | none | non-empty | Shown to the model with a denial. |
+| `reason` | string | none | non-empty, at most 256 bytes of UTF-8, no control character (so no line break) | Shown to the model with a denial, and to the person who is asked. |
 
 ## `[[budget]]`
 

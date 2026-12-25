@@ -1574,7 +1574,7 @@ fn resume_claims(approval_id: &str, expires_at_ms: u64, run_id: &str, user: &str
 
 /// The `elicitation/create` params that ask about `row`: APP-003's text,
 /// and the flat answer form.
-fn elicitation(row: &ApprovalRow) -> Value {
+pub(super) fn elicitation(row: &ApprovalRow) -> Value {
     json!({"message": row.text, "requestedSchema": requested_schema(row)})
 }
 
