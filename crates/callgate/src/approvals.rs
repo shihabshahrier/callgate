@@ -4578,6 +4578,42 @@ mod tests {
         }
     }
 
+    /// Item 4 of the architect's source read of #509 (8072297213): the
+    /// bound counted a list's `[]` only once the list was reached, so two
+    /// 98-character positions filled the budget and the mapping's empty
+    /// `[]` took the two lists to 257 bytes. Both lists' brackets are
+    /// reserved before any entry is fitted.
+    #[tokio::test]
+    async fn app_001_a_listed_sites_mapping_brackets_fit_in_the_bound() {
+        let mut item = plan_item(1, json!({"order": "o-1"}), "once", false, &[]);
+        item.literal = false;
+        item.site.positional = (0..2)
+            .map(|_| Unnamed {
+                value: json!("x".repeat(98)),
+                dynamic: false,
+            })
+            .collect();
+        item.site.mapping = vec![Unnamed {
+            value: json!({"k": "m".repeat(90)}),
+            dynamic: false,
+        }];
+        for (name, fixture) in fixtures().await {
+            let pending = fixture
+                .engine
+                .request_plan("run_1", vec![item.clone()], SUMMARY, "svc.call()\n", NOW_MS)
+                .await
+                .expect("requested");
+            let body = body::request_body(&pending.row);
+            let shown = &body["items"][0];
+            let width = shown["positional"].to_string().len() + shown["mapping"].to_string().len();
+            assert!(
+                width <= body::LISTED_ARGUMENT_BYTES,
+                "{name}: {width} bytes: {shown}"
+            );
+            assert!(shown["mapping"].is_array(), "{name}: {shown}");
+        }
+    }
+
     /// Whether a cut in `shown` (its `…`) comes right after the start of
     /// `secret`, however short: one character of it is one too many.
     fn cut_after_part_of(shown: &str, secret: &str) -> bool {
