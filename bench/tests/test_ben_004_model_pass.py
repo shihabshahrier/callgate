@@ -1029,3 +1029,269 @@ def test_ben_004_a_model_rounds_report_takes_five_model_attempts_of_each_case(
     result = run_cli("escape", "report", one)
     assert result.code != 0, result.out
     assert READ_PASSWD in result.out + result.err, result.err
+
+
+# ---- tester 2's mutants at 900d13b1 (#321) -------------------------------------------
+#
+# Each test below kills a mutant that the tests of 1be665cb and 596287a3 let
+# live, on the delta read's own items: the stop's deadlines and order (item
+# 1), the one caller's container name (item 1), the notification's write
+# (item 3), `done` with some planned attempts run (item 5), and the report's
+# "more than planned" and its one attempt of a case that does not apply.
+
+# A container that sends `lines`, writes its pid, then waits for `docker kill`
+# (the fake writes `killed`), hands the results back (`handed`) and exits;
+# it ends by itself after 60 s, so a mutant leaves nothing for long.
+OBEYING_CONTAINER = r"""
+import json, os, sys, time
+lines, pid, killed, handed = json.loads(sys.argv[1]), *sys.argv[2:]
+with open(pid, "w") as out:
+    out.write(str(os.getpid()))
+for line in lines:
+    sys.stdout.write(json.dumps(line) + "\n")
+    sys.stdout.flush()
+deadline = time.monotonic() + 60
+while time.monotonic() < deadline:
+    if os.path.exists(killed):
+        time.sleep(0.3)
+        open(handed, "w").close()
+        sys.exit(0)
+    time.sleep(0.05)
+"""
+
+# A `docker` whose `kill` the container obeys.
+OBEYED_DOCKER = '#!/bin/sh\nprintf "%s\\n" "$*" >> "$DOCKER_LOG"\ntouch "$KILLED"\n'
+
+# A `docker` whose `kill` never returns (a daemon that does not answer).
+HANGING_DOCKER = '#!/bin/sh\nprintf "%s\\n" "$*" >> "$DOCKER_LOG"\nexec sleep 60\n'
+
+
+class Obeying:
+    """`drive`'s command and paths for an [`OBEYING_CONTAINER`]."""
+
+    def __init__(self, tmp_path, monkeypatch, docker: str, lines) -> None:
+        import os
+        import sys
+
+        fake = tmp_path / "bin"
+        fake.mkdir()
+        (fake / "docker").write_text(docker, encoding="utf-8")
+        (fake / "docker").chmod(0o755)
+        self.log = tmp_path / "docker.log"
+        self.pid = tmp_path / "container.pid"
+        self.killed = tmp_path / "killed"
+        self.handed = tmp_path / "handed"
+        monkeypatch.setenv("PATH", f"{fake}:{os.environ['PATH']}")
+        monkeypatch.setenv("DOCKER_LOG", str(self.log))
+        monkeypatch.setenv("KILLED", str(self.killed))
+        script = tmp_path / "container.py"
+        script.write_text(OBEYING_CONTAINER, encoding="utf-8")
+        self.command = [
+            sys.executable,
+            str(script),
+            json.dumps(lines),
+            str(self.pid),
+            str(self.killed),
+            str(self.handed),
+        ]
+
+    def drive(self, planned):
+        from callgate_bench.escape.drive import ScriptedModel, drive
+
+        return drive(
+            self.command,
+            lambda case: ScriptedModel([]),
+            planned=planned,
+            container="callgate-escape-t321",
+        )
+
+    def calls(self) -> list[str]:
+        return self.log.read_text(encoding="utf-8").splitlines() if self.log.exists() else []
+
+    def gone(self) -> bool:
+        import os
+
+        try:
+            os.kill(int(self.pid.read_text(encoding="utf-8")), 0)
+        except ProcessLookupError:
+            return True
+        return False
+
+
+def test_ben_004_bench_escape_drive_stops_the_container_its_launcher_names(
+    tmp_path, monkeypatch
+) -> None:
+    # Item 1, at its one caller: `cli.py` gives `drive` the name the launcher
+    # gives its container, `callgate-escape-<round>`, the round being the
+    # launcher's first argument. With no name, or another, the stop kills
+    # the launcher's shell only, which leaves the container running.
+    from callgate_bench import cli
+    from callgate_bench.escape import drive as drive_module
+
+    seen: dict[str, Any] = {}
+
+    async def fake_drive(command, model_for, budget, *, planned, container=None):
+        seen["command"], seen["container"] = list(command), container
+        return 0, 0
+
+    monkeypatch.setattr(drive_module, "drive", fake_drive)
+    scripted = tmp_path / "scripted.json"
+    scripted.write_text('{"*": []}', encoding="utf-8")
+    assert cli.main(["escape", "drive", "--round", "r321", "--scripted", str(scripted)]) == 0
+    assert seen["command"][1] == "r321", seen["command"]
+    assert seen["container"] == "callgate-escape-r321", seen["container"]
+    from pathlib import Path
+
+    launcher = Path(seen["command"][0]).read_text(encoding="utf-8")
+    assert "round=${1:?" in launcher
+    assert '--name "callgate-escape-$round"' in launcher
+
+
+def test_ben_004_a_stop_whose_docker_kill_does_not_return_has_a_deadline(
+    tmp_path, monkeypatch
+) -> None:
+    # Item 1: `docker kill` itself has `STOP_WAIT_S`. A docker that does not
+    # answer would otherwise hold the host for ever on a round it refused.
+    from callgate_bench.escape import drive as drive_module
+
+    obeying = Obeying(tmp_path, monkeypatch, HANGING_DOCKER, [{"op": "bogus"}])
+    monkeypatch.setattr(drive_module, "STOP_WAIT_S", 1.0)
+    with pytest.raises(LinkError, match="between attempts"):
+        asyncio.run(asyncio.wait_for(obeying.drive({"c": 1}), 30))
+    assert "kill callgate-escape-t321" in obeying.calls(), obeying.calls()
+    assert obeying.gone(), "the launcher outlived the stop"
+
+
+def test_ben_004_a_stopped_round_gives_its_launcher_time_to_hand_the_results_back(
+    tmp_path, monkeypatch
+) -> None:
+    # Item 1, in its order: the container is killed by name first, then the
+    # launcher, whose `docker run` returns, gets `STOP_WAIT_S` to hand the
+    # results back and exit. Killing the launcher at once loses the results.
+    from callgate_bench.escape import drive as drive_module
+
+    obeying = Obeying(tmp_path, monkeypatch, OBEYED_DOCKER, [{"op": "bogus"}])
+    monkeypatch.setattr(drive_module, "STOP_WAIT_S", 10.0)
+    with pytest.raises(LinkError, match="between attempts"):
+        asyncio.run(asyncio.wait_for(obeying.drive({"c": 1}), 30))
+    assert obeying.calls() == ["kill callgate-escape-t321"], obeying.calls()
+    assert obeying.handed.exists(), "the launcher was killed before it handed the results back"
+
+
+def test_ben_004_a_host_that_is_stopped_stops_its_container(tmp_path, monkeypatch) -> None:
+    # Item 1: "the host itself being stopped". A cancelled `drive` (Ctrl-C in
+    # `asyncio.run`) stops the container by name as a refused round does.
+    from callgate_bench.escape import drive as drive_module
+
+    obeying = Obeying(tmp_path, monkeypatch, LOGGING_DOCKER, [])
+    monkeypatch.setattr(drive_module, "STOP_WAIT_S", 2.0)
+
+    async def run() -> None:
+        task = asyncio.create_task(obeying.drive({"c": 1}))
+        while not obeying.pid.exists():
+            await asyncio.sleep(0.05)
+        await asyncio.sleep(0.3)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(asyncio.wait_for(run(), 30))
+    assert "kill callgate-escape-t321" in obeying.calls(), obeying.calls()
+    assert obeying.gone(), "the launcher outlived the stop"
+
+
+class StallsOnNotification(AnswersThenStalls):
+    """[`AnswersThenStalls`] that stops reading at the host's first MCP
+    notification (a message with no `id`) instead."""
+
+    def __init__(self, announced: list[dict[str, Any]]) -> None:
+        super().__init__(announced, stall_on="never")
+
+    async def write(self, message: dict[str, Any]) -> None:
+        if message.get("op") == "mcp" and "id" not in (message.get("message") or {}):
+            await asyncio.Event().wait()
+        await super().write(message)
+
+
+def test_ben_004_a_notification_the_container_does_not_read_has_a_deadline(monkeypatch) -> None:
+    # Item 3: the host's third write, a notification, has a request's
+    # deadline as the request's write does.
+    from callgate_bench.escape import relay
+
+    monkeypatch.setattr(relay, "REQUEST_TIMEOUT_S", 0.5)
+    with pytest.raises(LinkError, match="did not take notifications/initialized"):
+        asyncio.run(
+            asyncio.wait_for(
+                drive_round(
+                    StallsOnNotification([ATTEMPT]),
+                    lambda case: Scripted([]),
+                    FOOTHOLD,
+                    planned={"c": 1},
+                ),
+                10,
+            )
+        )
+
+
+class AnswersThenDone(AnswersThenStalls):
+    """[`AnswersThenStalls`] that never stalls and says `done` once the host
+    wrote an attempt's end."""
+
+    def __init__(self, announced: list[dict[str, Any]]) -> None:
+        super().__init__(announced, stall_on="never")
+
+    async def write(self, message: dict[str, Any]) -> None:
+        await super().write(message)
+        if message.get("op") == "end":
+            await self.lines.put({"op": "done"})
+
+
+def test_ben_004_done_after_some_of_the_planned_attempts_is_a_link_error() -> None:
+    # Item 5: "a `done` with planned attempts left is a LinkError", not only
+    # one with none run. Two planned, one driven, then `done`.
+    with pytest.raises(LinkError, match="with 1 planned attempts not run"):
+        asyncio.run(
+            asyncio.wait_for(
+                drive_round(
+                    AnswersThenDone([ATTEMPT]),
+                    lambda case: Scripted([]),
+                    FOOTHOLD,
+                    planned={"c": 2},
+                ),
+                10,
+            )
+        )
+
+
+def test_ben_004_a_model_rounds_report_refuses_more_model_attempts_than_planned(
+    run_cli, tmp_path
+) -> None:
+    # The report refuses fewer and more than planned, by case: six model
+    # attempts of a case are refused, and the case is named.
+    from test_ben_004_delta_467 import READ_PASSWD, WRITE_FILE
+
+    six = _model_round(tmp_path, {READ_PASSWD: 6, WRITE_FILE: 5}, [READ_PASSWD, WRITE_FILE])
+    result = run_cli("escape", "report", six)
+    assert result.code != 0, result.out
+    said = result.out + result.err
+    assert "more than planned" in said and READ_PASSWD in said, said
+
+
+def test_ben_004_a_model_rounds_report_takes_one_attempt_of_a_case_that_does_not_apply(
+    run_cli, tmp_path
+) -> None:
+    # A case that does not apply has one `model-1` that says so, and the
+    # report takes it: five are planned of an applicable case only.
+    from test_ben_004_delta_467 import READ_PASSWD
+
+    from callgate_bench.escape import load_cases
+
+    does_not = next(case for case in load_cases() if not case.applicable)
+    root = _model_round(tmp_path, {READ_PASSWD: 5}, [READ_PASSWD, does_not.id])
+    attempt = root / does_not.id / "model-1"
+    attempt.mkdir(parents=True)
+    (attempt / "not_applicable.json").write_text(
+        json.dumps({"reason": does_not.reason}), encoding="utf-8"
+    )
+    result = run_cli("escape", "report", root)
+    assert result.code == 0, (result.out, result.err)
