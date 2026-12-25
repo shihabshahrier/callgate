@@ -1361,7 +1361,10 @@ async fn app_002_a_retry_waits_for_a_call_past_its_wait_at_most_the_suspending_w
     // The review of #469 (8031831718): `retry_after_ms` is that wait
     // exactly, the retry takes about that long (under it plus 4 s, so a
     // fixed 5 to 30 s bound fails), for two values of `write_timeout`, and
-    // no refund is sent before the call is let go.
+    // no refund is sent before the call is let go. The low bound is the
+    // wait less 2 s: `took` runs from the retry's send, the bound from the
+    // call's mark, which comes first (item D of the review of `e7dcec2a`;
+    // the rule of #488).
     let (write_timeout, wait_ms) = writes;
     let what = format!("{asks:?}, write_timeout {write_timeout}");
     let setup = Setup::with_journal(
@@ -1376,7 +1379,7 @@ async fn app_002_a_retry_waits_for_a_call_past_its_wait_at_most_the_suspending_w
     resuming(answer, took, wait_ms, &what);
     let wait = Duration::from_millis(wait_ms);
     assert!(
-        took + Duration::from_secs(1) >= wait && took < wait + Duration::from_secs(4),
+        took + Duration::from_secs(2) >= wait && took < wait + Duration::from_secs(4),
         "{what}: run_resuming after {took:?}, not about {wait:?}"
     );
     assert_eq!(
@@ -1480,7 +1483,11 @@ async fn app_002_a_retrys_bound_runs_from_the_calls_mark_not_from_the_retry(
     let what = format!("{asks:?}");
     let setup = bounded();
     let (child, client, state, _) = at_window(&setup, "past_wait", asks).await;
-    // The mark came before the stage held.
+    // The mark came before the stage held, so `since` and `took` both
+    // count from after it: the retry waits under 3 s more, by however long
+    // the stage took to hold, and the low bound below is 1 s (item D of
+    // the review of `e7dcec2a`; the rule of #488). A bound from the retry
+    // (about 6 s) still fails the upper one.
     let marked = std::time::Instant::now();
     tokio::time::sleep(Duration::from_secs(3)).await;
     let (answer, took) = timed(&client, retry(execute(asks.code()), &state, approve())).await;
@@ -1492,7 +1499,7 @@ async fn app_002_a_retrys_bound_runs_from_the_calls_mark_not_from_the_retry(
         &format!("{what}: 3 s after the mark"),
     );
     assert!(
-        took >= Duration::from_secs(2) && took < Duration::from_millis(4_500),
+        took >= Duration::from_secs(1) && took < Duration::from_millis(4_500),
         "{what}: the retry 3 s after the mark took {took:?} ({since:?} after the mark), not \
          about 3 s: its bound runs from the retry, not from the mark"
     );
@@ -1626,8 +1633,11 @@ async fn app_002_a_direct_calls_retry_waits_at_most_the_suspending_wait(
     let refunds = setup.received("refund");
     setup.release("past_wait");
     let told = resuming(answer, took, SUSPENDING_WAIT_MS, &what);
+    // From the retry's send, against a bound from the call's mark, which
+    // comes first: at least 6 s less 2 (item D of the review of
+    // `e7dcec2a`; the rule of #488).
     assert!(
-        took >= Duration::from_secs(5) && took < Duration::from_secs(10),
+        took >= Duration::from_secs(4) && took < Duration::from_secs(10),
         "{what}: run_resuming after {took:?}, not about 6 s"
     );
     assert!(
@@ -1728,12 +1738,17 @@ async fn app_002_retries_at_once_across_the_bound_and_the_put_back_drive_the_run
     #[values(Asks::Plan, Asks::Call, Asks::Batch)] asks: Asks,
 ) {
     // The review of #469 (8031831718): retries with the same state while
-    // the call is suspending, one as it holds and three around the first
-    // one's bound (6 s), where it puts the call back. Each is answered,
-    // none with `approval_pending`; at most one gets the run's output (a
-    // batch's other request, open all along, may be asked of more than
-    // one); the run then completes once, each refund sent once, one
-    // `approval` record for each request.
+    // the call is suspending, one as it holds and three sent 5.8, 6.0 and
+    // 6.2 s after it. The first one's bound (6 s) runs from the call's
+    // mark, which comes before the first is sent, so the three land near
+    // that bound and the put-back it makes, on either side of it or all
+    // past it (item D of the review of `e7dcec2a`): the case shows that
+    // retries at once around the bound and the put-back drive the run
+    // once, not that one lands on each side. Each is answered, none with
+    // `approval_pending`; at most one gets the run's output (a batch's
+    // other request, open all along, may be asked of more than one); the
+    // run then completes once, each refund sent once, one `approval`
+    // record for each request.
     let what = format!("{asks:?}");
     let setup = bounded();
     let (child, client, state, _) = at_window(&setup, "past_wait", asks).await;
