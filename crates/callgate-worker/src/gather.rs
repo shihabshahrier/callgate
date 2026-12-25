@@ -281,4 +281,136 @@ mod tests {
     fn exe_006_a_script_that_does_not_parse_has_no_futures() {
         assert!(futures("def (:\n").is_empty());
     }
+
+    // ---- #495: a tree is measured before anything walks it --------------
+
+    /// The shapes of #495's step 1 (its table, 8070611016), `n` steps
+    /// each: #486's four error-recovery shapes, shape 1 with each of its
+    /// three steps, and six shapes of valid Python.
+    fn deep(name: &str, n: usize) -> String {
+        match name {
+            "1 .. " => format!("x = a{}\n", ".. ".repeat(n)),
+            "1 .()" => format!("x = a{}\n", ".()".repeat(n)),
+            "1 .[0]" => format!("x = a{}\n", ".[0]".repeat(n)),
+            "2 yield" => format!("x = yield 1{}\n", ", yield 1".repeat(n)),
+            "3 f(]," => format!("x = {}\n", "f(],".repeat(n)),
+            "4 lambda" => format!("x = {}\n", "1 or 1 and 1 < lambda: ".repeat(n)),
+            "unary" => format!("x = {}1\n", "-".repeat(n)),
+            "calls" => format!("x = {}1{}\n", "f(".repeat(n), ")".repeat(n)),
+            "attributes" => format!("x = a{}\n", ".b".repeat(n)),
+            "lambdas" => format!("x = {}1\n", "lambda: ".repeat(n)),
+            "not" => format!("x = {}x\n", "not ".repeat(n)),
+            "conditionals" => format!("x = {}c\n", "a if b else ".repeat(n)),
+            _ => unreachable!("{name}"),
+        }
+    }
+
+    const DEEP: [&str; 12] = [
+        "1 .. ",
+        "1 .()",
+        "1 .[0]",
+        "2 yield",
+        "3 f(],",
+        "4 lambda",
+        "unary",
+        "calls",
+        "attributes",
+        "lambdas",
+        "not",
+        "conditionals",
+    ];
+
+    /// `f` on a thread of exactly `bytes` of stack.
+    fn on_stack<T: Send + 'static>(bytes: usize, f: impl FnOnce() -> T + Send + 'static) -> T {
+        std::thread::Builder::new()
+            .stack_size(bytes)
+            .spawn(f)
+            .expect("a thread")
+            .join()
+            .expect("no panic")
+    }
+
+    /// `code`'s tree depth as `callgate_proto::tree::measure` counts it,
+    /// on the worker's stack.
+    fn depth(code: &str) -> usize {
+        let code = code.to_owned();
+        on_stack(crate::STACK_BYTES, move || {
+            let parsed = ruff_python_parser::parse_unchecked_source(
+                &code,
+                ruff_python_ast::PySourceType::Python,
+            );
+            let depth = callgate_proto::tree::measure(parsed.syntax()).depth;
+            callgate_proto::tree::teardown(parsed.into_syntax());
+            depth
+        })
+    }
+
+    /// The most steps of `name` whose script fits in 1 MiB.
+    fn most_steps(name: &str) -> usize {
+        let (mut low, mut high) = (1, callgate_proto::MAX_SCRIPT_BYTES);
+        while low < high {
+            let mid = (low + high).div_ceil(2);
+            if deep(name, mid).len() <= callgate_proto::MAX_SCRIPT_BYTES {
+                low = mid;
+            } else {
+                high = mid - 1;
+            }
+        }
+        low
+    }
+
+    /// The most steps of `name` whose tree is at most `most` deep. Each
+    /// step adds a level at least, so `most + 1` steps are past it.
+    fn steps_within(name: &str, most: usize) -> usize {
+        let (mut low, mut high) = (0, most + 1);
+        assert!(
+            depth(&deep(name, high)) > most,
+            "{name}: a step adds no level"
+        );
+        while low < high {
+            let mid = (low + high).div_ceil(2);
+            if depth(&deep(name, mid)) <= most {
+                low = mid;
+            } else {
+                high = mid - 1;
+            }
+        }
+        low
+    }
+
+    #[test]
+    fn exe_003_a_tree_at_the_bound_is_read_on_the_workers_stack() {
+        // #495: each shape at the deepest tree the worker reads, within
+        // `MAX_DEPTH`, on a thread of exactly the worker's own stack: read
+        // whole, and not refused.
+        for name in DEEP {
+            let code = deep(name, steps_within(name, crate::MAX_DEPTH));
+            let measured = depth(&code);
+            assert!(
+                measured + 25 > crate::MAX_DEPTH,
+                "{name}: {measured} levels is not at the bound"
+            );
+            let read = on_stack(crate::STACK_BYTES, move || {
+                FutureCalls::of(&code).too_deep()
+            });
+            assert_eq!(read, None, "{name} at {measured} levels");
+        }
+    }
+
+    #[test]
+    fn exe_003_a_tree_past_the_bound_names_its_depth_and_is_not_walked() {
+        // #495: one step past the bound, and the most steps that fit in
+        // 1 MiB: the tree's depth is named, and nothing walks or drops it
+        // with recursion, so it is read on 8 MiB, the stack a worker
+        // inherits from a `serve` started with the usual `ulimit -s`.
+        for name in DEEP {
+            let past = steps_within(name, crate::MAX_DEPTH) + 1;
+            for code in [deep(name, past), deep(name, most_steps(name))] {
+                let measured = depth(&code);
+                assert!(measured > crate::MAX_DEPTH, "{name}: {measured}");
+                let read = on_stack(8 * 1024 * 1024, move || FutureCalls::of(&code).too_deep());
+                assert_eq!(read, Some(measured), "{name}");
+            }
+        }
+    }
 }
