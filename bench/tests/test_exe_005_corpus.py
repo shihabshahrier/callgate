@@ -1,0 +1,389 @@
+"""EXE-005, criterion 1 and 4 of #471: ``bench corpus RESULTS OUT`` takes
+every ``execute_code`` script of a round's C2 and C3 dogfood attempts from
+the round's raw transcripts, with the task, the attempt and how its run
+ended, for the type checker's corpus.
+
+A transcript is model output: the command reads it as text, strictly and
+within bounds, takes no path from it, and runs nothing it holds (the
+architect's answer on #471, 8076031570). The rounds here are made by hand
+in the format the runner writes (``results.write_raw``, the entries of
+``runner.Runner.call``); the last test runs a real round through the real
+runner and callgate, and reads it back, so the writer and the reader
+cannot drift apart.
+"""
+
+from __future__ import annotations
+
+import ast
+import copy
+import hashlib
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+from fakes import real_run, reference_model, run_bench, script
+
+from callgate_bench import corpus
+from callgate_bench.results import validate_record, write_raw
+
+FIXTURE = Path(__file__).parent / "fixtures" / "result-record.json"
+ROUND = "corpus-test"
+
+START = {
+    "kind": "start",
+    "system": "You can use tools.",
+    "prompt": "Do the task.",
+    "tools": ["search_tools", "call_tool", "execute_code"],
+}
+RESPONSE = {"kind": "response", "turn": 1, "requests": 1, "waits_s": [], "ms": 12}
+END = {"kind": "end", "harness_error": None}
+DONE = {
+    "content": [{"type": "text", "text": "done"}],
+    "isError": False,
+    "structuredContent": {"output": "done\n", "calls": []},
+}
+
+
+def failed(code: str) -> dict[str, Any]:
+    """An error answer as callgate gives one (DX-002, `error_result`)."""
+    return {
+        "content": [{"type": "text", "text": f"{code}: The script failed."}],
+        "isError": True,
+        "structuredContent": {
+            "code": code,
+            "message": "The script failed.",
+            "reason": "It raised.",
+            "next": "Fix it.",
+        },
+    }
+
+
+def tool(name: str, arguments: Any, **end: Any) -> dict[str, Any]:
+    """A `tool` entry as `Runner.call` writes one: `result`, or `error`
+    (and `cut`) when the call got no answer."""
+    entry: dict[str, Any] = {"kind": "tool", "name": name, "arguments": arguments}
+    entry.update(end)
+    entry.update(ms=5, window=[1_700_000_000_000, 1_700_000_000_005])
+    return entry
+
+
+def ran(code: str, result: dict[str, Any] = DONE) -> dict[str, Any]:
+    return tool("execute_code", {"code": code}, result=result)
+
+
+def record(
+    results: Path,
+    task_id: str,
+    entries: list[Any] | None,
+    *,
+    condition: str = "C2",
+    repetition: int = 0,
+    suite: str = "dogfood",
+) -> dict[str, Any]:
+    """A valid record of `task_id`, its transcript `entries` written by the
+    runner's own writer."""
+    made = copy.deepcopy(json.loads(FIXTURE.read_text()))
+    made.update(
+        round=ROUND, suite=suite, task_id=task_id, condition=condition, repetition=repetition
+    )
+    if condition not in ("C2", "C3"):
+        made["efficiency"]["callgate_ms"] = None
+    name = f"{suite}-{task_id}-{condition}-r{repetition}"
+    made["transcript"] = write_raw(results, name, entries) if entries is not None else None
+    validate_record(made)
+    return made
+
+
+def write_round(results: Path, records: list[dict[str, Any]]) -> None:
+    results.mkdir(parents=True, exist_ok=True)
+    (results / "results.jsonl").write_text("".join(json.dumps(r) + "\n" for r in records))
+
+
+def raw_text(results: Path, made: dict[str, Any], text: bytes) -> None:
+    """Replaces `made`'s transcript with `text`, and names its new SHA-256
+    in the record, as a writer that wrote it would."""
+    path = results / made["transcript"]["path"]
+    path.write_bytes(text)
+    made["transcript"]["sha256"] = hashlib.sha256(text).hexdigest()
+
+
+def one_round(results: Path, entries: list[Any]) -> dict[str, Any]:
+    made = record(results, "single-001", entries)
+    write_round(results, [made])
+    return made
+
+
+A = "x = repo.list_issues(owner='acme', repo='docs')\nprint(len(x))\n"
+B = "repo.count(limit='ten')\n"
+C = "while True:\n    pass\n"
+D = "print('C1 has no execute_code')\n"
+E = "print('another suite')\n"
+
+
+def test_exe_005_the_corpus_holds_every_c2_and_c3_script_with_its_attempt_and_end(
+    tmp_path: Path,
+) -> None:
+    results = tmp_path / "results"
+    write_round(
+        results,
+        [
+            record(
+                results,
+                "single-001",
+                [
+                    START,
+                    RESPONSE,
+                    tool("call_tool", {"tool": "repo.list_issues", "arguments": {}}, result=DONE),
+                    ran(A),
+                    RESPONSE,
+                    ran(B, failed("script_error")),
+                    END,
+                ],
+            ),
+            record(
+                results,
+                "multi-002",
+                [
+                    START,
+                    # The runner stopped waiting: no answer, so no end is known.
+                    tool("execute_code", {"code": C}, error="timed out", cut=True),
+                    # No script to check: callgate refused the arguments.
+                    tool("execute_code", {"code": 5}, result=failed("invalid_arguments")),
+                    tool("execute_code", {"script": A}, result=failed("invalid_arguments")),
+                    {"kind": "max_turns", "max_turns": 30},
+                    END,
+                ],
+                condition="C3",
+                repetition=1,
+            ),
+            record(results, "single-003", [START, ran(D), END], condition="C1"),
+            record(results, "github/create-release-notes", [START, ran(E), END], suite="mcpmark"),
+        ],
+    )
+    got = corpus.extract(results)
+    assert got.scripts == [
+        {
+            "round": ROUND,
+            "task_id": "multi-002",
+            "condition": "C3",
+            "model": "anthropic/test-frontier-1",
+            "repetition": 1,
+            "call": 1,
+            "ended": "no_answer",
+            "code": None,
+            "script": C,
+        },
+        {
+            "round": ROUND,
+            "task_id": "single-001",
+            "condition": "C2",
+            "model": "anthropic/test-frontier-1",
+            "repetition": 0,
+            "call": 1,
+            "ended": "completed",
+            "code": None,
+            "script": A,
+        },
+        {
+            "round": ROUND,
+            "task_id": "single-001",
+            "condition": "C2",
+            "model": "anthropic/test-frontier-1",
+            "repetition": 0,
+            "call": 2,
+            "ended": "error",
+            "code": "script_error",
+            "script": B,
+        },
+    ]
+    assert got.without_script == 2
+    assert got.attempts == 2
+
+
+def test_exe_005_bench_corpus_writes_one_line_per_script_to_a_new_file(tmp_path: Path) -> None:
+    results = tmp_path / "results"
+    one_round(results, [START, ran(A), ran(B, failed("script_error")), END])
+    out = tmp_path / "corpus.jsonl"
+    done = run_bench("corpus", results, out)
+    assert done.code == 0, done.err
+    lines = [json.loads(line) for line in out.read_text(encoding="utf-8").splitlines()]
+    assert lines == corpus.extract(results).scripts
+    assert [line["script"] for line in lines] == [A, B]
+    assert "2 scripts" in done.err, done.err
+    again = run_bench("corpus", results, out)
+    assert again.code != 0 and "exists" in again.err, again.err
+
+
+# --- strict and bounded (criterion 4) ---------------------------------------------------------
+
+
+def refused(results: Path, match: str) -> None:
+    with pytest.raises(corpus.CorpusError, match=match):
+        corpus.extract(results)
+
+
+def test_exe_005_a_transcript_its_record_does_not_name_is_refused(tmp_path: Path) -> None:
+    results = tmp_path / "results"
+    made = one_round(results, [START, ran(A), END])
+    path = results / made["transcript"]["path"]
+    path.write_text(path.read_text() + "\n")
+    refused(results, "SHA-256")
+
+
+@pytest.mark.parametrize(
+    ("entry", "match"),
+    [
+        ({**ran(A), "extra": 1}, "unknown field `extra`"),
+        ({"kind": "thought", "text": "hm"}, "unknown kind `thought`"),
+        ({"name": "execute_code"}, "no kind"),
+        (["kind", "tool"], "not an object"),
+        ({**ran(A), "error": "x"}, "one of `result` and `error`"),
+        (tool("execute_code", {"code": A}), "one of `result` and `error`"),
+        (tool("execute_code", "x = 1", result=DONE), "arguments are not an object"),
+        ({**ran(A), "name": 7}, "name is not a string"),
+        (tool("execute_code", {"code": A}, result=["done"]), "result is not an object"),
+    ],
+)
+def test_exe_005_an_entry_outside_the_writers_format_is_refused(
+    tmp_path: Path, entry: Any, match: str
+) -> None:
+    results = tmp_path / "results"
+    one_round(results, [START, entry, END])
+    refused(results, match)
+
+
+@pytest.mark.parametrize(
+    ("text", "match"),
+    [
+        (b'{"kind": "start"\n', "line 1 is not JSON"),
+        (b'{"kind": "end", "harness_error": NaN}\n', "line 1 is not JSON"),
+        (b'{"kind": "end", "kind": "start", "harness_error": null}\n', "`kind` twice"),
+        (b'{"kind": "end", "harness_error": "\xff"}\n', "UTF-8"),
+        (
+            b'{"kind": "end", "harness_error": ' + b"[" * 100_000 + b"]" * 100_000 + b"}\n",
+            "nested",
+        ),
+    ],
+)
+def test_exe_005_a_transcript_that_is_not_strict_json_is_refused(
+    tmp_path: Path, text: bytes, match: str
+) -> None:
+    results = tmp_path / "results"
+    made = one_round(results, [START, END])
+    raw_text(results, made, text)
+    write_round(results, [made])
+    refused(results, match)
+
+
+def test_exe_005_a_transcript_past_its_size_is_refused_before_it_is_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    results = tmp_path / "results"
+    one_round(results, [START, ran(A * 20), END])
+    monkeypatch.setattr(corpus, "MAX_TRANSCRIPT_BYTES", 1024)
+    refused(results, "more than 1024 bytes")
+
+
+def test_exe_005_a_script_past_its_size_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    results = tmp_path / "results"
+    one_round(results, [START, ran("é" * 40), END])
+    monkeypatch.setattr(corpus, "MAX_SCRIPT_BYTES", 64)
+    # 80 bytes of UTF-8 in 40 characters: the cap is on bytes.
+    refused(results, "script of 80 bytes, more than 64")
+
+
+def test_exe_005_a_round_past_its_count_of_scripts_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    results = tmp_path / "results"
+    one_round(results, [START, ran(A), ran(B), ran(C), END])
+    monkeypatch.setattr(corpus, "MAX_SCRIPTS", 2)
+    refused(results, "more than 2 scripts")
+
+
+def test_exe_005_a_results_file_past_its_size_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    results = tmp_path / "results"
+    one_round(results, [START, ran(A), END])
+    monkeypatch.setattr(corpus, "MAX_RESULTS_BYTES", 256)
+    refused(results, "results.jsonl")
+
+
+def test_exe_005_a_transcript_outside_the_results_directory_is_refused(tmp_path: Path) -> None:
+    results = tmp_path / "results"
+    made = one_round(results, [START, ran(A), END])
+    path = results / made["transcript"]["path"]
+    outside = tmp_path / "elsewhere.jsonl"
+    outside.write_bytes(path.read_bytes())
+    path.unlink()
+    path.symlink_to(outside)
+    refused(results, "outside")
+
+
+# --- nothing it holds is run (criterion 4) ----------------------------------------------------
+
+
+def test_exe_005_a_script_in_the_corpus_is_never_run(tmp_path: Path) -> None:
+    marker = tmp_path / "ran"
+    hostile = [
+        f"import os\nos.system('touch {marker}')\n",
+        f"open({str(marker)!r}, 'w').write('x')\n",
+        f"__import__('pathlib').Path({str(marker)!r}).touch()\n",
+    ]
+    results = tmp_path / "results"
+    one_round(results, [START, *(ran(code) for code in hostile), END])
+    assert [s["script"] for s in corpus.extract(results).scripts] == hostile
+    done = run_bench("corpus", results, tmp_path / "corpus.jsonl")
+    assert done.code == 0, done.err
+    assert not marker.exists(), "a script of the corpus ran"
+
+
+def test_exe_005_the_corpus_command_has_no_way_to_run_what_it_reads() -> None:
+    tree = ast.parse(Path(corpus.__file__).read_text(encoding="utf-8"))
+    imported = {
+        alias.name.split(".")[0]
+        for node in ast.walk(tree)
+        if isinstance(node, (ast.Import, ast.ImportFrom))
+        for alias in node.names
+    } | {
+        node.module.split(".")[0]
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ImportFrom) and node.module
+    }
+    assert not imported & {"subprocess", "os", "runpy", "importlib", "code", "shutil"}, imported
+    called = {
+        node.func.id
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+    }
+    assert not called & {"exec", "eval", "compile", "__import__"}, called
+
+
+# --- the writer and the reader (the architect's answer on #471) -------------------------------
+
+
+def test_exe_005_the_corpus_reads_what_a_real_round_writes(tmp_path: Path) -> None:
+    from callgate_bench.dogfood import load_tasks
+
+    chosen = [t for t in load_tasks() if t.kind == "single"][:2]
+    model = reference_model(chosen, route="execute_code")
+    run = real_run(
+        tmp_path, model, conditions=("C2", "C3"), task_ids=[t.id for t in chosen], name=ROUND
+    )
+    assert run.done.code == 0, run.done.err
+    got = corpus.extract(run.out)
+    expected = sorted(
+        (task.id, condition, script(list(task.calls)))
+        for task in chosen
+        for condition in ("C2", "C3")
+    )
+    assert sorted((s["task_id"], s["condition"], s["script"]) for s in got.scripts) == expected
+    for entry in got.scripts:
+        assert entry["round"] == ROUND, entry
+        assert (entry["repetition"], entry["call"]) == (0, 1), entry
+        assert (entry["ended"], entry["code"]) == ("completed", None), entry
+    assert got.attempts == 4
