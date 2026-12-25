@@ -1194,14 +1194,18 @@ impl Suspensions {
     /// is the row's own), once its results so far are stored: its row, its
     /// script key (#341) and its new requests `requests` in one transaction
     /// (N1 of the re-check of #368), so no request is stored whose run is
-    /// not, and no stored run lacks its requests or its key.
+    /// not, and no stored run lacks its requests or its key. A run stored
+    /// already is stored again only under `held`, the claim its storer took
+    /// its row with (#435, part 1): `false`, and nothing stored, when that
+    /// claim no longer holds the row.
     async fn put(
         &self,
         snapshot: &Snapshot,
         waits: &[Waits],
         requests: &[ApprovalRow],
         plan: bool,
-    ) -> Result<(), String> {
+        held: Option<&Held>,
+    ) -> Result<bool, String> {
         let Some((first, also)) = waits.split_first() else {
             return Err("a stored run waits on no call".to_owned());
         };
@@ -1237,7 +1241,9 @@ impl Suspensions {
             user: snapshot.user.clone(),
             approval_id: first.approval_id.clone(),
             sequence: first.sequence,
-            taken: false,
+            // The storer's claim, which the store compares; the row is
+            // stored unclaimed.
+            taken: held.is_some(),
             // What a claim's lease is measured by: a one-call run's call's
             // wall time holds its time before the send already; a script's
             // run starts within the pre-run window of its claim (L of the
@@ -1250,8 +1256,8 @@ impl Suspensions {
                     .duration_ms
                     .saturating_add(RESUME_PRE_RUN_MS)
             },
-            claimer: None,
-            lease_until_ms: 0,
+            claimer: held.map(|held| held.claimer.clone()),
+            lease_until_ms: held.map_or(0, |held| held.lease_until_ms),
             live_until_ms: if plan {
                 0
             } else {
@@ -1279,10 +1285,14 @@ impl Suspensions {
             }),
             _ => None,
         };
-        self.store
+        let stored = self
+            .store
             .store_waiting(&row, script.as_ref(), requests)
             .await
             .map_err(|error| error.to_string())?;
+        if !stored {
+            return Ok(false);
+        }
         if snapshot.minted && !self.minted_said.swap(true, Ordering::Relaxed) {
             tracing::warn!(
                 run_id = %snapshot.run_id,
@@ -1294,7 +1304,7 @@ impl Suspensions {
                  request shows"
             );
         }
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -1647,7 +1657,7 @@ impl<'a> Suspend<'a> {
         approval_id: &str,
         sequence: u64,
         request: &ApprovalRow,
-    ) -> Result<(), ModelError> {
+    ) -> Result<bool, ModelError> {
         self.store_all(
             &[Waits {
                 approval_id: approval_id.to_owned(),
@@ -1667,7 +1677,7 @@ impl<'a> Suspend<'a> {
         &self,
         approval_id: &str,
         sequence: u64,
-    ) -> Result<(), ModelError> {
+    ) -> Result<bool, ModelError> {
         if self.waited.iter().any(|w| w.approval_id == approval_id) {
             self.store_all(self.waited, &[]).await
         } else {
@@ -1689,7 +1699,7 @@ impl<'a> Suspend<'a> {
         &self,
         waits: &[Waits],
         requests: &[ApprovalRow],
-    ) -> Result<(), ModelError> {
+    ) -> Result<bool, ModelError> {
         self.put(waits, requests, false).await
     }
 
@@ -1698,7 +1708,7 @@ impl<'a> Suspend<'a> {
     /// out: no worker ran it yet, and it starts once the plan is approved.
     /// A run that cannot be stored stops with `journal_error`, and no
     /// request exists.
-    pub(crate) async fn store_plan(&self, request: &ApprovalRow) -> Result<(), ModelError> {
+    pub(crate) async fn store_plan(&self, request: &ApprovalRow) -> Result<bool, ModelError> {
         let waits = [Waits {
             approval_id: request.approval_id.clone(),
             sequence: PLAN_SEQUENCE,
@@ -1707,25 +1717,37 @@ impl<'a> Suspend<'a> {
     }
 
     /// [`store_all`](Self::store_all), for a plan's wait when `plan`.
+    /// `false`, and nothing stored, when the run is stored already and its
+    /// row is no longer under this runner's claim (#435, part 1): another
+    /// claimer runs or ended the run, and this one stops there.
     async fn put(
         &self,
         waits: &[Waits],
         requests: &[ApprovalRow],
         plan: bool,
-    ) -> Result<(), ModelError> {
+    ) -> Result<bool, ModelError> {
         // The run's floor at the call that asks (GAT-005, J2), stored with
         // the run.
         let mut snapshot = self.snapshot.clone();
         snapshot.floor = self.floor.to_vec();
-        self.suspensions
-            .put(&snapshot, waits, requests, plan)
+        let held = self.stored.held();
+        let stored = self
+            .suspensions
+            .put(&snapshot, waits, requests, plan, held.as_ref())
             .await
             .map_err(|error| {
                 tracing::warn!(run_id = %self.snapshot.run_id, error = %error, "a run waiting for approval could not be stored");
                 not_stored(&self.snapshot.run_id)
             })?;
-        self.stored.set_stored();
-        Ok(())
+        if stored {
+            self.stored.set_stored();
+        } else {
+            tracing::warn!(
+                run_id = %self.snapshot.run_id,
+                "another claim took the run before it was stored again; nothing is stored here"
+            );
+        }
+        Ok(stored)
     }
 
     /// Whether the run may journal its end now (rule 3 of B of the
@@ -2228,7 +2250,7 @@ enum Fails {
 #[cfg(feature = "test-hooks")]
 #[async_trait::async_trait]
 impl SuspendedStore for FailingPut {
-    async fn put_suspended(&self, row: &SuspendedRow) -> Result<(), StoreError> {
+    async fn put_suspended(&self, row: &SuspendedRow) -> Result<bool, StoreError> {
         if self.1 == Fails::Put {
             return Err(StoreError::new("put_suspended fails (CALLGATE_TEST_STORE)"));
         }
@@ -2240,7 +2262,7 @@ impl SuspendedStore for FailingPut {
         row: &SuspendedRow,
         script: Option<&SuspendedScript>,
         approvals: &[ApprovalRow],
-    ) -> Result<(), StoreError> {
+    ) -> Result<bool, StoreError> {
         if self.1 == Fails::Put {
             return Err(StoreError::new("put_suspended fails (CALLGATE_TEST_STORE)"));
         }

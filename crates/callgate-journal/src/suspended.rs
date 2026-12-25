@@ -291,9 +291,14 @@ pub struct AlsoWaits {
 /// Where suspended runs are kept.
 #[async_trait]
 pub trait SuspendedStore: Send + Sync {
-    /// Stores `row` for its run, in place of an earlier row of the run (a
-    /// later ask of a resumed run). The row is stored unclaimed.
-    async fn put_suspended(&self, row: &SuspendedRow) -> Result<(), StoreError>;
+    /// Stores `row` for its run, unclaimed: the run's first row, or in
+    /// place of the one it is stored in, only under the storer's own claim
+    /// (#435, part 1). The claim is `row`'s, as its claim left it: `taken`,
+    /// its `claimer` and `lease_until_ms`. `false`, and nothing stored,
+    /// when a row of the run is there that this claim does not hold, or
+    /// that holds an answer; or when `row` names a claim and the run has no
+    /// row, which whoever ended the run removed.
+    async fn put_suspended(&self, row: &SuspendedRow) -> Result<bool, StoreError>;
 
     /// Run `run_id`'s row, claimed or not, without claiming it.
     async fn suspended(&self, run_id: &str) -> Result<Option<SuspendedRow>, StoreError>;
@@ -466,12 +471,13 @@ pub trait SuspendedStore: Send + Sync {
     /// `row` (with its other requests), its script key `script` when it has
     /// one, and its new requests `approvals`. No request is then stored
     /// whose run is not, and no stored run lacks its requests or its key.
+    /// `false`, and nothing stored, as for [`put_suspended`](Self::put_suspended).
     async fn store_waiting(
         &self,
         row: &SuspendedRow,
         script: Option<&SuspendedScript>,
         approvals: &[crate::approvals::ApprovalRow],
-    ) -> Result<(), StoreError>;
+    ) -> Result<bool, StoreError>;
 
     /// The runs of `user` whose script key is `conversation` and
     /// `script_mac`, that are stored and wait (no final answer kept), by
@@ -643,16 +649,13 @@ pub(crate) type MemoryScripts = HashMap<String, SuspendedScript>;
 
 #[async_trait]
 impl SuspendedStore for MemoryStore {
-    async fn put_suspended(&self, row: &SuspendedRow) -> Result<(), StoreError> {
-        let row = SuspendedRow {
-            taken: false,
-            answer: None,
-            claimer: None,
-            lease_until_ms: 0,
-            ..row.clone()
-        };
-        self.suspended_rows().insert(row.run_id.clone(), row);
-        Ok(())
+    async fn put_suspended(&self, row: &SuspendedRow) -> Result<bool, StoreError> {
+        let mut rows = self.suspended_rows();
+        if !may_store(rows.get(&row.run_id), row) {
+            return Ok(false);
+        }
+        rows.insert(row.run_id.clone(), unclaimed_row(row));
+        Ok(true)
     }
 
     async fn give_back(&self, run_id: &str, held: &Held) -> Result<bool, StoreError> {
@@ -777,7 +780,7 @@ impl SuspendedStore for MemoryStore {
         row: &SuspendedRow,
         script: Option<&SuspendedScript>,
         approvals: &[crate::approvals::ApprovalRow],
-    ) -> Result<(), StoreError> {
+    ) -> Result<bool, StoreError> {
         // Under one hold of every table it writes, checked before any
         // write, so it stores all or nothing.
         let mut rows = self.suspended_rows();
@@ -792,16 +795,10 @@ impl SuspendedStore for MemoryStore {
                 stored.approval_id
             )));
         }
-        rows.insert(
-            row.run_id.clone(),
-            SuspendedRow {
-                taken: false,
-                answer: None,
-                claimer: None,
-                lease_until_ms: 0,
-                ..row.clone()
-            },
-        );
+        if !may_store(rows.get(&row.run_id), row) {
+            return Ok(false);
+        }
+        rows.insert(row.run_id.clone(), unclaimed_row(row));
         if let Some(script) = script {
             scripts.insert(script.run_id.clone(), script.clone());
         }
@@ -810,7 +807,7 @@ impl SuspendedStore for MemoryStore {
                 .rows
                 .insert(approval.approval_id.clone(), approval.clone());
         }
-        Ok(())
+        Ok(true)
     }
 
     async fn waiting_scripts(
@@ -1038,6 +1035,26 @@ fn holds(row: &SuspendedRow, held: &Held) -> bool {
         && row.lease_until_ms == held.lease_until_ms
 }
 
+/// Whether `row` may be stored for its run, whose row is `stored` now
+/// ([`SuspendedStore::put_suspended`]).
+fn may_store(stored: Option<&SuspendedRow>, row: &SuspendedRow) -> bool {
+    match stored {
+        None => !row.taken,
+        Some(stored) => row.taken && stored.answer.is_none() && holds(stored, &row.held()),
+    }
+}
+
+/// `row` as it is stored: claimed by nobody, with no answer.
+fn unclaimed_row(row: &SuspendedRow) -> SuspendedRow {
+    SuspendedRow {
+        taken: false,
+        answer: None,
+        claimer: None,
+        lease_until_ms: 0,
+        ..row.clone()
+    }
+}
+
 /// When a claim made at `now_ms` of a row whose lease is measured by
 /// `wall_ms` stops holding.
 fn lease_until(now_ms: u64, wall_ms: u64) -> u64 {
@@ -1161,14 +1178,16 @@ impl SqliteStore {
 
 #[async_trait]
 impl SuspendedStore for SqliteStore {
-    async fn put_suspended(&self, row: &SuspendedRow) -> Result<(), StoreError> {
+    async fn put_suspended(&self, row: &SuspendedRow) -> Result<bool, StoreError> {
         let _turn = self.write_turn().await?;
         // The row and its other requests together, in place of the run's
         // earlier ones.
         let mut transaction = self.pool().begin().await.map_err(sql)?;
-        put_row_on(&mut transaction, row).await?;
+        if !put_row_on(&mut transaction, row).await? {
+            return Ok(false);
+        }
         transaction.commit().await.map_err(sql)?;
-        Ok(())
+        Ok(true)
     }
 
     async fn suspended(&self, run_id: &str) -> Result<Option<SuspendedRow>, StoreError> {
@@ -1477,14 +1496,16 @@ impl SuspendedStore for SqliteStore {
         row: &SuspendedRow,
         script: Option<&SuspendedScript>,
         approvals: &[crate::approvals::ApprovalRow],
-    ) -> Result<(), StoreError> {
+    ) -> Result<bool, StoreError> {
         let _turn = self.write_turn().await?;
         let mut transaction = self
             .pool()
             .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(sql)?;
-        put_row_on(&mut transaction, row).await?;
+        if !put_row_on(&mut transaction, row).await? {
+            return Ok(false);
+        }
         if let Some(script) = script {
             put_script_on(&mut transaction, script).await?;
         }
@@ -1492,7 +1513,7 @@ impl SuspendedStore for SqliteStore {
             crate::approvals::insert_approval_on(&mut transaction, approval).await?;
         }
         transaction.commit().await.map_err(sql)?;
-        Ok(())
+        Ok(true)
     }
 
     async fn waiting_scripts(
@@ -1684,31 +1705,52 @@ pub(crate) async fn joins_in(
 
 /// Stores `row` and its other requests on `connection`, in place of the
 /// run's earlier ones: inside the caller's transaction.
+/// `false`, and nothing written, when the store may not hold it
+/// ([`SuspendedStore::put_suspended`]).
 async fn put_row_on(
     connection: &mut sqlx::SqliteConnection,
     row: &SuspendedRow,
-) -> Result<(), StoreError> {
-    sqlx::query(
-        "INSERT INTO suspended
+) -> Result<bool, StoreError> {
+    let query = if row.taken {
+        // Again, under the storer's claim alone.
+        sqlx::query(
+            "UPDATE suspended SET
+                 user = ?2, approval_id = ?3, sequence = ?4, taken = 0, sealed = ?5,
+                 answer = NULL, wall_ms = ?6, claimer = NULL, lease_until_ms = 0,
+                 live_until_ms = ?7
+             WHERE run_id = ?1 AND taken = 1 AND claimer = ?8 AND lease_until_ms = ?9
+               AND answer IS NULL",
+        )
+    } else {
+        // The run's first row.
+        sqlx::query(
+            "INSERT INTO suspended
                  (run_id, user, approval_id, sequence, taken, sealed, wall_ms, lease_until_ms,
                   live_until_ms)
              VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6, 0, ?7)
-             ON CONFLICT (run_id) DO UPDATE SET
-                 user = excluded.user, approval_id = excluded.approval_id,
-                 sequence = excluded.sequence, taken = 0, sealed = excluded.sealed,
-                 answer = NULL, wall_ms = excluded.wall_ms, claimer = NULL,
-                 lease_until_ms = 0, live_until_ms = excluded.live_until_ms",
-    )
-    .bind(&row.run_id)
-    .bind(&row.user)
-    .bind(&row.approval_id)
-    .bind(sequence_of(row.sequence)?)
-    .bind(&row.sealed)
-    .bind(int(row.wall_ms))
-    .bind(int(row.live_until_ms))
-    .execute(&mut *connection)
-    .await
-    .map_err(sql)?;
+             ON CONFLICT (run_id) DO NOTHING",
+        )
+    };
+    let mut query = query
+        .bind(&row.run_id)
+        .bind(&row.user)
+        .bind(&row.approval_id)
+        .bind(sequence_of(row.sequence)?)
+        .bind(&row.sealed)
+        .bind(int(row.wall_ms))
+        .bind(int(row.live_until_ms));
+    if row.taken {
+        let held = row.held();
+        query = query.bind(held.claimer).bind(int(held.lease_until_ms));
+    }
+    let stored = query
+        .execute(&mut *connection)
+        .await
+        .map_err(sql)?
+        .rows_affected();
+    if stored == 0 {
+        return Ok(false);
+    }
     sqlx::query("DELETE FROM suspended_requests WHERE run_id = ?1")
         .bind(&row.run_id)
         .execute(&mut *connection)
@@ -1726,7 +1768,7 @@ async fn put_row_on(
         .await
         .map_err(sql)?;
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Stores `script` on `connection`, in place of the run's earlier key.

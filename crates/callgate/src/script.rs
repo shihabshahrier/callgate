@@ -7995,7 +7995,7 @@ mod tests {
         async fn put_suspended(
             &self,
             row: &callgate_journal::SuspendedRow,
-        ) -> Result<(), callgate_journal::StoreError> {
+        ) -> Result<bool, callgate_journal::StoreError> {
             self.0.put_suspended(row).await
         }
 
@@ -8077,7 +8077,7 @@ mod tests {
             row: &callgate_journal::SuspendedRow,
             script: Option<&callgate_journal::SuspendedScript>,
             approvals: &[callgate_journal::ApprovalRow],
-        ) -> Result<(), callgate_journal::StoreError> {
+        ) -> Result<bool, callgate_journal::StoreError> {
             self.0.store_waiting(row, script, approvals).await
         }
 

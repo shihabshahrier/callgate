@@ -432,8 +432,17 @@ impl Approver {
         // of #368): no request exists whose run is not stored, and no stored
         // run lacks its request. A run that cannot be stored asks nothing.
         if let Some(suspend) = &ask.suspend {
-            if let Err(error) = suspend.store(&approval_id, ask.seq, &pending.row).await {
-                return Waited::Failed(error);
+            match suspend.store(&approval_id, ask.seq, &pending.row).await {
+                Ok(true) => {}
+                // Another claim took the run (#435): it asks nothing and
+                // stops here, and its end answers from the run's row.
+                Ok(false) => {
+                    return Waited::Suspended {
+                        approval_id,
+                        expires_at_ms: pending.row.expires_at_ms,
+                    };
+                }
+                Err(error) => return Waited::Failed(error),
             }
         } else if let Err(error) = self.engine.insert(&pending).await {
             tracing::warn!(run_id = %ask.run_id, error = ?error, "an approval request could not be stored");
@@ -473,7 +482,20 @@ impl Approver {
                     expires_at_ms,
                 };
             }
-            WaitEnd::Unavailable => return Waited::Answered(Answered::Unavailable),
+            // Its run goes on only once it claims its row, as in the arms
+            // below: a request answered later and a resume would otherwise
+            // run it a second time beside this one (#435, part 2).
+            WaitEnd::Unavailable => {
+                if let Some(suspend) = &ask.suspend
+                    && !matches!(suspend.claim(&approval_id).await, Ok(true))
+                {
+                    return Waited::Suspended {
+                        approval_id,
+                        expires_at_ms,
+                    };
+                }
+                Answered::Unavailable
+            }
             // Ended elsewhere, as when another claimer took the run first.
             WaitEnd::Closed => {
                 return Waited::Suspended {
@@ -598,8 +620,27 @@ impl Approver {
         // The run, its requests and its script key, all or none (N1 of the
         // re-check of #368): a batch whose run cannot be stored asks nothing.
         let rows: Vec<_> = pendings.iter().map(|pending| pending.row.clone()).collect();
-        if let Err(error) = suspend.store_all(&waits, &rows).await {
-            return EachWaited::Failed(error);
+        match suspend.store_all(&waits, &rows).await {
+            Ok(true) => {}
+            // Another claim took the run (#435), as for one call.
+            Ok(false) => {
+                return EachWaited::Suspended {
+                    each: pendings
+                        .iter()
+                        .map(|pending| (pending.approval_id.clone(), pending.row.expires_at_ms))
+                        .collect(),
+                    open: waits
+                        .iter()
+                        .zip(&pendings)
+                        .map(|(waits, pending)| Open {
+                            approval_id: waits.approval_id.clone(),
+                            sequence: waits.sequence,
+                            expires_at_ms: pending.row.expires_at_ms,
+                        })
+                        .collect(),
+                };
+            }
+            Err(error) => return EachWaited::Failed(error),
         }
         self.journal
             .run_state(run_id, RunStateKind::AwaitingCallApproval)
@@ -872,8 +913,16 @@ impl Approver {
                         return PlanAnswer::Unavailable;
                     }
                 };
-                if let Err(error) = suspend.store_plan(&pending.row).await {
-                    return PlanAnswer::Failed(error);
+                match suspend.store_plan(&pending.row).await {
+                    Ok(true) => {}
+                    // A run waits for its plan before it has a row, so this
+                    // is a run another claimer has (#435).
+                    Ok(false) => {
+                        return PlanAnswer::Elsewhere {
+                            approval_id: pending.approval_id,
+                        };
+                    }
+                    Err(error) => return PlanAnswer::Failed(error),
                 }
                 pending
             }
@@ -1025,6 +1074,8 @@ impl Approver {
         }
         if row.state == ApprovalState::Pending && now < row.expires_at_ms {
             if let Some(suspend) = &suspend {
+                // Stored again or not (#435), the run stops here: when
+                // another claim took it, its end answers from its row.
                 if let Err(error) = suspend.store_again(approval_id, seq).await {
                     return Waited::Failed(error);
                 }
