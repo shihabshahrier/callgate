@@ -417,14 +417,26 @@ pub fn offer(detail: &Value) -> Option<Map<String, Value>> {
         .flatten()
         .filter_map(Value::as_str)
         .collect();
-    let offered = callgate_gate::approvals::offer_constraints(&detail["arguments"], &redacted)?;
+    // A plan site's line shows its positions ahead of its keywords, out of
+    // one budget: only keywords the line shows are offered (item 2 of the
+    // architect's source read of #509).
+    let positions = detail["positional"].as_array().map_or(0, Vec::len);
+    let offered = callgate_gate::approvals::offer_constraints_after(
+        &detail["arguments"],
+        &redacted,
+        positions,
+    )?;
     // A plan's site offers a grant only when its offer is shown whole (G2
     // and G3 of the review of `8d148ea7`), a literal the line would cut
     // included (the architect's answer 1 on #289, 15:30): the text, the
     // body and this check all read this one answer.
     if detail["plan"].is_object()
         && (!callgate_gate::approvals::offer_shown_whole(&offered)
-            || callgate_gate::approvals::offer_leaves_cut(&detail["arguments"], &redacted))
+            || callgate_gate::approvals::offer_leaves_cut_after(
+                &detail["arguments"],
+                &redacted,
+                positions,
+            ))
     {
         return None;
     }

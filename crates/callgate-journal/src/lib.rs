@@ -2844,11 +2844,30 @@ impl Writer {
                     data["literal"] = json!(site.literal);
                     // A site's positions and mappings, apart from its
                     // keywords (#403); a site with none records as before.
-                    if !site.positional.is_empty() {
-                        data["positional"] = json!(site.positional);
-                    }
-                    if !site.mapping.is_empty() {
-                        data["mapping"] = json!(site.mapping);
+                    // Each value goes through the write-time redaction as
+                    // `arguments` do, and `redacted` says so (item 1 of the
+                    // architect's source read of #509).
+                    for (key, entries) in
+                        [("positional", &site.positional), ("mapping", &site.mapping)]
+                    {
+                        if entries.is_empty() {
+                            continue;
+                        }
+                        let mut touched = false;
+                        let redone: Vec<Value> = entries
+                            .iter()
+                            .map(|entry| {
+                                let mut entry = entry.clone();
+                                let (value, redacted) = self.redact_arguments(&entry["value"]);
+                                touched |= redacted;
+                                entry["value"] = value;
+                                entry
+                            })
+                            .collect();
+                        data[key] = Value::Array(redone);
+                        if touched {
+                            data["redacted"] = json!(true);
+                        }
                     }
                 }
                 data

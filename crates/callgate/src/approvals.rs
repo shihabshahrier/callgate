@@ -1702,16 +1702,19 @@ impl Approvals {
         let Ok(shown) = shown_plan_arguments(journal, &asked, &mut sites) else {
             return false;
         };
-        let kept: Vec<(&PlanItem, bool, &BoundArgs)> = items
+        let kept: Vec<(&PlanItem, bool, &BoundArgs, &PlanItemSite)> = items
             .iter()
             .zip(&shown)
+            .zip(&sites)
             .zip(plan_bounds(
                 items
                     .iter()
                     .zip(&shown)
                     .map(|(item, (shown, _, _))| (item.site.bound, shown)),
             ))
-            .filter_map(|((item, (_, args, _)), keep)| keep.map(|binds| (item, binds, args)))
+            .filter_map(|(((item, (_, args, _)), site), keep)| {
+                keep.map(|binds| (item, binds, args, site))
+            })
             .collect();
         let counts = &first.detail["plan"];
         if row.kind != Kind::Plan.as_str()
@@ -1725,9 +1728,13 @@ impl Approvals {
         row.items
             .iter()
             .zip(kept)
-            .all(|(stored, (item, binds, args))| {
+            .all(|(stored, (item, binds, args, shown))| {
                 let detail = &stored.detail;
                 let site = &item.site;
+                // Its positions and mappings as the request shows them
+                // (item 3 of the architect's source read of #509); an item
+                // from before #403 has none recorded.
+                let none = json!([]);
                 stored.tool == item.asked.tool
                     && args.to_string() == stored.args
                     && detail["site"] == json!({"line": site.line, "column": site.column})
@@ -1735,6 +1742,9 @@ impl Approvals {
                     && detail["verdict"] == json!(site.verdict)
                     && detail["bound"] == json!(binds)
                     && detail["literal"] == json!(item.literal)
+                    && *detail.get("positional").unwrap_or(&none)
+                        == unnamed_json(&shown.site.positional)
+                    && *detail.get("mapping").unwrap_or(&none) == unnamed_json(&shown.site.mapping)
             })
     }
 

@@ -10,4 +10,6 @@
   other. A plan request's item keeps a site's keywords in `arguments` and its positions and
   mappings apart, in `positional` and `mapping`. The text shows a position as `#<n>=` and a
   mapping as `**=`, which no property name can look like. A plan request made before this change
-  still answers, but its sites offer no grant.
+  still answers, but its sites offer no grant, and a retry of one whose site has positions is
+  refused, since the plan it asked no longer matches. Two property names that would show alike, a
+  character and its escape's text or two long names cut alike, are now shown apart.

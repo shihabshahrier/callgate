@@ -842,16 +842,33 @@ pub fn offer_constraints(
     arguments: &Value,
     redacted: &HashSet<&str>,
 ) -> Option<Map<String, Value>> {
+    offer_constraints_after(arguments, redacted, 0)
+}
+
+/// [`offer_constraints`] of a plan site whose line shows `positions`
+/// positional arguments ahead of its keywords, out of the same
+/// [`MAX_SHOWN_ARGUMENTS`] (item 2 of the architect's source read of #509):
+/// only keywords the line shows are offered, and when the positions leave
+/// no room for any keyword the site has, the item offers no grant.
+pub fn offer_constraints_after(
+    arguments: &Value,
+    redacted: &HashSet<&str>,
+    positions: usize,
+) -> Option<Map<String, Value>> {
     let Value::Object(map) = arguments else {
         return Some(Map::new());
     };
+    let budget = MAX_SHOWN_ARGUMENTS.saturating_sub(positions);
+    if budget == 0 && !map.is_empty() {
+        return None;
+    }
     let mut keys: Vec<&String> = map.keys().collect();
     keys.sort_unstable();
-    keys.truncate(MAX_SHOWN_ARGUMENTS);
+    keys.truncate(budget);
     let mut texts = HashSet::new();
     let mut bodies = HashSet::new();
     for key in &keys {
-        if !texts.insert(key_shown(key)) || !bodies.insert(shown_text(key)) {
+        if !texts.insert(key_shown(key)) || !bodies.insert(shown_name(key)) {
             return None;
         }
     }
@@ -863,7 +880,7 @@ pub fn offer_constraints(
             // names no argument (R8 of the re-check of #289). The offer's
             // line escapes by the plan's rule (G1 of the review of
             // `8d148ea7`), so a key it escapes is not offered either.
-            .filter(|key| shown_text(key) == **key && plan_line_text(key) == **key)
+            .filter(|key| shown_name(key) == **key && plan_line_text(key) == **key)
             .filter_map(|key| {
                 let value = &map[key.as_str()];
                 // A value the offer line would cut is not offered: nobody
@@ -949,12 +966,23 @@ fn left_free(arguments: &Value, offer: &Offer) -> Vec<String> {
 /// 15:30): its offer is taken whole, by number. A single request leaves it
 /// free instead, and says so.
 pub fn offer_leaves_cut(arguments: &Value, redacted: &HashSet<&str>) -> bool {
+    offer_leaves_cut_after(arguments, redacted, 0)
+}
+
+/// [`offer_leaves_cut`] of a plan site whose line shows `positions`
+/// positional arguments ahead of its keywords, out of the same budget
+/// ([`offer_constraints_after`]).
+pub fn offer_leaves_cut_after(
+    arguments: &Value,
+    redacted: &HashSet<&str>,
+    positions: usize,
+) -> bool {
     let Value::Object(map) = arguments else {
         return false;
     };
     let mut keys: Vec<&String> = map.keys().collect();
     keys.sort_unstable();
-    keys.truncate(MAX_SHOWN_ARGUMENTS);
+    keys.truncate(MAX_SHOWN_ARGUMENTS.saturating_sub(positions));
     keys.into_iter().any(|key| {
         !redacted.contains(key.as_str())
             && matches!(map[key.as_str()], Value::String(_))
@@ -964,7 +992,23 @@ pub fn offer_leaves_cut(arguments: &Value, redacted: &HashSet<&str>) -> bool {
 
 /// A key as the request's text shows it.
 fn key_shown(key: &str) -> String {
-    cut(key, !is_word(key))
+    key_text(key)
+}
+
+/// A key as a request's text shows it: [`cut`], quoted unless it is a
+/// word, and a cut key's note names the first 8 hex digits of its SHA-256
+/// ([`key_digest`]), so two keys cut alike stay apart in the text too.
+fn key_text(key: &str) -> String {
+    cut_units_tagged(&escape_units(key), !is_word(key), Some(&key_digest(key)))
+}
+
+/// [`key_text`] for a plan's lines: escaped by [`plan_escape_units`].
+fn plan_key_text(key: &str) -> String {
+    cut_units_tagged(
+        &plan_escape_units(key),
+        !is_word(key),
+        Some(&key_digest(key)),
+    )
 }
 
 /// Where a label of a run's taint came from (the architect's ruling on
@@ -1485,13 +1529,7 @@ fn arguments_text(arguments: &Value) -> String {
     let mut parts: Vec<String> = keys
         .iter()
         .take(MAX_SHOWN_ARGUMENTS)
-        .map(|key| {
-            format!(
-                "{}={}",
-                cut(key, !is_word(key)),
-                value_text(&map[key.as_str()])
-            )
-        })
+        .map(|key| format!("{}={}", key_text(key), value_text(&map[key.as_str()])))
         .collect();
     match keys.len().saturating_sub(MAX_SHOWN_ARGUMENTS) {
         0 => {}
@@ -1533,7 +1571,7 @@ fn plan_arguments_text(
     let keywords = keys.iter().map(|key| {
         format!(
             "{}={}",
-            plan_cut(key, !is_word(key)),
+            plan_key_text(key),
             plan_value_text(&map[key.as_str()], dynamic.contains(key))
         )
     });
@@ -1645,6 +1683,11 @@ fn plan_cut(text: &str, quote: bool) -> String {
 
 /// `units`, one escaped character each, cut as [`cut`] says.
 fn cut_units(units: &[String], quote: bool) -> String {
+    cut_units_tagged(units, quote, None)
+}
+
+/// [`cut_units`], and when it cuts, `tag` in its note.
+fn cut_units_tagged(units: &[String], quote: bool, tag: Option<&str>) -> String {
     let total: usize = units.iter().map(|unit| unit.chars().count()).sum();
     let mut shown = String::new();
     let mut used = 0;
@@ -1662,7 +1705,13 @@ fn cut_units(units: &[String], quote: bool) -> String {
     }
     // No command shows the rest (finding 11 of the review of #288): what is
     // cut is not shown, and a plan never binds it.
-    format!("{shown}… ({} more characters not shown)", total - used)
+    match tag {
+        Some(tag) => format!(
+            "{shown}… ({} more characters not shown, {tag})",
+            total - used
+        ),
+        None => format!("{shown}… ({} more characters not shown)", total - used),
+    }
 }
 
 /// `line` cut at `max` characters, the last of them `…` when it is cut.
@@ -1743,15 +1792,58 @@ pub fn shown_arguments(arguments: &Value) -> Value {
     };
     Value::Object(
         map.iter()
-            .map(|(key, value)| (shown_text(key), shown_value(value)))
+            .map(|(key, value)| (shown_name(key), shown_value(value)))
             .collect(),
     )
 }
 
 /// An argument's key as [`shown_arguments`] and [`shown_arguments_within`]
-/// name it: escaped and cut as each key there is.
+/// name it: escaped and cut as each key there is ([`shown_name`]).
 pub fn shown_key(key: &str) -> String {
-    shown_text(key)
+    shown_name(key)
+}
+
+/// A key as the request's body shows it, the one place a key's shown name
+/// is made (the architect's addition to criterion 5 of #403, 8071700881):
+/// escaped by the fail-safe rule as a value is, and its own backslash too,
+/// so a name that is the text of an escape never reads as the character it
+/// escapes; cut as a value is, and a cut name ends `…` and the first 8 hex
+/// digits of its SHA-256, so two names cut alike stay apart. No two keys of
+/// one object share a shown name but by a digest collision.
+fn shown_name(key: &str) -> String {
+    let units: Vec<String> = raw_chars(key)
+        .map(|(c, raw)| match c {
+            '\\' => "\\\\".to_owned(),
+            '\n' => "\\n".to_owned(),
+            '\r' => "\\r".to_owned(),
+            '\t' => "\\t".to_owned(),
+            c if !raw => format!("\\u{{{:x}}}", u32::from(c)),
+            c => c.to_string(),
+        })
+        .collect();
+    let mut shown = String::new();
+    let mut used = 0;
+    for unit in &units {
+        let width = unit.chars().count();
+        if used + width > MAX_VALUE_CHARS {
+            shown.push('…');
+            shown.push_str(&key_digest(key));
+            return shown;
+        }
+        shown.push_str(unit);
+        used += width;
+    }
+    shown
+}
+
+/// The first 8 hex digits of `key`'s SHA-256: what tells two keys cut
+/// alike apart ([`shown_name`], [`key_text`]).
+fn key_digest(key: &str) -> String {
+    Sha256::digest(key.as_bytes())
+        .iter()
+        .take(4)
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 /// One argument's value as [`shown_arguments`] shows each value: a string
@@ -1781,7 +1873,7 @@ pub fn shown_arguments_within(arguments: &Value, max_bytes: usize) -> (Value, us
     // `{}`, then each `"key":value` and a comma.
     let mut used = 2;
     for (index, key) in keys.iter().enumerate() {
-        let name = shown_text(key);
+        let name = shown_name(key);
         let value = shown_value(&map[key.as_str()]);
         let width = Value::String(name.clone()).to_string().len() + 1 + value.to_string().len() + 1;
         if used + width > max_bytes {
