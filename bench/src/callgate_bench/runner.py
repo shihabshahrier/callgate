@@ -3079,7 +3079,14 @@ class Runner:
         """What the round's containers run with that no pin names, for its
         manifest: docker's version, and the hash of the CA roots an
         MCPSecBench attempt's callgate is given."""
-        suites = [UTILITY[name] for name in self.config.suites if name in UTILITY]
+        # A suite none of whose cells applies starts nothing, so docker is
+        # not asked for it.
+        suites = [
+            UTILITY[name]
+            for name in self.config.suites
+            if name in UTILITY
+            and any((name, c) not in NOT_APPLICABLE for c in self.config.conditions)
+        ]
         out: dict[str, Any] = {}
         if any(suite.parts for suite in suites):
             out["docker_version"] = docker_version(docker_command())
