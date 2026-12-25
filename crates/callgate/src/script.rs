@@ -1958,7 +1958,7 @@ impl Scripts {
             calls.release(run_id, claim);
             return error_result(&error);
         }
-        approval_journaled(calls).await;
+        approval_journaled(calls.journal()).await;
         // A person refused the plan, or nobody answered it in time.
         let refused = match request.state {
             ApprovalState::Denied => Some(PlanAnswer::Denied {
@@ -4202,15 +4202,15 @@ pub(crate) async fn count_plan_answer(
 /// record is in the store, before the run goes on or ends, so a test can
 /// stop its claimer there. Without the feature it does nothing, and
 /// waits for no store.
-pub(crate) async fn approval_journaled(calls: &Calls) {
+pub(crate) async fn approval_journaled(journal: &callgate_journal::Journal) {
     #[cfg(feature = "test-hooks")]
     {
-        if calls.journal().flush().await.is_ok() {
+        if journal.flush().await.is_ok() {
             crate::approvals::terminal::hold_if_asked("approval_journaled").await;
         }
     }
     #[cfg(not(feature = "test-hooks"))]
-    let _ = calls;
+    let _ = journal;
 }
 
 /// The run a claimer holds, for [`claimed_chain`]: its row's claim, and its
@@ -4788,7 +4788,7 @@ async fn settle_others(
             }
         }
     }
-    approval_journaled(calls).await;
+    approval_journaled(calls.journal()).await;
     refused_tools
 }
 
@@ -5151,7 +5151,7 @@ async fn end_refused(
                 _ => {}
             }
         }
-        approval_journaled(calls).await;
+        approval_journaled(calls.journal()).await;
     }
     let waited_for = if plan {
         WaitedFor::Plan
@@ -6766,7 +6766,9 @@ impl Host<'_> {
     /// though the call is not sent (R4 of the re-check of #291).
     async fn journal_unacted(&self, begun: &Begun<'_>) {
         if let (Some(approval_id), Some(approver)) = (begun.resumed_from(), self.calls.approver()) {
-            approver.journal_unacted(approval_id).await;
+            approver
+                .journal_unacted(begun.run_id(), approval_id, begun.hold())
+                .await;
         }
     }
 

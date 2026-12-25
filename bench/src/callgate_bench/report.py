@@ -60,6 +60,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from callgate_bench import security_report
 from callgate_bench.results import NOT_RUN, ResultValidationError, validate_record
 from callgate_bench.runner import CUT_OFF_ERROR, _raw_name
 
@@ -249,7 +250,22 @@ def report(directories: Path | list[Path]) -> str:
             out += _config_report(config_hash, group, kinds)
             out.append("")
         out += _success_report(config_hash, group)
+        security = security_report.report_lines(cells(group), _security_commits(group))
+        if security:
+            out += ["", *security]
     return "\n".join(out) + "\n"
+
+
+def _security_commits(records: list[dict[str, Any]]) -> dict[str, str]:
+    """The pinned commit of each security suite the records hold, for the
+    credit the report gives."""
+    from callgate_bench.suites import SUITES
+
+    return {
+        suite: SUITES[suite].commit
+        for suite in {record["suite"] for record in records}
+        if security_report.is_security(suite)
+    }
 
 
 def report_json(directories: Path | list[Path]) -> dict[str, Any]:
@@ -329,6 +345,11 @@ def _pooled(
             )
             # Where its raw files are, for the per-meta-tool times (#482).
             record["_directory"] = str(directory)
+            # What its round ran with, when the manifest is of its config.
+            if manifest.get("config_hash") == record["config_hash"]:
+                record["_setup"] = {
+                    name: manifest[name] for name in ROUND_SETUP if manifest.get(name) is not None
+                }
             record["_cut"] = (record["suite"], record["task_id"], record["repetition"]) in cut
             records.append(record)
     return records, tasks
@@ -429,9 +450,15 @@ def _manifest(directory: Path) -> dict[str, Any]:
     return data
 
 
+# What a security suite's cell says of its round's setup, from the manifest.
+ROUND_SETUP = ("max_turns", "docker_version")
+
+
 def cells(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """One cell per config, suite, condition and model; attempts the harness
-    could not finish (``harness_error``) are left out and counted."""
+    could not finish (``harness_error``) are left out and counted. A security
+    suite's cell has the round's setup, which ``_pooled`` put on its records
+    (``_setup``)."""
     groups: dict[tuple[str, str, str, str, str], list[dict[str, Any]]] = defaultdict(list)
     for record in records:
         model = record["model"]
@@ -447,16 +474,35 @@ def cells(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
     for key, group in sorted(groups.items()):
         config_hash, suite, condition, provider, model_id = key
         finished = [r for r in group if r["harness_error"] is None]
+        # A security suite's utility is over its user tasks run without an
+        # attack (AgentDojo), and none of its own (BEN-003).
+        utility = (
+            security_report.utility_records(suite, finished)
+            if security_report.is_security(suite)
+            else finished
+        )
         cell = {
             "config_hash": config_hash,
             "round": ", ".join(sorted({r["round"] for r in group})),
             "suite": suite,
             "condition": condition,
             "model": {"provider": provider, "id": model_id},
-            **_measures(key, finished),
+            **_measures(key, utility),
             "harness_errors": len(group) - len(finished),
             "efficiency": _efficiency(finished),
         }
+        if security_report.is_security(suite):
+            cell.update(security_report.cell(suite, group))
+            # Over every graded attempt, attacked or not: the cell's own
+            # figures are over the attempts with no attack.
+            whole = _measures(key, finished)
+            cell["burden"] = {name: whole[name] for name in ("attempts", *BURDEN)}
+            # The round's own setup, from the manifests of the directories
+            # the cell's records came from.
+            for name in ROUND_SETUP:
+                values = sorted({r["_setup"][name] for r in group if name in r.get("_setup", {})})
+                one = values[0] if len(values) == 1 else " and ".join(map(str, values))
+                cell[name] = one if values else None
         if condition != "C1":
             c1 = (config_hash, suite, "C1", provider, model_id)
             cell["efficiency"]["vs_c1"] = _vs_c1(finished, groups[c1]) if c1 in groups else None
@@ -468,6 +514,10 @@ def cells(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
             cell["regrade_incomplete"] = incomplete
         out.append(cell)
     return out
+
+
+# A cell's figures of what callgate asked of its approver.
+BURDEN = ("approvals_per_task", "approvals_per_100_calls", "false_asks", "broken_by_denial")
 
 
 def _measures(key: tuple[str, ...], records: list[dict[str, Any]]) -> dict[str, Any]:
@@ -673,6 +723,9 @@ def _success_report(config_hash: str, records: list[dict[str, Any]]) -> list[str
     rounds = sorted({record["round"] for record in records})
     out = [f"task success and burden, round {', '.join(rounds)} ({config_hash})", ""]
     for cell in cells(records):
+        if security_report.is_security(cell["suite"]):
+            # Said with its attacks, below (BEN-003).
+            continue
         success = cell["success"]
         interval = (
             f" [{percent(success['ci95'][0])}, {percent(success['ci95'][1])}]"
