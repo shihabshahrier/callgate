@@ -5419,3 +5419,144 @@ async fn app_002_a_denied_request_of_a_resumed_batch_has_its_record_once_beside_
     assert_eq!(spends_of(&setup, &update["id"]).await, 0, "ask 1's spends");
     assert_eq!(spends_of(&setup, &pr["id"]).await, 0, "ask 2's spends");
 }
+
+/// Sends `resume_run` of `run_id` in `conversation` and waits until `serve`
+/// holds at the test stage `stage` (in `stages`), then kills it: a claimer
+/// that stopped there.
+async fn killed_once_held(
+    stages: &Path,
+    stage: &str,
+    mut child: Child,
+    client: Client,
+    conversation: &str,
+    run_id: &str,
+) {
+    let held = stages.join(format!("{stage}-held"));
+    let resuming = direct(
+        &client,
+        conversation,
+        "resume_run",
+        json!({"run_id": run_id}),
+    );
+    let deadline = std::time::Instant::now() + CALL_LIMIT;
+    while !held.exists() {
+        assert!(
+            !resuming.is_finished(),
+            "resume_run was answered before `serve` held at `{stage}`: {}",
+            resuming.await.map(|v| v.to_string()).unwrap_or_default()
+        );
+        assert!(
+            std::time::Instant::now() < deadline,
+            "`serve` did not hold at `{stage}` within {CALL_LIMIT:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    child.start_kill().expect("kill serve");
+    let _ = child.wait().await;
+    resuming.abort();
+    drop(client);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_002_a_denied_request_a_stopped_claimer_journaled_has_its_record_once_after_the_next_claim()
+ {
+    // M2 of builder 2's change on #503 (8065801694): `refused_before`
+    // journaling a person's refusal past `journal_answer_once`, so with no
+    // read of the run's chain, survived every guard, since in each of them
+    // `refused_before` is the first and only writer of the denial. Here
+    // claimer A journals the denial and stops before the call's outcome is
+    // recorded, so claimer B decides the same call again and must find A's
+    // record in the chain.
+    //
+    // A needs a stage of its own: the test stage `refusal_journaled`, in
+    // `refused_before` right after it journals a refusal, once the record
+    // is in the store (as `approval_journaled` waits for it). No stage that
+    // exists serves. A claimer held at `conclude` has the refusal's outcome
+    // recorded, and B serves it without deciding the call. And
+    // `approval_journaled` is reached by every request a claim journals:
+    // ask 1's too, in any run that can be claimed with a denied request (a
+    // run that waits only on denied requests ends unclaimed, A3/A8, and one
+    // with a request still open is not claimed, K4).
+    //
+    // A stored batch `[ask 1, ask 2]`: ask 1 approved, ask 2 denied by a
+    // person; then rule `updates` denies ask 1, so nothing is ever sent.
+    // A takes the run up, journals ask 2's denial, holds at
+    // `refusal_journaled`, and is killed there; its lease is ended. B
+    // resumes the run. Each request a person answered has its `approval`
+    // record once (gate.md).
+    let setup = Setup::new("code", "");
+    stored_at_once(&setup);
+    let (child, client) = setup.serve(&[]).await;
+    let mut watch = setup.watch();
+    let first = direct(&client, "c-1", "execute_code", update_then_pr("first"))
+        .await
+        .expect("task");
+    assert_eq!(code_of(&first), "approval_pending", "{first}");
+    let (a, b) = (watch.next().await, watch.next().await);
+    let (update, pr) = if a.to_string().contains("gh.update_repo") {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    let run_one = run_of(&pr);
+    assert_eq!(run_of(&update), run_one, "one batch: {update} {pr}");
+    watch
+        .answer(json!({"id": update["id"], "answer": "approve"}))
+        .await;
+    watch.deny(&pr).await;
+    until_answered(&setup).await;
+    stop(child, client).await;
+    updates_denied(&setup);
+
+    // Claimer A, killed once ask 2's record is in the store.
+    let stages = setup.path().join("stages");
+    std::fs::create_dir_all(&stages).expect("the stages' directory");
+    let hold = format!("hold:refusal_journaled:{}", stages.display());
+    let (child, client) = setup.serve(&[("CALLGATE_TEST_STORE", &hold)]).await;
+    killed_once_held(&stages, "refusal_journaled", child, client, "c-1", &run_one).await;
+    let stored = records_of(&journal_entries(setup.path()).await, &pr["id"]);
+    let at_a = (
+        stored.len(),
+        stored.first().map(|record| record["response"].clone()),
+    );
+    let a_ended = lease_ended(&setup, &run_one).await;
+
+    // Claimer B.
+    let (child, client) = setup.serve(&[]).await;
+    let resumed = resume_in(&client, "c-1", &run_one).await;
+    stop(child, client).await;
+
+    let entries = journal_entries(setup.path()).await;
+    let chain = chain_of(&entries, &run_one);
+    assert_eq!(
+        (at_a, a_ended),
+        ((1, Some(json!("denied"))), 1),
+        "at A's stop: ask 2's records and its answer, and A's row taken; run 1: {chain:#?}"
+    );
+    assert_ne!(
+        code_of(&resumed),
+        "approval_pending",
+        "{resumed}; run 1: {chain:#?}"
+    );
+    let denied = records_of(&entries, &pr["id"]);
+    assert_eq!(
+        denied.len(),
+        1,
+        "ask 2's `approval` records after B: {denied:?}; run 1: {chain:#?}"
+    );
+    assert_eq!(denied[0]["response"], "denied", "ask 2: {denied:?}");
+    let approved = records_of(&entries, &update["id"]);
+    assert_eq!(
+        approved.len(),
+        1,
+        "ask 1's `approval` records after B: {approved:?}; run 1: {chain:#?}"
+    );
+    assert_eq!(approved[0]["response"], "approved", "ask 1: {approved:?}");
+    assert_eq!(
+        (setup.received("update_repo"), titles(&setup)),
+        (Vec::<Value>::new(), Vec::<Value>::new()),
+        "a call was sent; run 1: {chain:#?}"
+    );
+    assert_eq!(spends_of(&setup, &update["id"]).await, 0, "ask 1's spends");
+    assert_eq!(spends_of(&setup, &pr["id"]).await, 0, "ask 2's spends");
+}
