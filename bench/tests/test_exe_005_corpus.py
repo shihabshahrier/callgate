@@ -89,7 +89,8 @@ def record(
     )
     if condition not in ("C2", "C3"):
         made["efficiency"]["callgate_ms"] = None
-    name = f"{suite}-{task_id}-{condition}-r{repetition}"
+    # As the runner names a raw file: no `/` from a task id.
+    name = f"{suite}-{task_id}-{condition}-r{repetition}".replace("/", "-")
     made["transcript"] = write_raw(results, name, entries) if entries is not None else None
     validate_record(made)
     return made
