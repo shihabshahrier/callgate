@@ -5766,3 +5766,70 @@ async fn app_004_a_calls_claimer_that_lost_its_run_to_another_serve_seals_nothin
         "A wrote a row (B: {b})"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_004_a_claimer_that_lost_its_run_journals_no_refusal_of_a_sealed_expiry() {
+    // (4) of the architect's read of #508 (8074869727): the refusal's own
+    // check of the claim. A writer makes item 3's `grant_expiry` malformed
+    // (`"x"`), as in the call path's test, once the plan is answered. A
+    // takes the plan up and is held at `grant_sealing`, past the first
+    // check of its claim. The clock passes A's lease (2 minutes; the
+    // request was asked under an hour) and B claims the run: B's seal is
+    // refused, and B journals the run's one `approval_invalid`, as
+    // `tampered`. Released, A's seal is refused too, and A finds in the
+    // store that the run is no longer its own: it journals nothing. The run
+    // still holds exactly one `approval_invalid`, B's. On the call path B
+    // never gets this far (the approval is spent), so it is the plan's.
+    let (setup, clock) = sealing_setup();
+    let clock_env = clock.display().to_string();
+    let env = [("CALLGATE_TEST_CLOCK", clock_env.as_str())];
+    rewrite(&setup, ASKED_FOR_AN_HOUR.0, ASKED_FOR_AN_HOUR.1);
+    let (run_id, approval_id) = plan_answered(&setup, "conversation", &env).await;
+    store_sql(
+        &setup,
+        &[format!(
+            "UPDATE approvals SET data = json_set(data, '$.items[2].grant_expiry', 'x') \
+             WHERE approval_id = '{approval_id}'"
+        )],
+    )
+    .await;
+    let (hold_a, mut child_a, client_a, resumed_a) =
+        held_claimer(&setup, &run_id, "grant_sealing", &env).await;
+    // Past A's lease, as A's clock reads it too.
+    set_clock(&clock, 2 * 60);
+    let b = claimed_again(&setup, &run_id, &env).await;
+    let refusals = |entries: &[Entry]| -> Vec<Value> {
+        entries
+            .iter()
+            .filter(|e| e.kind == EntryKind::ApprovalInvalid && e.run_id == run_id)
+            .map(|e| e.data.clone())
+            .collect()
+    };
+    let by_b = refusals(&journal_entries(setup.path()).await);
+
+    std::fs::write(hold_a.join("grant_sealing-release"), "").expect("release A");
+    let a = tokio::time::timeout(LIMIT, resumed_a).await;
+    let entries = journal_entries(setup.path()).await;
+    child_a.start_kill().expect("kill A");
+    let _ = child_a.wait().await;
+    drop(client_a);
+    assert!(matches!(a, Ok(Ok(_))), "A did not answer: {a:?}");
+    assert_eq!(by_b.len(), 1, "B's refusal, once: {by_b:?} (B: {b})");
+    assert_eq!(by_b[0]["approval_id"], json!(approval_id), "{}", by_b[0]);
+    assert_eq!(by_b[0]["reason"], "tampered", "{}", by_b[0]);
+    assert_eq!(
+        refusals(&entries),
+        by_b,
+        "A journaled a refusal in B's run (A: {a:?})"
+    );
+    assert_eq!(
+        grant_records(&entries),
+        Vec::<Value>::new(),
+        "a grant was made"
+    );
+    assert_eq!(
+        stored_grants(&setup).await,
+        Vec::<(String, Option<i64>)>::new(),
+        "a row was written"
+    );
+}
