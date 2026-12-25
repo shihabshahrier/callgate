@@ -5310,3 +5310,137 @@ async fn app_004_a_grant_row_from_before_the_seal_that_fails_its_seal_seals_noth
     assert_eq!(named, Vec::<Value>::new(), "a decision names it");
     assert_eq!(sent(&setup, "create_pull_request"), 0, "{again}");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_004_a_sealed_row_of_another_grant_under_this_grants_id_seals_nothing() {
+    // Item 1 of the architect's read of #508 (8071850343). A writer of the
+    // store copies the row of grant X, validly sealed and made under a
+    // `conversation_ttl` of two hours, under the id of grant Y before Y is
+    // first made, its `revoked_ms` column set so it grants nothing. Y's
+    // claimer reads that row for criterion 5. It is not Y's row (its own
+    // `grant_id`, `approval_id` and `item` are X's), so it fails its seal:
+    // nothing is sealed from it, and Y is not made. The writer then removes
+    // the copy, and the next claimer makes Y with what the configuration
+    // gives, 10 minutes, never with X's expiry.
+    let (setup, clock) = sealing_setup();
+    let clock_env = clock.display().to_string();
+    let env = [("CALLGATE_TEST_CLOCK", clock_env.as_str())];
+    rewrite(&setup, TTL_10M, "conversation_ttl = \"2h\"");
+    let (x_run, _) = plan_answered(&setup, "conversation", &env).await;
+    let x = made_by_a_killed_claimer(&setup, &x_run, &env).await;
+    let x_expiry = x.expires_at_ms.expect("a grant that ends");
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new().filename(setup.path().join("journal.db")),
+        )
+        .await
+        .expect("open the store");
+    let x_data: String = sqlx::query_scalar("SELECT data FROM grants WHERE grant_id = ?1")
+        .bind(&x.grant_id)
+        .fetch_one(&pool)
+        .await
+        .expect("X's row");
+    pool.close().await;
+    // X leaves `c-1`, so the next plan asks for site 3 again, and so does
+    // X's stored run, so the same script sent again in `c-1` starts a run
+    // of its own instead of joining X's.
+    store_sql(
+        &setup,
+        &[
+            format!("DELETE FROM grants WHERE grant_id = '{}'", x.grant_id),
+            format!("DELETE FROM suspended WHERE run_id = '{x_run}'"),
+        ],
+    )
+    .await;
+    rewrite(&setup, "conversation_ttl = \"2h\"", TTL_10M);
+
+    let (y_run, y_approval) = plan_answered(&setup, "conversation", &env).await;
+    let y_id = format!(
+        "grt_{}_3",
+        y_approval.strip_prefix("apr_").expect("a request's id")
+    );
+    store_sql(
+        &setup,
+        &[format!(
+            "INSERT INTO grants (grant_id, tool, run_id, expires_at_ms, revoked_ms, data) \
+             VALUES ('{y_id}', '{}', '{}', {x_expiry}, 1, '{}')",
+            x.tool,
+            x.run_id,
+            x_data.replace('\'', "''")
+        )],
+    )
+    .await;
+    // Y's first claimer is held once it made the plan's grants, which it
+    // reaches whether or not it made one, and killed there. X's claimer
+    // was held at the same stage and left its mark: removed, so the hold
+    // waits for Y's.
+    std::fs::remove_dir_all(setup.path().join("hold-plan_grants_made"))
+        .expect("X's hold directory");
+    let (_hold, mut child, client, resumed) =
+        held_claimer(&setup, &y_run, "plan_grants_made", &env).await;
+    let sealed_from_x = sealed_expiry(&setup, &y_approval).await;
+    let made_over_x = stored_grants(&setup).await;
+    resumed.abort();
+    child.start_kill().expect("kill A");
+    let _ = child.wait().await;
+    drop(client);
+    edit_store(&setup, &["UPDATE suspended SET lease_until_ms = 0"]).await;
+    assert_eq!(
+        sealed_from_x, None,
+        "Y's expiry was sealed from X's row (X's expiry is {x_expiry})"
+    );
+    assert_eq!(
+        made_over_x,
+        vec![(y_id.clone(), Some(i64::try_from(x_expiry).expect("ms")))],
+        "only the copy is under Y's id"
+    );
+
+    store_sql(
+        &setup,
+        &[format!("DELETE FROM grants WHERE grant_id = '{y_id}'")],
+    )
+    .await;
+    let again = claimed_again(&setup, &y_run, &env).await;
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new().filename(setup.path().join("journal.db")),
+        )
+        .await
+        .expect("open the store");
+    let y_request: String = sqlx::query_scalar("SELECT data FROM approvals WHERE approval_id = ?1")
+        .bind(&y_approval)
+        .fetch_one(&pool)
+        .await
+        .expect("Y's request");
+    pool.close().await;
+    let y_request: Value = serde_json::from_str(&y_request).expect("JSON");
+    let decided = y_request["decided_ms"]
+        .as_u64()
+        .expect("Y's request was answered");
+    // A conversation grant lasts the smaller of an hour and
+    // `conversation_ttl` from its answer.
+    let configured = decided + 600_000;
+    assert_ne!(configured, x_expiry);
+    assert_eq!(
+        stored_grants(&setup).await,
+        vec![(y_id.clone(), Some(i64::try_from(configured).expect("ms")))],
+        "Y is not made with the configured expiry {configured} (X's is {x_expiry}): {again}"
+    );
+    assert_eq!(
+        sealed_expiry(&setup, &y_approval).await,
+        Some(configured),
+        "Y's sealed expiry"
+    );
+    let entries = journal_entries(setup.path()).await;
+    let (made, named) = made_and_named(&entries, &y_id);
+    assert_eq!(made.len(), 1, "{made:?}");
+    assert_eq!(made[0]["expires_at_ms"], json!(configured), "{made:?}");
+    assert_eq!(
+        named.len(),
+        1,
+        "site 3's call is not allowed by Y: {named:?}"
+    );
+    assert_eq!(sent(&setup, "create_pull_request"), 1, "{again}");
+}
