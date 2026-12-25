@@ -431,3 +431,82 @@ pub async fn with_sandbox(
         tokio::time::sleep(SANDBOX_TRY).await;
     }
 }
+
+/// The pids of the processes whose command line holds `pattern`. `pgrep`
+/// ends with 1 when none does; any other failure is its own, and fails the
+/// test instead of reading as none (#489).
+#[cfg(unix)]
+pub fn processes(pattern: &str) -> Vec<String> {
+    let out = std::process::Command::new("pgrep")
+        .args(["-f", pattern])
+        .output()
+        .expect("pgrep");
+    assert!(
+        matches!(out.status.code(), Some(0 | 1)),
+        "pgrep -f {pattern:?} failed: {}: {}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Whether a process whose command line holds `pattern` runs within
+/// `within`. A wrapper's `sleep <mark> &` is the wrapper's own copy until
+/// that copy runs `sleep`, which on a loaded machine may be after the
+/// server the wrapper became has answered (#489).
+#[cfg(unix)]
+pub fn runs_within(pattern: &str, within: std::time::Duration) -> bool {
+    let deadline = std::time::Instant::now() + within;
+    loop {
+        if !processes(pattern).is_empty() {
+            return true;
+        }
+        if std::time::Instant::now() > deadline {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+/// The pids of processes whose command line holds `pattern`, after they
+/// had `within` to go; then any left are killed, so a failure leaves none.
+#[cfg(unix)]
+pub fn left_after(pattern: &str, within: std::time::Duration) -> Vec<String> {
+    let deadline = std::time::Instant::now() + within;
+    loop {
+        let pids = processes(pattern);
+        if pids.is_empty() || std::time::Instant::now() > deadline {
+            for pid in &pids {
+                let _ = std::process::Command::new("kill")
+                    .args(["-9", pid])
+                    .status();
+            }
+            return pids;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+/// The denials conversation `key` has counted, as the store in `dir` holds
+/// them.
+pub async fn denials_counted(dir: &std::path::Path, key: &str) -> Option<i64> {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(dir.join("journal.db"))
+                .read_only(true),
+        )
+        .await
+        .expect("open the store read-only");
+    let counted = sqlx::query_scalar("SELECT denials FROM conversations WHERE key = ?")
+        .bind(key)
+        .fetch_optional(&pool)
+        .await
+        .expect("read the conversation");
+    pool.close().await;
+    counted
+}
