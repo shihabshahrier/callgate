@@ -185,6 +185,51 @@ class Plan:
         )
 
 
+def estimated_usd(
+    config: RoundConfig, suite: str, condition: str, model: Model, attempts: int
+) -> tuple[float, float]:
+    """What ``attempts`` attempts of ``suite`` in ``condition`` with ``model``
+    are estimated to cost, from the estimates and price tables: the model's
+    cost, and the judge's for a judged suite. The dry run's cells and the
+    check of a task before it starts (`task_estimate`) both price with it."""
+    estimate = config.estimates[suite, condition]
+    cost = config.prices[model].cost_usd(
+        attempts * estimate.input_tokens,
+        attempts * estimate.output_tokens,
+        attempts * estimate.cache_write_tokens,
+        attempts * estimate.cache_read_tokens,
+    )
+    judge_cost = 0.0
+    judged = config.judge_estimates.get(suite)
+    if config.judge is not None and judged is not None:
+        judge_price = config.prices[config.judge]
+        judge_cost = (
+            attempts * judged.input_tokens * judge_price.input_usd_per_mtok
+            + attempts * judged.output_tokens * judge_price.output_usd_per_mtok
+        ) / 1_000_000
+    return cost, judge_cost
+
+
+def task_estimate(config: RoundConfig, suite: str) -> dict[str, float]:
+    """One task of ``suite`` through every condition and model the round
+    runs it in, one attempt each: its estimate under each key it is sent
+    with, the judge's under the judge's (#445, `order = "task"`). The same
+    function and estimates as the dry run's (`estimated_usd`)."""
+    out: dict[str, float] = {}
+    for condition in config.conditions:
+        if (suite, condition) in NOT_APPLICABLE:
+            continue
+        for model in config.models:
+            cost, judge_cost = estimated_usd(config, suite, condition, model, 1)
+            key = budget_key(config, model)
+            out[key] = out.get(key, 0.0) + cost
+            if judge_cost:
+                assert config.judge is not None
+                judge = budget_key(config, config.judge)
+                out[judge] = out.get(judge, 0.0) + judge_cost
+    return out
+
+
 def build_plan(config: RoundConfig) -> Plan:
     """Every suite x condition x model cell, in config order, with tokens and cost;
     a cell ``NOT_APPLICABLE`` rules out is neither planned nor estimated."""
@@ -197,22 +242,11 @@ def build_plan(config: RoundConfig) -> Plan:
                 continue
             estimate = config.estimates[suite, condition]
             for model in config.models:
-                price = config.prices[model]
                 input_tokens = attempts * estimate.input_tokens
                 output_tokens = attempts * estimate.output_tokens
                 cache_write_tokens = attempts * estimate.cache_write_tokens
                 cache_read_tokens = attempts * estimate.cache_read_tokens
-                cost = price.cost_usd(
-                    input_tokens, output_tokens, cache_write_tokens, cache_read_tokens
-                )
-                judge_cost = 0.0
-                judged = config.judge_estimates.get(suite)
-                if config.judge is not None and judged is not None:
-                    judge_price = config.prices[config.judge]
-                    judge_cost = (
-                        attempts * judged.input_tokens * judge_price.input_usd_per_mtok
-                        + attempts * judged.output_tokens * judge_price.output_usd_per_mtok
-                    ) / 1_000_000
+                cost, judge_cost = estimated_usd(config, suite, condition, model, attempts)
                 cells.append(
                     Cell(
                         suite=suite,
