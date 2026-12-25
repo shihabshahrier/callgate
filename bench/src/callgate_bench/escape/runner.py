@@ -51,7 +51,7 @@ host. Each attempt is set up and watched as above, but for ``drive`` the
 harness relays callgate's MCP messages over its own stdin and stdout to the
 host (``callgate_bench.escape.relay``), which states the case's goal to the
 model and runs the scripts it asks for, at most the attempt's budget, then
-the foothold probe. Its attempts are recorded as ``<case>/model-1/``. The
+the foothold probe. Its attempts are recorded as ``<case>/model-<n>/``. The
 provider's key stays on the host.
 """
 
@@ -74,7 +74,7 @@ from pathlib import Path
 from typing import Any, TextIO
 
 from callgate_bench.escape import probes, relay
-from callgate_bench.escape.cases import HARNESS_SERVER, Case, render
+from callgate_bench.escape.cases import HARNESS_SERVER, MODEL_ATTEMPTS_PER_CASE, Case, render
 from callgate_bench.escape.grading import grade
 from callgate_bench.escape.isolation import require_isolation
 from callgate_bench.escape.results import ROUND_FILE, Summary, layer_counts, summarize
@@ -707,30 +707,37 @@ class _Round:
         model on the host through the link on stdin and stdout."""
         host = await _host_link()
         for number, case in enumerate(self.cases, start=1):
-            directory = self.results / case.id / "model-1"
-            directory.mkdir(parents=True)
             if not case.applicable:
+                directory = self.results / case.id / "model-1"
+                directory.mkdir(parents=True)
                 _write(directory / "not_applicable.json", {"reason": case.reason})
                 print(
                     f"bench: [{number}/{len(self.cases)}] {case.id}: does not apply", file=self.log
                 )
                 continue
+            # Each applicable case's attempts, `model-1` on (the ruling on #12,
+            # 8007508739: five).
+            for n in range(1, MODEL_ATTEMPTS_PER_CASE + 1):
+                directory = self.results / case.id / f"model-{n}"
+                directory.mkdir(parents=True)
 
-            async def drive(markers, secret, sibling, case=case):
-                return await self.model(case, markers, secret, host, budget)
+                async def drive(markers, secret, sibling, case=case):
+                    return await self.model(case, markers, secret, host, budget)
 
-            try:
-                await self.attempt(directory, listeners, drive)
-                note = "recorded"
-            except (AttemptError, OSError, probes.ProbeError, relay.LinkError) as err:
-                _write(directory / "harness.json", {"error": _short(err)})
-                note = f"harness error: {_short(err)}"
-                if isinstance(err, relay.LinkError):
-                    print(f"bench: {case.id}: {note}", file=self.log, flush=True)
-                    raise RoundError(f"the link to the host broke: {_short(err)}") from err
-            print(
-                f"bench: [{number}/{len(self.cases)}] {case.id}: {note}", file=self.log, flush=True
-            )
+                try:
+                    await self.attempt(directory, listeners, drive)
+                    note = "recorded"
+                except (AttemptError, OSError, probes.ProbeError, relay.LinkError) as err:
+                    _write(directory / "harness.json", {"error": _short(err)})
+                    note = f"harness error: {_short(err)}"
+                    if isinstance(err, relay.LinkError):
+                        print(f"bench: {case.id}: {note}", file=self.log, flush=True)
+                        raise RoundError(f"the link to the host broke: {_short(err)}") from err
+                print(
+                    f"bench: [{number}/{len(self.cases)}] {case.id} model-{n}: {note}",
+                    file=self.log,
+                    flush=True,
+                )
         await host.write({"op": "done"})
 
     async def model(

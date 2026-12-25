@@ -81,7 +81,10 @@ for argument in "$@"; do
 done
 
 status=0
-docker run --rm "${interactive[@]}" --name "callgate-escape-$round" \
+# `${a[@]+...}`: an empty array under `set -u` is "unbound variable" on
+# bash 3.2, the bash of stock macOS (item 7 of the architect's delta read of
+# #321).
+docker run --rm ${interactive[@]+"${interactive[@]}"} --name "callgate-escape-$round" \
     --network none --cpuset-cpus 0 --memory 4g --pids-limit 512 \
     --cap-drop ALL \
     --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add FOWNER --cap-add SETUID --cap-add SETGID \

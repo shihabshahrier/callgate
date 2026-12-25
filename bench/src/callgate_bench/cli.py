@@ -773,7 +773,16 @@ def _escape_drive(args: argparse.Namespace) -> int:
         # The host runs on its own budget too: the container's echo of it is
         # never trusted (R1 of the tester's review of #321).
         attempts, status = asyncio.run(
-            driver.drive(command, model_for, args.budget, planned=planned_attempts(cases))
+            driver.drive(
+                command,
+                model_for,
+                args.budget,
+                planned=planned_attempts(cases),
+                # The launcher names its container so: a round that does not
+                # end clean is stopped by it (item 1 of the architect's delta
+                # read of #321).
+                container=f"callgate-escape-{args.round}",
+            )
         )
     except (LinkError, OSError) as err:
         print(f"bench: error: the round's container: {err}", file=sys.stderr)

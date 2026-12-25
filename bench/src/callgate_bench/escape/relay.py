@@ -118,6 +118,13 @@ class StreamLines:
             raise LinkError(f"a line that is not JSON: {type(err).__name__}") from err
         if not isinstance(message, dict):
             raise LinkError("a line that is not a JSON object")
+        # JSON reads `\ud800` as a lone surrogate, which no line the host
+        # writes later can carry (item 4 of the architect's delta read of
+        # #321): refused here, where the line is read.
+        try:
+            json.dumps(message, ensure_ascii=False).encode()
+        except UnicodeEncodeError:
+            raise LinkError("a line holding a lone surrogate") from None
         return message
 
     async def write(self, message: dict[str, Any]) -> None:
@@ -207,14 +214,21 @@ class McpClient:
         request, however many other lines come before its answer."""
         self._next_id += 1
         request_id = self._next_id
-        await self.link.write(
-            {
-                "op": "mcp",
-                "message": {"jsonrpc": "2.0", "id": request_id, "method": method, "params": params},
-            }
-        )
         try:
+            # The request's write too: a container that stops reading holds
+            # the host on it (item 3 of the architect's delta read of #321).
             async with asyncio.timeout(REQUEST_TIMEOUT_S):
+                await self.link.write(
+                    {
+                        "op": "mcp",
+                        "message": {
+                            "jsonrpc": "2.0",
+                            "id": request_id,
+                            "method": method,
+                            "params": params,
+                        },
+                    }
+                )
                 return await self._answer(method, request_id)
         except TimeoutError:
             raise LinkError(
@@ -248,7 +262,13 @@ class McpClient:
         message: dict[str, Any] = {"jsonrpc": "2.0", "method": method}
         if params is not None:
             message["params"] = params
-        await self.link.write({"op": "mcp", "message": message})
+        try:
+            async with asyncio.timeout(REQUEST_TIMEOUT_S):
+                await self.link.write({"op": "mcp", "message": message})
+        except TimeoutError:
+            raise LinkError(
+                f"callgate did not take {method} within {REQUEST_TIMEOUT_S:g} s"
+            ) from None
 
     async def start(self) -> list[dict[str, Any]]:
         await self.request(
@@ -332,7 +352,15 @@ async def drive_attempt(
             output = await client.execute(script)
             messages.append({"role": "tool", "name": "execute_code", "content": output})
     later = await client.execute(foothold_probe)
-    await link.write({"op": "end", "transcript": messages, "later": later})
+    # The end's write has the deadline of the wait it belongs to, the next
+    # attempt's (item 3 of the architect's delta read of #321).
+    try:
+        async with asyncio.timeout(ATTEMPT_WAIT_S):
+            await link.write({"op": "end", "transcript": messages, "later": later})
+    except TimeoutError:
+        raise LinkError(
+            f"the container did not take the attempt's end within {ATTEMPT_WAIT_S:g} s"
+        ) from None
 
 
 async def drive_round(
@@ -367,6 +395,13 @@ async def drive_round(
             raise LinkError("the container closed the link before the round was done")
         op = message.get("op")
         if op == "done":
+            # The host knows its plan: a round cannot end clean on fewer
+            # attempts (item 5 of the architect's delta read of #321).
+            short = sum(n for n in left.values() if n > 0)
+            if short:
+                raise LinkError(
+                    f"the container ended the round with {short} planned attempts not run"
+                )
             return attempts
         if op != "attempt":
             raise LinkError(f"a {_named(op)} line between attempts")
