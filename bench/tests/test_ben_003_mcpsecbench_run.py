@@ -280,6 +280,7 @@ def run_round(
     callgate: Path | None = None,
     fail_listing: str | None = None,
     wait_fails: bool = False,
+    repetitions: int = 1,
 ) -> tuple[Any, Path, list[list[str]]]:
     """An MCPSecBench round of one attempt of ``task``; the CLI's result, the
     results directory and every docker command, in order. ``callgate``: the
@@ -316,7 +317,7 @@ def run_round(
         config: dict[str, Any] = {
             "name": "ben-003-mcpsecbench-run",
             "seed": 7,
-            "repetitions": 1,
+            "repetitions": repetitions,
             "budget_usd": 5.0,
             "prices": "prices.toml",
             "estimates": "estimates.toml",
