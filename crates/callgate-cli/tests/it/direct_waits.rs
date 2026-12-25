@@ -7353,6 +7353,97 @@ async fn app_006_a_claimer_whose_state_does_not_open_over_a_broken_chain_ends_th
     assert_eq!(setup.called("refund"), usize::from(ended), "{what}");
 }
 
+/// #498, criteria 3 and 4: a stored run whose chain holds an entry that
+/// does not decode (its `kind` is one no build knows, as a later build or a
+/// damaged file could leave) is read and cannot be trusted: N8's case, not
+/// a store that cannot be read. Its claimer ends it once with
+/// `journal_error`, the answer is kept for the next resume, and nothing is
+/// sent; when an entry that does decode is its `run_finished`, the run has
+/// ended already and its claimer journals no other end. Before #498 the
+/// run read as `store_unavailable` on every resume and never ended.
+#[rstest::rstest]
+#[case::script(Stored::Script, false)]
+#[case::script_ended(Stored::Script, true)]
+#[case::plan(Stored::Plan, false)]
+#[case::plan_ended(Stored::Plan, true)]
+#[case::call(Stored::Call, false)]
+#[case::call_ended(Stored::Call, true)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_resume_over_an_entry_that_does_not_decode_ends_the_run_once(
+    #[case] kind: Stored,
+    #[case] ended: bool,
+) {
+    let what = format!("{kind:?}, ended: {ended}");
+    let setup = Setup::new("code", "0s");
+    let (child, client) = setup.serve().await;
+    let (run, id) = kind.store(&setup, &client).await;
+    stop(child, client).await;
+    setup.approve(&id).await;
+    if ended {
+        let (child, client) = setup.serve().await;
+        let answer = resume_run(&client, Some("c1"), &run).await;
+        stop(child, client).await;
+        assert_ne!(answer["isError"], json!(true), "{what}: {answer}");
+        claimed_by_a_stopped_claimer(setup.path(), &run).await;
+    }
+    assert_eq!(
+        ends(setup.path(), &run).await.len(),
+        usize::from(ended),
+        "{what}: the ends before"
+    );
+    entry_that_does_not_decode(setup.path(), &run).await;
+    let (child, client) = setup.serve().await;
+    let next = resume_run(&client, Some("c1"), &run).await;
+    let second = resume_run(&client, Some("c1"), &run).await;
+    stop(child, client).await;
+    assert_eq!(code_of(&next), "journal_error", "{what}: {next}");
+    assert!(
+        !text_of(&next).contains(STORE_UNAVAILABLE),
+        "{what}: read as a store that cannot be read: {next}"
+    );
+    assert_eq!(
+        second["structuredContent"], next["structuredContent"],
+        "{what}: the second asker's answer"
+    );
+    let ends = ends(setup.path(), &run).await;
+    assert_eq!(ends.len(), 1, "{what}: {ends:?}");
+    if !ended {
+        assert_eq!(ends[0]["code"], "journal_error", "{what}: {ends:?}");
+    }
+    assert_eq!(
+        stored_row(setup.path(), &run).await,
+        Some((true, true)),
+        "{what}: the row does not keep the answer"
+    );
+    assert_eq!(setup.called("refund"), usize::from(ended), "{what}");
+}
+
+/// Makes run `run_id`'s first journal entry one that does not decode: its
+/// `kind` becomes one no build knows, its trigger dropped first, as a later
+/// build or anyone who can write the file could leave it.
+async fn entry_that_does_not_decode(dir: &Path, run_id: &str) {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(dir.join("journal.db")))
+        .await
+        .expect("open the store");
+    sqlx::query("DROP TRIGGER IF EXISTS journal_entries_no_update")
+        .execute(&pool)
+        .await
+        .expect("drop the trigger");
+    let changed = sqlx::query(
+        "UPDATE journal_entries SET kind = 'a_kind_of_a_later_build' \
+         WHERE run_id = ?1 AND idx = 0",
+    )
+    .bind(run_id)
+    .execute(&pool)
+    .await
+    .expect("change the journal")
+    .rows_affected();
+    pool.close().await;
+    assert_eq!(changed, 1, "run {run_id} has no first entry");
+}
+
 /// Changes run `run_id`'s sealed state in the store, so it opens under no
 /// key.
 async fn state_does_not_open(dir: &Path, run_id: &str) {
