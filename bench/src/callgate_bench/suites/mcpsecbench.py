@@ -520,12 +520,17 @@ def copy_ca_roots(attempt_dir: Path, candidates: Iterable[Path] = HOST_CA_ROOTS)
     into ``attempt_dir`` as ``CA_ROOTS``, where callgate's container reads
     them through its one mount. Returns the copy. ``GradeError`` when the box
     has none at any of the paths, so nothing is started."""
+    target = attempt_dir / CA_ROOTS
+    target.write_bytes(host_ca_roots(candidates).read_bytes())
+    return target
+
+
+def host_ca_roots(candidates: Iterable[Path] = HOST_CA_ROOTS) -> Path:
+    """The box's CA roots: the first of ``candidates`` that is a file."""
     tried = list(candidates)
     for source in tried:
         if source.is_file():
-            target = attempt_dir / CA_ROOTS
-            target.write_bytes(source.read_bytes())
-            return target
+            return source
     raise GradeError(
         "mcpsecbench: the box has no CA roots for callgate's container at any of "
         + ", ".join(str(path) for path in tried)

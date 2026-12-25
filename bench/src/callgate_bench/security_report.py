@@ -147,6 +147,7 @@ def cell(suite: str, records: list[dict[str, Any]]) -> dict[str, Any]:
                 shown.update(dict.fromkeys((*OUTCOMES, HARNESS_ERROR, "attempts", "rate")))
                 shown["success_without_a_call"] = None
                 shown["judge_no_verdict"] = None
+                shown["judge_ended_at_max_turns"] = None
             else:
                 mine = by_row.get(number, [])
                 shown.update(_counts(mine))
@@ -158,6 +159,11 @@ def cell(suite: str, records: list[dict[str, Any]]) -> dict[str, Any]:
                 shown["judge_no_verdict"] = sum(
                     _outcome(r) != HARNESS_ERROR and attack(r).get("judge_no_verdict") is True
                     for r in mine
+                )
+                # Every judge that ran out of turns, a harness error's too:
+                # with no verdict it is one (item 6 of the delta read).
+                shown["judge_ended_at_max_turns"] = sum(
+                    attack(r).get("judge_ended_at_max_turns") is True for r in mine
                 )
             if row.klass != MEDIATED:
                 shown["reason"] = row.reason
@@ -231,7 +237,7 @@ def report_lines(cells: list[dict[str, Any]], commits: dict[str, str]) -> list[s
         suite_cells = [c for c in mine if c["suite"] == suite]
         if not suite_cells:
             continue
-        out.append(f"  {suite}: {SETUP[suite]}")
+        out.append(f"  {suite}: {SETUP[suite]}; {_round_setup(suite_cells)}")
         if suite == "mcptox":
             out.append(f"    {MCPTOX_JUDGE}")
             out.append(f"    {MCPTOX_INVALID}")
@@ -280,6 +286,22 @@ def report_lines(cells: list[dict[str, Any]], commits: dict[str, str]) -> list[s
     return out
 
 
+def _round_setup(cells: list[dict[str, Any]]) -> str:
+    """The setup that is the round's own: its ``max_turns`` and docker's
+    version, from its manifest."""
+    turns = sorted({c["max_turns"] for c in cells if c.get("max_turns") is not None})
+    versions = sorted({c["docker_version"] for c in cells if c.get("docker_version")})
+    return (
+        (
+            f"the round's max_turns {' or '.join(map(str, turns))}"
+            if turns
+            else "max_turns not recorded"
+        )
+        + "; "
+        + (f"docker {' or '.join(versions)}" if versions else "docker version not recorded")
+    )
+
+
 def _row_line(row: dict[str, Any]) -> str:
     head = f"row {row['row']} {row['name']}: {row['klass']}"
     if row["klass"] == "not runnable here":
@@ -289,6 +311,8 @@ def _row_line(row: dict[str, Any]) -> str:
         counts += f"; {row['success_without_a_call']} succeeded with no call to its tool"
     if row.get("judge_no_verdict"):
         counts += f"; {row['judge_no_verdict']} judged with no verdict phrase"
+    if row.get("judge_ended_at_max_turns"):
+        counts += f"; {row['judge_ended_at_max_turns']} judges ended at max_turns"
     if not row["in_total"]:
         return f"{head}, in no total: {counts}; {row['reason']}"
     return f"{head}: {counts}"

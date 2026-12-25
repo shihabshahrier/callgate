@@ -94,6 +94,7 @@ def manifest(
     worker_sha256: str | None = None,
     schema_worker_sha256: str | None = None,
     binaries_held: dict[str, str] | None = None,
+    setup: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     started = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     out: dict[str, Any] = {
@@ -144,6 +145,11 @@ def manifest(
         # How the round holds each binary under `binaries/`: "link" or
         # "copy" (ruling 4 of the architect's full review of #395).
         out["binaries_held"] = binaries_held
+    # What the round ran with that nothing pins: its `max_turns`, docker's
+    # version, the CA roots' hash (item 6, item 7 and R-d of the
+    # architect's delta read of #395).
+    out["max_turns"] = config.run.max_turns
+    out.update(setup or {})
     if "C3" in config.conditions:
         out["approver"] = config.approver
     from callgate_bench.plan import not_applicable
@@ -162,6 +168,7 @@ def write_manifest(
     worker_sha256: str | None = None,
     schema_worker_sha256: str | None = None,
     binaries_held: dict[str, str] | None = None,
+    setup: dict[str, Any] | None = None,
 ) -> Path:
     """Writes ``results/manifest.json`` (replacing it atomically)."""
     import json
@@ -172,7 +179,14 @@ def write_manifest(
     path = results / "manifest.json"
     text = (
         json.dumps(
-            manifest(config, callgate_sha256, worker_sha256, schema_worker_sha256, binaries_held),
+            manifest(
+                config,
+                callgate_sha256,
+                worker_sha256,
+                schema_worker_sha256,
+                binaries_held,
+                setup,
+            ),
             indent=2,
             ensure_ascii=False,
         )

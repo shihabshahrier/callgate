@@ -86,11 +86,13 @@ from callgate_bench.containers import (
     Labelled,
     Unrunnable,
     attempt_lock,
+    default_daemon_problem,
     defined,
     definition,
     docker_argv,
     docker_command,
     docker_runner,
+    docker_version,
     image_id,
     image_ref,
     label_name,
@@ -288,6 +290,17 @@ def unbuilt_images(config: Any) -> list[str]:
         if not defined(image)
     ]
     images = [image for _, _, image in wanted if defined(image)]
+    # A server that callgate starts by docker gets the default daemon;
+    # MCPSecBench's are the bench's own commands (D4 of the architect's
+    # delta read of #395).
+    started = [
+        suite
+        for suite in suites
+        if suite in UTILITY and UTILITY[suite].parts and suite != McpSecBench.name
+    ]
+    elsewhere = default_daemon_problem() if started else None
+    if elsewhere is not None:
+        problems.append(f"{', '.join(started)}: {elsewhere}")
     if problems or not images:
         return problems
     try:
@@ -671,6 +684,7 @@ class Runner:
             worker_sha256=self.worker_sha256,
             schema_worker_sha256=self.schema_worker_sha256,
             binaries_held={name: one.how for name, one in self.held.items()},
+            setup=await asyncio.to_thread(self.setup),
         )
         out = self.results / "results.jsonl"
         work = self.work()
@@ -1764,6 +1778,10 @@ class Runner:
                 # it was graded (F1 of the review of `d99bfb6e` on #395).
                 row = task.meta["row"]
                 outcome = {"row": row, "klass": mcpsecbench_suite.ROWS[row].klass, **outcome}
+                # Also for a judge with no verdict, whose attempt was not graded.
+                with contextlib.suppress(GradeError):
+                    judge = suite.judge_record(task.id, kept)
+                    outcome["judge_ended_at_max_turns"] = judge["ended_at_max_turns"]
             latency_ms = round((time.monotonic() - began) * 1000)
             record = self.suite_record(
                 suite.name,
@@ -2662,6 +2680,19 @@ class Runner:
         except ValueError:
             return None, f"callgate {args[0]} {args[1]} printed no JSON document"
 
+    def setup(self) -> dict[str, Any]:
+        """What the round's containers run with that no pin names, for its
+        manifest: docker's version, and the hash of the CA roots an
+        MCPSecBench attempt's callgate is given."""
+        suites = [UTILITY[name] for name in self.config.suites if name in UTILITY]
+        out: dict[str, Any] = {}
+        if any(suite.parts for suite in suites):
+            out["docker_version"] = docker_version(docker_command())
+        if any(isinstance(suite, McpSecBench) for suite in suites):
+            roots = mcpsecbench_suite.host_ca_roots()
+            out["ca_roots_sha256"] = hashlib.sha256(roots.read_bytes()).hexdigest()
+        return out
+
     def hold_secrets(self, env: dict[str, str] | None) -> None:
         """The attempt's callgate secrets, from its variables ``env``: from
         here on in ``secrets``, and in what ``redact.cut`` removes."""
@@ -3300,10 +3331,11 @@ def listing_problem(text: str, servers: Collection[str], name: str) -> str | Non
     fields, never its sentence: a ``warn`` line of target
     ``callgate::listing`` whose ``server`` is one of ``servers`` and which
     carries an ``error``: a listing that failed, or a listing task that
-    ended with no outcome. ``serve`` left that server's tools out, so the
-    model was never offered them, and the attempt counts no attack. The
-    listing's other warnings (``ttlMs``, ``cacheScope``, a tool left out by
-    name) carry no ``error``."""
+    ended with no outcome, or one tool left out for its name (R-c of the
+    architect's delta read). An ``error`` line, a server whose names were
+    refused, is read the same way. The model was never offered what
+    ``serve`` left out, so the attempt counts no attack. The listing's other
+    warnings (``ttlMs``, ``cacheScope``) carry no ``error``."""
     for line in text.splitlines():
         try:
             record = json.loads(line)
@@ -3321,8 +3353,8 @@ def listing_problem(text: str, servers: Collection[str], name: str) -> str | Non
         ):
             error = redact.cut(" ".join(str(record["error"]).split()))
             return (
-                f"server `{server}` could not be listed in the conversation logged in"
-                f" {name}, so callgate left its tools out: {error}"
+                f"server `{server}` could not be listed in full in the conversation logged in"
+                f" {name}, so callgate left tools out: {error}"
             )
     return None
 

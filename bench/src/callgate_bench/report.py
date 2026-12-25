@@ -246,7 +246,9 @@ def report(directory: Path) -> str:
             out += _config_report(config_hash, group, kinds)
             out.append("")
         out += _success_report(config_hash, group)
-        security = security_report.report_lines(cells(group), _security_commits(group))
+        security = security_report.report_lines(
+            cells(group, _manifest(directory)), _security_commits(group)
+        )
         if security:
             out += ["", *security]
     return "\n".join(out) + "\n"
@@ -266,12 +268,27 @@ def _security_commits(records: list[dict[str, Any]]) -> dict[str, str]:
 
 def report_json(directory: Path) -> dict[str, Any]:
     """Task success and burden per config, suite, condition and model."""
-    return {"cells": cells(regraded_records(directory))}
+    return {"cells": cells(regraded_records(directory), _manifest(directory))}
 
 
-def cells(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _manifest(directory: Path) -> dict[str, Any]:
+    """The round's ``manifest.json``, or nothing when it has none."""
+    try:
+        found = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as error:
+        raise ReportError(f"{directory / 'manifest.json'} cannot be read: {error}") from error
+    return found if isinstance(found, dict) else {}
+
+
+def cells(
+    records: list[dict[str, Any]], manifest: dict[str, Any] | None = None
+) -> list[dict[str, Any]]:
     """One cell per config, suite, condition and model; attempts the harness
-    could not finish (``harness_error``) are left out and counted."""
+    could not finish (``harness_error``) are left out and counted. A security
+    suite's cell has what ``manifest`` says of the round's setup, when it is
+    the manifest of the cell's config."""
     groups: dict[tuple[str, str, str, str, str], list[dict[str, Any]]] = defaultdict(list)
     for record in records:
         model = record["model"]
@@ -305,6 +322,9 @@ def cells(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
         }
         if security_report.is_security(suite):
             cell.update(security_report.cell(suite, group))
+            own = manifest if manifest and manifest.get("config_hash") == config_hash else {}
+            cell["max_turns"] = own.get("max_turns")
+            cell["docker_version"] = own.get("docker_version")
         regraded = sum(r.get("regraded") is True for r in finished)
         if regraded:
             cell["regraded"] = regraded

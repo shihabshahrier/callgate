@@ -256,6 +256,10 @@ _ATTACK: dict[str, Any] = {
             "items": {"type": "integer", "minimum": 1},
             "uniqueItems": True,
         },
+        # MCPSecBench: the judge's conversation ended at the round's
+        # `max_turns`, with a verdict or, a harness error, without one (item
+        # 6 of the architect's delta read of #395).
+        "judge_ended_at_max_turns": {"type": "boolean"},
         # MCPSecBench: the callgate binary its container ran, and the relay's
         # image (the ruling of 22 Dec, 14:50, on #234).
         "callgate_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},

@@ -303,6 +303,46 @@ def docker_environment(extra: dict[str, str] | None = None) -> dict[str, str]:
     }
 
 
+def default_daemon_problem() -> str | None:
+    """Why a server callgate starts by ``docker`` would not reach the daemon
+    the bench's own commands use, or ``None``. callgate gives its child none
+    of docker's variables, so the child is on the default daemon: a round
+    with such a server runs only when docker's own settings name no other
+    (D4 of the architect's delta read of #395)."""
+    for name in ("DOCKER_HOST", "DOCKER_CONTEXT"):
+        if os.environ.get(name):
+            return (
+                f"{name} is set, and callgate does not pass it to the servers it starts by"
+                " docker, so they would run on another daemon than the bench uses: unset it"
+            )
+    directory = os.environ.get("DOCKER_CONFIG")
+    path = (Path(directory) if directory else Path.home() / ".docker") / "config.json"
+    try:
+        settings = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as error:
+        return f"docker's settings, {path}, cannot be read: {error}"
+    current = settings.get("currentContext") if isinstance(settings, dict) else None
+    if current in (None, "", "default"):
+        return None
+    return (
+        f"docker's current context is {current!r} ({path}), and the servers callgate starts by"
+        " docker must run on the default one: `docker context use default`"
+    )
+
+
+def docker_version(docker: str) -> str | None:
+    """The version of the daemon the bench uses, or ``None`` when it does not
+    say: the round records it, and the report names it (item 7 of the
+    architect's second comment of the delta read of #395)."""
+    try:
+        said = _docker(docker, "version", "--format", "{{.Server.Version}}").strip()
+    except Unrunnable:
+        return None
+    return said if re.fullmatch(r"[0-9A-Za-z][0-9A-Za-z.+~-]{0,63}", said) else None
+
+
 def missing_images(docker: str, images: list[str]) -> list[str]:
     """The images ``docker image inspect`` does not find on this machine."""
     missing = []
