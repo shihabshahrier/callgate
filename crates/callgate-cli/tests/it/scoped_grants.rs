@@ -4849,6 +4849,12 @@ async fn app_004_a_grant_made_again_keeps_its_sealed_expiry_whatever_the_configu
         for record in &made {
             assert_eq!(record["expires_at_ms"], json!(sealed), "{case}: {record}");
         }
+        // The value sealed is the first make's, under the first setting: a
+        // run grant `wall_ms` + `timeout` (30 s + 60 s), a conversation grant
+        // `conversation_ttl` (10 minutes), from the answer's time.
+        let answered = made[0]["at_ms"].as_u64().expect("the answer's time");
+        let lasts = if scope == "run" { 90_000 } else { 10 * 60_000 };
+        assert_eq!(sealed, answered + lasts, "{case}: the sealed value");
         assert_eq!(
             named.len(),
             1,
@@ -5042,7 +5048,10 @@ async fn app_004_two_makers_of_a_grant_seal_one_expiry() {
     for record in &records {
         assert_eq!(record["expires_at_ms"], json!(b_expiry), "{record}");
     }
-    assert!(sent(&setup, "create_pull_request") <= 1);
+    // A was released and answered, so its compare-and-set ran.
+    assert!(a.is_ok(), "A did not return in time");
+    // B's run sent site 3 under the grant; A's sent nothing.
+    assert_eq!(sent(&setup, "create_pull_request"), 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -5126,6 +5135,11 @@ async fn app_004_an_edited_sealed_expiry_makes_nothing_and_journals_approval_inv
         !invalid.is_empty(),
         "no `approval_invalid` for the request: {again}"
     );
+    // An edit of the store, as an item seal's edit is read (item 3 of the
+    // architect's read of #508).
+    for record in &invalid {
+        assert_eq!(record.data["reason"], "tampered", "{}", record.data);
+    }
     let (made, named) = made_and_named(&entries, &grant_id);
     assert_eq!(made, Vec::<Value>::new(), "recorded: {made:?}");
     assert_eq!(named, Vec::<Value>::new(), "a decision names it");
