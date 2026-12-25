@@ -19,7 +19,9 @@
 //! - it expires its `ttlMs` after it was taken, by `serve`'s clock, cut to
 //!   `[limits] listing_ttl_max`; without `ttlMs`, at that cap (OQ2 (a)). A
 //!   `ttlMs` of 0 is not kept past the request that listed (ruling 5), and
-//!   one that is no integer counts as absent, warned of once per server;
+//!   one that is no integer counts as absent, warned of once per server.
+//!   `[server.<name>] listing_ttl_min` keeps that server's listing at least
+//!   that long, whatever its `ttlMs` (#490);
 //! - a `notifications/tools/list_changed`, or a new connection, moves the
 //!   server's listing epoch on ([`Dispatcher::list_epoch`]), and a listing
 //!   taken at an older epoch is out of date;
@@ -143,13 +145,15 @@ pub(crate) struct ScriptTools {
 /// the server (OQ1 on #225).
 type Key = (String, String);
 
-/// When a listing taken now is to be kept: its `ttlMs`, cut to `cap`;
-/// without one, `cap`.
-fn keep_for(ttl: TtlHint, cap: Duration) -> Duration {
-    match ttl {
+/// How long a listing taken now is to be kept: its `ttlMs`, cut to `cap`,
+/// or `cap` without one; and at least `shortest`, the server's
+/// `listing_ttl_min` (#490).
+fn keep_for(ttl: TtlHint, cap: Duration, shortest: Option<Duration>) -> Duration {
+    let kept = match ttl {
         TtlHint::Ms(ms) => Duration::from_millis(ms).min(cap),
         TtlHint::Absent | TtlHint::Invalid => cap,
-    }
+    };
+    kept.max(shortest.unwrap_or_default())
 }
 
 /// The servers, and the tools each offers as last listed.
@@ -184,6 +188,12 @@ pub(crate) struct Listings {
     /// kept (`[limits] listing_ttl_max`).
     clock: Arc<dyn Clock>,
     cap: Duration,
+    /// The shortest each server's listing is kept, for a server that sets
+    /// it (`[server.<name>] listing_ttl_min`, #490).
+    shortest: BTreeMap<String, Duration>,
+    /// The servers noted, once, as listed on every request: `ttlMs: 0` and
+    /// no `listing_ttl_min` (#490).
+    noted: Mutex<HashSet<String>>,
     /// The servers whose `ttlMs` that is no integer was warned of, once.
     warned: Mutex<HashSet<String>>,
     /// The servers whose `cacheScope` that is neither `public` nor
@@ -223,6 +233,8 @@ impl Listings {
             modes: Mutex::new(Arc::new(CallingModes::default())),
             clock: Arc::new(SystemClock),
             cap: DEFAULT_LISTING_TTL_MAX,
+            shortest: BTreeMap::new(),
+            noted: Mutex::new(HashSet::new()),
             warned: Mutex::new(HashSet::new()),
             warned_scope: Mutex::new(HashSet::new()),
             keeps: std::sync::atomic::AtomicU64::new(0),
@@ -234,6 +246,13 @@ impl Listings {
     pub(crate) fn expiring(mut self, clock: Arc<dyn Clock>, cap: Duration) -> Self {
         self.clock = clock;
         self.cap = cap;
+        self
+    }
+
+    /// Listings of the servers `shortest` names, each kept at least that
+    /// long (`[server.<name>] listing_ttl_min`; CON-005, #490).
+    pub(crate) fn keeping_at_least(mut self, shortest: BTreeMap<String, Duration>) -> Self {
+        self.shortest = shortest;
         self
     }
 
@@ -539,7 +558,17 @@ impl Listings {
                 "the server's `cacheScope` is neither `public` nor `private`; its listing is kept as private",
             );
         }
-        let keep_ms = keep_for(listed.ttl, self.cap).as_millis();
+        let shortest = self.shortest.get(server).copied();
+        if listed.ttl == TtlHint::Ms(0)
+            && shortest.is_none()
+            && lock(&self.noted).insert(server.to_owned())
+        {
+            tracing::debug!(
+                server,
+                "the server says its listing is out of date at once (`ttlMs` 0), so it is listed again on every request; `listing_ttl_min` in its config keeps its listing",
+            );
+        }
+        let keep_ms = keep_for(listed.ttl, self.cap, shortest).as_millis();
         let expires_at_ms = started.saturating_add(u64::try_from(keep_ms).unwrap_or(u64::MAX));
         let tools = usable(server, listed.tools);
         let taken = Taken {

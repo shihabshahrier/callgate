@@ -2044,13 +2044,18 @@ impl Calls {
     }
 
     /// Tool listings kept until they expire by `clock`, each at most `cap`
-    /// (`[limits] listing_ttl_max`; CON-005).
+    /// (`[limits] listing_ttl_max`; CON-005), and those of the servers
+    /// `shortest` names at least that long (`listing_ttl_min`, #490).
     pub(crate) fn listing_cache(
         mut self,
         clock: Arc<dyn crate::clock::Clock>,
         cap: Duration,
+        shortest: std::collections::BTreeMap<String, Duration>,
     ) -> Self {
-        self.listings = self.listings.expiring(clock, cap);
+        self.listings = self
+            .listings
+            .expiring(clock, cap)
+            .keeping_at_least(shortest);
         self
     }
 
