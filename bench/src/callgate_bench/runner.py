@@ -88,7 +88,7 @@ from callgate_bench.containers import (
     suite_egress,
 )
 from callgate_bench.keys import Key
-from callgate_bench.ledger import Ledger, LedgerError
+from callgate_bench.ledger import Ledger, LedgerError, attempt_identity
 from callgate_bench.plan import NOT_APPLICABLE, task_estimate
 from callgate_bench.providers import CLIENTS, Client, ProviderError, ToolCall
 from callgate_bench.results import (
@@ -298,6 +298,10 @@ class Budget:
     total: float | None = None
     ledger: Ledger | None = None
     round: str = ""
+    # Whose costs these are now, for the ledger's `entry` (#481): the
+    # identity of the attempt the runner is on (`attempt_identity`), or of
+    # the regrade `bench regrade` is on.
+    entry: str | None = None
 
     def check(self, worst: float) -> None:
         if self.spent + worst > self.limit + 1e-12:
@@ -342,13 +346,15 @@ class Budget:
                 )
         return None
 
-    def charge(self, cost: float, model: str) -> None:
+    def charge(self, cost: float, model: str, kind: str = "model") -> None:
         """Counts ``cost``, and writes it to the ledger before anything else
-        is sent."""
+        is sent, as ``kind`` (`model`, `judge` or `regrade`) of the current
+        `entry`."""
         self.spent += cost
         if self.ledger is not None and self.key is not None:
+            entry = f"{kind} {self.entry}" if self.entry is not None else None
             try:
-                self.ledger.charge(self.round, self.key, model, cost)
+                self.ledger.charge(self.round, self.key, model, cost, entry)
             except LedgerError as err:
                 raise BudgetStop(
                     f"stopped: the ledger cannot be written: {err}", code="ledger"
@@ -381,6 +387,9 @@ class RequestMeter:
     unanswered_tries: list[str] = field(default_factory=list)
     # The model the request goes to, for the ledger.
     model: str = ""
+    # Whose cost it is, for the ledger's `entry`: `model`, `judge` or
+    # `regrade` (#481).
+    kind: str = "model"
 
     def before_try(self) -> None:
         self.budget.check(self.worst)
@@ -388,7 +397,7 @@ class RequestMeter:
     def unanswered(self, why: str) -> None:
         self.unanswered_tries.append(why)
         self.usage.cost_usd += self.worst
-        self.budget.charge(self.worst, self.model)
+        self.budget.charge(self.worst, self.model, self.kind)
 
 
 @dataclass
@@ -637,6 +646,13 @@ class Runner:
                 work += [(suite, task) for task in suite_tasks(self.config, suite)]
         return work
 
+    def costs_of(self, identity: str) -> None:
+        """From now on, every key's costs are the attempt ``identity``'s, as
+        its record will name it (`started_at` included), so the ledger's
+        lines and `ledger add --from` agree on whose they are (#481)."""
+        for budget in self.budgets.values():
+            budget.entry = identity
+
     def budget_of(self, client: Client) -> Budget:
         """The budget of the key ``client`` sends with."""
         return self.budgets[budget_key(self.config, client.model)]
@@ -823,6 +839,12 @@ class Runner:
         started_at = _now()
         began = time.monotonic()
         attempt = Attempt()
+        model = client.model
+        self.costs_of(
+            attempt_identity(
+                "dogfood", task.id, condition, model.provider, model.id, repetition, started_at
+            )
+        )
         received: list[dict[str, Any]] = []
         documents: list[dict[str, Any]] = []
         mismatch = False
@@ -1153,6 +1175,11 @@ class Runner:
         began = time.monotonic()
         attempt = Attempt()
         model = client.model
+        self.costs_of(
+            attempt_identity(
+                suite.name, task.id, condition, model.provider, model.id, repetition, started_at
+            )
+        )
         name = _raw_name(suite.name, task.id, condition, model.provider, model.id, f"r{repetition}")
         # What the grader reads, kept for publication; callgate's own files
         # (config, journal, log, home) and the relays' records stay outside it.
@@ -1928,7 +1955,7 @@ class DirectTools:
 
 
 async def ask_judge(
-    client: Client, system: str, text: str, budget: Budget, price: Price
+    client: Client, system: str, text: str, budget: Budget, price: Price, kind: str = "judge"
 ) -> tuple[str, Usage, bool]:
     """Sends the judge one request with no tools, through the round's budget:
     its answer, its usage, and whether that usage was counted as the
@@ -1941,7 +1968,9 @@ async def ask_judge(
         + client.settings.max_tokens * price.output_usd_per_mtok
     ) / 1_000_000
     usage = Usage()
-    sent = await client.send(raw, RequestMeter(budget, usage, worst, model=str(client.model)))
+    sent = await client.send(
+        raw, RequestMeter(budget, usage, worst, model=str(client.model), kind=kind)
+    )
     reply = sent.answer
     counted = reply.input_tokens is not None and reply.output_tokens is not None
     input_tokens = reply.input_tokens if counted else bound
@@ -1956,7 +1985,7 @@ async def ask_judge(
     # The judge's own time, from its send to its answer's last byte (the
     # #445 follow-up): `judge_ms`, apart from the attempt's harness time.
     usage.model_ms += sent.ms
-    budget.charge(cost, str(client.model))
+    budget.charge(cost, str(client.model), kind)
     return reply.text, usage, counted
 
 
