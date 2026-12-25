@@ -9403,11 +9403,17 @@ mod tests {
     fn calls_over(
         store: std::sync::Arc<dyn callgate_journal::Store>,
     ) -> (Calls, std::sync::Arc<callgate_journal::Journal>) {
+        calls_journaling(store, callgate_journal::JournalConfig::default())
+    }
+
+    /// [`calls_over`], the journal's settings `config`.
+    fn calls_journaling(
+        store: std::sync::Arc<dyn callgate_journal::Store>,
+        config: callgate_journal::JournalConfig,
+    ) -> (Calls, std::sync::Arc<callgate_journal::Journal>) {
         use std::sync::Arc;
 
-        use callgate_journal::{Journal, JournalConfig};
-
-        let journal = Arc::new(Journal::new(store, JournalConfig::default()));
+        let journal = Arc::new(callgate_journal::Journal::new(store, config));
         let policy = callgate_policy::Policy::new(Vec::new()).expect("policy");
         let gate = callgate_gate::Gate::new(policy, journal.clone());
         let dispatcher = Arc::new(callgate_mcp::Dispatcher::new(Vec::new()).expect("dispatcher"));
@@ -9431,6 +9437,135 @@ mod tests {
             Arc::new(callgate_schema::InProcess::new()),
         );
         (calls, journal)
+    }
+
+    /// #435, part 3, the architect's condition 3: a resumed run whose claim
+    /// another claimer took serves its script nothing from the run's record
+    /// once a record of its own was refused. The run stops at that call,
+    /// with the answer a stale claimer gives. Before, the same call gets
+    /// what the run recorded, so the claim is what decides. A unit test: a
+    /// replay serves what it recorded before it writes, so end to end no
+    /// record is refused that early.
+    #[tokio::test]
+    async fn app_006_a_claimer_that_lost_its_claim_serves_no_recorded_result() {
+        use std::sync::Arc;
+
+        use callgate_journal::{Claim, MemoryStore, RejectedCall, RunRecord, SuspendedStore as _};
+
+        const RUN: &str = "run_01JDA8Z0J5V3Q2F6K9M4N7P1R8";
+        let store = Arc::new(MemoryStore::new());
+        let key = callgate_journal::ResultKey::new([5; 32]);
+        let config = callgate_journal::JournalConfig::default().result_key(key);
+        let (calls, journal) = calls_journaling(store.clone(), config);
+        let arguments = json!({"id": 1});
+        let refused = ToolOutcome::Error(ModelError::new(
+            ErrorCode::InvalidArguments,
+            "What.",
+            "Why.",
+            "Next.",
+        ));
+        journal.run_started(RunRecord::new(RUN, "python")).await;
+        journal
+            .rejected(RejectedCall::new(
+                RUN,
+                1,
+                "svc.ping",
+                arguments.clone(),
+                "invalid_arguments",
+            ))
+            .await;
+        let kept = crate::recorded::outcome_value(&refused).expect("recordable");
+        journal.record_outcome(RUN, 1, kept).await;
+        journal.flush().await.expect("stored");
+        let row = SuspendedRow {
+            run_id: RUN.to_owned(),
+            user: LOCAL_USER.to_owned(),
+            approval_id: "apr_1".to_owned(),
+            sequence: 2,
+            taken: false,
+            wall_ms: 1_000,
+            claimer: None,
+            lease_until_ms: 0,
+            live_until_ms: 0,
+            sealed: vec![1],
+            answer: None,
+            also: Vec::new(),
+        };
+        assert!(store.put_suspended(&row).await.expect("put"), "not stored");
+        let claim = |claimer: &str, now_ms| Claim {
+            claimer: claimer.to_owned(),
+            now_ms,
+        };
+        let ours = store
+            .take_suspended(RUN, "apr_1", &claim("a", 0))
+            .await
+            .expect("claim")
+            .expect("the row is free");
+        journal.under_claim(RUN, &ours.held());
+
+        let outputs = Outputs::default();
+        let from = CallContext::new();
+        let scope = Scope::of(&from);
+        let host = Host {
+            calls: &calls,
+            run_id: RUN,
+            listing: calls.script_tools_named().await.listing,
+            summary: Mutex::new(Vec::new()),
+            in_flight: Mutex::new(BTreeMap::new()),
+            sent: Mutex::new(BTreeSet::new()),
+            outputs: &outputs,
+            scope: &scope,
+            pause: PauseClock::default(),
+            client: &from,
+            denials: Denials::new(None),
+            settled: Mutex::new(BTreeSet::new()),
+            settling: tokio::sync::Notify::new(),
+            suspend: None,
+            replay: Some(Replay {
+                recorded: Recorded::read(&journal, RUN).await.expect("read"),
+                pending: BTreeMap::from([(2, "apr_1".to_owned())]),
+                reached: AtomicBool::new(false),
+                later: Mutex::new(Vec::new()),
+            }),
+            stop: Mutex::new(None),
+            results: Results::new(8),
+        };
+        let call = BatchCall::new(
+            1,
+            "svc.ping".to_owned(),
+            arguments.as_object().expect("an object").clone(),
+            callgate_proto::Position { line: 1, column: 1 },
+        );
+        let outcome = host.served(&call).await;
+        assert!(
+            matches!(&outcome, Some(served) if *served == refused),
+            "the claimer was not served what the run recorded: {outcome:?}"
+        );
+
+        // Past the lease, another claimer takes the row; the next record of
+        // this one is refused.
+        store
+            .take_suspended(RUN, "apr_1", &claim("b", 10_000_000))
+            .await
+            .expect("claim")
+            .expect("the lease passed");
+        journal
+            .run_state(RUN, callgate_journal::RunStateKind::Running)
+            .await;
+        journal
+            .flush_run(RUN)
+            .await
+            .expect_err("a stale claimer's record was stored");
+        let outcome = host.served(&call).await;
+        assert!(
+            matches!(outcome, Some(ToolOutcome::Halt)),
+            "a claimer that lost its claim was served: {outcome:?}"
+        );
+        let stop = host.stop.lock().expect("the stop").take();
+        assert!(
+            matches!(&stop, Some(Stop::Failed(error)) if *error == crate::calls::stale_claim(RUN)),
+            "{stop:?}"
+        );
     }
 
     /// Item 6 of the review of #466 (the architect's delta read at
