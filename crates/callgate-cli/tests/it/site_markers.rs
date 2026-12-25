@@ -11,20 +11,24 @@
 //!
 //! Criterion 2's certain deny is `5f1960f8` in `renamed_parameters.rs`.
 //! Criterion 4 (a stored plan from before the change) is the builder's to
-//! test with the choice it makes; criterion 5's property test waits for the
-//! shape of the shown form (the tester's note on #403).
+//! test with the choice it makes. Criterion 5's property test is
+//! `app_001_a_sites_shown_arguments_are_what_its_script_wrote_by_kind`, over
+//! the shown form's shape: `arguments` for keywords, and `positional` and
+//! `mapping`, each a list of `{"value", "dynamic"}`.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 
 use callgate_testkit::stdio::{Scenario, StdioMock};
 use callgate_testkit::{Client, Revision};
+use proptest::prelude::*;
 use rmcp::RoleClient;
 use rmcp::model::CallToolRequestParams;
 use rmcp::transport::IntoTransport;
 use rmcp::transport::async_rw::TransportAdapterAsyncRW;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 
@@ -100,8 +104,13 @@ impl Setup {
     /// `svc` in code mode with `policy` and the terminal channel, so a
     /// script gets a plan preview.
     fn new(policy: &str) -> Setup {
+        Setup::serving(policy, &scenario())
+    }
+
+    /// [`Setup::new`], with `scenario` as the server.
+    fn serving(policy: &str, scenario: &Scenario) -> Setup {
         let dir = tempfile::tempdir().expect("dir");
-        let svc = StdioMock::new(&scenario());
+        let svc = StdioMock::new(scenario);
         let config = format!(
             "version = 1\n\n[expose]\nmode = \"code\"\n\n[journal]\nstore = {journal:?}\n\n\
              [secrets]\nbackend = \"env\"\n\n\
@@ -397,6 +406,420 @@ async fn app_001_a_marker_and_a_property_named_like_it_are_shown_apart(
         marker_request["text"].as_str().unwrap_or_default(),
         property_request["text"].as_str().unwrap_or_default()
     );
+}
+
+/// interface.md, as #509 has it: a position's or a mapping's value is
+/// "shown as a keyword's is", so escaped by the fail-safe rule and cut
+/// (APP-005), an object as its compact JSON. A value with a right-to-left
+/// override and 300 characters shows in `positional` or `mapping` exactly
+/// as the same value shows as the keyword `to` of a site the plan lists.
+#[rstest::rstest]
+#[case::position("positional")]
+#[case::mapping("mapping")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_001_a_position_or_a_mapping_is_shown_as_a_keyword_is(#[case] kind: &str) {
+    // The script's literal escapes U+202E, so the value holds the character.
+    let value = format!("'\\u202e{}'", long());
+    let (unnamed_code, keyword_code) = if kind == "positional" {
+        (
+            format!("svc.mark({value})\n"),
+            format!("svc.mark(to={value})\n"),
+        )
+    } else {
+        (
+            format!("svc.mark(**{{'to': {value}}})\n"),
+            format!("svc.mark(to={{'to': {value}}})\n"),
+        )
+    };
+    let setup = Setup::new(ASK_EVERY_MARK);
+    let (unnamed, _) = setup.plan_item(&unnamed_code).await;
+    let (keyword, _) = setup.plan_item(&keyword_code).await;
+    // Both sites are listed, not bound: neither is shown whole.
+    assert_eq!(unnamed["bound"], json!(false), "{unnamed}");
+    assert_eq!(keyword["bound"], json!(false), "{keyword}");
+    let shown = &keyword["arguments"]["to"];
+    assert!(
+        shown
+            .as_str()
+            .is_some_and(|text| text.contains("\\u{202e}") && text.ends_with('…')),
+        "the keyword's value is escaped and cut: {keyword}"
+    );
+    assert_eq!(
+        unnamed[kind],
+        json!([{"value": shown, "dynamic": false}]),
+        "the {kind} value is not shown as a keyword's is:\n{unnamed}"
+    );
+}
+
+// --- criterion 5: a site shows what its script wrote, by kind -------------------------------
+
+/// A value a script writes: a literal, or a variable it set before the
+/// call, so the extractor reads the value as dynamic.
+#[derive(Debug, Clone)]
+enum Written {
+    Literal(Value),
+    Dynamic(usize),
+}
+
+impl Written {
+    /// As the script writes it.
+    fn python(&self) -> String {
+        match self {
+            Written::Literal(value) => python(value),
+            Written::Dynamic(n) => format!("d{n}"),
+        }
+    }
+
+    /// As a site shows it: a literal as its value, a dynamic one as
+    /// `"dynamic(<expression text>)"`.
+    fn shown(&self) -> Value {
+        match self {
+            Written::Literal(value) => value.clone(),
+            Written::Dynamic(n) => json!(format!("dynamic(d{n})")),
+        }
+    }
+
+    fn dynamic(&self) -> bool {
+        matches!(self, Written::Dynamic(_))
+    }
+}
+
+/// The variables a script sets before its call, each from a call the
+/// extractor does not follow: `d0` a mapping, `d1` a string, `d2` a list.
+const VARIABLES: &str = "d0 = dict(to='c')\nd1 = str(1)\nd2 = [len('ab')]\n";
+
+/// A JSON value as a Python literal. A JSON string's escapes are Python's.
+fn python(value: &Value) -> String {
+    match value {
+        Value::Null => "None".to_owned(),
+        Value::Bool(true) => "True".to_owned(),
+        Value::Bool(false) => "False".to_owned(),
+        Value::Number(number) => number.to_string(),
+        Value::String(_) => value.to_string(),
+        Value::Array(items) => format!(
+            "[{}]",
+            items.iter().map(python).collect::<Vec<_>>().join(", ")
+        ),
+        Value::Object(map) => format!(
+            "{{{}}}",
+            map.iter()
+                .map(|(key, value)| format!("{}: {}", Value::from(key.as_str()), python(value)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
+}
+
+/// A call to `svc.mark`: its positions; its keywords, each a parameter of
+/// the stub by its index in the stub's table; and its mappings, each
+/// written after that many of its keywords.
+#[derive(Debug, Clone)]
+struct Call {
+    positional: Vec<Written>,
+    keywords: Vec<(usize, Written)>,
+    mappings: Vec<(usize, Written)>,
+}
+
+/// A property name: any text, the markers and names like them included.
+fn any_property() -> impl Strategy<Value = String> {
+    prop_oneof![
+        prop::sample::select(vec![
+            "#1", "#2", "#", "**", "*", "*1", "to", "from", "a-b", "a_b", "_1", "__", "1x", "x y",
+            "ключ", "",
+        ])
+        .prop_map(str::to_owned),
+        "[#*_a-z0-9\\-]{1,4}",
+        "\\PC{0,5}",
+    ]
+}
+
+/// A literal the extractor reads as one, small enough that a site of a few
+/// is shown whole.
+fn literal() -> impl Strategy<Value = Value> {
+    let ascii = "[a-z#*= '\"\\\\]{0,6}";
+    let leaf = prop_oneof![
+        Just(Value::Null),
+        any::<bool>().prop_map(Value::from),
+        (-1000i64..1000).prop_map(Value::from),
+        ascii.prop_map(Value::from),
+    ];
+    let nested = leaf.clone().prop_recursive(2, 4, 2, move |inner| {
+        prop_oneof![
+            prop::collection::vec(inner.clone(), 0..3).prop_map(Value::Array),
+            prop::collection::btree_map("[a-z#*]{0,3}", inner, 0..3)
+                .prop_map(|map| Value::Object(map.into_iter().collect())),
+        ]
+    });
+    prop_oneof![leaf, "\\PC{0,6}".prop_map(Value::from), nested]
+}
+
+fn written() -> impl Strategy<Value = Written> {
+    prop_oneof![
+        3 => literal().prop_map(Written::Literal),
+        1 => (0usize..3).prop_map(Written::Dynamic),
+    ]
+}
+
+/// A `**` argument: a dict literal, or a variable.
+fn mapping() -> impl Strategy<Value = Written> {
+    prop_oneof![
+        prop::collection::btree_map("\\PC{0,3}", literal(), 0..3)
+            .prop_map(|map| Written::Literal(Value::Object(map.into_iter().collect()))),
+        (0usize..3).prop_map(Written::Dynamic),
+    ]
+}
+
+/// Half literal sites, keywords only and each a literal, so the run sends
+/// them; half any call the extractor accepts.
+fn call() -> impl Strategy<Value = Call> {
+    prop_oneof![
+        prop::collection::vec((any::<usize>(), literal().prop_map(Written::Literal)), 0..4)
+            .prop_map(|keywords| Call {
+                positional: Vec::new(),
+                keywords,
+                mappings: Vec::new(),
+            }),
+        (
+            prop::collection::vec(written(), 0..3),
+            prop::collection::vec((any::<usize>(), written()), 0..4),
+            prop::collection::vec((any::<usize>(), mapping()), 0..3),
+        )
+            .prop_map(|(positional, keywords, mappings)| Call {
+                positional,
+                keywords,
+                mappings,
+            }),
+    ]
+}
+
+/// A server whose one tool, `mark`, takes `properties`, none required and
+/// each of any type, and echoes its arguments.
+fn mark_with(properties: &[String]) -> (Scenario, rmcp::model::Tool) {
+    let schema: Map<String, Value> = properties
+        .iter()
+        .map(|name| (name.clone(), json!({})))
+        .collect();
+    let mark = json!({
+        "name": "mark",
+        "description": "Takes the properties a test chose.",
+        "inputSchema": {"type": "object", "properties": schema}
+    });
+    let scenario = Scenario::from_json(
+        &json!({"name": "svc", "tools": [mark.clone()], "responses": {"mark": "echo"}}).to_string(),
+    )
+    .expect("a valid scenario");
+    (scenario, serde_json::from_value(mark).expect("a tool"))
+}
+
+/// What a script wrote, by kind: its keywords by property name, the
+/// dynamic ones among them, and its positions and mappings in the order
+/// written, each a value and whether it is dynamic.
+#[derive(Debug, Default)]
+struct Wrote {
+    keywords: Map<String, Value>,
+    dynamic: BTreeSet<String>,
+    positional: Vec<(Value, bool)>,
+    mapping: Vec<(Value, bool)>,
+}
+
+impl Wrote {
+    /// Whether every argument is a keyword with a literal value.
+    fn literal(&self) -> bool {
+        self.positional.is_empty() && self.mapping.is_empty() && self.dynamic.is_empty()
+    }
+}
+
+/// One value as the request's JSON shows an argument's (APP-005): escaped
+/// by the fail-safe rule and cut, an object or array as its compact JSON.
+fn shown_value(value: &Value) -> Value {
+    callgate_gate::approvals::shown_arguments(&json!({ "v": value }))["v"].clone()
+}
+
+/// Positions or mappings as interface.md says a plan item shows them: each
+/// `{"value", "dynamic"}`, its value shown as a keyword's is, and the key
+/// there only when the site has any.
+fn shown_unnamed(unnamed: &[(Value, bool)]) -> Option<Value> {
+    (!unnamed.is_empty()).then(|| {
+        unnamed
+            .iter()
+            .map(|(value, dynamic)| json!({"value": shown_value(value), "dynamic": dynamic}))
+            .collect()
+    })
+}
+
+/// `call` as a script writes it with the stub's `table`, and what it
+/// wrote. Keywords that name one parameter twice keep the first.
+fn written_call(call: &Call, table: &[(String, String)]) -> (String, Wrote) {
+    let mut seen = BTreeSet::new();
+    let keywords: Vec<&(usize, Written)> = call
+        .keywords
+        .iter()
+        .filter(|(index, _)| !table.is_empty() && seen.insert(index % table.len()))
+        .collect();
+    let mut parts: Vec<String> = call.positional.iter().map(Written::python).collect();
+    let mut wrote = Wrote {
+        positional: call
+            .positional
+            .iter()
+            .map(|written| (written.shown(), written.dynamic()))
+            .collect(),
+        ..Wrote::default()
+    };
+    let mut mappings: Vec<&(usize, Written)> = call.mappings.iter().collect();
+    mappings.sort_by_key(|(after, _)| after % (keywords.len() + 1));
+    let mut mappings = mappings.into_iter().peekable();
+    for at in 0..=keywords.len() {
+        while let Some((_, written)) =
+            mappings.next_if(|(after, _)| after % (keywords.len() + 1) == at)
+        {
+            parts.push(format!("**{}", written.python()));
+            wrote.mapping.push((written.shown(), written.dynamic()));
+        }
+        if let Some((index, written)) = keywords.get(at) {
+            let (name, property) = &table[index % table.len()];
+            parts.push(format!("{name}={}", written.python()));
+            wrote.keywords.insert(property.clone(), written.shown());
+            if written.dynamic() {
+                wrote.dynamic.insert(property.clone());
+            }
+        }
+    }
+    (
+        format!("{VARIABLES}svc.mark({})\n", parts.join(", ")),
+        wrote,
+    )
+}
+
+/// Criterion 5: for a schema of any property names, `#n` and `**` among
+/// them, and a call of positions, keywords and mappings, the plan
+/// request's item shows what the script wrote, by kind, each value as
+/// interface.md says the JSON shows it. A bound site's `arguments_json`,
+/// parsed back, are exactly the keywords written. A literal site is bound
+/// when it is shown whole, and approved, its call is sent with its bound
+/// arguments and decided on them.
+async fn site_shows_what_was_written(
+    properties: Vec<String>,
+    call: Call,
+) -> Result<(), TestCaseError> {
+    let (scenario, tool) = mark_with(&properties);
+    let stub = callgate_catalog::python_module_stub("svc", &[tool], &[], None);
+    let table = &stub.parameters[0].1;
+    // Only a schema the stub generator accepts, whose every property has
+    // a parameter.
+    prop_assume!(table.len() == properties.len());
+    let (code, wrote) = written_call(&call, table);
+    let literal = wrote.literal();
+    let keywords = Value::Object(wrote.keywords.clone());
+    let binds = literal && callgate_gate::approvals::plan_binds_whole(&keywords);
+    let setup = Setup::serving(ASK_EVERY_MARK, &scenario);
+    let (requests, answer) = setup
+        .requests(&code, &[if binds { "approve" } else { "deny" }])
+        .await;
+    prop_assert!(!requests.is_empty(), "no request:\n{}\n{}", code, answer);
+    let plan = &requests[0];
+    prop_assert_eq!(&plan["kind"], "plan", "{}\n{}", code, plan);
+    let items = plan["items"].as_array().cloned().unwrap_or_default();
+    prop_assert_eq!(items.len(), 1, "{}\n{}", code, plan);
+    let item = &items[0];
+    let at = format!("{code}\n{item}");
+
+    prop_assert_eq!(&item["literal"], &json!(literal), "{}", at);
+    prop_assert_eq!(&item["bound"], &json!(binds), "{}", at);
+    // The keywords, under the property names: a bound site's whole, and
+    // as values in `arguments_json`; another's in at most 256 bytes
+    // (interface.md), with `more_arguments` counting the rest.
+    let shown = if binds {
+        prop_assert_eq!(&item["arguments_json"], &keywords, "{}", at);
+        prop_assert_eq!(item.get("more_arguments"), None, "{}", at);
+        callgate_gate::approvals::shown_arguments(&keywords)
+    } else {
+        let (shown, more) = callgate_gate::approvals::shown_arguments_within(&keywords, 256);
+        prop_assert_eq!(item.get("arguments_json"), None, "{}", at);
+        prop_assert_eq!(
+            item.get("more_arguments").cloned(),
+            (more > 0).then(|| json!(more)),
+            "{}",
+            at
+        );
+        shown
+    };
+    prop_assert_eq!(&item["arguments"], &shown, "{}", at);
+    // Each as JSON text, so a name that is not a string counts too.
+    let dynamic: BTreeSet<String> = item["dynamic"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(Value::to_string)
+        .collect();
+    let shown_dynamic: BTreeSet<String> = wrote
+        .dynamic
+        .iter()
+        .map(|key| callgate_gate::approvals::shown_key(key))
+        .filter(|key| shown.get(key).is_some())
+        .map(|key| Value::String(key).to_string())
+        .collect();
+    prop_assert_eq!(dynamic, shown_dynamic, "{}", at);
+    // Its positions and mappings, apart from the keywords.
+    prop_assert_eq!(
+        item.get("positional").cloned(),
+        shown_unnamed(&wrote.positional),
+        "{}",
+        at
+    );
+    prop_assert_eq!(
+        item.get("mapping").cloned(),
+        shown_unnamed(&wrote.mapping),
+        "{}",
+        at
+    );
+    if !binds {
+        return Ok(());
+    }
+
+    prop_assert_eq!(
+        requests.len(),
+        1,
+        "the bound call asked again:\n{}\n{:?}",
+        code,
+        requests
+    );
+    let received = setup.received();
+    prop_assert_eq!(&received, &vec![keywords], "{}", at);
+    let hash = callgate_gate::args_hash(&received[0]).to_string();
+    prop_assert_eq!(item["args_hash"].as_str(), Some(hash.as_str()), "{}", at);
+    let decided: Vec<Value> = journal_entries(setup.path())
+        .await
+        .into_iter()
+        .filter(|e| e.kind == callgate_journal::EntryKind::Decision && e.data["tool"] == "svc.mark")
+        .map(|e| e.data["args_hash"].clone())
+        .collect();
+    prop_assert!(!decided.is_empty(), "no decision on the call:\n{}", code);
+    for decision in &decided {
+        prop_assert_eq!(decision, &json!(hash), "{}\n{:?}", code, decided);
+    }
+    Ok(())
+}
+
+proptest! {
+    // Each case runs `callgate serve` and a script, under a second each.
+    #![proptest_config(ProptestConfig {
+        cases: 32,
+        max_shrink_iters: 32,
+        ..ProptestConfig::default()
+    })]
+
+    #[test]
+    fn app_001_a_sites_shown_arguments_are_what_its_script_wrote_by_kind(
+        properties in prop::collection::btree_set(any_property(), 0..6),
+        call in call(),
+    ) {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .expect("a runtime");
+        runtime.block_on(site_shows_what_was_written(properties.into_iter().collect(), call))?;
+    }
 }
 
 // --- criterion 8: an offer is made from keyword arguments only, by kind --------------------
