@@ -126,8 +126,16 @@ impl CheckerMessage {
         else {
             return Ok(());
         };
-        if !left_out.iter().all(|module| is_identifier(module)) {
-            return bad("a module left out that is no identifier");
+        // Each module left out is bounded before it is tested (item 1 of
+        // the architect's delta read of #251 at `24a8732a`); how many there
+        // may be is its request's, which `check_answer` reads first.
+        for module in left_out {
+            if module.len() > MAX_NAME_BYTES {
+                return bad("a module left out longer than a name may be");
+            }
+            if !is_identifier(module) {
+                return bad("a module left out that is no identifier");
+            }
         }
         if findings.len() > MAX_FINDINGS {
             return bad("more findings than one answer holds");
@@ -237,6 +245,13 @@ pub fn check_answer(
             .into_iter()
             .map(|section| section.module)
             .collect();
+        // No more than its stubs have sections, before any is looked up
+        // (item 1 of the architect's delta read of #251 at `24a8732a`).
+        if left_out.len() > modules.len() {
+            return Err(refused(
+                "more modules left out than its request's stubs have sections",
+            ));
+        }
         let mut named = std::collections::BTreeSet::new();
         for module in left_out {
             if !modules.contains(module) {
@@ -350,16 +365,22 @@ fn is_name(name: &str) -> bool {
     name == LONG_NAME || is_identifier(name)
 }
 
-/// Whether `name` is an identifier by Python's rule: after NFKC, an
+/// Whether `name` is an identifier by Python's rule, tested on its raw
+/// characters as Python's tokenizer and ruff's lexer test them: an
 /// `XID_Start` character or `_`, then `XID_Continue` characters (F7 of the
-/// architect's read of `6b650915` on #251). So a name in Thai, or in
-/// Bengali with a hasanta (a combining mark), is one, as Python reads it.
-/// A format character, a bidi control, a space or punctuation is in
-/// neither class, and never passes.
+/// architect's read of `6b650915` on #251; item 1 of the delta read at
+/// `24a8732a`). Nothing is normalized: the `XID` classes are closed under
+/// NFKC, so every name ruff reads passes, and `㎠` or `™`, which Python
+/// refuses in a name, do not. A name in Thai, or in Bengali with a
+/// hasanta (a combining mark), is one. A space, punctuation, a bidi
+/// control and most format characters are in neither class. A few are
+/// `XID_Continue`, and pass after the first character: the middle dot
+/// (U+00B7), and the zero width non-joiner and joiner (U+200C and U+200D,
+/// since Unicode 15.1). So the host shows every name of a finding through
+/// `escape_untrusted`, and believes a module left out only when it is one
+/// of its request's own.
 fn is_identifier(name: &str) -> bool {
-    use unicode_normalization::UnicodeNormalization as _;
-    let normal: String = name.nfkc().collect();
-    let mut chars = normal.chars();
+    let mut chars = name.chars();
     chars
         .next()
         .is_some_and(|first| first == '_' || unicode_ident::is_xid_start(first))
