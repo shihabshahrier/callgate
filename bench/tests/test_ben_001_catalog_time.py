@@ -359,6 +359,16 @@ def test_ben_001_a_call_never_made_is_not_in_the_meta_tool_median(tmp_path: Path
     assert entry["median"] == 10, entry
     assert entry["calls"] == 3, entry
 
+    # The tester's 8054608048, point 1: a call that was sent (it has its
+    # `arguments`) and took under 1 ms still counts; a rule keyed on `ms`
+    # 0 would drop it. Of 0, 8, 10, 12 the median is 8.
+    sent = {"kind": "tool", "name": "call_tool", "arguments": {"tool": "x.y"}, "ms": 0}
+    _rewrite(new, "C2", "t2", lambda entries: [*entries, dict(sent)])
+    shown = run_bench("report", "--json", new)
+    assert shown.code == 0, shown.err
+    entry = _cell(shown.json(), "C2")["efficiency"]["meta_tool_ms"]["call_tool"]
+    assert entry == {"median": 8, "calls": 4}, entry
+
 
 def test_ben_001_a_call_never_made_is_written_without_arguments() -> None:
     # The shape fix 1's rule reads: the runner writes a call it did not make
@@ -510,3 +520,17 @@ def test_ben_001_a_transcript_linked_outside_the_directory_is_not_read(tmp_path:
     text = run_bench("report", new)
     assert text.code == 0, text.err
     _one_line(text.out, "1 transcript", "outside its results directory")
+
+    # The tester's 8054608048, point 2: a link that resolves inside the
+    # directory is still read; a rule that skipped every link would not.
+    (t2,) = [r for r in rows if r["condition"] == "C2" and r["task_id"] == "t2"]
+    linked = new / t2["transcript"]["path"]
+    moved = new / "raw" / "elsewhere.jsonl"
+    shutil.move(linked, moved)
+    linked.symlink_to(moved)
+    shown = run_bench("report", "--json", new)
+    assert shown.code == 0, shown.err
+    c2 = _cell(shown.json(), "C2")["efficiency"]
+    assert c2["transcripts_read"] == 2, c2
+    assert c2["transcripts_outside"] == 1, c2
+    assert c2["meta_tool_ms"]["call_tool"]["calls"] == 2, c2
