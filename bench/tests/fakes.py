@@ -326,6 +326,9 @@ class FakeProvider:
         self.model = model
         self.requests: list[Request] = []
         self._lock = threading.Lock()
+        # Set when the fake closes: a `Delay` still waiting drops its answer
+        # then, so no test waits for a delay its attempt gave up on (#523).
+        self._closing = threading.Event()
         fake = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -358,6 +361,7 @@ class FakeProvider:
         return self
 
     def __exit__(self, *exc: object) -> None:
+        self._closing.set()
         self._server.shutdown()
         self._server.server_close()
 
@@ -399,7 +403,8 @@ class FakeProvider:
         cut = False
         while isinstance(step, Delay | Reset):
             if isinstance(step, Delay):
-                time.sleep(step.seconds)
+                if self._closing.wait(step.seconds):
+                    return
             else:
                 cut = True
             step = step.then

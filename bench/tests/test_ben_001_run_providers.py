@@ -221,17 +221,31 @@ def test_ben_001_run_stops_at_the_turn_cap(tmp_path: Path, provider: str) -> Non
     assert record["efficiency"]["round_trips"] == 3
 
 
+# How long the stand-in model takes to answer when an attempt must give up
+# on it first: far past the 1 s request timeout.
+UNANSWERED_FOR_S = 120
+
+
 def test_ben_001_run_gives_up_on_a_request_past_its_timeout(tmp_path: Path, provider: str) -> None:
-    started = time.monotonic()
+    # #523: timed from the stand-in model receiving the request to the
+    # attempt's end, so no process start is in it. With a 1 s request
+    # timeout, an attempt that gives up ends seconds after its request; one
+    # that waited for the model would end 120 s after it. The bound, half of
+    # that, is far from both at any load (#488). The fake drops the delayed
+    # answer when it closes, so the test does not wait for it.
     run, record = one_attempt(
         tmp_path,
         provider,
-        lambda _: Delay(15, Refusal()),
+        lambda _: Delay(UNANSWERED_FOR_S, Refusal()),
         run={"request_timeout_s": 1, "max_retries": 0},
     )
-    elapsed = time.monotonic() - started
-    assert len(run.fake.model_requests()) == 1
-    assert elapsed < 12, f"the round took {elapsed:.1f} s with a 1 s request timeout"
+    ended = time.monotonic()
+    requests = run.fake.model_requests()
+    assert len(requests) == 1
+    took = ended - requests[0].at
+    assert took < UNANSWERED_FOR_S / 2, (
+        f"the attempt ended {took:.1f} s after its request, with a 1 s request timeout"
+    )
     assert record["harness_error"], "a request that timed out left no harness_error"
     assert (
         "timeout" in record["harness_error"].lower()
