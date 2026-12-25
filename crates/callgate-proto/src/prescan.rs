@@ -9,7 +9,9 @@
 //!
 //! What it counts, from the lexer's tokens only:
 //! - **Nesting:** open brackets (`(`, `[`, `{`, an f-string) plus indented
-//!   blocks.
+//!   blocks. Each open bracket keeps its opener, and a closer of another
+//!   kind closes nothing, as the parser skips it and stays inside
+//!   (`f(],f(],…` nests; rule 5 of 8045485017).
 //! - **Operators:** the tokens that deepen an expression's tree without a
 //!   bracket: arithmetic and bitwise operators, unary ones included (`- - 1`),
 //!   `not`, a conditional expression's `if`, `lambda`, `await`, `yield` and
@@ -22,9 +24,11 @@
 //!   the delta read of #251 at `23a1ae57`). Anywhere else it is an operator,
 //!   whatever comes before it.
 //! - **Postfix chains:** `.name`, a call `(…)` and a subscript `[…]` applied
-//!   one after another to one primary (`a.b.c`, `f(1)(2)`, `a[0][0]`). A
-//!   `.`, `(` or `[` continues a chain only after a token that ends a
-//!   primary, and which tokens cannot is a closed list
+//!   one after another to one primary (`a.b.c`, `f(1)(2)`, `a[0][0]`). Every
+//!   `.` is a step and ends a primary, after a `.` too, since the parser
+//!   makes an attribute with no name of it and goes on (`a.. ..`, `a.().()`;
+//!   rule 5 of 8045485017). A `(` or `[` continues a chain only after a
+//!   token that ends a primary, and which tokens cannot is a closed list
 //!   ([`cannot_end_primary`]): the operators, the opening brackets, `,` `;`
 //!   `:` `=` and the assignment operators, the line and block tokens, and
 //!   the hard keywords. Every other token ends a primary: names, literals,
@@ -374,6 +378,15 @@ impl Depth {
         Some(depth)
     }
 
+    /// Closes the bracket frame on top, and first any lambda's parameters
+    /// still open in it, which end with it; says how deep it was.
+    fn close_bracket(&mut self) -> Option<usize> {
+        while self.frames.len() > 1 && self.top().parameters {
+            self.close();
+        }
+        self.close()
+    }
+
     /// The end of a logical line: its depth, every frame closed.
     fn statement(&mut self) -> usize {
         while self.close().is_some() {}
@@ -382,6 +395,19 @@ impl Depth {
         self.open = 0;
         depth
     }
+}
+
+/// Whether `closer` closes a bracket that `opener` opened.
+fn closes(opener: TokenKind, closer: TokenKind) -> bool {
+    use TokenKind as T;
+    matches!(
+        (opener, closer),
+        (T::Lpar, T::Rpar)
+            | (T::Lsqb, T::Rsqb)
+            | (T::Lbrace, T::Rbrace)
+            | (T::FStringStart, T::FStringEnd)
+            | (T::TStringStart, T::TStringEnd)
+    )
 }
 
 /// Whether `source` stays within `bounds`. A token the lexer does not know
@@ -407,6 +433,10 @@ fn scan(source: &str, bounds: &Bounds) -> Result<usize, Exceeded> {
     let mut primary = false;
     // The last token that is no comment or line break inside brackets.
     let mut last = None;
+    // The opener of each open bracket, innermost last: a closer of another
+    // kind closes nothing, as the parser skips it and stays inside (rule 5
+    // of 8045485017).
+    let mut openers: Vec<TokenKind> = Vec::new();
     loop {
         let kind = lexer.next_token();
         let mut ends_primary = false;
@@ -436,31 +466,41 @@ fn scan(source: &str, bounds: &Bounds) -> Result<usize, Exceeded> {
                     depth.open(if call { above::GROUP } else { above::DISPLAY }, false);
                 }
                 counts.open(call && !primary);
+                openers.push(kind);
             }
             TokenKind::Lbrace => {
                 counts.end_chain();
                 counts.open(false);
                 depth.end_chain();
                 depth.open(above::BRACES, false);
+                openers.push(kind);
             }
             TokenKind::FStringStart | TokenKind::TStringStart => {
                 counts.end_chain();
                 counts.open(false);
                 depth.end_chain();
                 depth.open(above::INTERPOLATED, false);
+                openers.push(kind);
             }
             TokenKind::Rpar
             | TokenKind::Rsqb
             | TokenKind::Rbrace
             | TokenKind::FStringEnd
             | TokenKind::TStringEnd => {
-                counts.close();
-                closed = depth.close().unwrap_or(0);
-                ends_primary = true;
+                if openers.last().is_some_and(|&opener| closes(opener, kind)) {
+                    openers.pop();
+                    counts.close();
+                    closed = depth.close_bracket().unwrap_or(0);
+                    ends_primary = true;
+                }
             }
-            TokenKind::Dot if primary => {
+            // Every `.` is a postfix step and ends a primary, after a `.`
+            // too: `a.. ..`, `a.().()` and `a.[0].[0]` chain as `a.b.b` does
+            // (rule 5 of 8045485017).
+            TokenKind::Dot => {
                 counts.postfix();
                 depth.postfix();
+                ends_primary = true;
             }
             // Directly after a `.`, a keyword is the attribute's name.
             kind if last == Some(TokenKind::Dot) && kind.is_keyword() => ends_primary = true,
@@ -505,6 +545,7 @@ fn scan(source: &str, bounds: &Bounds) -> Result<usize, Exceeded> {
                 }
                 deepest = deepest.max(line);
                 counts.statement();
+                openers.clear();
             }
             TokenKind::Indent => counts.blocks += 1,
             TokenKind::Dedent => counts.blocks = counts.blocks.saturating_sub(1),
@@ -621,7 +662,6 @@ fn cannot_end_primary(kind: TokenKind) -> bool {
             | T::NotEqual
             | T::LessEqual
             | T::GreaterEqual
-            | T::Dot
             | T::Rarrow
             | T::ColonEqual
             | T::Exclamation
