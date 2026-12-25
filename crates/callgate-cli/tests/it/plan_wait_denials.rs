@@ -1694,6 +1694,112 @@ async fn app_008_a_plan_denied_between_its_read_and_its_expiry_ends_as_denied() 
     assert_eq!(setup.received("refund"), 0);
 }
 
+/// Request `approval_id`'s stored `data`, the text its row is read from.
+async fn request_data(setup: &Setup, approval_id: &str) -> String {
+    let pool = setup.store(true).await;
+    let data: String = sqlx::query_scalar("SELECT data FROM approvals WHERE approval_id = ?1")
+        .bind(approval_id)
+        .fetch_one(&pool)
+        .await
+        .expect("the request's data");
+    pool.close().await;
+    data
+}
+
+/// Request `approval_id`'s stored `data` set to `data`: text that does not
+/// parse makes every read of the request fail, as a store that cannot read
+/// it does.
+async fn set_request_data(setup: &Setup, approval_id: &str, data: &str) {
+    let changed = setup
+        .edit(
+            "UPDATE approvals SET data = ?2 WHERE approval_id = ?1",
+            &[approval_id, data],
+        )
+        .await;
+    assert_eq!(changed, 1, "no request {approval_id}");
+}
+
+#[rstest::rstest]
+#[case::first_read("first_read")]
+#[case::read_again("read_again")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_a_plans_request_that_cannot_be_read_leaves_the_run_to_a_later_claimer(
+    #[case] read: &str,
+) {
+    // Item 1 of the delta read of #444 at `e1aa31fa`: `resume_run`'s end of
+    // a denied stored plan cannot read the plan's request, as a store
+    // that fails the read: the request's text no longer parses
+    // (`first_read`: once the end holds at `end_refused`, before its first
+    // read; `read_again`: past its expiry, read pending at `expiry_read`,
+    // then denied, so the expiry does not take effect and the end reads
+    // it again). The claimer gives up, as when it cannot expire the
+    // request: `journal_error`, nothing journaled, counted or ended, the
+    // row left to its lease. Once the request reads again, the next
+    // `serve`'s `resume_run`, the lease past, ends the run as denied, with
+    // the denial's record and its count, once. Not a run ended with no
+    // record and no count, which no later claimer could count.
+    let first = read == "first_read";
+    let setup = if first {
+        Setup::new()
+    } else {
+        Setup::with("60s", "0s", true)
+    };
+    let (child, client) = setup.serve(Some("sweep_held")).await;
+    let (run, request, _) = setup.stored_plan(&client).await;
+    stop(child, client).await;
+    let stage = if first {
+        setup.answer("deny", &request);
+        "end_refused"
+    } else {
+        setup.set_clock(61);
+        "expiry_read"
+    };
+    let stages = format!("{stage},sweep_held");
+    let (child, client) = setup.serve(Some(stages.as_str())).await;
+    let peer = client.peer().clone();
+    let run_id = run.clone();
+    let resuming = tokio::spawn(async move {
+        peer.call_tool_once(params("resume_run", json!({"run_id": run_id})))
+            .await
+    });
+    setup.held(stage).await;
+    if !first {
+        setup.set_clock(30);
+        setup.answer("deny", &request);
+        setup.set_clock(61);
+    }
+    let data = request_data(&setup, &request).await;
+    set_request_data(&setup, &request, "{garbled").await;
+    setup.release(stage);
+    let failed = answered(resuming, "resume_run").await;
+    let at_failure = (setup.records(&run, &request).await, setup.denials().await);
+    stop(child, client).await;
+    assert_eq!(
+        code(&failed).as_deref(),
+        Some("journal_error"),
+        "resume_run whose end could not read the plan's request: {}",
+        texts(&failed)
+    );
+    assert_eq!(
+        at_failure,
+        ((0, 0, 0), 0),
+        "a request that could not be read, yet journaled, counted or ended"
+    );
+    set_request_data(&setup, &request, &data).await;
+    setup.lease_past(&run).await;
+    let (child, client) = setup.serve(Some("sweep_held")).await;
+    let ended = resume_run(&client, &run).await;
+    stop(child, client).await;
+    denied(&ended, "resume_run once the request reads again");
+    assert_eq!(
+        setup.records(&run, &request).await,
+        (1, 0, 1),
+        "the denial's record, and the run's end, not once"
+    );
+    assert_eq!(setup.denials().await, 1, "the denial was not counted once");
+    assert_eq!(setup.received("refund"), 0);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_008_an_approved_plan_over_a_chain_that_does_not_verify_resets_nothing() {
     // One denial in c1. A person approves the stored plan while `serve` is
