@@ -4524,6 +4524,60 @@ mod tests {
         }
     }
 
+    /// F1 of the tester's read of #509: a listed site's positions and
+    /// mappings take at most `LISTED_ARGUMENT_BYTES` of the body together,
+    /// in the order written while they fit, and the body counts the ones
+    /// left out, so the callback's body stays bounded whatever a site
+    /// passes. The stored detail keeps them all.
+    #[tokio::test]
+    async fn app_001_a_listed_sites_positions_and_mappings_are_bounded_in_the_body() {
+        let mut item = plan_item(1, json!({"order": "o-1"}), "once", false, &[]);
+        item.literal = false;
+        item.site.positional = (0..8)
+            .map(|n| Unnamed {
+                value: json!(format!("{n}{}", "p".repeat(90))),
+                dynamic: false,
+            })
+            .collect();
+        item.site.mapping = vec![Unnamed {
+            value: json!({"k": "m".repeat(90)}),
+            dynamic: false,
+        }];
+        for (name, fixture) in fixtures().await {
+            let pending = fixture
+                .engine
+                .request_plan("run_1", vec![item.clone()], SUMMARY, "svc.call()\n", NOW_MS)
+                .await
+                .expect("requested");
+            let body = body::request_body(&pending.row);
+            let shown = &body["items"][0];
+            let positional = shown["positional"].as_array().expect("positional");
+            let kept = positional.len();
+            assert!((1..8).contains(&kept), "{name}: {shown}");
+            assert_eq!(shown["more_positional"], json!(8 - kept), "{name}: {shown}");
+            assert!(
+                positional[0]["value"]
+                    .as_str()
+                    .is_some_and(|value| value.starts_with('0')),
+                "{name}: not in order: {shown}"
+            );
+            assert_eq!(shown["mapping"], json!([]), "{name}: {shown}");
+            assert_eq!(shown["more_mapping"], json!(1), "{name}: {shown}");
+            let width = shown["positional"].to_string().len() + shown["mapping"].to_string().len();
+            assert!(
+                width <= body::LISTED_ARGUMENT_BYTES,
+                "{name}: {width} bytes"
+            );
+            assert_eq!(
+                pending.row.items[0].detail["positional"]
+                    .as_array()
+                    .map(Vec::len),
+                Some(8),
+                "{name}: the detail keeps them all"
+            );
+        }
+    }
+
     /// Whether a cut in `shown` (its `…`) comes right after the start of
     /// `secret`, however short: one character of it is one too many.
     fn cut_after_part_of(shown: &str, secret: &str) -> bool {
