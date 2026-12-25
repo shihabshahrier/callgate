@@ -216,6 +216,7 @@ Phase 2's replay (APP-006):
 
 | Limit | Default | Enforced by |
 |---|---|---|
+| Script size | 1 MiB (1,048,576 bytes of `code` as UTF-8), fixed | Host, before the plan and any worker (`MAX_SCRIPT_BYTES`, #486) |
 | Wall time per run | 30 s (excluding time waiting for approval) | Host kills the worker |
 | CPU time | 30 s | `RLIMIT_CPU`, set by the host at checkout (Linux); wall time elsewhere |
 | Memory | 256 MiB | Monty allocator limit and `RLIMIT_AS` |
@@ -232,6 +233,7 @@ All limits are configurable in `[execute.limits]` (`wall_ms`, `cpu_ms`, `memory_
 
 How each limit ends a run:
 
+- **Script size.** `execute_code` refuses a script past 1 MiB before it starts anything for it: no plan is extracted, nothing is type checked, no worker is checked out. The answer is `limit_exceeded` (`script_bytes`, errors.md); the run is journaled as started and `failed`, with the script cut at 1 MiB. Not a setting: the plan's parse, depth measure and teardown (`callgate_proto::tree`), and the journal's script cap, are proven at this size, and a config key would move it out from under them.
 - **Wall time.** The host's deadline (the worker pool, above); the run fails with `wall_time`.
 - **CPU time.** At checkout the host reads the worker's used CPU time (`/proc/<pid>/stat`) and its hard `RLIMIT_CPU` (`/proc/<pid>/limits`), and sets the soft limit to the time used plus `cpu_ms`, rounded up to whole seconds and never above the hard limit (`prlimit`). Past it the kernel sends `SIGXCPU`, the worker dies, and the run fails with `cpu_time`. A worker whose CPU limit cannot be set is killed and the run does not start (fail closed). On macOS and Windows wall time bounds CPU time.
 - **Memory.** Monty's allocator raises `MemoryError` at `memory_mb` (`memory`). Past the allocator's hard ceiling the worker exits with code 65 (`OOM_EXIT_CODE`), which the host reads as `memory` too.

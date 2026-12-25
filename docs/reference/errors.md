@@ -1,6 +1,6 @@
 # Error catalog
 
-Every error that reaches a model is a tool result with `isError: true` (DX-002). Its first text block is the rendering below (only `script_error` and `limit_exceeded` add a second, with what the script printed, and a third, the partial-failure report), and its `structuredContent` is:
+Every error that reaches a model is a tool result with `isError: true` (DX-002). Its first text block is the rendering below (only `script_error` and `limit_exceeded` add a second, with what the script printed, and a third, the partial-failure report; a script refused for its size, which never ran, adds neither), and its `structuredContent` is:
 
 ```json
 {"code": "denied", "message": "What failed.", "reason": "Why.", "next": "What to try instead.", "details": {}}
@@ -413,6 +413,12 @@ limit_exceeded: The script was stopped: its tool results passed 64 MiB (`run_res
 
 ```text
 limit_exceeded: The script was stopped: its tool results passed 64 MiB (`run_results_mb`) at call 3 (`repo.get_file`), whose result did not reach the script; no call was made after it, but calls gathered with it were made already and may have run. It hit one of its run's limits, so callgate stopped it; catching the error does not save a run. Do less in one script: fewer calls, smaller values, or print only what you need.
+```
+
+A script longer than 1 MiB (1,048,576 bytes of `execute_code`'s `code` as UTF-8, after JSON decoding) gets this code before it runs (#486): before its plan preview and before any worker, so none of its tool calls is made. The limit is `script_bytes`, and it is not a setting. The message names it, its value and the script's size. `details` holds `run_id`, `limit` (`script_bytes`), `limit_bytes` and `script_bytes`, and the answer has no second or third block, since nothing ran. The run is journaled as a script whose plan is refused is: `run_started`, with the script cut at 1 MiB, then `run_finished` `failed` with this code.
+
+```text
+limit_exceeded: The script was not run: it is 1048577 bytes, more than the 1048576 bytes (1 MiB) a script may have (`script_bytes`). callgate refuses a script this long before it reads its tool calls or runs any of it; the limit is not a setting. Send a shorter script: keep large data out of its text, or split the work into several scripts.
 ```
 
 ### unknown_handle

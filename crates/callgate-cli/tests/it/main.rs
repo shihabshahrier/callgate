@@ -81,6 +81,8 @@ mod scoped_grants;
 // Workers' scratch directories (EXE-003, #422).
 #[cfg(unix)]
 mod scratch_dirs;
+// The largest script `execute_code` takes (EXE-003, #486).
+mod script_size;
 mod secrets;
 mod serve;
 mod serve_logs;

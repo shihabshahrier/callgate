@@ -311,8 +311,17 @@ def _ledger(args: argparse.Namespace) -> int:
             print(f"bench: an empty ledger: {ledger.path}", file=sys.stderr)
             return OK
         if args.ledger_command == "add":
-            added = add_from(ledger, Path(args.source))
-            print(f"bench: added {added} lines to {ledger.path}", file=sys.stderr)
+            added, notes = add_from(ledger, Path(args.source), check=args.check)
+            for note in notes:
+                print(f"bench: {note}", file=sys.stderr)
+            if args.check:
+                # Writes nothing (#481, condition 5 of 8042999380).
+                for line in added:
+                    print(json.dumps(line, separators=(",", ":")))
+                lines = f"{len(added)} line{'' if len(added) == 1 else 's'}"
+                print(f"bench: --check: would add {lines} to {ledger.path}", file=sys.stderr)
+                return OK
+            print(f"bench: added {len(added)} lines to {ledger.path}", file=sys.stderr)
             return OK
         caps = read_caps(Path(args.caps) if args.caps else REPOSITORY_CAPS)
         if not ledger.exists():
@@ -560,10 +569,8 @@ def _run(config, results: Path, spending: Spending, profile: str | None = None) 
     # stand, so the exit code does not change.
     untimed, written = _timing_errors(results / "results.jsonl")
     print(
-        f"bench: {untimed} of {written} attempts have no callgate time: the journal and the"
-        " runner disagree"
-        if untimed
-        else f"bench: every attempt's callgate time was measured ({written} records)",
+        f"bench: {untimed} of {written} attempts have no callgate time because the journal and"
+        " the runner disagree",
         file=sys.stderr,
     )
     if outcome.stopped is not None:
@@ -797,6 +804,11 @@ def _parser() -> argparse.ArgumentParser:
         "add", help="add a results directory's records (a round run before or elsewhere), once"
     )
     ledger_add.add_argument("--from", dest="source", required=True, metavar="DIR")
+    ledger_add.add_argument(
+        "--check",
+        action="store_true",
+        help="print what it would add and write nothing (exit 1 when it would add nothing)",
+    )
     ledger_show = ledgers.add_parser("show", help="spent and left per key")
     ledger_show.add_argument(
         "--caps", metavar="FILE", help="the totals (default: bench/rounds/caps.toml)"

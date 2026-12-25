@@ -106,9 +106,12 @@ const WRITE_TIMEOUT_RANGE: (Duration, Duration) =
     (Duration::from_secs(1), Duration::from_secs(10 * 60));
 
 /// Most bytes of a script `run_started` stores (#131): the same cap as a
-/// script's shown output (`output_kb` at most). A longer one is cut on a
-/// character boundary and marked; its `script_hash` is of the whole.
-pub const MAX_SCRIPT_BYTES: usize = 1024 * 1024;
+/// script's shown output (`output_kb` at most), and the largest script
+/// `execute_code` takes (#486), one constant so the two cannot drift. A
+/// longer one, which only a refused script or a store from before the cap
+/// holds, is cut on a character boundary and marked; its `script_hash` is
+/// of the whole.
+pub use callgate_proto::MAX_SCRIPT_BYTES;
 
 /// Recorded results up to this size are sealed on the caller's task; a
 /// larger one is sealed on a blocking thread, so no async thread spends long

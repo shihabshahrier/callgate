@@ -828,6 +828,8 @@ dependencies = [
  "icu_properties",
  "insta",
  "proptest",
+ "ruff_python_ast",
+ "ruff_python_parser",
  "schemars",
  "serde",
  "serde_json",
