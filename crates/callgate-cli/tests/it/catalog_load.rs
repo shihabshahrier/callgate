@@ -1,0 +1,747 @@
+//! CON-001 (#485): `serve` begins loading its catalog as it starts. It
+//! connects to and lists every server the config allows, all at once, in
+//! the background, and answers `initialize` and `tools/list` without
+//! waiting for that. The first call that needs the catalog waits only for
+//! what is still loading; no call is decided on a partial catalog. A
+//! server that fails at the load is reported at its first call, and logged
+//! at `debug` only until then. `[servers] load = "first_use"` keeps today's
+//! behaviour. Stopping `serve` during the load leaves no server behind.
+//!
+//! Servers are test-kit stdio mocks; `list_delay_ms` (test kit) holds each
+//! of a mock's `tools/list` results that long, a server slow to list. A
+//! server run behind a shell wrapper leaves a `sleep <marker>` behind, as in
+//! `server_processes.rs`: a mock exits by itself within 200 ms once its
+//! parent is gone, so only the wrapper's child shows a server `serve` did
+//! not stop.
+
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::process::Stdio;
+use std::time::{Duration, Instant};
+
+use callgate_testkit::home::Listing;
+use callgate_testkit::stdio::{Scenario, StdioMock};
+use callgate_testkit::{Client, Revision};
+use rmcp::RoleClient;
+use rmcp::model::CallToolRequestParams;
+use rmcp::transport::IntoTransport;
+use rmcp::transport::async_rw::TransportAdapterAsyncRW;
+use serde_json::{Value, json};
+use tokio::process::{Child, Command};
+
+use crate::support::{assert_invalid, assert_mentions, assert_valid, callgate};
+
+const LIMIT: Duration = Duration::from_secs(60);
+
+/// How a server of a [`Setup`] is started.
+enum Start {
+    /// The mock itself, by its `command` and `args`.
+    Direct,
+    /// A shell wrapper that leaves `sleep <marker>` behind, then becomes
+    /// the mock.
+    LeavesSleep(String),
+    /// A shell wrapper that fails (exit 3) until the file of that name
+    /// exists in the setup's directory, then becomes the mock: a server
+    /// that cannot start until it is fixed.
+    NeedsFile(&'static str),
+}
+
+/// A server for a [`Setup`]: its name, how long it holds each listing, and
+/// how it starts.
+struct Spec {
+    name: &'static str,
+    list_delay_ms: Option<u64>,
+    start: Start,
+}
+
+fn server(name: &'static str, list_delay_ms: Option<u64>) -> Spec {
+    Spec {
+        name,
+        list_delay_ms,
+        start: Start::Direct,
+    }
+}
+
+/// A marker for `sleep` that no other process uses (`server_processes.rs`
+/// uses 3,100,000 and up).
+fn marker(n: u32) -> String {
+    format!("{}{n:02}", 4_100_000 + std::process::id())
+}
+
+/// The scenario of server `name`: one tool, `lookup`, that answers
+/// "`<name>` found".
+fn scenario(name: &str, list_delay_ms: Option<u64>) -> Scenario {
+    let mut definition = json!({
+        "name": name,
+        "tools": [{"name": "lookup", "description": format!("Looks up {name} records."),
+                   "inputSchema": {"type": "object"}}],
+        "responses": {"lookup": {"text": format!("{name} found")}}
+    });
+    if let Some(ms) = list_delay_ms {
+        definition["list_delay_ms"] = json!(ms);
+    }
+    Scenario::from_json(&definition.to_string()).expect("a valid scenario")
+}
+
+struct Setup {
+    dir: tempfile::TempDir,
+    mocks: Vec<(&'static str, StdioMock)>,
+}
+
+impl Setup {
+    /// `specs` in `mode`, every call allowed, with `servers_table` as the
+    /// body of `[servers]` (none when empty) and `extra` (TOML) after the
+    /// servers.
+    fn new(mode: &str, specs: Vec<Spec>, servers_table: &str, extra: &str) -> Setup {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut entries = String::new();
+        let mut mocks = Vec::new();
+        let mut wrapped: Vec<(&'static str, Scenario)> = Vec::new();
+        for spec in specs {
+            let scenario = scenario(spec.name, spec.list_delay_ms);
+            let mock = StdioMock::new(&scenario);
+            let quoted: Vec<String> = std::iter::once(mock.program().display().to_string())
+                .chain(mock.args().iter().cloned())
+                .map(|a| format!("'{}'", a.replace('\'', "'\\''")))
+                .collect();
+            let prefix = match &spec.start {
+                Start::Direct => None,
+                Start::LeavesSleep(marker) => {
+                    Some(format!("sleep {marker} < /dev/null > /dev/null 2>&1 &"))
+                }
+                Start::NeedsFile(file) => Some(format!(
+                    "[ -f '{}' ] || exit 3",
+                    dir.path().join(file).display()
+                )),
+            };
+            match prefix {
+                None => entries.push_str(&format!(
+                    "[server.{}]\ncommand = {:?}\nargs = {:?}\n\n",
+                    spec.name,
+                    mock.program().display().to_string(),
+                    mock.args(),
+                )),
+                Some(prefix) => {
+                    let script = dir.path().join(format!("{}.sh", spec.name));
+                    std::fs::write(
+                        &script,
+                        format!("#!/bin/sh\n{prefix}\nexec {}\n", quoted.join(" ")),
+                    )
+                    .expect("write the wrapper");
+                    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+                        .expect("chmod");
+                    entries.push_str(&format!(
+                        "[server.{}]\ncommand = {:?}\n\n",
+                        spec.name,
+                        script.display().to_string()
+                    ));
+                    wrapped.push((spec.name, scenario));
+                }
+            }
+            mocks.push((spec.name, mock));
+        }
+        let servers = if servers_table.is_empty() {
+            String::new()
+        } else {
+            format!("[servers]\n{servers_table}\n\n")
+        };
+        let config = format!(
+            "version = 1\n\n[expose]\nmode = {mode:?}\n\n[journal]\nstore = {journal:?}\n\n\
+             {servers}{entries}{extra}\n[[rule]]\nid = \"all\"\nverdict = \"allow\"\n",
+            journal = format!("sqlite:{}", dir.path().join("journal.db").display()),
+        );
+        // A wrapped mock's scenario is not in its entry's `args`, so the
+        // test kit is given it for the lock (CON-004).
+        let listings: Vec<(&str, &dyn Listing)> = wrapped
+            .iter()
+            .map(|(name, scenario)| (*name, scenario as &dyn Listing))
+            .collect();
+        callgate_testkit::home::write_config_with(
+            &dir.path().join("callgate.toml"),
+            &config,
+            &listings,
+        );
+        Setup { dir, mocks }
+    }
+
+    fn path(&self) -> &Path {
+        self.dir.path()
+    }
+
+    fn mock(&self, name: &str) -> &StdioMock {
+        self.mocks
+            .iter()
+            .find(|(n, _)| *n == name)
+            .map(|(_, mock)| mock)
+            .unwrap_or_else(|| panic!("no server {name}"))
+    }
+
+    /// `serve --stdio` with `env`, its stderr in `serve.stderr`: the child,
+    /// the client, and the moment it was spawned.
+    async fn serve(&self, env: &[(&str, &str)]) -> (Child, Client, Instant) {
+        let dir = self.path();
+        let spawned = Instant::now();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_callgate"))
+            .args(["serve", "--stdio"])
+            .current_dir(dir)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", dir)
+            .env("TMPDIR", dir)
+            .env("XDG_CONFIG_HOME", dir.join(".config"))
+            .env("XDG_DATA_HOME", dir.join(".local/share"))
+            .envs(env.iter().copied())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(std::fs::File::create(dir.join("serve.stderr")).expect("stderr file"))
+            .kill_on_drop(true)
+            .spawn()
+            .expect("start callgate serve");
+        let transport =
+            IntoTransport::<RoleClient, std::io::Error, TransportAdapterAsyncRW>::into_transport((
+                child.stdout.take().expect("stdout"),
+                child.stdin.take().expect("stdin"),
+            ));
+        let started = tokio::time::timeout(
+            LIMIT,
+            rmcp::serve_client_with_lifecycle((), transport, Revision::V2026_07_28.lifecycle()),
+        )
+        .await;
+        match started {
+            Ok(Ok(client)) => (child, client, spawned),
+            Ok(Err(error)) => panic!("serve did not start ({error}): {}", self.stderr()),
+            Err(_) => panic!("no handshake in time: {}", self.stderr()),
+        }
+    }
+
+    fn stderr(&self) -> String {
+        std::fs::read_to_string(self.path().join("serve.stderr")).unwrap_or_default()
+    }
+
+    /// The `tools/list` requests server `name` has received.
+    fn listings(&self, name: &str) -> usize {
+        self.requests(name, "tools/list")
+    }
+
+    /// The `tools/call` requests server `name` has received.
+    fn calls(&self, name: &str) -> usize {
+        self.requests(name, "tools/call")
+    }
+
+    fn requests(&self, name: &str, method: &str) -> usize {
+        self.mock(name)
+            .requests()
+            .iter()
+            .filter(|r| r.method == method)
+            .count()
+    }
+
+    /// The processes server `name` has had.
+    fn processes(&self, name: &str) -> usize {
+        self.mock(name).pids().len()
+    }
+
+    /// Waits at most `within` until every server in `names` has received a
+    /// `tools/list`; whether they all did.
+    async fn wait_listing(&self, names: &[&str], within: Duration) -> bool {
+        let deadline = Instant::now() + within;
+        loop {
+            if names.iter().all(|name| self.listings(name) > 0) {
+                return true;
+            }
+            if Instant::now() > deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+}
+
+async fn stop(mut child: Child, client: Client) {
+    drop(client);
+    if tokio::time::timeout(LIMIT, child.wait()).await.is_err() {
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+    }
+}
+
+/// `tool` with `arguments`: the answer as JSON.
+async fn call(client: &Client, tool: &str, arguments: Value) -> Value {
+    let Value::Object(arguments) = arguments else {
+        panic!("arguments must be an object")
+    };
+    let answer = tokio::time::timeout(
+        LIMIT,
+        client.call_tool(CallToolRequestParams::new(tool.to_owned()).with_arguments(arguments)),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("{tool}: no answer in time"))
+    .unwrap_or_else(|e| panic!("{tool}: {e}"));
+    serde_json::to_value(answer).expect("json")
+}
+
+/// `search_tools` for "lookup": the answer, checked to find each server's
+/// `lookup` in `names`.
+#[track_caller]
+fn assert_found(found: &Value, names: &[&str]) {
+    assert_ne!(found["isError"], json!(true), "{found}");
+    let text = found.to_string();
+    for name in names {
+        assert!(
+            text.contains(&format!("{name}.lookup")),
+            "{name}.lookup was not found: {found}"
+        );
+    }
+}
+
+/// The pids of processes whose command line holds `pattern`, after they
+/// had `within` to go; then any left are killed, so a failure leaves none.
+fn left_after(pattern: &str, within: Duration) -> Vec<String> {
+    let deadline = Instant::now() + within;
+    loop {
+        let out = std::process::Command::new("pgrep")
+            .args(["-f", pattern])
+            .output()
+            .expect("pgrep");
+        let pids: Vec<String> = String::from_utf8_lossy(&out.stdout)
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect();
+        if pids.is_empty() || Instant::now() > deadline {
+            for pid in &pids {
+                let _ = std::process::Command::new("kill")
+                    .args(["-9", pid])
+                    .status();
+            }
+            return pids;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Whether a process whose command line holds `pattern` runs.
+fn running(pattern: &str) -> bool {
+    std::process::Command::new("pgrep")
+        .args(["-f", pattern])
+        .status()
+        .expect("pgrep")
+        .success()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn con_001_serve_loads_the_catalog_at_start() {
+    // Three servers that each list after 500 ms. Two seconds after
+    // `initialize` was answered, before any call, each has been listed, so
+    // the first `search_tools` answers in under 100 ms and lists nothing.
+    // A server `[servers]` excludes is not started (as today).
+    let setup = Setup::new(
+        "code",
+        vec![
+            server("s1", Some(500)),
+            server("s2", Some(500)),
+            server("s3", Some(500)),
+            server("shut", None),
+        ],
+        "deny = [{ name = \"shut\" }]",
+        "",
+    );
+    let (child, client, _) = setup.serve(&[]).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let before: Vec<usize> = ["s1", "s2", "s3"]
+        .iter()
+        .map(|n| setup.listings(n))
+        .collect();
+    let asked = Instant::now();
+    let found = call(&client, "search_tools", json!({"query": "lookup"})).await;
+    let took = asked.elapsed();
+    let after: Vec<usize> = ["s1", "s2", "s3"]
+        .iter()
+        .map(|n| setup.listings(n))
+        .collect();
+    let shut = setup.processes("shut");
+    stop(child, client).await;
+    assert_eq!(
+        before,
+        vec![1, 1, 1],
+        "serve had not listed its servers 2 s after initialize: {}",
+        setup.stderr()
+    );
+    assert_found(&found, &["s1", "s2", "s3"]);
+    assert!(
+        took < Duration::from_millis(100),
+        "the first search_tools took {took:?}"
+    );
+    assert_eq!(after, vec![1, 1, 1], "the first call listed again");
+    assert_eq!(shut, 0, "a server [servers] excludes was started");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn con_001_a_first_call_during_the_load_waits_for_the_slowest_not_the_sum() {
+    // The same three, `search_tools` sent as soon as `initialize` is
+    // answered: it waits for the load, about 500 ms, not 3 x 500 ms, and
+    // finds all three servers' tools.
+    let setup = Setup::new(
+        "code",
+        vec![
+            server("s1", Some(500)),
+            server("s2", Some(500)),
+            server("s3", Some(500)),
+        ],
+        "",
+        "",
+    );
+    let (child, client, _) = setup.serve(&[]).await;
+    let asked = Instant::now();
+    let found = call(&client, "search_tools", json!({"query": "lookup"})).await;
+    let took = asked.elapsed();
+    let listed: Vec<usize> = ["s1", "s2", "s3"]
+        .iter()
+        .map(|n| setup.listings(n))
+        .collect();
+    stop(child, client).await;
+    assert_found(&found, &["s1", "s2", "s3"]);
+    assert!(
+        took < Duration::from_secs(1),
+        "the first search_tools took {took:?}: the servers were listed one by one"
+    );
+    assert_eq!(listed, vec![1, 1, 1], "each server listed once");
+}
+
+#[rstest::rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn con_001_no_call_is_decided_on_a_partial_catalog(
+    #[values("code", "passthrough")] mode: &str,
+) {
+    // `fast1` and `fast2` list at once, `slow` after 2 s. Once the load has
+    // asked all three, a call to `slow.lookup` is sent while `slow` is still
+    // listing: it waits for that listing, is allowed and sent, and is not
+    // refused as an unknown tool.
+    let setup = Setup::new(
+        mode,
+        vec![
+            server("fast1", None),
+            server("fast2", None),
+            server("slow", Some(2000)),
+        ],
+        "",
+        "",
+    );
+    let (child, client, _) = setup.serve(&[]).await;
+    let loading = setup
+        .wait_listing(&["fast1", "fast2", "slow"], Duration::from_secs(20))
+        .await;
+    if !loading {
+        stop(child, client).await;
+        panic!(
+            "serve did not begin listing its servers at start: {}",
+            setup.stderr()
+        );
+    }
+    let load_seen = Instant::now();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let sent_after = load_seen.elapsed();
+    let answer = if mode == "passthrough" {
+        call(&client, "slow__lookup", json!({})).await
+    } else {
+        call(
+            &client,
+            "call_tool",
+            json!({"tool": "slow.lookup", "arguments": {}}),
+        )
+        .await
+    };
+    let calls = setup.calls("slow");
+    let listings = setup.listings("slow");
+    stop(child, client).await;
+    assert!(
+        sent_after < Duration::from_millis(1500),
+        "the call was sent {sent_after:?} after slow's listing began, not during it"
+    );
+    assert_ne!(answer["isError"], json!(true), "{answer}");
+    assert!(answer.to_string().contains("slow found"), "{answer}");
+    assert_eq!(calls, 1, "slow.lookup was not sent once");
+    assert_eq!(listings, 1, "slow was listed again for the call");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn con_001_load_first_use_starts_nothing_before_a_call() {
+    // `[servers] load = "first_use"`, today's behaviour: no server process
+    // exists until a call needs one, and a call to `s1` starts `s1` only.
+    let setup = Setup::new(
+        "code",
+        vec![server("s1", None), server("s2", None), server("s3", None)],
+        "load = \"first_use\"",
+        "",
+    );
+    let (child, client, _) = setup.serve(&[]).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let before: Vec<usize> = ["s1", "s2", "s3"]
+        .iter()
+        .map(|n| setup.processes(n))
+        .collect();
+    let answer = call(
+        &client,
+        "call_tool",
+        json!({"tool": "s1.lookup", "arguments": {}}),
+    )
+    .await;
+    let after: Vec<usize> = ["s1", "s2", "s3"]
+        .iter()
+        .map(|n| setup.processes(n))
+        .collect();
+    stop(child, client).await;
+    assert_eq!(before, vec![0, 0, 0], "a server started before any call");
+    assert_ne!(answer["isError"], json!(true), "{answer}");
+    assert_eq!(after, vec![1, 0, 0], "a call to s1 started another server");
+}
+
+/// The lines of `stderr` about server `name` failing: they name it and say
+/// it failed. (`serve`'s start line names every server, and says nothing
+/// of failing.)
+fn failure_lines<'a>(stderr: &'a str, name: &str) -> Vec<&'a str> {
+    stderr
+        .lines()
+        .filter(|line| {
+            let lower = line.to_lowercase();
+            line.contains(name)
+                && ["fail", "error", "cannot", "unavailable", "exit", "closed"]
+                    .iter()
+                    .any(|word| lower.contains(word))
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn con_001_a_server_that_fails_at_the_load_is_reported_at_its_first_call() {
+    // `gone` cannot start until the file `fixed` exists; `s1` works.
+    // - At `debug`, the load's failure of `gone` is logged before any call,
+    //   at `debug` and no higher.
+    // - The first call to `gone` is refused with `server_unavailable`,
+    //   naming it, as today; once `gone` can start, a later call reaches it
+    //   (it is tried again).
+    // - At the default level, a `serve` whose client calls nothing logs
+    //   nothing about it.
+    let specs = || {
+        vec![
+            server("s1", None),
+            Spec {
+                name: "gone",
+                list_delay_ms: None,
+                start: Start::NeedsFile("fixed"),
+            },
+        ]
+    };
+
+    let setup = Setup::new("code", specs(), "", "");
+    let (child, client, _) = setup.serve(&[("CALLGATE_LOG", "debug")]).await;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut logged = Vec::new();
+    while Instant::now() < deadline {
+        let stderr = setup.stderr();
+        logged = failure_lines(&stderr, "gone")
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        if !logged.is_empty() && setup.listings("s1") > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let before_call = logged;
+    let refused = call(
+        &client,
+        "call_tool",
+        json!({"tool": "gone.lookup", "arguments": {}}),
+    )
+    .await;
+    std::fs::write(setup.path().join("fixed"), "").expect("fix gone");
+    let mut reached = Value::Null;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        reached = call(
+            &client,
+            "call_tool",
+            json!({"tool": "gone.lookup", "arguments": {}}),
+        )
+        .await;
+        if reached["isError"] != json!(true) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    let calls = setup.calls("gone");
+    stop(child, client).await;
+    assert!(
+        !before_call.is_empty(),
+        "the load's failure of gone was not logged at debug before any call: {}",
+        setup.stderr()
+    );
+    for line in &before_call {
+        assert!(
+            line.contains("DEBUG"),
+            "the load's failure was logged above debug: {line}"
+        );
+    }
+    assert_eq!(refused["isError"], json!(true), "{refused}");
+    assert_eq!(
+        refused["structuredContent"]["code"],
+        json!("server_unavailable"),
+        "{refused}"
+    );
+    assert!(refused.to_string().contains("gone"), "{refused}");
+    assert_ne!(
+        reached["isError"],
+        json!(true),
+        "gone was not tried again once it could start: {reached}"
+    );
+    assert!(reached.to_string().contains("gone found"), "{reached}");
+    assert_eq!(calls, 1);
+
+    // The default level: nothing about gone, with no call.
+    let setup = Setup::new("code", specs(), "", "");
+    let (child, client, _) = setup.serve(&[]).await;
+    let _ = setup.wait_listing(&["s1"], Duration::from_secs(20)).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    stop(child, client).await;
+    let stderr = setup.stderr();
+    assert_eq!(
+        failure_lines(&stderr, "gone"),
+        Vec::<&str>::new(),
+        "a serve whose client called nothing logged gone's failure: {stderr}"
+    );
+}
+
+#[rstest::rstest]
+#[case::the_client_leaves("the_client_leaves")]
+#[case::sigterm("sigterm")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn con_001_stopping_during_the_load_leaves_no_server(#[case] how: &str) {
+    // Three servers that hold each listing a minute, each behind a wrapper
+    // that leaves `sleep <marker>` behind. Once the load has started all
+    // three and asked them to list, `serve` is stopped (its client leaves,
+    // or SIGTERM): it exits 0, and nothing of any server is left.
+    let n = if how == "sigterm" { 10 } else { 20 };
+    let marks: Vec<String> = (0..3).map(|i| marker(n + i)).collect();
+    let specs = ["s1", "s2", "s3"]
+        .into_iter()
+        .zip(&marks)
+        .map(|(name, mark)| Spec {
+            name,
+            list_delay_ms: Some(60_000),
+            start: Start::LeavesSleep(mark.clone()),
+        })
+        .collect();
+    let setup = Setup::new("code", specs, "", "");
+    let (mut child, client, _) = setup.serve(&[]).await;
+    let loading = setup
+        .wait_listing(&["s1", "s2", "s3"], Duration::from_secs(20))
+        .await;
+    let all_running = marks.iter().all(|mark| running(&format!("sleep {mark}")));
+    if !loading || !all_running {
+        stop(child, client).await;
+        for mark in &marks {
+            let _ = left_after(&format!("sleep {mark}"), Duration::ZERO);
+        }
+        panic!(
+            "serve did not start and list its servers at start (listing: {loading}, \
+             running: {all_running}): {}",
+            setup.stderr()
+        );
+    }
+    let status = if how == "sigterm" {
+        let _ = std::process::Command::new("kill")
+            .args(["-TERM", &child.id().expect("pid").to_string()])
+            .status();
+        let status = tokio::time::timeout(Duration::from_secs(30), child.wait())
+            .await
+            .map(|waited| waited.expect("wait"));
+        drop(client);
+        status
+    } else {
+        drop(client);
+        tokio::time::timeout(Duration::from_secs(30), child.wait())
+            .await
+            .map(|waited| waited.expect("wait"))
+    };
+    let mut left = Vec::new();
+    for mark in &marks {
+        left.extend(left_after(&format!("sleep {mark}"), Duration::from_secs(3)));
+    }
+    for (name, mock) in &setup.mocks {
+        let pattern = mock.scenario_path().display().to_string();
+        let pids = left_after(&pattern, Duration::from_secs(3));
+        left.extend(pids.into_iter().map(|pid| format!("{name}: {pid}")));
+    }
+    assert!(
+        status.as_ref().is_ok_and(std::process::ExitStatus::success),
+        "serve did not stop cleanly during the load ({how}): {status:?}"
+    );
+    assert!(
+        left.is_empty(),
+        "left after serve stopped during the load: {left:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn con_001_initialize_and_tools_list_do_not_wait_for_the_load() {
+    // Item 1: `initialize` and `tools/list` are answered without waiting
+    // for the load. Three servers that hold each listing 5 s: `initialize`
+    // and code mode's `tools/list` are both answered well before any
+    // listing could have ended. (Passes on main, where nothing is loaded at
+    // start: it guards the change.)
+    let setup = Setup::new(
+        "code",
+        vec![
+            server("s1", Some(5000)),
+            server("s2", Some(5000)),
+            server("s3", Some(5000)),
+        ],
+        "",
+        "",
+    );
+    let (child, client, spawned) = setup.serve(&[]).await;
+    let tools = tokio::time::timeout(LIMIT, client.list_all_tools())
+        .await
+        .expect("tools/list in time")
+        .expect("tools/list");
+    let took = spawned.elapsed();
+    stop(child, client).await;
+    let names: Vec<String> = tools.iter().map(|t| t.name.to_string()).collect();
+    assert!(names.contains(&"search_tools".to_owned()), "{names:?}");
+    assert!(
+        took < Duration::from_secs(4),
+        "initialize and tools/list took {took:?}: they waited for the load"
+    );
+}
+
+#[test]
+fn con_001_check_takes_servers_load_start_or_first_use() {
+    // Item 5: `[servers] load` is `"start"` (the default) or `"first_use"`;
+    // anything else is refused at its line, naming the key.
+    let check = |value: &str| {
+        let dir = tempfile::tempdir().expect("dir");
+        std::fs::write(
+            dir.path().join("callgate.toml"),
+            format!("version = 1\n\n[servers]\nload = {value}\n"),
+        )
+        .expect("write");
+        let result = callgate(dir.path(), &["check"]);
+        (dir, result)
+    };
+    for value in ["\"start\"", "\"first_use\""] {
+        let (_dir, result) = check(value);
+        assert_valid(&result, "callgate.toml");
+    }
+    for value in [
+        "\"lazy\"",
+        "\"first-use\"",
+        "\"Start\"",
+        "\"\"",
+        "1",
+        "true",
+    ] {
+        let (_dir, result) = check(value);
+        assert_invalid(&result, "callgate.toml", Some(4));
+        assert_mentions(&result.stderr, &["load"]);
+    }
+}

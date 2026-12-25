@@ -16,6 +16,7 @@ mod approval_wall_time;
 mod budgets;
 mod calling_modes;
 mod catalog_cache;
+mod catalog_load;
 mod check;
 #[cfg(unix)]
 mod checkpoints;
