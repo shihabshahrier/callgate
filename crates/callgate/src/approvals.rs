@@ -5535,4 +5535,240 @@ mod tests {
             );
         }
     }
+
+    // --- the architect's source read of `e6a98d48` on #509 (8072297213) ----------------------
+
+    /// A plan item for `shop.refund` with `keywords`, and the positions and
+    /// mappings given: never literal, so listed.
+    fn unnamed_item(keywords: Value, positional: Vec<Value>, mapping: Vec<Value>) -> PlanItem {
+        let mut item = plan_item(1, keywords, "once", false, &[]);
+        item.literal = false;
+        let unnamed = |values: Vec<Value>| {
+            values
+                .into_iter()
+                .map(|value| Unnamed {
+                    value,
+                    dynamic: false,
+                })
+                .collect::<Vec<_>>()
+        };
+        item.site.positional = unnamed(positional);
+        item.site.mapping = unnamed(mapping);
+        item
+    }
+
+    /// Item 1 of the architect's source read of `e6a98d48` on #509: every
+    /// value of an `approval` record goes through the journal's write-time
+    /// redaction, positions and mappings as keywords and text do, and the
+    /// item says `"redacted": true` when one was. The sequence: a plan
+    /// request for a site whose position and mapping hold a value that is
+    /// not a loaded secret yet; the secret is loaded; the request is
+    /// decided (or expires). The record holds none of it, and its item says
+    /// `"redacted": true`. The secret in a keyword alone is the control: it
+    /// is redacted at head, and sets the flag.
+    #[tokio::test]
+    async fn app_001_a_secret_loaded_after_a_plan_request_is_redacted_in_its_records_positions() {
+        const SECRET: &str = "tok_abc0123456789abcdefghijklmnop";
+        struct Later(Arc<AtomicBool>);
+        impl callgate_journal::SecretValues for Later {
+            fn redact(&self, value: &Value) -> Value {
+                if !self.0.load(Ordering::SeqCst) {
+                    return value.clone();
+                }
+                match value {
+                    Value::String(text) => Value::String(text.replace(SECRET, "[REDACTED]")),
+                    Value::Array(items) => {
+                        Value::Array(items.iter().map(|item| self.redact(item)).collect())
+                    }
+                    Value::Object(map) => Value::Object(
+                        map.iter()
+                            .map(|(key, item)| {
+                                (key.replace(SECRET, "[REDACTED]"), self.redact(item))
+                            })
+                            .collect(),
+                    ),
+                    other => other.clone(),
+                }
+            }
+
+            fn partial_suffix(&self, _text: &str) -> usize {
+                0
+            }
+        }
+        let loaded = Arc::new(AtomicBool::new(false));
+        let config = JournalConfig::default()
+            .secret_values(Arc::new(Later(loaded.clone())))
+            .mac_key([5; 32]);
+        let mut wrong = Vec::new();
+        for (case, keywords, positional, mapping) in [
+            (
+                "keyword",
+                json!({"note": SECRET}),
+                vec![json!("p")],
+                Vec::new(),
+            ),
+            (
+                "position",
+                json!({"note": "n"}),
+                vec![json!(SECRET)],
+                Vec::new(),
+            ),
+            (
+                "mapping",
+                json!({"note": "n"}),
+                Vec::new(),
+                vec![json!({"to": SECRET})],
+            ),
+        ] {
+            let item = unnamed_item(keywords, positional, mapping);
+            for ends in ["decided", "expired"] {
+                for (name, fixture) in fixtures_with(config.clone()).await {
+                    loaded.store(false, Ordering::SeqCst);
+                    let pending = fixture
+                        .engine
+                        .request_plan("run_1", vec![item.clone()], SUMMARY, "code", NOW_MS)
+                        .await
+                        .expect("requested");
+                    assert!(
+                        pending.row.items[0].detail.to_string().contains(SECRET),
+                        "{case}, {ends} ({name}): the value was redacted before it was a secret"
+                    );
+                    loaded.store(true, Ordering::SeqCst);
+                    let id = &pending.approval_id;
+                    if ends == "decided" {
+                        assert_eq!(
+                            fixture
+                                .engine
+                                .answer(id, Answer::Deny, "local", "terminal", NOW_MS + 1_000)
+                                .await,
+                            Ok(()),
+                            "{case}, {ends} ({name})"
+                        );
+                        journal_decided(&fixture, id, NOW_MS + 1_000).await;
+                    } else {
+                        assert!(
+                            fixture
+                                .engine
+                                .expire(id, NOW_MS + TIMEOUT_MS + 1_000)
+                                .await
+                                .expect("expired"),
+                            "{case}, {ends} ({name}): not expired"
+                        );
+                    }
+                    let records = fixture.records("run_1").await;
+                    let approval = records
+                        .iter()
+                        .find(|(kind, _)| *kind == EntryKind::Approval)
+                        .map(|(_, data)| data)
+                        .unwrap_or_else(|| {
+                            panic!("{case}, {ends} ({name}): no record: {records:?}")
+                        });
+                    let item = &approval["items"][0];
+                    let at = format!("{case}, {ends} ({name})");
+                    if approval.to_string().contains(SECRET) {
+                        wrong.push(format!("{at}: the record keeps the secret: {item}"));
+                    }
+                    if item["redacted"] != json!(true) {
+                        wrong.push(format!("{at}: not `redacted`: {item}"));
+                    }
+                    if !item["positional"].is_array() && !item["mapping"].is_array() {
+                        wrong.push(format!("{at}: the record dropped them: {item}"));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// Item 2 of the architect's source read of `e6a98d48` on #509: an offer
+    /// is made only from keywords the item's line shows, one budget, as
+    /// gate.md's "Equalities" says. The line shows the first
+    /// `MAX_SHOWN_ARGUMENTS` of the positions, then the keywords: with that
+    /// many positions and `amount=5`, the line shows no keyword, and no
+    /// grant is offered for `amount`. One position fewer is the control:
+    /// the line shows `amount`, and the offer is `amount == 5`.
+    #[tokio::test]
+    async fn app_004_no_offer_is_made_for_a_keyword_the_line_does_not_show() {
+        use callgate_gate::approvals::MAX_SHOWN_ARGUMENTS;
+        for (positions, offered) in [
+            (MAX_SHOWN_ARGUMENTS - 1, true),
+            (MAX_SHOWN_ARGUMENTS, false),
+        ] {
+            let item = unnamed_item(
+                json!({"amount": 5}),
+                (0..positions).map(|n| json!(n)).collect(),
+                Vec::new(),
+            );
+            for (name, fixture) in fixtures().await {
+                let pending = fixture
+                    .engine
+                    .request_plan("run_1", vec![item.clone()], SUMMARY, "code", NOW_MS)
+                    .await
+                    .expect("requested");
+                let body = body::request_body(&pending.row);
+                let offer = body["items"][0].get("offer");
+                let case = format!("{positions} positions ({name})");
+                assert_eq!(offer.is_some(), offered, "{case}: {:#}", body["items"][0]);
+                assert_eq!(
+                    pending.text.contains("[grant: "),
+                    offered,
+                    "{case}: {}",
+                    pending.text
+                );
+                if offered {
+                    assert_eq!(
+                        offer,
+                        Some(&callgate_gate::approvals::shown_arguments(
+                            &json!({"amount": 5})
+                        )),
+                        "{case}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Item 3 of the architect's source read of `e6a98d48` on #509:
+    /// `plan_matches` compares each stored item's positions and mappings
+    /// with the plan's, so a retry answers the plan the approver saw. The
+    /// same lines and keywords with another position, or another mapping,
+    /// do not match; the same plan does (the control).
+    #[tokio::test]
+    async fn app_001_a_plan_with_another_position_or_mapping_does_not_match() {
+        let asked = unnamed_item(
+            json!({"order": "o-1"}),
+            vec![json!("a")],
+            vec![json!({"to": "c"})],
+        );
+        let position = unnamed_item(
+            json!({"order": "o-1"}),
+            vec![json!("b")],
+            vec![json!({"to": "c"})],
+        );
+        let mapping = unnamed_item(
+            json!({"order": "o-1"}),
+            vec![json!("a")],
+            vec![json!({"to": "d"})],
+        );
+        for (name, fixture) in fixtures().await {
+            let pending = fixture
+                .engine
+                .request_plan("run_1", vec![asked.clone()], SUMMARY, "code", NOW_MS)
+                .await
+                .expect("requested");
+            let engine = &fixture.engine;
+            assert!(
+                engine.plan_matches(&pending.row, std::slice::from_ref(&asked), &SUMMARY),
+                "{name}: the same plan does not match"
+            );
+            assert!(
+                !engine.plan_matches(&pending.row, std::slice::from_ref(&position), &SUMMARY),
+                "{name}: another position matches"
+            );
+            assert!(
+                !engine.plan_matches(&pending.row, std::slice::from_ref(&mapping), &SUMMARY),
+                "{name}: another mapping matches"
+            );
+        }
+    }
 }

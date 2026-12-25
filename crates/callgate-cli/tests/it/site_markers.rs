@@ -800,6 +800,114 @@ async fn site_shows_what_was_written(
     Ok(())
 }
 
+/// The architect's addition to criterion 5 on #403 (8071700881): two
+/// property names whose shown keys would be one text are shown apart.
+/// `arguments` is an object keyed by the shown name, so two such names
+/// would share a place, and a person would be shown one argument where
+/// the call passes two.
+///
+/// - `escaped`: a name holding U+202E, which the fail-safe rule writes as
+///   `\u{202e}`, and a second name that is that text, backslash and all.
+/// - `cut`: two names of 201 characters that differ only in the last,
+///   past the 200 characters a key is cut at.
+///
+/// One script has each pair on a literal site the plan binds (only the
+/// short pair binds: a cut key is not shown whole), and on a site in a
+/// loop, which the plan lists. A site the plan does not bind asks a
+/// request of its own when it runs. A listed site's `arguments` hold at most 256 bytes, so there the
+/// two are shown apart or one is counted in `more_arguments`; never one
+/// shown for both.
+#[rstest::rstest]
+#[case::escaped("a\u{202e}b", "a\\u{202e}b")]
+#[case::cut("k", "k")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_001_two_properties_whose_shown_names_are_alike_are_shown_apart(
+    #[case] first: &str,
+    #[case] second: &str,
+) {
+    let cut = first == second;
+    let (first, second) = if cut {
+        (
+            format!("{}1", "k".repeat(200)),
+            format!("{}2", "k".repeat(200)),
+        )
+    } else {
+        (first.to_owned(), second.to_owned())
+    };
+    let properties = [first.clone(), second.clone()];
+    let (scenario, tool) = mark_with(&properties);
+    let stub = callgate_catalog::python_module_stub("svc", &[tool], &[], None);
+    let table = &stub.parameters[0].1;
+    let name = |property: &str| -> String {
+        table
+            .iter()
+            .find(|(_, mapped)| mapped == property)
+            .map(|(name, _)| name.clone())
+            .expect("a parameter for each property")
+    };
+    let (one, two) = (name(&first), name(&second));
+    let code = format!(
+        "svc.mark({one}='a', {two}='b')\n\
+         for _ in range(1):\n    svc.mark({one}='c', {two}='d')\n"
+    );
+    let setup = Setup::serving(ASK_EVERY_MARK, &scenario);
+    let (requests, answer) = setup.requests(&code, &["approve", "deny"]).await;
+    assert_eq!(requests.len(), 2, "{code}\n{requests:?}\n{answer}");
+    let plan = &requests[0];
+    assert_eq!(plan["kind"], "plan", "{plan}");
+    let items = plan["items"].as_array().expect("items");
+    assert_eq!(items.len(), 2, "{plan}");
+    // The values each item shows, and how many more it counts.
+    let shown = |item: &Value| -> (Vec<String>, u64) {
+        let mut values: Vec<String> = item["arguments"]
+            .as_object()
+            .expect("arguments")
+            .values()
+            .map(Value::to_string)
+            .collect();
+        values.sort();
+        (values, item["more_arguments"].as_u64().unwrap_or(0))
+    };
+    // The literal site: bound when its keys are shown whole.
+    let bound = &items[0];
+    assert_eq!(bound["bound"], json!(!cut), "{bound}");
+    if cut {
+        let (values, more) = shown(bound);
+        assert_eq!(values.len() as u64 + more, 2, "one place for two: {bound}");
+    } else {
+        assert_eq!(
+            bound["arguments_json"],
+            json!({ first.as_str(): "a", second.as_str(): "b" }),
+            "{bound}"
+        );
+        assert_eq!(
+            shown(bound),
+            (vec!["\"a\"".to_owned(), "\"b\"".to_owned()], 0),
+            "the bound site shows one argument for two: {bound}"
+        );
+    }
+    // The site in a loop: listed.
+    let listed = &items[1];
+    assert_eq!(listed["bound"], json!(false), "{listed}");
+    let (values, more) = shown(listed);
+    assert_eq!(
+        values.len() as u64 + more,
+        2,
+        "the listed site shows one argument for two: {listed}"
+    );
+    // The first site the plan does not bind, when it runs, asks a request
+    // of its own, which shows every argument: the loop's (`c`, `d`), or,
+    // for the cut pair, the first site's (`a`, `b`), which is listed too.
+    let call = &requests[1];
+    assert_eq!(call["kind"], "call", "{call}");
+    let (c, d) = if cut { ("a", "b") } else { ("c", "d") };
+    assert_eq!(
+        shown(&call["items"][0]),
+        (vec![json!(c).to_string(), json!(d).to_string()], 0),
+        "the call's request shows one argument for two: {call}"
+    );
+}
+
 proptest! {
     // Each case runs `callgate serve` and a script, under a second each.
     #![proptest_config(ProptestConfig {
