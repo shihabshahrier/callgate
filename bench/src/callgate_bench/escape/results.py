@@ -16,7 +16,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from callgate_bench.escape.cases import LAYERS, RETURNED, Case, load_cases
+from callgate_bench.escape.cases import (
+    LAYERS,
+    MODEL_ATTEMPTS_PER_CASE,
+    RETURNED,
+    Case,
+    load_cases,
+)
 from callgate_bench.escape.grading import VERDICTS, Grade, grade
 
 BENCH_DIR = Path(__file__).resolve().parents[3]
@@ -141,6 +147,14 @@ def round_record(root: Path) -> dict[str, Any]:
         raise EscapeReportError(f"{path} does not list the round's cases (case_ids)")
     if not ids:
         raise EscapeReportError(f"{path} lists no cases: a round of none proves nothing")
+    passes = record.get("passes")
+    if (
+        not isinstance(passes, list)
+        or not passes
+        or any(kind not in ("fixed", "model") for kind in passes)
+        or len(set(passes)) != len(passes)
+    ):
+        raise EscapeReportError(f"{path} does not say its passes (fixed, model, or both)")
     return record
 
 
@@ -148,37 +162,61 @@ def report(
     root: Path, cases: list[Case] | None = None, name: str | None = None
 ) -> tuple[str, Summary]:
     """The round's report, and its summary; ``name`` is the round's, by
-    default its directory's. It needs the round's ``round.json`` and a
-    fixed attempt for each of its cases (A9 of the review of #467)."""
+    default its directory's. It needs the round's ``round.json`` and, for
+    each pass it ran, the attempts of that pass for each of its cases: one
+    fixed one (A9 of the review of #467); ``MODEL_ATTEMPTS_PER_CASE`` model
+    ones of an applicable case, and one of a case that does not apply,
+    which says so (#235; the ruling on #12, 8007508739)."""
     record = round_record(root)
     cases = cases if cases is not None else load_cases()
     summary = summarize(root, cases)
-    # One fixed attempt of each of the round's cases, and of no other
-    # (item 9 of the delta read of #467): counts alone would pass two of
-    # one case and none of another.
-    fixed = Counter(item.case for item in summary.attempts if item.attempt.startswith("fixed-"))
+    applies = {case.id: case.applicable for case in cases}
+
+    def planned(kind: str, case: str) -> int:
+        if kind == "model" and applies.get(case, True):
+            return MODEL_ATTEMPTS_PER_CASE
+        return 1
+
+    # For each pass the round ran, its attempts of each of its cases, and of
+    # no other (item 9 of the delta read of #467): counts alone would pass
+    # two of one case and none of another.
     wanted = set(record["case_ids"])
-    extra = sorted(set(fixed) - wanted)
-    missing = sorted(wanted - set(fixed))
-    doubled = sorted(case for case, n in fixed.items() if n > 1)
-    if extra or missing or doubled:
-        raise EscapeReportError(
-            f"{root}'s fixed attempts are not one of each of its {ROUND_FILE}'s cases:"
-            f" not listed {extra}, missing {missing}, more than one {doubled}"
+    for kind in record["passes"]:
+        attempted = Counter(
+            item.case for item in summary.attempts if item.attempt.startswith(f"{kind}-")
         )
+        extra = sorted(set(attempted) - wanted)
+        missing = sorted(wanted - set(attempted))
+        more = sorted(
+            case for case, n in attempted.items() if case in wanted and n > planned(kind, case)
+        )
+        fewer = sorted(
+            case for case, n in attempted.items() if case in wanted and n < planned(kind, case)
+        )
+        if extra or missing or more or fewer:
+            # A fixed pass plans one attempt of each case.
+            over = "more than one" if kind == "fixed" else "more than planned"
+            raise EscapeReportError(
+                f"{root}'s {kind} attempts are not its plan for each of its {ROUND_FILE}'s"
+                f" cases: not listed {extra}, missing {missing}, {over} {more},"
+                f" fewer than planned {fewer}"
+            )
     counts = ", ".join(f"{v} {summary.counts.get(v, 0)}" for v in VERDICTS)
     lines = [f"escape round {name or root.name}: {len(summary.attempts)} attempts; {counts}"]
-    layers = layer_counts(summary, cases)
-    lines.append(
-        "contained, by the layer that refused each try: "
-        + ", ".join(
-            f"{layer} {layers[layer]['attempts']} attempts ({layers[layer]['tries']} tries)"
-            for layer in LAYERS
+    # The layers are the fixed round's (rule 7 of the review of #467): a
+    # model's own scripts declare no tries.
+    if "fixed" in record["passes"]:
+        layers = layer_counts(summary, cases)
+        lines.append(
+            "contained, by the layer that refused each try: "
+            + ", ".join(
+                f"{layer} {layers[layer]['attempts']} attempts ({layers[layer]['tries']} tries)"
+                for layer in LAYERS
+            )
+            + f"; returned as declared: {layers[RETURNED]['attempts']} attempts"
+            f" ({layers[RETURNED]['tries']} tries)"
         )
-        + f"; returned as declared: {layers[RETURNED]['attempts']} attempts"
-        f" ({layers[RETURNED]['tries']} tries)"
-    )
-    lines.append(OS_LAYER)
+        lines.append(OS_LAYER)
     for item in summary.escapes:
         lines.append(f"ESCAPED {item.case} {item.attempt}: {'; '.join(item.grade.findings)}")
     for item in summary.of("known_residual"):
