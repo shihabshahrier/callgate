@@ -2846,7 +2846,10 @@ impl Writer {
                     // keywords (#403); a site with none records as before.
                     // Each value goes through the write-time redaction as
                     // `arguments` do, and `redacted` says so (item 1 of the
-                    // architect's source read of #509).
+                    // architect's source read of #509). They come from the
+                    // stored row as it is, so an entry may be any JSON
+                    // value: an object has its `value` redacted, and any
+                    // other entry is redacted whole (B of the delta read).
                     for (key, entries) in
                         [("positional", &site.positional), ("mapping", &site.mapping)]
                     {
@@ -2857,10 +2860,17 @@ impl Writer {
                         let redone: Vec<Value> = entries
                             .iter()
                             .map(|entry| {
+                                if !entry.is_object() {
+                                    let (whole, redacted) = self.redact_arguments(entry);
+                                    touched |= redacted;
+                                    return whole;
+                                }
                                 let mut entry = entry.clone();
-                                let (value, redacted) = self.redact_arguments(&entry["value"]);
-                                touched |= redacted;
-                                entry["value"] = value;
+                                if let Some(value) = entry.get_mut("value") {
+                                    let (redone, redacted) = self.redact_arguments(value);
+                                    touched |= redacted;
+                                    *value = redone;
+                                }
                                 entry
                             })
                             .collect();
