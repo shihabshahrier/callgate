@@ -235,8 +235,8 @@ def test_exe_005_a_transcript_its_record_does_not_name_is_refused(tmp_path: Path
 @pytest.mark.parametrize(
     ("entry", "match"),
     [
-        ({**ran(A), "extra": 1}, "unknown field `extra`"),
-        ({"kind": "thought", "text": "hm"}, "unknown kind `thought`"),
+        ({**ran(A), "extra": 1}, "unknown field 'extra'"),
+        ({"kind": "thought", "text": "hm"}, "unknown kind 'thought'"),
         ({"name": "execute_code"}, "no kind"),
         (["kind", "tool"], "not an object"),
         ({**ran(A), "error": "x"}, "one of `result` and `error`"),
@@ -259,7 +259,7 @@ def test_exe_005_an_entry_outside_the_writers_format_is_refused(
     [
         (b'{"kind": "start"\n', "line 1 is not JSON"),
         (b'{"kind": "end", "harness_error": NaN}\n', "line 1 is not JSON"),
-        (b'{"kind": "end", "kind": "start", "harness_error": null}\n', "`kind` twice"),
+        (b'{"kind": "end", "kind": "start", "harness_error": null}\n', "'kind' twice"),
         (b'{"kind": "end", "harness_error": "\xff"}\n', "UTF-8"),
         (
             b'{"kind": "end", "harness_error": ' + b"[" * 100_000 + b"]" * 100_000 + b"}\n",
