@@ -2171,6 +2171,65 @@ mod tests {
         assert!(!shown.contains("171"), "{shown}");
     }
 
+    /// A of the architect's delta read of #509 at `67cdeb25` (8077092496):
+    /// a key's shown name is one-to-one by construction. Three pairs that
+    /// were alike, or could be made alike, are shown apart, both arguments
+    /// present, in the body (`shown_name`, `shown_arguments`) and in a
+    /// call's text (`key_text`):
+    ///
+    /// - `k<ESC>` and the text `k\u{1b}`;
+    /// - two keys alike in their first 200 characters;
+    /// - `a`, 191 `k`s, U+10FFFF (shown as 10 characters, so `a` is cut at
+    ///   its 192nd unit) and more; and `b`, the 200 characters a cut to 8
+    ///   hex digits would show for `a`, `…` raw among them, which no rule
+    ///   cuts.
+    ///
+    /// A cut name ends `…` and the first 32 hex digits of the key's SHA-256,
+    /// so it is longer than any name that is not cut.
+    #[test]
+    fn app_001_a_keys_shown_name_is_one_to_one() {
+        let hex = |key: &str| -> String {
+            Sha256::digest(key.as_bytes())
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect()
+        };
+        let a = format!("{}\u{10ffff}tail", "k".repeat(191));
+        let b = format!("{}…{}", "k".repeat(191), &hex(&a)[..8]);
+        assert_eq!(b.chars().count(), MAX_VALUE_CHARS, "{b}");
+        let base = "k".repeat(MAX_VALUE_CHARS);
+        let pairs = [
+            ("k\u{1b}".to_owned(), "k\\u{1b}".to_owned()),
+            (format!("{base}1"), format!("{base}2")),
+            (a.clone(), b.clone()),
+        ];
+        for (one, two) in &pairs {
+            assert_ne!(shown_name(one), shown_name(two), "{one:?} and {two:?}");
+            let shown = shown_arguments(&serde_json::json!({ one.as_str(): 1, two.as_str(): 2 }));
+            assert_eq!(
+                shown.as_object().map(Map::len),
+                Some(2),
+                "one argument shown for two: {shown}"
+            );
+            assert_ne!(key_text(one), key_text(two), "{one:?} and {two:?}");
+        }
+        let long = format!("{base}1");
+        assert_eq!(shown_name(&long), format!("{base}…{}", &hex(&long)[..32]));
+        assert_eq!(
+            shown_name(&a),
+            format!("{}…{}", "k".repeat(191), &hex(&a)[..32])
+        );
+        assert_eq!(shown_name(&b), b, "a name of 200 raw characters is not cut");
+        assert!(
+            key_text(&long).ends_with(&format!(
+                "… (1 more characters not shown, {})",
+                &hex(&long)[..32]
+            )),
+            "{}",
+            key_text(&long)
+        );
+    }
+
     /// R8 of the re-check of #289: a key shown other than it is, escaped
     /// or cut, is not offered: an answer could only name its shown form.
     #[test]
