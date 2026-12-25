@@ -1658,7 +1658,10 @@ impl JournalReader {
     /// one-call run is no script run.
     /// `None` when the journal holds no such record.
     pub async fn latest_type_check_pause(&self) -> Result<Option<PauseSeen>, StoreError> {
-        let row: Option<(String, Option<i64>, Option<String>, Option<i64>, i64)> = sqlx::query_as(
+        // The record's run, its failures, reason and end of the pause, and
+        // whether a script run after it was checked.
+        type PauseRow = (String, Option<i64>, Option<String>, Option<i64>, i64);
+        let row: Option<PauseRow> = sqlx::query_as(
             "SELECT t.run_id,
                         json_extract(t.data, '$.failures'),
                         json_extract(t.data, '$.reason'),
