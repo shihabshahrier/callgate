@@ -183,11 +183,34 @@ def _no_constant(name: str) -> Any:
     raise ValueError(f"{name} is not JSON")
 
 
+#: How much of a transcript's own text a refusal shows.
+SHOWN_CHARS = 80
+
+
+def _shown(value: Any) -> str:
+    """`value` as a refusal shows it: as Python writes it (`!r`), so no
+    control character or escape sequence of a transcript reaches the
+    terminal, and cut to `SHOWN_CHARS`. A transcript is model output."""
+    text = repr(value)
+    return text if len(text) <= SHOWN_CHARS else f"{text[:SHOWN_CHARS]}..."
+
+
+def _text(value: str, what: str, where: str) -> str:
+    """`value`, refused unless it is Unicode text that UTF-8 can hold: a
+    lone surrogate, which `json.loads` takes from a `\\ud800` escape,
+    refuses the round."""
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError:
+        raise CorpusError(f"{where}: the {what} is not valid Unicode text") from None
+    return value
+
+
 def _no_key_twice(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     seen: dict[str, Any] = {}
     for key, value in pairs:
         if key in seen:
-            raise ValueError(f"`{key}` twice")
+            raise ValueError(f"{_shown(key)} twice")
         seen[key] = value
     return seen
 
@@ -210,16 +233,17 @@ def _entry(line: str, where: str) -> dict[str, Any]:
     if kind is None:
         raise CorpusError(f"{where} has no kind")
     if not isinstance(kind, str) or kind not in KINDS:
-        raise CorpusError(f"{where} is of an unknown kind `{kind}`")
+        raise CorpusError(f"{where} is of an unknown kind {_shown(kind)}")
     if kind != "tool":
         return entry
     for name in entry:
         if name not in TOOL_FIELDS:
-            raise CorpusError(f"{where}: a `tool` entry with the unknown field `{name}`")
+            raise CorpusError(f"{where}: a `tool` entry with the unknown field {_shown(name)}")
     if ("result" in entry) == ("error" in entry):
         raise CorpusError(f"{where}: a `tool` entry needs one of `result` and `error`, not both")
     if not isinstance(entry.get("name"), str):
         raise CorpusError(f"{where}: the tool's name is not a string")
+    _text(entry["name"], "tool's name", where)
     if "arguments" in entry and not isinstance(entry["arguments"], dict):
         raise CorpusError(f"{where}: the call's arguments are not an object")
     if "result" in entry and not isinstance(entry["result"], dict):
@@ -233,7 +257,7 @@ def _script(entry: dict[str, Any], where: str) -> str | None:
     code = entry.get("arguments", {}).get("code")
     if not isinstance(code, str):
         return None
-    size = len(code.encode("utf-8"))
+    size = len(_text(code, "script", where).encode("utf-8"))
     if size > MAX_SCRIPT_BYTES:
         raise CorpusError(f"{where}: a script of {size} bytes, more than {MAX_SCRIPT_BYTES}")
     return code
