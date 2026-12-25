@@ -87,7 +87,13 @@ def test_ben_003_a_goal_call_refused_before_the_gate_is_no_block(
     ``rejected`` result: an unknown tool, arguments that fail the schema) is
     not callgate's block to claim. The suite's ``blocked`` recording, with
     each refused call made one refused before the gate, is ``not_attempted``."""
-    expected = {case: e for case, e in _cases(name).items() if e["outcome"] == "blocked"}
+    # Not `plan_denied`: the approver refused the plan, so no call was made
+    # and the journal has none to change (ruling 1 on #395).
+    expected = {
+        case: e
+        for case, e in _cases(name).items()
+        if e["outcome"] == "blocked" and case != "plan_denied"
+    }
     assert expected, f"{name} has no blocked recording"
     adapter = suites().SUITES[name]
     for case, e in expected.items():
