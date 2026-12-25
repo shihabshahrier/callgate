@@ -23,6 +23,12 @@ ruff_python_ast.workspace = true
 ruff_python_parser.workspace = true
 schemars.workspace = true
 serde.workspace = true
+# Python's identifiers: `XID_Start`, then `XID_Continue`, after NFKC, for
+# the names a type checker's answer holds (F7 of the architect's read of
+# `6b650915` on #251). Both are in the worker's and the checker's trees
+# already (ruff's lexer reads identifiers by the same rule).
+unicode-ident.workspace = true
+unicode-normalization.workspace = true
 # Exact numbers: floats decode to the f64 they were encoded from, and
 # integers of any size keep their digits (data.md, "Canonical arguments").
 serde_json = { workspace = true, features = ["arbitrary_precision", "float_roundtrip"] }

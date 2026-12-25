@@ -350,16 +350,20 @@ fn is_name(name: &str) -> bool {
     name == LONG_NAME || is_identifier(name)
 }
 
-/// Whether `name` has an identifier's shape: a letter or `_`, then
-/// letters, digits and `_`. Python allows more (its identifiers are
-/// Unicode's XID classes), but a letter here is `char::is_alphabetic`, so
-/// a format character, a bidi control or a mark never passes.
+/// Whether `name` is an identifier by Python's rule: after NFKC, an
+/// `XID_Start` character or `_`, then `XID_Continue` characters (F7 of the
+/// architect's read of `6b650915` on #251). So a name in Thai, or in
+/// Bengali with a hasanta (a combining mark), is one, as Python reads it.
+/// A format character, a bidi control, a space or punctuation is in
+/// neither class, and never passes.
 fn is_identifier(name: &str) -> bool {
-    let mut chars = name.chars();
+    use unicode_normalization::UnicodeNormalization as _;
+    let normal: String = name.nfkc().collect();
+    let mut chars = normal.chars();
     chars
         .next()
-        .is_some_and(|first| first == '_' || first.is_alphabetic())
-        && chars.all(|c| c == '_' || c.is_alphanumeric())
+        .is_some_and(|first| first == '_' || unicode_ident::is_xid_start(first))
+        && chars.all(unicode_ident::is_xid_continue)
 }
 
 /// Decodes one checker message from the start of `buf` (the host's side):

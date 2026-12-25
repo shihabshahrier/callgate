@@ -113,6 +113,7 @@ tracing-subscriber = { version = "0.3.23", default-features = false, features = 
 clap = "4.6.7"
 toml = { version = "1.1.8", default-features = false, features = ["std", "parse"] }
 # Protected paths compare NFKC-folded text (#297, the ruling on #309).
+unicode-ident = "1.0.27"
 unicode-normalization = "0.1.26"
 
 # The Tier 0 Python interpreter in the worker (EXE-002; runtime.md, ADR-006).

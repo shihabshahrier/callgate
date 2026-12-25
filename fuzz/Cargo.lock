@@ -647,6 +647,7 @@ dependencies = [
  "serde_json",
  "sse-stream",
  "stacker",
+ "unicode-ident",
  "unicode-normalization",
 ]
 
@@ -728,6 +729,8 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
+ "unicode-ident",
+ "unicode-normalization",
 ]
 
 [[package]]
