@@ -83,9 +83,9 @@ const READY_LIMIT: Duration = Duration::from_secs(30);
 pub(crate) const CHECKS_PER_PROCESS: u32 = 500;
 
 /// A checker whose resident memory passes this is replaced after its check
-/// (Linux; elsewhere only [`CHECKS_PER_PROCESS`] applies): half of its
-/// 768 MiB address space (`callgate_typecheck::LIMITS`; D2 of the
-/// architect's review of #251). An ordinary check holds about 80 MB, and
+/// (Linux; elsewhere only [`CHECKS_PER_PROCESS`] applies): half of the
+/// 768 MiB address space D2 of the architect's review of #251 ruled, which
+/// is its 832 MiB (`callgate_typecheck::LIMITS`) without its stack. An ordinary check holds about 80 MB, and
 /// 1,200 tools' stubs about 200 MB.
 pub(crate) const MEMORY_MARK_BYTES: u64 = 384 * 1024 * 1024;
 

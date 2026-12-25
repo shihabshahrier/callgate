@@ -29,16 +29,19 @@ pub use check::Checker;
 /// 221 MB with 1,200 tools in 20 servers (2.7 MB of stubs) and a
 /// 140 KB script. [`STACK_BYTES`], mapped whole before the confinement,
 /// adds 64 MiB to each: 164 MB on an ordinary check and 283 MB at the
-/// largest, measured again with it (#251). 768 MiB is that largest case
-/// with a margin of 2.8 times, and about 4.8 times an ordinary check; the
-/// host replaces a checker past half of it in resident memory
-/// (`callgate`'s `MEMORY_MARK_BYTES`, 384 MiB), which the stack's unused
-/// pages do not count in, after its check. macOS does not enforce the
-/// address space.
+/// largest, measured again with it (#251). The limit is 832 MiB: the
+/// 768 MiB D2 ruled, 3.5 times the largest case without the stack, and
+/// the stack, mapped whole and of no use to anything else, so the margin
+/// stays what was ruled (the architect's read of `6b650915` on #251).
+/// That is 3.1 times the largest case with the stack, and about 5.3 times
+/// an ordinary check. The host replaces a checker past half of the 768 MiB
+/// in resident memory (`callgate`'s `MEMORY_MARK_BYTES`, 384 MiB), which
+/// the stack's unused pages do not count in, after its check. macOS does
+/// not enforce the address space.
 /// The CPU seconds cover its life; the host's budget per check comes
 /// first, and replaces it.
 pub const LIMITS: callgate_confine::Limits = callgate_confine::Limits {
-    address_space_bytes: 768 * 1024 * 1024,
+    address_space_bytes: 832 * 1024 * 1024,
     cpu_seconds: 600,
 };
 
