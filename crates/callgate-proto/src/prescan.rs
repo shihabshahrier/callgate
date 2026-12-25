@@ -1160,4 +1160,47 @@ mod tests {
         let deep = on_a_large_stack(|| tree_depth(&format!("x = {}1\n", "-".repeat(5_000))));
         assert_eq!(deep, 5_003);
     }
+
+    /// Rule 5 of 8045485017, its first fix: every `.` is a postfix step and
+    /// ends a primary, after a `.` too. `a.. ..` (an attribute with no name,
+    /// again and again), `a.().()` and `a.[0].[0]` chain as `a.b.b` does.
+    #[test]
+    fn exe_005_every_dot_is_a_postfix_step() {
+        let shapes: [(&str, fn(usize) -> String); 3] = [
+            ("a.. ..", |n| format!("x = a{}\n", ". ".repeat(n))),
+            ("a.().()", |n| format!("x = a{}\n", ".()".repeat(n))),
+            ("a.[0].[0]", |n| format!("x = a{}\n", ".[0]".repeat(n))),
+        ];
+        for (name, shape) in shapes {
+            assert_eq!(scan(&shape(251)), Err(Exceeded::Postfix), "{name}");
+        }
+        // Each `.` counts once, as one step of `a.b.b`.
+        assert_eq!(scan(&format!("x = a{}\n", ". ".repeat(250))), Ok(()));
+    }
+
+    /// Rule 5 of 8045485017, its second fix: each level records its opener,
+    /// and a closer of another kind closes nothing, as the parser skips it
+    /// and stays inside (`x = f(],f(],…` nests a call in each).
+    #[test]
+    fn exe_005_a_closer_of_another_kind_closes_nothing() {
+        let wrong = |n: usize| format!("x = {}\n", "f(],".repeat(n));
+        assert_eq!(scan(&wrong(201)), Err(Exceeded::Nesting));
+        for (opener, wrong_closer) in [
+            ("(", "]"),
+            ("(", "}"),
+            ("[", ")"),
+            ("[", "}"),
+            ("{", ")"),
+            ("{", "]"),
+        ] {
+            let source = format!("x = {}\n", format!("{opener}{wrong_closer}").repeat(201));
+            assert_eq!(
+                scan(&source),
+                Err(Exceeded::Nesting),
+                "{opener}{wrong_closer}"
+            );
+        }
+        // The right closer still closes its level.
+        assert_eq!(scan(&format!("x = {}\n", "f(),".repeat(201))), Ok(()));
+    }
 }
