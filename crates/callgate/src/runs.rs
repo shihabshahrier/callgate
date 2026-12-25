@@ -87,6 +87,11 @@ pub enum Status {
     /// to be ended by `serve` when it next sees it (APP-006; Q6 on #280).
     /// Derived when the journal is read.
     Expired,
+    /// A stored run one of whose requests is closed, not yet ended: another
+    /// of its requests is missing from the store, and a claimer that began
+    /// to end it stopped (#462). The next claimer ends it. Derived when the
+    /// journal is read.
+    Closed,
     /// A stored run that went on after its approval (live, or resumed),
     /// past its claim's lease with no end: callgate stopped mid-way, and
     /// `resume_run` continues it (APP-006; A2 of the review of #280).
@@ -105,10 +110,11 @@ impl Status {
         Status::Abandoned,
         Status::Interrupted,
         Status::Expired,
+        Status::Closed,
     ];
 
     /// `ok`, `error`, `denied`, `waiting`, `running`, `abandoned`,
-    /// `interrupted` or `expired`.
+    /// `interrupted`, `expired` or `closed`.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Ok => "ok",
@@ -119,6 +125,7 @@ impl Status {
             Self::Abandoned => "abandoned",
             Self::Interrupted => "interrupted",
             Self::Expired => "expired",
+            Self::Closed => "closed",
         }
     }
 
