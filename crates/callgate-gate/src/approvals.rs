@@ -1754,6 +1754,14 @@ pub fn shown_key(key: &str) -> String {
     shown_text(key)
 }
 
+/// One argument's value as [`shown_arguments`] shows each value: a string
+/// escaped and cut, an object or array as its compact JSON escaped and cut
+/// the same way, any other as it is. A plan site's position or mapping is
+/// shown so (#403), as a keyword's value is.
+pub fn shown_argument_value(value: &Value) -> Value {
+    shown_value(value)
+}
+
 /// [`shown_arguments`] of a plan site the plan does not bind, in at most
 /// `max_bytes` of compact JSON (ruling 9 of the review of #288): its keys
 /// in sorted order while they fit, and how many did not. The request lists

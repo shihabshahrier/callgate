@@ -7,7 +7,7 @@
 //! (`arguments_json`, #428).
 
 use callgate_gate::approvals::{
-    BoundArgs, Taint, shown_arguments, shown_arguments_within, shown_key,
+    BoundArgs, Taint, shown_argument_value, shown_arguments, shown_arguments_within, shown_key,
 };
 use callgate_journal::{ApprovalItem, ApprovalRow, ApprovalState};
 use serde_json::{Map, Value, json};
@@ -47,7 +47,11 @@ pub const MAX_ARGUMENTS_JSON_BYTES: usize = 8_192;
 /// sorted order, with `more_arguments` counting the keys left out (ruling
 /// 9): the body stays under the callback's 1 MiB. Its `offer` is whole, or
 /// absent: an offer is bounded by `MAX_OFFER_BYTES` when it is made (G2 of
-/// the review of `8d148ea7` on #289).
+/// the review of `8d148ea7` on #289). A site with positions or mappings
+/// (#403) also has `positional` and `mapping`, each `{"value", "dynamic"}`
+/// with the value shown as a keyword's is, together in at most
+/// [`LISTED_ARGUMENT_BYTES`], in order, with `more_positional` and
+/// `more_mapping` counting the ones left out.
 pub(crate) fn request_body(row: &ApprovalRow) -> Value {
     let plan = row.kind == "plan";
     let items: Vec<Value> = row
@@ -150,10 +154,37 @@ pub(crate) fn request_body(row: &ApprovalRow) -> Value {
                     .collect();
                 fields.insert("dynamic".into(), Value::Array(dynamic));
                 // Its positions and mappings, apart from its keywords
-                // (#403), each `{"value", "dynamic"}`: only when it has any.
+                // (#403), only when it has any: each `{"value", "dynamic"}`,
+                // the value shown as a keyword's is, and all of them in at
+                // most `LISTED_ARGUMENT_BYTES`, in order while they fit,
+                // with `more_positional` and `more_mapping` counting the
+                // ones left out, so the body stays bounded (F1 of the
+                // tester's read of #509).
+                let mut used = 0;
                 for key in ["positional", "mapping"] {
-                    if detail[key].as_array().is_some_and(|had| !had.is_empty()) {
-                        fields.insert(key.into(), detail[key].clone());
+                    let Some(entries) = detail[key].as_array().filter(|had| !had.is_empty()) else {
+                        continue;
+                    };
+                    // `[]`, then each entry and a comma.
+                    used += 2;
+                    let mut shown = Vec::new();
+                    let mut more = 0usize;
+                    for entry in entries {
+                        let entry = json!({
+                            "value": shown_argument_value(&entry["value"]),
+                            "dynamic": entry["dynamic"].as_bool().unwrap_or(false),
+                        });
+                        let width = entry.to_string().len() + 1;
+                        if more > 0 || used + width > LISTED_ARGUMENT_BYTES {
+                            more += 1;
+                            continue;
+                        }
+                        used += width;
+                        shown.push(entry);
+                    }
+                    fields.insert(key.into(), Value::Array(shown));
+                    if more > 0 {
+                        fields.insert(format!("more_{key}"), json!(more));
                     }
                 }
             }
