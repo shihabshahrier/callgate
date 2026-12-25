@@ -2131,6 +2131,58 @@ mod tests {
         assert_eq!(made, named);
     }
 
+    /// #498, criterion 1: an entry the store reads and cannot decode (an
+    /// unknown `kind`, `data` that is not JSON) is `undecodable`, which a
+    /// retry cannot help; a store that cannot be read (its table is gone) is
+    /// a plain failure. The memory store holds its entries decoded already,
+    /// so it has no stored row that could fail to decode.
+    #[tokio::test]
+    async fn jrn_004_an_entry_that_does_not_decode_reads_as_undecodable() {
+        for (case, kind, data) in [
+            ("an unknown kind", "a_kind_of_a_later_build", "{}"),
+            ("data that is not JSON", "run_state", "{not json"),
+        ] {
+            let dir = tempfile::tempdir().expect("dir");
+            let store = SqliteStore::open(&dir.path().join("journal.db"))
+                .await
+                .expect("store");
+            sqlx::query(
+                "INSERT INTO journal_entries (run_id, idx, kind, data, prev_hash, hash) \
+                 VALUES ('run_A', 0, 'run_started', '{}', NULL, 'h0'), \
+                        ('run_A', 1, ?, ?, 'h0', 'h1')",
+            )
+            .bind(kind)
+            .bind(data)
+            .execute(&store.pool)
+            .await
+            .expect("insert");
+            let error = Store::entries(&store, "run_A").await.expect_err(case);
+            assert!(error.is_undecodable(), "{case}: {error}");
+            // The reader `runs show` uses leaves an unknown kind out, as
+            // before; `data` that is not JSON is undecodable there too.
+            if kind == "run_state" {
+                let error = store.entries("run_A").await.expect_err(case);
+                assert!(error.is_undecodable(), "{case}, the reader: {error}");
+            }
+        }
+        let dir = tempfile::tempdir().expect("dir");
+        let store = SqliteStore::open(&dir.path().join("journal.db"))
+            .await
+            .expect("store");
+        for statement in [
+            "DROP TRIGGER journal_entries_no_update",
+            "DROP TRIGGER journal_entries_no_delete",
+            "DROP TABLE journal_entries",
+        ] {
+            sqlx::query(statement)
+                .execute(&store.pool)
+                .await
+                .expect(statement);
+        }
+        let error = Store::entries(&store, "run_A").await.expect_err("no table");
+        assert!(!error.is_undecodable(), "a store failure: {error}");
+    }
+
     /// #300 (D2): a journal `serve` made, with a run in it, that lost its
     /// `journal_entries` table (a damaged or partly restored file) still
     /// fails to read, as before #295; it does not read as a journal with

@@ -3474,6 +3474,50 @@ mod tests {
         verify_chain(&entries).expect("the chain holds");
     }
 
+    /// A memory store whose reads fail, as a store that cannot be read.
+    struct ReadsFail(MemoryStore);
+
+    #[async_trait::async_trait]
+    impl Store for ReadsFail {
+        async fn append(&self, entries: &[Entry]) -> Result<(), StoreError> {
+            self.0.append(entries).await
+        }
+
+        async fn entries(&self, _run_id: &str) -> Result<Vec<Entry>, StoreError> {
+            Err(StoreError::new("disk I/O error"))
+        }
+    }
+
+    /// #498, criterion 2: `Journal::entries` keeps the store's distinction.
+    /// A run with an entry that does not decode is read as undecodable; a
+    /// store whose read fails is not. No message text is read for it.
+    #[tokio::test]
+    async fn jrn_004_the_journal_says_whether_an_entry_did_not_decode_or_the_store_failed() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = SqliteStore::open(dir.path().join("journal.db"))
+            .await
+            .expect("store");
+        sqlx::query(
+            "INSERT INTO journal_entries (run_id, idx, kind, data, prev_hash, hash) \
+             VALUES ('run_A', 0, 'a_kind_of_a_later_build', '{}', NULL, 'h0')",
+        )
+        .execute(store.pool())
+        .await
+        .expect("insert");
+        let journal = Journal::new(Arc::new(store), JournalConfig::default());
+        let error = journal.entries("run_A").await.expect_err("undecodable");
+        assert!(error.is_undecodable(), "{error}");
+        assert_eq!(error.code(), "journal_error");
+
+        let journal = Journal::new(
+            Arc::new(ReadsFail(MemoryStore::new())),
+            JournalConfig::default(),
+        );
+        let error = journal.entries("run_A").await.expect_err("a failure");
+        assert!(!error.is_undecodable(), "{error}");
+        assert_eq!(error.code(), "journal_error");
+    }
+
     /// A memory store that refuses an append holding a `run_finished`
     /// while `refuse` is set.
     struct NoEnd {
