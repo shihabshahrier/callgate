@@ -75,9 +75,9 @@ pub use results::{
     MAX_RESULT_BYTES, RESULT_KEY_SECRET, ResultError, ResultKey, STUBS_SEQUENCE, SealedResult,
 };
 pub use store::{
-    CounterCharge, CounterState, Counters, DEFAULT_WALL_MS, Durability, GRACE_MS, JournalReader,
-    MemoryStore, RunEntries, RunQuery, RunRow, SqliteStore, Store, StoreError, store_privacy,
-    wal_path,
+    CounterCharge, CounterState, Counters, DEFAULT_WALL_MS, DecodedEntries, Durability, GRACE_MS,
+    JournalReader, MemoryStore, RunEntries, RunQuery, RunRow, SqliteStore, Store, StoreError,
+    store_privacy, wal_path,
 };
 pub use suspended::{
     AlsoWaits, Claim, ConversationRun, Held, LEASE_GRACE_MS, MAX_JOIN_CANDIDATES, MAX_JOINS_SHOWN,
@@ -1289,6 +1289,9 @@ impl JournalConfig {
 pub struct JournalError {
     code: &'static str,
     message: String,
+    /// A stored entry was read and does not decode, as opposed to a store
+    /// that could not be read (#498).
+    undecodable: bool,
 }
 
 impl JournalError {
@@ -1296,12 +1299,27 @@ impl JournalError {
         Self {
             code: "journal_error",
             message: message.into(),
+            undecodable: false,
+        }
+    }
+
+    /// The store's `error`, keeping whether an entry did not decode.
+    fn of_store(error: &StoreError) -> Self {
+        Self {
+            undecodable: error.is_undecodable(),
+            ..Self::failed(error.to_string())
         }
     }
 
     /// The error code for calls and runs: `journal_error`.
     pub fn code(&self) -> &'static str {
         self.code
+    }
+
+    /// Whether a stored entry was read and does not decode, which a retry
+    /// cannot help, as opposed to a store that could not be read (#498).
+    pub fn is_undecodable(&self) -> bool {
+        self.undecodable
     }
 }
 
@@ -1972,12 +1990,22 @@ impl Journal {
         flushed
     }
 
-    /// Every stored entry of `run_id`, in order.
+    /// Every stored entry of `run_id`, in order. An entry that does not
+    /// decode fails it as [`JournalError::is_undecodable`] (#498).
     pub async fn entries(&self, run_id: &str) -> Result<Vec<Entry>, JournalError> {
         self.store
             .entries(run_id)
             .await
-            .map_err(|e| JournalError::failed(e.to_string()))
+            .map_err(|e| JournalError::of_store(&e))
+    }
+
+    /// Every stored entry of `run_id` that decodes, in order, and how many
+    /// did not ([`Store::entries_decoded`], #498).
+    pub async fn entries_decoded(&self, run_id: &str) -> Result<DecodedEntries, JournalError> {
+        self.store
+            .entries_decoded(run_id)
+            .await
+            .map_err(|e| JournalError::of_store(&e))
     }
 
     /// `Err(journal_error)` once a record of `run_id` was not stored (a store

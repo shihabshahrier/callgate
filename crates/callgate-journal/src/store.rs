@@ -23,8 +23,20 @@ use crate::{Entry, EntryKind};
 pub trait Store: Send + Sync {
     /// Stores `entries` (all of one run, in order), all or none.
     async fn append(&self, entries: &[Entry]) -> Result<(), StoreError>;
-    /// Every entry of `run_id`, in index order.
+    /// Every entry of `run_id`, in index order. A stored entry that does
+    /// not decode fails the read as [`StoreError::undecodable`] (#498).
     async fn entries(&self, run_id: &str) -> Result<Vec<Entry>, StoreError>;
+    /// Every entry of `run_id` that decodes, in index order, and how many
+    /// stored entries of it did not (#498): what a reader goes on that must
+    /// tell a chain it cannot trust from one it cannot read, and whether the
+    /// entries that do decode hold the run's end. A store that holds its
+    /// entries decoded has none that do not.
+    async fn entries_decoded(&self, run_id: &str) -> Result<DecodedEntries, StoreError> {
+        Ok(DecodedEntries {
+            entries: self.entries(run_id).await?,
+            undecodable: 0,
+        })
+    }
     /// Stores `entries` and the sealed `results` (all of one run), all or
     /// none (JRN-004). A store that keeps no recorded results refuses any.
     async fn append_with_results(
@@ -48,6 +60,15 @@ pub trait Store: Send + Sync {
     }
     /// Releases what the store holds open; nothing is stored after it.
     async fn close(&self) {}
+}
+
+/// What [`Store::entries_decoded`] read of a run (#498).
+#[derive(Debug, Clone, PartialEq)]
+pub struct DecodedEntries {
+    /// The entries that decode, in index order.
+    pub entries: Vec<Entry>,
+    /// How many stored entries of the run did not decode.
+    pub undecodable: usize,
 }
 
 /// One counter a call is checked against (GAT-007): its key, the calls it
@@ -867,21 +888,26 @@ pub(crate) fn sql(error: sqlx::Error) -> StoreError {
     StoreError::new(error.to_string())
 }
 
-/// `row` of `journal_entries` as an [`Entry`].
+/// `row` of `journal_entries` as an [`Entry`]. A row whose `kind` this
+/// build does not know is [`StoreError::undecodable`] (#498).
 fn entry(row: &sqlx::sqlite::SqliteRow) -> Result<Entry, StoreError> {
     let kind: String = row.try_get("kind").map_err(sql)?;
-    entry_of(row, EntryKind::from_str(&kind).map_err(StoreError::new)?)
+    entry_of(
+        row,
+        EntryKind::from_str(&kind).map_err(StoreError::undecodable)?,
+    )
 }
 
-/// `row`, whose kind is `kind`, as an [`Entry`].
+/// `row`, whose kind is `kind`, as an [`Entry`]. A negative index, or
+/// `data` that is not JSON, is [`StoreError::undecodable`] (#498).
 fn entry_of(row: &sqlx::sqlite::SqliteRow, kind: EntryKind) -> Result<Entry, StoreError> {
     let index: i64 = row.try_get("idx").map_err(sql)?;
     let data: String = row.try_get("data").map_err(sql)?;
     Ok(Entry {
         run_id: row.try_get("run_id").map_err(sql)?,
-        index: u64::try_from(index).map_err(|_| StoreError::new("negative entry index"))?,
+        index: u64::try_from(index).map_err(|_| StoreError::undecodable("negative entry index"))?,
         kind,
-        data: serde_json::from_str(&data).map_err(|e| StoreError::new(e.to_string()))?,
+        data: serde_json::from_str(&data).map_err(|e| StoreError::undecodable(e.to_string()))?,
         prev_hash: row.try_get("prev_hash").map_err(sql)?,
         hash: row.try_get("hash").map_err(sql)?,
     })
@@ -1809,6 +1835,29 @@ impl Store for SqliteStore {
         .await
         .map_err(sql)?;
         rows.iter().map(entry).collect()
+    }
+
+    async fn entries_decoded(&self, run_id: &str) -> Result<DecodedEntries, StoreError> {
+        let rows = sqlx::query(
+            "SELECT run_id, idx, kind, data, prev_hash, hash FROM journal_entries
+             WHERE run_id = ? ORDER BY idx",
+        )
+        .bind(run_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(sql)?;
+        let mut read = DecodedEntries {
+            entries: Vec::with_capacity(rows.len()),
+            undecodable: 0,
+        };
+        for row in &rows {
+            match entry(row) {
+                Ok(entry) => read.entries.push(entry),
+                Err(error) if error.is_undecodable() => read.undecodable += 1,
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(read)
     }
 
     async fn sealed_result(
