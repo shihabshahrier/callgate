@@ -372,6 +372,12 @@ The script did not run to its end: it does not parse, uses a feature callgate's 
 
 A script whose tool calls cannot be read before it runs (APP-001: the parser refuses it, or it passes one of the plan's bounds: nesting over 200, a chain of over 10,000 operators, over 10,000 sites or over 1,000,000 syntax nodes) is not run at all. Its `details` hold only `run_id`, and `line` and `column` for a syntax error: no `truncated`, no report, and no second or third text block.
 
+A script that reaches the worker without a plan (no approval channel, or a stored run replayed) has its syntax tree measured there first: one deeper than 22,000 levels does not run. The first text block names its depth (#495); `details` and the other blocks are as for any script that started:
+
+```text
+script_error: The script does not parse: SyntaxError: the script's syntax tree is 22001 levels deep, more than the 22000 the worker reads. It must be valid Python. Fix the syntax and run it again.
+```
+
 Otherwise `details` holds `run_id`, `line` (or `null`), `truncated` and the partial-failure report (JRN-003; data.md, "Partial-failure report"):
 - `calls`: one entry per call the run made, by `seq`, with its `tool`, `status` and `error_code`; `size`, for a call its server answered: the bytes of what the script got, after normalization and redaction (the result's compact JSON, or the tool error's text), so it never tells a secret's length; and `"outcome": "unknown"` for a call that may have taken effect without an answer (below). No entry quotes a result.
 - `calls_total` and `calls_shown`: how many calls the run made, and how many `calls` lists. When every entry does not fit in 4,096 bytes, `calls` keeps the first entries that fit and the last call, so `details` stays JSON instead of being cut to text.

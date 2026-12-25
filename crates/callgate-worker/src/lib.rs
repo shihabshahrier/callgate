@@ -35,6 +35,13 @@ pub(crate) const LIMITS: callgate_confine::Limits = callgate_confine::Limits {
 /// thread. So what a script may need of the stack does not depend on the
 /// `ulimit -s` of whoever started `serve`, which the worker inherits. The
 /// deepest tree the worker reads, [`MAX_DEPTH`], is proven within it.
+///
+/// Measured on #495's twelve shapes with a thread of each size, a whole run
+/// needs at most 20.2 MiB in a debug build (the walk of a valid tree at the
+/// bound) and 2.0 MiB in a release one (Monty compiling 190 nested
+/// lambdas, inside its own bound), so 64 MiB is three times the most a
+/// debug build needs. The 64 MiB count in the worker's address space
+/// (`LIMITS`, 4 GiB); only the pages a run touches are memory.
 pub const STACK_BYTES: usize = 64 * 1024 * 1024;
 
 /// The deepest syntax tree the worker reads (#495): the plan's own bound
