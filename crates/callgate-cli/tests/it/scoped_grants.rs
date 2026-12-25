@@ -4578,6 +4578,15 @@ fn prs_allowed(setup: &Setup) {
     );
 }
 
+/// [`POLICY`]'s rule `prs` denies pull requests from now on.
+fn prs_denied(setup: &Setup) {
+    rewrite(
+        setup,
+        "verdict = \"ask\"\nreason  = \"Pull requests need a person.\"",
+        "verdict = \"deny\"\nreason  = \"Pull requests are closed.\"",
+    );
+}
+
 /// A script in `conversation` whose one call asks: a pull request titled
 /// `title`, through an alias, so it asks at runtime.
 fn pr_script(title: &str) -> Value {
@@ -4812,6 +4821,70 @@ async fn app_002_an_approved_stored_call_a_rule_now_allows_journals_its_approval
     let allow = approved_once_before_the_allow(&entries, &run_one, &one["id"]);
     assert_eq!(allow["allowed_by"], "rule", "{allow}");
     assert_eq!(records_of(&entries, &one["id"]).len(), 1);
+    assert_eq!(
+        spends_of(&setup, &one["id"]).await,
+        0,
+        "request 1 was spent"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_002_an_approved_stored_call_a_rule_now_denies_journals_its_approval_once_and_is_refused()
+ {
+    // The architect's read of #503: `gate.asking` is `None` for a call the
+    // policy now denies too, so the approved answer is journaled there as
+    // well: every request a person answered has its record once, whether or
+    // not its call is sent (gate.md). The call is stored and approved; the
+    // operator changes rule `prs` to deny and restarts `serve`; the run
+    // resumes. Request 1 has its record once, saying approved; the call is
+    // refused by the rule, never sent, and the request is not spent.
+    let setup = Setup::new("code", "");
+    stored_at_once(&setup);
+    let (child, client) = setup.serve(&[]).await;
+    let mut watch = setup.watch();
+    let first = direct(&client, "c-1", "execute_code", pr_script("first"))
+        .await
+        .expect("task");
+    assert_eq!(code_of(&first), "approval_pending", "{first}");
+    let one = watch.next().await;
+    let run_one = run_of(&one);
+    watch
+        .answer(json!({"id": one["id"], "answer": "approve"}))
+        .await;
+    until_answered(&setup).await;
+    stop(child, client).await;
+
+    prs_denied(&setup);
+    let (child, client) = setup.serve(&[]).await;
+    let resumed = resume_in(&client, "c-1", &run_one).await;
+    stop(child, client).await;
+    assert_eq!(resumed["isError"], json!(true), "{resumed}");
+    let called = &resumed["structuredContent"]["details"]["calls"];
+    assert_eq!(called[0]["error_code"], "denied", "{resumed}");
+    assert_eq!(titles(&setup), Vec::<Value>::new(), "the call was sent");
+    let entries = journal_entries(setup.path()).await;
+    let records = records_of(&entries, &one["id"]);
+    assert_eq!(records.len(), 1, "request 1's records: {records:?}");
+    assert_eq!(records[0]["response"], "approved", "{records:?}");
+    let decided: Vec<Value> = entries
+        .iter()
+        .filter(|e| {
+            e.run_id == run_one
+                && e.kind == EntryKind::Decision
+                && e.data["tool"] == "gh.create_pull_request"
+        })
+        .map(|e| e.data.clone())
+        .collect();
+    assert!(
+        decided.iter().any(|d| d["verdict"] == "deny"
+            && d["code"] == "denied_by_rule"
+            && d["rules"] == json!(["prs"])),
+        "the call was not refused by rule `prs`: {decided:?}"
+    );
+    assert!(
+        decided.iter().all(|d| d["verdict"] != "allow"),
+        "the call was allowed: {decided:?}"
+    );
     assert_eq!(
         spends_of(&setup, &one["id"]).await,
         0,
