@@ -1840,9 +1840,21 @@ mod tests {
                 let dispatcher = Arc::clone(&dispatcher);
                 tokio::spawn(async move { dispatcher.list_tools("svc").await.map(|_| ()) })
             };
-            // Odd rounds let the start reach the server's state first.
-            if round % 2 == 1 {
-                tokio::time::sleep(Duration::from_millis(5)).await;
+            // Odd rounds: the racing start has started the server before
+            // the shutdown begins, so it holds the server's state (its
+            // handshake) or has finished, and the shutdown must stop what
+            // it started. Even rounds stay the open race (the tester's read
+            // of #388 at `5b14537c`, point 2).
+            let won = round % 2 == 1;
+            if won {
+                let deadline = std::time::Instant::now() + Duration::from_secs(30);
+                while mock.pids().len() == before {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "round {round}: the racing start did not start the server in 30 s"
+                    );
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
             }
             dispatcher.shutdown().await;
             let raced = racing.await.expect("the racing start");
@@ -1852,6 +1864,14 @@ mod tests {
             if mock.pids().len() == before {
                 let error = raced.expect_err("served with no server started");
                 assert_eq!(error.code(), "stopping", "round {round}: {error}");
+            }
+            if won {
+                let started: Vec<u32> = mock.pids().into_iter().skip(before).collect();
+                assert!(
+                    !started.is_empty() && started.iter().all(|pid| !still_runs(*pid)),
+                    "round {round}: the server the racing start started runs after the \
+                     shutdown: {started:?}"
+                );
             }
             let running: Vec<u32> = mock
                 .pids()

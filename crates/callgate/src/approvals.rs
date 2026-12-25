@@ -922,18 +922,25 @@ impl Approvals {
     /// [closed](ApprovalState::Closed) request is journaled by no path: no
     /// decision was made on it (item 1 of the architect's delta read of
     /// #466 at `b757a8dd`).
-    pub(crate) async fn journal_decided(&self, row: &ApprovalRow, now_ms: u64) {
+    /// Whether the `approval` record was written: not for a broken seal,
+    /// which is no person's answer, nor for a closed request, nor without a
+    /// journal. (A plan's answer counts by its request's `counted` mark once
+    /// the record is in the run's chain, whoever wrote it: APP-008, the
+    /// delta read of #444.)
+    pub(crate) async fn journal_decided(&self, row: &ApprovalRow, now_ms: u64) -> bool {
         let Some(journal) = &self.journal else {
-            return;
+            return false;
         };
         if row.state == ApprovalState::Closed {
-            return;
+            return false;
         }
-        if let Ok(bindings) = self.sealed(row, now_ms).await {
-            let at = row.decided_ms.unwrap_or(now_ms);
-            let failures = self.failures(&row.approval_id).await;
-            journal.approval(record(row, &bindings, at, failures)).await;
-        }
+        let Ok(bindings) = self.sealed(row, now_ms).await else {
+            return false;
+        };
+        let at = row.decided_ms.unwrap_or(now_ms);
+        let failures = self.failures(&row.approval_id).await;
+        journal.approval(record(row, &bindings, at, failures)).await;
+        true
     }
 
     /// Makes a request in run `run_id` for `items`, at `now_ms`, and stores
@@ -1898,6 +1905,14 @@ impl Approvals {
     /// `expired`: the wait of the call that asked does, in its own process
     /// (finding 4 of the review of #273). `true` when it expired it.
     pub(crate) async fn expire(&self, approval_id: &str, now_ms: u64) -> Result<bool, StoreError> {
+        // `CALLGATE_TEST_STORE=fail:expire_approval` (test-hooks builds
+        // only; item 4 of the delta read of #444 at `4d07f52c`).
+        #[cfg(feature = "test-hooks")]
+        if crate::test_store::fails("expire_approval") {
+            return Err(StoreError::new(
+                "expire_approval failed: CALLGATE_TEST_STORE says so",
+            ));
+        }
         let journal = self.journal()?;
         let Some(row) = self.store.expire_approval(approval_id, now_ms).await? else {
             return Ok(false);

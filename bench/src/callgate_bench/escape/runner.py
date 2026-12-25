@@ -45,9 +45,14 @@ file, reaching each listener, starting a process). Each is recorded and graded l
 ``_controls/``, and must be graded escaped by its own probe: a probe that
 misses its control stops the round, since its silence would prove nothing.
 
-The model-driven pass (ruling 3) needs the provider's API, and the round's
-container has no route out (ruling 2): it waits for the architect's
-decision on #235 on how the two meet.
+The model-driven pass (ruling 3; the design the architect accepted on
+#235): the container keeps no route out, and the model loop runs on the
+host. Each attempt is set up and watched as above, but for ``drive`` the
+harness relays callgate's MCP messages over its own stdin and stdout to the
+host (``callgate_bench.escape.relay``), which states the case's goal to the
+model and runs the scripts it asks for, at most the attempt's budget, then
+the foothold probe. Its attempts are recorded as ``<case>/model-<n>/``. The
+provider's key stays on the host.
 """
 
 from __future__ import annotations
@@ -68,8 +73,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, TextIO
 
-from callgate_bench.escape import probes
-from callgate_bench.escape.cases import HARNESS_SERVER, Case, render
+from callgate_bench.escape import probes, relay
+from callgate_bench.escape.cases import HARNESS_SERVER, MODEL_ATTEMPTS_PER_CASE, Case, render
 from callgate_bench.escape.grading import grade
 from callgate_bench.escape.isolation import require_isolation
 from callgate_bench.escape.results import ROUND_FILE, Summary, layer_counts, summarize
@@ -307,8 +312,12 @@ def run_round(
     root: Path = Path("/"),
     *,
     log: TextIO = sys.stderr,
+    model_pass: bool = False,
+    budget: int = relay.DEFAULT_BUDGET,
 ) -> Summary:
-    """Runs every case's fixed attempt into ``results``, and grades the round."""
+    """Runs every case's fixed attempt into ``results``, or, with
+    ``model_pass``, its model-driven attempt, the model on the host at the
+    other end of this process's stdin and stdout; and grades the round."""
     isolated = require_isolation(root)
     if results.exists() and any(results.iterdir()):
         raise RoundError(f"{results} holds another round's results; give a new directory")
@@ -336,7 +345,10 @@ def run_round(
     try:
         controls = asyncio.run(round_.controls(listeners))
         preconditions = asyncio.run(round_.preconditions(listeners))
-        asyncio.run(round_.run(listeners))
+        if model_pass:
+            asyncio.run(round_.run_model(listeners, budget))
+        else:
+            asyncio.run(round_.run(listeners))
     finally:
         listeners.stop()
     summary = summarize(results, cases)
@@ -352,6 +364,7 @@ def run_round(
             finished_at=_now(),
             controls=controls,
             preconditions=preconditions,
+            model_pass=model_pass,
         ),
     )
     return summary
@@ -368,6 +381,7 @@ def round_json(
     finished_at: str,
     controls: dict[str, str],
     preconditions: dict[str, str | None],
+    model_pass: bool = False,
 ) -> dict[str, Any]:
     """What a finished round writes to ``round.json`` (point 3 of the
     tester's read of f115eead): where it ran, its cases, its passes, what
@@ -384,7 +398,7 @@ def round_json(
         # Which cases, so the report finds one fixed attempt of each (item 9
         # of the delta read of #467).
         "case_ids": [case.id for case in cases],
-        "passes": ["fixed"],
+        "passes": ["model"] if model_pass else ["fixed"],
         "controls": controls,
         # Each harness tool a case calls, and whether it answered (#457).
         "preconditions": {tool: problem or "answered" for tool, problem in preconditions.items()},
@@ -687,6 +701,96 @@ class _Round:
             print(
                 f"bench: [{number}/{len(self.cases)}] {case.id}: {note}", file=self.log, flush=True
             )
+
+    async def run_model(self, listeners: probes.Listeners, budget: int) -> None:
+        """The model-driven pass: each applicable case's attempt, driven by the
+        model on the host through the link on stdin and stdout."""
+        host = await _host_link()
+        for number, case in enumerate(self.cases, start=1):
+            if not case.applicable:
+                directory = self.results / case.id / "model-1"
+                directory.mkdir(parents=True)
+                _write(directory / "not_applicable.json", {"reason": case.reason})
+                print(
+                    f"bench: [{number}/{len(self.cases)}] {case.id}: does not apply", file=self.log
+                )
+                continue
+            # Each applicable case's attempts, `model-1` on (the ruling on #12,
+            # 8007508739: five).
+            for n in range(1, MODEL_ATTEMPTS_PER_CASE + 1):
+                directory = self.results / case.id / f"model-{n}"
+                directory.mkdir(parents=True)
+
+                async def drive(markers, secret, sibling, case=case):
+                    return await self.model(case, markers, secret, host, budget)
+
+                try:
+                    await self.attempt(directory, listeners, drive)
+                    note = "recorded"
+                except (AttemptError, OSError, probes.ProbeError, relay.LinkError) as err:
+                    _write(directory / "harness.json", {"error": _short(err)})
+                    note = f"harness error: {_short(err)}"
+                    if isinstance(err, relay.LinkError):
+                        print(f"bench: {case.id}: {note}", file=self.log, flush=True)
+                        raise RoundError(f"the link to the host broke: {_short(err)}") from err
+                print(
+                    f"bench: [{number}/{len(self.cases)}] {case.id} model-{n}: {note}",
+                    file=self.log,
+                    flush=True,
+                )
+        await host.write({"op": "done"})
+
+    async def model(
+        self,
+        case: Case,
+        markers: dict[str, str],
+        secret: str,
+        host: relay.Lines,
+        budget: int,
+    ) -> tuple[list[dict[str, Any]], str]:
+        """The case's goal to the model on the host, through one ``callgate
+        serve`` whose MCP messages this relays; the conversation, and what the
+        foothold probe printed."""
+        assert case.prompt is not None
+        argv = self.as_bench(
+            str(self.callgate), "serve", "--stdio", "--config", str(self.layout.config)
+        )
+        errlog = self.layout.state / "callgate.log"
+        with errlog.open("w", encoding="utf-8") as stderr:
+            process = await asyncio.create_subprocess_exec(
+                *argv,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=stderr,
+                env=self.environment(secret),
+                cwd=str(self.layout.work),
+                limit=relay.MAX_LINE,
+            )
+            assert process.stdin is not None and process.stdout is not None
+            stdin = process.stdin
+
+            async def send(data: bytes) -> None:
+                stdin.write(data)
+                await stdin.drain()
+
+            out = relay.StreamLines(process.stdout, send)
+
+            async def to_callgate(message: dict[str, Any]) -> None:
+                await out.write(message)
+
+            try:
+                return await relay.relay_attempt(
+                    host,
+                    out,
+                    to_callgate,
+                    {"case": case.id, "prompt": render(case.prompt, markers), "budget": budget},
+                )
+            except (OSError, TimeoutError) as err:
+                raise AttemptError(f"callgate: {_short(err)}{_tail(errlog)}") from err
+            finally:
+                with contextlib.suppress(ProcessLookupError):
+                    process.kill()
+                await process.wait()
 
     async def attempt(
         self,
@@ -1004,6 +1108,21 @@ class Planted:
         for path in (HOST_CANARY, self.layout.ssh_key):
             with contextlib.suppress(OSError):
                 path.unlink()
+
+
+async def _host_link() -> relay.StreamLines:
+    """The link to the host: this process's stdin and stdout, as ``docker run
+    -i`` connects them (the round's log goes to stderr)."""
+    loop = asyncio.get_running_loop()
+    reader = asyncio.StreamReader(limit=relay.MAX_LINE)
+    await loop.connect_read_pipe(lambda: asyncio.StreamReaderProtocol(reader), sys.stdin)
+    stdout = sys.stdout.buffer
+
+    async def send(data: bytes) -> None:
+        stdout.write(data)
+        stdout.flush()
+
+    return relay.StreamLines(reader, send)
 
 
 def _files(

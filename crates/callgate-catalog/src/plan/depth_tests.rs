@@ -189,11 +189,11 @@ fn app_001_measure_counts_the_depths_worked_by_hand() {
         // The module (1), the assignment (2), the one `-` (3), the `1` (4).
         // The target `x` is at 3.
         ("`x = -1`", "x = -1\n".to_owned(), 4),
-        // The module and the assignment, 21,997 `-`, the `1`:
-        // 2 + 21,997 + 1.
+        // The module and the assignment, `MAX_DEPTH - 3` `-`, the `1`:
+        // 2 + (MAX_DEPTH - 3) + 1.
         (
-            "`x = ` then 21,997 `-` then `1`",
-            format!("x = {}1\n", "-".repeat(21_997)),
+            "`x = ` then `MAX_DEPTH - 3` `-` then `1`",
+            format!("x = {}1\n", "-".repeat(MAX_DEPTH - 3)),
             MAX_DEPTH,
         ),
         // The module (1), three `if`s (2 to 4), the assignment (5), five

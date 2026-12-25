@@ -3,8 +3,10 @@
 //! deepest tree the largest script can make (shape 1, `x = a.. .. ..`,
 //! about 700,000 levels in 1 MiB), deep trees of each kind of node, and a
 //! deep chain in each field the teardown takes apart (point 2 of the
-//! tester's read of #494) are torn down on a thread with a small stack,
-//! and the bytes allocated after are back within [`MARGIN`] of before.
+//! tester's read of #494, and #501 for every field the arms of
+//! `callgate_proto::tree::Work` take apart) are torn down on a thread
+//! with a small stack, and the bytes allocated after are back within
+//! [`MARGIN`] of before.
 //!
 //! The allocator of this test binary counts the bytes it has handed out
 //! and not taken back. The file holds one test, so nothing else allocates
@@ -272,6 +274,126 @@ fn app_001_a_deep_tree_is_torn_down_without_recursion_or_a_leak() {
         (
             "a class pattern's keywords",
             case(format!("{}b{}", "C(k=".repeat(deep), ")".repeat(deep))),
+        ),
+    ]);
+    // #501 (point 6 of the tester's read 8059241233 on #494): the rest of
+    // the fields that the arms of `callgate_proto::tree::Work` take apart,
+    // one field a row. A statement's or an expression's field holds `c`; a
+    // pattern row nests the pattern itself, or holds an attribute chain
+    // where a pattern takes a dotted name. The list is made from the arms:
+    // a field that an earlier row already holds a deep chain in keeps that
+    // row. A type alias's name and a walrus's target hold only a name, so
+    // no script makes them deep.
+    let body = |head: &str| format!("{head}\n    {c}\n");
+    kinds.extend([
+        // Statements.
+        ("a function's body", body("def f():")),
+        ("a class's decorator", format!("@{c}\nclass C: pass\n")),
+        (
+            "a class's type parameter",
+            format!("class C[T: {c}]: pass\n"),
+        ),
+        ("`return`'s value", format!("def f():\n    return {c}\n")),
+        ("`del`'s target", format!("del b[{c}]\n")),
+        (
+            "a type alias's type parameter",
+            format!("type T[U: {c}] = int\n"),
+        ),
+        ("an assignment's target", format!("b[{c}] = 1\n")),
+        ("`+=`'s target", format!("b[{c}] += 1\n")),
+        ("`+=`'s value", format!("b += {c}\n")),
+        (
+            "an annotated assignment's target",
+            format!("b[{c}]: int = 1\n"),
+        ),
+        (
+            "an annotated assignment's annotation",
+            format!("b: {c} = 1\n"),
+        ),
+        ("an annotated assignment's value", format!("b: int = {c}\n")),
+        ("`for`'s target", format!("for b[{c}] in d: pass\n")),
+        ("`for`'s iterable", format!("for a in {c}: pass\n")),
+        ("`for`'s body", body("for a in b:")),
+        ("`for`'s `else`", body("for a in b:\n    pass\nelse:")),
+        ("`while`'s test", format!("while {c}: pass\n")),
+        ("`while`'s body", body("while a:")),
+        ("`while`'s `else`", body("while a:\n    pass\nelse:")),
+        ("`if`'s test", format!("if {c}: pass\n")),
+        ("`if`'s body", body("if a:")),
+        (
+            "`elif`'s test",
+            format!("if a:\n    pass\nelif {c}:\n    pass\n"),
+        ),
+        ("`elif`'s body", body("if a:\n    pass\nelif b:")),
+        ("`else`'s body", body("if a:\n    pass\nelse:")),
+        ("`with`'s body", body("with a:")),
+        (
+            "a case's body",
+            format!("match a:\n    case _:\n        {c}\n"),
+        ),
+        ("`raise`'s exception", format!("raise {c}\n")),
+        ("`raise`'s cause", format!("raise a from {c}\n")),
+        (
+            "`try`'s body",
+            format!("try:\n    {c}\nexcept:\n    pass\n"),
+        ),
+        ("a handler's body", body("try:\n    pass\nexcept:")),
+        (
+            "`try`'s `else`",
+            body("try:\n    pass\nexcept:\n    pass\nelse:"),
+        ),
+        ("`try`'s `finally`", body("try:\n    pass\nfinally:")),
+        ("`assert`'s test", format!("assert {c}\n")),
+        ("`assert`'s message", format!("assert a, {c}\n")),
+        // Expressions.
+        ("a binary operator's right side", format!("x = 1 + {c}\n")),
+        ("a conditional's test", format!("x = a if {c} else b\n")),
+        ("a conditional's body", format!("x = {c} if a else b\n")),
+        (
+            "a list comprehension's element",
+            format!("x = [{c} for a in b]\n"),
+        ),
+        (
+            "a set comprehension's element",
+            format!("x = {{{c} for a in b}}\n"),
+        ),
+        (
+            "a set comprehension's iterable",
+            format!("x = {{a for a in {c}}}\n"),
+        ),
+        ("a generator's element", format!("x = ({c} for a in b)\n")),
+        (
+            "a dict comprehension's key",
+            format!("x = {{{c}: 1 for a in b}}\n"),
+        ),
+        (
+            "a dict comprehension's value",
+            format!("x = {{1: {c} for a in b}}\n"),
+        ),
+        // Patterns.
+        (
+            "a sequence pattern",
+            case(format!("{}1{}", "[".repeat(deep), "]".repeat(deep))),
+        ),
+        (
+            "an `|` pattern",
+            case(format!("{}1{}", "(1 | ".repeat(deep), ")".repeat(deep))),
+        ),
+        (
+            "a mapping pattern's key",
+            case(format!("{{b{}: 1}}", ".c".repeat(deep))),
+        ),
+        (
+            "a mapping pattern's value",
+            case(format!("{}1{}", "{1: ".repeat(deep), "}".repeat(deep))),
+        ),
+        (
+            "a class pattern's class",
+            case(format!("b{}()", ".c".repeat(deep))),
+        ),
+        (
+            "an `as` pattern",
+            case(format!("{}1{}", "(".repeat(deep), " as b)".repeat(deep))),
         ),
     ]);
     let mut wrong = Vec::new();

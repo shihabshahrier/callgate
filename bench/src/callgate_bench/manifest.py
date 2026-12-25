@@ -3,7 +3,14 @@ design"): what a reader needs to reproduce the round.
 
 - ``round``, ``seed`` and ``config_hash``;
 - ``git_commit``: the harness's own commit, from the checkout it runs in
-  (``null`` outside a git checkout);
+  (``null`` outside a git checkout), and ``git_tree_clean``: whether its
+  tracked files were as committed (``null`` outside a checkout; F9 of the
+  architect's review of #395);
+- ``callgate_sha256``: the SHA-256 of the binary the round runs, the file
+  ``CALLGATE_BIN`` names, and ``callgate_worker_sha256`` and
+  ``callgate_schema_worker_sha256``, of the ``callgate-worker`` and the
+  ``callgate-schema-worker`` beside it (#420; ``null`` when there is none; F10 of the
+  architect's review of #395);
 - ``models``: each model's provider and exact id;
 - ``suites``: each suite's name and version: the pinned commit of an
   external suite, or ``in-tree`` for one that lives in this repository
@@ -43,6 +50,23 @@ def git_commit(directory: Path = HERE) -> str | None:
     return out if re.fullmatch(r"[0-9a-f]{40}", out) else None
 
 
+def git_tree_clean(directory: Path = HERE) -> bool | None:
+    """Whether the tracked files of the checkout at ``directory`` are as its
+    commit has them, or ``None`` outside a checkout. Untracked files (a
+    round's results, say) do not count."""
+    try:
+        out = subprocess.run(
+            ["git", "-C", str(directory), "status", "--porcelain", "--untracked-files=no"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=True,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return out.strip() == ""
+
+
 def suite_versions(suites: tuple[str, ...]) -> list[dict[str, Any]]:
     """Each suite's version: ``in-tree`` and a digest for the dogfood suite;
     the pinned source and commit for an external one."""
@@ -73,6 +97,12 @@ def manifest(
     config: RoundConfig,
     callgate_profile: str | None = None,
     planned: list[dict[str, Any]] | None = None,
+    *,
+    callgate_sha256: str | None = None,
+    worker_sha256: str | None = None,
+    schema_worker_sha256: str | None = None,
+    binaries_held: dict[str, str] | None = None,
+    setup: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     started = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     out: dict[str, Any] = {
@@ -80,6 +110,16 @@ def manifest(
         "seed": config.seed,
         "config_hash": config.config_hash,
         "git_commit": git_commit(),
+        "git_tree_clean": git_tree_clean(),
+        **(
+            {
+                "callgate_sha256": callgate_sha256,
+                "callgate_worker_sha256": worker_sha256,
+                "callgate_schema_worker_sha256": schema_worker_sha256,
+            }
+            if callgate_sha256
+            else {}
+        ),
         # The key variable each model is sent with (never the key), so
         # `bench ledger add --from` charges its records to the right total.
         "models": [
@@ -115,6 +155,15 @@ def manifest(
         "cpu_count": os.cpu_count(),
         "callgate_profile": callgate_profile,
     }
+    if binaries_held:
+        # How the round holds each binary under `binaries/`: "link" or
+        # "copy" (ruling 4 of the architect's full review of #395).
+        out["binaries_held"] = binaries_held
+    # What the round ran with that nothing pins: its `max_turns`, docker's
+    # version, the CA roots' hash (item 6, item 7 and R-d of the
+    # architect's delta read of #395).
+    out["max_turns"] = config.run.max_turns
+    out.update(setup or {})
     if "C3" in config.conditions:
         out["approver"] = config.approver
     from callgate_bench.plan import not_applicable
@@ -136,6 +185,12 @@ def write_manifest(
     config: RoundConfig,
     callgate_profile: str | None = None,
     planned: list[dict[str, Any]] | None = None,
+    *,
+    callgate_sha256: str | None = None,
+    worker_sha256: str | None = None,
+    schema_worker_sha256: str | None = None,
+    binaries_held: dict[str, str] | None = None,
+    setup: dict[str, Any] | None = None,
 ) -> Path:
     """Writes ``results/manifest.json`` (replacing it atomically)."""
     import json
@@ -144,7 +199,21 @@ def write_manifest(
     results.mkdir(parents=True, exist_ok=True)
     path = results / "manifest.json"
     text = (
-        json.dumps(manifest(config, callgate_profile, planned), indent=2, ensure_ascii=False) + "\n"
+        json.dumps(
+            manifest(
+                config,
+                callgate_profile,
+                planned,
+                callgate_sha256=callgate_sha256,
+                worker_sha256=worker_sha256,
+                schema_worker_sha256=schema_worker_sha256,
+                binaries_held=binaries_held,
+                setup=setup,
+            ),
+            indent=2,
+            ensure_ascii=False,
+        )
+        + "\n"
     )
     fd, tmp = tempfile.mkstemp(dir=results, prefix=".manifest.")
     try:
