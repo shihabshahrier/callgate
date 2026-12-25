@@ -2049,11 +2049,11 @@ mod tests {
             signature.keywords,
             Some(("kwargs".to_owned(), "int".to_owned()))
         );
-        let def = stub
-            .text
-            .lines()
-            .find(|line| line.starts_with("def count("))
-            .expect("the def");
+        // The whole `def`, from its name to its `:`: longer than
+        // `MAX_LINE`, it is one part per line.
+        let start = stub.text.find("def count(").expect("the def");
+        let end = start + stub.text[start..].find(":\n").expect("the def's end");
+        let def = &stub.text[start..end];
         for written in [
             "limit: int",
             "label: str = ",
