@@ -2105,6 +2105,9 @@ mod tests {
     use std::collections::HashSet;
     use std::fmt::Write as _;
 
+    /// #407: a plan request's body within the callback's limit.
+    mod body_bound;
+
     const NOW_MS: u64 = 1_793_982_600_000;
     const TIMEOUT: Duration = Duration::from_secs(600);
     const TIMEOUT_MS: u64 = 600_000;

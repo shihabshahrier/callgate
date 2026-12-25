@@ -77,6 +77,9 @@ jsonschema.workspace = true
 # The schema work in this process, for unit tests that build `Calls` (#347):
 # `callgate` itself never links `jsonschema` (`cargo xtask schema-deps`).
 callgate-schema.workspace = true
+# A plan request's body within its limit, whatever the policy holds
+# (approvals/tests/body_bound.rs, #407).
+proptest.workspace = true
 # A fake worker's directory, in a temporary directory (script.rs tests).
 tempfile.workspace = true
 # Captures the budget ledger's warning in a unit test (budgets.rs, GAT-007).

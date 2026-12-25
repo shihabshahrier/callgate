@@ -639,6 +639,7 @@ dependencies = [
  "jsonschema",
  "nix",
  "opentelemetry-proto",
+ "proptest",
  "prost",
  "reqwest",
  "rmcp",
