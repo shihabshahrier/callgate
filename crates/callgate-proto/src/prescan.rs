@@ -1322,4 +1322,58 @@ mod tests {
         // The right closer still closes its level.
         assert_eq!(scan(&format!("x = {}\n", "f(),".repeat(201))), Ok(()));
     }
+
+    /// `n` tokens (at least 3 when odd), in `pass` statements of two
+    /// tokens each (`pass` and its line's end), and one of three (`-a`)
+    /// for an odd `n`.
+    fn statements(n: usize) -> String {
+        if n % 2 == 0 {
+            "pass\n".repeat(n / 2)
+        } else {
+            format!("{}-a\n", "pass\n".repeat((n - 3) / 2))
+        }
+    }
+
+    /// The ruling on #251's 1 MiB finding: what the token bound counts, on
+    /// scripts counted by hand. A name, `=`, a string and a line's end are
+    /// four tokens, however long the string; a comment, a blank line and a
+    /// line break inside brackets are none; an indented block's start and
+    /// end are one each.
+    #[test]
+    fn exe_005_the_token_bound_counts_tokens_not_bytes() {
+        let within = |tokens: usize| Bounds { tokens, ..B };
+        let long = format!(
+            "x = \"{}\"  # {}\n\n\n",
+            "s".repeat(500_000),
+            "c".repeat(500_000)
+        );
+        assert_eq!(prescan(&long, &within(4)), Ok(()));
+        assert_eq!(prescan(&long, &within(3)), Err(Exceeded::Tokens));
+        // `x`, `=`, `(`, `1`, `,`, `2`, `,`, `)` and the line's end: the
+        // line breaks inside the brackets are uncounted.
+        let broken = "x = (\n    1,\n    2,\n)\n";
+        assert_eq!(prescan(broken, &within(9)), Ok(()));
+        assert_eq!(prescan(broken, &within(8)), Err(Exceeded::Tokens));
+        // `if` `a` `:`, the line's end, the block's start, `b`, its line's
+        // end and the block's end.
+        let block = "if a:\n    b\n";
+        assert_eq!(prescan(block, &within(8)), Ok(()));
+        assert_eq!(prescan(block, &within(7)), Err(Exceeded::Tokens));
+    }
+
+    /// The type check's token bound, at it and one token past it.
+    #[test]
+    fn exe_005_the_token_bound_holds_at_its_limit() {
+        assert_eq!(scan(&statements(B.tokens)), Ok(()));
+        assert_eq!(scan(&statements(B.tokens + 1)), Err(Exceeded::Tokens));
+    }
+
+    /// The plan's bounds count no tokens: a 1 MiB script of short
+    /// statements, past the type check's token bound, passes them.
+    #[test]
+    fn exe_005_the_plan_counts_no_tokens() {
+        let mib = "a\n".repeat(crate::MAX_SCRIPT_BYTES / 2);
+        assert_eq!(scan(&mib), Err(Exceeded::Tokens));
+        assert_eq!(prescan(&mib, &Bounds::PLAN), Ok(()));
+    }
 }

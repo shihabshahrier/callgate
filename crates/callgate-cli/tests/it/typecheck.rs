@@ -984,3 +984,41 @@ async fn exe_005_a_wrong_argument_named_in_any_script_is_refused(#[case] name: &
     .await;
     assert_type_error(&after, &["\"repository\""]);
 }
+
+// --- the ruling on #251's 1 MiB finding: the type check's token bound -------------------------
+
+/// The architect's ruling on #251's 1 MiB finding: a script one token past
+/// the type check's token bound runs unchecked, as `bounds`, and is not a
+/// failure of the checker: three such scripts in a row count no pause, so
+/// the next ordinary script is checked, and its wrong argument refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn exe_005_scripts_past_the_token_bound_run_unchecked_and_count_no_pause() {
+    let project = Project::new("code");
+    let (_serve, client) = project.serve().await;
+    // `print`, `(`, `"ran"`, `)` and the end: five tokens after the
+    // `pass` statements, two each, and an odd rest ends with `-1`, three.
+    let past = callgate_proto::prescan::Bounds::TYPE_CHECK.tokens + 1;
+    let rest = past - 5;
+    let filler = if rest % 2 == 0 {
+        "pass\n".repeat(rest / 2)
+    } else {
+        format!("{}-1\n", "pass\n".repeat((rest - 3) / 2))
+    };
+    let script = format!("{filler}print(\"ran\")\n");
+    for n in 1..=3 {
+        let result = run(&client, &script).await;
+        assert_ne!(result.is_error, Some(true), "script {n}: {}", text(&result));
+        assert!(text(&result).contains("ran"), "script {n}: {}", text(&result));
+        let type_check = project.newest_run()["run"]["type_check"].clone();
+        assert_eq!(type_check["state"], json!("unchecked"), "script {n}: {type_check}");
+        assert_eq!(type_check["cause"], json!("bounds"), "script {n}: {type_check}");
+        assert!(type_check.get("failures").is_none(), "script {n}: {type_check}");
+    }
+    let result = run(
+        &client,
+        "repo.create_pull_request(owner=\"acme\", repository=\"docs\", title=\"t\", head=\"h\", base=\"b\")\n",
+    )
+    .await;
+    assert_type_error(&result, &["Line 1", "\"repository\""]);
+    assert_eq!(project.calls_received(), 0);
+}

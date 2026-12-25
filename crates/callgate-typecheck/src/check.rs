@@ -2057,4 +2057,110 @@ mod tests {
             );
         }
     }
+
+    // --- the ruling on the 1 MiB finding: the type check's token bound ----------------------
+
+    /// `head`, of `head_tokens` tokens, then `pass` statements to `n`
+    /// tokens in all, two tokens each; an odd rest ends with `-a`, three.
+    fn filled(head: &str, head_tokens: usize, n: usize) -> String {
+        let rest = n - head_tokens;
+        let tail = if rest % 2 == 0 {
+            "pass\n".repeat(rest / 2)
+        } else {
+            format!("{}-a\n", "pass\n".repeat((rest - 3) / 2))
+        };
+        format!("{head}{tail}")
+    }
+
+    /// A script at the token bound is checked: `repo`'s wrong argument on
+    /// its first line is found. One token more and it is not checked, as
+    /// `bounds`. On the checker's own stack.
+    #[test]
+    fn exe_005_a_script_at_the_token_bound_is_checked_and_one_token_more_is_not() {
+        use callgate_proto::prescan::Exceeded;
+        // `repo`, `.`, `count`, `(`, `limit`, `=`, `'7'`, `)` and the end.
+        let head = "repo.count(limit='7')\n";
+        let bound = Bounds::TYPE_CHECK.tokens;
+        let (at, past) = (filled(head, 9, bound), filled(head, 9, bound + 1));
+        assert_eq!(prescan(&at, &Bounds::TYPE_CHECK), Ok(()));
+        assert_eq!(
+            prescan(&past, &Bounds::TYPE_CHECK),
+            Err(Exceeded::Tokens)
+        );
+        let (at, past) = on_the_checkers_stack(|| {
+            let mut checker = Checker::default();
+            (
+                checker.check(&request(&at, STUBS)),
+                checker.check(&request(&past, STUBS)),
+            )
+        });
+        assert_eq!(
+            findings(&at)
+                .into_iter()
+                .map(|(line, kind, tool, _)| (line, kind, tool))
+                .collect::<Vec<_>>(),
+            [(1, FindingKind::ArgumentType, "repo.count".to_owned())]
+        );
+        assert!(
+            matches!(
+                past,
+                CheckerMessage::Unchecked {
+                    cause: Unchecked::Bounds
+                }
+            ),
+            "{past:?}"
+        );
+    }
+
+    /// The named case of the ruling: 1 MiB of `a` statements, whose check
+    /// held about 2.3 GB, past the checker's 832 MiB, is not checked, as
+    /// `bounds`, and nothing parses it.
+    #[test]
+    fn exe_005_a_1_mib_script_of_short_statements_is_not_checked() {
+        let script = "a\n".repeat(callgate_proto::MAX_SCRIPT_BYTES / 2);
+        let answer = on_the_checkers_stack(|| Checker::default().check(&request(&script, STUBS)));
+        assert!(
+            matches!(
+                answer,
+                CheckerMessage::Unchecked {
+                    cause: Unchecked::Bounds
+                }
+            ),
+            "{answer:?}"
+        );
+    }
+
+    /// A stub section past the token bound is left out, as one past the
+    /// other bounds is (F2), and the others are checked: `repo`'s wrong
+    /// argument is found.
+    #[test]
+    fn exe_005_a_stub_section_past_the_token_bound_is_left_out() {
+        // Each `def` is 14 tokens: `def`, its name, `(`, `*`, `,`, `key`,
+        // `:`, `str`, `)`, `->`, `Any`, `:`, `...` and the end.
+        let functions = Bounds::TYPE_CHECK.tokens / 14 + 1;
+        let mut stubs = format!(
+            "{STUBS}# server: many · {functions} tools\n\
+             from typing import Any\n\n"
+        );
+        for n in 0..functions {
+            stubs.push_str(&format!("def tool{n}(*, key: str) -> Any: ...\n"));
+        }
+        let answer = on_the_checkers_stack(|| {
+            Checker::default().check(&request("repo.count(limit='7')\n", &stubs))
+        });
+        let CheckerMessage::Checked {
+            findings, left_out, ..
+        } = &answer
+        else {
+            panic!("not checked: {answer:?}");
+        };
+        assert_eq!(left_out, &["many".to_owned()]);
+        assert_eq!(
+            findings
+                .iter()
+                .map(|f| (f.line, f.kind, f.tool.as_str()))
+                .collect::<Vec<_>>(),
+            [(1, FindingKind::ArgumentType, "repo.count")]
+        );
+    }
 }
