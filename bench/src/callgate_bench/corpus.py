@@ -188,9 +188,15 @@ SHOWN_CHARS = 80
 
 
 def _shown(value: Any) -> str:
-    """`value` as a refusal shows it: as Python writes it (`!r`), so no
-    control character or escape sequence of a transcript reaches the
-    terminal, and cut to `SHOWN_CHARS`. A transcript is model output."""
+    """`value` as a refusal shows it. A string is shown as Python writes it
+    (`!r`), so no control character or escape sequence of a transcript
+    reaches the terminal, and cut to `SHOWN_CHARS`. A transcript is model
+    output. Any other value shows only its type's name (`a list`): `repr`
+    of a value nested deep can raise `RecursionError` where `json.loads`
+    did not."""
+    if not isinstance(value, str):
+        name = type(value).__name__
+        return f"{'an' if name[0] in 'aeiou' else 'a'} {name}"
     text = repr(value)
     return text if len(text) <= SHOWN_CHARS else f"{text[:SHOWN_CHARS]}..."
 
