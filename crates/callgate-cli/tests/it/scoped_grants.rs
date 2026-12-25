@@ -5346,3 +5346,76 @@ async fn app_004_each_approved_request_of_a_resumed_batch_allowed_outright_has_i
         "{now:?}: ask 2's spends"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_002_a_denied_request_of_a_resumed_batch_has_its_record_once_beside_a_call_allowed_outright()
+ {
+    // The architect's read of 45ebf62b on #503 (8063193139): the third
+    // reader of the run-wide `answer_journaled` bit, `refused_before`
+    // (calls.rs:2794, ask.rs:1016). A stored batch `[ask 1, ask 2]` with
+    // `denials_per_run` at its default: ask 1 approved, ask 2 denied by a
+    // person, after the short wait. Before the resume, rule `updates`
+    // allows ask 1 outright; nothing ends the run before ask 2 is decided.
+    // Ask 1's call goes out, allowed by the rule, its approval unspent; ask
+    // 2's is refused and never sent. Each request a person answered has its
+    // `approval` record once (gate.md): ask 2's says denied.
+    let setup = Setup::new("code", "");
+    stored_at_once(&setup);
+    let (child, client) = setup.serve(&[]).await;
+    let mut watch = setup.watch();
+    let first = direct(&client, "c-1", "execute_code", update_then_pr("first"))
+        .await
+        .expect("task");
+    assert_eq!(code_of(&first), "approval_pending", "{first}");
+    let (a, b) = (watch.next().await, watch.next().await);
+    let (update, pr) = if a.to_string().contains("gh.update_repo") {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    let run_one = run_of(&pr);
+    watch
+        .answer(json!({"id": update["id"], "answer": "approve"}))
+        .await;
+    watch.deny(&pr).await;
+    until_answered(&setup).await;
+    stop(child, client).await;
+    updates_allowed(&setup);
+    let (child, client) = setup.serve(&[]).await;
+    let resumed = resume_in(&client, "c-1", &run_one).await;
+    stop(child, client).await;
+
+    let entries = journal_entries(setup.path()).await;
+    let chain = chain_of(&entries, &run_one);
+    assert_ne!(
+        code_of(&resumed),
+        "approval_pending",
+        "{resumed}; run 1: {chain:#?}"
+    );
+    assert_eq!(
+        setup.received("update_repo").len(),
+        1,
+        "ask 1's update; run 1: {chain:#?}"
+    );
+    assert_eq!(
+        titles(&setup),
+        Vec::<Value>::new(),
+        "ask 2's pull request was sent; run 1: {chain:#?}"
+    );
+    let denied = records_of(&entries, &pr["id"]);
+    assert_eq!(
+        denied.len(),
+        1,
+        "ask 2's `approval` records: {denied:?}; run 1: {chain:#?}"
+    );
+    assert_eq!(denied[0]["response"], "denied", "ask 2: {denied:?}");
+    let approved = records_of(&entries, &update["id"]);
+    assert_eq!(
+        approved.len(),
+        1,
+        "ask 1's `approval` records: {approved:?}; run 1: {chain:#?}"
+    );
+    assert_eq!(approved[0]["response"], "approved", "ask 1: {approved:?}");
+    assert_eq!(spends_of(&setup, &update["id"]).await, 0, "ask 1's spends");
+    assert_eq!(spends_of(&setup, &pr["id"]).await, 0, "ask 2's spends");
+}
