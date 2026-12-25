@@ -428,6 +428,23 @@ pub(crate) enum AtStop {
     Broken,
 }
 
+/// A run being stored again under `held` ([`Suspensions::put`]): dropped
+/// with the row not stored, its records are written under `held` as before.
+struct Storing<'a> {
+    journal: &'a Journal,
+    run_id: &'a str,
+    held: &'a Held,
+    stored: bool,
+}
+
+impl Drop for Storing<'_> {
+    fn drop(&mut self) {
+        if !self.stored {
+            self.journal.under_claim(self.run_id, self.held);
+        }
+    }
+}
+
 /// Where suspended runs are kept, and what seals them.
 pub(crate) struct Suspensions {
     store: Arc<dyn SuspendedStore>,
@@ -879,8 +896,11 @@ impl Suspensions {
 
     /// Removes run `run_id`'s row: it ended on its request's refusal (A8).
     pub(crate) async fn remove(&self, run_id: &str) {
-        if let Err(error) = self.store.delete_suspended(run_id).await {
-            tracing::warn!(run_id, error = %error, "an ended run's row could not be removed");
+        match self.store.delete_suspended(run_id).await {
+            Ok(()) => self.journal.leave_run(run_id),
+            Err(error) => {
+                tracing::warn!(run_id, error = %error, "an ended run's row could not be removed");
+            }
         }
     }
 
@@ -930,7 +950,9 @@ impl Suspensions {
 
     /// Claims run `run_id`'s row for request `approval_id`, under a lease:
     /// once, and again only once the lease passed with no answer kept (A2
-    /// of the review of #280).
+    /// of the review of #280). The run's records of this process are then
+    /// written under that claim ([`Journal::under_claim`]), as after every
+    /// claim here.
     pub(crate) async fn take(
         &self,
         run_id: &str,
@@ -940,7 +962,14 @@ impl Suspensions {
             claimer: self.claimer.clone(),
             now_ms: self.now_ms(),
         };
-        self.store.take_suspended(run_id, approval_id, &claim).await
+        let taken = self
+            .store
+            .take_suspended(run_id, approval_id, &claim)
+            .await?;
+        if let Some(row) = &taken {
+            self.journal.under_claim(run_id, &row.held());
+        }
+        Ok(taken)
     }
 
     /// [`take`](Self::take), with whether the row was taken when the claim
@@ -956,9 +985,14 @@ impl Suspensions {
             claimer: self.claimer.clone(),
             now_ms: self.now_ms(),
         };
-        self.store
+        let taken = self
+            .store
             .claim_suspended(run_id, approval_id, &claim)
-            .await
+            .await?;
+        if let Some((row, _)) = &taken {
+            self.journal.under_claim(run_id, &row.held());
+        }
+        Ok(taken)
     }
 
     /// Whether the claim `held` still holds run `run_id`'s row (rule 3 of
@@ -967,16 +1001,14 @@ impl Suspensions {
     /// keeps no answer. Within its lease another claim takes the row only
     /// after this claim gave it back (`give_back` or `end_lease`), which
     /// its own claimer does; past its lease, any claim may. A row that
-    /// cannot be read is taken as held: the end is journaled, and keeping
-    /// it compares the claim.
+    /// cannot be read is taken as held: the store compares the claim again.
     ///
-    /// The check is by clock and the answer's write after it is by
-    /// compare-and-set, so a claimer that stalls between the two, past its
-    /// lease, while another claim takes the row, still journals its
-    /// `run_finished`, and writes no answer: the chain then holds two
-    /// ends. That remainder is the one data.md's "Suspended runs" names
-    /// for a claimer that stops between its end and its answer, and
-    /// readers of the chain handle it (#402); nothing more guards it here.
+    /// The check is by clock, and saves a claimer that lost its row the
+    /// work of an end. What makes the end safe is the write: every record
+    /// of a claimed run is stored under its claim, checked in the write's
+    /// transaction ([`Journal::under_claim`]), so a claimer that stalls
+    /// after this check, past its lease, journals nothing once another
+    /// claim has the row (#435, part 3).
     pub(crate) async fn still_holds(&self, run_id: &str, held: &Held) -> bool {
         if self.now_ms() < held.lease_until_ms {
             return true;
@@ -989,6 +1021,19 @@ impl Suspensions {
                 true
             }
         }
+    }
+
+    /// Whether what this process journaled for run `run_id` under `held`
+    /// was dropped because another claim has the row, once it is all
+    /// written ([`Journal::under_claim`]).
+    pub(crate) async fn end_lost(&self, run_id: &str, held: Option<&Held>) -> bool {
+        // A record not stored for another reason is `flush`'s to report.
+        let _ = self.journal.flush_run(run_id).await;
+        let lost = self.journal.claim_lost(run_id);
+        if lost && let Some(held) = held {
+            self.journal.leave_claim(run_id, held);
+        }
+        lost
     }
 
     /// Claims run `run_id`'s row to end it, reading none of its columns:
@@ -1013,9 +1058,13 @@ impl Suspensions {
         } else {
             self.store.claim_to_end(run_id, &claim).await?
         };
-        Ok(claimed.then(|| Held {
-            claimer: claim.claimer,
-            lease_until_ms: claim.now_ms.saturating_add(LEASE_GRACE_MS),
+        Ok(claimed.then(|| {
+            let held = Held {
+                claimer: claim.claimer,
+                lease_until_ms: claim.now_ms.saturating_add(LEASE_GRACE_MS),
+            };
+            self.journal.under_claim(run_id, &held);
+            held
         }))
     }
 
@@ -1028,7 +1077,12 @@ impl Suspensions {
     /// was given back.
     pub(crate) async fn give_back(&self, run_id: &str, held: &Held) -> bool {
         match self.store.give_back(run_id, held).await {
-            Ok(given) => given,
+            Ok(given) => {
+                if given {
+                    self.journal.leave_claim(run_id, held);
+                }
+                given
+            }
             Err(error) => {
                 tracing::warn!(run_id, error = %error, "a stored run's claim could not be given back");
                 false
@@ -1046,7 +1100,12 @@ impl Suspensions {
     /// as it is: the lease then frees it. `true` when it was ended.
     pub(crate) async fn end_lease(&self, run_id: &str, held: &Held) -> bool {
         match self.store.end_lease(run_id, held).await {
-            Ok(ended) => ended,
+            Ok(ended) => {
+                if ended {
+                    self.journal.leave_claim(run_id, held);
+                }
+                ended
+            }
             Err(error) => {
                 tracing::warn!(run_id, error = %error, "a stored run's claim could not be ended");
                 false
@@ -1087,6 +1146,7 @@ impl Suspensions {
             Ok(true) => {
                 row.wall_ms = wall_ms;
                 row.lease_until_ms = lease_until_ms;
+                self.journal.under_claim(&row.run_id, &row.held());
             }
             Ok(false) => {}
             Err(error) => {
@@ -1161,7 +1221,10 @@ impl Suspensions {
             (Err(error), _) => Err(error),
         };
         match result {
-            Ok(true) => true,
+            Ok(true) => {
+                self.journal.leave_claim(run_id, held);
+                true
+            }
             Ok(false) => {
                 tracing::warn!(
                     run_id,
@@ -1212,6 +1275,18 @@ impl Suspensions {
         // The results the run made so far go through the journal's queue:
         // stored before the run is, so a resume finds them (data.md,
         // "Recorded results").
+        //
+        // What is queued from here is no longer the claim's, which the
+        // store ends; it is again if the row is not stored.
+        let storing = held.map(|held| Storing {
+            journal: &self.journal,
+            run_id: &snapshot.run_id,
+            held,
+            stored: false,
+        });
+        if let Some(storing) = &storing {
+            storing.journal.leave_claim(storing.run_id, storing.held);
+        }
         self.journal
             .flush()
             .await
@@ -1292,6 +1367,9 @@ impl Suspensions {
             .map_err(|error| error.to_string())?;
         if !stored {
             return Ok(false);
+        }
+        if let Some(mut storing) = storing {
+            storing.stored = true;
         }
         if snapshot.minted && !self.minted_said.swap(true, Ordering::Relaxed) {
             tracing::warn!(
@@ -1541,6 +1619,13 @@ impl RowHold {
         holds
     }
 
+    /// Whether the end just journaled for run `run_id` was dropped because
+    /// another claim has its row ([`Journal::under_claim`]): the run ends
+    /// there, and this one answers as a claimer that lost its claim.
+    pub(crate) async fn end_lost(&self, suspensions: &Suspensions, run_id: &str) -> bool {
+        self.is_stored() && suspensions.end_lost(run_id, self.held().as_ref()).await
+    }
+
     /// Keeps `kept`, run `run_id`'s end, on its row when it has one, under
     /// the claim it took the row with: `false` when nothing was kept,
     /// because another claim took the row (rule 3). A run that has a row
@@ -1759,8 +1844,18 @@ impl<'a> Suspend<'a> {
     }
 
     /// Keeps the run's final answer and the taint it carries for every
-    /// later `resume_run`, when the run has a row.
-    pub(crate) async fn answered(&self, kept: &Kept) {
+    /// later `resume_run`, when the run has a row, once its end is stored.
+    /// `false`, and nothing kept, when another claim took the run before
+    /// its end was stored ([`RowHold::end_lost`]).
+    #[must_use = "a run whose claim was lost answers as `lost_claim` does"]
+    pub(crate) async fn answered(&self, kept: &Kept) -> bool {
+        if self
+            .stored
+            .end_lost(self.suspensions, &self.snapshot.run_id)
+            .await
+        {
+            return false;
+        }
         self.stored
             .keep(
                 self.suspensions,
@@ -1769,6 +1864,7 @@ impl<'a> Suspend<'a> {
                 kept,
             )
             .await;
+        true
     }
 
     /// Claims the stored run for `approval_id`: `Ok(true)` once, for the

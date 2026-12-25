@@ -1016,6 +1016,9 @@ impl Calls {
         // the same call after it is a new call (an approval permits once,
         // I3).
         if let Some(storing) = storing {
+            if storing.stored.end_lost(storing.suspensions, run_id).await {
+                return lost_claim(self, storing.suspensions, run_id, claim, from).await;
+            }
             storing
                 .stored
                 .keep(
@@ -1106,6 +1109,9 @@ impl Calls {
                 unopened.is_none().then_some((SEQUENCE, cause)),
             )
             .await;
+        if suspensions.end_lost(&row.run_id, Some(&row.held())).await {
+            return lost_claim(self, suspensions, &row.run_id, claim, from).await;
+        }
         suspensions
             .keep_answer(&row.run_id, &row.user, &row.held(), &ended.kept)
             .await;

@@ -1081,8 +1081,12 @@ impl Scripts {
             let ended = calls
                 .refuse_script_kept(run_id, stored.claim(), end, &answer)
                 .await;
-            if let Some(suspend) = keeps {
-                suspend.answered(&ended.kept).await;
+            if let Some(suspend) = keeps
+                && !suspend.answered(&ended.kept).await
+            {
+                return Err(
+                    lost_claim(calls, suspend.suspensions, run_id, stored.claim(), from).await,
+                );
             }
             Err::<Option<String>, CallToolResult>(ended.answer)
         };
@@ -2184,8 +2188,10 @@ impl Scripts {
                     Some((seq, Some("replay_diverged".to_owned()))),
                 )
                 .await;
-            if let Some(suspend) = suspend {
-                suspend.answered(&ended.kept).await;
+            if let Some(suspend) = suspend
+                && !suspend.answered(&ended.kept).await
+            {
+                return lost_claim(calls, suspend.suspensions, &run_id, claim, client).await;
             }
             return ended.answer;
         }
@@ -2299,8 +2305,11 @@ impl Scripts {
                             None,
                         )
                         .await;
-                    if let Some(suspend) = suspend {
-                        suspend.answered(&ended.kept).await;
+                    if let Some(suspend) = suspend
+                        && !suspend.answered(&ended.kept).await
+                    {
+                        return lost_claim(calls, suspend.suspensions, &run_id, claim, client)
+                            .await;
                     }
                     return ended.answer;
                 }
@@ -2349,8 +2358,10 @@ impl Scripts {
                         Some(error.code().as_str()),
                     )
                     .await;
-                if let Some(suspend) = suspend {
-                    suspend.answered(&ended.kept).await;
+                if let Some(suspend) = suspend
+                    && !suspend.answered(&ended.kept).await
+                {
+                    return lost_claim(calls, suspend.suspensions, &run_id, claim, client).await;
                 }
                 return ended.answer;
             }
@@ -2450,8 +2461,11 @@ impl Scripts {
                             Some((seq, cause)),
                         )
                         .await;
-                    if let Some(suspend) = suspend {
-                        suspend.answered(&ended.kept).await;
+                    if let Some(suspend) = suspend
+                        && !suspend.answered(&ended.kept).await
+                    {
+                        return lost_claim(calls, suspend.suspensions, &run_id, claim, client)
+                            .await;
                     }
                     return ended.answer;
                 }
@@ -2503,8 +2517,10 @@ impl Scripts {
                 None,
             )
             .await;
-        if let Some(suspend) = suspend {
-            suspend.answered(&ended.kept).await;
+        if let Some(suspend) = suspend
+            && !suspend.answered(&ended.kept).await
+        {
+            return lost_claim(calls, suspend.suspensions, &run_id, claim, client).await;
         }
         ended.answer
     }
@@ -3774,6 +3790,9 @@ async fn unjoinable(
             None,
         )
         .await;
+    if suspensions.end_lost(run_id, Some(&held)).await {
+        return error_result(&join_unavailable(one_call));
+    }
     suspensions
         .keep_answer(run_id, LOCAL_USER, &held, &ended.kept)
         .await;
@@ -4341,6 +4360,15 @@ pub(crate) async fn end_claimed_missing(
         );
         return Some(error_result(&crate::calls::stale_claim(run_id)));
     }
+    // Nor does a claimer whose claim another process took since it read the
+    // chain (#435, part 3): not a closed request, nor an `approval` record.
+    if !suspensions.still_holds(run_id, &held).await {
+        tracing::warn!(
+            run_id,
+            "another claim took the run before its end; it is not ended here"
+        );
+        return None;
+    }
     let entries = chain.entries();
     let stored = suspensions.open(row).ok();
     // Settled, or the first call that is not (item 2 of the delta read at
@@ -4422,6 +4450,11 @@ pub(crate) async fn end_claimed_missing(
         // at `b757a8dd`).
         Err(withheld) => return Some(withheld.answer),
     };
+    // Another claim took the run while its end was written: the store took
+    // none of it.
+    if suspensions.end_lost(run_id, Some(&held)).await {
+        return None;
+    }
     if let Err(error) = calls.journal().flush_run(run_id).await {
         tracing::warn!(
             run_id,
@@ -4700,6 +4733,17 @@ async fn end_refused(
     };
     hold_if_asked("ending_chain_read").await;
     let held = taken.held();
+    // Its claim is checked before anything is written for the run (#435,
+    // part 3): a request is expired, a plan claimed and an answer journaled
+    // only by the claimer that holds the row.
+    if !suspensions.still_holds(run_id, &held).await {
+        tracing::warn!(
+            run_id,
+            "another claim took the run before its end; it is not ended here"
+        );
+        calls.release(run_id, claim);
+        return None;
+    }
     // The conversation the run started in, as its stored run names it (F2),
     // and whether it waited for its plan: such a run ran nothing, and its
     // refusal says the script was not run (#397).
@@ -4838,8 +4882,14 @@ async fn end_refused(
                 .approval_id(approval_id),
         )
         .await;
+    // Another claim took the run while its end was written: the store took
+    // none of it.
+    let lost = suspensions.end_lost(run_id, Some(&held)).await;
     calls.release(run_id, claim);
-    if let Err(error) = calls.journal().flush().await {
+    if lost {
+        return None;
+    }
+    if let Err(error) = calls.journal().flush_run(run_id).await {
         tracing::warn!(run_id, error = %error, "an ended run could not be recorded");
         return Some(answer);
     }

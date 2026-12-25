@@ -1354,11 +1354,36 @@ struct Shared {
     /// rather than let a later resume here write to a run whose records
     /// were refused.
     failed_runs: Mutex<HashSet<String>>,
+    /// The claim this process holds on a stored run's row, by run id
+    /// ([`Journal::under_claim`]).
+    claims: Mutex<HashMap<String, RunClaim>>,
     /// A store error not yet reported by `flush`.
     unreported_error: Mutex<Option<String>>,
 }
 
+/// A claim this process's records of a stored run are written under.
+struct RunClaim {
+    held: Held,
+    /// The store dropped a record of the run: another claim has its row.
+    lost: bool,
+}
+
 impl Shared {
+    /// The claim a record of run `run_id` queued now is written under.
+    fn claim_of(&self, run_id: &str) -> Option<Held> {
+        lock(&self.claims)
+            .get(run_id)
+            .map(|claim| claim.held.clone())
+    }
+
+    /// Run `run_id`'s records are no longer written under `held`.
+    fn leave(&self, run_id: &str, held: &Held) {
+        let mut claims = lock(&self.claims);
+        if claims.get(run_id).is_some_and(|claim| claim.held == *held) {
+            claims.remove(run_id);
+        }
+    }
+
     /// Counts a `what` (a call, a rejected call, a decision, a result)
     /// written redacted and with no MAC key, and logs an error at most once per
     /// [`NO_MAC_KEY_ERROR_INTERVAL`], with the count since the last and no
@@ -1396,6 +1421,8 @@ enum Item {
         run_id: String,
         at_ms: u64,
         body: Body,
+        /// The claim it is written under, as it was queued.
+        held: Option<Box<Held>>,
     },
     Flush(oneshot::Sender<()>),
     /// Drops what the writer keeps for a run, once every record before it
@@ -1472,6 +1499,7 @@ impl Journal {
             redacted_without_mac_key: AtomicU64::new(0),
             no_mac_key_error: Mutex::new((None, 0)),
             failed_runs: Mutex::new(HashSet::new()),
+            claims: Mutex::new(HashMap::new()),
             unreported_error: Mutex::new(None),
         });
         let writer = Writer {
@@ -1779,7 +1807,45 @@ impl Journal {
     /// with no record that says so: a live run that lost its claim to a
     /// resume elsewhere (#393).
     pub fn forget(&self, run_id: &str) {
+        lock(&self.shared.claims).remove(run_id);
         self.push(Item::Forget(run_id.to_owned()), false);
+    }
+
+    /// From here each record of stored run `run_id` is written under
+    /// `held`, the claim this process took its row with (#435, part 3): the
+    /// store writes it only while that claim holds the row, in one
+    /// transaction, whatever this process's clock says. A record of a claim
+    /// that is lost is dropped, with every record queued beside it; a
+    /// decision's caller gets an error, so its call is not sent; and
+    /// [`ensure_writable`](Self::ensure_writable) refuses the run here.
+    /// Another run's `flush` hears nothing of it.
+    pub fn under_claim(&self, run_id: &str, held: &Held) {
+        lock(&self.shared.claims).insert(
+            run_id.to_owned(),
+            RunClaim {
+                held: held.clone(),
+                lost: false,
+            },
+        );
+    }
+
+    /// Run `run_id`'s records are no longer written under `held`, which its
+    /// claimer gave up. Records queued already still are.
+    pub fn leave_claim(&self, run_id: &str, held: &Held) {
+        self.shared.leave(run_id, held);
+    }
+
+    /// Run `run_id`'s row is gone: its records are written under no claim.
+    pub fn leave_run(&self, run_id: &str) {
+        lock(&self.shared.claims).remove(run_id);
+    }
+
+    /// Whether a record of run `run_id` was dropped because the claim it
+    /// was written under no longer held the row.
+    pub fn claim_lost(&self, run_id: &str) -> bool {
+        lock(&self.shared.claims)
+            .get(run_id)
+            .is_some_and(|claim| claim.lost)
     }
 
     /// Records that run `run_id` changed to `state` (APP-006). Does not wait
@@ -1892,6 +1958,10 @@ impl Journal {
             Err(JournalError::failed(format!(
                 "the journal could not store a record of run {run_id}"
             )))
+        } else if self.claim_lost(run_id) {
+            Err(JournalError::failed(format!(
+                "another claim took run {run_id}, so nothing more of it is recorded here"
+            )))
         } else {
             Ok(())
         }
@@ -1901,6 +1971,7 @@ impl Journal {
     async fn enqueue(&self, run_id: String, body: Body) {
         self.take_slot().await;
         let item = Item::Record {
+            held: self.shared.claim_of(&run_id).map(Box::new),
             run_id,
             at_ms: self.config.now_ms(),
             body,
@@ -2011,6 +2082,7 @@ impl DecisionLog for Journal {
     async fn record(&self, decision: &Decision) -> Result<(), LogError> {
         let (done, stored) = oneshot::channel();
         let item = Item::Record {
+            held: self.shared.claim_of(&decision.run_id).map(Box::new),
             run_id: decision.run_id.clone(),
             at_ms: self.config.now_ms(),
             body: Body::Decision(Box::new(decision.clone()), done),
@@ -2073,18 +2145,24 @@ enum CallArgs {
 /// waiting for them.
 struct Group {
     run_id: String,
+    /// The claim the group is written under, if its run was claimed here.
+    held: Option<Held>,
     entries: Vec<Entry>,
     results: Vec<SealedResult>,
     waiting: Vec<Stored>,
 }
 
-/// `run_id`'s group in `groups`, added at the end when it has none yet.
-fn group_of<'a>(groups: &'a mut Vec<Group>, run_id: &str) -> &'a mut Group {
-    let position = match groups.iter().position(|g| g.run_id == run_id) {
+/// `run_id`'s group in `groups` for records written under `held`: its
+/// last one, or one added at the end when it has none yet or its last is
+/// under another claim, so the run's records stay in order.
+fn group_of<'a>(groups: &'a mut Vec<Group>, run_id: &str, held: Option<&Held>) -> &'a mut Group {
+    let last = groups.iter().rposition(|g| g.run_id == run_id);
+    let position = match last.filter(|&at| groups[at].held.as_ref() == held) {
         Some(position) => position,
         None => {
             groups.push(Group {
                 run_id: run_id.to_owned(),
+                held: held.cloned(),
                 entries: Vec::new(),
                 results: Vec::new(),
                 waiting: Vec::new(),
@@ -2126,7 +2204,8 @@ impl Writer {
                         run_id,
                         at_ms,
                         body,
-                    } => segment.push((run_id, at_ms, body)),
+                        held,
+                    } => segment.push((run_id, at_ms, body, held)),
                     Item::Flush(done) => {
                         self.write(std::mem::take(&mut segment)).await;
                         let _ = done.send(());
@@ -2156,14 +2235,17 @@ impl Writer {
         }
     }
 
-    /// Builds and stores the entries of `records`, one append per run.
-    async fn write(&mut self, records: Vec<(String, u64, Body)>) {
+    /// Builds and stores the entries of `records`, one append per run, and
+    /// per claim the run's records are written under.
+    async fn write(&mut self, records: Vec<(String, u64, Body, Option<Box<Held>>)>) {
         let mut groups: Vec<Group> = Vec::new();
-        for (run_id, at_ms, body) in records {
+        for (run_id, at_ms, body, held) in records {
             // A sealed result is a row of `results`, not an entry: it needs
             // no chain.
             if let Body::Recorded(row) = body {
-                group_of(&mut groups, &run_id).results.push(row);
+                group_of(&mut groups, &run_id, held.as_deref())
+                    .results
+                    .push(row);
                 continue;
             }
             // An admission, not an entry.
@@ -2221,13 +2303,24 @@ impl Writer {
                 prev_hash,
                 hash,
             };
-            let group = group_of(&mut groups, &run_id);
+            let group = group_of(&mut groups, &run_id, held.as_deref());
             group.entries.push(entry);
             group.waiting.extend(waiting);
         }
 
+        // Runs with a group of this batch that was not stored: their later
+        // groups were built on its entries, so they are built again.
+        let mut unstored: HashSet<String> = HashSet::new();
         for mut group in groups {
-            let mut result = self.append(&group).await;
+            let mut result = if unstored.contains(&group.run_id) {
+                match self.rebuild(&mut group).await {
+                    Ok(()) if group.entries.is_empty() && group.results.is_empty() => Ok(true),
+                    Ok(()) => self.append(&group).await,
+                    Err(error) => Err(error),
+                }
+            } else {
+                self.append(&group).await
+            };
             // Another process appended to the run after this one read its
             // head (#393): the group is built again on the stored head, once.
             // Any other failure, or a second one, fails the run.
@@ -2235,7 +2328,7 @@ impl Writer {
                 result = match self.rebuild(&mut group).await {
                     // Nothing left to store: the group held only states of
                     // a run another process ended meanwhile (#368).
-                    Ok(()) if group.entries.is_empty() && group.results.is_empty() => Ok(()),
+                    Ok(()) if group.entries.is_empty() && group.results.is_empty() => Ok(true),
                     Ok(()) => {
                         tracing::info!(
                             run_id = %group.run_id,
@@ -2247,7 +2340,34 @@ impl Writer {
                     Err(error) => Err(error),
                 };
             }
-            let result = result.map_err(|error| error.to_string());
+            let result = match result {
+                Ok(true) => Ok(()),
+                // Another claim took the run's row (#435): the store holds
+                // nothing of the group, and what is cached of the run's
+                // chain is read again.
+                Ok(false) => {
+                    tracing::warn!(
+                        run_id = %group.run_id,
+                        records = group.entries.len() + group.results.len(),
+                        "another claim took run {}; its records here are dropped",
+                        group.run_id
+                    );
+                    self.chains.remove(&group.run_id);
+                    self.finished.remove(&group.run_id);
+                    unstored.insert(group.run_id.clone());
+                    if let Some(claim) = lock(&self.shared.claims).get_mut(&group.run_id)
+                        && Some(&claim.held) == group.held.as_ref()
+                    {
+                        claim.lost = true;
+                    }
+                    let message = format!("another claim took run {}", group.run_id);
+                    for done in group.waiting {
+                        let _ = done.send(Err(message.clone()));
+                    }
+                    continue;
+                }
+                Err(error) => Err(error.to_string()),
+            };
             match &result {
                 Err(message) => {
                     // Not stored, or not known to be: the cached chain state
@@ -2258,6 +2378,7 @@ impl Writer {
                     // that was stored.
                     self.chains.remove(&group.run_id);
                     self.finished.remove(&group.run_id);
+                    unstored.insert(group.run_id.clone());
                     self.fail(&group.run_id, message);
                 }
                 Ok(()) => self.forget(&group),
@@ -2276,13 +2397,24 @@ impl Writer {
         }
     }
 
-    /// Stores `group`'s entries and results, all or none.
-    async fn append(&self, group: &Group) -> Result<(), StoreError> {
-        self.within_timeout(
-            self.store
-                .append_with_results(&group.entries, &group.results),
-        )
-        .await
+    /// Stores `group`'s entries and results, all or none: `false`, and
+    /// nothing stored, when the claim it is written under no longer holds
+    /// its run's row.
+    async fn append(&self, group: &Group) -> Result<bool, StoreError> {
+        let (entries, results) = (&group.entries, &group.results);
+        match &group.held {
+            Some(held) => {
+                self.within_timeout(
+                    self.store
+                        .append_held(&group.run_id, entries, results, held),
+                )
+                .await
+            }
+            None => self
+                .within_timeout(self.store.append_with_results(entries, results))
+                .await
+                .map(|()| true),
+        }
     }
 
     /// Builds `group`'s entries again on the run's head as the store holds
@@ -2348,6 +2480,9 @@ impl Writer {
         }
         if finished {
             lock(&self.shared.failed_runs).remove(&group.run_id);
+            if let Some(held) = &group.held {
+                self.shared.leave(&group.run_id, held);
+            }
         }
     }
 

@@ -37,6 +37,21 @@ pub trait Store: Send + Sync {
         }
         Err(StoreError::new("this store keeps no recorded results"))
     }
+    /// [`append_with_results`](Self::append_with_results), only while the
+    /// claim `held` holds the entries' run's suspended row, checked in the
+    /// write's own transaction (#435, part 3): `false`, and nothing stored,
+    /// when another claim took the row, or it is gone. A store that keeps
+    /// no suspended runs refuses any.
+    async fn append_held(
+        &self,
+        run_id: &str,
+        entries: &[Entry],
+        results: &[SealedResult],
+        held: &crate::Held,
+    ) -> Result<bool, StoreError> {
+        let _ = (run_id, entries, results, held);
+        Err(StoreError::new("this store keeps no suspended runs"))
+    }
     /// The sealed result of call `sequence` of `run_id`, if one is stored.
     async fn sealed_result(
         &self,
@@ -436,6 +451,41 @@ impl Store for MemoryStore {
         entries: &[Entry],
         results: &[SealedResult],
     ) -> Result<(), StoreError> {
+        self.append_now(entries, results)
+    }
+
+    async fn append_held(
+        &self,
+        run_id: &str,
+        entries: &[Entry],
+        results: &[SealedResult],
+        held: &crate::Held,
+    ) -> Result<bool, StoreError> {
+        // The row's lock is kept over the append, as SQLite's transaction
+        // keeps the write lock.
+        let rows = self.suspended_rows();
+        if !rows
+            .get(run_id)
+            .is_some_and(|row| crate::suspended::holds(row, held))
+        {
+            return Ok(false);
+        }
+        self.append_now(entries, results).map(|()| true)
+    }
+
+    async fn sealed_result(
+        &self,
+        run_id: &str,
+        sequence: u64,
+    ) -> Result<Option<Vec<u8>>, StoreError> {
+        let stored = self.results.lock().unwrap_or_else(|p| p.into_inner());
+        Ok(stored.get(&(run_id.to_owned(), sequence)).cloned())
+    }
+}
+
+impl MemoryStore {
+    /// Stores `entries` and `results`, all or none.
+    fn append_now(&self, entries: &[Entry], results: &[SealedResult]) -> Result<(), StoreError> {
         // All or none, as SQLite's transaction makes it: the entries'
         // indexes (#393) and the results are checked before anything is
         // stored, under both locks.
@@ -462,15 +512,6 @@ impl Store for MemoryStore {
                 .push(entry.clone());
         }
         Ok(())
-    }
-
-    async fn sealed_result(
-        &self,
-        run_id: &str,
-        sequence: u64,
-    ) -> Result<Option<Vec<u8>>, StoreError> {
-        let stored = self.results.lock().unwrap_or_else(|p| p.into_inner());
-        Ok(stored.get(&(run_id.to_owned(), sequence)).cloned())
     }
 }
 
@@ -1746,6 +1787,49 @@ impl Counters for SqliteStore {
     }
 }
 
+/// Inserts `results`, then `entries`, on `connection`: inside the caller's
+/// transaction.
+async fn append_on(
+    connection: &mut sqlx::SqliteConnection,
+    entries: &[Entry],
+    results: &[SealedResult],
+) -> Result<(), StoreError> {
+    for row in results {
+        let sequence = i64::try_from(row.sequence)
+            .map_err(|_| StoreError::new("result sequence out of range"))?;
+        sqlx::query("INSERT INTO results (run_id, sequence, sealed) VALUES (?, ?, ?)")
+            .bind(&row.run_id)
+            .bind(sequence)
+            .bind(&row.sealed)
+            .execute(&mut *connection)
+            .await
+            .map_err(sql)?;
+    }
+    for entry in entries {
+        let index =
+            i64::try_from(entry.index).map_err(|_| StoreError::new("entry index out of range"))?;
+        sqlx::query(
+            "INSERT INTO journal_entries (run_id, idx, kind, data, prev_hash, hash)
+                 VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&entry.run_id)
+        .bind(index)
+        .bind(entry.kind.as_str())
+        .bind(entry.data.to_string())
+        .bind(entry.prev_hash.as_deref())
+        .bind(&entry.hash)
+        .execute(&mut *connection)
+        .await
+        .map_err(|error| match &error {
+            // The run's `(run_id, idx)` key: another writer stored this
+            // index first (#393). The transaction rolls back whole.
+            sqlx::Error::Database(db) if db.is_unique_violation() => index_taken(entry),
+            _ => sql(error),
+        })?;
+    }
+    Ok(())
+}
+
 #[async_trait]
 impl Store for SqliteStore {
     async fn append(&self, entries: &[Entry]) -> Result<(), StoreError> {
@@ -1759,42 +1843,31 @@ impl Store for SqliteStore {
     ) -> Result<(), StoreError> {
         let turn = self.write_turn().await?;
         let mut transaction = self.pool.begin().await.map_err(sql)?;
-        for row in results {
-            let sequence = i64::try_from(row.sequence)
-                .map_err(|_| StoreError::new("result sequence out of range"))?;
-            sqlx::query("INSERT INTO results (run_id, sequence, sealed) VALUES (?, ?, ?)")
-                .bind(&row.run_id)
-                .bind(sequence)
-                .bind(&row.sealed)
-                .execute(&mut *transaction)
-                .await
-                .map_err(sql)?;
-        }
-        for entry in entries {
-            let index = i64::try_from(entry.index)
-                .map_err(|_| StoreError::new("entry index out of range"))?;
-            sqlx::query(
-                "INSERT INTO journal_entries (run_id, idx, kind, data, prev_hash, hash)
-                 VALUES (?, ?, ?, ?, ?, ?)",
-            )
-            .bind(&entry.run_id)
-            .bind(index)
-            .bind(entry.kind.as_str())
-            .bind(entry.data.to_string())
-            .bind(entry.prev_hash.as_deref())
-            .bind(&entry.hash)
-            .execute(&mut *transaction)
-            .await
-            .map_err(|error| match &error {
-                // The run's `(run_id, idx)` key: another writer stored this
-                // index first (#393). The transaction rolls back whole.
-                sqlx::Error::Database(db) if db.is_unique_violation() => index_taken(entry),
-                _ => sql(error),
-            })?;
-        }
+        append_on(&mut transaction, entries, results).await?;
         transaction.commit().await.map_err(sql)?;
         drop(turn);
         Ok(())
+    }
+
+    async fn append_held(
+        &self,
+        run_id: &str,
+        entries: &[Entry],
+        results: &[SealedResult],
+        held: &crate::Held,
+    ) -> Result<bool, StoreError> {
+        let turn = self.write_turn().await?;
+        let mut transaction = self.pool.begin().await.map_err(sql)?;
+        // First, as a write: it takes the write lock, so no other claim is
+        // made between the check and the append.
+        if !crate::suspended::still_held_on(&mut transaction, run_id, held).await? {
+            transaction.rollback().await.map_err(sql)?;
+            return Ok(false);
+        }
+        append_on(&mut transaction, entries, results).await?;
+        transaction.commit().await.map_err(sql)?;
+        drop(turn);
+        Ok(true)
     }
 
     async fn entries(&self, run_id: &str) -> Result<Vec<Entry>, StoreError> {
