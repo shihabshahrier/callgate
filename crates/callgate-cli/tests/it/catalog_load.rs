@@ -33,6 +33,11 @@ use crate::support::{assert_invalid, assert_mentions, assert_valid, callgate};
 
 const LIMIT: Duration = Duration::from_secs(60);
 
+/// How long a test waits for `serve`'s load to ask every server for its
+/// listing: only a stop for a hang (#488's rule on #485). The property is
+/// what the servers record, not how fast it happens.
+const LOAD_LIMIT: Duration = Duration::from_secs(30);
+
 /// How a server of a [`Setup`] is started.
 enum Start {
     /// The mock itself, by its `command` and `args`.
@@ -223,6 +228,17 @@ impl Setup {
         self.requests(name, "tools/list")
     }
 
+    /// When server `name` received each of its `tools/list` requests, in
+    /// milliseconds since 1970 by its own record.
+    fn listing_arrivals(&self, name: &str) -> Vec<u64> {
+        self.mock(name)
+            .requests()
+            .iter()
+            .filter(|r| r.method == "tools/list")
+            .map(|r| r.received_unix_ms.expect("the record has its arrival"))
+            .collect()
+    }
+
     /// The `tools/call` requests server `name` has received.
     fn calls(&self, name: &str) -> usize {
         self.requests(name, "tools/call")
@@ -330,10 +346,12 @@ fn running(pattern: &str) -> bool {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn con_001_serve_loads_the_catalog_at_start() {
-    // Three servers that each list after 500 ms. Two seconds after
-    // `initialize` was answered, before any call, each has been listed, so
-    // the first `search_tools` answers in under 100 ms and lists nothing.
-    // A server `[servers]` excludes is not started (as today).
+    // Three servers that each hold their listing 500 ms. Before any call,
+    // each is asked for its listing: `serve` loads its catalog as it starts.
+    // That is shown by what the servers record, not by how fast the first
+    // call is (#488's rule on #485). The first `search_tools`, sent once
+    // all three were asked, finds all three and lists nothing again. A
+    // server `[servers]` excludes is not started (as today).
     let setup = Setup::new(
         "code",
         vec![
@@ -346,65 +364,73 @@ async fn con_001_serve_loads_the_catalog_at_start() {
         "",
     );
     let (child, client, _) = setup.serve(&[]).await;
-    tokio::time::sleep(Duration::from_secs(2)).await;
+    let loaded = setup.wait_listing(&["s1", "s2", "s3"], LOAD_LIMIT).await;
     let before: Vec<usize> = ["s1", "s2", "s3"]
         .iter()
         .map(|n| setup.listings(n))
         .collect();
-    let asked = Instant::now();
     let found = call(&client, "search_tools", json!({"query": "lookup"})).await;
-    let took = asked.elapsed();
     let after: Vec<usize> = ["s1", "s2", "s3"]
         .iter()
         .map(|n| setup.listings(n))
         .collect();
     let shut = setup.processes("shut");
     stop(child, client).await;
-    assert_eq!(
-        before,
-        vec![1, 1, 1],
-        "serve had not listed its servers 2 s after initialize: {}",
+    assert!(
+        loaded,
+        "no call was made, and serve had not asked every server for its listing \
+         {LOAD_LIMIT:?} after initialize (listings {before:?}): {}",
         setup.stderr()
     );
+    assert_eq!(before, vec![1, 1, 1], "each server listed once by the load");
     assert_found(&found, &["s1", "s2", "s3"]);
-    assert!(
-        took < Duration::from_millis(100),
-        "the first search_tools took {took:?}"
-    );
     assert_eq!(after, vec![1, 1, 1], "the first call listed again");
     assert_eq!(shut, 0, "a server [servers] excludes was started");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn con_001_a_first_call_during_the_load_waits_for_the_slowest_not_the_sum() {
-    // The same three, `search_tools` sent as soon as `initialize` is
-    // answered: it waits for the load, about 500 ms, not 3 x 500 ms, and
-    // finds all three servers' tools.
+    // Three servers that each hold their listing `HOLD`, `search_tools`
+    // sent as soon as `initialize` is answered: it waits for the load and
+    // finds all three servers' tools. The load lists them at once, which is
+    // shown by order, not by a time bound (#488's rule on #485). An answer
+    // leaves `HOLD` after its request at the earliest, so requests that
+    // arrived less than `HOLD` apart each arrived before the other's
+    // answer could leave: the waits overlap. Servers listed one after
+    // another put `HOLD` or more between their requests. `HOLD` is long
+    // enough that a start spread at the box's load cannot reach it.
+    const HOLD: Duration = Duration::from_secs(5);
+    let hold_ms = u64::try_from(HOLD.as_millis()).expect("ms");
     let setup = Setup::new(
         "code",
         vec![
-            server("s1", Some(500)),
-            server("s2", Some(500)),
-            server("s3", Some(500)),
+            server("s1", Some(hold_ms)),
+            server("s2", Some(hold_ms)),
+            server("s3", Some(hold_ms)),
         ],
         "",
         "",
     );
     let (child, client, _) = setup.serve(&[]).await;
-    let asked = Instant::now();
     let found = call(&client, "search_tools", json!({"query": "lookup"})).await;
-    let took = asked.elapsed();
-    let listed: Vec<usize> = ["s1", "s2", "s3"]
+    let arrived: Vec<Vec<u64>> = ["s1", "s2", "s3"]
         .iter()
-        .map(|n| setup.listings(n))
+        .map(|n| setup.listing_arrivals(n))
         .collect();
     stop(child, client).await;
     assert_found(&found, &["s1", "s2", "s3"]);
     assert!(
-        took < Duration::from_secs(1),
-        "the first search_tools took {took:?}: the servers were listed one by one"
+        arrived.iter().all(|one| one.len() == 1),
+        "each server listed once: {arrived:?}"
     );
-    assert_eq!(listed, vec![1, 1, 1], "each server listed once");
+    let first = arrived.iter().map(|one| one[0]).min().expect("three");
+    let last = arrived.iter().map(|one| one[0]).max().expect("three");
+    assert!(
+        last - first < hold_ms,
+        "the listings did not overlap: the requests arrived {} ms apart ({arrived:?}), and \
+         each answer is held {HOLD:?}: the servers were listed one after another",
+        last - first
+    );
 }
 
 #[rstest::rstest]
@@ -412,16 +438,18 @@ async fn con_001_a_first_call_during_the_load_waits_for_the_slowest_not_the_sum(
 async fn con_001_no_call_is_decided_on_a_partial_catalog(
     #[values("code", "passthrough")] mode: &str,
 ) {
-    // `fast1` and `fast2` list at once, `slow` after 2 s. Once the load has
+    // `fast1` and `fast2` list at once, `slow` after 5 s. Once the load has
     // asked all three, a call to `slow.lookup` is sent while `slow` is still
     // listing: it waits for that listing, is allowed and sent, and is not
-    // refused as an unknown tool.
+    // refused as an unknown tool. The call goes out about 200 ms after the
+    // load asked `slow`; checking it went out under 4 s leaves 1 s or more
+    // on both sides at the box's load (#488's rule on #485).
     let setup = Setup::new(
         mode,
         vec![
             server("fast1", None),
             server("fast2", None),
-            server("slow", Some(2000)),
+            server("slow", Some(5000)),
         ],
         "",
         "",
@@ -454,7 +482,7 @@ async fn con_001_no_call_is_decided_on_a_partial_catalog(
     let listings = setup.listings("slow");
     stop(child, client).await;
     assert!(
-        sent_after < Duration::from_millis(1500),
+        sent_after < Duration::from_secs(4),
         "the call was sent {sent_after:?} after slow's listing began, not during it"
     );
     assert_ne!(answer["isError"], json!(true), "{answer}");
@@ -685,16 +713,17 @@ async fn con_001_stopping_during_the_load_leaves_no_server(#[case] how: &str) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn con_001_initialize_and_tools_list_do_not_wait_for_the_load() {
     // Item 1: `initialize` and `tools/list` are answered without waiting
-    // for the load. Three servers that hold each listing 5 s: `initialize`
-    // and code mode's `tools/list` are both answered well before any
-    // listing could have ended. (Passes on main, where nothing is loaded at
-    // start: it guards the change.)
+    // for the load. Three servers that hold each listing 10 s: `initialize`
+    // and code mode's `tools/list` are both answered in under 5 s, well
+    // before any listing could have ended, with room on both sides at the
+    // box's load (#488's rule on #485). (Passes on main, where nothing is
+    // loaded at start: it guards the change.)
     let setup = Setup::new(
         "code",
         vec![
-            server("s1", Some(5000)),
-            server("s2", Some(5000)),
-            server("s3", Some(5000)),
+            server("s1", Some(10_000)),
+            server("s2", Some(10_000)),
+            server("s3", Some(10_000)),
         ],
         "",
         "",
@@ -709,7 +738,7 @@ async fn con_001_initialize_and_tools_list_do_not_wait_for_the_load() {
     let names: Vec<String> = tools.iter().map(|t| t.name.to_string()).collect();
     assert!(names.contains(&"search_tools".to_owned()), "{names:?}");
     assert!(
-        took < Duration::from_secs(4),
+        took < Duration::from_secs(5),
         "initialize and tools/list took {took:?}: they waited for the load"
     );
 }
