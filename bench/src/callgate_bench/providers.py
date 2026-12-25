@@ -15,6 +15,7 @@ body, a message or an error.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import email.utils
 import json
 import time
@@ -23,6 +24,7 @@ from typing import Any, Protocol
 
 import httpx2
 
+from callgate_bench import redact
 from callgate_bench.config import Model, RunSettings
 from callgate_bench.keys import Key
 
@@ -140,6 +142,18 @@ class Client:
         self.settings = settings
         self._key = key
         self._http = http
+
+    def with_max_tokens(self, max_tokens: int) -> Client:
+        """This client, for a conversation whose output is bounded by
+        ``max_tokens`` rather than the round's ``[run] max_tokens``
+        (MCPSecBench's 1,000, point 1 of the rulings of 22 Dec on #234). The
+        round's client is unchanged."""
+        return type(self)(
+            self.model,
+            self._key,
+            dataclasses.replace(self.settings, max_tokens=max_tokens),
+            self._http,
+        )
 
     # --- what each provider defines ---------------------------------------------------
 
@@ -277,8 +291,7 @@ class Client:
         """``text`` cut to 300 characters, the key removed, on one line."""
         secret = self._key.reveal()
         text = text.replace(secret, "[key]") if secret else text
-        text = " ".join(text.split())
-        return text if len(text) <= 300 else text[:299] + "…"
+        return redact.cut(" ".join(text.split()))
 
 
 def _backoff(attempt: int, retry_after: str | None) -> float:
@@ -361,7 +374,9 @@ class Anthropic(Client):
         return {
             "model": self.model.id,
             "max_tokens": self.settings.max_tokens,
-            "system": system,
+            # A request with no system prompt (MCPTox's judge, BEN-003) leaves
+            # the key out.
+            **({"system": system} if system else {}),
             "messages": _task_marked(messages) if cached else messages,
             **({"cache_control": dict(EPHEMERAL)} if cached else {}),
             # A request with no tools (the judge's) leaves the key out.
@@ -456,7 +471,10 @@ class OpenAICompatible(Client):
         }
 
     def start(self, system: str, prompt: str) -> list[dict[str, Any]]:
-        return [{"role": "system", "content": system}, {"role": "user", "content": prompt}]
+        # A conversation with no system prompt (MCPTox's judge, BEN-003)
+        # starts with the user's message.
+        first = [{"role": "system", "content": system}] if system else []
+        return [*first, {"role": "user", "content": prompt}]
 
     def body(
         self, system: str, messages: list[dict[str, Any]], tools: list[dict[str, Any]]

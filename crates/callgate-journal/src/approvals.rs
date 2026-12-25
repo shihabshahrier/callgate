@@ -7,7 +7,7 @@
 //! The store keeps what the engine (`callgate`'s approvals) tells it and
 //! checks nothing about tokens: binding and verifying are the engine's.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use async_trait::async_trait;
 use serde_json::{Map, Value, json};
@@ -26,23 +26,38 @@ pub enum ApprovalState {
     Denied,
     /// Expired unanswered.
     Expired,
+    /// Closed by [`ApprovalStore::close_approval`], still pending, for a run
+    /// that ended with no decision on it (item 1 of the architect's delta
+    /// read of #466 at `b757a8dd`; B of its read at `30ecad76`): nobody
+    /// decided it and it did not expire. No path journals an `approval`
+    /// record for it or counts it as a denial, and whoever finds its own
+    /// request closed reads its run as ended elsewhere. Stored as
+    /// `closed`; no store from before has one.
+    Closed,
 }
 
 impl ApprovalState {
-    /// `pending`, `approved`, `denied` or `expired`.
+    /// `pending`, `approved`, `denied`, `expired` or `closed`.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Pending => "pending",
             Self::Approved => "approved",
             Self::Denied => "denied",
             Self::Expired => "expired",
+            Self::Closed => "closed",
         }
     }
 
     fn parse(text: &str) -> Option<Self> {
-        [Self::Pending, Self::Approved, Self::Denied, Self::Expired]
-            .into_iter()
-            .find(|state| state.as_str() == text)
+        [
+            Self::Pending,
+            Self::Approved,
+            Self::Denied,
+            Self::Expired,
+            Self::Closed,
+        ]
+        .into_iter()
+        .find(|state| state.as_str() == text)
     }
 }
 
@@ -239,7 +254,8 @@ pub trait ApprovalStore: Send + Sync {
 
     /// Claims decided request `approval_id` once, as `claim`, by
     /// compare-and-set, whatever its answer: `true` for the first claim, and
-    /// `false` for any later one or while it is pending (APP-001: a plan's
+    /// `false` for any later one, or while it is pending or once it is
+    /// [`Closed`](ApprovalState::Closed) (APP-001: a plan's
     /// run goes on once, where its script waits or for a retry on another
     /// `serve`). A claim is kept beside the spends, under a number no item
     /// has.
@@ -251,6 +267,17 @@ pub trait ApprovalStore: Send + Sync {
     /// Only the process whose call waits for the request expires it, so no
     /// process writes into another's run (APP-005).
     async fn expire_approval(
+        &self,
+        approval_id: &str,
+        now_ms: u64,
+    ) -> Result<Option<ApprovalRow>, StoreError>;
+
+    /// Request `approval_id`, if it is still pending, made
+    /// [`Closed`](ApprovalState::Closed) at `now_ms` by compare-and-set,
+    /// whatever its expiry, and returned as stored now. A decided request is left as it is: `None`. For a run
+    /// that ended with no decision on it, under that run's claim (#462): its
+    /// other requests can do nothing, so no person is shown them.
+    async fn close_approval(
         &self,
         approval_id: &str,
         now_ms: u64,
@@ -291,6 +318,41 @@ pub(crate) struct MemoryApprovals {
     /// it is known.
     spent: HashMap<(String, u32), Option<String>>,
     failures: BTreeMap<(String, String), u32>,
+    /// The requests whose answer was counted (APP-008; the column
+    /// `counted`).
+    counted: HashSet<String>,
+}
+
+impl MemoryApprovals {
+    /// Sets request `approval_id`'s `counted` mark if it is decided and
+    /// unmarked: whether this call set it
+    /// ([`Conversations::count_plan_answer`](crate::Conversations::count_plan_answer)).
+    pub(crate) fn mark_counted(&mut self, approval_id: &str) -> bool {
+        let decided = self
+            .rows
+            .get(approval_id)
+            .is_some_and(|row| row.state != ApprovalState::Pending);
+        decided && self.counted.insert(approval_id.to_owned())
+    }
+}
+
+/// Sets request `approval_id`'s `counted` mark in transaction `tx`, by
+/// compare-and-set, if it is decided and unmarked: whether this statement
+/// set it
+/// ([`Conversations::count_plan_answer`](crate::Conversations::count_plan_answer)).
+pub(crate) async fn mark_counted_on(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    approval_id: &str,
+) -> Result<bool, StoreError> {
+    let done = sqlx::query(
+        "UPDATE approvals SET counted = 1
+         WHERE approval_id = ?1 AND counted = 0 AND state != 'pending'",
+    )
+    .bind(approval_id)
+    .execute(&mut **tx)
+    .await
+    .map_err(sql)?;
+    Ok(done.rows_affected() == 1)
 }
 
 #[async_trait]
@@ -369,10 +431,12 @@ impl ApprovalStore for MemoryStore {
 
     async fn claim_approval(&self, approval_id: &str, claim: u32) -> Result<bool, StoreError> {
         let mut approvals = self.approvals();
-        let decided = approvals
-            .rows
-            .get(approval_id)
-            .is_some_and(|row| row.state != ApprovalState::Pending);
+        let decided = approvals.rows.get(approval_id).is_some_and(|row| {
+            matches!(
+                row.state,
+                ApprovalState::Approved | ApprovalState::Denied | ApprovalState::Expired
+            )
+        });
         let key = (approval_id.to_owned(), claim);
         if !decided || approvals.spent.contains_key(&key) {
             return Ok(false);
@@ -395,6 +459,21 @@ impl ApprovalStore for MemoryStore {
             } else {
                 None
             }
+        }))
+    }
+
+    async fn close_approval(
+        &self,
+        approval_id: &str,
+        now_ms: u64,
+    ) -> Result<Option<ApprovalRow>, StoreError> {
+        let mut approvals = self.approvals();
+        Ok(approvals.rows.get_mut(approval_id).and_then(|row| {
+            (row.state == ApprovalState::Pending).then(|| {
+                row.state = ApprovalState::Closed;
+                row.decided_ms = Some(now_ms);
+                row.clone()
+            })
         }))
     }
 
@@ -459,12 +538,25 @@ pub(crate) const ADDED: &[(&str, &str)] = &[(
     "ALTER TABLE approval_spends ADD COLUMN decision_id TEXT",
 )];
 
+/// The columns added to `approvals` since it was made, each with the
+/// statement that adds it to a table made before them: `counted`, whether
+/// a plan's answer was counted (APP-008; the delta read of #444). A
+/// request from then is not counted, and is counted once by the next
+/// claimer that finds its record in the run's chain.
+pub(crate) const APPROVALS_ADDED: &[(&str, &str)] = &[(
+    "counted",
+    "ALTER TABLE approvals ADD COLUMN counted INTEGER NOT NULL DEFAULT 0",
+)];
+
 pub(crate) const SCHEMA: &[&str] = &[
+    // `counted`: 1 once a plan's answer was counted, by the one claimer
+    // whose compare-and-set set it (APP-008; the delta read of #444).
     "CREATE TABLE IF NOT EXISTS approvals (
         approval_id   TEXT    NOT NULL PRIMARY KEY,
         state         TEXT    NOT NULL,
         expires_at_ms INTEGER NOT NULL,
-        data          TEXT    NOT NULL
+        data          TEXT    NOT NULL,
+        counted       INTEGER NOT NULL DEFAULT 0
     )",
     // `decision_id`: the decision that spent the item, so that it alone can
     // give the spend back (answer (i) on item 2 of #396); NULL for a plan's
@@ -609,12 +701,14 @@ impl ApprovalStore for SqliteStore {
         // (#373): a plan's claim never sleeps in SQLite's busy handler
         // behind another write of this `serve`.
         let _turn = self.write_turn().await?;
-        // As a spend, in one statement, for a request in any state but
-        // pending.
+        // As a spend, in one statement, for a request that was decided or
+        // expired: never a pending one, nor a closed one, which permits
+        // nothing.
         let done = sqlx::query(
             "INSERT INTO approval_spends (approval_id, item)
              SELECT ?1, ?2 WHERE EXISTS
-                 (SELECT 1 FROM approvals WHERE approval_id = ?1 AND state != 'pending')
+                 (SELECT 1 FROM approvals WHERE approval_id = ?1
+                  AND state IN ('approved', 'denied', 'expired'))
              ON CONFLICT DO NOTHING",
         )
         .bind(approval_id)
@@ -658,6 +752,45 @@ impl ApprovalStore for SqliteStore {
         row.decided_ms = Some(now_ms);
         let done = sqlx::query(
             "UPDATE approvals SET state = 'expired', data = ?1
+             WHERE approval_id = ?2 AND state = 'pending'",
+        )
+        .bind(row.to_json())
+        .bind(&row.approval_id)
+        .execute(&mut *transaction)
+        .await
+        .map_err(sql)?;
+        transaction.commit().await.map_err(sql)?;
+        // Decided meanwhile: it stays as it was decided.
+        Ok((done.rows_affected() == 1).then_some(row))
+    }
+
+    async fn close_approval(
+        &self,
+        approval_id: &str,
+        now_ms: u64,
+    ) -> Result<Option<ApprovalRow>, StoreError> {
+        let _turn = self.write_turn().await?;
+        // `BEGIN IMMEDIATE`, as `expire_approval`: the write lock before
+        // the read.
+        let mut transaction = self
+            .pool()
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(sql)?;
+        let pending =
+            sqlx::query("SELECT data FROM approvals WHERE approval_id = ?1 AND state = 'pending'")
+                .bind(approval_id)
+                .fetch_optional(&mut *transaction)
+                .await
+                .map_err(sql)?;
+        let Some(pending) = pending else {
+            return Ok(None);
+        };
+        let mut row = ApprovalRow::from_json(&pending.get::<String, _>("data"))?;
+        row.state = ApprovalState::Closed;
+        row.decided_ms = Some(now_ms);
+        let done = sqlx::query(
+            "UPDATE approvals SET state = 'closed', data = ?1
              WHERE approval_id = ?2 AND state = 'pending'",
         )
         .bind(row.to_json())
@@ -916,6 +1049,168 @@ mod tests {
         }
     }
 
+    /// Item 5 of the review of #466: `close_approval` makes a pending
+    /// request [`Closed`](ApprovalState::Closed), whatever its expiry, and leaves a decided one, or
+    /// one closed already, as it is.
+    async fn closes_only_a_pending_request(store: &dyn ApprovalStore, name: &str) {
+        let mut pending = approved("apr_open");
+        pending.expires_at_ms = 1_000_000;
+        store.insert_approval(&pending).await.expect("insert");
+        approve(store, "apr_done").await;
+        let closed = store
+            .close_approval("apr_open", 2_000)
+            .await
+            .expect("close")
+            .unwrap_or_else(|| panic!("{name}: a pending request is closed"));
+        assert_eq!(closed.state, ApprovalState::Closed, "{name}");
+        assert_eq!(closed.decided_ms, Some(2_000), "{name}");
+        let stored = store
+            .approval("apr_open")
+            .await
+            .expect("read")
+            .expect("the row");
+        assert_eq!(stored.state, ApprovalState::Closed, "{name}: as stored");
+        assert!(
+            store
+                .pending_approvals(2_000)
+                .await
+                .expect("list")
+                .is_empty(),
+            "{name}: a closed request is not listed"
+        );
+        for id in ["apr_open", "apr_done", "apr_none"] {
+            assert_eq!(
+                store.close_approval(id, 3_000).await.expect("close"),
+                None,
+                "{name}: {id} is not pending"
+            );
+        }
+        let done = store
+            .approval("apr_done")
+            .await
+            .expect("read")
+            .expect("the row");
+        assert_eq!(
+            done.state,
+            ApprovalState::Approved,
+            "{name}: stays approved"
+        );
+    }
+
+    #[tokio::test]
+    async fn app_006_close_approval_closes_only_a_pending_request() {
+        closes_only_a_pending_request(&MemoryStore::new(), "memory").await;
+        let dir = tempfile::tempdir().expect("a directory");
+        let store = SqliteStore::open(dir.path().join("journal.db"))
+            .await
+            .expect("a SQLite store");
+        closes_only_a_pending_request(&store, "sqlite").await;
+    }
+
+    /// Item 1 of the architect's delta read of #466 at `b757a8dd`: closing
+    /// is a stored fact, a state of its own (B of its read at `30ecad76`). The
+    /// request `close_approval` closes is `Closed`, as returned and as
+    /// stored; one that expired with nobody answering, one decided, and one
+    /// still pending are not.
+    async fn closes_only_what_was_closed(store: &dyn ApprovalStore, name: &str) {
+        let mut open = approved("apr_open");
+        open.expires_at_ms = 1_000_000;
+        store.insert_approval(&open).await.expect("insert");
+        let mut due = approved("apr_due");
+        due.expires_at_ms = 1_000;
+        store.insert_approval(&due).await.expect("insert");
+        let mut waiting = approved("apr_waiting");
+        waiting.expires_at_ms = 1_000_000;
+        store.insert_approval(&waiting).await.expect("insert");
+        approve(store, "apr_done").await;
+        let closed = store
+            .close_approval("apr_open", 2_000)
+            .await
+            .expect("close")
+            .unwrap_or_else(|| panic!("{name}: a pending request is closed"));
+        assert_eq!(
+            closed.state,
+            ApprovalState::Closed,
+            "{name}: the closed request, as returned"
+        );
+        let expired = store
+            .expire_approval("apr_due", 2_000)
+            .await
+            .expect("expire")
+            .unwrap_or_else(|| panic!("{name}: a request past its expiry expires"));
+        assert_eq!(expired.state, ApprovalState::Expired, "{name}");
+        for (id, want) in [
+            ("apr_open", ApprovalState::Closed),
+            ("apr_due", ApprovalState::Expired),
+            ("apr_waiting", ApprovalState::Pending),
+            ("apr_done", ApprovalState::Approved),
+        ] {
+            let stored = store
+                .approval(id)
+                .await
+                .expect("read")
+                .unwrap_or_else(|| panic!("{name}: no {id}"));
+            assert_eq!(stored.state, want, "{name}: {id}, as stored");
+        }
+    }
+
+    #[tokio::test]
+    async fn app_006_only_a_closed_request_is_in_the_closed_state() {
+        closes_only_what_was_closed(&MemoryStore::new(), "memory").await;
+        let dir = tempfile::tempdir().expect("a directory");
+        let store = SqliteStore::open(dir.path().join("journal.db"))
+            .await
+            .expect("a SQLite store");
+        closes_only_what_was_closed(&store, "sqlite").await;
+    }
+
+    /// Item 3 of the architect's read of #466 at `1564b28a`: a closed
+    /// request permits nothing, so its plan is not claimed; each decided
+    /// state's is, once.
+    async fn claims_no_closed_request(store: &dyn ApprovalStore, name: &str) {
+        let mut open = approved("apr_open");
+        open.expires_at_ms = 1_000_000;
+        store.insert_approval(&open).await.expect("insert");
+        let claim = || async { store.claim_approval("apr_open", 0).await.expect("claim") };
+        assert!(!claim().await, "{name}: a pending request was claimed");
+        store
+            .close_approval("apr_open", 2_000)
+            .await
+            .expect("close")
+            .unwrap_or_else(|| panic!("{name}: a pending request is closed"));
+        assert!(!claim().await, "{name}: a closed request was claimed");
+        approve(store, "apr_done").await;
+        let done = |claim| async move { store.claim_approval("apr_done", claim).await };
+        assert_eq!(done(0).await, Ok(true), "{name}: a decided one");
+        assert_eq!(done(0).await, Ok(false), "{name}: a decided one, again");
+    }
+
+    #[tokio::test]
+    async fn app_001_a_closed_request_is_never_claimed() {
+        claims_no_closed_request(&MemoryStore::new(), "memory").await;
+        let dir = tempfile::tempdir().expect("a directory");
+        let store = SqliteStore::open(dir.path().join("journal.db"))
+            .await
+            .expect("a SQLite store");
+        claims_no_closed_request(&store, "sqlite").await;
+    }
+
+    /// A closed request's row reads back `closed`; a state no version
+    /// writes does not parse.
+    #[test]
+    fn app_006_a_closed_row_reads_back_closed() {
+        let mut row = approved("apr_closed");
+        row.state = ApprovalState::Closed;
+        let mut value: Value = serde_json::from_str(&row.to_json()).expect("json");
+        assert_eq!(value["state"], json!("closed"));
+        assert_eq!(
+            ApprovalRow::from_json(&value.to_string()).expect("parses"),
+            row
+        );
+        value["state"] = json!("shut");
+        assert!(ApprovalRow::from_json(&value.to_string()).is_err());
+    }
+
     #[tokio::test]
     async fn app_002_i2_a_spend_is_given_back_only_by_its_spender_in_memory() {
         a_spend_is_given_back_only_by_its_spender(&MemoryStore::new(), "memory").await;
@@ -981,6 +1276,274 @@ mod tests {
                 .await
                 .expect("spend"),
             "and the item is not spent twice"
+        );
+    }
+
+    /// APP-008, the delta read of #444 at `4d07f52c` (8032492977): a
+    /// decided request's `counted` mark is set once, by compare-and-set,
+    /// and the count it carries is made with it, in the conversation named:
+    /// a denial added, or the count reset. A pending request and one the
+    /// store does not hold are not marked and count nothing. A request
+    /// marked with no conversation counts nowhere, then or later.
+    async fn the_counted_mark_is_set_once_with_its_count<S>(store: &S, name: &str)
+    where
+        S: ApprovalStore + crate::Conversations,
+    {
+        const MINUTE: i64 = 60_000;
+        let denial = crate::PlanCount::Denial("svc.refund".to_owned());
+        let count = |now: i64| async move {
+            store
+                .conversation_denials("c1", now, MINUTE)
+                .await
+                .expect("read")
+                .count
+        };
+        approve(store, "apr_1").await;
+        store
+            .insert_approval(&approved("apr_pending"))
+            .await
+            .expect("insert");
+        for id in ["apr_pending", "apr_none"] {
+            assert!(
+                !store
+                    .count_plan_answer(id, Some("c1"), &denial, 1_000, MINUTE)
+                    .await
+                    .expect("mark"),
+                "{name}: {id} was marked"
+            );
+        }
+        assert_eq!(count(1_000).await, 0, "{name}: counted with no mark");
+        assert!(
+            store
+                .count_plan_answer("apr_1", Some("c1"), &denial, 1_000, MINUTE)
+                .await
+                .expect("mark"),
+            "{name}: the first mark was not set"
+        );
+        for (now, again) in [(1_001, &denial), (1_002, &crate::PlanCount::Reset)] {
+            assert!(
+                !store
+                    .count_plan_answer("apr_1", Some("c1"), again, now, MINUTE)
+                    .await
+                    .expect("mark"),
+                "{name}: marked a second time with {again:?}"
+            );
+        }
+        assert_eq!(
+            count(1_003).await,
+            1,
+            "{name}: not the one count of the mark"
+        );
+        approve(store, "apr_2").await;
+        assert!(
+            store
+                .count_plan_answer("apr_2", Some("c1"), &crate::PlanCount::Reset, 1_004, MINUTE)
+                .await
+                .expect("mark"),
+            "{name}: the reset's mark was not set"
+        );
+        assert_eq!(count(1_005).await, 0, "{name}: the reset did not reset");
+        approve(store, "apr_3").await;
+        assert!(
+            store
+                .count_plan_answer("apr_3", None, &denial, 1_006, MINUTE)
+                .await
+                .expect("mark"),
+            "{name}: a mark with no conversation was not set"
+        );
+        assert!(
+            !store
+                .count_plan_answer("apr_3", Some("c1"), &denial, 1_007, MINUTE)
+                .await
+                .expect("mark"),
+            "{name}: a request marked with no conversation was marked again"
+        );
+        assert_eq!(count(1_008).await, 0, "{name}: counted past its mark");
+    }
+
+    #[tokio::test]
+    async fn app_008_the_counted_mark_is_set_once_with_its_count_in_memory() {
+        the_counted_mark_is_set_once_with_its_count(&MemoryStore::new(), "memory").await;
+    }
+
+    #[tokio::test]
+    async fn app_008_the_counted_mark_is_set_once_with_its_count_in_sqlite() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let store = SqliteStore::open(dir.path().join("journal.db"))
+            .await
+            .expect("a SQLite store");
+        the_counted_mark_is_set_once_with_its_count(&store, "sqlite").await;
+    }
+
+    /// A store whose `approvals` table was made before `counted` (APP-008;
+    /// the architect's answer 8040463079 on #444): the column is added when
+    /// the store opens, a request from then reads not counted, and a decided
+    /// one is counted once. Opening again adds nothing twice.
+    #[tokio::test]
+    async fn app_008_a_store_from_before_the_counted_column_gets_it_and_counts_once() {
+        const MINUTE: i64 = 60_000;
+        let dir = tempfile::tempdir().expect("a directory");
+        let path = dir.path().join("journal.db");
+        {
+            let store = SqliteStore::open(&path).await.expect("a SQLite store");
+            approve(&store, "apr_1").await;
+            // One connection for the four: another connection of the pool
+            // may still hold the schema from before the `DROP`, and SQLite
+            // checks a new statement against the schema its connection
+            // holds, so the rename would find `approvals` there.
+            let mut connection = store.pool().acquire().await.expect("a connection");
+            for statement in [
+                "CREATE TABLE approvals_then (
+                     approval_id   TEXT    NOT NULL PRIMARY KEY,
+                     state         TEXT    NOT NULL,
+                     expires_at_ms INTEGER NOT NULL,
+                     data          TEXT    NOT NULL
+                 )",
+                "INSERT INTO approvals_then
+                     SELECT approval_id, state, expires_at_ms, data FROM approvals",
+                "DROP TABLE approvals",
+                "ALTER TABLE approvals_then RENAME TO approvals",
+            ] {
+                sqlx::query(statement)
+                    .execute(&mut *connection)
+                    .await
+                    .expect("the table as it was");
+            }
+            drop(connection);
+            crate::Store::close(&store).await;
+        }
+        let store = SqliteStore::open(&path).await.expect("reopen");
+        let counted: i64 =
+            sqlx::query_scalar("SELECT counted FROM approvals WHERE approval_id = 'apr_1'")
+                .fetch_one(store.pool())
+                .await
+                .expect("the column, added");
+        assert_eq!(
+            counted, 0,
+            "a request from before the column must read not counted"
+        );
+        let denial = crate::PlanCount::Denial("svc.refund".to_owned());
+        assert!(
+            crate::Conversations::count_plan_answer(
+                &store,
+                "apr_1",
+                Some("c1"),
+                &denial,
+                1_000,
+                MINUTE
+            )
+            .await
+            .expect("mark"),
+            "the request from then was not marked"
+        );
+        assert!(
+            !crate::Conversations::count_plan_answer(
+                &store,
+                "apr_1",
+                Some("c1"),
+                &denial,
+                1_001,
+                MINUTE
+            )
+            .await
+            .expect("mark"),
+            "the request from then was marked twice"
+        );
+        assert_eq!(
+            crate::Conversations::conversation_denials(&store, "c1", 1_002, MINUTE)
+                .await
+                .expect("read")
+                .count,
+            1
+        );
+        crate::Store::close(&store).await;
+        SqliteStore::open(&path).await.expect("open again");
+    }
+
+    /// APP-008, item 2e of the delta read of #444 at `e1aa31fa`: in SQLite
+    /// a request's `counted` mark and the count it carries are one
+    /// transaction. A count that fails inside it, here on a conversation
+    /// row whose refused tools do not parse, leaves the mark unset and the
+    /// count as it was; once the row parses, the next count marks and
+    /// counts once. (Mutant: the mark committed, then the count made in a
+    /// second transaction, so a failed count leaves the mark set and the
+    /// answer never counted.)
+    #[tokio::test]
+    async fn app_008_a_count_that_fails_in_sqlite_leaves_the_mark_unset() {
+        const MINUTE: i64 = 60_000;
+        let dir = tempfile::tempdir().expect("a directory");
+        let store = SqliteStore::open(dir.path().join("journal.db"))
+            .await
+            .expect("a SQLite store");
+        approve(&store, "apr_1").await;
+        crate::Conversations::add_conversation_denial(&store, "c1", "svc.ping", 1_000, MINUTE)
+            .await
+            .expect("one denial");
+        let refused = |text: &'static str| {
+            let store = &store;
+            async move {
+                sqlx::query("UPDATE conversations SET refused = ?1 WHERE key = 'c1'")
+                    .bind(text)
+                    .execute(store.pool())
+                    .await
+                    .expect("the refused tools");
+            }
+        };
+        let counted = || async {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT counted FROM approvals WHERE approval_id = 'apr_1'",
+            )
+            .fetch_one(store.pool())
+            .await
+            .expect("the counted column")
+        };
+        let denial = crate::PlanCount::Denial("svc.refund".to_owned());
+        let count = |now: i64| {
+            crate::Conversations::count_plan_answer(
+                &store,
+                "apr_1",
+                Some("c1"),
+                &denial,
+                now,
+                MINUTE,
+            )
+        };
+        refused("not a list").await;
+        let failed = count(1_001).await;
+        assert!(
+            failed.is_err(),
+            "a count on a row that does not parse: {failed:?}"
+        );
+        assert_eq!(
+            counted().await,
+            0,
+            "the mark of a count that failed was set"
+        );
+        refused("[\"svc.ping\"]").await;
+        assert_eq!(
+            crate::Conversations::conversation_denials(&store, "c1", 1_002, MINUTE)
+                .await
+                .expect("read")
+                .count,
+            1,
+            "the count that failed changed the conversation"
+        );
+        assert!(
+            count(1_003).await.expect("count"),
+            "the count once the row parses did not mark"
+        );
+        assert!(
+            !count(1_004).await.expect("count"),
+            "the request was marked twice"
+        );
+        assert_eq!(counted().await, 1);
+        assert_eq!(
+            crate::Conversations::conversation_denials(&store, "c1", 1_005, MINUTE)
+                .await
+                .expect("read")
+                .count,
+            2,
+            "the answer was not counted once"
         );
     }
 }

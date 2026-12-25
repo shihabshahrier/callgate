@@ -345,6 +345,11 @@ fn unknown(id: &str) -> Refusal {
 ///   recorded. So a test can kill `serve` between the two, the state a
 ///   script's replay then reads as not sent (item 3 of the architect's read
 ///   of #396 at `0507dcb3`).
+/// - `outcome_journaled`: a claimer that ends a stored run whose request
+///   has no approval row (#462) `unknown_outcome`, once the `unknown`
+///   result it journaled for the call the run let out is in the store,
+///   before the run's end. So a test can kill `serve` between the two
+///   (item 2 of the architect's delta read of #466 at `b757a8dd`).
 /// - `run_ending`: any claimer of a stored run (a script's replay, a plan's
 ///   continuation, a one-call send, an end of a refused run), and a live
 ///   run that has a row, right before it checks that its claim still holds
@@ -363,6 +368,12 @@ fn unknown(id: &str) -> Refusal {
 ///   journaling the request's answer once, before the request is read. So
 ///   a test can change the request or the chain before that read (N11 of
 ///   the tester's list on #396).
+/// - `refusal_journaled`: a resumed call refused by its request's denial
+///   or expiry (`refused_before`), right after it asked for the refusal's
+///   `approval` record once (`journal_answer_once`), whether or not that
+///   journaled it, with the journal flushed, before the call's outcome is
+///   recorded. So a test can stop that claimer there and have the next
+///   claim decide the call again (tester 2's M2 on #503).
 /// - `script_call`: a script's calls, a live run's or a resumed one's, as
 ///   they reach the host, before anything is decided, while the run holds
 ///   its worker. So a test can keep the pool's one worker busy (L of the
@@ -380,10 +391,7 @@ pub async fn hold_if_asked(stage: &str) {
     let Ok(named) = std::env::var("CALLGATE_TEST_STORE") else {
         return;
     };
-    let Some((stages, dir)) = named
-        .strip_prefix("hold:")
-        .and_then(|rest| rest.split_once(':'))
-    else {
+    let Some((stages, dir)) = callgate_journal::hold::named_hold(&named) else {
         return;
     };
     if !stages.split(',').any(|named| named == stage) {
@@ -419,10 +427,7 @@ pub(crate) async fn write_held_if_asked(calls: &crate::calls::Calls) {
     let Ok(named) = std::env::var("CALLGATE_TEST_STORE") else {
         return;
     };
-    let Some((_, dir)) = named
-        .strip_prefix("hold:")
-        .and_then(|rest| rest.split_once(':'))
-    else {
+    let Some((_, dir)) = callgate_journal::hold::named_hold(&named) else {
         return;
     };
     let dir = std::path::Path::new(dir);

@@ -51,6 +51,12 @@ A script whose plan wait was stored (APP-001, #397) gets it too when the plan it
 approval_unavailable: `shop__orders_refund` needs a person's approval (rule `refunds-need-approval`). Refunds over 100 need a person. Do not retry this call; ask the user to make it, or to change the policy.
 ```
 
+A script gets it too when no request can show its plan (#407). A request's body is at most 1 MiB and never shows a call in part, so when the first call of the plan does not fit alone, because very many rules or labels apply to it, nobody is asked and the script does not run. `details` holds `run_id`, `line`, `limit` (`request_bytes`) and `limit_bytes`.
+
+```text
+approval_unavailable: The script was not run: its plan needs a person's approval, and the request would pass 1048576 bytes (1 MiB) with its first call alone, on line 3. A request names every rule and label that applies to a call, and this call has too many to show, so nobody was asked. Do not run it again on your own; ask the user to make fewer rules or labels apply to that call.
+```
+
 ### approval_expired
 
 The policy asked for a person's approval, and the request expired before anyone answered it (`[approvals] timeout`, 10 minutes by default). Pending approvals fail closed, so the call is refused (APP-003). A script sees it as a `PermissionError`.
@@ -200,7 +206,7 @@ journal_error: callgate could not record the call to `repo__list_issues`, so it 
 
 A resumed run's recorded result that does not open (changed, moved from another call, or sealed under another `callgate.result-key`) also stops the run with `journal_error`, naming the call; nothing is served or sent (data.md, "Recorded results"). `details` is `{"run_id", "seq"}`.
 
-A stored run whose journal cannot be read, or whose chain does not verify, is not resumed: the run ends with `journal_error`, and nothing is served or sent. A stored plan wait (APP-001, #397) is checked the same way on every continuation, before its plan is claimed or its script runs.
+A stored run whose chain does not verify is not resumed: the run ends with `journal_error`, and nothing is served or sent. One whose journal cannot be read now gets `journal_error` too, and does not end: a later try may resume it. A stored plan wait (APP-001, #397) is checked the same way on every continuation, before its plan is claimed or its script runs.
 
 ```text
 journal_error: callgate could not read the recorded result of call #3, so the run stopped. A recorded result that does not open is never served, and its call is not sent again. Tell the user the recorded results of this run cannot be read.
@@ -212,9 +218,21 @@ A call made again in its conversation (a direct or passthrough call, #390), when
 journal_error: callgate could not read the stored runs of this conversation, so this call was not made: a run of it may be waiting already, and making it again could repeat what it did. The same call joins its waiting run once the store can be read. Try again later; if it keeps failing, tell the user the journal is unavailable.
 ```
 
+A stored run one of whose approval requests has no row in the approvals store (an outside edit, or a store partly restored) is not resumed (#462). `resume_run`, a `requestState` retry (on any `serve`, the one whose call asked included), the same script or call sent again and `serve`'s sweep all end it with `journal_error`, whatever its other requests say: nothing is replayed, and none of its remaining calls is sent. Its other requests still pending are closed. `details` is `{"run_id", "cause": "request_missing"}`. The sweep answers nobody, so this answer is kept for the first caller, as an expiry is, and later ones get it from the journal; an `unknown_outcome` it ended the run with instead is kept for every caller. A run that some process may still run, or that another claim holds, is not ended: each of them answers `run_resuming` until it may be. A run whose chain holds an end already is never replayed: it answers with that end and journals nothing. An `approval_denied`, an `approval_expired` or this answer is given again; for an end of any other kind the answer is `unknown_outcome` when the run let a call out, and otherwise `unknown_run`, the stored run removed. The run ends with this answer only when its chain proves that nothing is out: every call a script's run let out has a known result, and a one-call run let out no call. Any other run answers `unknown_outcome` instead, at the lowest call that is not settled so. A request a person already decided keeps its `approval` record, and a denial counts. A request closed by an earlier claimer whose end was not stored is neither journaled nor counted by the next one. A chain that is read but does not verify ends the run with the `journal_error` for a broken journal instead, once, unless it already shows an end. A request or chain that cannot be read ends nothing: the answer is `journal_error`, "callgate could not read the stored run, so it did not resume it.", and the run is left for a later try.
+
+```text
+journal_error: callgate could not find an approval request of the stored run, so the run stopped. A stored run whose approval request is not in the store is never resumed, and none of its remaining calls is sent. Tell the user an approval request of this run is missing from the store.
+```
+
+A plan's answer (APP-001, #397) whose record callgate could not store or read back from the run's chain, or that the store could not count (APP-008), neither goes on with the run nor ends it: the run is left, claimed, to its lease, and the next continuation writes the record if the chain lacks it and counts the answer (data.md, "Suspended runs"). `details` is `{"run_id"}`:
+
+```text
+journal_error: callgate could not store the record of the plan's answer, read it back, or count it, so it did not go on with the run or end it. A plan's answer counts, and its run goes on or ends, only once its record is stored and the answer counted. Try again later; if it keeps failing, tell the user the journal is unavailable.
+```
+
 ### unknown_outcome
 
-A resumed run's call was sent before callgate stopped, and its result was never recorded (a crash in between). What the call did is unknown, so it is never sent again: the run stops, and `callgate runs show` marks the call `unknown` (JRN-004; data.md, "Idempotency"). `details` is `{"run_id", "seq", "tool"}`.
+A run's call was sent, and the caller cannot be given what came of it: a resumed run's call was sent before callgate stopped and its result was never recorded (a crash in between), or a run ended after it sent calls and its answer was not kept (#462). It is never answered as "no run", which would invite the caller to send the calls again. In the first case what the call did is unknown, so it is never sent again: the run stops, and `callgate runs show` marks the call `unknown` (JRN-004; data.md, "Idempotency"). `details` is `{"run_id", "seq", "tool"}`.
 
 ```text
 unknown_outcome: `shop.refunds_issue` (call #4) was sent before callgate stopped, and its result was never recorded, so the run stopped. callgate never sends a call twice: the server may already have done what it asked. Ask the user to check whether `shop.refunds_issue` took effect before you run the script again.
@@ -224,6 +242,12 @@ A one-call run's call (a direct or passthrough call that waited, #390) that a re
 
 ```text
 unknown_outcome: The call to `svc__refund` (run run_01JDA8Z0J5V3Q2F6K9M4N7P1R8) was sent before callgate stopped, so it is not sent again. callgate never sends a call twice; its result, if one came, is in the journal, but this answer does not carry it. Ask the user to check whether the call took effect (`callgate runs show run_01JDA8Z0J5V3Q2F6K9M4N7P1R8`) before you make it again.
+```
+
+A script's run that ended after it sent calls, and whose answer was not kept (its `serve` stopped between the end and the answer), names the first call it sent and how the journal says it ended: the end's code, or `done`. Its calls' results may all be recorded, and `callgate runs show` has them. Nothing is replayed, journaled or sent, and the next caller gets the same answer (the ruling on #466):
+
+```text
+unknown_outcome: The script's run run_01JDA8Z0J5V3Q2F6K9M4N7P1R8 ended (`done`) after it sent calls, the first of them `shop.refunds_issue` (call #4), and its answer was not kept, so it is not given again. callgate never sends a call twice, so the run is not run again. Check what each of its calls did (the user can run `callgate runs show run_01JDA8Z0J5V3Q2F6K9M4N7P1R8`) before you run the script again.
 ```
 
 ## Approval answers
@@ -455,7 +479,7 @@ run_resuming: Run run_01JDA8Z0J5V3Q2F6K9M4N7P1R8's call was not sent from here: 
 run_resuming: Run run_01JDA8Z0J5V3Q2F6K9M4N7P1R8's call was not sent from here: another resume holds it, or this one ran out of time to send it. A call that waited for approval is sent by one resume at a time, and only within a bounded time of being claimed, so it is never sent twice. Make the same call again to get its result.
 ```
 
-It also answers a run that some process may still run: its own process, between the run's start and its end or suspension, or the process that stored it, until the row's `live_until_ms` (data.md, "Suspended runs"). Such a run is neither resumed nor ended from here, whatever its requests say (F2 of the re-check of #291 at `fc0021d5`). `retry_after_ms` is then the short wait, or the time left before `live_until_ms` when that is sooner.
+It also answers a run that some process may still run: its own process, between the run's start and its end or suspension, or the process that stored it, until the row's `live_until_ms` (data.md, "Suspended runs"). Such a run is neither resumed nor ended from here, whatever its requests say (F2 of the re-check of #291 at `fc0021d5`). `retry_after_ms` is then the short wait, or the time left before `live_until_ms` when that is sooner. A `requestState` retry gets the same text when its call, in the process that took the retry, gave up its wait for good and has not ended within `suspending_wait`, `[journal] write_timeout` plus 5 seconds, of doing so (#429; interface.md, the `requestState` bullet). A call gives up for good past its short wait, when its run or its plan was claimed elsewhere, or when `serve` stops. The request is decided or has expired by then: by this retry's answer, by an earlier retry's, or on another channel. `retry_after_ms` is that wait, and the same state again goes on with the run once the call has ended.
 
 ```text
 run_resuming: Run run_01JDA8Z0J5V3Q2F6K9M4N7P1R8 is still running in a callgate process. A run that still runs is not resumed or ended from here; nothing more was sent from here. Call `resume_run` with run_id "run_01JDA8Z0J5V3Q2F6K9M4N7P1R8" again in 5 seconds to get its result.

@@ -1117,11 +1117,20 @@ async fn servers_check(
         match answers.remove(name) {
             Some(Ok(Ok(answer))) => {
                 let revision = answer.revision.map(|r| r.as_str().to_owned());
+                // #490: `serve` keeps no listing whose `ttlMs` is 0, unless
+                // the server's `listing_ttl_min` says how long.
+                let every_request = answer.ttl == callgate_mcp::TtlHint::Ms(0)
+                    && !loaded.listing_ttl_min.contains_key(name);
                 lines.push(format!(
-                    "{name} ({}, {}, {})",
+                    "{name} ({}, {}, {}{})",
                     revision.as_deref().unwrap_or("?"),
                     count(answer.tools, "tool"),
-                    took(answer.round_trip)
+                    took(answer.round_trip),
+                    if every_request {
+                        "; listed again on every request, `listing_ttl_min` keeps its listing"
+                    } else {
+                        ""
+                    }
                 ));
                 let usable = crate::listing::usable(name, answer.listed.clone());
                 let held: Vec<Value> = lock
@@ -1160,7 +1169,7 @@ async fn servers_check(
                 reports.push(json!({
                     "name": name, "status": "ok", "revision": revision,
                     "tools": answer.tools, "round_trip_ms": millis(answer.round_trip),
-                    "quarantined": held,
+                    "quarantined": held, "listed_on_every_request": every_request,
                 }));
             }
             Some(Ok(Err(error))) => {
