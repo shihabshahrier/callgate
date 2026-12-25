@@ -908,23 +908,60 @@ mod tests {
         depth: usize::MAX,
     };
 
-    /// [`KEYWORDS`] is every keyword the lexer has: each lexes as a keyword
-    /// of its own, and there are as many as the lexer's keyword kinds.
+    /// Every kind of token the lexer has, from lexing texts that hold each
+    /// one: [`KEYWORDS`] and a few lines of everything else, as a module
+    /// and in IPython's mode (its escape command and its `?`).
+    fn every_kind() -> std::collections::BTreeSet<TokenKind> {
+        let module = [
+            "x = (a, b); y = [c] @ {d: e} if f else 1 + 1.5 - 1j * 'b' / 2 % 3\n",
+            "x += 1; x -= 1; x *= 1; x /= 1; x %= 1; x &= 1; x |= 1; x ^= 1\n",
+            "x <<= 1; x >>= 1; x **= 1; x //= 1; x @= 1; x = ...  # a comment\n",
+            "z = a < b > c == d != e <= f >= g | h & i ^ j << k >> l ** m // n + ~o\n",
+            "w = (p := f'q{r!s:>{t}}' t'u{v}'\n)\n",
+            "def g() -> None:\n    pass\nv = a.b\n$\n",
+        ];
+        let mut kinds = std::collections::BTreeSet::new();
+        let mut lex = |text: &str, mode: Mode| {
+            let mut lexer = lexer::lex(text, mode);
+            loop {
+                let kind = lexer.next_token();
+                kinds.insert(kind);
+                if kind == TokenKind::EndOfFile {
+                    break;
+                }
+            }
+        };
+        for text in module.iter().copied().chain(KEYWORDS.iter().copied()) {
+            lex(text, Mode::Module);
+        }
+        lex("!ls\na?\n", Mode::Ipython);
+        kinds
+    }
+
+    /// [`KEYWORDS`] is every keyword the lexer has, by `TokenKind::is_keyword`
+    /// itself and with no assumption about where the keywords lie among the
+    /// kinds: every kind of the lexer is found by lexing (as many as its
+    /// enum has, `Unknown` its last), and those `is_keyword` holds for are
+    /// exactly the kinds of [`KEYWORDS`], each its own.
     #[test]
     fn exe_005_the_keyword_list_is_every_keyword_the_lexer_has() {
-        let kinds: std::collections::BTreeSet<u8> = KEYWORDS
-            .iter()
-            .map(|keyword| {
-                let kind = lexer::lex(keyword, Mode::Module).next_token();
-                assert!(kind.is_keyword(), "{keyword}: {kind:?}");
-                kind as u8
-            })
-            .collect();
-        assert_eq!(kinds.len(), KEYWORDS.len());
+        let every = every_kind();
         assert_eq!(
-            kinds.len(),
-            usize::from(TokenKind::Type as u8 - TokenKind::And as u8) + 1
+            every.len(),
+            usize::from(TokenKind::Unknown as u8) + 1,
+            "a kind is not lexed by every_kind(): {every:?}"
         );
+        let keywords: std::collections::BTreeSet<TokenKind> = every
+            .iter()
+            .copied()
+            .filter(|kind| kind.is_keyword())
+            .collect();
+        let listed: std::collections::BTreeSet<TokenKind> = KEYWORDS
+            .iter()
+            .map(|keyword| lexer::lex(keyword, Mode::Module).next_token())
+            .collect();
+        assert_eq!(listed.len(), KEYWORDS.len(), "two keywords lex as one kind");
+        assert_eq!(listed, keywords);
     }
 
     /// D-1: directly after a `.`, every keyword is the attribute's name, so
