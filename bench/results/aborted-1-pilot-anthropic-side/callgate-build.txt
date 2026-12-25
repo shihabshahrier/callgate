@@ -1,0 +1,9 @@
+harness_commit 2c14012561f0ea774e0e34b78e494eea8cfaaacf
+callgate_commit 1b3a027d (main), release profile
+build_line cargo build --release --locked -p callgate-cli -p callgate-schema --bin callgate --bin callgate-worker --bin callgate-schema-worker
+sha256 1fad2d5e05f4c187119cb313490ce11f3b1e1fde1f17e947cea00efe2ac99502  callgate
+sha256 af923ffe22691a3f0bbb4099981ababc1fc517175c92245ee0b75b6b3ae424e4  callgate-worker
+sha256 8cd10dd9f87e7b04caa269d49538fc1cd548bf58d8bf341ec1a468538d7adfc9  callgate-schema-worker
+nproc 8
+concurrency 1 (Runner.run awaits each attempt in turn)
+niceness 0

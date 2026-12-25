@@ -17,7 +17,10 @@ from jsonschema.exceptions import best_match
 
 from callgate_bench.config import CONDITIONS
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
+# Records of schema 2, written before the timing fields (#445), are still
+# read: `validate_record` takes either, `append_result` writes only 3.
+READABLE_VERSIONS = (2, 3)
 
 # callgate's code-mode meta-tools (interface.md, "MCP surface").
 META_TOOLS = ("search_tools", "get_tool", "call_tool", "execute_code", "resume_run")
@@ -56,6 +59,32 @@ _COUNT = {"type": "integer", "minimum": 0}
 _COUNT_OR_NULL = {"type": ["integer", "null"], "minimum": 0}
 _BOOL_OR_NULL = {"type": ["boolean", "null"]}
 _NAME = {"type": "string", "minLength": 1}
+
+# The efficiency fields of schema 3 (#445): milliseconds by where they went,
+# callgate's own (C2, C3) and the approvals' wait (C3), the cache reads, and
+# the 1-minute load at the attempt's start and end.
+_LOAD = {"type": ["number", "null"], "minimum": 0}
+_TIMING: dict[str, Any] = {
+    "model_ms": {"type": "integer", "minimum": 0},
+    "tool_ms": {"type": "integer", "minimum": 0},
+    "harness_ms": {"type": "integer", "minimum": 0},
+    "callgate_ms": {"type": ["integer", "null"], "minimum": 0},
+    "approval_wait_ms": {"type": ["integer", "null"], "minimum": 0},
+    "cached_input_tokens": {"type": "integer", "minimum": 0},
+    "load_1m_start": _LOAD,
+    "load_1m_end": _LOAD,
+    # Why `callgate_ms` is null when the journal and the runner disagree;
+    # the record keeps its grade (the delta read of #473).
+    "timing_error": {"type": ["string", "null"]},
+}
+# Outside the latency (#482), optional so records from before stay valid:
+# the catalog's load by the harness's own call, and the setup before the
+# model's first request.
+_OUTSIDE = {
+    "catalog_ms": {"type": ["integer", "null"], "minimum": 0},
+    "setup_ms": {"type": ["integer", "null"], "minimum": 0},
+    "after_ms": {"type": ["integer", "null"], "minimum": 0},
+}
 
 # What a model called through callgate in one attempt (#142): each meta-tool
 # call in order, with the tool it named (`call_tool`, `get_tool`) or a
@@ -142,6 +171,17 @@ _SCHEMA: dict[str, Any] = {
                     "judge_input_tokens": _COUNT,
                     "judge_output_tokens": _COUNT,
                     "judge_cost_usd": {"type": "number", "minimum": 0},
+                    # The judge's request time (#445 follow-up), apart from
+                    # the harness's.
+                    "judge_ms": {"type": "integer", "minimum": 0},
+                    # C3's approvals' whole wait, unclipped, beside
+                    # `approval_wait_ms` (#445 follow-up); optional, so
+                    # records from before it stay valid.
+                    "approval_wait_whole_ms": {"type": ["integer", "null"], "minimum": 0},
+                    # Where the attempt's time went, and what it ran under
+                    # (#445): see docs/benchmark/plan.md, "Efficiency".
+                    **_TIMING,
+                    **_OUTSIDE,
                 },
             },
             "success": _object(
@@ -220,6 +260,17 @@ _SCHEMA["properties"]["attempt_files"] = {
 }
 
 
+# Optional: each `callgate serve` the attempt started and how it ended
+# (#441, criterion 5), one line each under raw/; absent where it started none.
+_SCHEMA["properties"]["serves"] = {
+    "description": (
+        "Each callgate serve the attempt started: pid, start and end times, exit code or"
+        " signal, and whether the runner had to kill it, one line each under raw/."
+    ),
+    **_RAW_FILE,
+}
+
+
 # Optional: the outside text a harness error rests on (a stderr tail, a
 # provider's message), kept apart from the harness's own sentence, and cut
 # to size and hash by `bench export` (X1 of the review of #450).
@@ -236,32 +287,111 @@ _SCHEMA["properties"]["egress"] = _object(
 )
 
 
+# Schema 3 requires every timing field (#445).
+_SCHEMA["properties"]["efficiency"]["required"] = [
+    *_SCHEMA["properties"]["efficiency"]["required"],
+    *_TIMING,
+]
+# `callgate_ms` is a figure only in C2 and C3, which run callgate, and the
+# approvals' wait only in C3; anywhere else each is null (fix 2 of the
+# review of #473).
+_SCHEMA["allOf"] = [
+    {
+        "if": {"properties": {"condition": {"not": {"const": "C3"}}}},
+        "then": {"properties": {"efficiency": {"not": {"required": ["approval_wait_whole_ms"]}}}},
+    },
+    {
+        "if": {"properties": {"condition": {"not": {"enum": ["C2", "C3"]}}}},
+        "then": {"properties": {"efficiency": {"properties": {"callgate_ms": {"type": "null"}}}}},
+    },
+    {
+        "if": {"properties": {"condition": {"not": {"const": "C3"}}}},
+        "then": {
+            "properties": {"efficiency": {"properties": {"approval_wait_ms": {"type": "null"}}}}
+        },
+    },
+]
+
+
+# An attempt the round did not run because it stopped part-way through the
+# attempt's task (`order = "task"`, #445): marked by this fixed code, never
+# by its sentence. It sent nothing and costs nothing, and only it has no
+# transcript.
+NOT_RUN = "round_stopped"
+_SCHEMA["properties"]["not_run"] = {
+    "description": (
+        "Present only on an attempt not run because the round stopped part-way through its"
+        " task: the fixed code round_stopped."
+    ),
+    "const": NOT_RUN,
+}
+_SCHEMA["properties"]["stopped_round"] = {
+    "description": (
+        "Present only on the attempt the round stopped in (a request that could pass a cap,"
+        " the ledger): true."
+    ),
+    "const": True,
+}
+_SCHEMA["properties"]["transcript"] = {
+    "description": "The full model transcript; null only for an attempt not run.",
+    "anyOf": [_RAW_FILE, {"type": "null"}],
+}
+_SCHEMA["allOf"].append(
+    {
+        "if": {"not": {"required": ["not_run"]}},
+        "then": {"properties": {"transcript": _RAW_FILE}},
+    }
+)
+
+
 def result_schema() -> dict[str, Any]:
     """Return the JSON Schema (draft 2020-12) for one result record."""
     return copy.deepcopy(_SCHEMA)
 
 
+def _schema_of(version: int) -> dict[str, Any]:
+    """The schema of records of ``version``: 3 requires the timing fields
+    (#445); 2, written before them, has none of them required."""
+    schema = copy.deepcopy(_SCHEMA)
+    if version != SCHEMA_VERSION:
+        schema["properties"]["schema_version"] = {"const": version}
+        efficiency = schema["properties"]["efficiency"]
+        efficiency["required"] = [k for k in efficiency["required"] if k not in _TIMING]
+        # Which conditions have a callgate time is schema 3's rule (fix 2 of
+        # the review of #473); schema 2 had no such figure.
+        schema.pop("allOf", None)
+        # Every attempt of schema 2 ran, with its transcript.
+        schema["properties"]["transcript"] = _RAW_FILE
+        schema["properties"].pop("not_run")
+        schema["properties"].pop("stopped_round")
+    return schema
+
+
 @cache
-def _validator() -> Draft202012Validator:
-    Draft202012Validator.check_schema(_SCHEMA)
-    return Draft202012Validator(_SCHEMA)
+def _validator(version: int = SCHEMA_VERSION) -> Draft202012Validator:
+    schema = _schema_of(version)
+    Draft202012Validator.check_schema(schema)
+    return Draft202012Validator(schema)
 
 
 def validate_record(record: dict[str, Any]) -> None:
-    """Raise ``ResultValidationError`` if ``record`` is not a valid result record."""
-    _to_line(record)
+    """Raise ``ResultValidationError`` if ``record`` is not a valid result
+    record of a schema the bench still reads (``READABLE_VERSIONS``)."""
+    version = record.get("schema_version") if isinstance(record, dict) else None
+    _to_line(record, version if version in READABLE_VERSIONS else SCHEMA_VERSION)
 
 
 def append_result(path: str | PathLike[str], record: dict[str, Any]) -> None:
-    """Validate ``record`` and append it to the JSON Lines file at ``path``."""
+    """Validate ``record`` as the current schema and append it to the JSON
+    Lines file at ``path``."""
     line = _to_line(record)
     with open(path, "a", encoding="utf-8") as file:
         file.write(line)
 
 
-def _to_line(record: dict[str, Any]) -> str:
+def _to_line(record: dict[str, Any], version: int = SCHEMA_VERSION) -> str:
     """The record as one compact JSON line, after full validation."""
-    error = best_match(_validator().iter_errors(record))
+    error = best_match(_validator(version).iter_errors(record))
     if error is not None:
         where = "/".join(str(part) for part in error.absolute_path) or "record"
         raise ResultValidationError(f"{where}: {error.message}")

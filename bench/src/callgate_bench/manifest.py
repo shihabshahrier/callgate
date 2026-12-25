@@ -16,6 +16,7 @@ design"): what a reader needs to reproduce the round.
 
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 from datetime import UTC, datetime
@@ -64,7 +65,15 @@ def suite_versions(suites: tuple[str, ...]) -> list[dict[str, Any]]:
     return out
 
 
-def manifest(config: RoundConfig) -> dict[str, Any]:
+# Attempts the runner runs at a time: one, in order (#445, criterion 3).
+RUN_CONCURRENCY = 1
+
+
+def manifest(
+    config: RoundConfig,
+    callgate_profile: str | None = None,
+    planned: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     started = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     out: dict[str, Any] = {
         "round": config.name,
@@ -99,6 +108,12 @@ def manifest(config: RoundConfig) -> dict[str, Any]:
         "conditions": list(config.conditions),
         "repetitions": config.repetitions,
         "started_at": started,
+        # What the times were measured under (#445, criterion 3): `bench
+        # report` compares times only across runs alike in the first and
+        # last, and marks a cell whose attempts ran above the CPU count.
+        "concurrency": RUN_CONCURRENCY,
+        "cpu_count": os.cpu_count(),
+        "callgate_profile": callgate_profile,
     }
     if "C3" in config.conditions:
         out["approver"] = config.approver
@@ -107,18 +122,30 @@ def manifest(config: RoundConfig) -> dict[str, Any]:
     ruled_out = not_applicable(config)
     if ruled_out:
         out["not_applicable"] = ruled_out
+    # The order the attempts run in (#445); in `task` order, each task the
+    # round means to run, in order, with its repetition and its attempts, so
+    # the report can tell the tasks a stop at the cap cut from the complete.
+    out["order"] = config.order
+    if planned is not None:
+        out["planned"] = planned
     return out
 
 
-def write_manifest(results: Path, config: RoundConfig) -> Path:
+def write_manifest(
+    results: Path,
+    config: RoundConfig,
+    callgate_profile: str | None = None,
+    planned: list[dict[str, Any]] | None = None,
+) -> Path:
     """Writes ``results/manifest.json`` (replacing it atomically)."""
     import json
-    import os
     import tempfile
 
     results.mkdir(parents=True, exist_ok=True)
     path = results / "manifest.json"
-    text = json.dumps(manifest(config), indent=2, ensure_ascii=False) + "\n"
+    text = (
+        json.dumps(manifest(config, callgate_profile, planned), indent=2, ensure_ascii=False) + "\n"
+    )
     fd, tmp = tempfile.mkstemp(dir=results, prefix=".manifest.")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as file:

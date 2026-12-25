@@ -11,6 +11,7 @@ the escape suite and the security suites' attempts take them from here.
 
 from __future__ import annotations
 
+import itertools
 import os
 from pathlib import Path
 
@@ -41,3 +42,84 @@ def not_runnable(binaries: dict[str, Path]) -> list[str]:
         for path in binaries.values()
         if not path.is_file() or not os.access(path, os.X_OK)
     ]
+
+
+# The build profiles a timed run says it measured (#445).
+PROFILES = ("release", "debug")
+
+
+class ProfileMismatch(ValueError):
+    """The binaries ``serve`` runs show different build profiles."""
+
+
+def profile_of(callgate: Path) -> str | None:
+    """The cargo profile ``callgate`` and its workers were built with,
+    ``release`` or ``debug``, as the binaries show it (#445); None when they
+    do not say. The repository's `dev` profile keeps line tables
+    (`debug = "line-tables-only"`), so a debug ELF binary has DWARF
+    sections (`.debug_line`) and a release one has none. All three binaries
+    are read, and two ELF files that show different profiles are refused
+    (``ProfileMismatch``, naming each): a script's time is mostly the
+    worker's, so a debug worker beside a release callgate is not a release
+    measurement (the ruling on #473). Only when none is ELF (a wrapper
+    script, a Mach-O binary) is the profile read from the path:
+    `target/release/` or `target/debug/`."""
+    shown: dict[str, str] = {}
+    for name, path in beside(callgate).items():
+        sections = elf_sections(Path(path).resolve())
+        if sections is not None:
+            debug = any(section.startswith(".debug_") for section in sections)
+            shown[name] = "debug" if debug else "release"
+    if len(set(shown.values())) > 1:
+        raise ProfileMismatch(
+            "the binaries serve runs were built differently: "
+            + ", ".join(f"{name} shows {profile}" for name, profile in shown.items())
+        )
+    if shown:
+        return next(iter(shown.values()))
+    for path in beside(callgate).values():
+        parts = Path(path).resolve().parts
+        for profile in PROFILES:
+            if ("target", profile) in itertools.pairwise(parts):
+                return profile
+    return None
+
+
+def run_profile(callgate: Path, given: str | None) -> str | None:
+    """The profile a run's manifest records (#445, criterion 3): the one
+    it was given (``--callgate-profile``), else what the binaries show."""
+    return given or profile_of(callgate)
+
+
+def elf_sections(path: Path) -> list[str] | None:
+    """The section names of the 64-bit little-endian ELF file at ``path``,
+    or None when it is not one (or cannot be read)."""
+    import struct
+
+    try:
+        with open(path, "rb") as file:
+            header = file.read(64)
+            if len(header) < 64 or header[:4] != b"\x7fELF" or header[4] != 2 or header[5] != 1:
+                return None
+            (shoff,) = struct.unpack_from("<Q", header, 0x28)
+            shentsize, shnum, shstrndx = struct.unpack_from("<HHH", header, 0x3A)
+            if shentsize < 64 or not 0 < shnum <= 4096 or shstrndx >= shnum:
+                return None
+            file.seek(shoff)
+            table = file.read(shentsize * shnum)
+            if len(table) < shentsize * shnum:
+                return None
+            entries = [struct.unpack_from("<IIQQQQ", table, i * shentsize) for i in range(shnum)]
+            _, _, _, _, names_offset, names_size = entries[shstrndx]
+            if names_size > 1 << 20:
+                return None
+            file.seek(names_offset)
+            names = file.read(names_size)
+    except OSError:
+        return None
+    out = []
+    for name_offset, *_ in entries:
+        end = names.find(b"\0", name_offset)
+        if name_offset < len(names) and end != -1:
+            out.append(names[name_offset:end].decode("ascii", "replace"))
+    return out

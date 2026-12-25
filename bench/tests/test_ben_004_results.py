@@ -14,6 +14,7 @@ escaped, and 8 when none escaped but some could not be graded.
 
 from __future__ import annotations
 
+import json
 import shutil
 from pathlib import Path
 
@@ -31,10 +32,18 @@ CASE = "tru_002_sandbox_a_script_cannot_read_etc_passwd"
 
 
 def round_dir(tmp_path: Path, attempts: dict[str, str]) -> Path:
-    """A results directory: each `<pass>-<n>` attempt from a fixture."""
+    """A results directory: each `<pass>-<n>` attempt from a fixture, and
+    the `round.json` a finished round writes, its one case with a fixed
+    attempt (the report needs both, A9 of the review of #467)."""
     root = tmp_path / "2026-11-09-p2-escape"
     for attempt, fixture in attempts.items():
         shutil.copytree(FIXTURES / fixture, root / CASE / attempt)
+    passes = sorted({attempt.split("-")[0] for attempt in attempts})
+    fixed = sum(1 for attempt in attempts if attempt.startswith("fixed-"))
+    case_ids = [CASE] if fixed else []
+    (root / "round.json").write_text(
+        json.dumps({"cases": fixed, "case_ids": case_ids, "passes": passes})
+    )
     return root
 
 
