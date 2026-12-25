@@ -40,7 +40,7 @@ use callgate_proto::errors::{ErrorCode, ModelError};
 use rmcp::model::{CallToolResult, Tool};
 use serde_json::{Map, Value, json};
 
-use crate::approvals::{Approver, Ask, Called, PauseClock, Waited};
+use crate::approvals::{Approver, Ask, Called, PauseClock, SealRefused, Waited};
 use crate::calling::{CallingMode, CallingModes};
 use crate::clock::Clock;
 use crate::listing::{Listings, Lookup, RunListing};
@@ -653,56 +653,47 @@ impl Calls {
         })
     }
 
-    /// The expiry grant `id` is made with, from item `item` of approved
-    /// request `row` (APP-004, the ruling on #449), sealed and checked by
-    /// [`Approvals::seal_grant_expiry`](crate::approvals::Approvals::seal_grant_expiry):
-    /// the item's sealed value; or, at the grant's first make, `configured`,
-    /// what the configuration gives now. A store from before the seal that
-    /// still holds the grant's row seals the row's own expiry instead, once
-    /// the row verifies (criterion 5). With neither a seal nor a row, it
-    /// cannot be told from a first make. `None` makes nothing.
-    async fn sealed_expiry(
+    /// The expiry the first make of grant `id` (item `item` of approved
+    /// request `row`; APP-004, the ruling on #449) would seal, read before
+    /// the seal's transaction: `configured`, what the configuration gives
+    /// now; or, for a store from before the seal whose grant's row is still
+    /// there and verifies, the row's own expiry (criterion 5). With neither
+    /// a seal nor a row, it cannot be told from a first make. An item that
+    /// is sealed already takes its seal, and this value is not used. `None`
+    /// makes nothing: the row fails its seal, or the grants cannot be read.
+    /// A configured expiry that is past already is still sealed: harmless,
+    /// since a past sealed value makes nothing, as the configured one would
+    /// (item 5 of the architect's read of #508).
+    async fn first_expiry(
         &self,
-        approver: &Approver,
         row: &callgate_journal::ApprovalRow,
         item: &callgate_journal::ApprovalItem,
         id: &str,
         configured: u64,
         now: u64,
     ) -> Option<u64> {
-        let first = if item.grant_expiry.is_some() {
-            configured
-        } else {
-            match self.grants.grant(id).await {
-                Ok(None) => configured,
-                // Made before the seal existed, under its own seal: its
-                // expiry. A row with none was never written by a `serve`
-                // that seals expiries; it seals what the configuration gives.
-                Ok(Some(made)) if self.grant_sealed(&made, now) => {
-                    made.expires_at_ms.unwrap_or(configured)
-                }
-                // A row that fails its seal grants nothing, and its id is
-                // known, so nothing is made: nothing is sealed from it.
-                Ok(Some(_)) => {
-                    tracing::warn!(run_id = %row.run_id, "a grant's row fails its seal; no expiry is sealed from it, and the grant is not made");
-                    return None;
-                }
-                Err(error) => {
-                    tracing::warn!(run_id = %row.run_id, error = %error, "the grants cannot be read; none is made");
-                    return None;
-                }
+        if item.grant_expiry.is_some() {
+            return Some(configured);
+        }
+        match self.grants.grant(id).await {
+            Ok(None) => Some(configured),
+            // Made before the seal existed, under its own seal: its expiry.
+            // A row with none was never written by a `serve` that seals
+            // expiries; it seals what the configuration gives.
+            Ok(Some(made)) if self.grant_sealed(&made, now) => {
+                Some(made.expires_at_ms.unwrap_or(configured))
             }
-        };
-        // The test stage `grant_sealing`: a maker past its claim's checks
-        // and its reads (the item's sealed field, the grant's row), right
-        // before the store's transaction, so a test can let another maker
-        // seal first (criterion 1 of the ruling on #449: two makers at
-        // once).
-        crate::approvals::terminal::hold_if_asked("grant_sealing").await;
-        approver
-            .engine()
-            .seal_grant_expiry(row, item, id, first, now)
-            .await
+            // A row that fails its seal grants nothing, and its id is known,
+            // so nothing is made: nothing is sealed from it.
+            Ok(Some(_)) => {
+                tracing::warn!(run_id = %row.run_id, "a grant's row fails its seal; no expiry is sealed from it, and the grant is not made");
+                None
+            }
+            Err(error) => {
+                tracing::warn!(run_id = %row.run_id, error = %error, "the grants cannot be read; none is made");
+                None
+            }
+        }
     }
 
     /// Warns of, and journals once in run `run_id` as `grant_invalid`, a
@@ -1016,15 +1007,35 @@ impl Calls {
             if !still() {
                 return;
             }
+            let Some(first) = self.first_expiry(&row, item, &id, configured, now).await else {
+                continue;
+            };
+            // The test stage `grant_sealing`: a maker past its claim's checks
+            // and its reads (the item's sealed field, the grant's row), right
+            // before the store's transaction, so a test can let another
+            // maker seal first (criterion 1 of the ruling on #449).
+            crate::approvals::terminal::hold_if_asked("grant_sealing").await;
+            // The claim is checked again before the seal's transaction, and
+            // before a refusal's record (item 2 of the architect's read of
+            // #508): a claimer that lost the run writes into it no more.
+            if !still() {
+                return;
+            }
             // Sealed first, then the record, then the row (the ruling on
             // #449). A crash after the seal leaves a seal with no row, which
             // the next make completes with the sealed value, or not at all
             // once it is past.
-            let Some(expires_at_ms) = self
-                .sealed_expiry(approver, &row, item, &id, configured, now)
-                .await
-            else {
-                continue;
+            let engine = approver.engine();
+            let expires_at_ms = match engine.seal_grant_expiry(&row, item, &id, first, now).await {
+                Ok(sealed) => sealed,
+                Err(SealRefused::Unsealed) => continue,
+                Err(SealRefused::Invalid(invalid)) => {
+                    if !still() {
+                        return;
+                    }
+                    engine.refuse_grant_expiry(&row, invalid).await;
+                    continue;
+                }
             };
             // The test stage `grant_sealed`: a maker once the expiry is
             // sealed, before its record and its row (criterion 2 of the

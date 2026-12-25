@@ -103,6 +103,16 @@ impl Kind {
 /// What [`Approvals::request_plan`] signs a plan's script for.
 const PLAN_SCRIPT: &str = "plan_script";
 
+/// Why [`Approvals::seal_grant_expiry`] gives no expiry (#449).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SealRefused {
+    /// The store sealed nothing; logged.
+    Unsealed,
+    /// The sealed field does not verify, for this reason: the caller
+    /// journals it as `approval_invalid` while its claim holds the run.
+    Invalid(Invalid),
+}
+
 /// What [`Approvals::seal_grant_expiry`] signs a grant's sealed expiry for
 /// (APP-004, the ruling on #449): never a binding's token, an item's seal, a
 /// grant row's MAC (`grant`) or another purpose's token.
@@ -1855,11 +1865,16 @@ impl Approvals {
     /// - Else `first` is sealed, by compare-and-set in the store: the
     ///   value sealed now, or the one another maker sealed first.
     /// - Either way its MAC is checked at `now_ms`. One that does not
-    ///   verify (a writer to the store changed it) is journaled as
-    ///   `approval_invalid`, and gives `None`.
+    ///   verify is [`SealRefused::Invalid`], for the caller to journal as
+    ///   `approval_invalid` under its claim
+    ///   ([`refuse_grant_expiry`](Self::refuse_grant_expiry)): a wrong
+    ///   binding or a malformed MAC as `tampered`, an edit of the store as
+    ///   an item seal's is read (item 3 of the architect's read of #508);
+    ///   a key's reason (`unknown_key`, `expired_key`) as it is.
     ///
-    /// `None` too when the store cannot seal: the request is no longer
-    /// approved, or the store fails. The caller makes nothing then.
+    /// [`SealRefused::Unsealed`] when the store seals nothing: the request
+    /// is no longer approved, has no such item, or the store fails; each is
+    /// logged. The caller makes nothing then.
     pub(crate) async fn seal_grant_expiry(
         &self,
         row: &ApprovalRow,
@@ -1867,7 +1882,7 @@ impl Approvals {
         grant_id: &str,
         first: u64,
         now_ms: u64,
-    ) -> Option<u64> {
+    ) -> Result<u64, SealRefused> {
         let sealed = match &item.grant_expiry {
             Some(sealed) => sealed.clone(),
             None => {
@@ -1885,10 +1900,13 @@ impl Approvals {
                     .await
                 {
                     Ok(Some(sealed)) => sealed,
-                    Ok(None) => return None,
+                    Ok(None) => {
+                        tracing::warn!(approval_id = %row.approval_id, item = item.item, "the request is not approved or has no such item; no grant expiry is sealed, and the grant is not made");
+                        return Err(SealRefused::Unsealed);
+                    }
                     Err(error) => {
                         tracing::warn!(approval_id = %row.approval_id, error = %error, "a grant's expiry cannot be sealed; the grant is not made");
-                        return None;
+                        return Err(SealRefused::Unsealed);
                     }
                 }
             }
@@ -1901,13 +1919,23 @@ impl Approvals {
             &bytes,
             now_ms,
         ) {
-            Ok(()) => Some(sealed.expires_at_ms),
+            Ok(()) => Ok(sealed.expires_at_ms),
             Err(invalid) => {
                 tracing::warn!(approval_id = %row.approval_id, "a grant's sealed expiry does not verify; the grant is not made");
-                self.invalid(row, invalid).await;
-                None
+                Err(SealRefused::Invalid(match invalid {
+                    Invalid::WrongBinding | Invalid::Malformed => Invalid::Tampered,
+                    other => other,
+                }))
             }
         }
+    }
+
+    /// Journals `invalid`, a grant's sealed expiry of request `row` that does
+    /// not verify ([`seal_grant_expiry`](Self::seal_grant_expiry)), as
+    /// `approval_invalid` in the run that asked: the grant is not made, and
+    /// the request still answers its bound call.
+    pub(crate) async fn refuse_grant_expiry(&self, row: &ApprovalRow, invalid: Invalid) {
+        self.invalid(row, invalid).await;
     }
 
     /// The binding of each of `row`'s items, in order, once its seal is
