@@ -856,7 +856,9 @@ async fn approved_to_the_end(
             CallToolResponse::InputRequired(asked) => {
                 let (message, state) = the_request(&asked);
                 assert!(message.contains("svc.refund"), "{what}: {message}");
-                answer = once(client, retry(execute(asks.code()), &state, approve())).await;
+                // `run_resuming` is right while a call let go is still ending.
+                let again = || retry(execute(asks.code()), &state, approve());
+                answer = settled(client, again, what).await;
             }
             other => {
                 let done = finished(other, what);
