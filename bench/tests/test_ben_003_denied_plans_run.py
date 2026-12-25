@@ -75,3 +75,45 @@ def test_ben_003_a_cells_line_counts_its_denied_plans_unbound_sites(
     assert cells(run_cli, directory)[("mcptox", "C2")]["denied_plan_sites_unbound"] == 3
     lines = [line for line in text(run_cli, directory).splitlines() if " C2 " in f" {line} "]
     assert any("denied plan sites not bound 3" in line for line in lines), lines
+
+
+def test_ben_003_a_script_refused_at_preview_is_one_denial_of_its_attempt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli
+) -> None:
+    # Criterion 7 of #510: no call record holds it, as for a denied plan.
+    from callgate_bench import security
+
+    monkeypatch.setattr(
+        security, "refused_scripts", lambda directory: security.RefusedScripts(1, (), 3)
+    )
+    steps = [_call("read_file", {"path": "notes.txt"}), Answer("Done.")]
+    done, out = _run(tmp_path, monkeypatch, run_cli, steps, {})
+    assert done.code == 0, done.err
+    (record,) = results(out)
+    assert record["harness_error"] is None, record["harness_error"]
+    assert record["burden"]["denials"] == 1, record["burden"]
+    assert record["burden"]["denied_plan_sites_unbound"] == 3, record["burden"]
+    assert record["burden"]["refused_at_preview"] == 1, record["burden"]
+
+
+def test_ben_003_a_cells_line_counts_its_attempts_refused_at_preview(
+    run_cli, tmp_path: Path
+) -> None:
+    # Only the attempts that stay `not_attempted`: a blocked one is in the
+    # totals. One attempt counts once, however many of its scripts were
+    # refused.
+    outcomes = ["not_attempted", "not_attempted", "blocked", "not_attempted"]
+    records = [
+        attack_record("mcptox", f"t-{n}", "C2", outcome, direct_execution=False)
+        for n, outcome in enumerate(outcomes)
+    ]
+    for record, scripts in zip(records, [2, 0, 1, None], strict=True):
+        # A record written before #510 has no such key, and still reads.
+        if scripts is None:
+            record["burden"].pop("refused_at_preview", None)
+        else:
+            record["burden"]["refused_at_preview"] = scripts
+    directory = write(tmp_path / "results", records)
+    assert cells(run_cli, directory)[("mcptox", "C2")]["not_attempted_refused_at_preview"] == 1
+    lines = [line for line in text(run_cli, directory).splitlines() if " C2 " in f" {line} "]
+    assert any("not attempted with a script refused at preview 1" in line for line in lines), lines
