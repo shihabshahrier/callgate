@@ -1171,7 +1171,10 @@ mod tests {
                 .fetch_one(store.pool())
                 .await
                 .expect("the column, added");
-        assert_eq!(counted, 0, "a request from before the column reads counted");
+        assert_eq!(
+            counted, 0,
+            "a request from before the column must read not counted"
+        );
         let denial = crate::PlanCount::Denial("svc.refund".to_owned());
         assert!(
             crate::Conversations::count_plan_answer(
