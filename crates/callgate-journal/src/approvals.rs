@@ -26,23 +26,38 @@ pub enum ApprovalState {
     Denied,
     /// Expired unanswered.
     Expired,
+    /// Closed by [`ApprovalStore::close_approval`], still pending, for a run
+    /// that ended with no decision on it (item 1 of the architect's delta
+    /// read of #466 at `b757a8dd`; B of its read at `30ecad76`): nobody
+    /// decided it and it did not expire. No path journals an `approval`
+    /// record for it or counts it as a denial, and whoever finds its own
+    /// request closed reads its run as ended elsewhere. Stored as
+    /// `closed`; no store from before has one.
+    Closed,
 }
 
 impl ApprovalState {
-    /// `pending`, `approved`, `denied` or `expired`.
+    /// `pending`, `approved`, `denied`, `expired` or `closed`.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Pending => "pending",
             Self::Approved => "approved",
             Self::Denied => "denied",
             Self::Expired => "expired",
+            Self::Closed => "closed",
         }
     }
 
     fn parse(text: &str) -> Option<Self> {
-        [Self::Pending, Self::Approved, Self::Denied, Self::Expired]
-            .into_iter()
-            .find(|state| state.as_str() == text)
+        [
+            Self::Pending,
+            Self::Approved,
+            Self::Denied,
+            Self::Expired,
+            Self::Closed,
+        ]
+        .into_iter()
+        .find(|state| state.as_str() == text)
     }
 }
 
@@ -95,15 +110,6 @@ pub struct ApprovalRow {
     pub channel: Option<String>,
     /// When it was decided, or expired.
     pub decided_ms: Option<u64>,
-    /// Closed, not expired: stored `expired` by
-    /// [`ApprovalStore::close_approval`] for a run that ended with no
-    /// decision on it (item 1 of the architect's delta read of #466 at
-    /// `b757a8dd`). Set by the same compare-and-set as its state, so a
-    /// closed request is told from one that expired with nobody answering
-    /// by the row alone: no path journals an `approval` record for it or
-    /// counts it as a denial. `false` for every other row, and for a row
-    /// stored before the mark.
-    pub closed: bool,
 }
 
 impl ApprovalRow {
@@ -140,7 +146,6 @@ impl ApprovalRow {
             "approver": self.approver,
             "channel": self.channel,
             "decided_ms": self.decided_ms,
-            "closed": self.closed,
         })
         .to_string()
     }
@@ -195,12 +200,6 @@ impl ApprovalRow {
             approver: optional("approver"),
             channel: optional("channel"),
             decided_ms: value["decided_ms"].as_u64(),
-            // A row stored before the mark is not closed. A mark that is
-            // there and not a boolean does not parse.
-            closed: match &value["closed"] {
-                Value::Null => false,
-                closed => closed.as_bool().ok_or_else(bad)?,
-            },
         })
     }
 }
@@ -272,10 +271,9 @@ pub trait ApprovalStore: Send + Sync {
         now_ms: u64,
     ) -> Result<Option<ApprovalRow>, StoreError>;
 
-    /// Request `approval_id`, if it is still pending, made expired at
-    /// `now_ms` by compare-and-set whatever its expiry, and marked
-    /// [`closed`](ApprovalRow::closed) by the same write, and returned as
-    /// stored now. A decided request is left as it is: `None`. For a run
+    /// Request `approval_id`, if it is still pending, made
+    /// [`Closed`](ApprovalState::Closed) at `now_ms` by compare-and-set,
+    /// whatever its expiry, and returned as stored now. A decided request is left as it is: `None`. For a run
     /// that ended with no decision on it, under that run's claim (#462): its
     /// other requests can do nothing, so no person is shown them.
     async fn close_approval(
@@ -434,9 +432,8 @@ impl ApprovalStore for MemoryStore {
         let mut approvals = self.approvals();
         Ok(approvals.rows.get_mut(approval_id).and_then(|row| {
             (row.state == ApprovalState::Pending).then(|| {
-                row.state = ApprovalState::Expired;
+                row.state = ApprovalState::Closed;
                 row.decided_ms = Some(now_ms);
-                row.closed = true;
                 row.clone()
             })
         }))
@@ -737,11 +734,10 @@ impl ApprovalStore for SqliteStore {
             return Ok(None);
         };
         let mut row = ApprovalRow::from_json(&pending.get::<String, _>("data"))?;
-        row.state = ApprovalState::Expired;
+        row.state = ApprovalState::Closed;
         row.decided_ms = Some(now_ms);
-        row.closed = true;
         let done = sqlx::query(
-            "UPDATE approvals SET state = 'expired', data = ?1
+            "UPDATE approvals SET state = 'closed', data = ?1
              WHERE approval_id = ?2 AND state = 'pending'",
         )
         .bind(row.to_json())

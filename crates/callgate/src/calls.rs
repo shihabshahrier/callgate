@@ -40,7 +40,7 @@ use callgate_proto::errors::{ErrorCode, ModelError};
 use rmcp::model::{CallToolResult, Tool};
 use serde_json::{Map, Value, json};
 
-use crate::approvals::{Approver, Ask, Called, PauseClock, Waited};
+use crate::approvals::{Approver, Ask, Before, Called, PauseClock, Waited};
 use crate::calling::{CallingMode, CallingModes};
 use crate::clock::Clock;
 use crate::listing::{Listings, Lookup, RunListing};
@@ -2792,10 +2792,23 @@ impl Calls {
         // final: the policy now can make it stricter, never looser (A3 of
         // the review of #280).
         let journaled = suspend.is_some_and(|suspend| suspend.stored.answer_journaled());
-        if let (Some(approval_id), Some(approver)) = (resume, &self.approver)
-            && let Some(refused) = approver.refused_before(approval_id, journaled).await
-        {
-            call = call.refused_before(refused);
+        if let (Some(approval_id), Some(approver)) = (resume, &self.approver) {
+            match approver.refused_before(approval_id, journaled).await {
+                Before::Open => {}
+                Before::Refused(refused) => call = call.refused_before(refused),
+                // Another claimer closed the request, and ends the run (B of
+                // the architect's delta read of #466 at `30ecad76`): the
+                // call is not decided, whatever the policy says now, and
+                // the run stops here as one whose claim was lost.
+                Before::Closed => {
+                    log_call(run_id, &namespaced, "ask", &[], begun, "closed");
+                    span.end(SpanEnd::default());
+                    return Started::Ended(CallEnd::Suspended {
+                        approval_id: approval_id.to_owned(),
+                        expires_at_ms: 0,
+                    });
+                }
+            }
         }
         let state = RunState::new(run_id)
             .calls(seq.saturating_sub(1))

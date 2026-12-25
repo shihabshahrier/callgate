@@ -4,7 +4,7 @@
 //! `results` table ([`outcome_value`]). Before a resumed run's call is
 //! dispatched, the run manager looks the call up by run and sequence
 //! ([`Recorded::serve`]), in a journal whose chain verifies
-//! ([`Recorded::read`]; a broken one refuses the resume with
+//! ([`read_chain`]; a broken one refuses the resume with
 //! `journal_error`):
 //!
 //! - **Recorded, and the same call.** The recorded outcome is the answer,
@@ -44,7 +44,7 @@
 //! and a served call is not decided, so a replay would start clean. The
 //! journal holds what each result and read added (`labels_added`), so
 //! [`Recorded::taint`] gives the run's taint back, from the chain that
-//! [`Recorded::read`] verified, and the replay starts with it: the pending
+//! [`read_chain`] verified, and the replay starts with it: the pending
 //! call and every later one are decided with the taint the run had. A
 //! pending call of a batch (EXE-006) was decided before the batch's
 //! results came back (ruling 1 on #229), so what they added is held back
@@ -130,44 +130,72 @@ pub(crate) struct Recorded {
     /// The requests whose `approval` record the chain holds (H of the
     /// architect's read of #419's `c361954f`).
     approvals: BTreeSet<String>,
-    /// The chain, verified, as it was read: what every decision above was
-    /// made from, so a claimer that finds an end in it answers from the
-    /// same read (item 3 of the architect's delta read of #466 at
-    /// `b757a8dd`).
-    entries: Vec<Entry>,
 }
 
 /// The function a script reads its kept outputs with.
 const READ_OUTPUT: &str = "callgate.read_output";
 
-/// Run `run_id`'s entries, once its chain verifies; else the reason.
-pub(crate) async fn verified(journal: &Journal, run_id: &str) -> Result<Vec<Entry>, String> {
-    journal
-        .entries(run_id)
-        .await
-        .map_err(|error| error.to_string())
-        .and_then(|entries| {
-            verify_chain(&entries)
-                .map(|()| entries)
-                .map_err(|error| error.to_string())
-        })
+/// The chain of a run a claimer holds: read once under its claim, verified,
+/// with no end in it. Its entries are private, and [`read_chain`] is the
+/// only one that makes one, which only `script::claimed_chain` calls (A of
+/// the architect's delta read of #466 at `30ecad76`): a claimer that has
+/// one knows its run has not ended, and one that has none has been answered.
+/// So no code that replays, sends or ends a claimed run asks again.
+#[derive(Debug)]
+pub(crate) struct Chain {
+    entries: Vec<Entry>,
 }
 
-/// The requests whose `approval` record run `run_id`'s chain holds, once
-/// the chain verifies (H of the architect's read of #419's `c361954f`): a
-/// claimer that stopped after it claimed a run may or may not have got its
-/// records stored. `Err` with the reason when the journal cannot be read or
-/// does not verify; nothing is journaled here.
-pub(crate) async fn approvals_recorded(
-    journal: &Journal,
-    run_id: &str,
-) -> Result<BTreeSet<String>, String> {
-    Ok(verified(journal, run_id)
-        .await?
+impl Chain {
+    /// The entries, in order.
+    pub(crate) fn entries(&self) -> &[Entry] {
+        &self.entries
+    }
+
+    /// The requests whose `approval` record the chain holds (H of the
+    /// architect's read of #419's `c361954f`): a claimer that stopped after
+    /// it claimed a run may or may not have got its records stored.
+    pub(crate) fn approvals(&self) -> BTreeSet<String> {
+        self.entries
+            .iter()
+            .filter(|entry| entry.kind == EntryKind::Approval)
+            .filter_map(|entry| entry.data["approval_id"].as_str().map(str::to_owned))
+            .collect()
+    }
+}
+
+/// What [`read_chain`] finds.
+#[derive(Debug)]
+pub(crate) enum ChainRead {
+    /// The chain could not be read, for this reason: it says nothing.
+    Unread(String),
+    /// It was read and does not verify, for this reason. `ended`: the
+    /// entries as read hold a `run_finished`.
+    Broken { ended: bool, error: String },
+    /// It verifies, and holds the run's end: its entries.
+    Ended(Vec<Entry>),
+    /// It verifies, and holds no end.
+    Open(Chain),
+}
+
+/// Reads run `run_id`'s chain, once, and says which of the four it is.
+/// Journals nothing.
+pub(crate) async fn read_chain(journal: &Journal, run_id: &str) -> ChainRead {
+    let entries = match journal.entries(run_id).await {
+        Ok(entries) => entries,
+        Err(error) => return ChainRead::Unread(error.to_string()),
+    };
+    let ended = entries
         .iter()
-        .filter(|entry| entry.kind == EntryKind::Approval)
-        .filter_map(|entry| entry.data["approval_id"].as_str().map(str::to_owned))
-        .collect())
+        .any(|entry| entry.kind == EntryKind::RunFinished);
+    match verify_chain(&entries) {
+        Err(error) => ChainRead::Broken {
+            ended,
+            error: error.to_string(),
+        },
+        Ok(()) if ended => ChainRead::Ended(entries),
+        Ok(()) => ChainRead::Open(Chain { entries }),
+    }
 }
 
 /// How [`Recorded::serve`] answers a call.
@@ -182,24 +210,13 @@ pub(crate) enum Served {
 }
 
 impl Recorded {
-    /// What `journal` holds of run `run_id`, once its chain verifies
-    /// (ruling (b) on the review of #242): what was sent is decided from
-    /// these entries, so whoever can write the store must not be able to
-    /// delete or edit an allow and have the call sent again. A journal that
-    /// cannot be read, or whose chain is broken, refuses the resume with
-    /// `journal_error`: nothing is served or sent, and the run ends with
-    /// that code. (A chain cut at its end still verifies; threat-model B5
-    /// records it, and APP-007's receipts close it.)
-    pub(crate) async fn read(journal: &Journal, run_id: &str) -> Result<Self, ModelError> {
-        let entries = match verified(journal, run_id).await {
-            Ok(entries) => entries,
-            // The run's end is its caller's, once it checked that its claim
-            // still holds the row ([`refuse`](Self::refuse)).
-            Err(error) => {
-                tracing::warn!(run_id = %run_id, error = %error, "a run's journal does not verify; it is not resumed");
-                return Err(unresumable(run_id));
-            }
-        };
+    /// What `chain`, run `run_id`'s, holds (ruling (b) on the review of
+    /// #242): what was sent is decided from verified entries, so whoever can
+    /// write the store must not be able to delete or edit an allow and have
+    /// the call sent again. (A chain cut at its end still verifies;
+    /// threat-model B5 records it, and APP-007's receipts close it.)
+    pub(crate) fn of(run_id: &str, chain: Chain) -> Self {
+        let entries = chain.entries;
         // What was sent, by the one rule a claimer of a run with no
         // approval row asks too ([`first_unsettled`]), so the two cannot
         // differ (item 2 of the architect's delta read of #466 at
@@ -267,7 +284,7 @@ impl Recorded {
                 _ => {}
             }
         }
-        Ok(Self {
+        Self {
             run_id: run_id.to_owned(),
             calls,
             reads,
@@ -276,24 +293,18 @@ impl Recorded {
             taint,
             decided_at,
             approvals,
-            entries,
-        })
+        }
     }
 
-    /// Whether the chain holds the run's end. A run whose chain holds an
-    /// end is never replayed and never stored again (item 3 of the
-    /// architect's delta read of #466 at `b757a8dd`): a claimer that finds
-    /// one, because the claimer that journaled it stopped before it kept
-    /// it, answers with it and journals nothing.
-    pub(crate) fn ended(&self) -> bool {
-        self.entries
-            .iter()
-            .any(|entry| entry.kind == EntryKind::RunFinished)
-    }
-
-    /// The chain these were read from, verified.
-    pub(crate) fn entries(&self) -> &[Entry] {
-        &self.entries
+    /// [`of`](Self::of) what `journal` holds of run `run_id` now; a chain
+    /// that is not whole and open is `journal_error`, and nothing is
+    /// journaled.
+    #[cfg(test)]
+    pub(crate) async fn read(journal: &Journal, run_id: &str) -> Result<Self, ModelError> {
+        match read_chain(journal, run_id).await {
+            ChainRead::Open(chain) => Ok(Self::of(run_id, chain)),
+            _ => Err(unresumable(run_id)),
+        }
     }
 
     /// Whether the run's chain holds an `approval` record of request
@@ -467,7 +478,7 @@ pub(crate) enum Answered {
 /// says callgate refused it because it was stopping, which wrote nothing
 /// to the server (answer (a) on item 2 of #396); only that cause, and a
 /// later `allow` lets it out again, its answer from none. What was sent is
-/// this, for [`Recorded::read`] and for [`first_unsettled`] alike (item 2
+/// this, for [`read_chain`] and for [`first_unsettled`] alike (item 2
 /// of the architect's delta read of #466 at `b757a8dd`).
 pub(crate) fn let_out(entries: &[Entry]) -> BTreeMap<u64, Answered> {
     let mut out = BTreeMap::new();
@@ -562,7 +573,7 @@ fn unreadable(run_id: &str, seq: u64) -> ModelError {
 
 /// `journal_error`: run `run_id`'s journal cannot be read, or does not
 /// verify, so nothing in it is trusted.
-fn unresumable(run_id: &str) -> ModelError {
+pub(crate) fn unresumable(run_id: &str) -> ModelError {
     ModelError::new(
         ErrorCode::JournalError,
         "callgate could not resume the run: its journal cannot be read or does not verify.",
@@ -573,7 +584,7 @@ fn unresumable(run_id: &str) -> ModelError {
 }
 
 impl Recorded {
-    /// Ends run `run_id`, whose journal [`read`](Self::read) refused, with
+    /// Ends run `run_id`, whose chain does not verify and shows no end, with
     /// `journal_error`. Its caller journals it once it checked that its
     /// claim still holds the row, as every claimer checks right before it
     /// journals an end (N8 of the architect's review of #396 at

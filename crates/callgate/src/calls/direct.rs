@@ -33,16 +33,16 @@ use super::{
     quarantined_tool, unknown_tool,
 };
 use crate::listing::Lookup;
-use crate::recorded::{Recorded, Served};
+use crate::recorded::{Chain, Recorded, Served};
 use crate::script::{
-    BeforeClaim, RowKind, before_claim, claimed, end_claimed_missing, ended_answer, ending,
-    found_end, joined, journal_decided_once, kept_refusal, let_go, lost_claim, missing_request,
-    retried_row, take, take_retried, unread_request, waiting_run,
+    BeforeClaim, HeldRun, RowKind, before_claim, claimed, claimed_chain, end_claimed_missing,
+    ended_answer, ending, joined, journal_decided_once, kept_refusal, let_go, lost_claim,
+    missing_request, retried_row, take, take_retried, unread_request, waiting_run,
 };
 use crate::sizes::Shaped;
 use crate::suspend::{
-    AtStop, CALL_PRE_SEND_MS, Kept, RowHold, Snapshot, StoredCall, Suspend, Suspensions,
-    call_run_gone, pending_call, resuming_call, state_unreadable,
+    AtStop, CALL_PRE_SEND_MS, RowHold, Snapshot, StoredCall, Suspend, Suspensions, call_run_gone,
+    pending_call, resuming_call, state_unreadable,
 };
 
 /// What a surface makes of a direct call's result, and how it says a
@@ -521,13 +521,21 @@ impl Calls {
         // process follow the row's (C of the architect's review of #396 at
         // `d3c445c1`).
         let claim = Some(self.take_claim(run_id));
+        // The run's chain, before its state is opened and before anything
+        // is journaled: a run that ended is answered there, and what was
+        // sent is decided from it.
+        let chain = match claimed_chain(self, suspensions, HeldRun::of(&row), claim, false).await {
+            Ok(chain) => chain,
+            Err(Some(answer)) => return answer,
+            Err(None) => return lost_claim(self, suspensions, run_id, claim, from).await,
+        };
         let stored = match suspensions.open(&row) {
             Ok(stored) => stored,
             Err(error) => {
                 tracing::warn!(run_id, error = %error, "a stored call does not open; it is not sent");
                 let error = state_unreadable(run_id);
                 return self
-                    .end_unsent(suspensions, &row, claim, &error, false, from)
+                    .end_unsent(suspensions, &row, claim, &error, Some(&chain), from)
                     .await;
             }
         };
@@ -538,7 +546,7 @@ impl Calls {
             );
             let error = state_unreadable(run_id);
             return self
-                .end_unsent(suspensions, &row, claim, &error, false, from)
+                .end_unsent(suspensions, &row, claim, &error, Some(&chain), from)
                 .await;
         };
         // Its request with no approval row (#462): the run ends with
@@ -563,6 +571,7 @@ impl Calls {
                     suspensions,
                     &row,
                     claim,
+                    &chain,
                     &waits,
                     &missing,
                     false,
@@ -578,41 +587,7 @@ impl Calls {
                 return unread_request(self, suspensions, &row, claim, false, &error).await;
             }
         }
-        // What was sent is decided from the journal, so its chain is checked
-        // first: a broken one refuses the resume, and nothing is sent.
-        let recorded = match Recorded::read(&self.journal, run_id).await {
-            Ok(recorded) => recorded,
-            Err(error) => {
-                // An end only under a claim that still holds the row (N8).
-                if !ending(suspensions, &row).await {
-                    return lost_claim(self, suspensions, run_id, claim, from).await;
-                }
-                Recorded::refuse(&self.journal, run_id).await;
-                self.release(run_id, claim);
-                // The run ended (`journal_error`), and its run grants with
-                // it, as a script's resume does (R3 of the re-check of #289).
-                self.end_run_grants(run_id).await;
-                let kept = Kept {
-                    answer: error_result(&error),
-                    taint: Vec::new(),
-                    refused_until_ms: None,
-                };
-                suspensions
-                    .keep_answer(run_id, &row.user, &row.held(), &kept)
-                    .await;
-                return kept.answer;
-            }
-        };
-        // Ended already: nothing is sent and the request's answer is not
-        // journaled after the end (item 3 of the architect's delta read of
-        // #466 at `b757a8dd`). A call it let out is `unknown_outcome` here, as
-        // below, unless the journal can give the end again.
-        if recorded.ended() {
-            let entries = recorded.entries();
-            let sent = (!crate::recorded::let_out(entries).is_empty())
-                .then(|| error_result(&sent_before(run_id, &call.name, &call.full_name())));
-            return found_end(self, suspensions, &row, claim, entries, None, sent).await;
-        }
+        let recorded = Recorded::of(run_id, chain);
         // The request's answer is in the run's chain once before its end,
         // however the run ends from here (E of the architect's review of
         // #396): journaled now, unless an earlier claimer of the run got it
@@ -623,7 +598,11 @@ impl Calls {
             resumed.set_claim(claim);
         }
         if self
-            .journal_answer_once(run_id, &stored.approval_id, Some(&recorded))
+            .journal_answer_once(
+                run_id,
+                &stored.approval_id,
+                recorded.holds_approval(&stored.approval_id),
+            )
             .await
         {
             resumed.set_answer_journaled();
@@ -665,7 +644,7 @@ impl Calls {
                     _ => error,
                 };
                 return self
-                    .end_unsent(suspensions, &row, claim, &error, true, from)
+                    .end_unsent(suspensions, &row, claim, &error, None, from)
                     .await;
             }
             // Never reached: a one-call run's dispatch records no result
@@ -676,7 +655,7 @@ impl Calls {
             Served::Answer(_) => {
                 let error = sent_before(run_id, &call.name, &full);
                 return self
-                    .end_unsent(suspensions, &row, claim, &error, true, from)
+                    .end_unsent(suspensions, &row, claim, &error, None, from)
                     .await;
             }
         }
@@ -1041,17 +1020,12 @@ impl Calls {
     /// Journals request `approval_id`'s answer in claimed run `run_id`
     /// once, when it is decided (E of the architect's review of #396):
     /// unless the run's chain holds its record, an earlier claimer having
-    /// got it stored. `recorded` is the chain already read and verified;
-    /// with none it is read here. Whether the call decided again must not
+    /// got it stored (`recorded`, from the chain its claimer read). Whether
+    /// the call decided again must not
     /// journal it: the answer is in the chain now, or the request could
     /// not be read (N11). A request still pending past its expiry is not:
     /// the call's decision expires it, and the expiry is journaled there.
-    async fn journal_answer_once(
-        &self,
-        run_id: &str,
-        approval_id: &str,
-        recorded: Option<&Recorded>,
-    ) -> bool {
+    async fn journal_answer_once(&self, run_id: &str, approval_id: &str, recorded: bool) -> bool {
         let Some(approver) = self.approver() else {
             return false;
         };
@@ -1070,33 +1044,27 @@ impl Calls {
                 return true;
             }
         };
-        let chain = match recorded {
-            Some(recorded) => Ok(recorded.holds_approval(approval_id)),
-            None => crate::recorded::approvals_recorded(&self.journal, run_id)
-                .await
-                .map(|recorded| recorded.contains(approval_id)),
-        };
-        let journaled = !matches!(chain, Ok(true));
-        journal_decided_once(engine, run_id, &request, engine.now_ms(), chain).await;
+        journal_decided_once(engine, &request, engine.now_ms(), recorded).await;
         // The test stage `approval_journaled`, for the claimer that
         // journaled it (C of the review at `d3c445c1`).
-        if journaled {
+        if !recorded {
             crate::script::approval_journaled(self).await;
         }
         true
     }
 
     /// Ends one-call run `row`, claimed, with `error`, its call not sent:
-    /// journaled as failed with `error`'s code, at its call when `at_call`
-    /// (with the cause `error` names, such as `replay_diverged`), and kept
-    /// on its row.
+    /// journaled as failed with `error`'s code, and kept on its row. With
+    /// `unopened`, the chain of a run whose state did not open, it ends
+    /// before its call; else at its call, with the cause `error` names, such
+    /// as `replay_diverged`.
     async fn end_unsent(
         &self,
         suspensions: &Suspensions,
         row: &SuspendedRow,
         claim: Option<ClaimToken>,
         error: &ModelError,
-        at_call: bool,
+        unopened: Option<&Chain>,
         from: &CallContext,
     ) -> CallToolResult {
         // By this claimer only while its claim holds the row (rule 3 of B
@@ -1104,11 +1072,12 @@ impl Calls {
         if !ending(suspensions, row).await {
             return lost_claim(self, suspensions, &row.run_id, claim, from).await;
         }
-        // A run ended before its chain was read (its state does not open)
-        // still gets its request's answer, once (E of the architect's
-        // review of #396); one ended at its call got it already.
-        if !at_call {
-            self.journal_answer_once(&row.run_id, &row.approval_id, None)
+        // A run whose state does not open still gets its request's answer,
+        // once (E of the architect's review of #396); one ended at its call
+        // got it already.
+        if let Some(chain) = unopened {
+            let recorded = chain.approvals().contains(&row.approval_id);
+            self.journal_answer_once(&row.run_id, &row.approval_id, recorded)
                 .await;
         }
         let answer = error_result(error);
@@ -1122,7 +1091,7 @@ impl Calls {
                 claim,
                 &answer,
                 error.code().as_str(),
-                at_call.then_some((SEQUENCE, cause)),
+                unopened.is_none().then_some((SEQUENCE, cause)),
             )
             .await;
         suspensions

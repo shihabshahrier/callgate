@@ -45,7 +45,7 @@ pub use answer::{
 };
 
 pub(crate) use answer::NoRepeatedKey;
-pub(crate) use ask::{Approver, Ask, EachWaited, PauseClock, PlanAnswer, PlanAsk, Waited};
+pub(crate) use ask::{Approver, Ask, Before, EachWaited, PauseClock, PlanAnswer, PlanAsk, Waited};
 pub(crate) use callback::Callback;
 pub(crate) use channels::{CHANNELS, callback_url, listen_address};
 pub(crate) use mcp::{Joins, Replay, Resume};
@@ -712,14 +712,14 @@ impl Approvals {
     /// call that asked does, once, in its own process, whichever channel or
     /// process answered (finding 4 of the review of #273). A request whose
     /// seals do not verify is journaled as `approval_invalid` instead. A
-    /// [closed](ApprovalRow::closed) request is journaled by no path: no
+    /// [closed](ApprovalState::Closed) request is journaled by no path: no
     /// decision was made on it (item 1 of the architect's delta read of
     /// #466 at `b757a8dd`).
     pub(crate) async fn journal_decided(&self, row: &ApprovalRow, now_ms: u64) {
         let Some(journal) = &self.journal else {
             return;
         };
-        if row.closed {
+        if row.state == ApprovalState::Closed {
             return;
         }
         if let Ok(bindings) = self.sealed(row, now_ms).await {
@@ -1235,7 +1235,6 @@ impl Approvals {
             approver: None,
             channel: None,
             decided_ms: None,
-            closed: false,
         };
         for (index, ((asked, detail), args)) in items.iter().zip(details).zip(args).enumerate() {
             let item = u32::try_from(index + 1).unwrap_or(u32::MAX);
@@ -1809,9 +1808,8 @@ impl Approvals {
     }
 
     /// Request `approval_id`, if it is still pending, closed: stored
-    /// expired at `now_ms`, whatever its expiry, and marked
-    /// [closed](ApprovalRow::closed) by the same write, with no `approval`
-    /// record (item 5 of the review of #466; item 1 of the delta read at
+    /// [`Closed`](ApprovalState::Closed) at `now_ms`, whatever its expiry,
+    /// with no `approval` record (item 5 of the review of #466; item 1 of the delta read at
     /// `b757a8dd`). Only for a request of a run that
     /// ended under its claimer's claim with no decision on this request,
     /// such as a run whose other request has no approval row: nobody is
@@ -1914,6 +1912,7 @@ pub(crate) fn why_of(detail: &Value) -> Vec<Taint> {
 pub(crate) fn decided_how(row: &ApprovalRow, now_ms: u64) -> String {
     match (row.state, row.channel.as_deref()) {
         (ApprovalState::Expired, _) => "it expired".to_owned(),
+        (ApprovalState::Closed, _) => "it was closed, as its run ended".to_owned(),
         (ApprovalState::Pending, _) if row.expires_at_ms <= now_ms => "it expired".to_owned(),
         (ApprovalState::Pending, _) => "it is still pending".to_owned(),
         (state, Some(channel)) => {

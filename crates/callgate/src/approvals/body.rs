@@ -216,7 +216,6 @@ impl RequestBody {
             approver: None,
             channel: None,
             decided_ms: None,
-            closed: false,
         };
         request_body(&row)
     }

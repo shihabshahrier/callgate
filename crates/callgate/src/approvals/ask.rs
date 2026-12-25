@@ -227,8 +227,24 @@ enum WaitEnd {
     ExpiredHere,
     /// The short wait passed with the request still pending.
     ShortWaitOver,
+    /// Another claimer closed it: its run ends elsewhere, with no decision
+    /// on it (B of the architect's delta read of #466 at `30ecad76`).
+    Closed,
     /// It could not be read.
     Unavailable,
+}
+
+/// How a resumed call's request stands before the call is decided
+/// ([`Approver::refused_before`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Before {
+    /// It refused nothing: the gate decides.
+    Open,
+    /// It refused the call.
+    Refused(Refused),
+    /// Another claimer closed it: the run ends elsewhere, and this call is
+    /// neither decided nor sent.
+    Closed,
 }
 
 /// Asks people, through the channels in use, and waits for their answer.
@@ -458,6 +474,13 @@ impl Approver {
                 };
             }
             WaitEnd::Unavailable => return Waited::Answered(Answered::Unavailable),
+            // Ended elsewhere, as when another claimer took the run first.
+            WaitEnd::Closed => {
+                return Waited::Suspended {
+                    approval_id,
+                    expires_at_ms,
+                };
+            }
             WaitEnd::ExpiredHere => Answered::Expired {
                 approval_id: approval_id.clone(),
             },
@@ -637,7 +660,10 @@ impl Approver {
         }
         // Every request is answered: the live run goes on only if it claims
         // the stored run, which a resume elsewhere may have claimed first.
-        if !matches!(suspend.claim(&waits[0].approval_id).await, Ok(true)) {
+        // Or one of them was closed by another claimer, which ends the run.
+        if ends.iter().any(|end| matches!(end, WaitEnd::Closed))
+            || !matches!(suspend.claim(&waits[0].approval_id).await, Ok(true))
+        {
             let open = waits
                 .iter()
                 .zip(&each)
@@ -672,7 +698,7 @@ impl Approver {
                 WaitEnd::ExpiredHere => Waited::Answered(Answered::Expired {
                     approval_id: approval_id.clone(),
                 }),
-                WaitEnd::Unavailable | WaitEnd::ShortWaitOver => {
+                WaitEnd::Closed | WaitEnd::Unavailable | WaitEnd::ShortWaitOver => {
                     Waited::Answered(Answered::Unavailable)
                 }
             });
@@ -922,6 +948,8 @@ impl Approver {
                     ApprovalState::Approved => PlanAnswer::Approved { approval_id },
                     ApprovalState::Denied => PlanAnswer::Denied { approval_id },
                     ApprovalState::Expired => PlanAnswer::Expired { approval_id },
+                    // Its run ended elsewhere.
+                    ApprovalState::Closed => PlanAnswer::Elsewhere { approval_id },
                     ApprovalState::Pending => PlanAnswer::Unavailable,
                 }
             }
@@ -942,6 +970,7 @@ impl Approver {
                 }
                 PlanAnswer::Expired { approval_id }
             }
+            WaitEnd::Closed => PlanAnswer::Elsewhere { approval_id },
             WaitEnd::Unavailable | WaitEnd::ShortWaitOver => PlanAnswer::Unavailable,
         }
     }
@@ -971,6 +1000,15 @@ impl Approver {
                 return Waited::Answered(Answered::Unavailable);
             }
         };
+        // Closed by another claimer, which ends the run: this one stops, as
+        // one whose claim was lost.
+        let closed = || Waited::Suspended {
+            approval_id: approval_id.to_owned(),
+            expires_at_ms: row.expires_at_ms,
+        };
+        if row.state == ApprovalState::Closed {
+            return closed();
+        }
         if row.state == ApprovalState::Pending && now < row.expires_at_ms {
             if let Some(suspend) = &suspend {
                 if let Err(error) = suspend.store_again(approval_id, seq).await {
@@ -990,6 +1028,7 @@ impl Approver {
                 }),
                 // Answered meanwhile: read as it was decided.
                 Ok(false) => match self.engine.row(approval_id).await {
+                    Ok(Some(row)) if row.state == ApprovalState::Closed => closed(),
                     Ok(Some(row)) => {
                         Waited::Answered(self.act_journaling(&row, call, journal).await)
                     }
@@ -1008,27 +1047,31 @@ impl Approver {
     /// before its run was suspended: denied, or expired (an unexpired one
     /// past its expiry is expired now). It is final for the call, whatever
     /// the policy says now (A3 of the review of #280), and journaled here,
-    /// once, as [`act`](Self::act) journals a decided request. `None` while
+    /// once, as [`act`](Self::act) journals a decided request. `Open` while
     /// the request is pending and unexpired, or approved, or cannot be
     /// read: the gate's own verdict then decides, and an ask answers from
     /// the request as before. A claimer that journaled the answer already
     /// (`journaled`; E of the review of #396) does not journal it again.
-    pub(crate) async fn refused_before(
-        &self,
-        approval_id: &str,
-        journaled: bool,
-    ) -> Option<Refused> {
+    pub(crate) async fn refused_before(&self, approval_id: &str, journaled: bool) -> Before {
         let now = self.engine.now_ms();
-        let mut row = self.engine.row(approval_id).await.ok()??;
+        let Ok(Some(mut row)) = self.engine.row(approval_id).await else {
+            return Before::Open;
+        };
         if row.state == ApprovalState::Pending && now >= row.expires_at_ms {
-            if self.engine.expire(approval_id, now).await.ok()? {
+            match self.engine.expire(approval_id, now).await {
                 // Expired now, and journaled by the expiry.
-                return Some(Refused::Expired {
-                    approval_id: approval_id.to_owned(),
-                });
+                Ok(true) => {
+                    return Before::Refused(Refused::Expired {
+                        approval_id: approval_id.to_owned(),
+                    });
+                }
+                // Answered meanwhile: read as it was decided.
+                Ok(false) => match self.engine.row(approval_id).await {
+                    Ok(Some(decided)) => row = decided,
+                    Ok(None) | Err(_) => return Before::Open,
+                },
+                Err(_) => return Before::Open,
             }
-            // Answered meanwhile: read as it was decided.
-            row = self.engine.row(approval_id).await.ok()??;
         }
         let refused = match row.state {
             ApprovalState::Denied => Refused::Denied {
@@ -1037,12 +1080,13 @@ impl Approver {
             ApprovalState::Expired => Refused::Expired {
                 approval_id: approval_id.to_owned(),
             },
-            ApprovalState::Pending | ApprovalState::Approved => return None,
+            ApprovalState::Closed => return Before::Closed,
+            ApprovalState::Pending | ApprovalState::Approved => return Before::Open,
         };
         if !journaled {
             self.engine.journal_decided(&row, now).await;
         }
-        Some(refused)
+        Before::Refused(refused)
     }
 
     /// A resumed call its run ends before acting on it: its request, if a
@@ -1154,7 +1198,9 @@ impl Approver {
                     approval_id: id.clone(),
                 })
             }
-            ApprovalState::Pending => all(&|| Answered::Unavailable),
+            // Closed: no decision, so no record and no denial. A wait ends
+            // before it asks this ([`WaitEnd::Closed`]).
+            ApprovalState::Pending | ApprovalState::Closed => all(&|| Answered::Unavailable),
         }
     }
 
@@ -1202,7 +1248,10 @@ impl Approver {
                     }
                 }
                 ApprovalState::Pending => {}
-                _ => return WaitEnd::Decided(Box::new(row)),
+                ApprovalState::Closed => return WaitEnd::Closed,
+                ApprovalState::Approved | ApprovalState::Denied | ApprovalState::Expired => {
+                    return WaitEnd::Decided(Box::new(row));
+                }
             }
             let mut left = Duration::from_millis(row.expires_at_ms.saturating_sub(now));
             if let Some(until) = short_wait {
