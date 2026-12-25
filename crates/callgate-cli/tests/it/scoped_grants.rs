@@ -4817,10 +4817,17 @@ async fn app_004_a_grant_made_again_keeps_its_sealed_expiry_whatever_the_configu
         rewrite(&setup, from, to);
 
         let again = claimed_again(&setup, &run_id, &env).await;
+        // A conversation grant's row stays. A run grant's leaves the store
+        // when its run ends (F7 of the review of #289), and B ran the plan
+        // to its end: its record, and the decision it allowed, say what
+        // was made.
         let stored = stored_grants(&setup).await;
+        let kept = match scope {
+            "run" => Vec::new(),
+            _ => vec![(grant_id.clone(), Some(i64::try_from(sealed).expect("ms")))],
+        };
         assert_eq!(
-            stored,
-            vec![(grant_id.clone(), Some(i64::try_from(sealed).expect("ms")))],
+            stored, kept,
             "{case}: not made with the sealed expiry {sealed}: {again}"
         );
         assert_eq!(
@@ -4829,11 +4836,16 @@ async fn app_004_a_grant_made_again_keeps_its_sealed_expiry_whatever_the_configu
             "{case}: the seal changed"
         );
         let entries = journal_entries(setup.path()).await;
-        let (made, _named) = made_and_named(&entries, &grant_id);
+        let (made, named) = made_and_named(&entries, &grant_id);
         assert_eq!(made.len(), 1, "{case}: {made:?}");
         for record in &made {
             assert_eq!(record["expires_at_ms"], json!(sealed), "{case}: {record}");
         }
+        assert_eq!(
+            named.len(),
+            1,
+            "{case}: site 3's call is not allowed by the grant: {named:?}"
+        );
         // The grant covers site 3: the run went on and sent it.
         assert_eq!(sent(&setup, "list_repos"), 2, "{case}: {again}");
         assert_eq!(sent(&setup, "create_pull_request"), 1, "{case}: {again}");
