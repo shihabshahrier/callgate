@@ -2414,23 +2414,9 @@ async fn app_008_a_denied_stored_run_counts_without_a_resume() {
 
 /// The denials conversation `key` has counted, as the store holds them.
 async fn denials_counted(setup: &Setup, key: &str) -> Option<i64> {
-    let pool = sqlx::sqlite::SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect_with(
-            sqlx::sqlite::SqliteConnectOptions::new()
-                .filename(setup.path().join("journal.db"))
-                .read_only(true),
-        )
-        .await
-        .expect("open the store read-only");
-    let counted = sqlx::query_scalar("SELECT denials FROM conversations WHERE key = ?")
-        .bind(key)
-        .fetch_optional(&pool)
-        .await
-        .expect("read the conversation");
-    pool.close().await;
-    counted
+    crate::support::denials_counted(setup.path(), key).await
 }
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_008_a_sweep_counts_each_refused_request_of_a_stored_batch() {
     // Ruling 2 on #291 (`end_refused`): [ask 1, ask 2], both denied after
@@ -5184,4 +5170,274 @@ async fn app_008_e_a_stale_claimers_denial_end_is_not_journaled() {
         .filter(|e| e.run_id == run_id && e.kind == EntryKind::RunFinished)
         .collect();
     assert_eq!(finished.len(), 1, "{finished:#?}");
+}
+
+/// Item 5 of the architect's delta read of #466 (`d3c35851`): a stored
+/// batch [refund, unlisted] ends because the `unlisted` request has no
+/// approval row (#462), while a person had decided the `refund` request.
+/// A person's decision is always in the journal: the decided request gets
+/// its `approval` record, once, as `end_refused` journals it, and a denial
+/// counts one in the run's conversation, as there. An approval counts
+/// none. A request nobody decided (`none`) is closed, stored `closed`, with
+/// no `approval` record and no denial counted (item 5 of the review of
+/// #466). The run's end stays `journal_error`, cause `request_missing`.
+#[rstest::rstest]
+#[case::denied("deny")]
+#[case::approved("approve")]
+#[case::pending("none")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_decided_sibling_of_a_missing_request_keeps_its_record_and_its_denial(
+    #[case] verdict: &str,
+) {
+    let setup = Setup::new("denials_per_conversation = 5", "60s", UNLISTED_ASKS);
+    with_approvals(&setup, "short_wait = \"0s\"");
+    let (child, client) = setup.serve(&[]).await;
+    let mut watch = setup.watch();
+    let pending = script(&client, "c-1", TWO_ASKS).await;
+    assert_eq!(code_of(&pending), "approval_pending", "{pending}");
+    let run_id = run_id_of(&pending);
+    let (refund, unlisted) = refund_and_unlisted(&mut watch).await;
+    drop(watch);
+    stop(child, client).await;
+    let decided = refund["id"].as_str().expect("an id").to_owned();
+    let gone = unlisted["id"].as_str().expect("an id").to_owned();
+    if verdict != "none" {
+        let run = setup.callgate(&["approvals", verdict, &decided]);
+        assert_eq!(run.code, Some(0), "{verdict}: {}", run.stderr);
+    }
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new().filename(setup.path().join("journal.db")),
+        )
+        .await
+        .expect("open the store");
+    let removed = sqlx::query("DELETE FROM approvals WHERE approval_id = ?1")
+        .bind(&gone)
+        .execute(&pool)
+        .await
+        .expect("remove the request")
+        .rows_affected();
+    pool.close().await;
+    assert_eq!(removed, 1, "{verdict}: no request {gone}");
+    let (child, client) = setup.serve(&[]).await;
+    let resumed = resumed_once_answered(&client, "c-1", &run_id).await;
+    let code = finished_within(&setup, &run_id, WITHIN_A_MINUTE).await;
+    // "Once" across resumes too: a second `resume_run` after the end adds
+    // no record and counts no denial (the tester's read 8036609286,
+    // point 5).
+    let again = send(&client, "c-1", "resume_run", json!({"run_id": run_id}))
+        .await
+        .expect("task");
+    stop(child, client).await;
+    assert_eq!(code, json!("journal_error"), "{verdict}: {resumed}");
+    assert_eq!(
+        code_of(&again),
+        "journal_error",
+        "{verdict}: the second resume: {again}"
+    );
+    assert_eq!(
+        resumed["structuredContent"]["details"]["cause"], "request_missing",
+        "{verdict}: {resumed}"
+    );
+    let records: Vec<Value> = journal_entries(setup.path())
+        .await
+        .into_iter()
+        .filter(|e| {
+            e.run_id == run_id
+                && e.kind == EntryKind::Approval
+                && e.data["approval_id"].as_str() == Some(decided.as_str())
+        })
+        .map(|e| e.data)
+        .collect();
+    assert_eq!(
+        records.len(),
+        usize::from(verdict != "none"),
+        "{verdict}: the decided request's `approval` records: {records:?}"
+    );
+    if let Some(record) = records.first() {
+        let response = if verdict == "deny" {
+            "denied"
+        } else {
+            "approved"
+        };
+        assert_eq!(record["response"], response, "{verdict}: {record}");
+        // The person's decision, by the CLI: the local user until team
+        // mode (ruling 5 of 2026-11-10 on #217), on the terminal.
+        assert_eq!(record["approver"], "local", "{verdict}: {record}");
+        assert_eq!(record["channel"], "terminal", "{verdict}: {record}");
+    }
+    let gone_records = journal_entries(setup.path())
+        .await
+        .into_iter()
+        .filter(|e| {
+            e.kind == EntryKind::Approval && e.data["approval_id"].as_str() == Some(gone.as_str())
+        })
+        .count();
+    assert_eq!(
+        gone_records, 0,
+        "{verdict}: the request with no row has an `approval` record"
+    );
+    if verdict == "none" {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                sqlx::sqlite::SqliteConnectOptions::new()
+                    .filename(setup.path().join("journal.db"))
+                    .read_only(true),
+            )
+            .await
+            .expect("open the store");
+        let state: String =
+            sqlx::query_scalar("SELECT state FROM approvals WHERE approval_id = ?1")
+                .bind(&decided)
+                .fetch_one(&pool)
+                .await
+                .expect("the other request");
+        pool.close().await;
+        assert_eq!(state, "closed", "the other request was not closed");
+    }
+    let counted = denials_counted(&setup, "c-1").await.unwrap_or(0);
+    let want = i64::from(verdict == "deny");
+    assert_eq!(counted, want, "{verdict}: the denials counted in c-1");
+    assert_eq!(setup.received("refund"), 0, "{verdict}");
+    assert_eq!(setup.received("unlisted"), 0, "{verdict}");
+}
+
+/// Item 1 of the architect's delta read of #466 at `b757a8dd`: closing is
+/// a stored fact. A stored batch [refund, unlisted] ends because the
+/// `unlisted` request has no approval row (#462), and nobody decided the
+/// `refund` request. Claimer A (the second `serve`'s start sweep) closes the `refund` request, stored `closed`, and is
+/// killed right after (`approval_journaled`), before its end: no end is
+/// stored. Claimer B (a third `serve`, past A's lease) ends the run. The
+/// closed request is told from one that expired by its row: B journals no
+/// `approval` record for it and counts no denial, as A would not have.
+/// Before, B read it as expired, journaled its record and counted a
+/// denial in the run's conversation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_request_closed_by_an_end_that_was_not_stored_is_never_journaled_or_counted() {
+    let setup = Setup::new("denials_per_conversation = 5", "60s", UNLISTED_ASKS);
+    with_approvals(&setup, "short_wait = \"0s\"");
+    let clock = setup.path().join("clock");
+    set_clock(&clock, 0);
+    let clock_env = ("CALLGATE_TEST_CLOCK", clock.to_str().expect("a UTF-8 path"));
+    let (child, client) = setup.serve(&[clock_env]).await;
+    let mut watch = setup.watch();
+    let pending = script(&client, "c-1", TWO_ASKS).await;
+    assert_eq!(code_of(&pending), "approval_pending", "{pending}");
+    let run_id = run_id_of(&pending);
+    let (refund, unlisted) = refund_and_unlisted(&mut watch).await;
+    drop(watch);
+    stop(child, client).await;
+    let closed = refund["id"].as_str().expect("an id").to_owned();
+    let gone = unlisted["id"].as_str().expect("an id").to_owned();
+    let open = || async {
+        sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                sqlx::sqlite::SqliteConnectOptions::new().filename(setup.path().join("journal.db")),
+            )
+            .await
+            .expect("open the store")
+    };
+    let pool = open().await;
+    let removed = sqlx::query("DELETE FROM approvals WHERE approval_id = ?1")
+        .bind(&gone)
+        .execute(&pool)
+        .await
+        .expect("remove the request")
+        .rows_affected();
+    pool.close().await;
+    assert_eq!(removed, 1, "no request {gone}");
+
+    // A: held once it has closed the `refund` request, then killed.
+    let holds = setup.path().join("holds");
+    std::fs::create_dir(&holds).expect("the holds directory");
+    let hook = format!("hold:approval_journaled:{}", holds.display());
+    // The start sweep is the claimer. It runs before `serve` answers a
+    // client, so none is connected: its handshake would wait for the sweep.
+    let mut child = setup
+        .command(
+            &["serve", "--stdio"],
+            &[clock_env, ("CALLGATE_TEST_STORE", &hook)],
+        )
+        .spawn()
+        .expect("start callgate serve");
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while !holds.join("approval_journaled-held").exists() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "A never reached approval_journaled"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    child.start_kill().expect("kill serve");
+    let _ = child.wait().await;
+    // What A left: the `refund` request closed, and no end.
+    let pool = open().await;
+    let state: String = sqlx::query_scalar("SELECT state FROM approvals WHERE approval_id = ?1")
+        .bind(&closed)
+        .fetch_one(&pool)
+        .await
+        .expect("the closed request");
+    pool.close().await;
+    assert_eq!(state, "closed", "A did not close the request");
+    let ends = |entries: &[callgate_journal::Entry]| {
+        entries
+            .iter()
+            .filter(|e| e.run_id == run_id && e.kind == EntryKind::RunFinished)
+            .count()
+    };
+    assert_eq!(
+        ends(&journal_entries(setup.path()).await),
+        0,
+        "A ended the run before it was killed"
+    );
+
+    // B: past A's lease (its 60 s window, the 30 s wall time and the 30 s
+    // grace).
+    set_clock(&clock, 300);
+    let (child, client) = setup.serve(&[clock_env]).await;
+    let resumed = resumed_once_answered(&client, "c-1", &run_id).await;
+    let code = finished_within(&setup, &run_id, WITHIN_A_MINUTE).await;
+    let again = send(&client, "c-1", "resume_run", json!({"run_id": run_id}))
+        .await
+        .expect("task");
+    stop(child, client).await;
+    assert_eq!(code, json!("journal_error"), "{resumed}");
+    assert_eq!(
+        resumed["structuredContent"]["details"]["cause"], "request_missing",
+        "{resumed}"
+    );
+    assert_eq!(
+        code_of(&again),
+        "journal_error",
+        "the second resume: {again}"
+    );
+    let entries = journal_entries(setup.path()).await;
+    assert_eq!(ends(&entries), 1, "the run's ends");
+    let records: Vec<Value> = entries
+        .iter()
+        .filter(|e| {
+            e.kind == EntryKind::Approval && e.data["approval_id"].as_str() == Some(closed.as_str())
+        })
+        .map(|e| e.data.clone())
+        .collect();
+    assert!(
+        records.is_empty(),
+        "the closed request has an `approval` record: {records:?}"
+    );
+    let counted = denials_counted(&setup, "c-1").await.unwrap_or(0);
+    assert_eq!(counted, 0, "the closed request counted a denial in c-1");
+    // Its row stays `closed`: what tells it from an expired request.
+    let pool = open().await;
+    let state: String = sqlx::query_scalar("SELECT state FROM approvals WHERE approval_id = ?1")
+        .bind(&closed)
+        .fetch_one(&pool)
+        .await
+        .expect("the closed request");
+    pool.close().await;
+    assert_eq!(state, "closed", "the closed request reads as another state");
+    assert_eq!(setup.received("refund"), 0);
+    assert_eq!(setup.received("unlisted"), 0);
 }

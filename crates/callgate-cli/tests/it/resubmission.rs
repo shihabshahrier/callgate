@@ -1996,7 +1996,8 @@ async fn app_006_a_refusal_after_sixteen_finished_runs_is_kept_for_its_script() 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_006_a_run_ended_for_a_missing_request_is_never_run_again() {
-    // M2: c1's run R waits and its request row is then gone. The first
+    // M2: c1's run R waits and its request row is then gone, once `serve`
+    // has started (its start's sweep ends such a run, #462). The first
     // resubmission claims R, then ends it with `journal_error`, and runs
     // nothing; the second starts R2. `resume_run R` answers R's kept
     // answer, that `journal_error`, and makes no call. It does so again
@@ -2008,6 +2009,8 @@ async fn app_006_a_run_ended_for_a_missing_request_is_never_run_again() {
     let (child, client) = setup.serve().await;
     let (run, requests) = pending_run(&submit(&setup, &client, Some("c1"), SCRIPT).await);
     stop(child, client).await;
+
+    let (child, client) = setup.serve().await;
     assert_eq!(
         edit_store(
             setup.path(),
@@ -2017,8 +2020,6 @@ async fn app_006_a_run_ended_for_a_missing_request_is_never_run_again() {
         .await,
         1
     );
-
-    let (child, client) = setup.serve().await;
     let ended = submit(&setup, &client, Some("c1"), SCRIPT).await;
     let again = submit(&setup, &client, Some("c1"), SCRIPT).await;
     let calls = (setup.called("ping"), setup.called("refund"));

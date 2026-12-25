@@ -3727,8 +3727,15 @@ async fn app_004_a_site_past_the_plans_cap_offers_no_grant_and_a_grant_for_it_is
     // each with its grant, and says 4 are not shown. A grant naming a
     // number past the last shown site is `invalid_answer` and grants
     // nothing; site 256's grant is then taken.
-    use crate::approval_mcp::{code, complete, input_required, once, retry, the_request};
+    use crate::approval_mcp::{
+        code, complete, input_required, once, once_within, retry, the_request,
+    };
     const SITES: usize = 260;
+    // The grant's call runs the plan's retry (every seal checked, the
+    // script analyzed again) and then 260 gated calls: 6.7 to 17 s at load
+    // 27 to 40, past `once`'s 60 s at load about 50 (#497). The bound only
+    // stops a hang, and stays inside CI's 5-minute kill.
+    const RUN_260: Duration = Duration::from_secs(240);
     let shown = callgate_gate::approvals::MAX_LISTED_SITES;
     let setup = Setup::new("code", "[limits]\ncalls_per_run = 1000\n");
     rewrite(
@@ -3765,13 +3772,14 @@ async fn app_004_a_site_past_the_plans_cap_offers_no_grant_and_a_grant_for_it_is
     let granted_none = rows(&setup).await;
     let ran_none = setup.received("create_pull_request").len();
     let answer = complete(
-        once(
+        once_within(
             &client,
             retry(
                 execute_in("c-1", &script),
                 &state,
                 form_grant("run", &shown.to_string()),
             ),
+            RUN_260,
         )
         .await,
     );
