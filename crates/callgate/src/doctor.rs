@@ -439,8 +439,9 @@ fn warn_type_check_pause(check: &mut Check, pause: &callgate_journal::PauseSeen,
         check.status = Status::Warn;
     }
     let fix = "serve's log (its stderr) says why checks were paused: starts of the type checker \
-               that failed, with why, or checks that ran out of their budget; meanwhile scripts \
-               run unchecked, and the gate still checks every call";
+               that failed, with why, checks that ran out of their budget, or checkers that \
+               stopped mid-check or answered what their request cannot hold; meanwhile scripts run unchecked, and the gate still checks \
+               every call";
     check.fix = Some(match check.fix.take() {
         Some(earlier) => format!("{earlier}; {fix}"),
         None => fix.to_owned(),

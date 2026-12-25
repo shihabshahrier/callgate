@@ -1484,8 +1484,9 @@ impl PauseReason {
 /// (`unavailable`; A-7 of the delta read of #251).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TypeCheckPause {
-    /// Failures in a row: starts that failed and checks that ran out of
-    /// their budget.
+    /// Failures in a row: starts that failed, checks that ran out of their
+    /// budget, and checks whose checker stopped mid-check or answered what
+    /// its request cannot hold (`crash`).
     pub failures: u32,
     /// Why checks are paused: the failure that began the pause.
     pub reason: PauseReason,

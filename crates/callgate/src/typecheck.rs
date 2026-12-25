@@ -135,9 +135,10 @@ pub(crate) enum Cause {
     Crash,
     /// The checker failed on it, for a reason of its own.
     Error,
-    /// Checkers failed [`FAILED_STARTS`] times in a row, to start or within
-    /// a check's budget: none is tried until the backoff passes, and then
-    /// one check at a time.
+    /// Checkers failed [`FAILED_STARTS`] times in a row: to start, within a
+    /// check's budget, or by stopping mid-check or answering what their
+    /// request cannot hold (`crash`): none is tried until the
+    /// backoff passes, and then one check at a time.
     Unavailable,
 }
 
@@ -180,9 +181,10 @@ pub(crate) enum State {
 /// Whether checkers start, as the backoff keeps it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Starts {
-    /// Failures in a row: starts that failed, and checks that ended by
-    /// their budget (A-7 of the delta read of #251). A check the checker
-    /// answers ends the row; a start that succeeds does not.
+    /// Failures in a row: starts that failed, checks that ended by their
+    /// budget (A-7 of the delta read of #251), and checks that ended as
+    /// `crash` (F4 of the architect's read of `6b650915`). A check the checker answers ends the row; a start that
+    /// succeeds does not.
     failed: u32,
     /// The next backoff.
     backoff: Duration,
