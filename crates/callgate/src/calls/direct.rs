@@ -999,7 +999,7 @@ impl Calls {
     /// journal it: the answer is in the chain now, or the request could
     /// not be read (N11). A request still pending past its expiry is not:
     /// the call's decision expires it, and the expiry is journaled there.
-    async fn journal_answer_once(
+    pub(super) async fn journal_answer_once(
         &self,
         run_id: &str,
         approval_id: &str,

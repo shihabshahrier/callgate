@@ -2792,10 +2792,14 @@ impl Calls {
         // final: the policy now can make it stricter, never looser (A3 of
         // the review of #280).
         let journaled = suspend.is_some_and(|suspend| suspend.stored.answer_journaled());
+        // A request refused before the call (denied, expired) is journaled
+        // by `refused_before`, once.
+        let mut refused_before = false;
         if let (Some(approval_id), Some(approver)) = (resume, &self.approver)
             && let Some(refused) = approver.refused_before(approval_id, journaled).await
         {
             call = call.refused_before(refused);
+            refused_before = true;
         }
         let state = RunState::new(run_id)
             .calls(seq.saturating_sub(1))
@@ -2865,6 +2869,24 @@ impl Calls {
                 }
                 Err(None) => {}
             }
+        }
+        // APP-004, #446: a resumed call the gate will not ask about again
+        // (a rule now allows it, a live grant covers it) was waiting on a
+        // request a person approved. gate.md: every request a person
+        // answered gets its `approval` record once, whether or not its call
+        // is sent; so the answer is journaled here, before the call's
+        // decision, and nothing is spent. A claimer that journaled it
+        // already, here or at its claim, is not repeated: the run's chain
+        // tells (`journal_answer_once`), and the claim's flag keeps the
+        // ask's own path from journaling it again.
+        if let (Some(approval_id), Some(suspend)) = (resume, suspend.as_ref())
+            && self.approver.is_some()
+            && !refused_before
+            && !suspend.stored.answer_journaled()
+            && self.gate.asking(&call, &state).await.is_none()
+            && self.journal_answer_once(run_id, approval_id, None).await
+        {
+            suspend.stored.set_answer_journaled();
         }
         let outcome = self.gate.check(&call, &state).await;
         // An ask names the call that first added each label of the taint
