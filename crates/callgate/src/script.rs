@@ -3382,11 +3382,16 @@ pub(crate) async fn retried_row(
             // (#462).
             Ok(Standing::Answered | Standing::Missing(_)) => {}
             // A request that cannot be read is no go-ahead (F7 of the
-            // re-check of #285).
-            Err(error) => {
+            // re-check of #285). A free row is answered so here. A row a
+            // claimer took before, its lease past, is claimed as it was
+            // before F4, and its claimer, which cannot read the request
+            // either, gives the run back unended (`unread_request`, item 4
+            // of the review of #466).
+            Err(error) if !row.taken => {
                 tracing::warn!(run_id, error = %error, "an approval request cannot be read");
                 return Some(Err(error_result(&store_unavailable(run_id))));
             }
+            Err(_) => {}
         }
     }
     // Claimed: under a lease that holds, it is being resumed: retry later.
