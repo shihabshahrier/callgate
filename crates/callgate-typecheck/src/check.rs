@@ -777,7 +777,9 @@ struct Lines {
 impl Lines {
     /// Lines end at `\r\n`, a lone `\r` or `\n`, as Python's tokenizer, ty
     /// and Monty count them (D4 of the architect's review of #251), by the
-    /// rule the plan counts them with too (D-5 of its delta read).
+    /// rule the plan counts them with too (D-5 of its delta read). A byte
+    /// order mark that starts the text is no column of line 1, as ty's line
+    /// index counts none for it (item 5 of the delta read at `24a8732a`).
     fn new(text: &str) -> Lines {
         let starts = line_starts(text);
         let chars = (!text.is_ascii()).then(|| {
@@ -786,7 +788,7 @@ impl Lines {
                 .map(|(at, _)| u32::try_from(at).unwrap_or(u32::MAX))
                 .collect();
             offsets.push(u32::try_from(text.len()).unwrap_or(u32::MAX));
-            let firsts = starts
+            let mut firsts: Vec<u32> = starts
                 .iter()
                 .map(|start| {
                     let start = u32::try_from(*start).unwrap_or(u32::MAX);
@@ -794,6 +796,11 @@ impl Lines {
                     u32::try_from(first).unwrap_or(u32::MAX)
                 })
                 .collect();
+            if text.starts_with('\u{FEFF}') {
+                if let Some(first) = firsts.first_mut() {
+                    *first = 1;
+                }
+            }
             (offsets, firsts)
         });
         Lines {
