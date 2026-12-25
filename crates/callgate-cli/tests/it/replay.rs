@@ -461,10 +461,20 @@ fn refused(setup: &Setup, key: &str, run_id: &str, code: &str) -> Value {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn jrn_005_a_script_cut_at_1_mib_is_refused() {
+    // Since #486 `execute_code` refuses a script past 1 MiB and journals
+    // its start cut at 1 MiB (`script_truncated`); the refusal names the
+    // run in its details.
     let setup = Setup::new("code", true, "", "");
     let code = format!("# {}\nprint('long')\n", "x".repeat(1_100_000));
-    let (run_id, _) = record(&setup, &code).await;
-    refused(&setup, RESULT_KEY, &run_id, "script_truncated");
+    let (child, client) = setup.serve().await;
+    let answer = call(&client, "execute_code", json!({"code": code})).await;
+    stop(child, client).await;
+    let structured = &answer["structuredContent"];
+    assert_eq!(structured["code"], "limit_exceeded", "{answer}");
+    let run_id = structured["details"]["run_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no run_id: {answer}"));
+    refused(&setup, RESULT_KEY, run_id, "script_truncated");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
