@@ -5149,3 +5149,164 @@ async fn app_004_an_edited_sealed_expiry_makes_nothing_and_journals_approval_inv
         "site 3 was sent: {again}"
     );
 }
+
+// --- item 4 of the architect's read of #508: what a seal is bound to ---------------------
+
+/// The approval key `approval_flows::Setup::env` gives (the first key of
+/// the ring), and another, which these tests make the signing key.
+const OLD_APPROVAL_KEY: &str = "YXBwcm92YWwta2V5LWFwcC0wMDUtdGVzdC1rZXktMzI=";
+const NEW_APPROVAL_KEY: &str = "YXBwcm92YWwta2V5LTQ0OS1yb3RhdGVkLXJpbmctMzI=";
+
+/// THIRD_ASKS's plan in conversation `conversation`, as [`plan_answered`]
+/// runs it in `c-1`: a second plan of the same script in `c-1` would join
+/// the first's waiting run.
+async fn plan_answered_in(
+    setup: &Setup,
+    conversation: &str,
+    env: &[(&str, &str)],
+) -> (String, String) {
+    let (child, client) = setup.serve(env).await;
+    let waiting = direct(
+        &client,
+        conversation,
+        "execute_code",
+        json!({"code": THIRD_ASKS}),
+    )
+    .await
+    .expect("task");
+    stop(child, client).await;
+    assert_eq!(code_of(&waiting), "approval_pending", "{waiting}");
+    let mut watch = watch_with(setup, env);
+    let request = watch.next().await;
+    let offer = &request["items"][2]["offer"];
+    assert!(offer.is_object(), "site 3 offers no grant: {request}");
+    watch
+        .answer(json!({"id": request["id"], "answer": "grant", "item": 3,
+                       "scope": "conversation", "constraints": {"owner": offer["owner"]}}))
+        .await;
+    until_answered(setup).await;
+    (
+        request["run_id"].as_str().expect("its run").to_owned(),
+        request["id"].as_str().expect("its id").to_owned(),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_004_a_seal_moved_to_another_request_makes_nothing() {
+    // A seal names its request, its item and its grant's id. Copied from
+    // one request's item to another's, it does not verify there: the other
+    // request's grant is not made, and `approval_invalid` is journaled for
+    // it as an edit of the store.
+    let (setup, clock) = sealing_setup();
+    let clock_env = clock.display().to_string();
+    let env = [("CALLGATE_TEST_CLOCK", clock_env.as_str())];
+    let (run_one, one) = plan_answered(&setup, "conversation", &env).await;
+    let (run_two, two) = plan_answered_in(&setup, "c-2", &env).await;
+    let _ = sealed_by_a_killed_claimer(&setup, &run_one, &one, &env).await;
+    store_sql(
+        &setup,
+        &[format!(
+            "UPDATE approvals SET data = json_set(data, '$.items[2].grant_expiry', \
+             json((SELECT json_extract(data, '$.items[2].grant_expiry') FROM approvals \
+                   WHERE approval_id = '{one}'))) \
+             WHERE approval_id = '{two}'"
+        )],
+    )
+    .await;
+    assert!(
+        sealed_expiry(&setup, &two).await.is_some(),
+        "the seal was not copied"
+    );
+
+    // Run two resumed in its own conversation.
+    let (child, client) = setup.serve(&env).await;
+    let again = resume_in(&client, "c-2", &run_two).await;
+    stop(child, client).await;
+    let grant_two = format!("grt_{}_3", two.strip_prefix("apr_").expect("an id"));
+    let stored = stored_grants(&setup).await;
+    assert!(
+        stored.iter().all(|(id, _)| *id != grant_two),
+        "made under a moved seal: {stored:?}: {again}"
+    );
+    let entries = journal_entries(setup.path()).await;
+    let invalid: Vec<&Entry> = entries
+        .iter()
+        .filter(|e| e.kind == EntryKind::ApprovalInvalid && e.data["approval_id"] == json!(two))
+        .collect();
+    assert!(!invalid.is_empty(), "no `approval_invalid`: {again}");
+    for record in &invalid {
+        assert_eq!(record.data["reason"], "tampered", "{}", record.data);
+    }
+    let (made, _named) = made_and_named(&entries, &grant_two);
+    assert_eq!(made, Vec::<Value>::new(), "recorded: {made:?}");
+    assert_eq!(sent(&setup, "create_pull_request"), 0, "{again}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_004_a_grant_expiry_sealed_under_an_older_key_still_verifies() {
+    // A ring's older key still verifies, as for a grant row: a seal made
+    // under the key that signed then is taken by a make whose ring signs
+    // with a newer key and keeps the old one to verify.
+    let (setup, clock) = sealing_setup();
+    let clock_env = clock.display().to_string();
+    let env = [("CALLGATE_TEST_CLOCK", clock_env.as_str())];
+    let (run_id, approval_id) = plan_answered(&setup, "conversation", &env).await;
+    let (grant_id, sealed) = sealed_by_a_killed_claimer(&setup, &run_id, &approval_id, &env).await;
+
+    let ring = format!("{NEW_APPROVAL_KEY}\n{OLD_APPROVAL_KEY}");
+    let rotated = [
+        ("CALLGATE_TEST_CLOCK", clock_env.as_str()),
+        ("CALLGATE_SECRET_CALLGATE_APPROVAL_KEY", ring.as_str()),
+    ];
+    let again = claimed_again(&setup, &run_id, &rotated).await;
+    assert_eq!(
+        stored_grants(&setup).await,
+        vec![(grant_id.clone(), Some(i64::try_from(sealed).expect("ms")))],
+        "not made with the seal of the older key: {again}"
+    );
+    let entries = journal_entries(setup.path()).await;
+    assert!(
+        !entries.iter().any(|e| e.kind == EntryKind::ApprovalInvalid),
+        "refused: {again}"
+    );
+    assert_eq!(sent(&setup, "create_pull_request"), 1, "{again}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_004_a_grant_row_from_before_the_seal_that_fails_its_seal_seals_nothing() {
+    // Criterion 5 seals from the row's own expiry only once the row
+    // verifies. A row from before the seal whose MAC a writer broke grants
+    // nothing, and no expiry is sealed from it: the call asks.
+    let (setup, clock) = sealing_setup();
+    let clock_env = clock.display().to_string();
+    let env = [("CALLGATE_TEST_CLOCK", clock_env.as_str())];
+    let (run_id, approval_id) = plan_answered(&setup, "conversation", &env).await;
+    let first = made_by_a_killed_claimer(&setup, &run_id, &env).await;
+    store_sql(
+        &setup,
+        &[
+            format!(
+                "UPDATE approvals SET data = json_remove(data, '$.items[2].grant_expiry') \
+                 WHERE approval_id = '{approval_id}'"
+            ),
+            format!(
+                "UPDATE grants SET data = json_set(data, '$.mac', 'v1.0000000000000000.AAAA') \
+                 WHERE grant_id = '{}'",
+                first.grant_id
+            ),
+        ],
+    )
+    .await;
+
+    let again = claimed_again(&setup, &run_id, &env).await;
+    assert_eq!(
+        sealed_expiry(&setup, &approval_id).await,
+        None,
+        "sealed from a row that fails its seal: {again}"
+    );
+    let entries = journal_entries(setup.path()).await;
+    let (made, named) = made_and_named(&entries, &first.grant_id);
+    assert_eq!(made.len(), 1, "recorded again: {made:?}");
+    assert_eq!(named, Vec::<Value>::new(), "a decision names it");
+    assert_eq!(sent(&setup, "create_pull_request"), 0, "{again}");
+}
