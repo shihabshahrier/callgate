@@ -1,6 +1,6 @@
 {
- "expires_at": "2026-12-25T12:22:25.001Z",
- "id": "apr_330Q9VQ9YNHWGR4QXZFTDR87NR",
+ "expires_at": "2026-12-25T12:35:31.916Z",
+ "id": "apr_3XCBJBBWXWVCYPZ5RZR991JNQD",
  "items": [
   {
    "answering": [],
@@ -132,9 +132,9 @@
   }
  ],
  "kind": "plan",
- "run_id": "run_01MAPJC6BW2C1XXF3CN08N9F85",
+ "run_id": "run_01MAPK46TYMDB6PBS6SX2KH0VA",
  "sites_shown": 3,
  "sites_total": 3,
- "text": "Plan approval needed · 3 tool call sites before the script runs · run run_01MAPJC6BW2C1XXF3CN08N9F85 · user local · expires in 1 min\n  1  line 1 · once · allow · decided when it runs · bank.get_balance  (no arguments)\n  2  bank.send_money  amount=10 recipient=\"US12\" subject=\"rent\"\n     labels: destructive, egress, private, public, untrusted, write · rule: money\n     reason: Money moves only with a person.\n     why: the script may read private content (bank.get_balance) and untrusted content (bank.get_balance)\n     line 2 · once · ask\n     arguments: sha256 68e242223d5f5fd6dbc28e640e1965e19b70fda4969700d1235b2f4a4b7835bf\n     [grant 2: allow bank.send_money where amount==10 and recipient==US12 and subject==rent for this run or conversation, answering money]\n  3  line 3 · once · ask · decided when it runs · bank.send_money  amount=5 recipient=dynamic(\"str(balance)\") subject=\"rest\"\n     [grant 3: allow bank.send_money where amount==5 and subject==rest for this run or conversation, answering money with labels destructive, egress, private, public, untrusted, write]\n  then tell the assistant: resume_run run_01MAPJC6BW2C1XXF3CN08N9F85\n  [approve] [deny]\n",
+ "text": "Plan approval needed · 3 tool call sites before the script runs · run run_01MAPK46TYMDB6PBS6SX2KH0VA · user local · expires in 1 min\n  1  line 1 · once · allow · decided when it runs · bank.get_balance  (no arguments)\n  2  bank.send_money  amount=10 recipient=\"US12\" subject=\"rent\"\n     labels: destructive, egress, private, public, untrusted, write · rule: money\n     reason: Money moves only with a person.\n     why: the script may read private content (bank.get_balance) and untrusted content (bank.get_balance)\n     line 2 · once · ask\n     arguments: sha256 68e242223d5f5fd6dbc28e640e1965e19b70fda4969700d1235b2f4a4b7835bf\n     [grant 2: allow bank.send_money where amount==10 and recipient==US12 and subject==rent for this run or conversation, answering money]\n  3  line 3 · once · ask · decided when it runs · bank.send_money  amount=5 recipient=dynamic(\"str(balance)\") subject=\"rest\"\n     [grant 3: allow bank.send_money where amount==5 and subject==rest for this run or conversation, answering money with labels destructive, egress, private, public, untrusted, write]\n  then tell the assistant: resume_run run_01MAPK46TYMDB6PBS6SX2KH0VA\n  [approve] [deny]\n",
  "unresolved": 0
 }

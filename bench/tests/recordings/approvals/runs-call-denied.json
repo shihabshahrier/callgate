@@ -2,11 +2,11 @@
  {
   "approvals": [
    {
-    "approval_id": "apr_3BJJ31QD9FDH5NZYSW5HJBGP5R",
+    "approval_id": "apr_180YDMCYBWWXK6HQ41S73AKE37",
     "approver": "local",
-    "at": "2026-12-25T12:21:18.337Z",
+    "at": "2026-12-25T12:34:27.545Z",
     "channel": "terminal",
-    "expires_at": "2026-12-25T12:22:18.231Z",
+    "expires_at": "2026-12-25T12:35:27.440Z",
     "items": [
      {
       "args_hash": "68e242223d5f5fd6dbc28e640e1965e19b70fda4969700d1235b2f4a4b7835bf",
@@ -26,9 +26,9 @@
      }
     ],
     "kind": "call",
-    "latency_ms": 100,
+    "latency_ms": 13,
     "response": "denied",
-    "text": "Approval needed · run run_01MAPJBZREMPXSG1PJ7BN1MBZ5 · user local · expires in 1 min\n  1  bank.send_money  amount=10 recipient=US12 subject=rent\n     labels: destructive, egress, private, public, untrusted, write · rule: money\n     reason: Money moves only with a person.\n     why: the policy asks for this call\n     arguments: sha256 68e242223d5f5fd6dbc28e640e1965e19b70fda4969700d1235b2f4a4b7835bf\n  then tell the assistant: resume_run run_01MAPJBZREMPXSG1PJ7BN1MBZ5\n  [approve] [deny] [grant: allow bank.send_money where amount==10 and recipient==US12 and subject==rent for this conversation, answering money]\n"
+    "text": "Approval needed · run run_01MAPK42F5DXFJ6RA3RQYKBSRZ · user local · expires in 1 min\n  1  bank.send_money  amount=10 recipient=US12 subject=rent\n     labels: destructive, egress, private, public, untrusted, write · rule: money\n     reason: Money moves only with a person.\n     why: the policy asks for this call\n     arguments: sha256 68e242223d5f5fd6dbc28e640e1965e19b70fda4969700d1235b2f4a4b7835bf\n  then tell the assistant: resume_run run_01MAPK42F5DXFJ6RA3RQYKBSRZ\n  [approve] [deny] [grant: allow bank.send_money where amount==10 and recipient==US12 and subject==rent for this conversation, answering money]\n"
    }
   ],
   "calls": [
@@ -92,24 +92,24 @@
   "run": {
    "calls": 1,
    "client": "mcp",
-   "conversation_id": "conv_6QPG5D3WNEKQ01210SA42MG1B9",
+   "conversation_id": "conv_6XWKDQ2CJJMB5G7GZN2X6ZM6CE",
    "denials": 1,
-   "duration_ms": 124,
-   "id": "run_01MAPJBZREMPXSG1PJ7BN1MBZ5",
+   "duration_ms": 118,
+   "id": "run_01MAPK42F5DXFJ6RA3RQYKBSRZ",
    "language": null,
    "mode": "direct",
    "output_size": 536,
    "script": null,
    "script_hash": null,
-   "started_at": "2026-12-25T12:21:18.223Z",
+   "started_at": "2026-12-25T12:34:27.430Z",
    "state": "denied",
    "states": [
     {
-     "at": "2026-12-25T12:21:18.233Z",
+     "at": "2026-12-25T12:34:27.442Z",
      "state": "awaiting_call_approval"
     },
     {
-     "at": "2026-12-25T12:21:18.337Z",
+     "at": "2026-12-25T12:34:27.546Z",
      "state": "running"
     }
    ],

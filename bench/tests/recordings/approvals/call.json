@@ -1,6 +1,6 @@
 {
- "expires_at": "2026-12-25T12:22:18.231Z",
- "id": "apr_3BJJ31QD9FDH5NZYSW5HJBGP5R",
+ "expires_at": "2026-12-25T12:35:27.440Z",
+ "id": "apr_180YDMCYBWWXK6HQ41S73AKE37",
  "items": [
   {
    "answering": [
@@ -45,6 +45,6 @@
   }
  ],
  "kind": "call",
- "run_id": "run_01MAPJBZREMPXSG1PJ7BN1MBZ5",
- "text": "Approval needed · run run_01MAPJBZREMPXSG1PJ7BN1MBZ5 · user local · expires in 1 min\n  1  bank.send_money  amount=10 recipient=US12 subject=rent\n     labels: destructive, egress, private, public, untrusted, write · rule: money\n     reason: Money moves only with a person.\n     why: the policy asks for this call\n     arguments: sha256 68e242223d5f5fd6dbc28e640e1965e19b70fda4969700d1235b2f4a4b7835bf\n  then tell the assistant: resume_run run_01MAPJBZREMPXSG1PJ7BN1MBZ5\n  [approve] [deny] [grant: allow bank.send_money where amount==10 and recipient==US12 and subject==rent for this conversation, answering money]\n"
+ "run_id": "run_01MAPK42F5DXFJ6RA3RQYKBSRZ",
+ "text": "Approval needed · run run_01MAPK42F5DXFJ6RA3RQYKBSRZ · user local · expires in 1 min\n  1  bank.send_money  amount=10 recipient=US12 subject=rent\n     labels: destructive, egress, private, public, untrusted, write · rule: money\n     reason: Money moves only with a person.\n     why: the policy asks for this call\n     arguments: sha256 68e242223d5f5fd6dbc28e640e1965e19b70fda4969700d1235b2f4a4b7835bf\n  then tell the assistant: resume_run run_01MAPK42F5DXFJ6RA3RQYKBSRZ\n  [approve] [deny] [grant: allow bank.send_money where amount==10 and recipient==US12 and subject==rent for this conversation, answering money]\n"
 }
