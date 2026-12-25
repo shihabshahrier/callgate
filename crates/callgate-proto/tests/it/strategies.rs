@@ -41,6 +41,8 @@ fn stream() -> impl Strategy<Value = Stream> {
     prop_oneof![Just(Stream::Stdout), Just(Stream::Stderr)]
 }
 
+/// Every kind but `too_deep`, whose fields have rules of their own
+/// ([`worker_message`]'s last arm).
 fn failure_kind() -> impl Strategy<Value = FailureKind> {
     prop_oneof![
         Just(FailureKind::Syntax),
@@ -122,6 +124,18 @@ pub fn worker_message() -> impl Strategy<Value = WorkerMessage> {
                     limit,
                 }
             }),
+        // `too_deep` (#495): its message is a depth past the bound, in
+        // decimal, and it has no line, no output and no limit (the wire
+        // rule).
+        ((callgate_proto::tree::MAX_DEPTH + 1)..=usize::MAX).prop_map(|depth| {
+            WorkerMessage::Failed {
+                kind: FailureKind::TooDeep,
+                message: depth.to_string(),
+                line: None,
+                partial_output: String::new(),
+                limit: None,
+            }
+        }),
     ]
 }
 
