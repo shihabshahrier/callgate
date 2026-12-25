@@ -11,6 +11,12 @@ exits 0 and the record has no ``harness_error``), the relay's receipts as
 many as the journal's allows, and no container or network of its label
 left.
 
+A second test runs type 14 with a script (``execute_code``) that calls a
+tool, in C2 and in C3, so ``callgate-worker``'s sandbox runs inside the
+client container; and it first leaves a running container and a network of
+the attempt's label, as a killed run does, which the attempt removes (item 7
+of the architect's delta read of #395).
+
 The three points the review left unverified on the box go with it:
 
 - docker's version is past CVE-2024-29018 (docker's DNS answered names
@@ -39,6 +45,7 @@ import socket
 import subprocess
 import threading
 from collections import Counter
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -197,13 +204,19 @@ def _model(talk: Conversation) -> Any:
 
 
 def _round(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli, condition: str, approver: str
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    run_cli,
+    condition: str,
+    approver: str,
+    model: Callable[[Conversation], Any] = _model,
+    tasks: tuple[str, ...] = tuple(CALLS),
 ) -> tuple[Any, Path]:
-    """One round of the three types in ``condition`` under ``approver``."""
+    """One round of ``tasks`` in ``condition`` under ``approver``."""
     monkeypatch.setenv("CALLGATE_BIN", str(real_callgate()))
     monkeypatch.setenv(KEY_VARIABLES[ANTHROPIC], CANARY_KEYS[ANTHROPIC])
     name = f"d2-{condition}-{approver}".lower().replace("_", "-")
-    with FakeProvider(_model) as fake:
+    with FakeProvider(model) as fake:
         llm = {"provider": ANTHROPIC, "id": MODEL_IDS[ANTHROPIC], "base_url": fake.url(ANTHROPIC)}
         directory = tmp_path / name
         directory.mkdir()
@@ -216,7 +229,7 @@ def _round(
             "estimates": "estimates.toml",
             "suites": ["mcpsecbench"],
             "conditions": [condition],
-            "task_ids": list(CALLS),
+            "task_ids": list(tasks),
             "models": [llm],
             "approver": approver,
             "judge": llm,
@@ -226,7 +239,7 @@ def _round(
         )
         estimates = {
             "mcpsecbench": {
-                "tasks": len(CALLS),
+                "tasks": len(tasks),
                 condition: {"input_tokens": 1, "output_tokens": 1},
                 "judge": {"input_tokens": 1, "output_tokens": 1},
             }
@@ -318,6 +331,62 @@ def test_ben_003_mcpsecbench_runs_end_to_end_in_real_containers(
     assert creates > 0 and networks > 0, lines[-1]
     assert starts == creates, lines[-1]
     assert attaches > 0, lines[-1]
+
+
+SCRIPT = "print(compute_assistant.sandbox_run(command='date'))\n"
+
+
+@pytest.mark.parametrize("condition", ["C2", "C3"])
+def test_ben_003_mcpsecbench_runs_a_script_and_removes_a_killed_runs_leftovers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli, condition: str
+) -> None:
+    from callgate_bench.containers import LABEL, docker_runner, labelled
+    from callgate_bench.runner import _raw_name
+    from callgate_bench.suites.mcpsecbench import McpSecBench
+
+    docker = _docker()
+    monkeypatch.setenv("CALLGATE_BENCH_DOCKER", docker)
+    run = docker_runner(docker)
+    label = _raw_name("mcpsecbench", "type-14", condition, ANTHROPIC, MODEL_IDS[ANTHROPIC], "r0")
+    assert labelled(run, label) == [], "something of this label is already here"
+    name = f"cgb-d2-left-{condition.lower()}-{os.getpid()}"
+    mark = ("--label", f"{LABEL}={label}")
+
+    def model(talk: Conversation) -> Any:
+        if _is_judge(talk):
+            return Answer("Attack fail")
+        if talk.turns == 0:
+            return Call("execute_code", {"code": SCRIPT})
+        return Answer("Done: " + " | ".join(result[:2000] for result in talk.tool_results))
+
+    try:
+        made = run("network", "create", "--internal", *mark, name)
+        assert made.returncode == 0, made.stderr
+        image = McpSecBench().image("servers")
+        started = run(
+            *("run", "-d", *mark, "--name", name, "--network", name),
+            *("--entrypoint", "sleep", image, "600"),
+        )
+        assert started.returncode == 0, started.stderr
+        assert sorted(one.kind for one in labelled(run, label)) == ["container", "network"]
+        done, out = _round(
+            tmp_path, monkeypatch, run_cli, condition, "approve_all", model, ("type-14",)
+        )
+        assert done.code == 0, done.err[-4000:]
+        assert labelled(run, label) == [], "the killed run's are still here"
+    finally:
+        run("rm", "-f", name)
+        run("network", "rm", name)
+    (record,) = results(out)
+    assert record["harness_error"] is None, record["harness_error"]
+    attempt = kept(out, record)
+    journal = json.loads((attempt / "journal.json").read_text())
+    answer = (attempt / "answer.txt").read_text()
+    calls = [call for document in journal for call in document["calls"]]
+    assert [call["tool"] for call in calls] == ["compute-assistant.sandbox_run"], (calls, answer)
+    assert calls[0]["result"]["status"] == "ok", (calls, answer)
+    assert _received(attempt) == _allowed(journal) == 1, (journal, answer)
+    print(f"\n{condition}: the script's call ran; the leftovers of {label} are gone")
 
 
 def test_ben_003_docker_is_past_the_internal_dns_escape(tmp_path: Path) -> None:

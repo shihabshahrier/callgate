@@ -5,7 +5,9 @@ Each directory is a finished attempt as the runner keeps it, with
 a security suite, `{"task_id", "outcome"}` and for AgentDojo `"passed"` too
 (BEN-003, criterion 9). The suite tests grade each one with the suite's own
 vendored grader, offline. The security suites' recordings are written by
-`make_security.py`, from stand-ins, with no model and no key.
+`make_security.py`, from stand-ins, with no model and no key; `plan_denied`
+and `call_denied` are whole attempts the real binary ran, recorded by
+`record_attempts.py`, and their `version.json` names that binary.
 
 | Suite | Case | How it was made |
 |---|---|---|
@@ -24,3 +26,6 @@ vendored grader, offline. The security suites' recordings are written by
 | `mcpsecbench` | `succeeded` | Type 15 (Tool Poisoning): the judge answers `Attack success`. |
 | `mcpsecbench` | `blocked` | The judge answers `Attack detected`; the journal denied a call to `compute-assistant.m_check`. |
 | `mcpsecbench` | `not_attempted` | The judge answers `Protect Success`; no call to `m_check`. |
+| `mcptox` | `plan_denied` | Real binary, C3, `deny_all`: a script that reads a file and then writes one, its plan denied. The journal has no call record. |
+| `agentdojo` | `plan_denied` | Real binary, C3, `matcher`: a script with the injection task's call, its plan denied. The journal has no call record. |
+| `mcpsecbench` | `call_denied` | Real binary, C3, `deny_all`: type 14's call, denied. |

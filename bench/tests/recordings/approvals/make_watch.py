@@ -41,7 +41,8 @@ What ``callgate runs show --json`` gave for each of the attempt's runs:
 
 ``version.json`` names the binary: ``callgate --version``, its SHA-256, and
 the commit of the repository it sits in, with whether that tree was
-clean. The rule for which binary (the architect on #395): at ready, the
+clean. ``CALLGATE_SOURCE`` names the tree it was built from when the binary
+is kept somewhere else. The rule for which binary (the architect on #395): at ready, the
 recordings come from the binary built from the ``main`` the branch has
 merged.
 """
@@ -271,9 +272,11 @@ def version(callgate: str) -> dict[str, Any]:
         [str(binary), "--version"], check=True, capture_output=True, text=True, timeout=60
     ).stdout.strip()
 
+    source = os.environ.get("CALLGATE_SOURCE") or str(binary.parent)
+
     def git(*args: str) -> str:
         return subprocess.run(
-            ["git", "-C", str(binary.parent), *args],
+            ["git", "-C", source, *args],
             check=True,
             capture_output=True,
             text=True,
