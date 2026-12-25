@@ -360,6 +360,9 @@ pub struct Detail {
     /// Its answers whose token authorized nothing: each `approval_invalid`
     /// record, its time as RFC 3339.
     pub approvals_invalid: Vec<Value>,
+    /// The call sites that refused its script before it ran (#510): each
+    /// `site_refused` record, its time as RFC 3339.
+    pub refused_sites: Vec<Value>,
     /// The scoped grants its answers made (APP-004): each `grant` record,
     /// its times as RFC 3339.
     pub grants: Vec<Value>,
@@ -515,6 +518,9 @@ impl Detail {
         });
         if self.unknown_entries > 0 {
             document["skipped_entries"] = json!(self.unknown_entries);
+        }
+        if !self.refused_sites.is_empty() {
+            document["refused_sites"] = json!(self.refused_sites);
         }
         if !self.approvals.is_empty() {
             document["approvals"] = json!(self.approvals);
@@ -693,6 +699,7 @@ fn detail(summary: Summary, entries: &[Entry], unknown: usize) -> Detail {
     let mut approvals = Vec::new();
     let mut approvals_invalid = Vec::new();
     let mut grants_invalid = Vec::new();
+    let mut refused_sites = Vec::new();
     let mut grants = Vec::new();
     let mut states = Vec::new();
     for entry in entries {
@@ -749,6 +756,7 @@ fn detail(summary: Summary, entries: &[Entry], unknown: usize) -> Detail {
             }
             EntryKind::Approval => approvals.push(with_times(data)),
             EntryKind::ApprovalInvalid => approvals_invalid.push(with_times(data)),
+            EntryKind::SiteRefused => refused_sites.push(with_times(data)),
             EntryKind::Grant => grants.push(with_times(data)),
             EntryKind::GrantInvalid => grants_invalid.push(with_times(data)),
             EntryKind::RunState => states.push(with_times(data)),
@@ -791,6 +799,7 @@ fn detail(summary: Summary, entries: &[Entry], unknown: usize) -> Detail {
         calls: calls.into_values().collect(),
         approvals,
         approvals_invalid,
+        refused_sites,
         grants,
         grants_invalid,
         states,

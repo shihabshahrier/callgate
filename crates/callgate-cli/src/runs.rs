@@ -622,6 +622,22 @@ fn show_text(detail: &Detail) -> String {
     } else if let Some(code) = &detail.code {
         let _ = write!(status, " ({})", escape::line(code));
     }
+    if !detail.refused_sites.is_empty() {
+        let _ = writeln!(out, "\nrefused before it ran:");
+        for refused in &detail.refused_sites {
+            let line = refused["site"]["line"].as_u64().unwrap_or(0);
+            let tool = escape::line(refused["tool"].as_str().unwrap_or("-"));
+            let why = match (refused["code"].as_str(), refused["rule"].as_str()) {
+                (Some("protected_path"), _) => "names a protected path".to_owned(),
+                (_, Some(rule)) => format!("denied by rule {}", escape::line(rule)),
+                (_, None) => "allowed by no rule".to_owned(),
+            };
+            let _ = writeln!(out, "  line {line}  {tool}  {why}");
+            if let Some(more) = refused["more"].as_u64() {
+                let _ = writeln!(out, "  (and {more} more)");
+            }
+        }
+    }
     if !detail.approvals.is_empty() || !detail.approvals_invalid.is_empty() {
         let _ = writeln!(out, "\napprovals:");
         let field = |value: &Value, key: &str| escape::line(value[key].as_str().unwrap_or("-"));

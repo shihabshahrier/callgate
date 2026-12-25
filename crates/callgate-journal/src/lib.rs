@@ -899,6 +899,36 @@ pub struct ApprovalRecordItem {
     pub site: Option<SiteRecord>,
 }
 
+/// A call site that refused its script at the plan preview (APP-001, #510;
+/// data.md, "Phase 2 records"): one `site_refused` record per certain deny
+/// or protected path, before the run's end. No worker ran the script, so
+/// the site has no call and no `decision`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RefusedSite {
+    /// The run.
+    pub run_id: String,
+    /// The tool, as `server.tool`.
+    pub tool: String,
+    /// The site's arguments, as a plan's request shows them: redacted, a
+    /// dynamic one as `"dynamic(<expression text>)"`.
+    pub arguments: Value,
+    /// Their hash, or their MAC when anything in them is redacted; `None`
+    /// for a site whose arguments are not all literal.
+    pub args: Option<BoundArgs>,
+    /// Why: `denied` or `protected_path`.
+    pub code: String,
+    /// The rules that matched; none for a protected path.
+    pub rules: Vec<String>,
+    /// The rule that decided; `None` when no rule allows the call, and for
+    /// a protected path.
+    pub rule: Option<String>,
+    /// Where the site is, and what the preview made of it.
+    pub site: SiteRecord,
+    /// On the last record of a script with more such sites than are
+    /// recorded, how many were left out.
+    pub more: Option<u64>,
+}
+
 /// An answer whose token authorized nothing (APP-003, ruling 3 on #215):
 /// one `approval_invalid` record in the run that asked.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1070,13 +1100,16 @@ pub enum EntryKind {
     /// A grant revoked (APP-004).
     GrantRevoked,
     GrantInvalid,
+    /// A call site that refused its script at the plan preview, before any
+    /// worker ran it (#510).
+    SiteRefused,
 }
 
 impl EntryKind {
     /// The kind as stored: `run_started`, `call`, `decision`, `result`,
     /// `run_finished`, `read_output`, `approval`, `approval_invalid`,
-    /// `approval_delivery_failed`, `replayed`, `run_state`, `grant` or
-    /// `grant_revoked`.
+    /// `approval_delivery_failed`, `replayed`, `run_state`, `grant`,
+    /// `grant_revoked`, `grant_invalid` or `site_refused`.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::RunStarted => "run_started",
@@ -1093,6 +1126,7 @@ impl EntryKind {
             Self::Grant => "grant",
             Self::GrantRevoked => "grant_revoked",
             Self::GrantInvalid => "grant_invalid",
+            Self::SiteRefused => "site_refused",
         }
     }
 }
@@ -1116,6 +1150,7 @@ impl FromStr for EntryKind {
             "grant" => Self::Grant,
             "grant_revoked" => Self::GrantRevoked,
             "grant_invalid" => Self::GrantInvalid,
+            "site_refused" => Self::SiteRefused,
             other => return Err(format!("unknown entry kind `{other}`")),
         })
     }
@@ -1433,6 +1468,7 @@ enum Body {
     Grant(Box<GrantRecord>),
     GrantRevoked(GrantRevoked),
     GrantInvalid(GrantInvalid),
+    SiteRefused(Box<RefusedSite>),
 }
 
 /// Where the writer reports whether a decision was stored, or why not.
@@ -1670,6 +1706,14 @@ impl Journal {
     pub async fn read_output(&self, read: OutputRead) {
         let run_id = read.run_id.clone();
         self.enqueue(run_id, Body::ReadOutput(read)).await;
+    }
+
+    /// Records a call site that refused its script before it ran (#510).
+    /// Does not wait for the store; waits only while the queue is full.
+    pub async fn site_refused(&self, record: RefusedSite) {
+        let run_id = record.run_id.clone();
+        self.enqueue(run_id, Body::SiteRefused(Box::new(record)))
+            .await;
     }
 
     /// Records an approval request's outcome: decided or expired. Does not
@@ -2723,6 +2767,11 @@ impl Writer {
                 }
                 (EntryKind::ReadOutput, data, None)
             }
+            Body::SiteRefused(record) => (
+                EntryKind::SiteRefused,
+                self.refused_site_data(&record, at_ms),
+                None,
+            ),
             Body::Approval(record) => (
                 EntryKind::Approval,
                 self.approval_data(&record, at_ms),
@@ -2880,6 +2929,27 @@ impl Writer {
         redact_arguments(&self.config, arguments)
     }
 
+    /// A `site_refused` record's data: its arguments and its place as a plan
+    /// item's of an `approval` record.
+    fn refused_site_data(&self, record: &RefusedSite, at_ms: u64) -> Value {
+        let (arguments, redacted) = self.redact_arguments(&record.arguments);
+        let mut data = json!({
+            "tool": record.tool,
+            "arguments": arguments,
+            "verdict": "deny",
+            "code": record.code,
+            "rules": record.rules,
+            "rule": record.rule,
+            "at_ms": at_ms,
+        });
+        bound_data(&mut data, record.args, redacted);
+        site_data(&mut data, &record.site);
+        if let Some(more) = record.more {
+            data["more"] = json!(more);
+        }
+        data
+    }
+
     /// An `approval` record's data: its text and each item's arguments
     /// redacted, and an item's arguments hash a MAC when anything in them
     /// was, as a call record's.
@@ -2908,31 +2978,12 @@ impl Writer {
                         why
                     }).collect::<Vec<_>>(),
                 });
-                // The bound value the request showed, never one computed
-                // from the shown arguments (finding 5 on #241). Arguments
-                // bound by hash that still hold a value to redact here are
-                // stored with no hash at all, so none of a secret is kept.
-                match item.args {
-                    Some(BoundArgs::Mac(args_mac)) => {
-                        data["redacted"] = json!(true);
-                        data["args_mac"] = json!(args_mac.to_string());
-                    }
-                    Some(BoundArgs::Hash(_)) if redacted => data["redacted"] = json!(true),
-                    Some(BoundArgs::Hash(hash)) => data["args_hash"] = json!(hash.to_string()),
-                    // A plan's site with a dynamic argument binds nothing.
-                    None if redacted => data["redacted"] = json!(true),
-                    None => {}
-                }
+                bound_data(&mut data, item.args, redacted);
                 if let Some(sequence) = item.sequence {
                     data["sequence"] = json!(sequence);
                 }
                 if let Some(site) = &item.site {
-                    data["site"] = json!({"line": site.line, "column": site.column});
-                    data["context"] = json!(site.context);
-                    data["depends"] = json!(site.depends);
-                    data["bound"] = json!(site.bound);
-                    data["dynamic"] = json!(site.dynamic);
-                    data["literal"] = json!(site.literal);
+                    site_data(&mut data, site);
                 }
                 data
             })
@@ -3335,6 +3386,35 @@ fn shown_cut(config: &JournalConfig, text: &str, max: usize, cut: bool) -> Strin
     }
     kept.push('…');
     kept
+}
+
+/// Adds to record `data` what its arguments are bound by, the value the
+/// request or the preview showed, never one computed from the shown
+/// arguments (finding 5 on #241). Arguments bound by hash that still hold a
+/// value to redact here (`redacted`) are stored with no hash at all, so none
+/// of a secret is kept.
+fn bound_data(data: &mut Value, args: Option<BoundArgs>, redacted: bool) {
+    match args {
+        Some(BoundArgs::Mac(args_mac)) => {
+            data["redacted"] = json!(true);
+            data["args_mac"] = json!(args_mac.to_string());
+        }
+        Some(BoundArgs::Hash(_)) if redacted => data["redacted"] = json!(true),
+        Some(BoundArgs::Hash(hash)) => data["args_hash"] = json!(hash.to_string()),
+        // A plan's site with a dynamic argument binds nothing.
+        None if redacted => data["redacted"] = json!(true),
+        None => {}
+    }
+}
+
+/// Adds a call site's place, and what the preview made of it, to `data`.
+fn site_data(data: &mut Value, site: &SiteRecord) {
+    data["site"] = json!({"line": site.line, "column": site.column});
+    data["context"] = json!(site.context);
+    data["depends"] = json!(site.depends);
+    data["bound"] = json!(site.bound);
+    data["dynamic"] = json!(site.dynamic);
+    data["literal"] = json!(site.literal);
 }
 
 /// `arguments` shown as `shown`, bound by their hash when nothing in them

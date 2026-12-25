@@ -1094,7 +1094,12 @@ impl Scripts {
             }
             // A certain deny counts once in the run's conversation, before
             // the run ends (APP-008; ruling 2 on the merge of #288).
-            Ok(Decided::Rejected(error)) => {
+            Ok(Decided::Rejected { error, sites }) => {
+                // What refused it, before its end (#510): no `decision`
+                // record names it, since none of its calls was made.
+                for site in crate::approvals::refused_sites(journal, run_id, sites) {
+                    journal.site_refused(site).await;
+                }
                 calls.count_rejected_script(run_id, &error).await;
                 return refuse(error, RunEnd::Denied).await;
             }

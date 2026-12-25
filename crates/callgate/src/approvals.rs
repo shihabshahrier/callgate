@@ -65,7 +65,8 @@ use callgate_gate::approvals::{
 };
 use callgate_journal::{
     ApprovalInvalid, ApprovalItem, ApprovalRecord, ApprovalRecordItem, ApprovalRow, ApprovalState,
-    ApprovalStore, DeliveryFailed, Journal, NoMacKey, PlanCounts, SiteRecord, StoreError,
+    ApprovalStore, DeliveryFailed, Journal, NoMacKey, PlanCounts, RefusedSite, SiteRecord,
+    StoreError,
 };
 use serde_json::{Value, json};
 
@@ -193,6 +194,80 @@ fn shown_plan_arguments(
         }
     }
     Ok(bound)
+}
+
+/// The `site_refused` records of run `run_id`'s script, which each of
+/// `sites`, by line, refused at its preview (#510): its arguments shown and
+/// bound as a plan's request shows and binds them. At most
+/// [`MAX_LISTED_SITES`], as a request lists; the last says how many more
+/// there were.
+pub(crate) fn refused_sites(
+    journal: &Journal,
+    run_id: &str,
+    sites: Vec<crate::plan::RefusingSite>,
+) -> Vec<RefusedSite> {
+    let left_out = sites.len().saturating_sub(MAX_LISTED_SITES);
+    let mut records: Vec<RefusedSite> = sites
+        .into_iter()
+        .take(MAX_LISTED_SITES)
+        .map(|refusing| {
+            let PlanItem {
+                asked,
+                site,
+                literal,
+                dynamic,
+            } = refusing.item;
+            let mut parts = [PlanItemSite {
+                site,
+                literal,
+                dynamic,
+            }];
+            let items = [asked];
+            // Arguments with anything to redact and no MAC key to bind them
+            // by, which `serve` does not start with: none is recorded.
+            let (arguments, args) = match shown_plan_arguments(journal, &items, &mut parts) {
+                Ok(shown) => shown
+                    .into_iter()
+                    .next()
+                    .map_or((json!({}), None), |(shown, args, _)| (shown, Some(args))),
+                Err(error) => {
+                    tracing::warn!(run_id, error = %error, "a refused call site is recorded with no arguments");
+                    (json!({}), None)
+                }
+            };
+            let ([asked], [part]) = (items, parts);
+            RefusedSite {
+                run_id: run_id.to_owned(),
+                tool: asked.tool,
+                arguments,
+                args: args.filter(|_| literal),
+                code: if refusing.protected {
+                    "protected_path"
+                } else {
+                    "denied"
+                }
+                .to_owned(),
+                rules: asked.rules,
+                rule: asked.rule,
+                site: SiteRecord {
+                    line: part.site.line as u64,
+                    column: part.site.column as u64,
+                    context: part.site.context,
+                    depends: part.site.depends,
+                    bound: part.site.bound,
+                    dynamic: part.dynamic,
+                    literal,
+                },
+                more: None,
+            }
+        })
+        .collect();
+    if left_out > 0
+        && let Some(last) = records.last_mut()
+    {
+        last.more = Some(left_out as u64);
+    }
+    records
 }
 
 /// What a plan's bounds keep of its sites, in order (ruling 9 of the review

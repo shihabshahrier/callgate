@@ -23,7 +23,10 @@
 //!    at most 64 bind, and the others are listed on one line each, or
 //!    counted. Otherwise the script runs with no request.
 //!
-//! Nothing here runs the script, records a decision or allows a call.
+//! Nothing here runs the script, records a decision or allows a call. The
+//! sites that reject a script are journaled by the run's caller, one
+//! `site_refused` record each (#510;
+//! [`refused_sites`](crate::approvals::refused_sites)).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -44,13 +47,25 @@ use crate::listing::Lookup;
 pub(crate) enum Decided {
     /// No `ask` and no certain deny: it runs, with no request.
     Run,
-    /// A certain deny at a site: it is rejected before it runs.
-    Rejected(ModelError),
+    /// It is rejected before it runs: for each certain deny in `sites`,
+    /// by line, or, with none, for a reason of callgate's own.
+    Rejected {
+        error: ModelError,
+        sites: Vec<RefusingSite>,
+    },
     /// One request for its plan.
     Ask {
         items: Vec<PlanItem>,
         summary: PlanSummary,
     },
+}
+
+/// A site whose certain deny rejects its script (#510).
+#[derive(Debug)]
+pub(crate) struct RefusingSite {
+    pub(crate) item: PlanItem,
+    /// Its known arguments name a protected path: no rule was asked.
+    pub(crate) protected: bool,
 }
 
 /// One site, as the preview decided it.
@@ -102,7 +117,10 @@ pub(crate) async fn analyze(calls: &Calls, run_id: &str, code: &str) -> Result<D
             // A panic in the extractor is a bug; the script does not run
             // without its plan.
             tracing::error!(run_id, error = %error, "a script's plan could not be extracted");
-            return Ok(Decided::Rejected(unextracted(run_id)));
+            return Ok(Decided::Rejected {
+                error: unextracted(run_id),
+                sites: Vec::new(),
+            });
         }
     };
     let unresolved = plan.unresolved;
@@ -189,7 +207,10 @@ pub(crate) async fn analyze(calls: &Calls, run_id: &str, code: &str) -> Result<D
     // the run before it runs, as it would refuse each call
     // (`taint_unavailable`, failing closed).
     let Ok(conversation) = calls.analysis_taint(run_id).await else {
-        return Ok(Decided::Rejected(taint_unreadable(run_id)));
+        return Ok(Decided::Rejected {
+            error: taint_unreadable(run_id),
+            sites: Vec::new(),
+        });
     };
     // Pass 2: each site, decided with that taint.
     let mut decided = Vec::with_capacity(labelled.len());
@@ -211,11 +232,20 @@ pub(crate) async fn analyze(calls: &Calls, run_id: &str, code: &str) -> Result<D
         );
     }
     decided.sort_by_key(|d| (d.site.line, d.site.column));
-    if let Some(denied) = decided
-        .iter()
-        .find(|d| d.verdict == Verdict::Deny && !d.depends)
-    {
-        return Ok(Decided::Rejected(rejected(run_id, denied)));
+    let policy_hash = calls.policy_hash();
+    let certain = |d: &Decision| d.verdict == Verdict::Deny && !d.depends;
+    if let Some(denied) = decided.iter().find(|d| certain(d)) {
+        // The answer names the first; the journal, each of them (#510).
+        let error = rejected(run_id, denied);
+        let sites = decided
+            .into_iter()
+            .filter(certain)
+            .map(|d| RefusingSite {
+                protected: d.protected,
+                item: item(d, &why, &policy_hash, &[]),
+            })
+            .collect();
+        return Ok(Decided::Rejected { error, sites });
     }
     if !decided.iter().any(|d| d.verdict == Verdict::Ask) {
         return Ok(Decided::Run);
@@ -228,7 +258,6 @@ pub(crate) async fn analyze(calls: &Calls, run_id: &str, code: &str) -> Result<D
         sites_shown: decided.len(),
         unresolved,
     };
-    let policy_hash = calls.policy_hash();
     let scopes = calls.grant_scopes(run_id);
     let items = decided
         .into_iter()
