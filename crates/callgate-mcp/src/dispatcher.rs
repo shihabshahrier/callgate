@@ -54,6 +54,8 @@ pub struct Answer {
     pub round_trip: Duration,
     /// The tools, as listed (for `callgate doctor`'s pin check, CON-004).
     pub listed: Vec<rmcp::model::Tool>,
+    /// How long the server says the listing may be kept (CON-005).
+    pub ttl: TtlHint,
 }
 
 /// Sends permitted tool calls to downstream servers, and lists their tools.
@@ -533,12 +535,13 @@ impl Dispatcher {
                 .and_then(|info| Revision::of(&info.protocol_version))
         };
         let began = std::time::Instant::now();
-        let listed = self.list_tools(name).await?;
+        let Listed { tools, ttl, .. } = self.listing(name).await?;
         Ok(Answer {
             revision,
-            tools: listed.len(),
+            tools: tools.len(),
             round_trip: began.elapsed(),
-            listed,
+            listed: tools,
+            ttl,
         })
     }
 

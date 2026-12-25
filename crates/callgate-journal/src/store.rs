@@ -835,9 +835,10 @@ impl SqliteStore {
 /// its own commit, and the first commit after a restart cuts `-wal` back to
 /// [`WAL_FILE_LIMIT`](crate::WAL_FILE_LIMIT).
 pub(crate) fn serving_options(options: SqliteConnectOptions) -> SqliteConnectOptions {
-    options
-        .pragma("wal_autocheckpoint", "0")
-        .pragma("journal_size_limit", crate::WAL_FILE_LIMIT.to_string())
+    options.pragma("wal_autocheckpoint", "0").pragma(
+        "journal_size_limit",
+        crate::checkpoint::wal_bounds().file_limit.to_string(),
+    )
 }
 
 /// `<path>-wal`, where SQLite keeps the WAL of the database at `path`:
@@ -949,7 +950,13 @@ macro_rules! suspended_count {
                                           WHERE run_id = s.run_id) AS r
                  LEFT JOIN approvals AS a ON a.approval_id = r.approval_id
                  WHERE a.approval_id IS NULL
-                    OR (a.state IN ('pending', 'approved') AND a.expires_at_ms > ?1))",
+                    OR (a.state IN ('pending', 'approved') AND a.expires_at_ms > ?1))
+               AND NOT EXISTS (
+                 SELECT 1 FROM (SELECT approval_id FROM suspended WHERE run_id = s.run_id
+                                UNION ALL SELECT approval_id FROM suspended_requests
+                                          WHERE run_id = s.run_id) AS r
+                 JOIN approvals AS a ON a.approval_id = r.approval_id
+                 WHERE a.state = 'closed')",
             run_not_ended!()
             $(, $and)?
         )
@@ -1131,6 +1138,7 @@ macro_rules! runs_query {
         -- last claimer journaled, and reads as its requests stand.
         WHEN row_open AND row_claimed AND row_lease <= ?1 THEN 'interrupted'
         WHEN row_open AND row_claimed THEN 'running'
+        WHEN row_open AND request_state = 'closed' THEN 'closed'
         WHEN row_open AND request_state = 'denied' THEN 'denied'
         WHEN row_open
             AND (request_state = 'expired'
@@ -1140,6 +1148,9 @@ macro_rules! runs_query {
         -- sees it; until then it is shown as it will end, derived from the
         -- request in the same file (Q6 on #280). A run stored while it
         -- waits for its plan is one (#397): it has a stored row.
+        WHEN (run_state IN ('awaiting_call_approval', 'suspended')
+              OR (run_state = 'awaiting_plan_approval' AND request_state IS NOT NULL))
+            AND request_state = 'closed' THEN 'closed'
         WHEN (run_state IN ('awaiting_call_approval', 'suspended')
               OR (run_state = 'awaiting_plan_approval' AND request_state IS NOT NULL))
             AND request_state = 'denied' THEN 'denied'
@@ -1204,7 +1215,8 @@ async fn pause_between_reads() {
 
 /// Each stored run's requests, from the `suspended`, `suspended_requests`
 /// and `approvals` tables, as one state (Q6 on #280; K4 of the review of
-/// #285): `pending` while any is open at `?1`; else `approved` when any
+/// #285): `closed` when any is, since the run then ends whatever the others
+/// say (#462); else `pending` while any is open at `?1`; else `approved` when any
 /// approval can still be used at `?1`, since a resume replays the run; else
 /// `denied` when any was; else `expired`, an approval past its expiry
 /// included (F3 of the re-check of #285). A run with one request reads as
@@ -1215,6 +1227,7 @@ macro_rules! stored_requests {
     () => {
         "LEFT JOIN (SELECT r.run_id,
                 CASE
+                    WHEN SUM(a.state = 'closed') > 0 THEN 'closed'
                     WHEN SUM(a.approval_id IS NULL
                              OR (a.state = 'pending' AND a.expires_at_ms > ?1)) > 0 THEN 'pending'
                     WHEN SUM(a.state = 'approved' AND a.expires_at_ms > ?1) > 0 THEN 'approved'

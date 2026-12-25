@@ -113,6 +113,63 @@ pub const WAL_BOUND: u64 = 64 * 1024 * 1024;
 /// the file's size against B sound.
 pub const WAL_FILE_LIMIT: u64 = 2 * WAL_CLOSE_AT;
 
+/// B, R and the file limit as this process uses them: [`WAL_BOUND`],
+/// [`WAL_CLOSE_AT`] and [`WAL_FILE_LIMIT`]. A test-hooks build takes a
+/// smaller B from `CALLGATE_TEST_WAL_BOUND=<bytes>`, with R and the file
+/// limit in the same proportion to it, so a test takes the WAL past B in a
+/// few writes (#488). `doctor` shows the product's own bounds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WalBounds {
+    /// R ([`WAL_CLOSE_AT`]).
+    pub(crate) close_at: u64,
+    /// B ([`WAL_BOUND`]).
+    pub(crate) bound: u64,
+    /// `journal_size_limit` ([`WAL_FILE_LIMIT`]).
+    pub(crate) file_limit: u64,
+}
+
+impl WalBounds {
+    /// The product's bounds.
+    const PRODUCT: Self = Self {
+        close_at: WAL_CLOSE_AT,
+        bound: WAL_BOUND,
+        file_limit: WAL_FILE_LIMIT,
+    };
+
+    /// The bounds with B at `bound`, the others in the product's
+    /// proportion to it.
+    #[cfg(feature = "test-hooks")]
+    const fn scaled(bound: u64) -> Self {
+        Self {
+            close_at: bound / (WAL_BOUND / WAL_CLOSE_AT),
+            bound,
+            file_limit: bound / (WAL_BOUND / WAL_FILE_LIMIT),
+        }
+    }
+}
+
+/// The bounds in force in this process.
+#[cfg(not(feature = "test-hooks"))]
+pub(crate) const fn wal_bounds() -> WalBounds {
+    WalBounds::PRODUCT
+}
+
+/// The bounds in force in this process: `CALLGATE_TEST_WAL_BOUND`'s, read
+/// once, else the product's. A value that is no number of bytes is a
+/// mistake in the test, and panics.
+#[cfg(feature = "test-hooks")]
+pub(crate) fn wal_bounds() -> WalBounds {
+    static BOUNDS: OnceLock<WalBounds> = OnceLock::new();
+    *BOUNDS.get_or_init(|| match std::env::var("CALLGATE_TEST_WAL_BOUND") {
+        Ok(bytes) => WalBounds::scaled(
+            bytes
+                .parse()
+                .expect("CALLGATE_TEST_WAL_BOUND is a number of bytes"),
+        ),
+        Err(_) => WalBounds::PRODUCT,
+    })
+}
+
 /// How often a turn's end reads the size of `-wal` against [`WAL_BOUND`]:
 /// every this many turns, while `-wal` is at most [`WAL_FILE_LIMIT`].
 pub(crate) const BOUND_EVERY: u64 = 16;
@@ -784,7 +841,7 @@ impl Shared {
     /// checkpoints itself (Case 2) when the task is [`Late`], and wakes it
     /// for a trigger at once when it is not.
     fn bound_read(self: &Arc<Self>, bytes: u64, turn: &WriteTurn) {
-        if bytes <= WAL_BOUND {
+        if bytes <= wal_bounds().bound {
             self.past_b_since.store(0, Ordering::Release);
             return;
         }
@@ -833,7 +890,7 @@ impl Shared {
         let reader_event_age_ms = (reader != 0).then(|| now.saturating_sub(reader));
         tracing::warn!(
             wal_bytes = bytes,
-            bound = WAL_BOUND,
+            bound = wal_bounds().bound,
             past_b_ms = past_ms,
             reader_event_age_ms,
             last_elsewhere = self.last_elsewhere.load(Ordering::Acquire),
@@ -940,7 +997,7 @@ impl Shared {
             }
         };
         self.bound_every_turn
-            .store(bytes > WAL_FILE_LIMIT, Ordering::Relaxed);
+            .store(bytes > wal_bounds().file_limit, Ordering::Relaxed);
         Some(bytes)
     }
 
@@ -970,7 +1027,7 @@ impl Shared {
         }
         self.reader_present.store(true, Ordering::Release);
         self.reader_event.store(now, Ordering::Release);
-        if wal_bytes <= WAL_BOUND {
+        if wal_bytes <= wal_bounds().bound {
             return false;
         }
         let first = match self.reader_past_b_since.compare_exchange(
@@ -988,7 +1045,7 @@ impl Shared {
             tracing::warn!(
                 wal_bytes,
                 held_by = "reader",
-                bound = WAL_BOUND,
+                bound = wal_bounds().bound,
                 held_ms,
                 "the journal's WAL is past its bound and readers kept two checkpoints, held_ms \
                  apart, from copying it: it cannot be copied into journal.db or restarted \
@@ -1003,7 +1060,7 @@ impl Shared {
     /// time starts again, and under B, Case 1 may warn again.
     fn restarted(&self, wal_bytes: u64) {
         self.past_b_since.store(0, Ordering::Release);
-        if wal_bytes <= WAL_BOUND {
+        if wal_bytes <= wal_bounds().bound {
             self.reader_warning_armed.store(true, Ordering::Release);
         }
     }
@@ -1104,7 +1161,7 @@ impl Shared {
         began: Instant,
     ) -> Result<(), StoreError> {
         let before = wal_checkpoint(conn, NOOP).await?;
-        if in_use(before.log, self.page) <= WAL_BOUND {
+        if in_use(before.log, self.page) <= wal_bounds().bound {
             // The task, or another process, brought it back meanwhile.
             return Ok(());
         }
@@ -1124,7 +1181,7 @@ impl Shared {
                     tracing::warn!(
                         wal_bytes,
                         held_by = "checkpoint",
-                        bound = WAL_BOUND,
+                        bound = wal_bounds().bound,
                         not_shown,
                         "the journal's WAL is past its bound and another process's checkpoint \
                          of the store is running: it cannot be restarted until that checkpoint \
@@ -1135,7 +1192,7 @@ impl Shared {
                     tracing::warn!(
                         wal_bytes,
                         held_by = "checkpoint",
-                        bound = WAL_BOUND,
+                        bound = wal_bounds().bound,
                         not_shown,
                         "the journal's WAL is past its bound and a checkpoint of the store was \
                          running: it could not be restarted then; writes go on",
@@ -1182,7 +1239,7 @@ impl Shared {
                     held_by = "writers",
                     cause = late.cause(),
                     mode = mode(FULL),
-                    bound = WAL_BOUND,
+                    bound = wal_bounds().bound,
                     held_ms,
                     restarted,
                     not_shown,
@@ -1196,7 +1253,7 @@ impl Shared {
                     held_by = "writers",
                     cause = late.cause(),
                     mode = mode(FULL),
-                    bound = WAL_BOUND,
+                    bound = wal_bounds().bound,
                     held_ms,
                     restarted,
                     not_shown,
@@ -1689,7 +1746,7 @@ impl Task {
             wait_over(CheckpointStage::Quiet.name(), since)
                 .map_or_else(|| since.elapsed() < CHECKPOINT_QUIET, |over| !over)
         });
-        if seen > WAL_CLOSE_AT && !backing_off {
+        if seen > wal_bounds().close_at && !backing_off {
             let closed = self.close(seen, copy).await?;
             return Ok(Cycled {
                 left: closed.left,
@@ -1889,5 +1946,16 @@ mod tests {
         }
 
         STORE_HOOK.with(|hook| *hook.borrow_mut() = None);
+    }
+
+    /// #488: a test's smaller B keeps the product's proportions, so the
+    /// order the task relies on (R, then the file's limit, then B) holds.
+    #[test]
+    fn jrn_001_a_tests_smaller_bound_scales_the_others_with_it() {
+        assert_eq!(WalBounds::scaled(WAL_BOUND), WalBounds::PRODUCT);
+        let small = WalBounds::scaled(WAL_BOUND / 4);
+        assert_eq!(small.close_at, WAL_CLOSE_AT / 4);
+        assert_eq!(small.file_limit, WAL_FILE_LIMIT / 4);
+        assert!(small.close_at < small.file_limit && small.file_limit < small.bound);
     }
 }

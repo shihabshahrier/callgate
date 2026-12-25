@@ -37,6 +37,8 @@ use callgate_journal::{
 
 use crate::calls::ClaimToken;
 use crate::clock::Clock;
+use crate::given_once::Rebuilt;
+use crate::recorded::{EndRead, read_end};
 use callgate_proto::errors::{ErrorCode, ModelError};
 use callgate_proto::{Language, Limits};
 use rmcp::model::CallToolResult;
@@ -359,9 +361,50 @@ pub(crate) struct Kept {
     /// the first caller answered with it takes it, a resubmission of its
     /// script, a `resume_run`, a join or a `requestState` retry (point 3 of
     /// the re-check of #368; ruling 2 on #291's merge of #417), under the
-    /// seal. `None` for a run's own answer, which stays.
+    /// seal. `None` for a run's own answer, which stays. Set by
+    /// [`again`](Self::again) alone.
     #[serde(default)]
-    pub(crate) refused_until_ms: Option<u64>,
+    refused_until_ms: Option<u64>,
+}
+
+/// Whom an ended run's answer is kept for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum KeptFor {
+    /// A caller got it, and every later one gets it from the row.
+    Every,
+    /// A sweep, which answers nobody: the first asker takes it, until this
+    /// time.
+    TheFirst { until_ms: u64 },
+}
+
+impl Kept {
+    /// An answer every asker gets from the row, however late: any answer
+    /// the journal could not give again.
+    pub(crate) fn own(answer: CallToolResult, taint: Vec<String>) -> Self {
+        Self {
+            answer,
+            taint,
+            refused_until_ms: None,
+        }
+    }
+
+    /// An answer the journal can give again ([`Rebuilt`]), so it may be
+    /// given once.
+    pub(crate) fn again(answer: &Rebuilt, taint: Vec<String>, kept_for: KeptFor) -> Self {
+        Self {
+            answer: answer.answer(),
+            taint,
+            refused_until_ms: match kept_for {
+                KeptFor::Every => None,
+                KeptFor::TheFirst { until_ms } => Some(until_ms),
+            },
+        }
+    }
+
+    /// Until when the first asker takes it, for an answer given once.
+    pub(crate) fn given_once_until(&self) -> Option<u64> {
+        self.refused_until_ms
+    }
 }
 
 /// What a run stopped for a person finds of itself, a script's run or a
@@ -375,6 +418,14 @@ pub(crate) enum AtStop {
     Ended,
     /// It waits, stored; its `suspended` state is journaled.
     Waiting,
+    /// Its row is gone, and its journal cannot be read, so whether it ended
+    /// is not known (item 4 of the architect's read of #466 at
+    /// `1564b28a`). Nothing is journaled.
+    Unread,
+    /// Its row is gone, and its journal does not verify and shows no end
+    /// (the architect's answer on that item): there is no run to resume,
+    /// and nothing is journaled onto that chain.
+    Broken,
 }
 
 /// Where suspended runs are kept, and what seals them.
@@ -630,6 +681,15 @@ impl Suspensions {
         now_ms < row.live_until_ms || self.running().contains_key(&row.run_id)
     }
 
+    /// Whether this process runs run `run_id` now ([`running_here`]): for
+    /// a row that does not decode, whose `live_until_ms` the store compares
+    /// itself (item 6 of the review of #466).
+    ///
+    /// [`running_here`]: Self::running_here
+    pub(crate) fn runs_here(&self, run_id: &str) -> bool {
+        self.running().contains_key(run_id)
+    }
+
     /// Run `run_id` no longer runs: it suspended or ended, so it is
     /// released. A sweep on any process may end its row at once, and a
     /// resume anywhere may claim it (#383). A failure leaves the row to its
@@ -742,7 +802,9 @@ impl Suspensions {
         };
         for run_id in due {
             let sealed_end = match self.peek(&run_id).await {
-                Ok(Some(row)) => self.answer_of(&row).and_then(|kept| kept.refused_until_ms),
+                Ok(Some(row)) => self
+                    .answer_of(&row)
+                    .and_then(|kept| kept.given_once_until()),
                 Ok(None) => None,
                 // A row that does not decode shows no sealed refusal, so its
                 // end is dropped as for a run that keeps none: else rows
@@ -827,27 +889,31 @@ impl Suspensions {
     /// and its journal, and journals `suspended` when it waits (point 2 of
     /// the re-check of #368): claimed, when a resume took its row; ended,
     /// when its row is gone and its `run_finished` is journaled, so no state
-    /// follows its end; else waiting. A row or a journal that cannot be read
-    /// is taken as waiting, as before.
+    /// follows its end; else waiting. A row that cannot be read is taken as
+    /// waiting, as before; with the row gone, a journal that cannot be read
+    /// is [`AtStop::Unread`], and one that does not verify and shows no end
+    /// is [`AtStop::Broken`].
     pub(crate) async fn at_stop(&self, run_id: &str) -> AtStop {
         match self.peek(run_id).await {
             Ok(Some(row)) if row.taken => return AtStop::Claimed(Box::new(row)),
-            Ok(None) if self.finished(run_id).await => return AtStop::Ended,
-            _ => {}
+            Ok(None) => match read_end(&self.journal, run_id).await {
+                EndRead::Ended(_) | EndRead::Broken { ended: true } => return AtStop::Ended,
+                EndRead::Unread(error) => {
+                    tracing::warn!(run_id, error = %error, "a stopped run's journal cannot be read");
+                    return AtStop::Unread;
+                }
+                EndRead::Broken { ended: false } => {
+                    tracing::warn!(run_id, "a stopped run's journal does not verify");
+                    return AtStop::Broken;
+                }
+                EndRead::None => {}
+            },
+            Ok(Some(_)) | Err(_) => {}
         }
         self.journal
             .run_state(run_id, RunStateKind::Suspended)
             .await;
         AtStop::Waiting
-    }
-
-    /// Whether run `run_id`'s journal has its `run_finished`.
-    async fn finished(&self, run_id: &str) -> bool {
-        self.journal.entries(run_id).await.is_ok_and(|entries| {
-            entries
-                .iter()
-                .any(|entry| entry.kind == callgate_journal::EntryKind::RunFinished)
-        })
     }
 
     /// The rows no claim holds now whose run id sorts after `after`, at
@@ -929,12 +995,24 @@ impl Suspensions {
     /// the claim, for the one caller that did (M2 of the re-check of
     /// #368), which its end is kept under (B of the review of #396). Its
     /// lease is [`LEASE_GRACE_MS`] from now, as every store sets it.
-    pub(crate) async fn claim_to_end(&self, run_id: &str) -> Result<Option<Held>, StoreError> {
+    /// `unless_live`: not a row whose run may still run (its
+    /// `live_until_ms` is later), for a caller that is not the run (item 6
+    /// of the review of #466); the run's own end claims its row whatever
+    /// that says.
+    pub(crate) async fn claim_to_end(
+        &self,
+        run_id: &str,
+        unless_live: bool,
+    ) -> Result<Option<Held>, StoreError> {
         let claim = Claim {
             claimer: self.claimer.clone(),
             now_ms: self.now_ms(),
         };
-        let claimed = self.store.claim_to_end(run_id, &claim).await?;
+        let claimed = if unless_live {
+            self.store.claim_to_end_unless_live(run_id, &claim).await?
+        } else {
+            self.store.claim_to_end(run_id, &claim).await?
+        };
         Ok(claimed.then(|| Held {
             claimer: claim.claimer,
             lease_until_ms: claim.now_ms.saturating_add(LEASE_GRACE_MS),
@@ -1430,7 +1508,7 @@ impl RowHold {
         }
         let holds = match self.held() {
             Some(held) => suspensions.still_holds(run_id, &held).await,
-            None => match suspensions.claim_to_end(run_id).await {
+            None => match suspensions.claim_to_end(run_id, false).await {
                 Ok(Some(held)) => {
                     self.hold(held);
                     true
@@ -1470,7 +1548,7 @@ impl RowHold {
         }
         let held = match self.held() {
             Some(held) => held,
-            None => match suspensions.claim_to_end(run_id).await {
+            None => match suspensions.claim_to_end(run_id, false).await {
                 Ok(Some(held)) => held,
                 Ok(None) => return false,
                 Err(error) => {
@@ -1754,6 +1832,24 @@ pub(crate) fn state_unreadable(run_id: &str) -> ModelError {
         "Tell the user the stored state of this run cannot be read.",
     )
     .details(json!({"run_id": run_id}))
+}
+
+/// The cause a stored run whose request has no approval row ends with
+/// (#462), in its `run_finished` and in its answer's `details`.
+pub(crate) const REQUEST_MISSING: &str = "request_missing";
+
+/// `journal_error`, cause `request_missing`: a request the stored run
+/// waits on has no row in the approvals store (an outside edit, or a store
+/// partly restored), so the run is not resumed and nothing is sent (#462).
+pub(crate) fn request_missing(run_id: &str) -> ModelError {
+    ModelError::new(
+        ErrorCode::JournalError,
+        "callgate could not find an approval request of the stored run, so the run stopped.",
+        "A stored run whose approval request is not in the store is never resumed, and none \
+         of its remaining calls is sent.",
+        "Tell the user an approval request of this run is missing from the store.",
+    )
+    .details(json!({"run_id": run_id, "cause": REQUEST_MISSING}))
 }
 
 /// `unknown_run`: `resume_run` got an id that is no run of this caller that
@@ -2207,6 +2303,14 @@ impl SuspendedStore for FailingPut {
         self.0.claim_to_end(run_id, claim).await
     }
 
+    async fn claim_to_end_unless_live(
+        &self,
+        run_id: &str,
+        claim: &Claim,
+    ) -> Result<bool, StoreError> {
+        self.0.claim_to_end_unless_live(run_id, claim).await
+    }
+
     async fn give_back(&self, run_id: &str, held: &Held) -> Result<bool, StoreError> {
         self.0.give_back(run_id, held).await
     }
@@ -2306,6 +2410,20 @@ mod tests {
     use rmcp::model::ContentBlock;
 
     use super::*;
+
+    /// #462: a stored run whose request has no approval row ends with
+    /// errors.md's fourth `journal_error` example, to the byte, and its
+    /// cause in `details`.
+    #[test]
+    fn app_006_a_request_with_no_approval_row_is_errors_md_golden() {
+        let error = request_missing("run_01J9ZX4Q7R2M8N3P5T6V7W8X9Y");
+        eprintln!("GOLDEN journal_error (request missing)\n{}", error.text());
+        assert_eq!(error.text(), errors_md_example("journal_error", 4));
+        assert_eq!(
+            error.details_value().expect("details"),
+            &json!({"run_id": "run_01J9ZX4Q7R2M8N3P5T6V7W8X9Y", "cause": "request_missing"})
+        );
+    }
 
     /// F5 of the re-check of #285: a run waiting on several requests
     /// answers errors.md's second `approval_pending` example, to the byte.
@@ -3226,7 +3344,7 @@ mod tests {
     /// under (B of the architect's review of #396).
     async fn ended(suspensions: &Suspensions, run_id: &str) -> Held {
         suspensions
-            .claim_to_end(run_id)
+            .claim_to_end(run_id, false)
             .await
             .expect("claim to end")
             .unwrap_or_else(|| panic!("{run_id} is not claimed"))

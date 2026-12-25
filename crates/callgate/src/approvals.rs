@@ -45,7 +45,7 @@ pub use answer::{
 };
 
 pub(crate) use answer::NoRepeatedKey;
-pub(crate) use ask::{Approver, Ask, EachWaited, PauseClock, PlanAnswer, PlanAsk, Waited};
+pub(crate) use ask::{Approver, Ask, Before, EachWaited, PauseClock, PlanAnswer, PlanAsk, Waited};
 pub(crate) use callback::Callback;
 pub(crate) use channels::{CHANNELS, callback_url, listen_address};
 pub(crate) use mcp::{Joins, Replay, Resume};
@@ -711,15 +711,22 @@ impl Approvals {
     /// Journals the `approval` record of `row`, decided: the wait of the
     /// call that asked does, once, in its own process, whichever channel or
     /// process answered (finding 4 of the review of #273). A request whose
-    /// seals do not verify is journaled as `approval_invalid` instead.
+    /// seals do not verify is journaled as `approval_invalid` instead. A
+    /// [closed](ApprovalState::Closed) request is journaled by no path: no
+    /// decision was made on it (item 1 of the architect's delta read of
+    /// #466 at `b757a8dd`).
     /// Whether the `approval` record was written: not for a broken seal,
-    /// which is no person's answer, nor without a journal. (A plan's answer
-    /// counts by its request's `counted` mark once the record is in the
-    /// run's chain, whoever wrote it: APP-008, the delta read of #444.)
+    /// which is no person's answer, nor for a closed request, nor without a
+    /// journal. (A plan's answer counts by its request's `counted` mark once
+    /// the record is in the run's chain, whoever wrote it: APP-008, the
+    /// delta read of #444.)
     pub(crate) async fn journal_decided(&self, row: &ApprovalRow, now_ms: u64) -> bool {
         let Some(journal) = &self.journal else {
             return false;
         };
+        if row.state == ApprovalState::Closed {
+            return false;
+        }
         let Ok(bindings) = self.sealed(row, now_ms).await else {
             return false;
         };
@@ -1815,6 +1822,21 @@ impl Approvals {
         Ok(true)
     }
 
+    /// Request `approval_id`, if it is still pending, closed: stored
+    /// [`Closed`](ApprovalState::Closed) at `now_ms`, whatever its expiry,
+    /// with no `approval` record (item 5 of the review of #466; item 1 of the delta read at
+    /// `b757a8dd`). Only for a request of a run that
+    /// ended under its claimer's claim with no decision on this request,
+    /// such as a run whose other request has no approval row: nobody is
+    /// shown a request that can do nothing. `true` when it was closed.
+    pub(crate) async fn close(&self, approval_id: &str, now_ms: u64) -> Result<bool, StoreError> {
+        Ok(self
+            .store
+            .close_approval(approval_id, now_ms)
+            .await?
+            .is_some())
+    }
+
     /// Whether every item of `row` is sealed as callgate made it, checked
     /// and nothing written: for a listing, which reads only (N3 of the
     /// re-check of #368). The record of a row that fails is written by
@@ -1905,6 +1927,7 @@ pub(crate) fn why_of(detail: &Value) -> Vec<Taint> {
 pub(crate) fn decided_how(row: &ApprovalRow, now_ms: u64) -> String {
     match (row.state, row.channel.as_deref()) {
         (ApprovalState::Expired, _) => "it expired".to_owned(),
+        (ApprovalState::Closed, _) => "it was closed, as its run ended".to_owned(),
         (ApprovalState::Pending, _) if row.expires_at_ms <= now_ms => "it expired".to_owned(),
         (ApprovalState::Pending, _) => "it is still pending".to_owned(),
         (state, Some(channel)) => {
@@ -2231,6 +2254,17 @@ mod tests {
             now: u64,
         ) -> Result<Option<ApprovalRow>, StoreError> {
             let mut row = self.inner.expire_approval(id, now).await?;
+            if let Some(row) = &mut row {
+                self.show_harmless(row);
+            }
+            Ok(row)
+        }
+        async fn close_approval(
+            &self,
+            id: &str,
+            now: u64,
+        ) -> Result<Option<ApprovalRow>, StoreError> {
+            let mut row = self.inner.close_approval(id, now).await?;
             if let Some(row) = &mut row {
                 self.show_harmless(row);
             }
