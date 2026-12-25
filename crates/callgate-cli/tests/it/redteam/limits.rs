@@ -805,6 +805,29 @@ fn peak_resident_bytes(pid: u32) -> u64 {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exe_003_a_worker_that_dies_on_a_script_gives_one_answer_and_the_pool_a_new_worker() {
+    // Step 3 of #495: a worker that dies by a signal on a script, as a deep
+    // syntax tree's stack overflow killed one (SIGSEGV) before #495. The
+    // caller gets one answer, `internal_error`, which says the worker was
+    // replaced; the dead worker is reaped, the pool is back to its size
+    // within 1 s, and the next script runs on a new worker. The testkit's
+    // fake worker aborts (SIGABRT) on a script that says `ABORT`, and
+    // answers any other with its own code.
+    let setup = Setup::new("wall_ms = 60000", 100);
+    let worker = callgate_testkit::fake_worker::install("abort", setup.dir.path());
+    let session = setup.serve_with_worker(Some(&worker)).await;
+    session.good("print('before')", "print('before')").await;
+    let ran = session.ends("ABORT", "internal_error").await;
+    assert!(
+        ran.answer.text().contains("it has been replaced"),
+        "{}",
+        ran.answer.text()
+    );
+    session.good("print('next')", "print('next')").await;
+    session.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn exe_003_output_log_messages_from_a_worker_are_capped() {
     // A compromised worker (the testkit's fake worker) sends 64 `log`
     // messages of 8 MiB, 512 MiB in all, for one run. The host counts the

@@ -27,6 +27,10 @@
 //!   on; after a `calls` batch (EXE-006) it waits for one `result` per call
 //!   in it. Last comes `done`, whose output is the results it received, one
 //!   JSON line each, in the order they came.
+//! - `abort`: a script whose code contains `ABORT` ends the worker by
+//!   `std::process::abort` (SIGABRT): a worker that dies by a signal, as a
+//!   stack overflow kills one (#495). Any other script gets `done` with its
+//!   own code as the output.
 //! - `allowed-probes`: a worker whose sandbox lets everything through. Run
 //!   as `callgate-worker probe <name> [port]`, it reports
 //!   `{"probe": <name>, "result": "allowed", "errno": null}` for every probe
@@ -71,7 +75,7 @@ fn main() -> ExitCode {
 }
 
 /// The modes, as directory names.
-const MODES: [&str; 7] = [
+const MODES: [&str; 8] = [
     "log-flood",
     "unknown-name",
     "bad-seq",
@@ -79,6 +83,7 @@ const MODES: [&str; 7] = [
     "malformed",
     "scripted",
     "allowed-probes",
+    "abort",
 ];
 
 fn serve(mode: &str) -> io::Result<()> {
@@ -103,7 +108,11 @@ fn serve(mode: &str) -> io::Result<()> {
             play(&script()?.messages, &mut stdin, &mut stdout)?;
             continue;
         }
-        if mode != "log-flood" && mode != "allowed-probes" {
+        if mode == "abort" && code.contains("ABORT") {
+            stdout.flush()?;
+            std::process::abort();
+        }
+        if mode != "log-flood" && mode != "allowed-probes" && mode != "abort" {
             violate(&mut stdout, mode)?;
             // The host ends the run; wait until it closes the pipe.
             while receive(&mut stdin)?.is_some() {}
