@@ -162,6 +162,8 @@ def test_ben_003_each_suite_has_a_journal_the_real_binary_wrote(suite: str, case
         _, document = _denied_plan(recorded)
         assert document["calls"] == [] and document["run"]["state"] == "denied", document
     else:
-        denied = [c for d in documents for c in d["calls"] if c["status"] == "denied"]
-        assert denied and all(call["code"] for call in denied), documents
+        (document,) = documents
+        (call,) = document["calls"]
+        assert document["run"]["state"] == "denied", document["run"]
+        assert call["decision"]["verdict"] == "deny" and call["result"] is None, call
     assert (recorded / "version.json").is_file()

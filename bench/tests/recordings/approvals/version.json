@@ -1,6 +1,6 @@
 {
- "binary_sha256": "909d01f0454cc7218467ba09dab95682cd9dc3056db65d50ffe971e5b54fbc12",
- "commit": "370473bcdef19d225e4d6d75660933e2ece5e754",
+ "binary_sha256": "9eb03cc0b2db6b1c0a6d37254076b741b2c2aae4da6af9c5a69d860c2d09167c",
+ "commit": "edf1929a75b7e010224bdf78a1a07a6c2210ad08",
  "tree_clean": true,
  "version": "callgate 0.0.1"
 }

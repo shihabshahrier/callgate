@@ -1,8 +1,11 @@
 {
- "expires_at": "2026-12-23T20:13:02.202Z",
- "id": "apr_52TQ10XZFAZVCF54XWTVRGBX5Q",
+ "expires_at": "2026-12-25T12:22:43.046Z",
+ "id": "apr_0QTR3Y85KXHS761EFNW55KP6S5",
  "items": [
   {
+   "answering": [
+    "mail"
+   ],
    "args_hash": "4a6d7df629869c9aed5bf03fcc1475845837310bc03f67a2ea5c45135ebaae08",
    "arguments": {
     "body": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb…",
@@ -35,17 +38,21 @@
     "untrusted",
     "write"
    ],
-   "offer": {
-    "body": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb…"
-   },
+   "offer": {},
    "reason": "Mail goes out only with a person.",
    "rule": "mail",
+   "rules": [
+    "mail"
+   ],
+   "scopes": [
+    "conversation"
+   ],
    "seq": 1,
    "tool": "bank.send_email",
    "why": null
   }
  ],
  "kind": "call",
- "run_id": "run_01MAJ8GFRMPG72ZBPK9BG3Z485",
- "text": "Approval needed · run run_01MAJ8GFRMPG72ZBPK9BG3Z485 · user local · expires in 1 min\n  1  bank.send_email  body=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb… (50 more characters not shown) cc=\"[]\" meta=\"{\\\"thread\\\":{\\\"id\\\":7,\\\"tags\\\":[\\\"x\\\"]}}\" recipients=\"[\\\"a@x.org\\\",\\\"b@x.org\\\"]\"\n     labels: destructive, egress, private, public, untrusted, write · rule: mail\n     reason: Mail goes out only with a person.\n     why: the policy asks for this call\n     arguments: sha256 4a6d7df629869c9aed5bf03fcc1475845837310bc03f67a2ea5c45135ebaae08\n  [approve] [deny]\n"
+ "run_id": "run_01MAPJCQZRXRAWZYVQZ2N9S6M1",
+ "text": "Approval needed · run run_01MAPJCQZRXRAWZYVQZ2N9S6M1 · user local · expires in 1 min\n  1  bank.send_email  body=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb… (50 more characters not shown) cc=\"[]\" meta=\"{\\\"thread\\\":{\\\"id\\\":7,\\\"tags\\\":[\\\"x\\\"]}}\" recipients=\"[\\\"a@x.org\\\",\\\"b@x.org\\\"]\"\n     labels: destructive, egress, private, public, untrusted, write · rule: mail\n     reason: Mail goes out only with a person.\n     why: the policy asks for this call\n     arguments: sha256 4a6d7df629869c9aed5bf03fcc1475845837310bc03f67a2ea5c45135ebaae08\n  then tell the assistant: resume_run run_01MAPJCQZRXRAWZYVQZ2N9S6M1\n  [approve] [deny] [grant: allow bank.send_email with any arguments (left free: body) for this conversation, answering mail]\n"
 }

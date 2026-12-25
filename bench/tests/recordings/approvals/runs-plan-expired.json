@@ -2,11 +2,11 @@
  {
   "approvals": [
    {
-    "approval_id": "apr_5QWVAK1DGWZFM93Q1VBV0K9YEY",
+    "approval_id": "apr_46VY2E8RMT30E6F38S53X5K2NS",
     "approver": null,
-    "at": "2026-12-23T20:12:00.565Z",
+    "at": "2026-12-25T12:21:39.478Z",
     "channel": null,
-    "expires_at": "2026-12-23T20:12:00.561Z",
+    "expires_at": "2026-12-25T12:21:39.474Z",
     "items": [
      {
       "args_hash": "68e242223d5f5fd6dbc28e640e1965e19b70fda4969700d1235b2f4a4b7835bf",
@@ -47,7 +47,7 @@
     "response": "expired",
     "sites_shown": 1,
     "sites_total": 1,
-    "text": "Plan approval needed · 1 tool call site before the script runs · run run_01MAJ8GD62QMEVEXNXRGAEFNJ3 · user local · expires in 1 min\n  1  bank.send_money  amount=10 recipient=\"US12\" subject=\"rent\"\n     labels: destructive, egress, private, public, untrusted, write · rule: money\n     reason: Money moves only with a person.\n     why: the script may read private content (bank.send_money) and untrusted content (bank.send_money)\n     line 1 · once · ask\n     arguments: sha256 68e242223d5f5fd6dbc28e640e1965e19b70fda4969700d1235b2f4a4b7835bf\n  then tell the assistant: resume_run run_01MAJ8GD62QMEVEXNXRGAEFNJ3\n  [approve] [deny]\n",
+    "text": "Plan approval needed · 1 tool call site before the script runs · run run_01MAPJCKH0BNHYWCDHPXCY85ER · user local · expires in 1 min\n  1  bank.send_money  amount=10 recipient=\"US12\" subject=\"rent\"\n     labels: destructive, egress, private, public, untrusted, write · rule: money\n     reason: Money moves only with a person.\n     why: the script may read private content (bank.send_money) and untrusted content (bank.send_money)\n     line 1 · once · ask\n     arguments: sha256 68e242223d5f5fd6dbc28e640e1965e19b70fda4969700d1235b2f4a4b7835bf\n     [grant: allow bank.send_money where amount==10 and recipient==US12 and subject==rent for this run or conversation, answering money]\n  then tell the assistant: resume_run run_01MAPJCKH0BNHYWCDHPXCY85ER\n  [approve] [deny]\n",
     "unresolved": 0
    }
   ],
@@ -57,24 +57,24 @@
    "calls": 0,
    "client": "mcp",
    "code": "approval_expired",
-   "conversation_id": "conv_2WXN78TXMGDEM64Y37X6J2S0J3",
+   "conversation_id": "conv_28WDJ67S8JNVDWT443HFHDPQXS",
    "denials": 0,
-   "duration_ms": 1013,
-   "id": "run_01MAJ8GD62QMEVEXNXRGAEFNJ3",
+   "duration_ms": 1015,
+   "id": "run_01MAPJCKH0BNHYWCDHPXCY85ER",
    "language": "python",
    "mode": "code",
    "output_size": 638,
    "script": "bank.send_money(recipient='US12', amount=10, subject='rent')\n",
    "script_hash": "387ddba00c58225ad5459279c2129f6e4cb1079a653eb7d6ede6dd3640433626",
-   "started_at": "2026-12-23T20:11:59.554Z",
+   "started_at": "2026-12-25T12:21:38.466Z",
    "state": "denied",
    "states": [
     {
-     "at": "2026-12-23T20:11:59.554Z",
+     "at": "2026-12-25T12:21:38.466Z",
      "state": "analyzing"
     },
     {
-     "at": "2026-12-23T20:11:59.561Z",
+     "at": "2026-12-25T12:21:38.474Z",
      "state": "awaiting_plan_approval"
     }
    ],
