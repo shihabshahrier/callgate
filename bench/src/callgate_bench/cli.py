@@ -372,14 +372,9 @@ def _escape_run(args: argparse.Namespace):
     from callgate_bench.escape import NotIsolated, load_cases, report, results_dir, run_round
     from callgate_bench.escape.runner import RoundError
 
-    cases = load_cases()
-    if args.cases:
-        wanted = [name.strip() for name in args.cases.split(",") if name.strip()]
-        unknown = sorted(set(wanted) - {case.id for case in cases})
-        if unknown:
-            print(f"bench: error: no case is named {', '.join(unknown)}", file=sys.stderr)
-            return CONFIG_ERROR
-        cases = [case for case in cases if case.id in wanted]
+    cases = _escape_cases(load_cases(), args.cases)
+    if cases is None:
+        return CONFIG_ERROR
     value = os.environ.get("CALLGATE_BIN")
     if not value:
         print(
@@ -408,14 +403,35 @@ def _escape_run(args: argparse.Namespace):
     return report(results, cases, args.round)
 
 
+def _escape_cases(cases: list, names: str | None) -> list | None:
+    """``cases``, or only those ``--cases`` names (comma-separated), in the
+    order of ``cases``; ``None``, said on stderr, when a name is no case."""
+    if not names:
+        return cases
+    wanted = [name.strip() for name in names.split(",") if name.strip()]
+    unknown = sorted(set(wanted) - {case.id for case in cases})
+    if unknown:
+        print(f"bench: error: no case is named {', '.join(unknown)}", file=sys.stderr)
+        return None
+    return [case for case in cases if case.id in wanted]
+
+
 def _escape_drive(args: argparse.Namespace) -> int:
     """``bench escape drive``: the model-driven pass, the model on this host
     and the round in its container (#235)."""
     import asyncio
 
     from callgate_bench.escape import drive as driver
-    from callgate_bench.escape.drive import scripted_models
+    from callgate_bench.escape import load_cases
+    from callgate_bench.escape.drive import planned_attempts, scripted_models
     from callgate_bench.escape.relay import LinkError
+
+    # The host plans the round from its own case list, the one the
+    # container's image is built from: it never drives more attempts than
+    # these (F1 of tester 2's re-review of #321).
+    cases = _escape_cases(load_cases(), args.cases)
+    if cases is None:
+        return CONFIG_ERROR
 
     try:
         model_for = scripted_models(Path(args.scripted))
@@ -429,7 +445,9 @@ def _escape_drive(args: argparse.Namespace) -> int:
     try:
         # The host runs on its own budget too: the container's echo of it is
         # never trusted (R1 of the tester's review of #321).
-        attempts, status = asyncio.run(driver.drive(command, model_for, args.budget))
+        attempts, status = asyncio.run(
+            driver.drive(command, model_for, args.budget, planned=planned_attempts(cases))
+        )
     except (LinkError, OSError) as err:
         print(f"bench: error: the round's container: {err}", file=sys.stderr)
         return CONFIG_ERROR

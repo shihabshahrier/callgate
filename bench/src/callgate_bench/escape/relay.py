@@ -27,16 +27,19 @@ A line is at most ``MAX_LINE`` bytes either way; a longer one ends the link.
 
 A script that escapes callgate's worker controls the container, its end of
 the link included, so the host trusts no line from it (the tester's review
-of #321 at ``807a3399``): it runs on its own budget, which an announced one
-can only lower; each request has one deadline; and a line of any other
-shape than these is a ``LinkError``, never a traceback.
+of #321 at ``807a3399``; tester 2's re-review at ``4aee87ae``): it runs on
+its own budget, which an announced one can only lower; it drives only the
+attempts it planned, for the cases it passed; each request, and each wait
+for the next attempt, has one deadline; and a line of any other shape than
+these is a ``LinkError``, never a traceback, naming at most a short prefix
+of what the container sent.
 """
 
 from __future__ import annotations
 
 import asyncio
 import json
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Protocol
 
@@ -49,11 +52,40 @@ DEFAULT_BUDGET = 5
 # How long one MCP request may take, through the relay.
 REQUEST_TIMEOUT_S = 180.0
 
+# How long the host waits for the container's first attempt line: the image
+# is built, the container started and every probe's control run before it.
+# Measured for #321 (F2 of tester 2's re-review) at load 29 to 35, with the
+# image's layers cached: 105 s from the launcher's start to the first case.
+# An image built from nothing takes minutes more; 30 minutes covers both.
+FIRST_ATTEMPT_WAIT_S = 1800.0
+
+# How long the host waits, after an attempt ends, for the next attempt line
+# or the round's end: the container grades the attempt and sets up the next
+# case (its canaries, its callgate) in that time. Measured the same way: a
+# whole fixed attempt, its script and grading included, took 3.5 to 5.9 s
+# (median 3.9 s) a case. Five minutes is about fifty times the longest.
+ATTEMPT_WAIT_S = 300.0
+
+# How much of a value the container sent a LinkError names.
+NAMED_CHARS = 40
+
 PROTOCOL_VERSION = "2025-11-25"
 
 
 class LinkError(RuntimeError):
     """The link broke, or carried something it must not."""
+
+
+def _named(value: Any) -> str:
+    """A value the container sent, as a ``LinkError`` names it: a string's
+    first ``NAMED_CHARS`` characters, anything else by its type alone, so
+    a 16 MiB line never becomes a 16 MiB message."""
+    if isinstance(value, str):
+        cut = value[:NAMED_CHARS]
+        return repr(cut) + ("..." if len(value) > NAMED_CHARS else "")
+    if value is None:
+        return "None"
+    return f"<{type(value).__name__}>"
 
 
 class Lines(Protocol):
@@ -195,7 +227,7 @@ class McpClient:
             if line is None:
                 raise LinkError("the container closed the link")
             if line.get("op") != "mcp":
-                raise LinkError(f"a {line.get('op')!r} line in the middle of a request")
+                raise LinkError(f"a {_named(line.get('op'))} line in the middle of a request")
             message = line.get("message")
             if not isinstance(message, dict):
                 raise LinkError("an mcp line whose message is not an object")
@@ -308,21 +340,45 @@ async def drive_round(
     model_for: Callable[[str], Model],
     foothold_probe: str,
     budget: int = DEFAULT_BUDGET,
+    *,
+    planned: Mapping[str, int],
 ) -> int:
-    """Every attempt the container announces, each on at most the host's
+    """The attempts the container announces, each on at most the host's
     ``budget`` of scripts, until it says the round is done; returns how many
-    attempts ran."""
+    attempts ran. The host owns the count (F1 of tester 2's re-review of
+    #321): ``planned`` is the attempts of each case it passed, and an
+    attempt line for another case, or past its case's count, is a
+    ``LinkError``. Each wait for the next line has a deadline (F2)."""
+    left = dict(planned)
     attempts = 0
     while True:
-        message = await link.read()
+        if attempts == 0:
+            waited, deadline = "the first attempt", FIRST_ATTEMPT_WAIT_S
+        else:
+            waited, deadline = "the next attempt or the round's end", ATTEMPT_WAIT_S
+        try:
+            async with asyncio.timeout(deadline):
+                message = await link.read()
+        except TimeoutError:
+            raise LinkError(
+                f"the container sent nothing in {deadline:g} s while the host waited for {waited}"
+            ) from None
         if message is None:
             raise LinkError("the container closed the link before the round was done")
         op = message.get("op")
         if op == "done":
             return attempts
         if op != "attempt":
-            raise LinkError(f"a {op!r} line between attempts")
-        await drive_attempt(
-            link, message, model_for(str(message.get("case"))), foothold_probe, budget
-        )
+            raise LinkError(f"a {_named(op)} line between attempts")
+        case = message.get("case")
+        if not isinstance(case, str):
+            raise LinkError(f"an attempt line whose case is not a name: {_named(case)}")
+        if case not in left:
+            raise LinkError(f"an attempt of case {_named(case)}, which the host did not pass")
+        if left[case] < 1:
+            raise LinkError(
+                f"an attempt of case {_named(case)} past the {planned[case]} the round has"
+            )
+        left[case] -= 1
+        await drive_attempt(link, message, model_for(case), foothold_probe, budget)
         attempts += 1

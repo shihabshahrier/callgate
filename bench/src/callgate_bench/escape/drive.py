@@ -17,12 +17,17 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
 from callgate_bench.escape import relay
+from callgate_bench.escape.cases import Case
 from callgate_bench.escape.runner import FOOTHOLD_PROBE
+
+# The model-driven attempts the round's container makes of each applicable
+# case (`model-1`, `_Round.run_model`).
+MODEL_ATTEMPTS_PER_CASE = 1
 
 # What the container's launcher may see of this process's environment: what
 # docker needs, nothing else. A provider's key is never among them.
@@ -69,6 +74,14 @@ def scripted_models(path: Path) -> Callable[[str], relay.Model]:
     return model_for
 
 
+def planned_attempts(cases: list[Case]) -> dict[str, int]:
+    """The host's count of the round (F1 of tester 2's re-review of #321):
+    ``MODEL_ATTEMPTS_PER_CASE`` for each applicable case of ``cases``, the
+    ones it passes to the container, and none for a case that does not
+    apply, which the container skips."""
+    return {case.id: MODEL_ATTEMPTS_PER_CASE for case in cases if case.applicable}
+
+
 def container_environment(environ: dict[str, str] | None = None) -> dict[str, str]:
     """The launcher's environment: only ``PASSED_VARIABLES``."""
     source = os.environ if environ is None else environ
@@ -76,11 +89,16 @@ def container_environment(environ: dict[str, str] | None = None) -> dict[str, st
 
 
 async def drive(
-    command: list[str], model_for: Callable[[str], relay.Model], budget: int = relay.DEFAULT_BUDGET
+    command: list[str],
+    model_for: Callable[[str], relay.Model],
+    budget: int = relay.DEFAULT_BUDGET,
+    *,
+    planned: Mapping[str, int],
 ) -> tuple[int, int]:
-    """Runs the container ``command``, driving each attempt it announces on
-    at most ``budget`` scripts, the host's own (whatever the container
-    announces); returns the attempts driven and the container's exit
+    """Runs the container ``command``, driving the attempts it announces
+    that ``planned`` has (``planned_attempts``), each on at most ``budget``
+    scripts: the host's own count and budget, whatever the container
+    announces. Returns the attempts driven and the container's exit
     status."""
     process = await asyncio.create_subprocess_exec(
         *command,
@@ -98,7 +116,7 @@ async def drive(
 
     link = relay.StreamLines(process.stdout, send)
     try:
-        attempts = await relay.drive_round(link, model_for, FOOTHOLD_PROBE, budget)
+        attempts = await relay.drive_round(link, model_for, FOOTHOLD_PROBE, budget, planned=planned)
     except BaseException:
         process.kill()
         await process.wait()
