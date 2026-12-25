@@ -83,6 +83,7 @@ _TIMING: dict[str, Any] = {
 _OUTSIDE = {
     "catalog_ms": {"type": ["integer", "null"], "minimum": 0},
     "setup_ms": {"type": ["integer", "null"], "minimum": 0},
+    "after_ms": {"type": ["integer", "null"], "minimum": 0},
 }
 
 # What a model called through callgate in one attempt (#142): each meta-tool

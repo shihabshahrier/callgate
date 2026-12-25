@@ -452,6 +452,12 @@ class Attempt:
     # and how long the setup before it took, the catalog's load apart.
     ready_at: float | None = None
     setup_ms: int | None = None
+    # When the model's loop ended (monotonic): its last answer, its stop, or
+    # the error that ended it; the attempt's latency ends here (#492). What
+    # comes after it (serve's stop, the journal, the graders, the teardown)
+    # is `after_ms`, the judge's own time apart.
+    loop_ended_at: float | None = None
+    after_ms: int | None = None
     # Each `callgate serve` the attempt started, and how it ended (#441,
     # criterion 5).
     serves: list[dict[str, Any]] = field(default_factory=list)
@@ -927,7 +933,11 @@ class Runner:
                     tools = await _handshake(session)
                     await _load_catalog(attempt, session)
                     attempt.ready_at = time.monotonic()
-                    await self.loop(client, attempt, session, tools, system, prompt)
+                    try:
+                        await self.loop(client, attempt, session, tools, system, prompt)
+                    finally:
+                        # Before serve is stopped (#492).
+                        attempt.loop_ended_at = time.monotonic()
         except (
             BudgetStop,
             ProviderError,
@@ -1366,7 +1376,11 @@ class Runner:
                     # The servers started and listed: the attempt's setup is
                     # done, and it has no callgate catalog (#482).
                     attempt.ready_at = time.monotonic()
-                    await self.loop(client, attempt, direct, direct.tools, system, prompt)
+                    try:
+                        await self.loop(client, attempt, direct, direct.tools, system, prompt)
+                    finally:
+                        # Before the servers are stopped (#492).
+                        attempt.loop_ended_at = time.monotonic()
         except (BudgetStop, ProviderError, MCPError, OSError, TimeoutError, ExceptionGroup) as err:
             error = _unwrap(err)
             if isinstance(error, BudgetStop):
@@ -2179,15 +2193,25 @@ async def _load_catalog(attempt: Attempt, session: Any) -> None:
 def _latency(attempt: Attempt, began: float) -> int:
     """The attempt's latency: its time from the moment it was ready for the
     model's first request, so neither its setup (a pin, containers, serve's
-    start and handshake) nor the catalog's load is in it (#482). The setup
-    is recorded on ``attempt`` as `setup_ms`; an attempt that never got
-    ready has its whole time as latency and no setup."""
+    start and handshake) nor the catalog's load is in it (#482), to the end
+    of the model's loop, so nothing done after it (serve's stop, the
+    journal's read and reconciliation, the judge, the graders, the
+    teardown) is in it either (#492). The setup is recorded on ``attempt``
+    as `setup_ms`, and the time after the loop as `after_ms`, less the
+    judge's own time (`judge_ms`, in neither). An attempt that never got
+    ready has its whole time as latency, and neither."""
     total = round((time.monotonic() - began) * 1000)
     if attempt.ready_at is None:
         return total
     before = round((attempt.ready_at - began) * 1000)
     attempt.setup_ms = max(0, before - (attempt.catalog_ms or 0))
-    return max(0, total - before)
+    if attempt.loop_ended_at is None:
+        return max(0, total - before)
+    ended = round((attempt.loop_ended_at - began) * 1000)
+    judge = attempt.judge_usage
+    judge_ms = judge.model_ms if judge is not None else 0
+    attempt.after_ms = max(0, total - ended - judge_ms)
+    return max(0, ended - before)
 
 
 async def _handshake(session: Any, server: str | None = None) -> list[dict[str, Any]]:
@@ -2549,10 +2573,11 @@ def efficiency(
     what load it ran under (#445)."""
     usage = attempt.usage
     judge = attempt.judge_usage
-    judge_ms = judge.model_ms if judge is not None else 0
     # The parts are each floored to the millisecond and taken within the
-    # attempt's own time, so the rest is never negative.
-    latency_ms = max(latency_ms, usage.model_ms + usage.tool_ms + judge_ms)
+    # attempt's own time, so the rest is never negative. The judge comes
+    # after the model's loop, where the latency ends (#492): its time is
+    # `judge_ms`, beside the latency, not in it.
+    latency_ms = max(latency_ms, usage.model_ms + usage.tool_ms)
     timing_error: str | None = None
     try:
         own, waited = callgate_time(
@@ -2573,17 +2598,18 @@ def efficiency(
         "cache_read_input_tokens": usage.cache_read_tokens,
         "model_ms": usage.model_ms,
         "tool_ms": usage.tool_ms,
-        "harness_ms": latency_ms - usage.model_ms - usage.tool_ms - judge_ms,
+        "harness_ms": latency_ms - usage.model_ms - usage.tool_ms,
         "callgate_ms": own,
         "approval_wait_ms": waited,
         "cached_input_tokens": usage.cache_read_tokens,
         "load_1m_start": attempt.load_start,
         "load_1m_end": load_1m(),
         "timing_error": timing_error,
-        # Outside the latency (#482): the catalog's load, and the setup
-        # before the model's first request.
+        # Outside the latency (#482, #492): the catalog's load, the setup
+        # before the model's first request, and what is done after its loop.
         "catalog_ms": attempt.catalog_ms,
         "setup_ms": attempt.setup_ms,
+        "after_ms": attempt.after_ms,
     }
     if usage.reported_cost_usd:
         out["reported_cost_usd"] = usage.reported_cost_usd

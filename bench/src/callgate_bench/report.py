@@ -503,9 +503,10 @@ def _mean(values: list[float]) -> float | None:
 
 # The times a cell gives the median and p90 of (#445, criterion 4).
 TIMES = ("latency_ms", "model_ms", "tool_ms", "callgate_ms")
-# Outside the latency (#482): the catalog's load and the setup before the
-# model's first request; shown where a cell's records have them.
-OUTSIDE = ("catalog_ms", "setup_ms")
+# Outside the latency (#482, #492): the catalog's load, the setup before the
+# model's first request, and the work after its loop; shown where a cell's
+# records have them.
+OUTSIDE = ("catalog_ms", "setup_ms", "after_ms")
 # The meta-tools whose calls' median time a cell gives (#482), from its
 # transcripts.
 META_TOOL_TIMES = ("search_tools", "call_tool", "execute_code")
@@ -557,6 +558,9 @@ def _efficiency(records: list[dict[str, Any]]) -> dict[str, Any]:
         isinstance(r["efficiency"].get("callgate_ms"), int) and "catalog_ms" not in r["efficiency"]
         for r in records
     )
+    # Records from before #492 have no after_ms: their latency holds the
+    # time after the model's loop, as it is; nothing is recomputed.
+    out["after_in_latency"] = sum("after_ms" not in r["efficiency"] for r in records)
     for name in COUNTS:
         out[name] = _mean(values(name))
     costs = values("cost_usd")
@@ -729,6 +733,11 @@ def _efficiency_line(efficiency: dict[str, Any], attempts: int) -> str:
         parts.append(
             f"the callgate_ms of {efficiency['first_load']} of {attempts} attempts includes the"
             " first load (recorded before catalog_ms)"
+        )
+    if efficiency["after_in_latency"]:
+        parts.append(
+            f"the latency_ms of {efficiency['after_in_latency']} of {attempts} attempts holds the"
+            " time after the model's loop (recorded before after_ms)"
         )
     parts.append(
         "tokens per attempt "
