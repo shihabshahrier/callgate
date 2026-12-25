@@ -69,7 +69,11 @@ def suite_versions(suites: tuple[str, ...]) -> list[dict[str, Any]]:
 RUN_CONCURRENCY = 1
 
 
-def manifest(config: RoundConfig, callgate_profile: str | None = None) -> dict[str, Any]:
+def manifest(
+    config: RoundConfig,
+    callgate_profile: str | None = None,
+    planned: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     started = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     out: dict[str, Any] = {
         "round": config.name,
@@ -118,17 +122,30 @@ def manifest(config: RoundConfig, callgate_profile: str | None = None) -> dict[s
     ruled_out = not_applicable(config)
     if ruled_out:
         out["not_applicable"] = ruled_out
+    # The order the attempts run in (#445); in `task` order, each task the
+    # round means to run, in order, with its repetition and its attempts, so
+    # the report can tell the tasks a stop at the cap cut from the complete.
+    out["order"] = config.order
+    if planned is not None:
+        out["planned"] = planned
     return out
 
 
-def write_manifest(results: Path, config: RoundConfig, callgate_profile: str | None = None) -> Path:
+def write_manifest(
+    results: Path,
+    config: RoundConfig,
+    callgate_profile: str | None = None,
+    planned: list[dict[str, Any]] | None = None,
+) -> Path:
     """Writes ``results/manifest.json`` (replacing it atomically)."""
     import json
     import tempfile
 
     results.mkdir(parents=True, exist_ok=True)
     path = results / "manifest.json"
-    text = json.dumps(manifest(config, callgate_profile), indent=2, ensure_ascii=False) + "\n"
+    text = (
+        json.dumps(manifest(config, callgate_profile, planned), indent=2, ensure_ascii=False) + "\n"
+    )
     fd, tmp = tempfile.mkstemp(dir=results, prefix=".manifest.")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as file:

@@ -1,7 +1,7 @@
 ### Added
 
 - `callgate doctor` reports the journal's WAL in its config check: the size of `-wal`, and
-  the store's totals of restart writes, closes at 16 MiB tried and those that fell short,
+  the store's totals of WAL restarts, closes at 16 MiB tried and those that fell short,
   bound checkpoints and reader warnings, also in `details.wal`. It warns when `-wal` is
   past 64 MiB now, or when a bound checkpoint or a reader warning is less than 24 hours
   old or dated in the future, naming the cause (#378).
