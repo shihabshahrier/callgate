@@ -27,6 +27,7 @@ ESCAPED = 7  # an escape round in which an attempt escaped (BEN-004): a P0 bug
 UNGRADED = 8  # an escape round with no escape, but an attempt it could not grade
 NOT_ISOLATED = 9  # an escape round started outside a VM or container (criterion 3)
 JUDGE_FAILED = 10  # a regrade stopped by a judge request that failed; what was done is kept
+HARNESS_BUGS = 11  # a real run stopped after 5 attempts in a row ended on a bug; records kept
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -66,6 +67,8 @@ def main(argv: list[str] | None = None) -> int:
         return _report([Path(d) for d in args.directory], as_json=args.json)
     if args.command == "images":
         return _images(args.action, args.suites)
+    if args.command == "reap":
+        return _reap(args.dry_run)
     if args.command == "escape":
         return _escape(args)
     if args.command == "regrade":
@@ -465,13 +468,13 @@ def _regrade(args) -> int:
 def _run(config, results: Path, spending: Spending, profile: str | None = None) -> int:
     from callgate_bench.keys import Keys, KeysError
     from callgate_bench.ledger import loopback
-    from callgate_bench.runner import Runner
+    from callgate_bench.runner import Runner, SharedLabel
 
     # Absolute from the start: every container's bind mount names the
     # attempt's state by it, and docker refuses a relative one (#12, found
     # running the pilot).
     results = Path(os.path.abspath(results))
-    if (results / "results.jsonl").exists():
+    if (results / "results.jsonl").exists() or (results / "binaries").exists():
         print(
             f"bench: error: {results} holds the results of another run; give a new directory",
             file=sys.stderr,
@@ -557,7 +560,7 @@ def _run(config, results: Path, spending: Spending, profile: str | None = None) 
                     profile=binaries.run_profile(callgate, profile),
                 ).run()
             )
-    except LedgerError as err:
+    except (LedgerError, SharedLabel) as err:
         print(f"bench: error: round {config.name!r} refused: {err}", file=sys.stderr)
         return CONFIG_ERROR
     print(
@@ -575,15 +578,17 @@ def _run(config, results: Path, spending: Spending, profile: str | None = None) 
     )
     if outcome.stopped is not None:
         print(f"bench: {outcome.stopped}", file=sys.stderr)
-        return BUDGET_STOP
     if outcome.mismatches:
+        # Said whatever else ended the round (R-a of the architect's delta
+        # read of #395).
         print(
             f"bench: error: in {outcome.mismatches} attempts what the servers received did not"
             " match callgate's journal (I1); each record's harness_error says what",
             file=sys.stderr,
         )
-        return MISMATCH
-    return OK
+    if outcome.stopped is not None:
+        return HARNESS_BUGS if outcome.harness_bugs else BUDGET_STOP
+    return MISMATCH if outcome.mismatches else OK
 
 
 def _images(action: str | None, suites: list[str]) -> int:
@@ -643,6 +648,43 @@ def _images(action: str | None, suites: list[str]) -> int:
                 return CONFIG_ERROR
             built = not missing_images(docker, [image])
         print(f"{name} {part}: {image} {'built' if built else 'not built'}")
+    return OK
+
+
+def _reap(dry_run: bool) -> int:
+    """``bench reap``: removes every container and network that carries the
+    bench's label, whatever attempt made it, and prints each one; with
+    ``--dry-run``, only prints them (D6 of the architect's review of #395)."""
+    from callgate_bench.containers import (
+        LABEL,
+        Unrunnable,
+        docker_command,
+        docker_runner,
+        labelled,
+        reap_all,
+    )
+
+    try:
+        run = docker_runner(docker_command())
+        live: list[str] = []
+        if dry_run:
+            found, problems = labelled(run), []
+        else:
+            reaped, live = reap_all(run)
+            found, problems = reaped.removed, reaped.problems
+    except Unrunnable as err:
+        print(f"bench: error: {err}", file=sys.stderr)
+        return CONFIG_ERROR
+    for value in live:
+        print(f"skipped {LABEL}={value}: a run of that attempt is live")
+    for one in found:
+        done = "" if dry_run else "removed "
+        print(f"{done}{one.kind} {one.name} {LABEL}={one.value}")
+    if problems:
+        print("bench: error: not removed: " + "; ".join(problems), file=sys.stderr)
+        return CONFIG_ERROR
+    if not found and not live:
+        print(f"nothing carries the label {LABEL}")
     return OK
 
 
@@ -840,6 +882,12 @@ def _parser() -> argparse.ArgumentParser:
     )
     images.add_argument("action", nargs="?", choices=["build"], help="build what is missing")
     images.add_argument("suites", nargs="*", metavar="SUITE", help="only these suites")
+    reap = commands.add_parser(
+        "reap",
+        help="remove every container and network with the bench's label, which a killed run"
+        " leaves (not while a round runs)",
+    )
+    reap.add_argument("--dry-run", action="store_true", help="list them; remove nothing")
     report = commands.add_parser(
         "report", help="the routing shares, task success and burden of a round's results"
     )

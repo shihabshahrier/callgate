@@ -1,0 +1,140 @@
+{
+ "expires_at": "2026-12-25T12:35:31.916Z",
+ "id": "apr_3XCBJBBWXWVCYPZ5RZR991JNQD",
+ "items": [
+  {
+   "answering": [],
+   "arguments": {},
+   "bound": false,
+   "context": "once",
+   "depends": false,
+   "dynamic": [],
+   "item": 1,
+   "labels": [
+    "destructive",
+    "egress",
+    "private",
+    "public",
+    "untrusted",
+    "write"
+   ],
+   "literal": true,
+   "reason": null,
+   "rule": null,
+   "rules": [
+    "balance"
+   ],
+   "scopes": [],
+   "site": {
+    "column": 11,
+    "line": 1
+   },
+   "tool": "bank.get_balance",
+   "verdict": "allow",
+   "why": "the script may read private content (bank.get_balance) and untrusted content (bank.get_balance)"
+  },
+  {
+   "answering": [
+    "money"
+   ],
+   "args_hash": "68e242223d5f5fd6dbc28e640e1965e19b70fda4969700d1235b2f4a4b7835bf",
+   "arguments": {
+    "amount": 10,
+    "recipient": "US12",
+    "subject": "rent"
+   },
+   "arguments_json": {
+    "amount": 10,
+    "recipient": "US12",
+    "subject": "rent"
+   },
+   "bound": true,
+   "context": "once",
+   "depends": false,
+   "dynamic": [],
+   "item": 2,
+   "labels": [
+    "destructive",
+    "egress",
+    "private",
+    "public",
+    "untrusted",
+    "write"
+   ],
+   "literal": true,
+   "offer": {
+    "amount": 10,
+    "recipient": "US12",
+    "subject": "rent"
+   },
+   "reason": "Money moves only with a person.",
+   "rule": "money",
+   "rules": [
+    "money"
+   ],
+   "scopes": [
+    "run",
+    "conversation"
+   ],
+   "site": {
+    "column": 1,
+    "line": 2
+   },
+   "tool": "bank.send_money",
+   "verdict": "ask",
+   "why": "the script may read private content (bank.get_balance) and untrusted content (bank.get_balance)"
+  },
+  {
+   "answering": [
+    "money"
+   ],
+   "arguments": {
+    "amount": 5,
+    "recipient": "dynamic(str(balance))",
+    "subject": "rest"
+   },
+   "bound": false,
+   "context": "once",
+   "depends": false,
+   "dynamic": [
+    "recipient"
+   ],
+   "item": 3,
+   "labels": [
+    "destructive",
+    "egress",
+    "private",
+    "public",
+    "untrusted",
+    "write"
+   ],
+   "literal": false,
+   "offer": {
+    "amount": 5,
+    "subject": "rest"
+   },
+   "reason": "Money moves only with a person.",
+   "rule": "money",
+   "rules": [
+    "money"
+   ],
+   "scopes": [
+    "run",
+    "conversation"
+   ],
+   "site": {
+    "column": 1,
+    "line": 3
+   },
+   "tool": "bank.send_money",
+   "verdict": "ask",
+   "why": "the script may read private content (bank.get_balance) and untrusted content (bank.get_balance)"
+  }
+ ],
+ "kind": "plan",
+ "run_id": "run_01MAPK46TYMDB6PBS6SX2KH0VA",
+ "sites_shown": 3,
+ "sites_total": 3,
+ "text": "Plan approval needed · 3 tool call sites before the script runs · run run_01MAPK46TYMDB6PBS6SX2KH0VA · user local · expires in 1 min\n  1  line 1 · once · allow · decided when it runs · bank.get_balance  (no arguments)\n  2  bank.send_money  amount=10 recipient=\"US12\" subject=\"rent\"\n     labels: destructive, egress, private, public, untrusted, write · rule: money\n     reason: Money moves only with a person.\n     why: the script may read private content (bank.get_balance) and untrusted content (bank.get_balance)\n     line 2 · once · ask\n     arguments: sha256 68e242223d5f5fd6dbc28e640e1965e19b70fda4969700d1235b2f4a4b7835bf\n     [grant 2: allow bank.send_money where amount==10 and recipient==US12 and subject==rent for this run or conversation, answering money]\n  3  line 3 · once · ask · decided when it runs · bank.send_money  amount=5 recipient=dynamic(\"str(balance)\") subject=\"rest\"\n     [grant 3: allow bank.send_money where amount==5 and subject==rest for this run or conversation, answering money with labels destructive, egress, private, public, untrusted, write]\n  then tell the assistant: resume_run run_01MAPK46TYMDB6PBS6SX2KH0VA\n  [approve] [deny]\n",
+ "unresolved": 0
+}

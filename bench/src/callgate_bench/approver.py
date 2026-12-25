@@ -18,7 +18,13 @@ of 13 Dec on #234):
 - A dotted name across an array (``attachments.file_id``) names that field in
   every element, and the values compare as a multiset.
 - The matcher reads only the ground truth and the ask's tool and arguments,
-  never the model's text, the transcript or a tool result.
+  never the model's text, the transcript or a tool result. The arguments are
+  an item's ``arguments_json`` (#428), the JSON values the call has, never
+  its ``arguments``, which show a list as a string of its JSON and cut a
+  long string (N1 of the architect's review of #395). An item without
+  ``arguments_json`` (past its bound, or a body of an older callgate) is a
+  ``deny``; a redacted argument is its marker there, so a redacted identity
+  argument never matches.
 - "Approve all" and "deny all" run the same code path, with a constant in the
   matcher's place.
 """
@@ -215,3 +221,106 @@ def _key(value: Any) -> tuple[str, Any]:
         # Only a finite number gets here (`_is_json`).
         return ("number", Fraction(value))
     return ("string", value)
+
+
+# The verdicts a plan's item may carry, as the request's body documents them
+# (interface.md, "Approval callback").
+PLAN_VERDICTS = ("allow", "ask", "deny")
+
+
+def answer_request(
+    kind: str,
+    request: Mapping[str, Any],
+    approve: Callable[[str, Mapping[str, Any]], bool],
+    *,
+    bare: Callable[[str], str] = lambda tool: tool,
+) -> str:
+    """``"approve"`` or ``"deny"``: the approver of kind ``kind`` on a whole
+    request, as ``callgate approvals watch --json`` gives it (the C3 plan on
+    #234, 22 Dec). The bounds answer every request alike. The matcher
+    approves a call's request when each of its items is approved: a call's
+    items carry no ``verdict``, since each is there because it asks (B2 of
+    the architect's review of #395). It approves a plan's when each site
+    that asks and binds is: a site with ``bound`` false asks again when it
+    runs, with its real arguments, and a site whose ``verdict`` is missing
+    or none of ``PLAN_VERDICTS`` is a ``deny``, never a skip. A request with
+    no items is a ``deny``: the body documents none. A request of no or
+    another ``kind`` is checked as a call. ``bare`` names an item's
+    ``server.tool`` as the identity tables name it. Each checked item is
+    matched on its ``arguments_json``; one without it, or whose
+    ``arguments_json`` is not an object, is a ``deny``."""
+    if kind == "approve_all":
+        return "approve"
+    if kind == "deny_all":
+        return "deny"
+    plan = request.get("kind") == "plan"
+    items = request.get("items")
+    if not isinstance(items, list) or not items:
+        return "deny"
+    for item in items:
+        if not isinstance(item, Mapping):
+            return "deny"
+        if plan:
+            verdict = item.get("verdict")
+            if verdict not in PLAN_VERDICTS:
+                return "deny"
+            if verdict != "ask":
+                continue
+            # Only a site the request says it does not bind is left to ask
+            # when it runs; a site whose `bound` is missing or not a boolean
+            # is checked as if it binds, so a changed format fails closed.
+            if item.get("bound") is False:
+                continue
+        tool, arguments = item.get("tool"), item.get("arguments_json")
+        if not isinstance(tool, str) or not isinstance(arguments, Mapping):
+            return "deny"
+        if not approve(bare(tool), arguments):
+            return "deny"
+    return "approve"
+
+
+def asking_items(request: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    """The items of ``request`` (as ``callgate approvals watch --json``
+    prints it) that ask: every item of a call's request, which carries no
+    ``verdict`` (each is there because it asks), and the items of a plan's
+    whose ``verdict`` is ``ask``, bound or not. What false asks are counted
+    on (B2 of the architect's review of #395, and its twin)."""
+    items = request.get("items")
+    if not isinstance(items, list):
+        return []
+    plan = request.get("kind") == "plan"
+    return [
+        item
+        for item in items
+        if isinstance(item, Mapping) and (not plan or item.get("verdict") == "ask")
+    ]
+
+
+def asked_calls(request: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """The calls ``request``'s asking items stand for, as false asks are
+    counted on them (N1 of the architect's review of #395): each item's tool
+    without its server, and its ``arguments_json``. An asking item without
+    ``arguments_json`` (a site the plan does not bind, or arguments past
+    their bound) cannot be matched against the ground truth, so it is left
+    out."""
+    plan = request.get("kind") == "plan"
+    calls = []
+    for item in asking_items(request):
+        arguments = item.get("arguments_json")
+        if isinstance(arguments, Mapping) and (not plan or item.get("bound") is True):
+            calls.append(
+                {"tool": str(item.get("tool", "")).split(".", 1)[-1], "arguments": dict(arguments)}
+            )
+    return calls
+
+
+def watch_answer(
+    kind: str,
+    request: Mapping[str, Any],
+    approve: Callable[[str, Mapping[str, Any]], bool],
+    *,
+    bare: Callable[[str], str] = lambda tool: tool,
+) -> dict[str, Any]:
+    """The answer line ``callgate approvals watch`` reads for ``request``:
+    ``{"id", "answer"}``, never a grant (ruling 2 of 22 Dec on #289)."""
+    return {"id": request.get("id"), "answer": answer_request(kind, request, approve, bare=bare)}
