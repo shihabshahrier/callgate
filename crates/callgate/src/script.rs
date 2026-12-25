@@ -10341,6 +10341,28 @@ mod tests {
         );
     }
 
+    /// The architect's answer on item 4 (8058791849 on #466): the same run,
+    /// its row gone, with a journal that reads, does not verify and shows no
+    /// end. It is not taken as waiting, and no `run_state` goes onto a chain
+    /// that does not verify.
+    #[tokio::test]
+    async fn app_006_a_stop_whose_journal_does_not_verify_is_not_taken_as_waiting() {
+        let run = refusable(Why::Denied).await;
+        let serve = run.serve();
+        serve.suspensions.remove(&run.run_id).await;
+        let before = run.chain.stored(&run.run_id).await;
+        run.chain.reads(Read::Broken);
+        let stop = serve.suspensions.at_stop(&run.run_id).await;
+        assert!(!matches!(stop, AtStop::Waiting), "{stop:?}");
+        run.chain.reads(Read::Whole);
+        serve.calls.journal().flush().await.expect("flushed");
+        assert_eq!(
+            run.chain.stored(&run.run_id).await,
+            before,
+            "something was journaled"
+        );
+    }
+
     /// Item 6 of the same read: an end is queued when it is journaled and
     /// stored later, and a claim's lease can pass between the two. A second
     /// claimer of the same process waits for the journal's writer before it

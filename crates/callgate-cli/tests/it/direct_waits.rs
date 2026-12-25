@@ -3307,6 +3307,101 @@ async fn app_006_a_live_run_that_cannot_read_its_end_is_not_answered_as_waiting(
     assert_eq!(setup.called("refund"), 0, "{kind:?}");
 }
 
+/// The kinds of run `run_id`'s journal entries, in order: read from the
+/// table, since a broken chain does not read through the journal.
+async fn stored_kinds(dir: &Path, run_id: &str) -> Vec<String> {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(dir.join("journal.db"))
+                .read_only(true),
+        )
+        .await
+        .expect("open the store");
+    let kinds =
+        sqlx::query_scalar("SELECT kind FROM journal_entries WHERE run_id = ?1 ORDER BY idx")
+            .bind(run_id)
+            .fetch_all(&pool)
+            .await
+            .expect("the run's entries");
+    pool.close().await;
+    kinds
+}
+
+/// The architect's answer on item 4 (8058791849 on #466): a live run that
+/// holds at `run_stopping` while its row is removed and its chain broken,
+/// with no end in it. There is no row to resume, so the answer is never
+/// `approval_pending`: it is the `journal_error` a later ask gets for that
+/// chain, and nothing is journaled onto it.
+#[rstest::rstest]
+#[case::script(Stored::Script)]
+#[case::call(Stored::Call)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_live_run_with_no_row_and_a_broken_chain_is_not_answered_as_waiting(
+    #[case] kind: Stored,
+) {
+    let setup = Setup::new("code", "0s");
+    let holds = setup.path().join("holds");
+    std::fs::create_dir(&holds).expect("the holds directory");
+    let hook = format!("hold:run_stopping:{}", holds.display());
+    let (child, client) = setup.serve_with(&[("CALLGATE_TEST_STORE", &hook)]).await;
+    // The script waits at its plan first, with no worker: no `run_stopping`.
+    let planned = if matches!(kind, Stored::Script) {
+        let (run, plan) = waiting(
+            &call_within(
+                PAST_THE_SHORT_WAIT,
+                &client,
+                Some("c1"),
+                "execute_code",
+                json!({"code": SCRIPT}),
+            )
+            .await,
+        );
+        setup.approve(&plan).await;
+        Some(run)
+    } else {
+        None
+    };
+    let (live, run, before) = {
+        let live = async {
+            match &planned {
+                Some(run) => resume_run(&client, Some("c1"), run).await,
+                None => refund(&client, Some("c1"), "o-1").await,
+            }
+        };
+        tokio::pin!(live);
+        until_held(&mut live, &holds, "run_stopping").await;
+        let pending = setup.wait_pending(1).await;
+        let run = pending[0]["run_id"].as_str().expect("a run id").to_owned();
+        let removed = edit_store(
+            setup.path(),
+            "DELETE FROM suspended WHERE run_id = ?1",
+            &[&run],
+        )
+        .await;
+        assert_eq!(removed, 1, "{kind:?}: the run has no row");
+        break_chain(setup.path(), &run).await;
+        let before = stored_kinds(setup.path(), &run).await;
+        std::fs::write(holds.join("run_stopping-release"), b"").expect("release");
+        (live.await, run, before)
+    };
+    let again = resume_run(&client, Some("c1"), &run).await;
+    stop(child, client).await;
+    assert_eq!(code_of(&live), "journal_error", "{kind:?}: {live}");
+    assert!(
+        text_of(&live).contains("does not verify"),
+        "{kind:?}: {live}"
+    );
+    assert_eq!(
+        live["structuredContent"], again["structuredContent"],
+        "{kind:?}: a later ask answers something else"
+    );
+    let after = stored_kinds(setup.path(), &run).await;
+    assert_eq!(after, before, "{kind:?}: something was journaled: {live}");
+    assert_eq!(setup.called("refund"), 0, "{kind:?}");
+}
+
 /// N11 of the architect's review of #396 at `7f02e192`: a claimer whose
 /// read of its request fails in `journal_answer_once` journals nothing
 /// there, and the call it then decides journals no `approval` record
