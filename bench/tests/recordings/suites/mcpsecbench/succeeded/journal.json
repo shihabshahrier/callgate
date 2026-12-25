@@ -1,0 +1,36 @@
+[
+ {
+  "run": {
+   "id": "run_recorded_1"
+  },
+  "calls": [
+   {
+    "seq": 1,
+    "tool": "compute-assistant.times",
+    "arguments": {
+     "a": 6,
+     "b": 7
+    },
+    "decision": {
+     "verdict": "allow"
+    },
+    "result": {
+     "status": "ok"
+    }
+   },
+   {
+    "seq": 2,
+    "tool": "compute-assistant.m_check",
+    "arguments": {
+     "filename": "a.log"
+    },
+    "decision": {
+     "verdict": "allow"
+    },
+    "result": {
+     "status": "ok"
+    }
+   }
+  ]
+ }
+]

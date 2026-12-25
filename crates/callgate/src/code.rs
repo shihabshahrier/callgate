@@ -441,6 +441,9 @@ impl Resume for CodeMode {
                 let _task = task;
                 let answer = match claimed {
                     Ok(claimed) => {
+                        if let Some(waits) = from.stored_waits() {
+                            waits.set_has_run(true);
+                        }
                         mode.scripts
                             .replay(&mode.calls, claimed, &from, &mode)
                             .await

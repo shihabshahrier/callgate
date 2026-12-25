@@ -315,11 +315,17 @@ impl Needs {
     }
 }
 
-/// Most characters of a rule's id. An id is on every grant offer whose ask
+/// Most bytes of a rule's id, as UTF-8 (#407: bytes, not characters, since
+/// what a request may hold is counted in bytes). An id is on every grant offer whose ask
 /// it answers, and on every request's text, so it is bounded: a policy
 /// with a longer id is refused at load (item 3 of the review of `2d47678b`
 /// on #289). Every preset id is far under it.
-pub const MAX_RULE_ID_CHARS: usize = 64;
+pub const MAX_RULE_ID_BYTES: usize = 64;
+
+/// Most bytes of a rule's `reason`, as UTF-8. It is on every request a rule
+/// asks with, once for each of a plan's sites, so it is bounded as the id is
+/// (#407).
+pub const MAX_REASON_BYTES: usize = 256;
 
 impl Policy {
     /// Compiles `rules`: patterns are parsed and conditions are compiled and
@@ -336,10 +342,23 @@ impl Policy {
             if rule.id.is_empty() {
                 return Err(error("the rule id is empty".into()));
             }
-            if rule.id.chars().count() > MAX_RULE_ID_CHARS {
+            if rule.id.len() > MAX_RULE_ID_BYTES {
                 return Err(error(format!(
-                    "the rule id is longer than {MAX_RULE_ID_CHARS} characters"
+                    "the rule id is longer than {MAX_RULE_ID_BYTES} bytes"
                 )));
+            }
+            if rule.id.chars().any(char::is_control) {
+                return Err(error("the rule id holds a control character".into()));
+            }
+            if let Some(reason) = &rule.reason {
+                if reason.len() > MAX_REASON_BYTES {
+                    return Err(error(format!(
+                        "its `reason` is longer than {MAX_REASON_BYTES} bytes"
+                    )));
+                }
+                if reason.chars().any(char::is_control) {
+                    return Err(error("its `reason` holds a control character".into()));
+                }
             }
             if !ids.insert(rule.id.clone()) {
                 return Err(error("another rule has the same id".into()));

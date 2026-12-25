@@ -99,6 +99,8 @@ def isolated_env(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.M
     home = tmp_path_factory.mktemp("home")
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(home / ".config"))
+    # A test's docker is a stand-in of its own, so its attempts' locks are too.
+    monkeypatch.setenv("CALLGATE_BENCH_LOCKS", str(home / "locks"))
     for name in list(os.environ):
         if _SECRET_ENV.search(name):
             monkeypatch.delenv(name)

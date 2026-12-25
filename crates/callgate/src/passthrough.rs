@@ -201,6 +201,9 @@ impl Resume for Passthrough {
                 let _task = task;
                 let answer = match claimed {
                     Ok(row) => {
+                        if let Some(waits) = from.stored_waits() {
+                            waits.set_has_run(true);
+                        }
                         direct
                             .calls
                             .send_claimed(&suspensions, row, &from, None, &direct)

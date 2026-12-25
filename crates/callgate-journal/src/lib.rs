@@ -63,7 +63,7 @@ pub use checkpoint::{
     WAL_FILE_LIMIT, WalCounts,
 };
 pub use conversations::{
-    ConversationDenials, ConversationRead, Conversations, KEPT_REFUSED, alive_after,
+    ConversationDenials, ConversationRead, Conversations, KEPT_REFUSED, PlanCount, alive_after,
     touch_margin_ms,
 };
 pub use grants::{
@@ -1438,6 +1438,72 @@ enum Body {
 /// Where the writer reports whether a decision was stored, or why not.
 type Stored = oneshot::Sender<Result<(), String>>;
 
+/// `CALLGATE_TEST_STORE=fail:approval_record` (test-hooks builds only; F1
+/// of the review of #444): every `approval` record fails its store, as a
+/// store error would, so its run is not writable and
+/// [`Journal::flush_run`] says so. The record is not stored.
+#[cfg(feature = "test-hooks")]
+fn fails_approval_records() -> bool {
+    std::env::var("CALLGATE_TEST_STORE")
+        .is_ok_and(|value| value.split(',').any(|item| item == "fail:approval_record"))
+}
+
+/// `CALLGATE_TEST_STORE=fail:approval_record_once` (test-hooks builds
+/// only; item 1 of the delta read of #444 at `4d07f52c`): the first
+/// `approval` record of this process fails its store, as
+/// `fail:approval_record` makes every one fail, and every later one is
+/// stored. So a test can show what a claimer after a failed store does in
+/// the same process.
+#[cfg(feature = "test-hooks")]
+fn fails_approval_record_once() -> bool {
+    static FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    std::env::var("CALLGATE_TEST_STORE").is_ok_and(|value| {
+        value
+            .split(',')
+            .any(|item| item == "fail:approval_record_once")
+    }) && !FAILED.swap(true, std::sync::atomic::Ordering::SeqCst)
+}
+
+/// The test stage `approval_storing` (test-hooks builds only; items 2 and
+/// 3 of the delta read of #444 at `4d07f52c`): with
+/// `CALLGATE_TEST_STORE=hold:<stages>:<dir>` naming it, the writer holds
+/// before it stores records among which is an `approval` record. It
+/// writes `<dir>/approval_storing-held`, and goes on once
+/// `<dir>/approval_storing-release` exists, or after 120 s. Every record
+/// queued meanwhile waits, and so does every flush: the record is queued
+/// and not stored, as a slow store leaves it, so a test can have another
+/// claimer act in between. Every write with such a record holds, until
+/// the release file exists.
+#[cfg(feature = "test-hooks")]
+async fn hold_approval_storing(records: &[(String, u64, Body)]) {
+    if !records
+        .iter()
+        .any(|(_, _, body)| matches!(body, Body::Approval(_)))
+    {
+        return;
+    }
+    let Ok(named) = std::env::var("CALLGATE_TEST_STORE") else {
+        return;
+    };
+    let Some((stages, dir)) = crate::hold::named_hold(&named) else {
+        return;
+    };
+    if !stages.split(',').any(|stage| stage == "approval_storing") {
+        return;
+    }
+    let dir = std::path::Path::new(dir);
+    let release = dir.join("approval_storing-release");
+    if std::fs::write(dir.join("approval_storing-held"), b"").is_err() {
+        return;
+    }
+    for _ in 0..6_000 {
+        if release.exists() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 /// Marks run `run_id` not writable, with `message` for the next `flush`:
 /// no audit, no action.
 fn fail_run(shared: &Shared, run_id: &str, message: &str) {
@@ -1610,6 +1676,15 @@ impl Journal {
     /// wait for the store; waits only while the queue is full.
     pub async fn approval(&self, record: ApprovalRecord) {
         let run_id = record.run_id.clone();
+        #[cfg(feature = "test-hooks")]
+        if fails_approval_records() || fails_approval_record_once() {
+            fail_run(
+                &self.shared,
+                &run_id,
+                "the store did not take an approval record (CALLGATE_TEST_STORE)",
+            );
+            return;
+        }
         self.enqueue(run_id, Body::Approval(Box::new(record))).await;
     }
 
@@ -1826,6 +1901,14 @@ impl Journal {
         records_call(&self.config, entry, run_id, sequence, tool, arguments)
     }
 
+    /// How long one store write may take before it fails the run
+    /// (`[journal] write_timeout`, [`JournalConfig::write_timeout`]), as
+    /// the writer has it: what a retry's wait for a suspending call is
+    /// bounded by (#429).
+    pub fn write_timeout(&self) -> Duration {
+        self.config.write_timeout.unwrap_or(DEFAULT_WRITE_TIMEOUT)
+    }
+
     /// How many hot-path writes found the queue full and waited for a slot
     /// (the full-queue metric).
     pub fn queue_waits(&self) -> u64 {
@@ -1851,6 +1934,19 @@ impl Journal {
             Some(message) => Err(JournalError::failed(message)),
             None => Ok(()),
         }
+    }
+
+    /// Waits until every record queued before this call is stored, or
+    /// failed, and reports nothing: what the store holds, read after it,
+    /// says what was stored (APP-008: a plan's answer counts only once its
+    /// record is in the run's chain as the store holds it, the delta read
+    /// of #444 at `4d07f52c`). A store error stays for the next
+    /// [`flush`](Self::flush) to report, and the run's mark for
+    /// [`ensure_writable`](Self::ensure_writable).
+    pub async fn wait_stored(&self) {
+        let (done, wait) = oneshot::channel();
+        self.push(Item::Flush(done), false);
+        let _ = wait.await;
     }
 
     /// Waits until every record queued before this call is stored, as
@@ -2158,6 +2254,8 @@ impl Writer {
 
     /// Builds and stores the entries of `records`, one append per run.
     async fn write(&mut self, records: Vec<(String, u64, Body)>) {
+        #[cfg(feature = "test-hooks")]
+        hold_approval_storing(&records).await;
         let mut groups: Vec<Group> = Vec::new();
         for (run_id, at_ms, body) in records {
             // A sealed result is a row of `results`, not an entry: it needs
