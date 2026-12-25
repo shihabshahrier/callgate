@@ -2044,11 +2044,14 @@ mod tests {
                 .expect("kept")
                 .taken
         );
-        // The run's next ask stores a new row, unclaimed.
-        store
-            .put_suspended(&row("run_1", "apr_2"))
-            .await
-            .expect("put");
+        // The run's next ask stores a new row, unclaimed, under the claim
+        // its storer holds (#435, part 1).
+        assert!(
+            store
+                .put_suspended(&claimed(row("run_1", "apr_2"), "srv_a", 10))
+                .await
+                .expect("put")
+        );
         assert_eq!(
             store
                 .take_suspended("run_1", "apr_2", &at(20))
@@ -2082,9 +2085,10 @@ mod tests {
                 .expect("take"),
             None
         );
-        // The run's answer stays with its row, for every later resume; a
-        // new ask clears it. It is kept under the claim that took the row
-        // (B of the architect's review of #396).
+        // The run's answer stays with its row, for every later resume, and
+        // no store of the run writes over it, not even its own claimer's
+        // (#435, criterion 2). It is kept under the claim that took the
+        // row (B of the architect's review of #396).
         let held = claimed(row("run_1", "apr_2"), "srv_b", lease).held();
         assert!(
             store
@@ -2094,12 +2098,15 @@ mod tests {
         );
         let kept = store.suspended("run_1").await.expect("peek").expect("kept");
         assert_eq!(kept.answer.as_deref(), Some(&b"ANSWER"[..]));
-        store
-            .put_suspended(&row("run_1", "apr_3"))
-            .await
-            .expect("put");
+        for again in [
+            row("run_1", "apr_3"),
+            claimed(row("run_1", "apr_3"), "srv_b", lease),
+        ] {
+            assert!(!store.put_suspended(&again).await.expect("put"));
+        }
         let kept = store.suspended("run_1").await.expect("peek").expect("kept");
-        assert_eq!(kept.answer, None);
+        assert_eq!(kept.answer.as_deref(), Some(&b"ANSWER"[..]));
+        assert_eq!(kept.approval_id, "apr_2");
         // A run with no row keeps none.
         assert!(
             !store

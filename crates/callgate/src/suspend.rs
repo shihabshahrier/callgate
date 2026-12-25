@@ -2992,7 +2992,7 @@ mod tests {
             taint: vec!["untrusted".to_owned()],
             refused_until_ms: None,
         };
-        suspend.answered(&answer).await;
+        assert!(suspend.answered(&answer).await, "the claim holds the row");
         let row = suspensions
             .peek("run_01")
             .await
@@ -3207,18 +3207,20 @@ mod tests {
             floor: &[],
             resume_run: true,
         };
-        resumed.store_again("apr_2", 3).await.expect("stored");
+        assert!(resumed.store_again("apr_2", 3).await.expect("stored"));
         let row = suspensions
             .peek("run_01")
             .await
             .expect("peek")
             .expect("row");
         assert_eq!(suspensions.open(&row).expect("opens").waits(), waited);
+        // A run stores again only under its claim (#435, part 1).
+        assert!(resumed.claim("apr_1").await.expect("claim"));
         let fresh = Suspend {
             waited: &[],
             ..resumed
         };
-        fresh.store_again("apr_9", 4).await.expect("stored");
+        assert!(fresh.store_again("apr_9", 4).await.expect("stored"));
         let row = suspensions
             .peek("run_01")
             .await
@@ -3431,7 +3433,7 @@ mod tests {
             user: "local".to_owned(),
             approval_id: "apr_1".to_owned(),
             sequence: 1,
-            taken: true,
+            taken: false,
             wall_ms: 0,
             claimer: None,
             lease_until_ms: 0,
@@ -3678,7 +3680,7 @@ mod tests {
         // That wait ends `Unavailable`: the call is refused, and the run
         // goes on to its end, under no claim of anyone else's.
         assert!(suspend.ending().await, "no other claim holds the row");
-        suspend.answered(&done()).await;
+        assert!(suspend.answered(&done()).await, "the claim holds the row");
         let row = suspensions
             .peek(run)
             .await
