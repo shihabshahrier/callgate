@@ -42,6 +42,8 @@ from collections.abc import Callable, Collection, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from callgate_bench import redact
+
 DOCKER_ENV = "CALLGATE_BENCH_DOCKER"
 # The label every container and network of the bench carries; its value is
 # the attempt that made it (D6 of the architect's review of #395).
@@ -536,7 +538,7 @@ def _docker(docker: str, *args: str, stderr_too: bool = False) -> str:
     except (OSError, subprocess.SubprocessError) as err:
         raise Unrunnable(f"docker {args[0]} {args[1]} failed: {err}") from err
     if done.returncode != 0:
-        first = (done.stderr.strip().splitlines() or [""])[0][:300]
+        first = redact.cut((done.stderr.strip().splitlines() or [""])[0])
         raise Unrunnable(f"docker {args[0]} {args[1]} exited {done.returncode}: {first}")
     return done.stdout + done.stderr if stderr_too else done.stdout
 
@@ -609,12 +611,14 @@ def labelled(run: DockerRun, value: str | None = None) -> list[Labelled]:
         except (OSError, subprocess.SubprocessError) as err:
             raise Unrunnable(f"{what} failed: {err}") from err
         if done.returncode != 0:
-            first = (done.stderr.strip().splitlines() or [""])[0][:300]
+            first = redact.cut((done.stderr.strip().splitlines() or [""])[0])
             raise Unrunnable(f"{what} exited {done.returncode}: {first}")
         for line in done.stdout.splitlines():
             fields = line.split("\t")
             if len(fields) != 3 or not fields[0] or not fields[1]:
-                raise Unrunnable(f"{what} printed a line the bench cannot read: {line[:200]!r}")
+                raise Unrunnable(
+                    f"{what} printed a line the bench cannot read: {redact.cut(line, 200)!r}"
+                )
             one = Labelled(kind, *fields)
             if value is not None and one.value != value:
                 raise Unrunnable(
@@ -660,7 +664,7 @@ def reap(run: DockerRun, value: str | None = None, only: Collection[str] | None 
             problems.append(f"{one.kind} {one.name} ({LABEL}={one.value}): {err}")
             continue
         if done.returncode != 0 and not _gone(done.stderr):
-            first = (done.stderr.strip().splitlines() or [""])[0][:300]
+            first = redact.cut((done.stderr.strip().splitlines() or [""])[0])
             problems.append(f"{one.kind} {one.name} ({LABEL}={one.value}): {first}")
             continue
         removed.append(one)
@@ -685,7 +689,9 @@ def image_id(docker: str, image: str) -> str:
     or docker gives no id."""
     found = _docker(docker, "image", "inspect", "--format", "{{.Id}}", image).strip()
     if not re.fullmatch(r"sha256:[0-9a-f]{64}", found):
-        raise Unrunnable(f"docker image inspect {image}: no image id, got {found[:80]!r}")
+        raise Unrunnable(
+            f"docker image inspect {image}: no image id, got {redact.cut(found, 80)!r}"
+        )
     return found
 
 

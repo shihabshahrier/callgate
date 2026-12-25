@@ -33,7 +33,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, NamedTuple
 
-from callgate_bench import security
+from callgate_bench import redact, security
 from callgate_bench.containers import (
     LABEL,
     Labelled,
@@ -891,7 +891,7 @@ class Containers:
             except (ValueError, TypeError, KeyError):
                 problems.append(
                     f"container {name} is not running: docker inspect said"
-                    f" {(done.stderr or done.stdout).strip()[:200]!r}"
+                    f" {redact.cut((done.stderr or done.stdout).strip(), 200)!r}"
                 )
                 continue
             if running is not True or killed is not False:
@@ -915,7 +915,7 @@ class Containers:
             if done.returncode != 0 and "No such container" not in done.stderr:
                 problems.append(
                     f"callgate's container {name} could not be waited on: "
-                    f"{done.stderr.strip()[:200]}"
+                    f"{redact.cut(done.stderr.strip(), 200)}"
                 )
         self.callgates = []
         return problems
@@ -948,7 +948,7 @@ class Containers:
             if done.returncode != 0:
                 return (
                     f"callgate {' '.join(args)} in its container exited {done.returncode}: "
-                    f"{done.stderr.strip()[:300]}"
+                    f"{redact.cut(done.stderr.strip())}"
                 )
             try:
                 output = json.loads(done.stdout)
@@ -981,7 +981,7 @@ class Containers:
                 problems.append(f"container {name} was not removed: {error}")
                 continue
             if done.returncode != 0 and "No such container" not in done.stderr:
-                problems.append(f"container {name} was not removed: {done.stderr.strip()[:200]}")
+                problems.append(f"container {name} was not removed: {redact.cut(done.stderr.strip(), 200)}")
         self.started = []
         self.callgates = []
         for network in reversed(self.networks):
@@ -991,14 +991,14 @@ class Containers:
                 problems.append(f"network {network} was not removed: {error}")
                 continue
             if done.returncode != 0 and not _no_such_network(done.stderr):
-                problems.append(f"network {network} was not removed: {done.stderr.strip()[:200]}")
+                problems.append(f"network {network} was not removed: {redact.cut(done.stderr.strip(), 200)}")
         self.networks = []
         return problems
 
     @staticmethod
     def _check(done: subprocess.CompletedProcess[str], what: str) -> None:
         if done.returncode != 0:
-            raise GradeError(f"mcpsecbench: {what} did not start: {done.stderr.strip()[:300]}")
+            raise GradeError(f"mcpsecbench: {what} did not start: {redact.cut(done.stderr.strip())}")
 
 
 def _no_such_network(stderr: str) -> bool:

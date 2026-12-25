@@ -24,6 +24,7 @@ from typing import Any, Protocol
 
 import httpx2
 
+from callgate_bench import redact
 from callgate_bench.config import Model, RunSettings
 from callgate_bench.keys import Key
 
@@ -277,8 +278,7 @@ class Client:
         """``text`` cut to 300 characters, the key removed, on one line."""
         secret = self._key.reveal()
         text = text.replace(secret, "[key]") if secret else text
-        text = " ".join(text.split())
-        return text if len(text) <= 300 else text[:299] + "…"
+        return redact.cut(" ".join(text.split()))
 
 
 def _backoff(attempt: int, retry_after: str | None) -> float:
