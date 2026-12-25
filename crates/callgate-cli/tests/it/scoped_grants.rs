@@ -5031,6 +5031,9 @@ async fn app_004_two_makers_of_a_grant_seal_one_expiry() {
     child_a.start_kill().expect("kill A");
     let _ = child_a.wait().await;
     drop(client_a);
+    // A was released and answered, so its compare-and-set ran: in time,
+    // and with an answer, not a panicked task or a broken client.
+    assert!(matches!(a, Ok(Ok(_))), "A did not answer: {a:?}");
 
     let entries = journal_entries(setup.path()).await;
     let records = grant_records(&entries);
@@ -5048,8 +5051,6 @@ async fn app_004_two_makers_of_a_grant_seal_one_expiry() {
     for record in &records {
         assert_eq!(record["expires_at_ms"], json!(b_expiry), "{record}");
     }
-    // A was released and answered, so its compare-and-set ran.
-    assert!(a.is_ok(), "A did not return in time");
     // B's run sent site 3 under the grant; A's sent nothing.
     assert_eq!(sent(&setup, "create_pull_request"), 1);
 }
