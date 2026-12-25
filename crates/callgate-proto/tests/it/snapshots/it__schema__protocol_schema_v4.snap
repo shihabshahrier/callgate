@@ -105,6 +105,11 @@ expression: schema
           "const": "internal",
           "description": "The worker itself failed.",
           "type": "string"
+        },
+        {
+          "const": "too_deep",
+          "description": "The script's syntax tree is deeper than callgate reads, so it was not\nrun (#495): `message` is the depth, in decimal.",
+          "type": "string"
         }
       ]
     },
@@ -619,5 +624,5 @@ expression: schema
   "title": "callgate sandbox protocol",
   "x-max-message-bytes": 8388608,
   "x-max-nesting-depth": 64,
-  "x-protocol-version": 3
+  "x-protocol-version": 4
 }
