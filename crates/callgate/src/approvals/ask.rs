@@ -41,7 +41,7 @@ use tokio::sync::Notify;
 use super::body::request_body;
 use super::callback::Callback;
 use super::mcp::McpChannel;
-use super::{Approvals, Asked, Called, Kind, Pending, PermitError, PlanItem};
+use super::{Approvals, Asked, Called, Kind, Pending, PermitError, PlanItem, ResumeLine};
 use crate::suspend::{LiveWait, Open, Suspend, Waits};
 
 /// How often a waiting call reads its request again, for an answer another
@@ -97,6 +97,16 @@ pub(crate) struct Ask<'a> {
     pub(crate) arguments: &'a Value,
     /// The gate's decision to ask.
     pub(crate) decision: &'a Decision,
+    /// The ids of the matching rules that ask, which a grant answers
+    /// (APP-004, ruling 4 on #216).
+    pub(crate) asking: Vec<String>,
+    /// The scopes a grant of it may take: those that can cover a later call
+    /// of its run (F1 and F7 of the review of #289).
+    pub(crate) scopes: Vec<String>,
+    /// The policy's hash the call was decided under, and its tool's pinned
+    /// definition hash, sealed with the item (R2 of the re-check of #289).
+    pub(crate) policy_hash: &'a str,
+    pub(crate) tool_hash: &'a str,
     /// For each label of the run's taint, the call that first added it
     /// (GAT-004; ruling 5 on #215).
     pub(crate) why: Vec<Taint>,
@@ -106,8 +116,10 @@ pub(crate) struct Ask<'a> {
     /// The call that brought it, and so its client, when one is to be
     /// asked: a direct or passthrough call's, or a script's run's.
     pub(crate) client: Option<&'a CallContext>,
-    /// A script's run, stored before its request goes out and suspended
-    /// past the short wait (APP-006); `None` for a call that waits live.
+    /// The run, stored before its request goes out and suspended past the
+    /// short wait (APP-006): a script's run or a one-call run (#390), whose
+    /// request's text says how to resume it ([`Suspend::resume_run`]).
+    /// `None` for a call that waits live.
     pub(crate) suspend: Option<Suspend<'a>>,
     /// The request this call asked before the run was suspended: a resumed
     /// run's pending call answers from it, and asks nothing new.
@@ -351,9 +363,10 @@ impl Approver {
     /// The answer to `ask`: a request is made, the run waits for it, and
     /// the answer is what [`Gate::answer`](callgate_gate::Gate::answer)
     /// decides with. A request that cannot be made or read is
-    /// [`Answered::Unavailable`]. A script's run is stored before the
-    /// request goes out, and stops ([`Waited::Suspended`]) once the short
-    /// wait passes; the call that asked notes it (#431).
+    /// [`Answered::Unavailable`]. A run that can be stored, a script's or
+    /// a one-call run (#390), is stored before the request goes out, and
+    /// stops ([`Waited::Suspended`]) once the short wait passes; the call
+    /// that asked notes it (#431).
     pub(crate) async fn ask(self: &Arc<Self>, ask: Ask<'_>) -> Waited {
         let client = ask.client;
         let waited = self.ask_and_wait(ask).await;
@@ -365,10 +378,14 @@ impl Approver {
 
     /// [`ask`](Self::ask), before the call notes a stored wait.
     async fn ask_and_wait(self: &Arc<Self>, ask: Ask<'_>) -> Waited {
+        // The decision a spend of its approval is kept under (answer (i) on
+        // item 2 of #396).
+        let decision_id = ask.decision.id.to_string();
         let call = Called {
             run_id: ask.run_id,
             tool: ask.tool,
             arguments: ask.arguments,
+            decision: Some(&decision_id),
         };
         if let Some(approval_id) = ask.resume {
             return self.resumed(approval_id, &call, ask.seq, ask.suspend).await;
@@ -378,7 +395,14 @@ impl Approver {
             Kind::Call,
             vec![asked(&ask)],
             self.engine.now_ms(),
-            ask.suspend.is_some(),
+            // What the person gives the assistant once they answer, where
+            // the run is stored: what its surface offers (C of the
+            // architect's review of #396).
+            match &ask.suspend {
+                None => ResumeLine::None,
+                Some(suspend) if suspend.resume_run => ResumeLine::ResumeRun,
+                Some(_) => ResumeLine::SameCall,
+            },
         ) {
             Ok(pending) => pending,
             Err(error) => {
@@ -518,10 +542,13 @@ impl Approver {
         let now = self.engine.now_ms();
         let mut pendings = Vec::with_capacity(asks.len());
         for ask in &asks {
-            match self
-                .engine
-                .prepare_for(ask.run_id, Kind::Call, vec![asked(ask)], now, true)
-            {
+            match self.engine.prepare_for(
+                ask.run_id,
+                Kind::Call,
+                vec![asked(ask)],
+                now,
+                ResumeLine::ResumeRun,
+            ) {
                 Ok(pending) => pendings.push(pending),
                 Err(error) => {
                     tracing::warn!(run_id = %ask.run_id, error = ?error, "an approval request could not be made");
@@ -628,6 +655,7 @@ impl Approver {
                 run_id,
                 tool: ask.tool,
                 arguments: ask.arguments,
+                decision: None,
             };
             answers.push(match end {
                 // Journaled as decided now; spent only at the call's turn
@@ -932,6 +960,9 @@ impl Approver {
         suspend: Option<Suspend<'_>>,
     ) -> Waited {
         let now = self.engine.now_ms();
+        // Its claimer journaled the answer already (E of the review of
+        // #396): it is not journaled twice.
+        let journal = !suspend.is_some_and(|suspend| suspend.stored.answer_journaled());
         let row = match self.engine.row(approval_id).await {
             Ok(Some(row)) => row,
             Ok(None) => return Waited::Answered(Answered::Unavailable),
@@ -959,7 +990,9 @@ impl Approver {
                 }),
                 // Answered meanwhile: read as it was decided.
                 Ok(false) => match self.engine.row(approval_id).await {
-                    Ok(Some(row)) => Waited::Answered(self.act(&row, call).await),
+                    Ok(Some(row)) => {
+                        Waited::Answered(self.act_journaling(&row, call, journal).await)
+                    }
                     _ => Waited::Answered(Answered::Unavailable),
                 },
                 Err(error) => {
@@ -968,7 +1001,7 @@ impl Approver {
                 }
             };
         }
-        Waited::Answered(self.act(&row, call).await)
+        Waited::Answered(self.act_journaling(&row, call, journal).await)
     }
 
     /// The person's refusal of a resumed call, from the request it asked
@@ -978,8 +1011,13 @@ impl Approver {
     /// once, as [`act`](Self::act) journals a decided request. `None` while
     /// the request is pending and unexpired, or approved, or cannot be
     /// read: the gate's own verdict then decides, and an ask answers from
-    /// the request as before.
-    pub(crate) async fn refused_before(&self, approval_id: &str) -> Option<Refused> {
+    /// the request as before. A claimer that journaled the answer already
+    /// (`journaled`; E of the review of #396) does not journal it again.
+    pub(crate) async fn refused_before(
+        &self,
+        approval_id: &str,
+        journaled: bool,
+    ) -> Option<Refused> {
         let now = self.engine.now_ms();
         let mut row = self.engine.row(approval_id).await.ok()??;
         if row.state == ApprovalState::Pending && now >= row.expires_at_ms {
@@ -1001,7 +1039,9 @@ impl Approver {
             },
             ApprovalState::Pending | ApprovalState::Approved => return None,
         };
-        self.engine.journal_decided(&row, now).await;
+        if !journaled {
+            self.engine.journal_decided(&row, now).await;
+        }
         Some(refused)
     }
 
@@ -1053,23 +1093,44 @@ impl Approver {
     /// What a decided request means for `call`, its one item: see
     /// [`act_each`](Self::act_each).
     async fn act(&self, row: &ApprovalRow, call: &Called<'_>) -> Answered {
-        self.act_each(row, std::slice::from_ref(call))
+        self.act_journaling(row, call, true).await
+    }
+
+    /// [`act`](Self::act), with the request's answer journaled only when
+    /// `journal`: a resumed call's claimer may have journaled it already
+    /// (E of the review of #396).
+    async fn act_journaling(
+        &self,
+        row: &ApprovalRow,
+        call: &Called<'_>,
+        journal: bool,
+    ) -> Answered {
+        self.act_each(row, std::slice::from_ref(call), journal)
             .await
             .pop()
             .unwrap_or(Answered::Unavailable)
     }
 
     /// What a decided request means for `calls`, its items in order:
-    /// journaled once, here, and an approval made each call's permit proof
-    /// only through the engine, which verifies and spends each item on its
-    /// own. A denial or an expiry answers every call alike.
-    async fn act_each(&self, row: &ApprovalRow, calls: &[Called<'_>]) -> Vec<Answered> {
+    /// journaled once, here (unless `journal` is false: a resumed call's
+    /// claimer journaled it already, E of the review of #396), and an
+    /// approval made each call's permit proof only through the engine,
+    /// which verifies and spends each item on its own. A denial or an
+    /// expiry answers every call alike.
+    async fn act_each(
+        &self,
+        row: &ApprovalRow,
+        calls: &[Called<'_>],
+        journal: bool,
+    ) -> Vec<Answered> {
         let now = self.engine.now_ms();
         let id = &row.approval_id;
         let all = |answered: &dyn Fn() -> Answered| calls.iter().map(|_| answered()).collect();
         match row.state {
             ApprovalState::Approved => {
-                self.engine.journal_decided(row, now).await;
+                if journal {
+                    self.engine.journal_decided(row, now).await;
+                }
                 let mut answers = Vec::with_capacity(calls.len());
                 for (index, call) in calls.iter().enumerate() {
                     let item = u32::try_from(index + 1).unwrap_or(u32::MAX);
@@ -1078,13 +1139,17 @@ impl Approver {
                 answers
             }
             ApprovalState::Denied => {
-                self.engine.journal_decided(row, now).await;
+                if journal {
+                    self.engine.journal_decided(row, now).await;
+                }
                 all(&|| Answered::Denied {
                     approval_id: id.clone(),
                 })
             }
             ApprovalState::Expired => {
-                self.engine.journal_decided(row, now).await;
+                if journal {
+                    self.engine.journal_decided(row, now).await;
+                }
                 all(&|| Answered::Expired {
                     approval_id: id.clone(),
                 })
@@ -1228,6 +1293,10 @@ fn asked(ask: &Ask<'_>) -> Asked {
         labels,
         verdict: "ask".to_owned(),
         rules: ask.decision.rules.clone(),
+        asking: ask.asking.clone(),
+        scopes: ask.scopes.clone(),
+        policy_hash: ask.policy_hash.to_owned(),
+        tool_hash: ask.tool_hash.to_owned(),
         rule: ask.decision.rule.clone(),
         reason: ask.decision.reason.clone(),
         why: ask.why.clone(),

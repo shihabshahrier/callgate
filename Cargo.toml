@@ -60,7 +60,7 @@ getrandom = "0.4.3"
 chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["alloc", "zeroize"] }
 # Times in `callgate runs` (JRN-002): RFC 3339 in and out. Already in the
 # tree through Monty, with these features.
-jiff = { version = "0.2.38", default-features = false, features = ["std"] }
+jiff = { version = "1.0.3", default-features = false, features = ["std"] }
 # General Category and Default_Ignorable_Code_Point for the fail-safe view of
 # untrusted text (R7.3 on #241). Already in the tree through url and Monty.
 icu_properties = "2.4.0"
@@ -115,12 +115,18 @@ toml = { version = "1.1.8", default-features = false, features = ["std", "parse"
 unicode-normalization = "0.1.26"
 
 # The Tier 0 Python interpreter in the worker (EXE-002; runtime.md, ADR-006).
-monty = { version = "1.4.0", default-features = false }
-monty-types = { version = "1.4.0", default-features = false }
+# Exactly 1.7.0 (#228 step 2; the ruling of 2026-11-25): EXE-005's type
+# checker, `monty-type-checking` 1.7.0, pins `monty-types =1.7.0`, and the
+# checker and the runtime must agree on semantics. 1.5.0's checker built
+# only against salsa 0.28.2, which has RUSTSEC-2026-0308 (a use-after-free);
+# 1.7.0's builds against 0.28.5, the fixed release. A Monty upgrade moves
+# monty, monty-types, monty-alloc and the ruff pins below together (ADR-013).
+monty = { version = "=1.7.0", default-features = false }
+monty-types = { version = "=1.7.0", default-features = false }
 # Integers of any size between JSON and the interpreter (the worker).
 num-bigint = "0.4.8"
 # The worker's global allocator, so Monty's memory limit holds (EXE-003).
-monty-alloc = { version = "1.4.0", default-features = false }
+monty-alloc = { version = "=1.7.0", default-features = false }
 # Worker confinement on Linux (ADR-007): a seccomp allowlist and Landlock
 # deny-all.
 seccompiler = { version = "0.5.0", default-features = false }
@@ -138,10 +144,14 @@ proptest = "1.12.0"
 rstest = "0.28.0"
 # Python's parser, pinned to the version Monty uses (ADR-013): the catalog's
 # tests check that generated stubs parse and define what they should
-# (TYP-001). Internal Astral crates, so exact versions.
-ruff_python_ast = "=0.0.14"
-ruff_python_parser = "=0.0.14"
-ruff_text_size = "=0.0.14"
+# (TYP-001), and the plan extractor parses scripts with it (APP-001).
+# Internal Astral crates, so exact versions. `stacker` grows the parser's
+# stack on the heap where a script recurses it deep (#486): named here, so
+# every crate that parses a script has it, not only those that build with
+# Monty.
+ruff_python_ast = "=0.0.21"
+ruff_python_parser = { version = "=0.0.21", features = ["stacker"] }
+ruff_text_size = "=0.0.21"
 # A descriptor without close-on-exec, for the sandbox test that a worker
 # inherits only stdin, stdout and stderr (EXE-002). Already in the lockfile.
 rustix = { version = "1.1.6", default-features = false, features = ["std"] }

@@ -9,13 +9,15 @@ rust-version.workspace = true
 # Published with the facade that depends on it (decisions.md: each release
 # publishes the dependency closure of `callgate` and `callgate-cli`).
 readme = "README.md"
-include = ["src/**/*", "README.md"]
+include = ["src/**/*", "README.md", "LICENSE", "NOTICE", "licenses/*"]
 
 [dependencies]
 base64.workspace = true
 # Which characters of untrusted text a view shows raw (`text::raw_chars`):
 # General Category and Default_Ignorable_Code_Point.
 icu_properties.workspace = true
+# A parsed script's tree, measured and taken apart without recursion (#486).
+ruff_python_ast.workspace = true
 schemars.workspace = true
 serde.workspace = true
 # Exact numbers: floats decode to the f64 they were encoded from, and
@@ -25,6 +27,7 @@ serde_json = { workspace = true, features = ["arbitrary_precision", "float_round
 [dev-dependencies]
 insta.workspace = true
 proptest.workspace = true
+ruff_python_parser.workspace = true
 
 [lints]
 workspace = true

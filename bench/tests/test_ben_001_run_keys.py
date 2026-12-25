@@ -375,13 +375,19 @@ def test_ben_001_run_a_key_never_leaves_the_request_header(
     report = run_bench("report", out)
     records = results(out)
     errors = [r["harness_error"] for r in records if r["harness_error"]]
+    # The provider's text, the echoed key with it, is the record's
+    # `harness_detail`, never its `harness_error` (X1 of the review of #450).
+    details = [r.get("harness_detail") or "" for r in records if r["harness_error"]]
     kept = sorted(p for p in attempts.rglob("*") if p.is_file())
     names = {p.name for p in kept}
 
     # The run went where the search must look.
     assert done.returncode == 0, done.stderr
     assert len(records) == 8, (len(records), done.stderr)
-    assert len(errors) == 2 and all("[key]" in e for e in errors), errors
+    assert len(errors) == 2 and all("[key]" in d for d in details), (errors, details)
+    # ... and the provider's text is not in `harness_error` (#465, criterion 4).
+    assert not any("[key]" in e for e in errors), errors
+    assert not any(d and d in e for d, e in zip(details, errors, strict=True)), (errors, details)
     assert {"journal.db", "callgate.toml"} <= names, names
     assert any(n.startswith("calls-") for n in names), names
     assert any("serve" in s for s in seen), "no callgate serve was scanned"

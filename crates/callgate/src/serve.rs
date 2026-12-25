@@ -280,12 +280,25 @@ impl Service {
         let worker = worker_path().map_err(ServeError)?;
         let (calls, mut parts) = open(loaded, redaction, schema_worker).await?;
         let surface: Arc<dyn callgate_mcp::Surface> = match expose {
-            ExposeMode::Passthrough => Arc::new(Passthrough::new(calls)),
+            ExposeMode::Passthrough => {
+                // Stored one-call runs whose request was refused meanwhile
+                // end before `serve` answers anything (#390), as a script's
+                // run does below.
+                if let Some(suspensions) = &parts.suspensions {
+                    crate::script::end_refused_runs(&calls, suspensions).await;
+                    // And while it runs, as in the other modes (R6 of the
+                    // re-check of #291).
+                    parts.sweeper =
+                        crate::script::sweep_refused(calls.clone(), suspensions.clone());
+                }
+                Arc::new(Passthrough::new(calls))
+            }
             mode => {
                 // Pre-warmed (runtime.md, "Worker pool"): the first script
                 // finds the workers ready.
-                let mut scripts =
-                    Scripts::new(worker, size, limits, outputs).redacting(calls.shared_secrets());
+                let mut scripts = Scripts::new(worker, size, limits, outputs)
+                    .redacting(calls.shared_secrets())
+                    .sharing_tasks(calls.run_tasks());
                 if let Some(suspensions) = &parts.suspensions {
                     scripts = scripts.suspending(suspensions.clone());
                 }
@@ -300,7 +313,6 @@ impl Service {
                 // denied, and soon after one expires (R6 of the re-check of
                 // #291).
                 parts.sweeper = scripts.sweep_refused(calls.clone());
-                parts.run_tasks = Some(scripts.run_tasks());
                 if mode == ExposeMode::Hybrid {
                     // The meta-tools, and the tools `[expose] direct` names
                     // (EXP-004).
@@ -590,6 +602,7 @@ pub(crate) async fn open(
             loaded.approvals.timeout,
         )
         .clocked(clock.clone())
+        .conversation_ttl(loaded.conversation_ttl)
         .stopping_with(stopping.clone());
         let mut approver = Approver::new(Arc::new(engine), journal.clone());
         if let Some(resume_ring) = &resume_ring {
@@ -632,6 +645,11 @@ pub(crate) async fn open(
     );
 
     let listing_ttl_max = loaded.listing_ttl_max;
+    // A run grant lasts at most a run's wall time and one wait for a
+    // person (R6 of the re-check of #289).
+    let run_grant_lasts =
+        std::time::Duration::from_millis(crate::config::resolve(&loaded).script.wall_ms)
+            + loaded.approvals.timeout;
     let (servers, excluded) = admit(&loaded.server_lists, loaded.servers);
     let names = servers
         .iter()
@@ -641,6 +659,22 @@ pub(crate) async fn open(
     // Budgets count in the journal's store, at `serve`'s one clock (GAT-007;
     // #266): a decision's `at_ms` and a window's `resets_at_ms` agree.
     let ledger = crate::budgets::StoreLedger::new(store.clone(), clock.clone());
+    // Scoped grants (APP-004) are kept in the same store, so a conversation
+    // grant outlives a restart and applies on every replica.
+    let grants: Arc<dyn callgate_journal::GrantStore> = store.clone();
+    // The rows no grant needs any more (R6 of the re-check of #289):
+    // expired or not readable, from this or an earlier `serve`. A revoked
+    // row stays, granting nothing, until its own expiry, so its id is never
+    // made again (F1 of the review at `ad454994`). JRN-007's retention will
+    // sweep them too.
+    match grants
+        .sweep_grants(callgate_proto::clock::now_ms(clock.as_ref()))
+        .await
+    {
+        Ok(0) => {}
+        Ok(swept) => tracing::info!(swept, "removed grants that had ended"),
+        Err(error) => tracing::warn!(error = %error, "ended grants could not be removed"),
+    }
     // Conversation taint (GAT-005) is kept in the same store, so it outlives
     // a restart and every replica on the store shares it.
     let conversations: Arc<dyn Conversations> = store;
@@ -684,6 +718,7 @@ pub(crate) async fn open(
     .sizes(resolved.sizes)
     .excluding(excluded)
     .conversations(conversations, loaded.conversation_ttl, mac_key)
+    .grants(grants, run_grant_lasts)
     .denials_per_conversation(loaded.denials_per_conversation)
     // TYP-004: results teach the types of tools without an
     // `outputSchema`, kept in the journal's store by pin.
@@ -692,6 +727,15 @@ pub(crate) async fn open(
         Some(approver) => calls.with_approver(approver),
         None => calls,
     };
+    // A direct or passthrough call that waits for a person past the short
+    // wait is stored as a one-call run in the same store (#390).
+    let calls = match &suspensions {
+        Some(suspensions) => calls.storing(suspensions.clone()),
+        None => calls,
+    };
+    // Every mode's: a one-call run is a run task too (criterion 8 of #390),
+    // passthrough's included.
+    let run_tasks = Some(calls.run_tasks());
     Ok((
         Arc::new(calls),
         Parts {
@@ -703,7 +747,7 @@ pub(crate) async fn open(
             pending,
             suspensions,
             sweeper: None,
-            run_tasks: None,
+            run_tasks,
             stopping,
         },
     ))

@@ -25,6 +25,7 @@ mod conventions;
 mod conversation_taint;
 mod decision_ids;
 mod denial_escalation;
+mod direct_waits;
 mod dispatch;
 mod doctor;
 mod downstream_revisions;
@@ -75,9 +76,12 @@ mod runtime_ask;
 mod schema;
 mod schema_serve;
 mod schema_worker;
+mod scoped_grants;
 // Workers' scratch directories (EXE-003, #422).
 #[cfg(unix)]
 mod scratch_dirs;
+// The largest script `execute_code` takes (EXE-003, #486).
+mod script_size;
 mod secrets;
 mod serve;
 mod serve_logs;

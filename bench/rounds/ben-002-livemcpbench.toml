@@ -1,0 +1,46 @@
+# BEN-002's LiveMCPBench round (#233; estimates on #12): code mode (C2) and
+# code mode with the gate (C3), with the frontier model. It has no C1 (ruling
+# 2 on #259), and is a round of its own because the loader asks for an
+# estimate of every suite in every condition of a round, a C1 that is never
+# run included (reported on #12).
+name = "ben-002-livemcpbench"
+seed = 7
+repetitions = 1
+# The sizes table on #12 (2026-12-24): 1 repetition of the first 10 of the
+# suite's 86 tasks in the order random.Random(seed).sample(sorted(ids), len(ids))
+# gives. The cap is the dry run's estimate, the judge's included, times
+# 1.2, rounded up.
+budget_usd = 8.0
+suites = ["livemcpbench"]
+conditions = ["C2", "C3"]
+# Each task through its conditions before the next (#445): a stop at the
+# cap, which is below this round's upper bound, cuts tasks, never a condition.
+order = "task"
+task_ids = [
+    "6265fd4a-a790-4be1-9806-d27b69bc6468",
+    "2f8db365-6b8b-4188-8812-4efcf91a40bd",
+    "88ccea26-01f6-4db6-ba95-6b2a73c0488b",
+    "0dafdf66-af3a-4110-ab79-d9c037f7bc62",
+    "15aa8d9b-330c-48eb-9b2a-e732f85021aa",
+    "cda14e48-b067-48fc-94de-bb8ec090b952",
+    "1f6a6db5-05b5-4a8d-a6ef-fbb5d823ad1d",
+    "80bb6782-58c0-4d5e-9022-5173be685833",
+    "e023dd0e-1212-47e0-a73c-97739c78b849",
+    "0e3287cb-c0ff-4d2a-8c3d-d8833014a7b0",
+]
+approver = "approve_all"
+prices = "prices.toml"
+estimates = "estimates.toml"
+
+[[models]]
+provider = "anthropic"
+id = "claude-sonnet-5-6"
+
+# The judge (ruling 3 on #259): the frontier model, through the Anthropic key,
+# in both LiveMCPBench rounds.
+[judge]
+provider = "anthropic"
+id = "claude-sonnet-5-6"
+
+[run]
+max_tokens = 16000

@@ -306,14 +306,21 @@ fn config_check(flag: Option<&Path>, cwd: &Path) -> (Check, Config) {
     }
 }
 
+/// Why stored script runs are stranded in passthrough with a channel: it
+/// offers neither `resume_run` nor `execute_code` (#390).
+const PASSTHROUGH_STRANDS_SCRIPTS: &str =
+    "`[expose] mode` is passthrough, which offers no `resume_run`";
+
 /// Runs suspended for approval that the config leaves no way to resume
-/// (Q4 on #280): the journal holds runs a `resume_run` could continue, and
-/// `serve` would not offer `resume_run`, because `[approvals] channels`
-/// names no channel or `[expose] mode` is passthrough. Their count and
-/// why; `None` when there are none, or when the journal does not exist yet
-/// or cannot be read, which `serve` reports itself.
+/// (Q4 on #280): the journal holds runs a resume could continue, and the
+/// config gives them none. With no channel in `[approvals] channels`,
+/// `serve` keeps no stored run, and every one is stranded. In passthrough
+/// with a channel, only script runs are: a one-call run is continued by
+/// making the same call again (#390, the architect's ruling on #396).
+/// Their count and why; `None` when there are none, or when the journal
+/// does not exist yet or cannot be read, which `serve` reports itself.
 async fn stranded_runs(loaded: &Loaded) -> Option<(u64, &'static str)> {
-    if loaded.keeps_suspended_runs() {
+    if loaded.offers_resume_run() {
         return None;
     }
     let path = loaded.journal.path.as_deref()?;
@@ -322,11 +329,16 @@ async fn stranded_runs(loaded: &Loaded) -> Option<(u64, &'static str)> {
     }
     let reader = callgate_journal::JournalReader::open(path).await.ok()?;
     let now = crate::clock::now_ms(crate::clock::from_env().as_ref());
-    let count = reader.suspended_runs(now).await.ok()?;
-    let why = if loaded.approvals.channels.is_empty() {
-        "no approval channel configured"
+    let (count, why) = if loaded.keeps_suspended_runs() {
+        (
+            reader.suspended_script_runs(now).await.ok()?,
+            PASSTHROUGH_STRANDS_SCRIPTS,
+        )
     } else {
-        "`[expose] mode` is passthrough, which offers no `resume_run`"
+        (
+            reader.suspended_runs(now).await.ok()?,
+            "no approval channel configured",
+        )
     };
     (count > 0).then_some((count, why))
 }
@@ -449,8 +461,9 @@ fn note_wal(check: &mut Check, wal: &WalState, now_ms: u64) {
         Ok(counts) => {
             let _ = write!(
                 check.message,
-                "; journal WAL {size}: {} restart writes, {} closes at {} tried ({} fell \
-                 short), {} bound checkpoints, {} reader warnings",
+                "; journal WAL {size}: {} WAL restart writes, {} WAL restarts, {} closes at {} \
+                 tried ({} fell short), {} bound checkpoints, {} reader warnings",
+                counts.restart_writes,
                 counts.restarts,
                 counts.closes,
                 mib(callgate_journal::WAL_CLOSE_AT),
@@ -531,6 +544,7 @@ fn note_wal(check: &mut Check, wal: &WalState, now_ms: u64) {
                 "close_at_bytes": callgate_journal::WAL_CLOSE_AT,
                 "totals_read": wal.counts.is_ok(),
                 "totals_error": wal.counts.as_ref().err(),
+                "restart_writes": wal.counts.as_ref().ok().map(|c| c.restart_writes),
                 "restarts": wal.counts.as_ref().ok().map(|c| c.restarts),
                 "closes": wal.counts.as_ref().ok().map(|c| c.closes),
                 "short_closes": wal.counts.as_ref().ok().map(|c| c.short_closes),
@@ -546,10 +560,17 @@ fn note_wal(check: &mut Check, wal: &WalState, now_ms: u64) {
 /// `check`, the config check, with `stranded` runs: a warning (a failure
 /// stays one), the fix, and their count in `details.suspended_runs`.
 fn warn_stranded(check: &mut Check, (count, why): (u64, &'static str)) {
-    let runs = if count == 1 {
-        "1 suspended run".to_owned()
+    // Only script runs are counted in passthrough, and the warning says so,
+    // so nobody reads the number as every waiting run (#390).
+    let kind = if why == PASSTHROUGH_STRANDS_SCRIPTS {
+        "suspended script run"
     } else {
-        format!("{count} suspended runs")
+        "suspended run"
+    };
+    let runs = if count == 1 {
+        format!("1 {kind}")
+    } else {
+        format!("{count} {kind}s")
     };
     let _ = write!(check.message, "; {runs}, and {why}");
     if check.status == Status::Ok {
@@ -1873,6 +1894,44 @@ mod tests {
         assert_eq!(check.details["interrupted_runs"], 1);
     }
 
+    /// Finding 1 of the architect's read of #396 at `178378a6`, and its
+    /// answer: a script's claimer with no worker in time ends its claim at
+    /// once, the row still taken with a lease of 0. It did not stop
+    /// mid-way, so the config check does not count it as interrupted, now
+    /// or later; a claim past its lease still is counted.
+    #[tokio::test]
+    async fn app_006_doctor_does_not_count_a_claim_ended_at_once() {
+        let dir = tempfile::tempdir().expect("dir");
+        let loaded = stranded_config(dir.path(), "[approvals]\nchannels = [\"terminal\"]\n");
+        suspend(dir.path(), "run_1").await;
+        suspend(dir.path(), "run_2").await;
+        let store = SqliteStore::open(dir.path().join("journal.db"))
+            .await
+            .expect("journal");
+        let claim = callgate_journal::Claim {
+            claimer: "srv_a".to_owned(),
+            now_ms: 10,
+        };
+        let row = store
+            .take_suspended("run_1", "apr_1", &claim)
+            .await
+            .expect("claimed")
+            .expect("a row");
+        assert!(
+            store.end_lease("run_1", &row.held()).await.expect("ended"),
+            "the claim was not ended"
+        );
+        let lease = 10 + 1_000 + callgate_journal::LEASE_GRACE_MS;
+        assert_eq!(interrupted_runs(&loaded, lease).await, None);
+        assert_eq!(interrupted_runs(&loaded, u64::MAX / 2).await, None);
+        store
+            .take_suspended("run_2", "apr_1", &claim)
+            .await
+            .expect("claimed")
+            .expect("a row");
+        assert_eq!(interrupted_runs(&loaded, lease).await, Some(1));
+    }
+
     /// Q4 on #280: runs suspended while a channel was configured, and a
     /// config that no longer has one, are named by the config check, with
     /// the fix; a config that keeps them resumable is not warned.
@@ -1936,6 +1995,78 @@ mod tests {
                 2,
                 "`[expose] mode` is passthrough, which offers no `resume_run`"
             ))
+        );
+    }
+
+    /// Journals run `run`'s start in the journal at `dir`, as `serve` does
+    /// before it stores a run.
+    async fn started(dir: &Path, run: callgate_journal::RunRecord) {
+        let store = SqliteStore::open(dir.join("journal.db"))
+            .await
+            .expect("journal");
+        let journal = callgate_journal::Journal::new(
+            std::sync::Arc::new(store),
+            callgate_journal::JournalConfig::default(),
+        );
+        journal.run_started(run).await;
+        journal.flush().await.expect("flushed");
+    }
+
+    /// The architect's ruling on #396 (#390): in passthrough with a
+    /// channel, a stored script run cannot be continued (no `resume_run`,
+    /// no `execute_code`), and a stored one-call run can, by making the same
+    /// call again. Only the script run is stranded: `doctor` counts it
+    /// alone and names it a script run. With no channel nothing is kept to
+    /// continue either kind, and every stored run is counted, as runs.
+    #[tokio::test]
+    async fn app_002_doctor_in_passthrough_counts_only_script_runs_as_stranded() {
+        let dir = tempfile::tempdir().expect("dir");
+        let passthrough = stranded_config(
+            dir.path(),
+            "[approvals]\nchannels = [\"terminal\"]\n\n[expose]\nmode = \"passthrough\"\n",
+        );
+        started(
+            dir.path(),
+            callgate_journal::RunRecord::new("run_script", "python").mode("code"),
+        )
+        .await;
+        started(
+            dir.path(),
+            callgate_journal::RunRecord::without_script("run_direct").mode("direct"),
+        )
+        .await;
+        started(
+            dir.path(),
+            callgate_journal::RunRecord::without_script("run_passthrough").mode("passthrough"),
+        )
+        .await;
+        for run_id in ["run_script", "run_direct", "run_passthrough"] {
+            suspend(dir.path(), run_id).await;
+        }
+
+        let stranded = stranded_runs(&passthrough).await;
+        assert_eq!(
+            stranded,
+            Some((
+                1,
+                "`[expose] mode` is passthrough, which offers no `resume_run`"
+            ))
+        );
+        let mut check = Check::new("config", Status::Ok, "./callgate.toml: 0 servers, 1 rule")
+            .details(json!({"file": "./callgate.toml"}));
+        warn_stranded(&mut check, stranded.expect("stranded"));
+        assert_eq!(check.status, Status::Warn);
+        assert_eq!(
+            check.message,
+            "./callgate.toml: 0 servers, 1 rule; 1 suspended script run, and `[expose] mode` is \
+             passthrough, which offers no `resume_run`"
+        );
+        assert_eq!(check.details["suspended_runs"], 1);
+
+        let none = stranded_config(dir.path(), "[expose]\nmode = \"passthrough\"\n");
+        assert_eq!(
+            stranded_runs(&none).await,
+            Some((3, "no approval channel configured"))
         );
     }
 

@@ -897,15 +897,26 @@ impl Loaded {
         self.policy.can_ask() && !self.approvals.channels.is_empty()
     }
 
-    /// Whether `serve` keeps the store of runs suspended for approval and
-    /// offers `resume_run` (APP-006): in code mode, once `[approvals]
-    /// channels` names a channel, whether or not the policy can ask now. A
-    /// run stored while the policy asked is then resumed after a change
-    /// that stops it asking, and gets the new verdict (Q4 on #280, which
-    /// amends ruling 2 on #215 for this case). Static, as
-    /// [`approvals_in_use`](Self::approvals_in_use) is.
+    /// Whether `serve` keeps the store of runs suspended for approval
+    /// (APP-006): once `[approvals] channels` names a channel, whether or
+    /// not the policy can ask now. A run stored while the policy asked is
+    /// then resumed after a change that stops it asking, and gets the new
+    /// verdict (Q4 on #280, which amends ruling 2 on #215 for this case).
+    /// In every mode: a direct or passthrough call that waits past the
+    /// short wait is stored as a one-call run, and the same call resumes it
+    /// (#390, where the architect ruled one rule for every mode). Static,
+    /// as [`approvals_in_use`](Self::approvals_in_use) is.
     pub fn keeps_suspended_runs(&self) -> bool {
-        self.expose != ExposeMode::Passthrough && !self.approvals.channels.is_empty()
+        !self.approvals.channels.is_empty()
+    }
+
+    /// Whether `serve` offers `resume_run` (APP-006): where it keeps
+    /// stored runs ([`keeps_suspended_runs`](Self::keeps_suspended_runs)),
+    /// except in passthrough, which offers no meta-tools; there the same
+    /// call resumes its one-call run (#390), and a script's run stored by
+    /// another mode cannot be resumed.
+    pub fn offers_resume_run(&self) -> bool {
+        self.expose != ExposeMode::Passthrough && self.keeps_suspended_runs()
     }
 
     /// Whether `serve` needs the approval binding key,

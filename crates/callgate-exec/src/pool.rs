@@ -160,21 +160,60 @@ impl Inner {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// Starts a worker (counted in `starting` by the caller) and records
-    /// the start.
-    async fn start_worker(&self) -> Result<Worker, ExecError> {
+    /// Starts a worker, counted in `starting` by the caller under
+    /// `counted`, and records the start. The count is taken back here,
+    /// under the same lock as the start's record, and `counted` with it; a
+    /// failed start wakes a checkout waiting for a slot, as `returned`
+    /// says.
+    async fn start_worker(&self, mut counted: Starting<'_>) -> Result<Worker, ExecError> {
         let began = Instant::now();
         let started = self.sandbox.spawn().await;
         let mut state = self.state();
         state.metrics.starting -= 1;
+        counted.armed = false;
         match &started {
             Ok(_) => {
                 state.metrics.started += 1;
                 state.metrics.last_start = began.elapsed();
             }
-            Err(_) => state.metrics.start_failures += 1,
+            Err(_) => {
+                state.metrics.start_failures += 1;
+                // Its slot is free again: a checkout waiting for one starts
+                // a worker itself, or reports why it cannot.
+                drop(state);
+                self.returned.notify_one();
+            }
         }
         started
+    }
+}
+
+/// A worker start counted in `starting`, from the count until
+/// [`Inner::start_worker`] takes it back. Dropped before that, because
+/// the future that started it was dropped mid-start (a claimer's give-up,
+/// L of the architect's review of #396; a dropped request), it takes the
+/// count back itself and wakes a checkout that waits for a slot, which
+/// may have seen this one as taken (the tester's L finding on #396,
+/// ruled in 8009420316). The half-started process goes with the spawn's
+/// future (`kill_on_drop`).
+struct Starting<'a> {
+    inner: &'a Inner,
+    armed: bool,
+}
+
+impl<'a> Starting<'a> {
+    /// A start the caller has just counted in `inner`'s `starting`.
+    fn counted(inner: &'a Inner) -> Self {
+        Self { inner, armed: true }
+    }
+}
+
+impl Drop for Starting<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.inner.state().metrics.starting -= 1;
+            self.inner.returned.notify_one();
+        }
     }
 }
 
@@ -212,7 +251,7 @@ impl WorkerPool {
         let mut starting = tokio::task::JoinSet::new();
         for _ in 0..options.size {
             let inner = inner.clone();
-            starting.spawn(async move { inner.start_worker().await });
+            starting.spawn(async move { inner.start_worker(Starting::counted(&inner)).await });
         }
         while let Some(started) = starting.join_next().await {
             let worker = started_worker(started)?;
@@ -249,7 +288,10 @@ impl WorkerPool {
                 start_one
             };
             if start_one {
-                let worker = self.inner.start_worker().await?;
+                let worker = self
+                    .inner
+                    .start_worker(Starting::counted(&self.inner))
+                    .await?;
                 self.inner.state().metrics.busy += 1;
                 return Ok(PooledWorker::new(&self.inner, worker));
             }
@@ -328,8 +370,14 @@ impl Drop for PooledWorker {
         state.metrics.starting += 1;
         drop(state);
         let inner = self.inner.clone();
+        // The guard is made inside the task: `Starting` borrows the `Inner`
+        // the task owns, so it cannot be made before the `spawn` without an
+        // owned form. Only a runtime shutting down drops a spawned task
+        // before its first poll, and then it leaves this count with the
+        // pool it belongs to (small item of the architect's read of #396 at
+        // `e838de3c`).
         runtime.spawn(async move {
-            if let Ok(worker) = inner.start_worker().await {
+            if let Ok(worker) = inner.start_worker(Starting::counted(&inner)).await {
                 inner.state().idle.push_back(worker);
             }
             // On a failed start, a waiting checkout starts one itself and
@@ -345,7 +393,43 @@ impl Executor for WorkerPool {
         request: RunRequest,
         host: &H,
     ) -> Result<RunOutcome, ExecError> {
-        let mut pooled = self.checkout_clean(host).await?;
+        let pooled = self.checkout_clean(host).await?;
+        Ok(self.run_on(pooled, request, host).await)
+    }
+}
+
+impl WorkerPool {
+    /// [`Executor::run`], only if a worker is checked out before `give_up`
+    /// ends: `Ok(None)` when it ends first, and the run never started. So a
+    /// resumed run that must start by an instant, to end within its claim's
+    /// lease, waits for a worker no longer than that (L of the architect's
+    /// review of #396 at `721a8899`). Once `give_up` has ended no worker is
+    /// taken, even a free one.
+    ///
+    /// # Errors
+    ///
+    /// As [`Executor::run`].
+    pub async fn run_started_by<H: ToolHost>(
+        &self,
+        request: RunRequest,
+        host: &H,
+        give_up: impl Future<Output = ()>,
+    ) -> Result<Option<RunOutcome>, ExecError> {
+        let pooled = tokio::select! {
+            biased;
+            () = give_up => return Ok(None),
+            pooled = self.checkout_clean(host) => pooled?,
+        };
+        Ok(Some(self.run_on(pooled, request, host).await))
+    }
+
+    /// Runs `request` for `host` on `pooled`, a worker checked out for it.
+    async fn run_on<H: ToolHost>(
+        &self,
+        mut pooled: PooledWorker,
+        request: RunRequest,
+        host: &H,
+    ) -> RunOutcome {
         let mut run = Run {
             request: &request,
             calls: 0,
@@ -375,11 +459,9 @@ impl Executor for WorkerPool {
             let seq = u64::from(run.calls) + 1;
             host.stray(seq, stray(&found, Outside::AfterEnd)).await;
         }
-        Ok(outcome)
+        outcome
     }
-}
 
-impl WorkerPool {
     /// [`checkout`](Self::checkout), for a run of `host`: a worker that
     /// sent anything while idle, before its `start` (#135), is killed and
     /// reported, and another one taken.
@@ -1284,6 +1366,85 @@ mod tests {
             .expect("callgate-worker is built (cargo nextest run builds it)")
     }
 
+    /// The architect's ruling on the tester's L finding on #396
+    /// (`178378a6`): a checkout dropped while it starts a worker takes its
+    /// count back and wakes a checkout that waits for that slot, which then
+    /// starts a worker itself, with no other event. The pool of one starts
+    /// with a copy of the real worker, and that worker leaves it with no
+    /// replacement. The copy's path then holds a program that never says
+    /// `ready`, so the first checkout's start stays pending (up to
+    /// `READY_LIMIT`, 10 s) while the second waits. The real worker is put
+    /// back before the first is dropped. Before, the first's `starting` was
+    /// never taken back and the second waited for good.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn app_006_a_checkout_dropped_mid_start_wakes_one_waiting_for_its_slot() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("callgate-worker");
+        let put = |content: &[u8]| {
+            let next = dir.path().join("next");
+            std::fs::write(&next, content).expect("write the worker");
+            std::fs::set_permissions(&next, std::fs::Permissions::from_mode(0o755))
+                .expect("make it executable");
+            std::fs::rename(&next, &path).expect("replace the worker");
+        };
+        let real = std::fs::read(worker_path()).expect("the worker binary");
+        put(&real);
+        let root = tempfile::tempdir().expect("scratch root");
+        let pool = WorkerPool::start(Sandbox::new(&path).scratch_root(root.path()), 1)
+            .await
+            .expect("the pool");
+        // Its one worker leaves, dropped where no runtime runs, so no
+        // replacement starts.
+        let mut only = pool.checkout().await.expect("a worker");
+        only.discard(Kill::Stopped);
+        std::thread::spawn(move || drop(only))
+            .join()
+            .expect("dropped");
+        assert_eq!(pool.metrics().idle + pool.metrics().busy, 0);
+        put(b"#!/bin/sh\nexec /bin/sleep 30\n");
+
+        let first = tokio::spawn({
+            let pool = pool.clone();
+            async move { pool.checkout().await.map(drop) }
+        });
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while pool.metrics().starting == 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the first checkout never started a worker"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let second = tokio::spawn({
+            let pool = pool.clone();
+            async move { pool.checkout().await }
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            !second.is_finished(),
+            "the second did not wait for the slot"
+        );
+        assert!(
+            !first.is_finished(),
+            "the first's start did not stay pending"
+        );
+        put(&real);
+        first.abort();
+        assert!(first.await.is_err_and(|e| e.is_cancelled()));
+
+        let got = tokio::time::timeout(Duration::from_secs(8), second)
+            .await
+            .expect("the second checkout was never woken")
+            .expect("the task")
+            .expect("a worker");
+        let metrics = pool.metrics();
+        assert_eq!((metrics.busy, metrics.starting), (1, 0), "{metrics:?}");
+        drop(got);
+    }
+
     async fn pool(size: usize) -> (WorkerPool, tempfile::TempDir) {
         let root = tempfile::tempdir().expect("scratch root");
         let sandbox = Sandbox::new(worker_path()).scratch_root(root.path());
@@ -2013,6 +2174,90 @@ mod tests {
             .await
             .expect("ran");
         assert!(matches!(outcome, RunOutcome::Done { .. }), "{outcome:?}");
+    }
+
+    /// L of the architect's review of #396 at `721a8899`: a run that gives
+    /// up waiting for a worker while the pool is starting one for it leaves
+    /// the pool able to start workers. `run_started_by` drops its checkout
+    /// when `give_up` ends; dropped inside `start_worker`, the start it
+    /// counted in `starting` must not stay counted, or `live()` stays one
+    /// over and a pool of one never starts a worker again.
+    #[tokio::test]
+    async fn app_006_a_give_up_during_a_worker_start_keeps_the_pools_slot() {
+        let (pool, _root) = pool(1).await;
+        let host = Host::default();
+        // The one worker goes, so the next checkout starts one. Dropped on
+        // a thread with no runtime, it starts no replacement in the
+        // background: the checkout below starts the worker itself.
+        let mut pooled = pool.checkout().await.expect("checkout");
+        pooled.discard(Kill::Crash);
+        std::thread::spawn(move || drop(pooled))
+            .join()
+            .expect("the worker dropped");
+        let metrics = pool.metrics();
+        assert_eq!(
+            (metrics.idle, metrics.busy, metrics.starting),
+            (0, 0, 0),
+            "{metrics:?}"
+        );
+        let request = RunRequest::new("run-given-up", Language::Python, "x = 1\nx");
+        let outcome = pool
+            .run_started_by(request, &host, tokio::time::sleep(Duration::from_millis(1)))
+            .await
+            .expect("no error");
+        assert!(
+            outcome.is_none(),
+            "the worker started within 1 ms, so the give-up did not land in its start"
+        );
+        let metrics = pool.metrics();
+        assert_eq!(
+            metrics.starting, 0,
+            "a start the give-up dropped is still counted: {metrics:?}"
+        );
+        let request = RunRequest::new("run-after", Language::Python, "x = 1\nx");
+        let ran = tokio::time::timeout(Duration::from_secs(30), pool.run(request, &host)).await;
+        let outcome = ran
+            .unwrap_or_else(|_| panic!("no worker in 30 s after a give-up: {:?}", pool.metrics()))
+            .expect("ran");
+        assert!(matches!(outcome, RunOutcome::Done { .. }), "{outcome:?}");
+    }
+
+    /// Finding 3 of the architect's read of #396 at `178378a6` (8009769789):
+    /// once `give_up` has ended, `run_started_by` takes no worker, even a
+    /// free one. A pool of one with its worker idle and a `give_up` already
+    /// ended: the run does not start, and the worker stays idle and unused.
+    /// It holds at `178378a6` by reading (the `select!` is biased to
+    /// `give_up`); the test keeps it.
+    #[tokio::test]
+    async fn app_006_a_free_worker_past_give_up_is_not_taken() {
+        let (pool, _root) = pool(1).await;
+        let host = Host::default();
+        let before = pool.metrics();
+        assert_eq!(
+            (before.idle, before.busy, before.starting),
+            (1, 0, 0),
+            "{before:?}"
+        );
+        let request = RunRequest::new("run-past", Language::Python, "print('ran')");
+        let outcome = pool
+            .run_started_by(request, &host, std::future::ready(()))
+            .await
+            .expect("no error");
+        assert!(
+            outcome.is_none(),
+            "a run started past its give-up: {outcome:?}"
+        );
+        let after = pool.metrics();
+        assert_eq!(
+            (after.idle, after.busy, after.starting),
+            (1, 0, 0),
+            "{after:?}"
+        );
+        assert_eq!(after.started, before.started, "{after:?}");
+        assert!(
+            host.output.lock().expect("output").is_empty(),
+            "the script ran"
+        );
     }
 
     #[tokio::test]

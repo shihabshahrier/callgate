@@ -2414,23 +2414,9 @@ async fn app_008_a_denied_stored_run_counts_without_a_resume() {
 
 /// The denials conversation `key` has counted, as the store holds them.
 async fn denials_counted(setup: &Setup, key: &str) -> Option<i64> {
-    let pool = sqlx::sqlite::SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect_with(
-            sqlx::sqlite::SqliteConnectOptions::new()
-                .filename(setup.path().join("journal.db"))
-                .read_only(true),
-        )
-        .await
-        .expect("open the store read-only");
-    let counted = sqlx::query_scalar("SELECT denials FROM conversations WHERE key = ?")
-        .bind(key)
-        .fetch_optional(&pool)
-        .await
-        .expect("read the conversation");
-    pool.close().await;
-    counted
+    crate::support::denials_counted(setup.path(), key).await
 }
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_008_a_sweep_counts_each_refused_request_of_a_stored_batch() {
     // Ruling 2 on #291 (`end_refused`): [ask 1, ask 2], both denied after
@@ -2975,6 +2961,29 @@ async fn claimed(setup: &Setup, run_id: &str) -> Option<bool> {
     taken.map(|taken| taken != 0)
 }
 
+/// Run `run_id`'s stored row's claim, `None` once it is gone: whether it
+/// is taken, by which claimer, and until when. The claimer names its
+/// process, so a claim by another `serve` differs.
+async fn claim_of(setup: &Setup, run_id: &str) -> Option<(bool, Option<String>, i64)> {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(setup.path().join("journal.db"))
+                .read_only(true),
+        )
+        .await
+        .expect("open the store read-only");
+    let claim: Option<(i64, Option<String>, i64)> =
+        sqlx::query_as("SELECT taken, claimer, lease_until_ms FROM suspended WHERE run_id = ?")
+            .bind(run_id)
+            .fetch_optional(&pool)
+            .await
+            .expect("read the stored run");
+    pool.close().await;
+    claim.map(|(taken, claimer, lease)| (taken != 0, claimer, lease))
+}
+
 /// What is left of run `run_id`'s stored row once its run ended: `None`
 /// if the row is gone; else whether it keeps an answer, and whether that
 /// answer is a kept refusal, with its end in `suspended_refusals`. A
@@ -3182,9 +3191,11 @@ async fn answer_in(listen: &str, id: &str, answer: &str, what: &str) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_008_a_stored_row_with_an_answer_is_never_ended_again() {
     // F1 of the re-check of #291 at `fc0021d5`: a run that ends while its
-    // ask waits keeps its stored row, with its answer, unclaimed. A stored
-    // row with an answer is an ended run: it is never claimed, never swept
-    // and never ended again, and a resume of it returns the kept answer.
+    // ask waits keeps its stored row, with its answer, claimed only by its
+    // own end (rule 3 of B of the architect's review of #396: a live run
+    // claims its row to end it). A stored row with an answer is an ended
+    // run: it is never claimed again, never swept and never ended again,
+    // and a resume of it returns the kept answer.
     // The request is then denied through `serve`'s own channel (which
     // wakes the sweep), or left to expire.
     //
@@ -3208,10 +3219,12 @@ async fn app_008_a_stored_row_with_an_answer_is_never_ended_again() {
         assert_eq!(asked, run_id, "{refusal}");
         let _ = finished_within(&setup, &run_id, Duration::from_secs(30)).await;
         ended_once(&setup, &run_id, LIMIT_END, refusal).await;
-        assert_eq!(
-            claimed(&setup, &run_id).await,
-            Some(false),
-            "{refusal}: the ended run's row is not stored, unclaimed"
+        let ended_claim = claim_of(&setup, &run_id).await;
+        assert!(
+            ended_claim
+                .as_ref()
+                .is_some_and(|(taken, claimer, _)| *taken && claimer.is_some()),
+            "{refusal}: the ended run's row is not stored, claimed by its end: {ended_claim:?}"
         );
         if refusal == "deny" {
             answer_in(&listen, &id, "deny", refusal).await;
@@ -3245,9 +3258,9 @@ async fn app_008_a_stored_row_with_an_answer_is_never_ended_again() {
         assert_eq!(code_of(&resumed), "limit_exceeded", "{refusal}: {resumed}");
         ended_once(&setup, &run_id, LIMIT_END, refusal).await;
         assert_eq!(
-            claimed(&setup, &run_id).await,
-            Some(false),
-            "{refusal}: the row and its answer are not kept, unclaimed"
+            claim_of(&setup, &run_id).await,
+            ended_claim,
+            "{refusal}: the row and its answer are not kept, under its end's claim alone"
         );
         assert_eq!(setup.received("refund"), 0, "{refusal}: a refund was sent");
     }
@@ -5061,4 +5074,100 @@ async fn app_008_a_retry_that_loses_its_claim_to_a_later_request_is_told_its_own
     assert_ne!(r3["isError"], json!(true), "R3: {r3}");
     assert_eq!(setup.received("refund"), 2, "A and B, each once");
     assert_eq!(setup.received("slow"), 2, "each `slow` once");
+}
+
+/// E of the architect's review of #396 at `721a8899`: the end at a stored run's
+/// `denials_per_run`th denial checks its claim, as every other end does. Run S
+/// asks for a refund and is stored; once it is approved, claimer A (the first
+/// `serve`) replays it: the refund goes out, and its next call, `blocked`, is
+/// the run's first denial, with `denials_per_run = 1`. A is held right before
+/// its check (`run_ending`) while its whole lease passes. Claimer B, in a
+/// second `serve` (its start-up sweep, or a resume), takes the run, replays it
+/// to the same denial and ends it. A goes on: its claim no longer holds the
+/// row, so it journals no end and answers as `lost_claim` does, with B's kept
+/// end. Before, that end journaled A's `run_finished` with no check (A never
+/// reached `run_ending`), and the chain held two.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_e_a_stale_claimers_denial_end_is_not_journaled() {
+    // Its request stays valid past A's lease, so B replays the approved
+    // call rather than ending the run with it unused.
+    let setup = Setup::new("denials_per_run = 1", "10m", "");
+    with_approvals(&setup, "short_wait = \"0s\"");
+    let clock = setup.path().join("clock");
+    set_clock(&clock, 0);
+    let holds = setup.path().join("holds");
+    std::fs::create_dir(&holds).expect("the holds directory");
+    let hook = format!("hold:run_ending:{}", holds.display());
+    let clock_env = ("CALLGATE_TEST_CLOCK", clock.to_str().expect("a UTF-8 path"));
+    let (child, client) = setup
+        .serve(&[clock_env, ("CALLGATE_TEST_STORE", &hook)])
+        .await;
+    let mut watch = setup.watch();
+    let pending = script(
+        &client,
+        "c-1",
+        aliased!("refund(n=1)\nblocked()\nprint('x')\n"),
+    )
+    .await;
+    assert_eq!(code_of(&pending), "approval_pending", "{pending}");
+    let run_id = run_id_of(&pending);
+    let request = watch.next().await;
+    watch.answer(&request, "approve").await;
+    // A resumes once the answer is in (the watcher's answer is stored a
+    // moment after it is given), and is held at its check.
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    let mut stale = send(&client, "c-1", "resume_run", json!({"run_id": run_id}));
+    while !holds.join("run_ending-held").exists() {
+        if stale.is_finished() {
+            let answer = stale.await.expect("task");
+            assert_eq!(
+                code_of(&answer),
+                "approval_pending",
+                "A ended without checking its claim: {answer}"
+            );
+            stale = send(&client, "c-1", "resume_run", json!({"run_id": run_id}));
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "A never reached run_ending"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // Past A's lease (its 60 s window, the 30 s wall time and the 30 s
+    // grace), before its request's expiry.
+    set_clock(&clock, 300);
+    // The second `serve` takes the run, by its start-up sweep or by this
+    // resume, and ends it; a resume while it runs is `run_resuming`.
+    let (second, other) = setup.serve(&[clock_env]).await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    let current = loop {
+        let answer = send(&other, "c-1", "resume_run", json!({"run_id": run_id}))
+            .await
+            .expect("task");
+        if code_of(&answer) != "run_resuming" {
+            break answer;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "B still runs after 60 s: {answer}"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    stop(second, other).await;
+    std::fs::write(holds.join("run_ending-release"), b"").expect("release");
+    let stale = stale.await.expect("task");
+    stop(child, client).await;
+    assert_eq!(code_of(&current), "too_many_denials", "B: {current}");
+    assert_eq!(
+        code_of(&stale),
+        "too_many_denials",
+        "A answers with B's kept end: {stale}"
+    );
+    assert_eq!(setup.received("refund"), 1, "the refund was sent again");
+    let finished: Vec<_> = journal_entries(setup.path())
+        .await
+        .into_iter()
+        .filter(|e| e.run_id == run_id && e.kind == EntryKind::RunFinished)
+        .collect();
+    assert_eq!(finished.len(), 1, "{finished:#?}");
 }
