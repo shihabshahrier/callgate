@@ -8,6 +8,13 @@
 //! environment, its three standard descriptors), checks a real script,
 //! and then, while it waits for the next request, every thread under
 //! `/proc/<pid>/task/` shows `Seccomp: 2` (filtering) and `NoNewPrivs: 1`.
+//!
+//! Tests a and b of the architect's rule 8045485017 on the checker's side,
+//! and the ruling 8044945570 (its own stack): the same binary, under a
+//! shell's `ulimit -s` of 8 MiB and of 256 KiB, answers the four shapes
+//! whose trees the scan underestimates, at the largest script, as not
+//! checked (bounds), checks the deepest script the bounds admit, and exits
+//! with success, so no stack limit it inherits decides a check.
 
 #![cfg(target_os = "linux")]
 
