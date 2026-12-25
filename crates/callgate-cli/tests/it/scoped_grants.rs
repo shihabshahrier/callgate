@@ -5104,7 +5104,7 @@ async fn app_004_a_claimer_that_lost_its_run_to_another_serve_seals_and_journals
     child_a.start_kill().expect("kill A");
     let _ = child_a.wait().await;
     drop(client_a);
-    assert!(a.is_ok(), "A did not return in time");
+    assert!(matches!(a, Ok(Ok(_))), "A did not answer: {a:?}");
     assert_eq!(sealed, None, "A sealed an expiry in B's run (A: {a:?})");
     assert_eq!(
         grant_records(&entries),
