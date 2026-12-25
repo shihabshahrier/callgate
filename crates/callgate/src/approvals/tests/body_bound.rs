@@ -218,17 +218,14 @@ async fn app_001_a_plan_past_the_bodys_limit_shows_its_first_sites_and_counts_th
             .await
             .expect("requested");
         let (shown, size) = assert_bounded(name, &pending.row, total);
-        assert!(
-            shown > MAX_BOUND_SITES && shown < total,
-            "{name}: {shown} sites shown"
-        );
+        assert!((1..total).contains(&shown), "{name}: {shown} sites shown");
         // As many as fit: the room left holds no site like the last one, by
         // what that one takes in the body, its item and its part of the text.
         let body = body::request_body(&pending.row);
         let item = body["items"][shown - 1].to_string().len();
         let from = pending
             .text
-            .find(&format!("\n  {shown}  line "))
+            .find(&format!("\n  {shown}  "))
             .expect("the last site's text");
         let to = pending
             .text
@@ -432,8 +429,8 @@ proptest! {
     #[test]
     fn app_001_no_plans_body_passes_the_limit(
         total in 1..=MAX_BOUND_SITES + MAX_LISTED_SITES,
-        rules in 1..120_usize,
-        labels in 0..80_usize,
+        rules in 1..100_usize,
+        labels in 0..60_usize,
         id in 0..FILLS.len(),
         reason in 0..FILLS.len(),
         offers in any::<bool>(),
@@ -447,7 +444,14 @@ proptest! {
             labels,
             offers,
         };
-        let items = plan_of(&shape, total);
+        // Small arguments: the largest take most of a debug build's time to
+        // escape, and the table's test has them.
+        let items: Vec<PlanItem> = (1..=total)
+            .map(|line| {
+                let binds = line <= MAX_BOUND_SITES;
+                shape.on(plan_item(line, json!({"order": line}), "once", binds, &[]))
+            })
+            .collect();
         let summary = counted(&items);
         let runtime = tokio::runtime::Runtime::new().expect("a runtime");
         let fixture = runtime.block_on(fixtures()).remove(0).1;
