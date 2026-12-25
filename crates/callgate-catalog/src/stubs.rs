@@ -49,8 +49,12 @@ const KWARGS: &str = "kwargs";
 /// since the check cannot tell which names the server takes. When in
 /// doubt, open. `dependencies` is draft-07's spelling of both
 /// `dependentSchemas` and `dependentRequired` (A-6 of the delta read of
-/// #251); `dependentRequired` alone admits no name.
+/// #251); `dependentRequired` alone admits no name. `$dynamicRef` and
+/// `$recursiveRef` are references the merge does not follow, as a remote
+/// `$ref` is (F9 of the architect's read of `6b650915`).
 const ADMITS_MORE: &[&str] = &[
+    "$dynamicRef",
+    "$recursiveRef",
     "anyOf",
     "oneOf",
     "patternProperties",
