@@ -975,7 +975,11 @@ impl Scripts {
             return error_result(&plan_changed(run_id, approval_id));
         }
         match engine.claim_plan(approval_id).await {
-            Ok(true) => {}
+            Ok(true) => {
+                if let Some(waits) = from.stored_waits() {
+                    waits.set_has_run(true);
+                }
+            }
             Ok(false) => {
                 calls.release(run_id, claim);
                 return error_result(&plan_claimed(run_id, approval_id));
@@ -1170,6 +1174,9 @@ impl Scripts {
                     // architect's review of #396 at `721a8899`).
                     PlanAnswer::Elsewhere { approval_id } => {
                         let_go(calls, run_id, stored.claim());
+                        if let Some(waits) = from.stored_waits() {
+                            waits.set_has_run(false);
+                        }
                         return Err(error_result(&plan_claimed(run_id, &approval_id)));
                     }
                     PlanAnswer::Stored {
