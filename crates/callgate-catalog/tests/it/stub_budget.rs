@@ -388,9 +388,9 @@ fn typ_001_a_module_of_10000_small_tools_is_written_within_5_s() {
     // F1 of the architect's design review of #353: undoing a stopped walk
     // costs what that walk claimed, not what the module holds. A module of
     // 10,000 tools (`listing_tools`' most), each with one string parameter,
-    // is written within 5 s in the test profile. On `main` that is well
-    // under a second; with a copy of the module's names per tool it is
-    // minutes, so the bound does not hang on the box's load.
+    // is written within 5 s in the test profile, on the CPU clock of the
+    // thread that writes it (#452): a path that only computes, so the time
+    // it waited for a CPU is no part of it (testing.md, "Budget tests").
     let tools: Vec<Tool> = (0..10_000)
         .map(|i| {
             tool(
@@ -399,8 +399,14 @@ fn typ_001_a_module_of_10000_small_tools_is_written_within_5_s() {
             )
         })
         .collect();
-    let (stub, took) = on_worker(Duration::from_secs(5), move || python_stub("svc", &tools))
-        .unwrap_or_else(|| panic!("no module stub of 10,000 tools within 5 s"));
+    // The 60 s are a hang guard, not the budget.
+    let ((stub, took), _) = on_worker(Duration::from_secs(60), move || {
+        let started = crate::search::running();
+        let stub = python_stub("svc", &tools);
+        (stub, crate::search::running().saturating_sub(started))
+    })
+    .expect("a module stub of 10,000 tools before the hang guard");
+    eprintln!("the module took {took:?} of its thread's CPU time");
     assert!(took < Duration::from_secs(5), "took {took:?}");
     for name in ["tool_00000", "tool_05000", "tool_09999"] {
         assert!(

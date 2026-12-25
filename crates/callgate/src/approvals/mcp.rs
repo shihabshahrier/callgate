@@ -37,7 +37,11 @@
 //!   that gave up says so ([`StoredWaits`]): it stored its run waiting on
 //!   the request. The retry then goes on as above, once the call has
 //!   ended. A call that went on with its run keeps its result for the
-//!   retry, whatever the store of stored runs says.
+//!   retry, whatever the store of stored runs says. A call that is ending
+//!   is waited for until `suspending_wait` after it said so, however late
+//!   the retry came; past that the retry gets `run_resuming` (#429). A
+//!   retry that ends for its client before its answer puts its call back
+//!   under the request, for the next retry with the same state.
 //! - **A plan's `requestState`** (APP-001, ruling on #288) names the run
 //!   whose script waits for its plan, signed for its own purpose. When runs
 //!   can be stored, the plan's run is stored while it waits (#397), and its
@@ -150,9 +154,11 @@ impl Waiting {
     }
 }
 
-/// The calls waiting for their client's answer, by request.
+/// The calls waiting for their client's answer, by request. A request has
+/// one call, or several when retries with one state overlapped and each
+/// ended for its client while it drove a call ([`McpChannel::keep`]).
 pub(crate) struct McpChannel {
-    waiting: Mutex<HashMap<String, Waiting>>,
+    waiting: Mutex<HashMap<String, Vec<Waiting>>>,
     /// How long a call that has ended is kept at least: [`KEEP_ENDED`].
     keep_ended: u64,
 }
@@ -178,7 +184,32 @@ impl McpChannel {
     /// keeps its result for the client's retry until the later of its
     /// request's expiry and [`KEEP_ENDED`] after it ended.
     pub(crate) fn sweep(&self, now_ms: u64) {
-        lock(&self.waiting).retain(|_, waiting| waiting.kept(now_ms, self.keep_ended));
+        lock(&self.waiting).retain(|_, calls| {
+            calls.retain(|waiting| waiting.kept(now_ms, self.keep_ended));
+            !calls.is_empty()
+        });
+    }
+
+    /// Keeps `waiting` for the next retry that answers request `id`, beside
+    /// any call kept for it already ([`leading`]).
+    fn keep(&self, id: String, waiting: Waiting) {
+        let mut kept = lock(&self.waiting);
+        let calls = kept.entry(id.clone()).or_default();
+        calls.push(waiting);
+        leading(&id, calls);
+    }
+
+    /// Takes the call kept for request `id`: of several, the one whose
+    /// answer is the run's, as far as it is known now ([`leading`]).
+    fn take(&self, id: &str) -> Option<Waiting> {
+        let mut kept = lock(&self.waiting);
+        let calls = kept.get_mut(id)?;
+        leading(id, calls);
+        let taken = (!calls.is_empty()).then(|| calls.remove(0));
+        if calls.is_empty() {
+            kept.remove(id);
+        }
+        taken
     }
 
     /// The channel, keeping a call that has ended for `keep_ended` at least.
@@ -193,7 +224,7 @@ impl McpChannel {
     /// How many calls wait for their client's retry.
     #[cfg(test)]
     fn len(&self) -> usize {
-        lock(&self.waiting).len()
+        lock(&self.waiting).values().map(Vec::len).sum()
     }
 
     /// How many of them have ended.
@@ -201,8 +232,26 @@ impl McpChannel {
     fn ended(&self) -> usize {
         lock(&self.waiting)
             .values()
+            .flatten()
             .filter(|waiting| waiting.ended_ms.load(Ordering::SeqCst) != 0)
             .count()
+    }
+}
+
+/// Of `calls`, kept for one request `id`, leaves those whose answer can be
+/// the run's (B of the architect's read of #469 at `e7dcec2a`): the one that
+/// has the run, unless it stored it waiting on `id`; while none says so,
+/// those that still run, since one of them may yet claim it; and when none
+/// runs, the last. A call dropped here found the run in another's hands, or
+/// left it to another.
+fn leading(id: &str, calls: &mut Vec<Waiting>) {
+    let has_run = |call: &Waiting| call.stored.has_run() && !call.stored.on(id);
+    if calls.iter().any(has_run) {
+        calls.retain(has_run);
+    } else if calls.iter().any(Waiting::running) {
+        calls.retain(Waiting::running);
+    } else if calls.len() > 1 {
+        calls.drain(..calls.len() - 1);
     }
 }
 
@@ -430,7 +479,8 @@ impl Approver {
             return call(from.clone()).await.map(Into::into);
         }
         let waiting = self.start(from, call);
-        self.drive(mcp, waiting).await
+        waiting.stored.set_has_run(true);
+        self.drive(mcp, Driving::first(mcp, waiting)).await
     }
 
     /// Runs `call` for `from` as a task that hands its input requests to
@@ -512,7 +562,10 @@ impl Approver {
         }
         let id = state.approval_id.clone();
         let now = self.engine().now_ms();
-        let waiting = lock(&mcp.waiting).remove(&id);
+        // The call kept for the request, if any, is this retry's alone from
+        // here on, and goes back under the request whenever the retry ends
+        // without its answer (item 6 of the review of #469).
+        let kept = Driving::taken(mcp, &id, from);
         // A plan's request whose script's run is stored (#397): a stored
         // run's retry, below. A store that cannot tell refuses the retry,
         // and nothing is taken: on the path of a run not stored, the
@@ -521,12 +574,7 @@ impl Approver {
         let stored_plan = match (state.plan, state.run_id.as_deref(), resume) {
             (true, Some(run_id), Some(resume)) => match resume.stores(run_id).await {
                 Ok(stored) => stored,
-                Err(refused) => {
-                    if let Some(waiting) = waiting {
-                        lock(&mcp.waiting).insert(id, waiting);
-                    }
-                    return Ok(refused.into());
-                }
+                Err(refused) => return Ok(refused.into()),
             },
             _ => false,
         };
@@ -535,13 +583,14 @@ impl Approver {
         // the answer decides it, and the retried `execute_code` runs here,
         // under the plan, if it claims the plan first (APP-001, ruling on
         // #288).
-        if state.plan && !stored_plan && waiting.is_none() && state.expires_at_ms > now {
+        if state.plan && !stored_plan && kept.is_empty() && state.expires_at_ms > now {
             return match self.take(&id, retry.responses.get(KEY)).await {
                 Err(refused) => Ok(refused.into()),
                 Ok(Took::Left) => Ok(left_elsewhere().into()),
                 Ok(Took::Stored | Took::Decided) => {
                     let planned = self.start(from, call);
-                    self.drive(mcp, planned).await
+                    self.drive(mcp, Driving::started(mcp, &state, from, planned))
+                        .await
                 }
             };
         }
@@ -561,24 +610,19 @@ impl Approver {
         // or the other way round, and so take a path the join did not
         // decide for (item 6 of the delta read of #466 at `b757a8dd`).
         // With no call kept here, `gone` is whether the request has no row.
-        let running = waiting.as_ref().is_some_and(Waiting::running);
+        let running = kept.waiting().is_some_and(Waiting::running);
         let resumes = state.run_id.is_some()
             && resume.is_some()
             && !running
             && (!state.plan || stored_plan)
             && state.expires_at_ms > now;
         let gone = resumes
-            && waiting
-                .as_ref()
-                .is_none_or(|waiting| waiting.stored.on(&id))
+            && kept.waiting().is_none_or(|waiting| waiting.stored.on(&id))
             && matches!(self.engine().row(&id).await, Ok(None));
-        if waiting.is_some()
+        if !kept.is_empty()
             && !gone
             && let Err(withheld) = self.joined(&id, from, joins).await
         {
-            if let Some(waiting) = waiting {
-                lock(&mcp.waiting).insert(id, waiting);
-            }
             return Ok(withheld.into());
         }
         // A stored run whose call no longer runs here (it was suspended
@@ -591,18 +635,31 @@ impl Approver {
             && state.expires_at_ms > now
         {
             return self
-                .resume(mcp, retry, from, resume, &state, run_id, waiting, gone)
+                .resume(mcp, retry, from, resume, &state, run_id, kept, gone)
                 .await;
         }
         if state.expires_at_ms <= now {
-            // Too late to answer: the call's result while it is kept, and
-            // how its request ended otherwise (ruling (a)).
-            return match waiting {
-                Some(waiting) => self.drive(mcp, waiting).await,
-                None => Ok(self.ended(&id, now).await.into()),
-            };
+            // Too late to answer: how the request ended, when no call is
+            // kept (ruling (a)). A kept call is driven with the same bound
+            // as before the expiry when the state names a run, and one
+            // that ends saying its run was stored waiting on the request
+            // gives way to the stored run, where the store decides: its
+            // own `approval_pending` is never the answer (item 1 of the
+            // review of #469). A call that went on with its run keeps its
+            // answer.
+            if kept.is_empty() {
+                return Ok(self.ended(&id, now).await.into());
+            }
+            let bound = state.run_id.as_deref().map(|run_id| Suspending {
+                approval_id: &id,
+                run_id,
+                script: script.is_some(),
+            });
+            return self
+                .drive_kept(mcp, resume, &state, stored_plan, kept, bound, true)
+                .await;
         }
-        let Some(waiting) = waiting else {
+        if kept.is_empty() {
             // No call of this process waits: the answer is stored all the
             // same, and the process whose call waits takes it from there
             // (finding 4).
@@ -612,29 +669,62 @@ impl Approver {
                 Ok(Took::Decided) => self.ended(&id, now).await.into(),
                 Err(refused) => refused.into(),
             });
-        };
+        }
         let took = match self.take(&id, retry.responses.get(KEY)).await {
             Ok(took) => took,
-            Err(refused) => {
-                lock(&mcp.waiting).insert(id, waiting);
-                return Ok(refused.into());
-            }
+            Err(refused) => return Ok(refused.into()),
         };
-        let stored = waiting.stored.clone();
-        let answer = self.drive(mcp, waiting).await?;
-        // The call gave up its wait before the answer could reach it, and
-        // says so (#431): past its short wait, it stored its run and ended
-        // with `approval_pending`, the request now decided. The retry goes
-        // on as a stored run's retry does, now that the call has ended. A
-        // `cancel` leaves the run stored, and the call's answer stands. A
-        // call that went on with its run keeps its answer, whatever the
-        // store says (S1 of the review of #431's fix).
-        if !matches!(took, Took::Left)
-            && stored.on(&id)
+        // A call that is suspending has nothing left to wait for: the retry
+        // waits for its end for `suspending_wait` at most, and past it
+        // answers `run_resuming` for the run, never the call's
+        // `approval_pending` (#429). Not on a `cancel`, which leaves the
+        // request pending, so the call's answer is right.
+        let bound = match (&took, state.run_id.as_deref()) {
+            (Took::Left, _) | (_, None) => None,
+            (Took::Stored | Took::Decided, Some(run_id)) => Some(Suspending {
+                approval_id: &id,
+                run_id,
+                script: script.is_some(),
+            }),
+        };
+        let decided = !matches!(took, Took::Left);
+        self.drive_kept(mcp, resume, &state, stored_plan, kept, bound, decided)
+            .await
+    }
+
+    /// The kept call of a retry with `state`, driven within `bound`
+    /// ([`drive_within`](Self::drive_within)), and what the retry answers
+    /// then. When the call gave up its wait before the answer could reach
+    /// it, it says so (#431): past its short wait, it stored its run and
+    /// ended with `approval_pending`, the request now `decided` (or past
+    /// its expiry). The retry goes on as a stored run's retry does, now
+    /// that the call has ended. A `cancel` leaves the run stored, and the
+    /// call's answer stands. A call that went on with its run keeps its
+    /// answer, whatever the store says (S1 of the review of #431's fix).
+    #[allow(clippy::too_many_arguments)]
+    async fn drive_kept(
+        self: &Arc<Self>,
+        mcp: &McpChannel,
+        resume: Option<&dyn Resume>,
+        state: &RequestState,
+        stored_plan: bool,
+        kept: Driving<'_>,
+        bound: Option<Suspending<'_>>,
+        decided: bool,
+    ) -> Result<CallToolResponse, ErrorData> {
+        let id = state.approval_id.as_str();
+        let stored = kept.waiting().map(|waiting| waiting.stored.clone());
+        let from = kept.from.clone();
+        let answer = match self.drive_within(mcp, kept, bound).await? {
+            Driven::Answer(answer) => answer,
+            Driven::Bounded(still) => return Ok(still),
+        };
+        if decided
+            && stored.is_some_and(|stored| stored.on(id))
             && let (Some(run_id), Some(resume)) = (state.run_id.as_deref(), resume)
             && (!state.plan || stored_plan)
         {
-            return self.stored_retry(mcp, from, resume, &id, run_id).await;
+            return self.stored_retry(mcp, &from, resume, state, run_id).await;
         }
         Ok(answer)
     }
@@ -656,7 +746,7 @@ impl Approver {
         resume: &dyn Resume,
         state: &RequestState,
         run_id: &str,
-        waiting: Option<Waiting>,
+        mut kept: Driving<'_>,
         gone: bool,
     ) -> Result<CallToolResponse, ErrorData> {
         let id = state.approval_id.as_str();
@@ -667,37 +757,35 @@ impl Approver {
         // dropped, and its `approval_pending` is no answer to give (item 1
         // of the review of #466). A call that went on is not dropped here.
         if gone {
-            drop(waiting);
-            return self.stored_retry(mcp, from, resume, id, run_id).await;
+            drop(kept.take());
+            return self.stored_retry(mcp, from, resume, state, run_id).await;
         }
         match self.take(id, retry.responses.get(KEY)).await {
-            Err(refused) => {
-                if let Some(waiting) = waiting {
-                    lock(&mcp.waiting).insert(id.to_owned(), waiting);
-                }
-                return Ok(refused.into());
-            }
+            Err(refused) => return Ok(refused.into()),
             // Left to the other channels: the run stays stored, waiting.
             Ok(Took::Left) => {
-                return match waiting {
-                    Some(waiting) => self.drive(mcp, waiting).await,
+                return match (kept.is_empty(), state.plan) {
+                    (false, _) => self.drive(mcp, kept).await,
                     // A stored plan's state says it is a plan's (#397).
-                    None if state.plan => {
+                    (true, true) => {
                         Ok(crate::suspend::plan_waiting(run_id, id, state.expires_at_ms).into())
                     }
-                    None => Ok(crate::suspend::waiting(run_id, id, state.expires_at_ms).into()),
+                    (true, false) => {
+                        Ok(crate::suspend::waiting(run_id, id, state.expires_at_ms).into())
+                    }
                 };
             }
             Ok(Took::Stored | Took::Decided) => {}
         }
         // A call kept here that went on with its run, and ended, keeps its
         // answer, whatever the store says (S1 of the review of #431's fix).
-        if let Some(waiting) = waiting
-            && !waiting.stored.on(id)
-        {
-            return self.drive(mcp, waiting).await;
+        if kept.waiting().is_some_and(|waiting| !waiting.stored.on(id)) {
+            return self.drive(mcp, kept).await;
         }
-        self.stored_retry(mcp, from, resume, id, run_id).await
+        // The call's own answer gives way to the stored run's: it is not
+        // kept for the next retry.
+        drop(kept.take());
+        self.stored_retry(mcp, from, resume, state, run_id).await
     }
 
     /// [`went_on`](Self::went_on), or, when the retry has neither a next
@@ -709,12 +797,15 @@ impl Approver {
         mcp: &McpChannel,
         from: &CallContext,
         resume: &dyn Resume,
-        id: &str,
+        state: &RequestState,
         run_id: &str,
     ) -> Result<CallToolResponse, ErrorData> {
-        match self.went_on(mcp, from, resume, id, run_id).await {
+        match self.went_on(mcp, from, resume, state, run_id).await {
             Some(went_on) => went_on,
-            None => Ok(self.ended(id, self.engine().now_ms()).await.into()),
+            None => Ok(self
+                .ended(&state.approval_id, self.engine().now_ms())
+                .await
+                .into()),
         }
     }
 
@@ -730,9 +821,10 @@ impl Approver {
         mcp: &McpChannel,
         from: &CallContext,
         resume: &dyn Resume,
-        id: &str,
+        state: &RequestState,
         run_id: &str,
     ) -> Option<Result<CallToolResponse, ErrorData>> {
+        let id = state.approval_id.as_str();
         if let Some(next) = resume.next_open(run_id, id).await
             && let Ok(Some(row)) = self.engine().row(&next).await
             && let Some(asked) = self.input_required(&row, true)
@@ -741,7 +833,10 @@ impl Approver {
         }
         let replay = resume.claim(run_id, id).await?;
         let replaying = self.start(from, move |from| async move { Ok(replay(from).await) });
-        Some(self.drive(mcp, replaying).await)
+        Some(
+            self.drive(mcp, Driving::started(mcp, state, from, replaying))
+                .await,
+        )
     }
 
     /// Joins the run whose call asked request `id` to `from`'s
@@ -791,17 +886,96 @@ impl Approver {
     async fn drive(
         self: &Arc<Self>,
         mcp: &McpChannel,
-        mut waiting: Waiting,
+        driving: Driving<'_>,
     ) -> Result<CallToolResponse, ErrorData> {
+        match self.drive_within(mcp, driving, None).await? {
+            Driven::Answer(answer) | Driven::Bounded(answer) => Ok(answer),
+        }
+    }
+
+    /// [`drive`](Self::drive), for a retry that took its answer: with
+    /// `bound`, a call that is suspending (it gave up a wait for good, and
+    /// stores its run and ends) is waited for until `suspending_wait` after
+    /// it said so, not after the retry came (#429; item 2 of the review of
+    /// #469). Past it, the call is kept for the next retry, as a call that
+    /// asks is, and the answer is `run_resuming` for its run
+    /// ([`Driven::Bounded`]).
+    ///
+    /// The call is the retry's alone while it drives it, in a [`Driving`]:
+    /// when the retry ends for its client first (the client cancelled it,
+    /// or its session ended), the call goes back under the request the
+    /// retry answered, and the next retry with the same state gets what it
+    /// has. The retry's own answer then reaches no one: rmcp drops it. A
+    /// request cancelled as `serve` stops is not such an end: it is driven
+    /// on. Over stdio an answer ready within the stop's drain is still
+    /// sent; over stateless HTTP rmcp has answered the request itself as
+    /// soon as the server's token was cancelled, and drops this one.
+    async fn drive_within(
+        self: &Arc<Self>,
+        mcp: &McpChannel,
+        mut driving: Driving<'_>,
+        bound: Option<Suspending<'_>>,
+    ) -> Result<Driven, ErrorData> {
+        let suspending_wait = self.suspending_wait();
+        let Some(marks) = driving.waiting().map(|waiting| waiting.stored.clone()) else {
+            tracing::error!("a retry drove no call");
+            return Ok(Driven::Answer(failed_inside().into()));
+        };
+        let bounded = bound.is_some();
+        let past = async {
+            if !bounded {
+                return std::future::pending::<()>().await;
+            }
+            let since = marks.until_suspending().await;
+            tokio::time::sleep_until(since + suspending_wait).await;
+        };
+        tokio::pin!(past);
+        // Only a call a retry drives goes back: the first call's client has
+        // no state to come back with.
+        let ended = driving.back.as_ref().and(driving.from.ended());
+        let gone = async {
+            if let Some(ended) = ended {
+                ended.await;
+                // `serve`'s own shutdown cancels every request too. Over
+                // stdio it still sends the answers that are ready within
+                // its drain: the client is there, and the retry gets its
+                // answer. Over stateless HTTP rmcp answers at once, and
+                // this one reaches no one.
+                if !self.engine().stopping() {
+                    return;
+                }
+            }
+            std::future::pending::<()>().await;
+        };
+        tokio::pin!(gone);
         let mut asking = true;
         loop {
+            let Some(waiting) = driving.waiting.as_mut() else {
+                unreachable!("the call is driven until it is let go, and then the drive ends");
+            };
             tokio::select! {
-                // The input request first: a stored run past a 0 s short
+                // The retry's end for its client first: its call goes back
+                // even when its result or its next request is ready, since
+                // neither would reach anyone (item 6 of the review of #469).
+                biased;
+                () = &mut gone => {
+                    driving.put_back();
+                    // Calls no longer kept go as one is added.
+                    mcp.sweep(self.engine().now_ms());
+                    tracing::info!(
+                        approval_id = driving.back.as_deref().unwrap_or_default(),
+                        "a retry ended for its client before its answer; its call is kept for the next retry"
+                    );
+                    return Err(ErrorData::internal_error(
+                        "the call ended for its client before its answer",
+                        None,
+                    ));
+                }
+                // The input request next: a stored run past a 0 s short
                 // wait ends its call while its request is still pending,
                 // and its client must still be asked (Q3 on #280). A
                 // request decided meanwhile is skipped below, and then the
                 // call's result comes.
-                biased;
                 changed = waiting.input.changed(), if asking => {
                     if changed.is_err() {
                         // The call can ask no more; its result comes.
@@ -833,28 +1007,65 @@ impl Approver {
                             true
                         }
                     };
+                    driving.read = Some(state.approval_id.clone());
                     if !pending {
                         continue;
                     }
+                    // The client left while the row was read: the call goes
+                    // back above, not under a request nobody was sent.
+                    if driving.back.is_some()
+                        && driving.from.has_ended()
+                        && !self.engine().stopping()
+                    {
+                        waiting.input.mark_changed();
+                        continue;
+                    }
+                    let Some(mut waiting) = driving.take() else {
+                        unreachable!("the call is the retry's until it is let go");
+                    };
                     waiting.expires_at_ms = state.expires_at_ms;
-                    lock(&mcp.waiting).insert(state.approval_id, waiting);
+                    mcp.keep(state.approval_id, waiting);
                     // Calls no longer kept go as one is added.
                     mcp.sweep(now);
-                    return Ok(CallToolResponse::InputRequired(asked));
+                    return Ok(Driven::Answer(CallToolResponse::InputRequired(asked)));
                 }
-                joined = &mut waiting.task => return match joined {
-                    Ok(result) => result.map(Into::into),
-                    Err(error) => {
-                        tracing::warn!(panicked = error.is_panic(), "a waiting call's task ended");
-                        Ok(error_result(&ModelError::new(
-                            ErrorCode::InternalError,
-                            "The call failed inside callgate.",
-                            "This is not caused by the call.",
-                            "Tell the user; callgate's log has the details.",
-                        ))
-                        .into())
-                    }
+                joined = &mut waiting.task => {
+                    // The call has ended and its result is taken: nothing
+                    // is left to put back.
+                    drop(driving.take());
+                    return match joined {
+                        Ok(result) => result.map(|result| Driven::Answer(result.into())),
+                        Err(error) => {
+                            tracing::warn!(panicked = error.is_panic(), "a waiting call's task ended");
+                            Ok(Driven::Answer(failed_inside().into()))
+                        }
+                    };
                 },
+                () = &mut past => {
+                    let Some(bound) = bound else {
+                        unreachable!("`past` never ends without a bound");
+                    };
+                    tracing::warn!(
+                        run_id = %bound.run_id,
+                        approval_id = %bound.approval_id,
+                        waited_ms = suspending_wait.as_millis(),
+                        "a suspending call did not end within suspending_wait"
+                    );
+                    // The next retry finds the call: ended by then, it goes
+                    // on with the stored run, as a retry of an ended call
+                    // does.
+                    driving.put_back();
+                    // Calls no longer kept go as one is added.
+                    mcp.sweep(self.engine().now_ms());
+                    let retry_after_ms =
+                        u64::try_from(suspending_wait.as_millis()).unwrap_or(u64::MAX);
+                    let still = if bound.script {
+                        crate::suspend::still_runs(bound.run_id, retry_after_ms)
+                    } else {
+                        crate::suspend::still_runs_call(bound.run_id, retry_after_ms)
+                    };
+                    return Ok(Driven::Bounded(error_result(&still).into()));
+                }
             }
         }
     }
@@ -1063,6 +1274,7 @@ impl Approver {
                 ));
             }
         };
+        crate::script::hold_if_asked("answer_judging").await;
         match engine
             .answer_with_grants(id, answer, &grants, APPROVER, CHANNEL, engine.now_ms())
             .await
@@ -1183,6 +1395,144 @@ impl Approver {
     }
 }
 
+/// A call that a retry drives (item 6 of the architect's review of #469):
+/// one taken from the calls kept for their retry, or one the retry started
+/// (a plan's script, a stored run's replay). Until the retry answers, the
+/// call is the retry's alone. When the retry ends first, for its client
+/// (the client cancelled it, or its session ended) or because its future
+/// is dropped, the call goes back under the request the retry answered,
+/// where it was taken from: the next retry with the same state finds it
+/// and gets what it has, its result, its next request as `input_required`,
+/// or `run_resuming` within the bound. Both ends are covered: rmcp 3.9.0
+/// never drops a request's future when its client cancels it or its
+/// session ends, but cancels the request's token, which
+/// [`CallContext::ended`] reads, and drops the answer.
+pub(crate) struct Driving<'a> {
+    mcp: &'a McpChannel,
+    /// The request the call goes back under. `None` for a call that is not
+    /// a retry's: its client has no state to come back with.
+    back: Option<String>,
+    /// The retry's context, whose end for its client the drive watches.
+    from: CallContext,
+    /// The call, while the retry holds it.
+    waiting: Option<Waiting>,
+    /// The request of the last input request this drive read from the call.
+    read: Option<String>,
+}
+
+impl<'a> Driving<'a> {
+    /// The call kept for request `id`, taken by `from`, a retry that
+    /// answers it; none when no call is kept for it.
+    fn taken(mcp: &'a McpChannel, id: &str, from: &CallContext) -> Self {
+        let waiting = mcp.take(id);
+        Self {
+            mcp,
+            back: Some(id.to_owned()),
+            from: from.clone(),
+            waiting,
+            read: None,
+        }
+    }
+
+    /// `waiting`, started by `from`, a retry with `state`. Once it has
+    /// ended it is kept as the call that asked is, to its state's expiry at
+    /// least (A of the architect's read of #469 at `e7dcec2a`).
+    fn started(
+        mcp: &'a McpChannel,
+        state: &RequestState,
+        from: &CallContext,
+        mut waiting: Waiting,
+    ) -> Self {
+        waiting.expires_at_ms = state.expires_at_ms;
+        Self {
+            mcp,
+            back: Some(state.approval_id.clone()),
+            from: from.clone(),
+            waiting: Some(waiting),
+            read: None,
+        }
+    }
+
+    /// `waiting`, a call that is not a retry: it is never put back.
+    fn first(mcp: &'a McpChannel, waiting: Waiting) -> Self {
+        Self {
+            mcp,
+            back: None,
+            from: CallContext::default(),
+            waiting: Some(waiting),
+            read: None,
+        }
+    }
+
+    /// The call, while the retry holds it.
+    fn waiting(&self) -> Option<&Waiting> {
+        self.waiting.as_ref()
+    }
+
+    /// Whether the retry holds no call.
+    fn is_empty(&self) -> bool {
+        self.waiting.is_none()
+    }
+
+    /// The call, which the retry is done with: kept under another request,
+    /// or its result taken. It is not put back.
+    fn take(&mut self) -> Option<Waiting> {
+        self.waiting.take()
+    }
+
+    /// Puts the call back under the request the retry answered, if the
+    /// retry still holds it and is a retry. An input request the retry
+    /// read without answering with it is read again by the next retry: a
+    /// request decided meanwhile is skipped then, as it is now. Not the one
+    /// the retry came with: its client has it, and a `cancel` of it waits
+    /// live (C of the architect's read of #469 at `e7dcec2a`).
+    fn put_back(&mut self) {
+        let (Some(back), Some(mut waiting)) = (self.back.as_ref(), self.waiting.take()) else {
+            return;
+        };
+        if self.read.as_ref().is_some_and(|read| read != back) {
+            waiting.input.mark_changed();
+        }
+        self.mcp.keep(back.clone(), waiting);
+    }
+}
+
+impl Drop for Driving<'_> {
+    fn drop(&mut self) {
+        self.put_back();
+    }
+}
+
+/// The answer of a call whose task failed inside callgate.
+fn failed_inside() -> CallToolResult {
+    error_result(&ModelError::new(
+        ErrorCode::InternalError,
+        "The call failed inside callgate.",
+        "This is not caused by the call.",
+        "Tell the user; callgate's log has the details.",
+    ))
+}
+
+/// A retry's call, whose wait is bounded once it is suspending (#429).
+struct Suspending<'a> {
+    /// The request the retry answered: the call is kept under it.
+    approval_id: &'a str,
+    /// The run the call is part of.
+    run_id: &'a str,
+    /// Whether the run is a script's, which `resume_run` resumes, or a
+    /// one-call run, which the same call again resumes.
+    script: bool,
+}
+
+/// How [`Approver::drive_within`] ended.
+enum Driven {
+    /// The call's result, or `input_required` for its next request.
+    Answer(CallToolResponse),
+    /// The call is suspending and did not end within `suspending_wait`:
+    /// `run_resuming` for its run (#429).
+    Bounded(CallToolResponse),
+}
+
 /// What became of a client's answer.
 enum Took {
     /// It decided the request.
@@ -1224,7 +1574,7 @@ fn resume_claims(approval_id: &str, expires_at_ms: u64, run_id: &str, user: &str
 
 /// The `elicitation/create` params that ask about `row`: APP-003's text,
 /// and the flat answer form.
-fn elicitation(row: &ApprovalRow) -> Value {
+pub(super) fn elicitation(row: &ApprovalRow) -> Value {
     json!({"message": row.text, "requestedSchema": requested_schema(row)})
 }
 
@@ -2103,7 +2453,7 @@ mod tests {
             until(|| {
                 lock(&mcp.waiting)
                     .get("apr_1")
-                    .is_some_and(|waiting| !waiting.running())
+                    .is_some_and(|calls| calls.iter().all(|waiting| !waiting.running()))
             })
             .await;
         }
@@ -2386,7 +2736,7 @@ mod tests {
         until(|| {
             lock(&mcp.waiting)
                 .get("apr_1")
-                .is_some_and(|waiting| !waiting.running())
+                .is_some_and(|calls| calls.iter().all(|waiting| !waiting.running()))
         })
         .await;
         let ended_at = crate::clock::now_ms(&crate::clock::SystemClock);
@@ -2398,7 +2748,7 @@ mod tests {
         assert!(
             lock(&mcp.waiting)
                 .get("apr_1")
-                .is_some_and(|waiting| !waiting.running()),
+                .is_some_and(|calls| calls.iter().all(|waiting| !waiting.running())),
             "the call that ended is not kept"
         );
         if expired {
@@ -2880,5 +3230,414 @@ mod tests {
             })
             .collect();
         assert_eq!(errors, [json!(NOT_ASKED), json!(WENT_AWAY)]);
+    }
+
+    /// Item 2 of the architect's review of #469 (8031831718): a retry's
+    /// bound runs from the call's mark, not from the retry's drive. On a
+    /// paused clock: a call marked `suspending_wait` less 5 s before the
+    /// retry drives it is waited for 5 s at most; one marked longer ago
+    /// than `suspending_wait` is not waited for at all. Either way the
+    /// answer is `run_resuming` and the call is kept for the next retry.
+    /// The mark's time is tokio's, so the paused clock moves it.
+    #[tokio::test(start_paused = true)]
+    async fn app_002_a_suspending_calls_bound_runs_from_its_mark() {
+        let (approver, _) = approver(60_000);
+        let mcp = approver.mcp().expect("the MCP channel");
+        let wait = approver.suspending_wait();
+        let five = std::time::Duration::from_secs(5);
+        for (before, at_most) in [
+            (wait - five, five),
+            (wait + five, std::time::Duration::ZERO),
+        ] {
+            let from = CallContext::new().with_ask(ClientAsk::InputRequired);
+            let waiting = approver.start(&from, |context| async move {
+                context
+                    .stored_waits()
+                    .expect("the call's marks")
+                    .suspending();
+                std::future::pending::<Result<CallToolResult, ErrorData>>().await
+            });
+            waiting.stored.until_suspending().await;
+            tokio::time::sleep(before).await;
+            let began = tokio::time::Instant::now();
+            let driven = approver
+                .drive_within(
+                    mcp,
+                    driving(mcp, &from, waiting),
+                    Some(Suspending {
+                        approval_id: "apr_1",
+                        run_id: "run_1",
+                        script: true,
+                    }),
+                )
+                .await
+                .expect("driven");
+            let took = began.elapsed();
+            assert!(
+                matches!(driven, Driven::Bounded(_)),
+                "{before:?} after the mark: not run_resuming"
+            );
+            assert!(
+                took <= at_most,
+                "{before:?} after the mark, the retry waited {took:?}, not {at_most:?} at most: \
+                 its bound runs from the retry, not from the mark"
+            );
+            assert_eq!(mcp.len(), 1, "the call is not kept for the next retry");
+            lock(&mcp.waiting).clear();
+        }
+    }
+
+    /// A call started for `from` that ends with `text`, at once or never.
+    fn ending(approver: &Arc<Approver>, from: &CallContext, text: Option<&str>) -> Waiting {
+        let text = text.map(str::to_owned);
+        approver.start(from, |_context| async move {
+            match text {
+                Some(text) => Ok(CallToolResult::success(vec![
+                    rmcp::model::ContentBlock::text(text),
+                ])),
+                None => std::future::pending().await,
+            }
+        })
+    }
+
+    /// Waits until `waiting`'s call has ended.
+    async fn ended(waiting: &Waiting) {
+        while waiting.running() {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// B of the architect's read of #469 at `e7dcec2a`: two retries with one
+    /// state overlap, each with a call of its own, and both clients leave.
+    /// Whichever goes back first, the call that still runs is there for the
+    /// next retry, not the other's answer that the run goes on elsewhere.
+    #[tokio::test]
+    async fn app_002_a_put_back_keeps_the_call_that_still_runs() {
+        for own_first in [true, false] {
+            let (approver, _) = approver(60_000);
+            let mcp = approver.mcp().expect("the MCP channel");
+            let from = CallContext::new().with_ask(ClientAsk::InputRequired);
+            let own = ending(&approver, &from, None);
+            let other = ending(&approver, &from, Some("run_resuming"));
+            ended(&other).await;
+            let own = driving(mcp, &from, own);
+            let other = driving(mcp, &from, other);
+            if own_first {
+                drop(own);
+                drop(other);
+            } else {
+                drop(other);
+                drop(own);
+            }
+            let kept = Driving::taken(mcp, "apr_1", &from);
+            assert!(
+                kept.waiting().is_some_and(Waiting::running),
+                "own first: {own_first}: the call that runs was dropped"
+            );
+        }
+    }
+
+    /// B, once both calls have ended: the answer of the one that had the run
+    /// is kept, whichever goes back first, and the other's is dropped.
+    #[tokio::test]
+    async fn app_002_a_put_back_keeps_the_answer_of_the_call_that_had_the_run() {
+        for own_first in [true, false] {
+            let (approver, _) = approver(60_000);
+            let mcp = approver.mcp().expect("the MCP channel");
+            let from = CallContext::new().with_ask(ClientAsk::InputRequired);
+            let own = ending(&approver, &from, Some("the run's result"));
+            own.stored.set_has_run(true);
+            let other = ending(&approver, &from, Some("run_resuming"));
+            ended(&own).await;
+            ended(&other).await;
+            let (first, second) = if own_first {
+                (own, other)
+            } else {
+                (other, own)
+            };
+            drop(driving(mcp, &from, first));
+            drop(driving(mcp, &from, second));
+            assert_eq!(mcp.len(), 1, "own first: {own_first}");
+            let answer = approver
+                .drive(mcp, Driving::taken(mcp, "apr_1", &from))
+                .await
+                .expect("an answer");
+            let shown = format!("{answer:?}");
+            assert!(
+                shown.contains("the run's result"),
+                "own first: {own_first}: {shown}"
+            );
+        }
+    }
+
+    /// C of the same read: a `cancel` retry waits live (interface.md). One
+    /// its client drops puts its call back with the request it came with,
+    /// so the next `cancel` retry waits live too: it is not asked again
+    /// about the request it holds the state of.
+    #[tokio::test(start_paused = true)]
+    async fn app_005_a_cancel_retry_after_a_dropped_one_waits_live() {
+        use callgate_journal::ApprovalStore as _;
+
+        let (approver, store) = approver(60_000);
+        let mcp = approver.mcp().expect("the MCP channel");
+        let row = row();
+        store.insert_approval(&row).await.expect("stored");
+        let asked = approver
+            .input_required(&row, false)
+            .expect("an input request");
+        let from = CallContext::new().with_ask(ClientAsk::InputRequired);
+        let first = approver
+            .respond(&from, None, None, None, &NoRun, move |context| async move {
+                let input = context.input().expect("a channel for input").clone();
+                input.send_replace(Some(asked));
+                std::future::pending().await
+            })
+            .await
+            .expect("a response");
+        assert!(matches!(first, CallToolResponse::InputRequired(_)));
+        // The first `cancel` retry, whose client goes away.
+        let gone = tokio_util::sync::CancellationToken::new();
+        gone.cancel();
+        let left = from.clone().with_ended(gone);
+        let driven = approver
+            .drive(mcp, Driving::taken(mcp, "apr_1", &left))
+            .await;
+        assert!(driven.is_err(), "a retry whose client left was answered");
+        assert_eq!(mcp.len(), 1, "its call was not put back");
+        // The next one.
+        let next = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            approver.drive(mcp, Driving::taken(mcp, "apr_1", &from)),
+        )
+        .await;
+        assert!(
+            next.is_err(),
+            "the next `cancel` retry did not wait live: {next:?}"
+        );
+    }
+
+    /// A retry whose future is dropped before it answers puts its call back
+    /// too, a call it started included.
+    #[tokio::test]
+    async fn app_002_a_dropped_retry_puts_its_call_back() {
+        let (approver, _) = approver(60_000);
+        let mcp = approver.mcp().expect("the MCP channel");
+        let from = CallContext::new().with_ask(ClientAsk::InputRequired);
+        drop(driving(mcp, &from, ending(&approver, &from, None)));
+        assert_eq!(mcp.len(), 1);
+    }
+
+    /// `waiting`, started by a retry that answered `apr_1`.
+    fn driving<'a>(mcp: &'a McpChannel, from: &CallContext, waiting: Waiting) -> Driving<'a> {
+        let state = RequestState {
+            approval_id: "apr_1".into(),
+            expires_at_ms: u64::MAX,
+            run_id: Some("run_1".into()),
+            plan: false,
+        };
+        Driving::started(mcp, &state, from, waiting)
+    }
+
+    /// A store of requests whose reads of request `held` wait until `until`,
+    /// the retry's end for its client, is cancelled, and say when one has
+    /// begun (`reading`).
+    struct RowReadWaits {
+        inner: callgate_journal::MemoryStore,
+        held: &'static str,
+        until: tokio_util::sync::CancellationToken,
+        reading: tokio::sync::Notify,
+    }
+
+    #[async_trait::async_trait]
+    impl callgate_journal::ApprovalStore for RowReadWaits {
+        async fn insert_approval(
+            &self,
+            row: &ApprovalRow,
+        ) -> Result<(), callgate_journal::StoreError> {
+            self.inner.insert_approval(row).await
+        }
+        async fn approval(
+            &self,
+            id: &str,
+        ) -> Result<Option<ApprovalRow>, callgate_journal::StoreError> {
+            if id == self.held && !self.until.is_cancelled() {
+                self.reading.notify_one();
+                self.until.cancelled().await;
+            }
+            self.inner.approval(id).await
+        }
+        async fn decide_approval(
+            &self,
+            row: &ApprovalRow,
+            now: u64,
+        ) -> Result<bool, callgate_journal::StoreError> {
+            self.inner.decide_approval(row, now).await
+        }
+        async fn spend_approval(
+            &self,
+            id: &str,
+            item: u32,
+            spender: Option<&str>,
+        ) -> Result<bool, callgate_journal::StoreError> {
+            self.inner.spend_approval(id, item, spender).await
+        }
+        async fn unspend_approval(
+            &self,
+            id: &str,
+            item: u32,
+            spender: &str,
+        ) -> Result<bool, callgate_journal::StoreError> {
+            self.inner.unspend_approval(id, item, spender).await
+        }
+        async fn approval_spent(
+            &self,
+            id: &str,
+            item: u32,
+        ) -> Result<bool, callgate_journal::StoreError> {
+            self.inner.approval_spent(id, item).await
+        }
+        async fn claim_approval(
+            &self,
+            id: &str,
+            claim: u32,
+        ) -> Result<bool, callgate_journal::StoreError> {
+            self.inner.claim_approval(id, claim).await
+        }
+        async fn expire_approval(
+            &self,
+            id: &str,
+            now: u64,
+        ) -> Result<Option<ApprovalRow>, callgate_journal::StoreError> {
+            self.inner.expire_approval(id, now).await
+        }
+        async fn close_approval(
+            &self,
+            id: &str,
+            now: u64,
+        ) -> Result<Option<ApprovalRow>, callgate_journal::StoreError> {
+            self.inner.close_approval(id, now).await
+        }
+        async fn pending_approvals(
+            &self,
+            now: u64,
+        ) -> Result<Vec<ApprovalRow>, callgate_journal::StoreError> {
+            self.inner.pending_approvals(now).await
+        }
+        async fn note_delivery_failure(
+            &self,
+            approval_id: &str,
+            channel: &str,
+            cap: u32,
+        ) -> Result<Option<u32>, callgate_journal::StoreError> {
+            self.inner
+                .note_delivery_failure(approval_id, channel, cap)
+                .await
+        }
+        async fn delivery_failures(
+            &self,
+            approval_id: &str,
+        ) -> Result<std::collections::BTreeMap<String, u32>, callgate_journal::StoreError> {
+            self.inner.delivery_failures(approval_id).await
+        }
+    }
+
+    /// The architect's delta read of #469 at `53f15c60`: the re-check of the
+    /// retry's token after the row read in `drive`'s input arm. A retry
+    /// with `apr_1`'s state takes the call kept for it, and the call then
+    /// hands its next request, `apr_2`. The drive reads `apr_2`'s row, and
+    /// the client leaves while it does: the store's read waits until the
+    /// retry's token is cancelled. The call goes back under `apr_1`, the
+    /// request the retry came with, not under `apr_2`, which its client was
+    /// never sent, and the retry is not answered. The next retry with
+    /// `apr_1`'s state is handed `apr_2`.
+    ///
+    /// Mutant: the re-check removed. The call is kept under `apr_2`, and
+    /// `apr_2` is the answer to a client that left.
+    #[tokio::test]
+    async fn app_002_a_client_that_left_while_its_next_request_was_read_gets_its_call_back_under_its_own()
+     {
+        use base64::engine::general_purpose::STANDARD;
+        use callgate_journal::{ApprovalStore as _, Journal, JournalConfig, MemoryStore};
+
+        let keys = crate::approvals::parse_key_ring(&STANDARD.encode([7u8; 32])).expect("a ring");
+        let journal = Arc::new(Journal::new(
+            Arc::new(MemoryStore::new()),
+            JournalConfig::default(),
+        ));
+        let gone = tokio_util::sync::CancellationToken::new();
+        let store = Arc::new(RowReadWaits {
+            inner: MemoryStore::new(),
+            held: "apr_2",
+            until: gone.clone(),
+            reading: tokio::sync::Notify::new(),
+        });
+        let engine = crate::approvals::Approvals::new(
+            Arc::new(keys),
+            store.clone(),
+            journal.clone(),
+            std::time::Duration::from_secs(60),
+        );
+        let approver =
+            Arc::new(Approver::new(Arc::new(engine), journal).asking(McpChannel::keeping(60_000)));
+        let mcp = approver.mcp().expect("the MCP channel");
+        let first = row();
+        let mut next = row();
+        next.approval_id = "apr_2".into();
+        store.insert_approval(&first).await.expect("stored");
+        store.insert_approval(&next).await.expect("stored");
+        let asked_first = approver
+            .input_required(&first, false)
+            .expect("an input request");
+        let asked_next = approver
+            .input_required(&next, false)
+            .expect("an input request");
+        let next_state = asked_next.request_state.clone();
+        assert!(next_state.is_some(), "{asked_next:?}");
+        let (hand_next, handed) = tokio::sync::oneshot::channel::<()>();
+        let from = CallContext::new().with_ask(ClientAsk::InputRequired);
+        let answer = approver
+            .respond(&from, None, None, None, &NoRun, move |context| async move {
+                let input = context.input().expect("a channel for input").clone();
+                input.send_replace(Some(asked_first));
+                let _ = handed.await;
+                input.send_replace(Some(asked_next));
+                std::future::pending().await
+            })
+            .await
+            .expect("a response");
+        assert!(matches!(answer, CallToolResponse::InputRequired(_)));
+        hand_next
+            .send(())
+            .expect("the call waits to hand its next request");
+        let left = from.clone().with_ended(gone.clone());
+        let (driven, ()) = tokio::join!(
+            approver.drive(mcp, Driving::taken(mcp, "apr_1", &left)),
+            async {
+                store.reading.notified().await;
+                gone.cancel();
+            }
+        );
+        let under_next = Driving::taken(mcp, "apr_2", &from);
+        assert!(
+            under_next.is_empty(),
+            "the call went under apr_2, which its client was never sent: {driven:?}"
+        );
+        drop(under_next);
+        assert!(
+            driven.is_err(),
+            "a retry whose client left was answered: {driven:?}"
+        );
+        assert_eq!(mcp.len(), 1, "the call was not put back");
+        let again = approver
+            .drive(mcp, Driving::taken(mcp, "apr_1", &from))
+            .await
+            .expect("an answer");
+        match again {
+            CallToolResponse::InputRequired(asked) => assert_eq!(
+                asked.request_state, next_state,
+                "the next retry was not handed apr_2"
+            ),
+            other => panic!("the next retry was not handed apr_2: {other:?}"),
+        }
     }
 }

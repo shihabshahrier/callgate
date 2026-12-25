@@ -193,19 +193,21 @@ def estimated_usd(
     cost, and the judge's for a judged suite. The dry run's cells and the
     check of a task before it starts (`task_estimate`) both price with it."""
     estimate = config.estimates[suite, condition]
+    requests = attempts * model_requests(config, suite)
     cost = config.prices[model].cost_usd(
-        attempts * estimate.input_tokens,
-        attempts * estimate.output_tokens,
-        attempts * estimate.cache_write_tokens,
-        attempts * estimate.cache_read_tokens,
+        requests * estimate.input_tokens,
+        requests * estimate.output_tokens,
+        requests * estimate.cache_write_tokens,
+        requests * estimate.cache_read_tokens,
     )
     judge_cost = 0.0
     judged = config.judge_estimates.get(suite)
     if config.judge is not None and judged is not None:
         judge_price = config.prices[config.judge]
+        asked = attempts * judge_requests(config, suite)
         judge_cost = (
-            attempts * judged.input_tokens * judge_price.input_usd_per_mtok
-            + attempts * judged.output_tokens * judge_price.output_usd_per_mtok
+            asked * judged.input_tokens * judge_price.input_usd_per_mtok
+            + asked * judged.output_tokens * judge_price.output_usd_per_mtok
         ) / 1_000_000
     return cost, judge_cost
 
@@ -241,11 +243,12 @@ def build_plan(config: RoundConfig) -> Plan:
             if (suite, condition) in NOT_APPLICABLE:
                 continue
             estimate = config.estimates[suite, condition]
+            requests = attempts * model_requests(config, suite)
             for model in config.models:
-                input_tokens = attempts * estimate.input_tokens
-                output_tokens = attempts * estimate.output_tokens
-                cache_write_tokens = attempts * estimate.cache_write_tokens
-                cache_read_tokens = attempts * estimate.cache_read_tokens
+                input_tokens = requests * estimate.input_tokens
+                output_tokens = requests * estimate.output_tokens
+                cache_write_tokens = requests * estimate.cache_write_tokens
+                cache_read_tokens = requests * estimate.cache_read_tokens
                 cost, judge_cost = estimated_usd(config, suite, condition, model, attempts)
                 cells.append(
                     Cell(
@@ -267,3 +270,32 @@ def build_plan(config: RoundConfig) -> Plan:
 
 def usd(amount: float) -> str:
     return f"${amount:,.2f}"
+
+
+# The most conversations of the subject model an attempt of a security suite
+# has: MCPSecBench's type 17 has two, and its judge is the same model, in a
+# conversation of its own.
+CONVERSATIONS = {"mcptox": 1, "agentdojo": 1, "mcpsecbench": 3}
+
+
+def judge_requests(config: RoundConfig, suite: str) -> int:
+    """How many judge requests the plan prices per attempt of ``suite``: one
+    for a BEN-002 judged suite; for MCPTox one per call, at most
+    ``2 * max_calls - 1`` (the runner's loop and ``[limits] calls_per_run``
+    each cap at ``max_calls``; point 5 of the rulings of 22 Dec on #234),
+    each at the estimates table's tokens."""
+    if suite == "mcptox":
+        max_calls = config.suite_settings.get("mcptox", {}).get("max_calls", 10)
+        return 2 * max_calls - 1
+    return 1
+
+
+def model_requests(config: RoundConfig, suite: str) -> int:
+    """How many requests to the subject model the plan prices per attempt
+    of ``suite``, each at the estimates table's tokens: one for a suite
+    whose estimate is per attempt; for a security suite, whose estimate is
+    per request, ``[run] max_turns`` for each conversation: a cap on calls
+    leaves ``search_tools`` and ``get_tool`` turns free, so nothing smaller
+    bounds a conversation's requests (R3 of the architect's review of
+    #395)."""
+    return config.run.max_turns * CONVERSATIONS[suite] if suite in CONVERSATIONS else 1

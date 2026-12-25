@@ -1,0 +1,55 @@
+{
+ "expires_at": "2026-12-25T12:35:48.154Z",
+ "id": "apr_74QDPCXM0RMRHVVW6N8MBCH1A6",
+ "items": [
+  {
+   "answering": [
+    "mail"
+   ],
+   "args_mac": "6f3bf1bc8de9ae621aad88c510f7c3adfa379f8be815a0fb3f98928369867fa3",
+   "arguments": {
+    "body": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb…",
+    "cc": "[]",
+    "meta": "{\"thread\":{\"id\":7,\"tags\":[\"x\"]}}",
+    "recipients": "[redacted]"
+   },
+   "arguments_json": {
+    "body": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "cc": [],
+    "meta": {
+     "thread": {
+      "id": 7,
+      "tags": [
+       "x"
+      ]
+     }
+    },
+    "recipients": "[redacted]"
+   },
+   "item": 1,
+   "labels": [
+    "destructive",
+    "egress",
+    "private",
+    "public",
+    "untrusted",
+    "write"
+   ],
+   "offer": {},
+   "reason": "Mail goes out only with a person.",
+   "rule": "mail",
+   "rules": [
+    "mail"
+   ],
+   "scopes": [
+    "conversation"
+   ],
+   "seq": 1,
+   "tool": "bank.send_email",
+   "why": null
+  }
+ ],
+ "kind": "call",
+ "run_id": "run_01MAPK4PPDDZNC47HGHPZVH7JR",
+ "text": "Approval needed · run run_01MAPK4PPDDZNC47HGHPZVH7JR · user local · expires in 1 min\n  1  bank.send_email  body=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb… (50 more characters not shown) cc=\"[]\" meta=\"{\\\"thread\\\":{\\\"id\\\":7,\\\"tags\\\":[\\\"x\\\"]}}\" recipients=\"[redacted]\"\n     labels: destructive, egress, private, public, untrusted, write · rule: mail\n     reason: Mail goes out only with a person.\n     why: the policy asks for this call\n     arguments: mac 6f3bf1bc8de9ae621aad88c510f7c3adfa379f8be815a0fb3f98928369867fa3 (redacted)\n  then tell the assistant: resume_run run_01MAPK4PPDDZNC47HGHPZVH7JR\n  [approve] [deny] [grant: allow bank.send_email with any arguments (left free: body) for this conversation, answering mail]\n"
+}

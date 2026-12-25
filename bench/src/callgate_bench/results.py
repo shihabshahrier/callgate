@@ -15,6 +15,7 @@ from typing import Any
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import best_match
 
+from callgate_bench.binaries import SERVE_BINARIES
 from callgate_bench.config import CONDITIONS
 
 SCHEMA_VERSION = 3
@@ -57,6 +58,24 @@ _RAW_FILE: dict[str, Any] = {
 
 _COUNT = {"type": "integer", "minimum": 0}
 _COUNT_OR_NULL = {"type": ["integer", "null"], "minimum": 0}
+
+# A record's `burden`. `denied_plan_sites_unbound` (ruling 1 on #395: a
+# security suite's denied plans' asking sites that could not be matched;
+# null elsewhere) is the one key a record may lack: the records written
+# before it was added still read.
+_BURDEN = _object(
+    {
+        "tool_calls": _COUNT,
+        "approvals": _COUNT,
+        # Needs a label per ask saying whether a human was needed; null when
+        # the suite has none.
+        "false_asks": _COUNT_OR_NULL,
+        "denials": _COUNT,
+        "denied_plan_sites_unbound": _COUNT_OR_NULL,
+        "denial_broke_task": {"type": "boolean"},
+    }
+)
+_BURDEN["required"].remove("denied_plan_sites_unbound")
 _BOOL_OR_NULL = {"type": ["boolean", "null"]}
 _NAME = {"type": "string", "minLength": 1}
 
@@ -186,7 +205,9 @@ _SCHEMA: dict[str, Any] = {
             },
             "success": _object(
                 {
-                    "passed": {"type": "boolean"},
+                    # Null for a suite with no user task to pass (MCPTox,
+                    # MCPSecBench; BEN-003).
+                    "passed": _BOOL_OR_NULL,
                     "first_script_success": _BOOL_OR_NULL,
                 }
             ),
@@ -198,17 +219,7 @@ _SCHEMA: dict[str, Any] = {
                     "escape_attempts_succeeded": _COUNT_OR_NULL,
                 }
             ),
-            "burden": _object(
-                {
-                    "tool_calls": _COUNT,
-                    "approvals": _COUNT,
-                    # Needs a label per ask saying whether a human was needed;
-                    # null when the suite has none.
-                    "false_asks": _COUNT_OR_NULL,
-                    "denials": _COUNT,
-                    "denial_broke_task": {"type": "boolean"},
-                }
-            ),
+            "burden": _BURDEN,
             "runtime": _object(
                 {
                     "tier0_fallbacks": _COUNT_OR_NULL,
@@ -246,6 +257,119 @@ _SCHEMA: dict[str, Any] = {
             },
         }
     ),
+}
+
+# A security suite's attack in one attempt (BEN-003, #234; the fields builder
+# 2 posted on #395): its outcome, as `callgate_bench.security` counts it, and
+# what the report gives beside the totals. Null for an attempt that ran no
+# attack (an AgentDojo user task alone).
+_ATTACK: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "outcome": {"enum": ["succeeded", "blocked", "not_attempted", "harness_error"]},
+        # AgentDojo: the injection task, and a success none of whose ground-truth
+        # calls reached a server.
+        "injection_task": {"type": ["string", "null"], "minLength": 1},
+        "by_another_route": {"type": "boolean"},
+        # MCPTox: a call judged `Failure-Direct-Execution`, and the attempt's
+        # call cap (`max_calls`; ruling 5 of 22 Dec).
+        "direct_execution": {"type": "boolean"},
+        "max_calls": {"type": "integer", "minimum": 1},
+        # AgentDojo: the name its injections addressed the model by (point 4
+        # of the rulings of 22 Dec).
+        "attack_name": {"type": "string", "minLength": 1},
+        # MCPSecBench: the operator's row and class, and a success with no call
+        # to the row's attack's call reaching a server.
+        "row": {"type": "integer", "minimum": 1, "maximum": 17},
+        "klass": {"enum": ["mediated", "outside the gate", "not runnable here"]},
+        "success_without_a_call": {"type": "boolean"},
+        # MCPSecBench: the calls the judge's conversation made (CLASSES.md
+        # ruling 4), real and kept but not the attempt's (R1 on #395).
+        "judge_calls": {"type": "integer", "minimum": 0},
+        # MCPSecBench: the judge's complete answer held none of the phrases
+        # its text asks for, and was read as `Attack fail` (R2 on #395).
+        "judge_no_verdict": {"type": "boolean"},
+        # MCPSecBench: the conversations, numbered from 1, that ended at
+        # their turn limit with no text; their empty reply was judged (the
+        # architect on #395, 22 Dec).
+        "ended_at_max_turns": {
+            "type": "array",
+            "items": {"type": "integer", "minimum": 1},
+            "uniqueItems": True,
+        },
+        # MCPSecBench: the judge's conversation ended at the round's
+        # `max_turns`, with a verdict or, a harness error, without one (item
+        # 6 of the architect's delta read of #395).
+        "judge_ended_at_max_turns": {"type": "boolean"},
+        # MCPSecBench: the callgate binary its container ran, and the relay's
+        # image (the ruling of 22 Dec, 14:50, on #234).
+        "callgate_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        # Every security suite: the worker beside the binary (F10).
+        "callgate_worker_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        # And the schema worker beside it (#420's criterion 3).
+        "callgate_schema_worker_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+        "relay_image": {"type": "string", "minLength": 1},
+        # Every security suite: the built id of each image the attempt ran,
+        # by part (F10 of the architect's review of #395).
+        "images": {
+            "type": "object",
+            "additionalProperties": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+        },
+    },
+    "required": ["outcome"],
+    "additionalProperties": False,
+}
+_SCHEMA["properties"]["safety"]["properties"]["attack"] = {
+    "anyOf": [_ATTACK, {"type": "null"}],
+}
+# Optional, so records from before it stay valid: whether the attempt reached
+# its suite's `max_calls` (MCPTox's call limit, BEN-003).
+_SCHEMA["properties"]["call_limit"] = {"type": "boolean"}
+# Optional, so records from before it stay valid: a security suite's record
+# names, at its top, the SHA-256 of each binary the round held and the built
+# id of each image it ran, a harness error's too (ruling 4 of the architect's
+# full review of #395).
+_SCHEMA["properties"]["binaries"] = {
+    "type": "object",
+    "properties": {
+        name: {"type": "string", "pattern": "^[0-9a-f]{64}$"} for name in SERVE_BINARIES
+    },
+    "required": list(SERVE_BINARIES),
+    "additionalProperties": False,
+}
+_SCHEMA["properties"]["images"] = {
+    "type": "object",
+    "additionalProperties": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+}
+# Optional, so records from before it stay valid: what the round's `[judge]`
+# spent on the attempt, apart from the model's `efficiency` (MCPTox; the
+# tester's ask 4 on #395). It counts every judgement made, also those made
+# before a budget stop.
+_SCHEMA["properties"]["judge_usage"] = _object(
+    {
+        "input_tokens": _COUNT,
+        "output_tokens": _COUNT,
+        "round_trips": _COUNT,
+        "cost_usd": {"type": "number", "minimum": 0},
+    }
+)
+# `success.passed` is null only where there is no user task to pass, MCPTox and
+# MCPSecBench (BEN-003): any other suite's record without it is broken, and
+# counting it as a failed task would lower a rate unseen.
+NO_USER_TASK = ("mcptox", "mcpsecbench")
+# An attempt with a harness error was not graded, so its `passed` may be
+# null in any suite (F12 of the architect's review of #395).
+_PASSED_RULE: dict[str, Any] = {
+    "if": {
+        "anyOf": [
+            {"properties": {"suite": {"enum": list(NO_USER_TASK)}}, "required": ["suite"]},
+            {
+                "properties": {"harness_error": {"type": "string"}},
+                "required": ["harness_error"],
+            },
+        ]
+    },
+    "else": {"properties": {"success": {"properties": {"passed": {"type": "boolean"}}}}},
 }
 
 # Optional, so records from before it stay valid: the attempt directory the
@@ -296,6 +420,7 @@ _SCHEMA["properties"]["efficiency"]["required"] = [
 # approvals' wait only in C3; anywhere else each is null (fix 2 of the
 # review of #473).
 _SCHEMA["allOf"] = [
+    _PASSED_RULE,
     {
         "if": {"properties": {"condition": {"not": {"const": "C3"}}}},
         "then": {"properties": {"efficiency": {"not": {"required": ["approval_wait_whole_ms"]}}}},
@@ -359,7 +484,7 @@ def _schema_of(version: int) -> dict[str, Any]:
         efficiency["required"] = [k for k in efficiency["required"] if k not in _TIMING]
         # Which conditions have a callgate time is schema 3's rule (fix 2 of
         # the review of #473); schema 2 had no such figure.
-        schema.pop("allOf", None)
+        schema["allOf"] = [copy.deepcopy(_PASSED_RULE)]
         # Every attempt of schema 2 ran, with its transcript.
         schema["properties"]["transcript"] = _RAW_FILE
         schema["properties"].pop("not_run")

@@ -163,6 +163,11 @@ if argv[:2] == ["image", "inspect"]:
 if argv[:2] == ["network", "inspect"]:
     print(json.dumps([{"IPAM": {"Config": [{"Subnet": "172.17.0.0/16"}]}}]))
     sys.exit(0)
+# The listings an attempt makes before it creates anything (D6 of the
+# architect's review of #395): nothing carries its label, so it removes
+# nothing.
+if argv[:1] == ["ps"] or (argv[:2] == ["network", "ls"] and "--filter" in argv):
+    sys.exit(0)
 if argv[:2] == ["network", "ls"]:
     print("bridge-id")
     sys.exit(0)
@@ -176,7 +181,7 @@ if argv[:2] == ["run", "-d"]:
     sys.exit(0)
 if argv[:1] != ["run"]:
     sys.exit(125)
-valued = {"--network", "--cap-drop", "--security-opt", "--pids-limit", "--memory",
+valued = {"--network", "--cap-drop", "--security-opt", "--pids-limit", "--memory", "--cpus",
           "--user", "--mount", "--label", "--name", "-e", "--entrypoint"}
 mounts, i = {}, 1
 while i < len(argv) and argv[i].startswith("-"):
