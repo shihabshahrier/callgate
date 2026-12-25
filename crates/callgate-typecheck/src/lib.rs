@@ -27,10 +27,14 @@ pub use check::Checker;
 /// (ty starts none to check): a checker's address space peaks at about
 /// 100 MB on ordinary scripts and on the pre-scan's worst shapes, and at
 /// 221 MB with 1,200 tools in 20 servers (2.7 MB of stubs) and a
-/// 140 KB script. 768 MiB is that largest case with a margin of 3.5 times,
-/// and about 7.5 times an ordinary check; the host replaces a checker past
-/// half of it in resident memory (`callgate`'s `MEMORY_MARK_BYTES`,
-/// 384 MiB) after its check. macOS does not enforce the address space.
+/// 140 KB script. [`STACK_BYTES`], mapped whole before the confinement,
+/// adds 64 MiB to each: 164 MB on an ordinary check and 283 MB at the
+/// largest, measured again with it (#251). 768 MiB is that largest case
+/// with a margin of 2.8 times, and about 4.8 times an ordinary check; the
+/// host replaces a checker past half of it in resident memory
+/// (`callgate`'s `MEMORY_MARK_BYTES`, 384 MiB), which the stack's unused
+/// pages do not count in, after its check. macOS does not enforce the
+/// address space.
 /// The CPU seconds cover its life; the host's budget per check comes
 /// first, and replaces it.
 pub const LIMITS: callgate_confine::Limits = callgate_confine::Limits {
@@ -41,9 +45,11 @@ pub const LIMITS: callgate_confine::Limits = callgate_confine::Limits {
 /// The stack the checker checks on (ruling 8044945570 on #251): a named
 /// size, never the limit its process inherits (a host's `ulimit -s`, a
 /// container's default). Allocated on the main thread before the
-/// confinement, which counts it in the address space. The tests check the
-/// deepest scripts the type check's bounds admit on a thread of exactly
-/// this stack.
+/// confinement, which counts it in the address space. The deepest scripts
+/// the type check's bounds admit need at most 15.4 MiB of it in a debug
+/// build and 5.2 MiB in release (200 calls around 998 operators): the size
+/// is set for debug, with 4 times its need. The tests check those scripts
+/// on a thread of exactly this stack.
 pub const STACK_BYTES: usize = 64 * 1024 * 1024;
 
 /// The checker's entry point: what the `callgate-typecheck` binary runs.
