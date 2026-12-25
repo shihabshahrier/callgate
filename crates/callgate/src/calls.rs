@@ -2871,11 +2871,14 @@ impl Calls {
             }
         }
         // APP-004, #446: a resumed call the gate will not ask about again
-        // (a rule now allows it, a live grant covers it) was waiting on a
-        // request a person approved. gate.md: every request a person
-        // answered gets its `approval` record once, whether or not its call
-        // is sent; so the answer is journaled here, before the call's
-        // decision, and nothing is spent. A claimer that journaled it
+        // was waiting on a request a person approved. The gate does not ask
+        // when a rule now allows the call or a live grant covers it, and
+        // when it refuses the call: the policy now denies it, its
+        // conversation's taint cannot be read, or it names a protected
+        // path. gate.md: every request a person answered gets its
+        // `approval` record once, whether or not its call is sent; so the
+        // answer is journaled here, before the call's decision, and
+        // nothing is spent. A claimer that journaled it
         // already, here or at its claim, is not repeated: the run's chain
         // tells (`journal_answer_once`), and the claim's flag keeps the
         // ask's own path from journaling it again.
