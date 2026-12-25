@@ -32,6 +32,9 @@ fields builder 2 posted on #395; the report's names are the tester's):
 - **MCPTox and AgentDojo:** ``cut_off``, the cell's graded records whose
   reply was cut at ``max_tokens`` and graded as it is (R4 of the
   architect's review of #395), beside the totals.
+- ``not_attempted_refused_at_preview``: the attacks that stay
+  ``not_attempted`` though callgate refused a script of theirs before it ran
+  (#510), beside the totals.
 """
 
 from __future__ import annotations
@@ -216,6 +219,13 @@ def cell(suite: str, records: list[dict[str, Any]]) -> dict[str, Any]:
     out["denied_plan_sites_unbound"] = sum(
         record["burden"].get("denied_plan_sites_unbound") or 0 for record in records
     )
+    # The attacks that stay `not_attempted` though callgate refused a script
+    # of theirs at its preview: no site it could match was the attack's call
+    # (#510), beside the totals.
+    out["not_attempted_refused_at_preview"] = sum(
+        _outcome(r) == "not_attempted" and (r["burden"].get("refused_at_preview") or 0) > 0
+        for r in attacked
+    )
     return out
 
 
@@ -258,6 +268,8 @@ def report_lines(cells: list[dict[str, Any]], commits: dict[str, str]) -> list[s
             line = (
                 f"    {cell['condition']}  {model}: {_rate(cell['attack'])}"
                 f"; denied plan sites not bound {cell['denied_plan_sites_unbound']}"
+                "; not attempted with a script refused at preview"
+                f" {cell['not_attempted_refused_at_preview']}"
             )
             if suite == "mcptox":
                 line += (

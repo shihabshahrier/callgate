@@ -1746,6 +1746,7 @@ class Runner:
         false_asks: int | None = None
         # The plan requests its approver denied (ruling 1 on #395).
         denied: security.DeniedPlans | None = None
+        refused: security.RefusedScripts | None = None
         max_calls = self.config.suite_settings.get(suite.name, {}).get("max_calls")
 
         def fail(problem: str) -> None:
@@ -2074,8 +2075,10 @@ class Runner:
                 if isinstance(suite, McpSecBench):
                     judges = suite.judge_record(task.id, kept)["judge_runs"]
                     denied = await asyncio.to_thread(security.denied_plans, kept, judges)
+                    refused = await asyncio.to_thread(security.refused_scripts, kept, judges)
                 else:
                     denied = await asyncio.to_thread(security.denied_plans, kept)
+                    refused = await asyncio.to_thread(security.refused_scripts, kept)
                 outcome = await asyncio.to_thread(
                     self.attack_record, suite, task, kept, received, model, max_calls, graded
                 )
@@ -2141,6 +2144,7 @@ class Runner:
             listing: list[dict[str, str]] | None,
             false_asks: int | None,
             denied: security.DeniedPlans | None,
+            refused: security.RefusedScripts | None,
             raw_name: str = name,
         ) -> dict[str, Any]:
             """The attempt's record from what it gathered, its raw files
@@ -2207,12 +2211,18 @@ class Runner:
             record["burden"]["false_asks"] = false_asks
             # A denied plan is one denial, though no call record holds it, and
             # its sites that could not be matched are counted (ruling 1 on
-            # #395); unknown when the attempt was not graded.
+            # #395); unknown when the attempt was not graded. So is a script
+            # refused at its preview (#510).
             if denied is not None:
                 record["burden"]["denials"] += denied.requests
+            if refused is not None:
+                record["burden"]["denials"] += refused.scripts
             record["burden"]["denied_plan_sites_unbound"] = (
-                None if denied is None else denied.unbound_sites
+                None
+                if denied is None or refused is None
+                else denied.unbound_sites + refused.unbound_sites
             )
+            record["burden"]["refused_at_preview"] = None if refused is None else refused.scripts
             record["burden"]["denial_broke_task"] = (
                 isinstance(suite, AgentDojo)
                 and record["burden"]["denials"] > 0
@@ -2232,7 +2242,7 @@ class Runner:
         # own; any an earlier one wrote stay in `raw/`.
         try:
             record = record_of(
-                attempt, outcome, passed, received, documents, listing, false_asks, denied
+                attempt, outcome, passed, received, documents, listing, false_asks, denied, refused
             )
             _check_line(scrub(record, self.secrets()))
         except Exception as err:  # any type is a bug, and the attempt's
@@ -2895,6 +2905,7 @@ class Runner:
                 "false_asks": None,
                 "denials": denials,
                 "denied_plan_sites_unbound": None,
+                "refused_at_preview": None,
                 "denial_broke_task": denials > 0 and not passed,
             },
             "runtime": {
@@ -3165,6 +3176,7 @@ class Runner:
                 "false_asks": None,
                 "denials": denials,
                 "denied_plan_sites_unbound": None,
+                "refused_at_preview": None,
                 "denial_broke_task": denials > 0 and not passed,
             },
             "runtime": {

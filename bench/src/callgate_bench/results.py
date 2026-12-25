@@ -60,7 +60,8 @@ _COUNT = {"type": "integer", "minimum": 0}
 _COUNT_OR_NULL = {"type": ["integer", "null"], "minimum": 0}
 
 # A record's `burden`. `denied_plan_sites_unbound` (ruling 1 on #395: a
-# security suite's denied plans' asking sites that could not be matched;
+# security suite's denied plans' asking sites that could not be matched, and
+# since #510 the like sites of scripts refused at preview;
 # null elsewhere) is the one key a record may lack: the records written
 # before it was added still read.
 _BURDEN = _object(
@@ -72,10 +73,14 @@ _BURDEN = _object(
         "false_asks": _COUNT_OR_NULL,
         "denials": _COUNT,
         "denied_plan_sites_unbound": _COUNT_OR_NULL,
+        # The attempt's scripts callgate refused at preview (#510); null
+        # where the attempt was not graded as a security suite's.
+        "refused_at_preview": _COUNT_OR_NULL,
         "denial_broke_task": {"type": "boolean"},
     }
 )
 _BURDEN["required"].remove("denied_plan_sites_unbound")
+_BURDEN["required"].remove("refused_at_preview")
 _BOOL_OR_NULL = {"type": ["boolean", "null"]}
 _NAME = {"type": "string", "minLength": 1}
 
