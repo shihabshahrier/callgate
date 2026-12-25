@@ -1009,7 +1009,11 @@ impl Scripts {
         }
         calls.reset_denials(run_id).await;
         calls.planned(run_id, claim, approval_id);
-        calls.make_plan_grants(run_id, claim, approval_id).await;
+        // A plan answered with no stored run of this process's: no row to
+        // check the claim of in the store.
+        calls
+            .make_plan_grants(run_id, claim, None, approval_id)
+            .await;
         calls
             .journal()
             .run_state(run_id, RunStateKind::Running)
@@ -1136,7 +1140,7 @@ impl Scripts {
                         calls.reset_denials(run_id).await;
                         calls.planned(run_id, stored.claim(), &approval_id);
                         calls
-                            .make_plan_grants(run_id, stored.claim(), &approval_id)
+                            .make_plan_grants(run_id, stored.claim(), stored.held(), &approval_id)
                             .await;
                         approved = Some(approval_id);
                     }
@@ -1870,7 +1874,9 @@ impl Scripts {
         calls.planned(run_id, claim, &approval_id);
         // The grants its approval carries, as for a plan answered live
         // (APP-004): made by the run that takes the plan up.
-        calls.make_plan_grants(run_id, claim, &approval_id).await;
+        calls
+            .make_plan_grants(run_id, claim, Some(row.held()), &approval_id)
+            .await;
         // Where a test stops a claimer once it made them (F1 of the review
         // of #289 at `ad454994`).
         hold_if_asked("plan_grants_made").await;

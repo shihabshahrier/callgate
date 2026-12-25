@@ -320,9 +320,12 @@ pub trait GrantStore: Send + Sync {
     /// (F1 of the review of #289 at `ad454994`).
     async fn grant_known(&self, grant_id: &str) -> Result<bool, StoreError>;
     /// The row of grant `grant_id`, as kept, live, revoked or expired but
-    /// not yet swept: `None` when no row has that id. Its seal is not
-    /// checked here. A store from before #449 seals a grant's expiry from
-    /// its row's own (criterion 5 of the ruling).
+    /// not yet swept: `None` when no row has that id. Neither its seal nor
+    /// that the row is `grant_id`'s own is checked here: whoever reads it
+    /// for its expiry compares both (`callgate`'s `first_expiry`; item 1 of
+    /// the architect's read of #508), as `grants_for` compares a row's
+    /// columns. A store from before #449 seals a grant's expiry from its
+    /// row's own (criterion 5 of the ruling).
     async fn grant(&self, grant_id: &str) -> Result<Option<GrantRow>, StoreError>;
     /// The grants of `tool` live at `now_ms`, by their columns and by
     /// their rows, and the rows of it that grant nothing ([`GrantsRead`]).

@@ -370,6 +370,10 @@ fn unknown(id: &str) -> Refusal {
 /// - `worker_waiting`: a claimer that runs a worker (a script's replay, a
 ///   plan's continuation), right before it waits for one. So a test can
 ///   place its claim's time, and its wait, in its pre-run window (L).
+/// - `grant_claim_checking`: a maker of a grant past its reads, before the
+///   store's check that the run is still its claim's. So a test can let
+///   another `serve` take the run first (item 2 of the architect's read of
+///   #508).
 /// - `grant_sealing`: a maker of a grant (`make_grants`, for a call or a
 ///   plan), past its claim's checks and its reads (the item's sealed
 ///   field, the grant's row), right before the store's transaction that
