@@ -149,6 +149,13 @@ pub(crate) fn request_body(row: &ApprovalRow) -> Value {
                     .map(Value::String)
                     .collect();
                 fields.insert("dynamic".into(), Value::Array(dynamic));
+                // Its positions and mappings, apart from its keywords
+                // (#403), each `{"value", "dynamic"}`: only when it has any.
+                for key in ["positional", "mapping"] {
+                    if detail[key].as_array().is_some_and(|had| !had.is_empty()) {
+                        fields.insert(key.into(), detail[key].clone());
+                    }
+                }
             }
             Value::Object(fields)
         })

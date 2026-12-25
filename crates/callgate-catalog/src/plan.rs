@@ -98,9 +98,11 @@ impl callgate_proto::UntrustedParser for Plan {}
 pub struct Site {
     /// The tool, as `server.tool`.
     pub tool: String,
-    /// Its arguments, by keyword, in the order written. A positional
-    /// argument is keyed by its position (`#1`), and `**mapping` by `**`.
-    pub arguments: Vec<(String, Argument)>,
+    /// Its arguments in the order written, each with its kind: a keyword
+    /// by its name, a position by its index, or a `**mapping`. The kind is
+    /// the call's syntax, never text in a name, so no property name reads
+    /// as a position or a mapping (APP-001, #403).
+    pub arguments: Vec<(Kind, Argument)>,
     /// Whether every argument is a keyword with a literal value, so the
     /// site's arguments are known before it runs.
     pub literal: bool,
@@ -112,46 +114,96 @@ pub struct Site {
 }
 
 impl Site {
-    /// The arguments as JSON: a literal as its value, a dynamic one as
-    /// `"dynamic(<expression text>)"`.
-    pub fn arguments_json(&self) -> Value {
+    /// Its keyword arguments as JSON, by name: a literal as its value, a
+    /// dynamic one as `"dynamic(<expression text>)"`. Its positions and
+    /// mappings are not among them ([`positional`](Self::positional),
+    /// [`mappings`](Self::mappings)).
+    pub fn keywords_json(&self) -> Value {
         Value::Object(
             self.arguments
                 .iter()
-                .map(|(key, argument)| (key.clone(), argument.to_json()))
+                .filter_map(|(kind, argument)| match kind {
+                    Kind::Keyword(name) => Some((name.clone(), argument.to_json())),
+                    Kind::Position(_) | Kind::Mapping => None,
+                })
                 .collect::<Map<String, Value>>(),
         )
     }
 
-    /// The keys of the arguments not known under their keys before the
-    /// call runs: the dynamic ones; or, when some argument has no keyword
-    /// of its own (a position, a `**mapping`, or a keyword given twice;
-    /// findings 2 and 10 of the review of #288), every key and `**`, which
-    /// stands for arguments known under no key.
-    pub fn unknown_keys(&self) -> Vec<String> {
-        let mut seen = BTreeSet::new();
-        let opaque = self
-            .arguments
+    /// Its positional arguments, in order: each as JSON, as
+    /// [`keywords_json`](Self::keywords_json) writes a value, and whether it
+    /// is dynamic.
+    pub fn positional(&self) -> Vec<(Value, bool)> {
+        self.unnamed(|kind| matches!(kind, Kind::Position(_)))
+    }
+
+    /// Its `**mapping` arguments, in order, as
+    /// [`positional`](Self::positional) gives positions.
+    pub fn mappings(&self) -> Vec<(Value, bool)> {
+        self.unnamed(|kind| *kind == Kind::Mapping)
+    }
+
+    fn unnamed(&self, of: impl Fn(&Kind) -> bool) -> Vec<(Value, bool)> {
+        self.arguments
             .iter()
-            .any(|(key, _)| key == "**" || key.starts_with('#') || !seen.insert(key.as_str()));
-        if !opaque {
+            .filter(|(kind, _)| of(kind))
+            .map(|(_, argument)| (argument.to_json(), matches!(argument, Argument::Dynamic(_))))
+            .collect()
+    }
+
+    /// Whether some argument is known under no name before the call runs:
+    /// a position, a `**mapping`, or a keyword given twice (findings 2 and
+    /// 10 of the review of #288). Then every argument is unknown.
+    pub fn opaque(&self) -> bool {
+        let mut seen = BTreeSet::new();
+        self.arguments.iter().any(|(kind, _)| match kind {
+            Kind::Keyword(name) => !seen.insert(name.as_str()),
+            Kind::Position(_) | Kind::Mapping => true,
+        })
+    }
+
+    /// The names of the keyword arguments not known under their names
+    /// before the call runs: the dynamic ones; or, at an
+    /// [`opaque`](Self::opaque) site, every one.
+    pub fn unknown_keys(&self) -> Vec<String> {
+        if !self.opaque() {
             return self.dynamic_keys();
         }
-        let mut keys: BTreeSet<String> =
-            self.arguments.iter().map(|(key, _)| key.clone()).collect();
-        keys.insert("**".to_owned());
+        let keys: BTreeSet<String> = self
+            .arguments
+            .iter()
+            .filter_map(|(kind, _)| match kind {
+                Kind::Keyword(name) => Some(name.clone()),
+                Kind::Position(_) | Kind::Mapping => None,
+            })
+            .collect();
         keys.into_iter().collect()
     }
 
-    /// The names of the arguments whose value is not known before the
-    /// call runs.
+    /// The names of the keyword arguments whose value is not known before
+    /// the call runs.
     pub fn dynamic_keys(&self) -> Vec<String> {
         self.arguments
             .iter()
-            .filter(|(_, argument)| matches!(argument, Argument::Dynamic(_)))
-            .map(|(key, _)| key.clone())
+            .filter_map(|(kind, argument)| match (kind, argument) {
+                (Kind::Keyword(name), Argument::Dynamic(_)) => Some(name.clone()),
+                _ => None,
+            })
             .collect()
     }
+}
+
+/// What an argument of a call site is (APP-001, #403): a keyword with its
+/// name, a position with its 1-based index, or a `**mapping`. The extractor
+/// records it from the call's syntax.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Kind {
+    /// `name=value`.
+    Keyword(String),
+    /// A positional argument, from 1.
+    Position(usize),
+    /// `**mapping`.
+    Mapping,
 }
 
 /// An argument's value.
@@ -907,7 +959,7 @@ impl Walker<'_> {
         let mut literal = true;
         for (index, argument) in call.arguments.args.iter().enumerate() {
             literal = false;
-            arguments.push((format!("#{}", index + 1), self.argument(argument)));
+            arguments.push((Kind::Position(index + 1), self.argument(argument)));
         }
         for keyword in &call.arguments.keywords {
             let value = self.argument(&keyword.value);
@@ -916,13 +968,15 @@ impl Walker<'_> {
                     // A keyword given twice is refused when the script runs;
                     // its arguments are not known (finding 10 of the review
                     // of #288).
-                    let repeated = arguments.iter().any(|(key, _)| key == name.as_str());
+                    let repeated = arguments.iter().any(
+                        |(kind, _)| matches!(kind, Kind::Keyword(had) if had == name.as_str()),
+                    );
                     literal &= !repeated && matches!(value, Argument::Literal(_));
-                    arguments.push((name.as_str().to_owned(), value));
+                    arguments.push((Kind::Keyword(name.as_str().to_owned()), value));
                 }
                 None => {
                     literal = false;
-                    arguments.push(("**".to_owned(), value));
+                    arguments.push((Kind::Mapping, value));
                 }
             }
         }

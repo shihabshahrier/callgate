@@ -404,6 +404,13 @@ pub fn offer(detail: &Value) -> Option<Map<String, Value>> {
     if scopes(detail).is_empty() || detail["offer_left_out"] == Value::Bool(true) {
         return None;
     }
+    // A plan's item from before #403 has no `positional`: its `arguments`
+    // may key a position `#1` or a mapping `**`, which cannot be told from a
+    // property of that name, so it offers no grant (refused closed). Its
+    // plan is still answered, and approving it binds as before.
+    if detail["plan"].is_object() && detail.get("positional").is_none() {
+        return None;
+    }
     let redacted: HashSet<&str> = ["redacted", "dynamic"]
         .iter()
         .filter_map(|key| detail[*key].as_array())

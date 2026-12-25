@@ -27,8 +27,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use callgate_catalog::plan::{Context, Plan, PlanError, Site, Tools, extract};
-use callgate_gate::approvals::{PlanSite, PlanSummary, Source, Taint};
+use callgate_catalog::plan::{Context, Kind, Plan, PlanError, Site, Tools, extract};
+use callgate_gate::approvals::{PlanSite, PlanSummary, Source, Taint, Unnamed};
 use callgate_gate::{Call, Previewed, RunState};
 use callgate_policy::labels::{LabelUse, split};
 use callgate_policy::{Caller, Unknowns, Verdict};
@@ -115,17 +115,20 @@ pub(crate) async fn analyze(calls: &Calls, run_id: &str, code: &str) -> Result<D
         };
         // Its keywords under the tool's property names, as the executor
         // maps the call's when it runs (#399): what the policy, the request
-        // and the plan's binding read. A position or `**` is no keyword, and
-        // a keyword the stub does not have stays as written. The table is
+        // and the plan's binding read. A position or a `**mapping` is no
+        // keyword, by its kind (#403), and a keyword the stub does not have
+        // stays as written. The table is
         // the one this analysis read; the run reads the listing again, so
         // if it changed between the two, a site and its call may be mapped
         // with different tables: the call then does not match the site's
         // binding, and is decided when it runs (item 6 of the review of
         // `ca192107` on #401; the same holds of `names`).
         if let Some(table) = parameters.get(&site.tool) {
-            for (key, _) in &mut site.arguments {
-                let property = callgate_proto::python::property_of(table, key).to_owned();
-                *key = property;
+            for (kind, _) in &mut site.arguments {
+                if let Kind::Keyword(name) = kind {
+                    let property = callgate_proto::python::property_of(table, name).to_owned();
+                    *name = property;
+                }
             }
         }
         if !found.contains_key(&name) {
@@ -147,12 +150,15 @@ pub(crate) async fn analyze(calls: &Calls, run_id: &str, code: &str) -> Result<D
     let mut why: Vec<Taint> = Vec::new();
     for (site, name, tool) in kept {
         let server = name.split_once('.').map_or("", |(server, _)| server);
-        let arguments = site.arguments_json();
-        // The arguments not known under their keys: the dynamic ones, or
+        // Its keyword arguments: the call's arguments as the gate reads
+        // them. A position or a `**mapping` is known under no name (#403).
+        let arguments = site.keywords_json();
+        // The keywords not known under their names: the dynamic ones, or
         // all of them at a site with a position, a `**mapping` or a
         // repeated keyword (findings 2 and 10 of the review of #288).
         let dynamic = site.unknown_keys();
-        let (uses, unknown) = calls.preview_labels(server, &tool, &arguments, &dynamic);
+        let (uses, unknown) =
+            calls.preview_labels(server, &tool, &arguments, &dynamic, site.opaque());
         let tool_hash = callgate_catalog::lock::pin(&callgate_catalog::lock::definition(&tool));
         for label in split(&uses).0 {
             if !why.iter().any(|had| had.label == label) {
@@ -266,6 +272,7 @@ async fn decide(
         .conversation_taint(conversation.iter().cloned());
     let mut unknowns = Unknowns {
         arguments: unknown_keys,
+        opaque: site.opaque(),
         labels: unknown,
         // How many calls run before it is known only when the script runs.
         run_calls: true,
@@ -371,10 +378,21 @@ fn item(decision: Decision, why: &[Taint], policy_hash: &str, scopes: &[String])
             depends: decision.depends,
             bound,
             dynamic: decision.dynamic.clone(),
+            positional: unnamed(decision.site.positional()),
+            mapping: unnamed(decision.site.mappings()),
         },
         literal,
         dynamic: decision.dynamic,
     }
+}
+
+/// A site's arguments that have no name, as the request holds them before
+/// it redacts them (#403).
+fn unnamed(arguments: Vec<(Value, bool)>) -> Vec<Unnamed> {
+    arguments
+        .into_iter()
+        .map(|(value, dynamic)| Unnamed { value, dynamic })
+        .collect()
 }
 
 fn verdict_text(verdict: Verdict) -> &'static str {

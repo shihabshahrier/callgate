@@ -60,7 +60,7 @@ use callgate_catalog::plan::MAX_DYNAMIC_CHARS;
 use callgate_gate::PlanMiss;
 use callgate_gate::approvals::{
     Approval, Binding, BoundArgs, Invalid, Item, KeyRing, MAX_BOUND_SITES, MAX_LISTED_SITES,
-    PlanSite, PlanSummary, PlanView, Request, Spend, Taint, approve, check, check_seal,
+    PlanSite, PlanSummary, PlanView, Request, Spend, Taint, Unnamed, approve, check, check_seal,
     plan_binds_whole, render_plan_with_offers, render_with_offers, seal, sign,
 };
 use callgate_journal::{
@@ -190,8 +190,50 @@ fn shown_plan_arguments(
                 *text = format!("dynamic({cut})");
             }
         }
+        // Its positions and mappings (#403), redacted as its keywords are,
+        // a dynamic one's expression cut only once it is redacted.
+        for unnamed in site
+            .site
+            .positional
+            .iter_mut()
+            .chain(site.site.mapping.iter_mut())
+        {
+            unnamed.value = shown_unnamed(journal, &unnamed.value, unnamed.dynamic)?;
+        }
     }
     Ok(bound)
+}
+
+/// A plan site's argument that has no name (a position or a `**mapping`,
+/// #403), as the request shows it: a literal redacted as a call's arguments
+/// are ([`Journal::bind_arguments`]), and a dynamic one's
+/// `dynamic(<expression text>)` with the expression redacted, then cut, as
+/// a keyword's is.
+fn shown_unnamed(journal: &Journal, value: &Value, dynamic: bool) -> Result<Value, NoMacKey> {
+    if dynamic
+        && let Some(expression) = value
+            .as_str()
+            .and_then(|text| text.strip_prefix("dynamic("))
+            .and_then(|rest| rest.strip_suffix(')'))
+    {
+        let cut = match callgate_catalog::plan::cut_text(expression) {
+            Some(uncut) => journal.shown_cut_text(uncut, MAX_DYNAMIC_CHARS),
+            None => journal.shown_text(expression, MAX_DYNAMIC_CHARS),
+        };
+        return Ok(Value::String(format!("dynamic({cut})")));
+    }
+    journal.bind_arguments(value).map(|(shown, _)| shown)
+}
+
+/// A plan site's arguments that have no name, as its sealed detail holds
+/// them (#403): each `{"value", "dynamic"}`.
+fn unnamed_json(unnamed: &[Unnamed]) -> Value {
+    Value::Array(
+        unnamed
+            .iter()
+            .map(|unnamed| json!({"value": unnamed.value, "dynamic": unnamed.dynamic}))
+            .collect(),
+    )
 }
 
 /// What a plan's bounds keep of its sites, in order (ruling 9 of the review
@@ -978,6 +1020,11 @@ impl Approvals {
                     fields.insert("bound".into(), json!(site.bound));
                     fields.insert("literal".into(), json!(literal));
                     fields.insert("dynamic".into(), json!(dynamic));
+                    // Its positions and mappings, apart from its keywords
+                    // (#403). Always there in a plan's item, so an item
+                    // without them is one from before #403.
+                    fields.insert("positional".into(), unnamed_json(&site.positional));
+                    fields.insert("mapping".into(), unnamed_json(&site.mapping));
                     fields.insert(
                         "plan".into(),
                         json!({
@@ -2077,7 +2124,14 @@ fn site_record(detail: &Value) -> SiteRecord {
             })
             .unwrap_or_default(),
         literal: detail["literal"].as_bool().unwrap_or(false),
+        positional: array_of(&detail["positional"]),
+        mapping: array_of(&detail["mapping"]),
     }
+}
+
+/// `value`'s entries when it is an array, else none.
+fn array_of(value: &Value) -> Vec<Value> {
+    value.as_array().cloned().unwrap_or_default()
 }
 
 /// A plan request's counts, from an item's detail (APP-001).

@@ -747,6 +747,26 @@ pub struct PlanSite {
     /// one (finding 10 of the review of #288), and no expression reads as
     /// more arguments (R4 of the re-check).
     pub dynamic: Vec<String>,
+    /// Its positional arguments, in order (APP-001, #403). They are known
+    /// under no name, so a site with one is never bound, and none is
+    /// offered; the text shows each as `#<n>=`, unquoted, which no name
+    /// shows as.
+    pub positional: Vec<Unnamed>,
+    /// Its `**mapping` arguments, in order, shown as `**=`, unquoted, as
+    /// [`positional`](Self::positional) says.
+    pub mapping: Vec<Unnamed>,
+}
+
+/// A plan site's argument that has no name: a position or a `**mapping`
+/// (APP-001, #403), as the request shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unnamed {
+    /// Its value as the request shows it, redacted by the host: a literal
+    /// as its value, a dynamic one as `"dynamic(<expression text>)"`.
+    pub value: Value,
+    /// Whether it is known only when the site runs, so `value` is its
+    /// expression's text, never a literal string of that form.
+    pub dynamic: bool,
 }
 
 /// One call a request asks about.
@@ -801,7 +821,11 @@ pub struct Offer {
 
 /// The equalities a request item with `arguments` offers a grant on
 /// (APP-004), or `None` when it offers no grant at all. `redacted` holds
-/// the top-level keys the host's redaction touched.
+/// the top-level keys the host's redaction touched. `arguments` are named
+/// ones only, a call's or a plan site's keywords: a site's position or
+/// `**mapping` is never among them, so it is never offered, and a property
+/// of any name is offered like any other (item 7 of the review of
+/// `2d47678b` on #289; APP-001, #403).
 ///
 /// - Only arguments the request shows are offered (F5 of the review of
 ///   #289): the first [`MAX_SHOWN_ARGUMENTS`] in sorted key order, as the
@@ -840,10 +864,6 @@ pub fn offer_constraints(
             // line escapes by the plan's rule (G1 of the review of
             // `8d148ea7`), so a key it escapes is not offered either.
             .filter(|key| shown_text(key) == **key && plan_line_text(key) == **key)
-            // A site's position (`#1`) or `**` mapping is no named argument
-            // the gate sees, so a grant on it could cover no call (item 7 of
-            // the review of `2d47678b` on #289; #403 gives arguments a kind).
-            .filter(|key| !key.starts_with('#') && key.as_str() != "**")
             .filter_map(|key| {
                 let value = &map[key.as_str()];
                 // A value the offer line would cut is not offered: nobody
@@ -924,7 +944,7 @@ fn left_free(arguments: &Value, offer: &Offer) -> Vec<String> {
 /// Whether an offer on `arguments` would leave a literal free only because
 /// the offer line cannot show it whole: a string among the first
 /// [`MAX_SHOWN_ARGUMENTS`] keys, not in `redacted` (which holds a plan's
-/// dynamic keys), not a position or `**`, whose value would be cut. A plan's
+/// dynamic keys), whose value would be cut. A plan's
 /// site with one makes no offer at all (the architect's answer 1 on #289,
 /// 15:30): its offer is taken whole, by number. A single request leaves it
 /// free instead, and says so.
@@ -937,8 +957,6 @@ pub fn offer_leaves_cut(arguments: &Value, redacted: &HashSet<&str>) -> bool {
     keys.truncate(MAX_SHOWN_ARGUMENTS);
     keys.into_iter().any(|key| {
         !redacted.contains(key.as_str())
-            && !key.starts_with('#')
-            && key.as_str() != "**"
             && matches!(map[key.as_str()], Value::String(_))
             && !shown_whole(&map[key.as_str()])
     })
@@ -1225,7 +1243,12 @@ fn render_with(
     for (index, item) in request.items.iter().enumerate() {
         let site = plan.and_then(|plan| plan.sites.get(index));
         let arguments = match site {
-            Some(site) => plan_arguments_text(&item.arguments, &site.dynamic),
+            Some(site) => plan_arguments_text(
+                &item.arguments,
+                &site.dynamic,
+                &site.positional,
+                &site.mapping,
+            ),
             None => arguments_text(&item.arguments),
         };
         // A plan's site it does not bind: one line, decided when it runs
@@ -1478,32 +1501,55 @@ fn arguments_text(arguments: &Value) -> String {
     parts.join(" ")
 }
 
-/// A plan site's arguments on one line, as [`arguments_text`] shows a
-/// call's, except that each literal string is quoted, and each argument
-/// in `dynamic` shows as `dynamic("<expression text>")`: no literal reads
-/// as a value known only when the site runs (finding 10 of the review of
-/// #288), and no expression reads as more arguments (R4 of the re-check).
-fn plan_arguments_text(arguments: &Value, dynamic: &[String]) -> String {
+/// A plan site's arguments on one line: its `positional` ones, its named
+/// `arguments` and its `mapping` ones, as [`arguments_text`] shows a
+/// call's, except that each literal string is quoted, and each named one in
+/// `dynamic`, or unnamed one that is dynamic, shows as
+/// `dynamic("<expression text>")`: no literal reads as a value known only
+/// when the site runs (finding 10 of the review of #288), and no expression
+/// reads as more arguments (R4 of the re-check).
+fn plan_arguments_text(
+    arguments: &Value,
+    dynamic: &[String],
+    positional: &[Unnamed],
+    mapping: &[Unnamed],
+) -> String {
     let Value::Object(map) = arguments else {
         return plan_value_text(arguments, false);
     };
-    if map.is_empty() {
-        return "(no arguments)".to_owned();
-    }
     let mut keys: Vec<&String> = map.keys().collect();
     keys.sort_unstable();
-    let mut parts: Vec<String> = keys
+    // Its positions first, as written, then its keywords by name, then its
+    // mappings. A position shows as `#<n>=` and a mapping as `**=`,
+    // unquoted, and a name that is no word is quoted, so no name shows as
+    // either (APP-001, #403).
+    let positions = positional.iter().enumerate().map(|(index, unnamed)| {
+        format!(
+            "#{}={}",
+            index + 1,
+            plan_value_text(&unnamed.value, unnamed.dynamic)
+        )
+    });
+    let keywords = keys.iter().map(|key| {
+        format!(
+            "{}={}",
+            plan_cut(key, !is_word(key)),
+            plan_value_text(&map[key.as_str()], dynamic.contains(key))
+        )
+    });
+    let mappings = mapping
         .iter()
+        .map(|unnamed| format!("**={}", plan_value_text(&unnamed.value, unnamed.dynamic)));
+    let total = positional.len() + keys.len() + mapping.len();
+    if total == 0 {
+        return "(no arguments)".to_owned();
+    }
+    let mut parts: Vec<String> = positions
+        .chain(keywords)
+        .chain(mappings)
         .take(MAX_SHOWN_ARGUMENTS)
-        .map(|key| {
-            format!(
-                "{}={}",
-                plan_cut(key, !is_word(key)),
-                plan_value_text(&map[key.as_str()], dynamic.contains(key))
-            )
-        })
         .collect();
-    match keys.len().saturating_sub(MAX_SHOWN_ARGUMENTS) {
+    match total.saturating_sub(MAX_SHOWN_ARGUMENTS) {
         0 => {}
         1 => parts.push("… 1 more argument not shown".to_owned()),
         more => parts.push(format!("… {more} more arguments not shown")),
@@ -1559,7 +1605,7 @@ pub fn plan_binds_whole(arguments: &Value) -> bool {
         }
         other => value_whole(other),
     };
-    shown_whole && plan_arguments_text(arguments, &[]).len() <= MAX_BOUND_ARGUMENT_BYTES
+    shown_whole && plan_arguments_text(arguments, &[], &[], &[]).len() <= MAX_BOUND_ARGUMENT_BYTES
 }
 
 /// One argument value (R7.4 on #241). A string is bare only when it is a

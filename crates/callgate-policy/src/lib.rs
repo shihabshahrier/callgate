@@ -650,14 +650,14 @@ impl Compiled {
             return false;
         }
         let reads = &self.reads;
-        // An opaque key (`**`, `#1`) leaves every argument unknown.
-        let arguments = !unknowns.arguments.is_empty()
-            && (reads.all_args
-                || (unknowns.every_argument() && !reads.args.is_empty())
-                || reads
-                    .args
-                    .iter()
-                    .any(|key| unknowns.arguments.contains(key)));
+        // An argument known under no name leaves every argument unknown.
+        let arguments = (unknowns.opaque && (reads.all_args || !reads.args.is_empty()))
+            || (!unknowns.arguments.is_empty()
+                && (reads.all_args
+                    || reads
+                        .args
+                        .iter()
+                        .any(|key| unknowns.arguments.contains(key))));
         let run_taint = !unknowns.run_taint.is_empty()
             && (reads.run_taint_whole
                 || reads
@@ -945,11 +945,14 @@ fn condition_needs(root: &cel::IdedExpr) -> Needs {
 /// script runs.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Unknowns {
-    /// The arguments whose values are dynamic, by key. A key that stands
-    /// for arguments known under no key, `**` (a `**mapping`) or a
-    /// position (`#1`), makes every argument unknown ([`opaque_key`];
-    /// finding 2 of the review of #288).
+    /// The keyword arguments whose values are dynamic, by name.
     pub arguments: Vec<String>,
+    /// Whether some argument is known under no name: a position, a
+    /// `**mapping`, or a keyword given twice. Then every argument is
+    /// unknown (finding 2 of the review of #288). It is the site's own
+    /// fact, never read from a key's text, so no property name can stand
+    /// for it (APP-001, #403).
+    pub opaque: bool,
     /// The labels a `when` entry adds only on a dynamic argument: counted
     /// as added, but not known to be.
     pub labels: Vec<String>,
@@ -965,26 +968,11 @@ pub struct Unknowns {
 }
 
 impl Unknowns {
-    /// Whether no argument is known under its key: one of
-    /// [`arguments`](Self::arguments) is an [`opaque_key`].
+    /// Whether no argument is known under its name
+    /// ([`opaque`](Self::opaque)).
     pub fn every_argument(&self) -> bool {
-        every_argument_unknown(&self.arguments)
+        self.opaque
     }
-}
-
-/// Whether `key`, a plan site's argument key, stands for arguments known
-/// under no key: `**` for a `**mapping`, or a position such as `#1`.
-pub fn opaque_key(key: &str) -> bool {
-    key == "**"
-        || key.strip_prefix('#').is_some_and(|position| {
-            !position.is_empty() && position.bytes().all(|b| b.is_ascii_digit())
-        })
-}
-
-/// Whether `dynamic`, a preview's unknown argument keys, holds an
-/// [`opaque_key`]: then every argument is unknown.
-pub(crate) fn every_argument_unknown(dynamic: &[String]) -> bool {
-    dynamic.iter().any(|key| opaque_key(key))
 }
 
 /// A plan preview's evaluation of a call (APP-001).

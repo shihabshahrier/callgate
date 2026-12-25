@@ -854,6 +854,13 @@ pub struct SiteRecord {
     pub dynamic: Vec<String>,
     /// Whether every argument is literal.
     pub literal: bool,
+    /// Its positional arguments, in order, apart from its keywords
+    /// (APP-001, #403): each `{"value", "dynamic"}` as the request shows
+    /// it. Recorded only when it has any.
+    pub positional: Vec<Value>,
+    /// Its `**mapping` arguments, in order, as
+    /// [`positional`](Self::positional) says.
+    pub mapping: Vec<Value>,
 }
 
 /// Arguments with something to redact, and no journal MAC key to bind
@@ -2835,6 +2842,14 @@ impl Writer {
                     data["bound"] = json!(site.bound);
                     data["dynamic"] = json!(site.dynamic);
                     data["literal"] = json!(site.literal);
+                    // A site's positions and mappings, apart from its
+                    // keywords (#403); a site with none records as before.
+                    if !site.positional.is_empty() {
+                        data["positional"] = json!(site.positional);
+                    }
+                    if !site.mapping.is_empty() {
+                        data["mapping"] = json!(site.mapping);
+                    }
                 }
                 data
             })
