@@ -2804,6 +2804,14 @@ fn app_001_check_caps_server_names_reasons_and_rule_ids() {
             "a rule id of 64 bytes in 16 emoji",
             rule(&"😀".repeat(16), "No."),
         ),
+        (
+            "a label name of 32",
+            format!(
+                "{}\n[label_kinds]\nsources = [{}]\n",
+                label(&"l".repeat(32)),
+                toml_basic(&"l".repeat(32))
+            ),
+        ),
     ] {
         let run = check_text(&config);
         if run.code != Some(0) {

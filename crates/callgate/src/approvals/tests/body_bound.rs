@@ -402,6 +402,11 @@ async fn app_001_a_cut_plan_matches_the_plan_it_was_made_from() {
     let mut changed = items.clone();
     changed[0] = site(1, 99);
     assert!(!engine.plan_matches(&row, &changed, &counted(&changed)));
+    // A site past the cut was only counted: the person saw nothing of it and
+    // the answer binds nothing of it, so its call asks for itself.
+    let mut past = items.clone();
+    past[19] = site(20, 99);
+    assert!(engine.plan_matches(&row, &past, &counted(&past)));
     let mut longer = items.clone();
     longer.push(site(21, 21));
     assert!(!engine.plan_matches(&row, &longer, &counted(&longer)));
