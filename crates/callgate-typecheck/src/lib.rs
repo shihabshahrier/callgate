@@ -38,6 +38,12 @@ pub const LIMITS: callgate_confine::Limits = callgate_confine::Limits {
     cpu_seconds: 600,
 };
 
+/// The stack the checker checks on (ruling 8044945570 on #251): a named
+/// size, never the limit its process inherits (a host's `ulimit -s`, a
+/// container's default). The tests check the deepest scripts the type
+/// check's bounds admit on a thread of exactly this stack.
+pub const STACK_BYTES: usize = 64 * 1024 * 1024;
+
 /// The checker's entry point: what the `callgate-typecheck` binary runs.
 pub fn main() -> ExitCode {
     serve::main()
