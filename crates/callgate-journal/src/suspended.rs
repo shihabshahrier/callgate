@@ -3424,7 +3424,7 @@ mod tests {
             let _held = store.write_turn().await.expect("the turn");
             let begun = std::time::Instant::now();
             assert!(
-                store.not_running("run_1").await.is_err(),
+                store.not_running("run_1", "apr_1").await.is_err(),
                 "the row was marked while the store's writer held the turn"
             );
             let took = begun.elapsed();
@@ -3436,7 +3436,10 @@ mod tests {
         }
         let row = store.suspended("run_1").await.expect("peek");
         assert_eq!(row, Some(live.clone()), "the refused mark wrote");
-        store.not_running("run_1").await.expect("the turn is free");
+        store
+            .not_running("run_1", "apr_1")
+            .await
+            .expect("the turn is free");
         let row = store.suspended("run_1").await.expect("peek");
         assert_eq!(row.map(|row| row.live_until_ms), Some(0));
     }

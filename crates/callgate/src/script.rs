@@ -8080,8 +8080,12 @@ mod tests {
             self.0.delete_suspended(run_id).await
         }
 
-        async fn not_running(&self, run_id: &str) -> Result<(), callgate_journal::StoreError> {
-            self.0.not_running(run_id).await
+        async fn not_running(
+            &self,
+            run_id: &str,
+            approval_id: &str,
+        ) -> Result<(), callgate_journal::StoreError> {
+            self.0.not_running(run_id, approval_id).await
         }
 
         async fn claim_suspended(
@@ -9493,7 +9497,7 @@ mod tests {
             )
             .await
             .expect("stored");
-            suspensions.not_running(run_id).await;
+            suspensions.not_running(run_id, approval_id).await;
             let row = suspensions.peek(run_id).await.expect("peek").expect("row");
             assert_eq!(row.live_until_ms, 0, "runs_here {runs_here}: still live");
             assert!(!row.taken, "runs_here {runs_here}: the row is taken");
@@ -9841,7 +9845,7 @@ mod tests {
         .store(&gone.approval_id, 1, &gone.row)
         .await
         .expect("stored");
-        suspensions.not_running(run_id).await;
+        suspensions.not_running(run_id, &gone.approval_id).await;
         // B: denied by a person.
         let denied_id = refund_requested(&calls, run_id).await;
         let mut denied = engine.row(&denied_id).await.expect("read").expect("B");
@@ -10222,7 +10226,10 @@ mod tests {
             .store_all(&waits, &[])
             .await
             .expect("stored");
-            serve.suspensions.not_running(&run_id).await;
+            serve
+                .suspensions
+                .not_running(&run_id, &waits[0].approval_id)
+                .await;
             serve.calls.journal().flush().await.expect("flushed");
             Self {
                 chain,
