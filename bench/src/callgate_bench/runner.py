@@ -2132,6 +2132,9 @@ CATALOG_CALL = ("search_tools", {"query": "catalog", "detail": "name", "limit": 
 
 # How much of an error answer to the catalog's load its harness error keeps.
 CATALOG_ERROR_CHARS = 300
+# How long the catalog's load may take: its own limit, not the model's tool
+# calls' (`TOOL_TIMEOUT_S`), since it is the harness's call (#491).
+CATALOG_TIMEOUT_S = 300.0
 
 
 class CatalogNotLoaded(Exception):
@@ -2147,7 +2150,7 @@ async def _load_catalog(attempt: Attempt, session: Any) -> None:
     name, arguments = CATALOG_CALL
     result = await _within(
         f"tools/call {name} (the catalog's load)",
-        TOOL_TIMEOUT_S,
+        CATALOG_TIMEOUT_S,
         session.call_tool(name, arguments),
     )
     ms = (time.monotonic_ns() - began) // 1_000_000
