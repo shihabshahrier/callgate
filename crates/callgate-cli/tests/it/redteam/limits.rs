@@ -215,11 +215,18 @@ impl Session {
     /// pool: the worker that ran it is gone and reaped, and the pool is back
     /// to its size within [`REPLACED_WITHIN`].
     async fn violate(&self, code: &str) -> Ran {
+        self.ends(code, "limit_exceeded").await
+    }
+
+    /// Runs `code`, which must end the worker that runs it, and checks that
+    /// the answer's code is `expected`, and the pool as [`Session::violate`]
+    /// does.
+    async fn ends(&self, code: &str, expected: &str) -> Ran {
         let before = stable_workers(self.pid).await;
         let ran = self.execute(code).await;
         assert_eq!(
             ran.answer.error_code().as_deref(),
-            Some("limit_exceeded"),
+            Some(expected),
             "{code:?}: {}",
             ran.answer.text()
         );
