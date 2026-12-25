@@ -1058,6 +1058,68 @@ mod tests {
 
     use super::*;
 
+    #[derive(Clone, Default)]
+    struct Lines(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Lines {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            lock(&self.0).extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// BEN-003 (R-c of the architect's delta read of #395): a warning that
+    /// one tool is left out carries an `error`, as the ones that leave out a
+    /// server's tools do, so a reader of the log tells it by its fields from
+    /// the `ttlMs` and `cacheScope` hints. The text is fixed: an invalid name
+    /// is the server's own and is not logged.
+    #[test]
+    fn ben_003_a_tool_left_out_is_logged_with_an_error() {
+        let lines = Lines::default();
+        let writer = lines.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .finish();
+        let named = |name: &str| -> Tool {
+            serde_json::from_value(serde_json::json!({
+                "name": name,
+                "inputSchema": { "type": "object" },
+            }))
+            .expect("a tool")
+        };
+        let kept = tracing::subscriber::with_default(subscriber, || {
+            usable(
+                "bank",
+                vec![named("pay"), named("pay"), named("no spaces\nhere")],
+            )
+        });
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        let text = String::from_utf8(lock(&lines.0).clone()).expect("UTF-8");
+        let logged: Vec<&str> = text.lines().collect();
+        let [duplicate, invalid] = logged[..] else {
+            panic!("not two lines: {text}");
+        };
+        assert!(
+            duplicate.contains("error=\"a tool of this name is listed already\"")
+                && duplicate.contains("server=\"bank\"")
+                && duplicate.contains("tool=\"pay\""),
+            "{duplicate}"
+        );
+        assert!(
+            invalid
+                .contains("error=\"its name is not 1 to 128 letters, digits, `_`, `-` and `.`\"")
+                && invalid.contains("server=\"bank\"")
+                && !invalid.contains("spaces"),
+            "{invalid}"
+        );
+    }
+
     fn tool(description: &str) -> Tool {
         serde_json::from_value(serde_json::json!({
             "name": "t",
