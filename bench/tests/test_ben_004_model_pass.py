@@ -470,6 +470,16 @@ def test_ben_004_a_line_json_cannot_read_is_a_link_error(line) -> None:
 
 LAUNCHER_DOCKER = """#!/bin/sh
 printf '%s\\n' "$*" >> "$DOCKER_LOG"
+# A build writes its image's id where --iidfile says, as docker does: the
+# launcher refuses a build that wrote none (#467).
+if [ "$1" = build ]; then
+    while [ $# -gt 0 ]; do
+        if [ "$1" = --iidfile ]; then
+            printf 'sha256:%064d' 0 > "$2"
+        fi
+        shift
+    done
+fi
 """
 
 
