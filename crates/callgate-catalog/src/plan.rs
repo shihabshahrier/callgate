@@ -62,10 +62,12 @@ pub const MAX_CHAIN: usize = 10_000;
 /// The stack of the thread a script is parsed, walked and dropped on.
 pub const STACK_BYTES: usize = 64 * 1024 * 1024;
 /// Deepest syntax tree the extractor walks, as
-/// [`callgate_proto::tree::measure`] counts it (#486): room for the chain
-/// bound twice over and ten nodes for each level of nesting. Its walk at
-/// this depth fits [`STACK_BYTES`] in the debug and the release profile
-/// (`app_001_valid_python_is_refused_by_its_real_depth_past_max_depth`).
+/// [`callgate_proto::tree::measure`] counts it (#486). The tests that
+/// carry the bound are in `plan/depth_tests.rs`, run in the debug and the
+/// release profile: `app_001_valid_python_is_refused_by_its_real_depth_past_max_depth`
+/// and the `app_001_every_…_is_walked_at_max_depth` tests walk every kind
+/// of node that holds others on the extractor's thread at one step under
+/// this depth, within [`STACK_BYTES`], and refuse it one step over.
 pub const MAX_DEPTH: usize = 22_000;
 /// Most characters of an expression a dynamic argument shows. The request
 /// cuts it there once the text is redacted, so a cut never leaves part of
