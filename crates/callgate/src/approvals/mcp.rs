@@ -1602,7 +1602,6 @@ mod tests {
             approver: None,
             channel: None,
             decided_ms: None,
-            closed: false,
         }
     }
 

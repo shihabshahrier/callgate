@@ -5536,8 +5536,41 @@ enum EndFault {
     ReadFailsWritesWork,
 }
 
-/// Item 3 of the review of #466: a claimer (`resume_run`) finds the
-/// request's row gone and holds at `run_ending`; the journal then fails.
+impl EndFault {
+    /// Makes the journal of `run` fail so.
+    async fn begin(self, dir: &Path, run: &str, what: &str) {
+        match self {
+            Self::WriteFails => {
+                edit_store(
+                    dir,
+                    "CREATE TRIGGER no_entries BEFORE INSERT ON journal_entries \
+                     BEGIN SELECT RAISE(ABORT, 'no entries'); END",
+                    &[],
+                )
+                .await;
+            }
+            Self::ReadFails => {
+                rename_table(dir, "journal_entries", "journal_entries_gone").await;
+            }
+            Self::ReadFailsWritesWork => {
+                let changed = update_entries(
+                    dir,
+                    "UPDATE journal_entries SET kind = 'unknown_' || kind WHERE run_id = ?1 \
+                     AND idx = (SELECT MIN(idx) FROM journal_entries WHERE run_id = ?1)",
+                    run,
+                )
+                .await;
+                assert_eq!(changed, 1, "{what}: no entry of {run}");
+            }
+        }
+    }
+}
+
+/// Item 3 of the review of #466: the journal fails under a claimer
+/// (`resume_run`) of a run whose request's row is gone. For a write it
+/// fails while the claimer holds at `run_ending`; for a read, before the
+/// resume, since a claimer reads its chain once, right after its claim (A
+/// of the delta read of #466 at `30ecad76`).
 /// - When the end is not written, the claimer keeps nothing on the row:
 ///   a kept answer with no end in the journal would be taken once, and
 ///   then the run would read `waiting` for ever.
@@ -5575,36 +5608,17 @@ async fn app_006_a_claimer_whose_end_is_not_stored_keeps_nothing_and_the_next_en
         .serve_with(&[clock_env, ("CALLGATE_TEST_STORE", &hook)])
         .await;
     remove_request(setup.path(), &id).await;
-    let first = {
+    let first = if matches!(fault, EndFault::WriteFails) {
         let claimer = resume_run(&client, Some("c1"), &run);
         tokio::pin!(claimer);
         until_held(&mut claimer, &holds, "run_ending").await;
-        match fault {
-            EndFault::WriteFails => {
-                edit_store(
-                    setup.path(),
-                    "CREATE TRIGGER no_entries BEFORE INSERT ON journal_entries \
-                     BEGIN SELECT RAISE(ABORT, 'no entries'); END",
-                    &[],
-                )
-                .await;
-            }
-            EndFault::ReadFails => {
-                rename_table(setup.path(), "journal_entries", "journal_entries_gone").await;
-            }
-            EndFault::ReadFailsWritesWork => {
-                let changed = update_entries(
-                    setup.path(),
-                    "UPDATE journal_entries SET kind = 'unknown_' || kind WHERE run_id = ?1 \
-                     AND idx = (SELECT MIN(idx) FROM journal_entries WHERE run_id = ?1)",
-                    &run,
-                )
-                .await;
-                assert_eq!(changed, 1, "{what}: no entry of {run}");
-            }
-        }
+        fault.begin(setup.path(), &run, &what).await;
         std::fs::write(holds.join("run_ending-release"), b"").expect("release");
         claimer.await
+    } else {
+        fault.begin(setup.path(), &run, &what).await;
+        std::fs::write(holds.join("run_ending-release"), b"").expect("release");
+        resume_run(&client, Some("c1"), &run).await
     };
     stop(child, client).await;
     match fault {

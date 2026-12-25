@@ -5192,7 +5192,7 @@ async fn app_008_e_a_stale_claimers_denial_end_is_not_journaled() {
 /// A person's decision is always in the journal: the decided request gets
 /// its `approval` record, once, as `end_refused` journals it, and a denial
 /// counts one in the run's conversation, as there. An approval counts
-/// none. A request nobody decided (`none`) is closed, stored expired, with
+/// none. A request nobody decided (`none`) is closed, stored `closed`, with
 /// no `approval` record and no denial counted (item 5 of the review of
 /// #466). The run's end stays `journal_error`, cause `request_missing`.
 #[rstest::rstest]
@@ -5309,7 +5309,7 @@ async fn app_006_a_decided_sibling_of_a_missing_request_keeps_its_record_and_its
                 .await
                 .expect("the other request");
         pool.close().await;
-        assert_eq!(state, "expired", "the other request was not closed");
+        assert_eq!(state, "closed", "the other request was not closed");
     }
     let counted = denials_counted(&setup, "c-1").await.unwrap_or(0);
     let want = i64::from(verdict == "deny");
@@ -5321,7 +5321,7 @@ async fn app_006_a_decided_sibling_of_a_missing_request_keeps_its_record_and_its
 /// Item 1 of the architect's delta read of #466 at `b757a8dd`: closing is
 /// a stored fact. A stored batch [refund, unlisted] ends because the
 /// `unlisted` request has no approval row (#462), and nobody decided the
-/// `refund` request. Claimer A (the second `serve`'s start sweep) closes the `refund` request, stored expired, and is
+/// `refund` request. Claimer A (the second `serve`'s start sweep) closes the `refund` request, stored `closed`, and is
 /// killed right after (`approval_journaled`), before its end: no end is
 /// stored. Claimer B (a third `serve`, past A's lease) ends the run. The
 /// closed request is told from one that expired by its row: B journals no
@@ -5387,7 +5387,7 @@ async fn app_006_a_request_closed_by_an_end_that_was_not_stored_is_never_journal
     }
     child.start_kill().expect("kill serve");
     let _ = child.wait().await;
-    // What A left: the `refund` request closed, stored expired, and no end.
+    // What A left: the `refund` request closed, and no end.
     let pool = open().await;
     let state: String = sqlx::query_scalar("SELECT state FROM approvals WHERE approval_id = ?1")
         .bind(&closed)
@@ -5395,7 +5395,7 @@ async fn app_006_a_request_closed_by_an_end_that_was_not_stored_is_never_journal
         .await
         .expect("the closed request");
     pool.close().await;
-    assert_eq!(state, "expired", "A did not close the request");
+    assert_eq!(state, "closed", "A did not close the request");
     let ends = |entries: &[callgate_journal::Entry]| {
         entries
             .iter()
@@ -5443,17 +5443,15 @@ async fn app_006_a_request_closed_by_an_end_that_was_not_stored_is_never_journal
     );
     let counted = denials_counted(&setup, "c-1").await.unwrap_or(0);
     assert_eq!(counted, 0, "the closed request counted a denial in c-1");
-    // The mark that tells it from an expired request, in the row itself.
+    // Its row stays `closed`: what tells it from an expired request.
     let pool = open().await;
-    let mark: Option<i64> = sqlx::query_scalar(
-        "SELECT json_extract(data, '$.closed') FROM approvals WHERE approval_id = ?1",
-    )
-    .bind(&closed)
-    .fetch_one(&pool)
-    .await
-    .expect("the closed request");
+    let state: String = sqlx::query_scalar("SELECT state FROM approvals WHERE approval_id = ?1")
+        .bind(&closed)
+        .fetch_one(&pool)
+        .await
+        .expect("the closed request");
     pool.close().await;
-    assert_eq!(mark, Some(1), "the closed request carries no mark");
+    assert_eq!(state, "closed", "the closed request reads as another state");
     assert_eq!(setup.received("refund"), 0);
     assert_eq!(setup.received("unlisted"), 0);
 }

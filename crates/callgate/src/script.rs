@@ -7553,7 +7553,6 @@ mod tests {
                 approver: None,
                 channel: None,
                 decided_ms: None,
-                closed: false,
             },
         )
         .await
@@ -7570,6 +7569,23 @@ mod tests {
             .collect::<String>();
         assert_eq!(text, crate::suspend::errors_md_example("run_resuming", 5));
         assert!(!text.contains("resume_run"), "{text}");
+    }
+
+    /// The architect's ruling on #466 at `30ecad76`, question 2: a script's
+    /// run that ended after it sent calls, in its own words, as errors.md
+    /// shows it, with the details `unknown_outcome` has everywhere.
+    #[test]
+    fn app_006_ended_after_sending_is_errors_md_golden() {
+        const RUN: &str = "run_01JDA8Z0J5V3Q2F6K9M4N7P1R8";
+        let error = ended_after_sending(RUN, "done", 4, "shop.refunds_issue");
+        assert_eq!(
+            error.text(),
+            crate::suspend::errors_md_example("unknown_outcome", 3)
+        );
+        assert_eq!(
+            error.details_value().expect("details"),
+            &json!({"run_id": RUN, "seq": 4, "tool": "shop.refunds_issue"})
+        );
     }
 
     /// A clock the test sets, in ms since 1970.
@@ -7677,7 +7693,6 @@ mod tests {
                 approver: decided.then(|| "terminal".into()),
                 channel: decided.then(|| "terminal".into()),
                 decided_ms: decided.then_some(now),
-                closed: false,
             }
         };
         for n in 0..1_000 {
@@ -8095,7 +8110,6 @@ mod tests {
                 approver: Some("terminal".into()),
                 channel: Some("terminal".into()),
                 decided_ms: Some(now),
-                closed: false,
             })
             .await
             .expect("stored");
@@ -8173,10 +8187,14 @@ mod tests {
             1,
             "{what:?}: the second end counted a denial"
         );
-        assert!(
-            suspensions.peek(&run_id).await.expect("peek").is_none(),
-            "{what:?}: the row was not removed"
-        );
+        // Its answer is kept on the row (the table of 8051706949 on #466):
+        // every later resume gets it, with nothing read from the chain.
+        let row = suspensions
+            .peek(&run_id)
+            .await
+            .expect("peek")
+            .unwrap_or_else(|| panic!("{what:?}: the row was removed"));
+        assert!(row.answer.is_some(), "{what:?}: no answer kept: {row:?}");
     }
 
     /// A run a sweep ended on its request's refusal, with the refusal kept
@@ -8300,7 +8318,6 @@ mod tests {
                 approver: Some("terminal".into()),
                 channel: Some("terminal".into()),
                 decided_ms: Some(now),
-                closed: false,
             })
             .await
             .expect("stored");
@@ -8720,7 +8737,6 @@ mod tests {
                 approver: Some("terminal".into()),
                 channel: Some("terminal".into()),
                 decided_ms: Some(now),
-                closed: false,
             })
             .await
             .expect("stored");
@@ -8994,7 +9010,6 @@ mod tests {
                     approver: None,
                     channel: None,
                     decided_ms: None,
-                    closed: false,
                 },
             )
             .await
@@ -9124,6 +9139,19 @@ mod tests {
         }
     }
 
+    /// Run `run_id`'s chain, which holds no end, once its records are
+    /// stored.
+    async fn open_chain(
+        journal: &callgate_journal::Journal,
+        run_id: &str,
+    ) -> crate::recorded::Chain {
+        journal.flush_run(run_id).await.expect("flushed");
+        match read_chain(journal, run_id).await {
+            ChainRead::Open(chain) => chain,
+            other => panic!("the chain of {run_id} is not open: {other:?}"),
+        }
+    }
+
     /// The `approval` records of run `run_id`'s chain, once its records
     /// are stored.
     async fn approval_records(journal: &callgate_journal::Journal, run_id: &str) -> Vec<Value> {
@@ -9141,8 +9169,7 @@ mod tests {
     /// Item 1 of the architect's delta read of #466 at `b757a8dd`: closing
     /// is a stored fact. A run waits on requests A, which has no approval
     /// row (#462), and B, pending. Its claimer settles B (`settle_others`):
-    /// closed, stored expired, with no `approval` record and no denial.
-    /// Then no end is stored: its flush failed, it stopped, or it lost its
+    /// closed, with no `approval` record and no denial. Then no end is stored: its flush failed, it stopped, or it lost its
     /// claim, all of which come after `settle_others`. The next claimer
     /// settles the same requests, with nothing stored between: B is still
     /// journaled by no path and counts no denial, in either store. Before,
@@ -9169,10 +9196,7 @@ mod tests {
             for pass in ["the first claimer", "the next claimer"] {
                 // What the chain holds, as each claimer reads it under its
                 // own claim.
-                journal.flush_run(run_id).await.expect("flushed");
-                let recorded = crate::recorded::approvals_recorded(&journal, run_id)
-                    .await
-                    .expect("the chain");
+                let recorded = open_chain(&journal, run_id).await.approvals();
                 let refused =
                     settle_others(&calls, run_id, &waits, &missing, false, &recorded).await;
                 assert!(
@@ -9182,7 +9206,7 @@ mod tests {
                 let row = engine.row(&closed).await.expect("read").expect("the row");
                 assert_eq!(
                     row.state,
-                    ApprovalState::Expired,
+                    ApprovalState::Closed,
                     "{name}, {pass}: the request was not closed"
                 );
                 let records = approval_records(&journal, run_id).await;
@@ -9382,11 +9406,13 @@ mod tests {
                 .count()
         };
 
+        let chain = open_chain(&journal, run_id).await;
         let answer = end_claimed_missing(
             &calls,
             &suspensions,
             &row,
             Some(stale),
+            &chain,
             &waits,
             &missing,
             false,
@@ -9418,11 +9444,13 @@ mod tests {
             "the stale claimer kept an answer on the row"
         );
 
+        let chain = open_chain(&journal, run_id).await;
         let answer = end_claimed_missing(
             &calls,
             &suspensions,
             &row,
             Some(newer),
+            &chain,
             &waits,
             &missing,
             false,
@@ -11067,7 +11095,6 @@ mod tests {
                 approver: Some("terminal".into()),
                 channel: Some("terminal".into()),
                 decided_ms: Some(now),
-                closed: false,
             })
             .await
             .expect("stored");

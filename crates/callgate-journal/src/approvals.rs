@@ -844,7 +844,6 @@ mod tests {
             approver: None,
             channel: None,
             decided_ms: None,
-            closed: false,
         }
     }
 
@@ -1002,7 +1001,7 @@ mod tests {
     }
 
     /// Item 5 of the review of #466: `close_approval` makes a pending
-    /// request expired, whatever its expiry, and leaves a decided one, or
+    /// request [`Closed`](ApprovalState::Closed), whatever its expiry, and leaves a decided one, or
     /// one closed already, as it is.
     async fn closes_only_a_pending_request(store: &dyn ApprovalStore, name: &str) {
         let mut pending = approved("apr_open");
@@ -1014,14 +1013,14 @@ mod tests {
             .await
             .expect("close")
             .unwrap_or_else(|| panic!("{name}: a pending request is closed"));
-        assert_eq!(closed.state, ApprovalState::Expired, "{name}");
+        assert_eq!(closed.state, ApprovalState::Closed, "{name}");
         assert_eq!(closed.decided_ms, Some(2_000), "{name}");
         let stored = store
             .approval("apr_open")
             .await
             .expect("read")
             .expect("the row");
-        assert_eq!(stored.state, ApprovalState::Expired, "{name}: as stored");
+        assert_eq!(stored.state, ApprovalState::Closed, "{name}: as stored");
         assert!(
             store
                 .pending_approvals(2_000)
@@ -1060,11 +1059,11 @@ mod tests {
     }
 
     /// Item 1 of the architect's delta read of #466 at `b757a8dd`: closing
-    /// is a stored fact. The request `close_approval` closes carries the
-    /// mark, as returned and as stored, set by the same write as its
-    /// state; a request that expired with nobody answering, one decided,
-    /// and one still pending do not.
-    async fn marks_only_a_closed_request(store: &dyn ApprovalStore, name: &str) {
+    /// is a stored fact, a state of its own (B of its read at `30ecad76`). The
+    /// request `close_approval` closes is `Closed`, as returned and as
+    /// stored; one that expired with nobody answering, one decided, and one
+    /// still pending are not.
+    async fn closes_only_what_was_closed(store: &dyn ApprovalStore, name: &str) {
         let mut open = approved("apr_open");
         open.expires_at_ms = 1_000_000;
         store.insert_approval(&open).await.expect("insert");
@@ -1080,61 +1079,56 @@ mod tests {
             .await
             .expect("close")
             .unwrap_or_else(|| panic!("{name}: a pending request is closed"));
-        assert!(closed.closed, "{name}: the closed request, as returned");
+        assert_eq!(
+            closed.state,
+            ApprovalState::Closed,
+            "{name}: the closed request, as returned"
+        );
         let expired = store
             .expire_approval("apr_due", 2_000)
             .await
             .expect("expire")
             .unwrap_or_else(|| panic!("{name}: a request past its expiry expires"));
         assert_eq!(expired.state, ApprovalState::Expired, "{name}");
-        assert!(!expired.closed, "{name}: an expired request, as returned");
         for (id, want) in [
-            ("apr_open", true),
-            ("apr_due", false),
-            ("apr_waiting", false),
-            ("apr_done", false),
+            ("apr_open", ApprovalState::Closed),
+            ("apr_due", ApprovalState::Expired),
+            ("apr_waiting", ApprovalState::Pending),
+            ("apr_done", ApprovalState::Approved),
         ] {
             let stored = store
                 .approval(id)
                 .await
                 .expect("read")
                 .unwrap_or_else(|| panic!("{name}: no {id}"));
-            assert_eq!(stored.closed, want, "{name}: {id}, as stored");
+            assert_eq!(stored.state, want, "{name}: {id}, as stored");
         }
     }
 
     #[tokio::test]
-    async fn app_006_only_a_closed_request_carries_the_closed_mark() {
-        marks_only_a_closed_request(&MemoryStore::new(), "memory").await;
+    async fn app_006_only_a_closed_request_is_in_the_closed_state() {
+        closes_only_what_was_closed(&MemoryStore::new(), "memory").await;
         let dir = tempfile::tempdir().expect("a directory");
         let store = SqliteStore::open(dir.path().join("journal.db"))
             .await
             .expect("a SQLite store");
-        marks_only_a_closed_request(&store, "sqlite").await;
+        closes_only_what_was_closed(&store, "sqlite").await;
     }
 
-    /// A row stored before the mark has no `closed` key: it reads as not
-    /// closed. A mark that is not a boolean does not parse, as any other
-    /// field of the wrong type does not.
+    /// A closed request's row reads back `closed`; a state no version
+    /// writes does not parse.
     #[test]
-    fn app_006_a_row_from_before_the_closed_mark_reads_as_not_closed() {
-        let row = approved("apr_old");
+    fn app_006_a_closed_row_reads_back_closed() {
+        let mut row = approved("apr_closed");
+        row.state = ApprovalState::Closed;
         let mut value: Value = serde_json::from_str(&row.to_json()).expect("json");
-        assert_eq!(value["closed"], json!(false), "the mark is written");
-        value.as_object_mut().expect("an object").remove("closed");
-        let old = ApprovalRow::from_json(&value.to_string()).expect("an old row parses");
-        assert_eq!(old, row, "an old row reads as not closed");
-        value["closed"] = json!(true);
-        assert!(
-            ApprovalRow::from_json(&value.to_string())
-                .expect("parses")
-                .closed
+        assert_eq!(value["state"], json!("closed"));
+        assert_eq!(
+            ApprovalRow::from_json(&value.to_string()).expect("parses"),
+            row
         );
-        value["closed"] = json!("yes");
-        assert!(
-            ApprovalRow::from_json(&value.to_string()).is_err(),
-            "a mark that is not a boolean parsed"
-        );
+        value["state"] = json!("shut");
+        assert!(ApprovalRow::from_json(&value.to_string()).is_err());
     }
 
     #[tokio::test]

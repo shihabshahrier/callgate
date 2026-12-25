@@ -1794,7 +1794,6 @@ mod tests {
             approver: None,
             channel: None,
             decided_ms: None,
-            closed: false,
         };
         let mut waiting = row("run_1", "apr_1");
         waiting.also = vec![AlsoWaits {

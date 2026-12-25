@@ -6570,13 +6570,12 @@ async fn app_006_a_resume_ends_a_run_with_one_request_gone_and_the_other_open() 
 
 /// Item 5 of the review of #466: a run that ends because one of its
 /// requests has no approval row has its other pending requests closed
-/// under the claim, as `end_refused` closes them: the other request is
-/// stored `expired`, so `approvals list` shows nobody a request that can
+/// under the claim: the other request is stored `closed`, so `approvals list` shows nobody a request that can
 /// do nothing, and approving it afterwards is refused and sends nothing.
 /// No `approval` record is journaled for it: the run did not end by a
 /// decision.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn app_006_the_other_requests_of_a_run_ended_for_a_missing_request_are_expired() {
+async fn app_006_the_other_requests_of_a_run_ended_for_a_missing_request_are_closed() {
     let setup = Setup::new("0s", false, "");
     let (_, run_id, open) = k4_two_asks_stored(&setup).await;
     let (child, client) = setup.serve(&[]).await;
@@ -6602,7 +6601,7 @@ async fn app_006_the_other_requests_of_a_run_ended_for_a_missing_request_are_exp
     );
     assert_eq!(
         (state.as_str(), column.as_str()),
-        ("expired", "expired"),
+        ("closed", "closed"),
         "the other request of the ended run"
     );
     let listed = setup.callgate(&["approvals", "list"]);
