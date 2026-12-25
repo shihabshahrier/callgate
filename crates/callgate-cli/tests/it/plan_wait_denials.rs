@@ -1857,6 +1857,55 @@ async fn app_008_a_plan_approved_between_its_read_and_its_expiry_ends_as_approve
     assert_eq!(setup.received("refund"), 0);
 }
 
+// Item 2 of the delta read of #444 at `e1aa31fa`: the branches of the rule
+// that no test pinned, each with the mutant it kills.
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_an_expiry_whose_record_is_not_stored_leaves_the_run_to_a_later_claimer() {
+    // Item 2a. A stored plan past its expiry, its request still pending.
+    // `resume_run`'s end expires it, and the store takes no `approval`
+    // record (`fail:approval_record`), so the expiry is not in the run's
+    // chain: the claimer counts nothing, answers `journal_error` and
+    // leaves the row to its lease, the run not ended. (Mutant: the expiry
+    // arm ignores the count's `Err` and goes on, and ends the run with no
+    // record and no count.) The next `serve`'s `resume_run`, once the
+    // lease passed, journals the expiry it finds, counts it once, and ends
+    // the run `approval_expired`.
+    let setup = Setup::with("60s", "0s", true);
+    let (child, client) = setup.serve(Some("sweep_held")).await;
+    let (run, request, _) = setup.stored_plan(&client).await;
+    stop(child, client).await;
+    setup.set_clock(61);
+    let (child, client) = setup
+        .serve_failing("sweep_held", "fail:approval_record")
+        .await;
+    let failed = resume_run(&client, &run).await;
+    let at_failure = (setup.records(&run, &request).await, setup.denials().await);
+    stop(child, client).await;
+    setup.lease_past(&run).await;
+    let (child, client) = setup.serve(Some("sweep_held")).await;
+    let ended = resume_run(&client, &run).await;
+    stop(child, client).await;
+    assert_eq!(
+        code(&failed).as_deref(),
+        Some("journal_error"),
+        "resume_run whose expiry's record was not stored: {}",
+        texts(&failed)
+    );
+    assert_eq!(
+        at_failure,
+        ((0, 0, 0), 0),
+        "an expiry whose record the store did not take, yet counted or ended"
+    );
+    expired(&ended, "resume_run once the lease passed");
+    assert_eq!(
+        setup.records(&run, &request).await,
+        (1, 0, 1),
+        "the expiry's record, and the run's end, not once"
+    );
+    assert_eq!(setup.denials().await, 1, "the expiry was not counted once");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_008_an_approved_plan_over_a_chain_that_does_not_verify_resets_nothing() {
     // One denial in c1. A person approves the stored plan while `serve` is
