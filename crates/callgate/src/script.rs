@@ -9445,9 +9445,10 @@ mod tests {
         use callgate_journal::{EntryKind, MemoryStore, ResultKey};
 
         for runs_here in [true, false] {
-            let (calls, journal) = calls();
+            let store = Arc::new(MemoryStore::new());
+            let (calls, journal) = calls_over(store.clone());
             let suspensions = Suspensions::new(
-                Arc::new(MemoryStore::new()),
+                store,
                 Arc::new(ResultKey::new([3; 32])),
                 journal.clone(),
                 Duration::from_secs(30),
@@ -9537,11 +9538,22 @@ mod tests {
     fn approving(
         approvals: std::sync::Arc<dyn callgate_journal::ApprovalStore>,
     ) -> (Calls, std::sync::Arc<callgate_journal::Journal>) {
+        approving_over(
+            approvals,
+            std::sync::Arc::new(callgate_journal::MemoryStore::new()),
+        )
+    }
+
+    /// [`approving`], journaling to `store`.
+    fn approving_over(
+        approvals: std::sync::Arc<dyn callgate_journal::ApprovalStore>,
+        store: std::sync::Arc<dyn callgate_journal::Store>,
+    ) -> (Calls, std::sync::Arc<callgate_journal::Journal>) {
         use std::sync::Arc;
 
         use base64::Engine as _;
 
-        let (calls, journal) = calls();
+        let (calls, journal) = calls_over(store);
         let ring = crate::approvals::parse_key_ring(
             &base64::engine::general_purpose::STANDARD.encode([7u8; 32]),
         )
@@ -9787,11 +9799,12 @@ mod tests {
 
         let approvals = Arc::new(MemoryStore::new());
         let conversations = Arc::new(MemoryStore::new());
-        let (calls, journal) = approving(approvals.clone());
+        let rows = Arc::new(MemoryStore::new());
+        let (calls, journal) = approving_over(approvals.clone(), rows.clone());
         let calls = calls.conversations(conversations.clone(), Duration::from_secs(3600), None);
         let engine = calls.approver().expect("an approver").engine().clone();
         let suspensions = Suspensions::new(
-            Arc::new(MemoryStore::new()),
+            rows,
             Arc::new(ResultKey::new([3; 32])),
             journal.clone(),
             Duration::from_secs(30),
@@ -9964,7 +9977,9 @@ mod tests {
     /// A journal store whose reads go as [`Read`] says, and whose appends
     /// fail once `appends_fail` is set.
     struct Chain {
-        inner: callgate_journal::MemoryStore,
+        /// The runs' rows too, as `serve` keeps both in one store: a claimed
+        /// run's records are stored only while its claim holds the row.
+        inner: std::sync::Arc<callgate_journal::MemoryStore>,
         read: std::sync::Mutex<Read>,
         appends_fail: AtomicBool,
         /// How long each append waits first, in ms: a slow store.
@@ -9999,6 +10014,23 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(wait)).await;
             }
             self.inner.append(entries).await
+        }
+
+        async fn append_held(
+            &self,
+            run_id: &str,
+            entries: &[callgate_journal::Entry],
+            results: &[callgate_journal::SealedResult],
+            held: &callgate_journal::Held,
+        ) -> Result<bool, callgate_journal::StoreError> {
+            if self.appends_fail.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(callgate_journal::StoreError::new("appends fail here"));
+            }
+            let wait = self.append_ms.load(std::sync::atomic::Ordering::SeqCst);
+            if wait > 0 {
+                tokio::time::sleep(Duration::from_millis(wait)).await;
+            }
+            self.inner.append_held(run_id, entries, results, held).await
         }
 
         async fn entries(
@@ -10118,12 +10150,12 @@ mod tests {
             use std::sync::Arc;
 
             let chain = Arc::new(Chain {
-                inner: callgate_journal::MemoryStore::new(),
+                inner: Arc::default(),
                 read: std::sync::Mutex::new(Read::Whole),
                 appends_fail: AtomicBool::new(false),
                 append_ms: std::sync::atomic::AtomicU64::new(0),
             });
-            let rows = Arc::new(callgate_journal::MemoryStore::new());
+            let rows = chain.inner.clone();
             let clock = Arc::new(SetClock::default());
             clock
                 .0
