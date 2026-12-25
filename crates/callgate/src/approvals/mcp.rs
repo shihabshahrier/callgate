@@ -2772,4 +2772,116 @@ mod tests {
             lock(&mcp.waiting).clear();
         }
     }
+
+    /// A call started for `from` that ends with `text`, at once or never.
+    fn ending(approver: &Arc<Approver>, from: &CallContext, text: Option<&str>) -> Waiting {
+        let text = text.map(str::to_owned);
+        approver.start(from, |_context| async move {
+            match text {
+                Some(text) => Ok(CallToolResult::success(vec![
+                    rmcp::model::ContentBlock::text(text),
+                ])),
+                None => std::future::pending().await,
+            }
+        })
+    }
+
+    /// Waits until `waiting`'s call has ended.
+    async fn ended(waiting: &Waiting) {
+        while waiting.running() {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// B of the architect's read of #469 at `e7dcec2a`: two retries with one
+    /// state overlap, each with a call of its own, and both clients leave.
+    /// Whichever goes back first, the call that still runs is there for the
+    /// next retry, not the other's answer that the run goes on elsewhere.
+    #[tokio::test]
+    async fn app_002_a_put_back_keeps_the_call_that_still_runs() {
+        for own_first in [true, false] {
+            let (approver, _) = approver(60_000);
+            let mcp = approver.mcp().expect("the MCP channel");
+            let from = CallContext::new().with_ask(ClientAsk::InputRequired);
+            let own = ending(&approver, &from, None);
+            let other = ending(&approver, &from, Some("run_resuming"));
+            ended(&other).await;
+            let own = driving(mcp, &from, own);
+            let other = driving(mcp, &from, other);
+            if own_first {
+                drop(own);
+                drop(other);
+            } else {
+                drop(other);
+                drop(own);
+            }
+            let kept = Driving::taken(mcp, "apr_1", &from);
+            assert!(
+                kept.waiting().is_some_and(Waiting::running),
+                "own first: {own_first}: the call that runs was dropped"
+            );
+        }
+    }
+
+    /// C of the same read: a `cancel` retry waits live (interface.md). One
+    /// its client drops puts its call back with the request it came with,
+    /// so the next `cancel` retry waits live too: it is not asked again
+    /// about the request it holds the state of.
+    #[tokio::test(start_paused = true)]
+    async fn app_005_a_cancel_retry_after_a_dropped_one_waits_live() {
+        use callgate_journal::ApprovalStore as _;
+
+        let (approver, store) = approver(60_000);
+        let mcp = approver.mcp().expect("the MCP channel");
+        let row = row();
+        store.insert_approval(&row).await.expect("stored");
+        let asked = approver
+            .input_required(&row, false)
+            .expect("an input request");
+        let from = CallContext::new().with_ask(ClientAsk::InputRequired);
+        let first = approver
+            .respond(&from, None, None, None, &NoRun, move |context| async move {
+                let input = context.input().expect("a channel for input").clone();
+                input.send_replace(Some(asked));
+                std::future::pending().await
+            })
+            .await
+            .expect("a response");
+        assert!(matches!(first, CallToolResponse::InputRequired(_)));
+        // The first `cancel` retry, whose client goes away.
+        let gone = tokio_util::sync::CancellationToken::new();
+        gone.cancel();
+        let left = from.clone().with_ended(gone);
+        let driven = approver
+            .drive(mcp, Driving::taken(mcp, "apr_1", &left))
+            .await;
+        assert!(driven.is_err(), "a retry whose client left was answered");
+        assert_eq!(mcp.len(), 1, "its call was not put back");
+        // The next one.
+        let next = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            approver.drive(mcp, Driving::taken(mcp, "apr_1", &from)),
+        )
+        .await;
+        assert!(
+            next.is_err(),
+            "the next `cancel` retry did not wait live: {next:?}"
+        );
+    }
+
+    /// A retry whose future is dropped before it answers puts its call back
+    /// too, a call it started included.
+    #[tokio::test]
+    async fn app_002_a_dropped_retry_puts_its_call_back() {
+        let (approver, _) = approver(60_000);
+        let mcp = approver.mcp().expect("the MCP channel");
+        let from = CallContext::new().with_ask(ClientAsk::InputRequired);
+        drop(driving(mcp, &from, ending(&approver, &from, None)));
+        assert_eq!(mcp.len(), 1);
+    }
+
+    /// `waiting`, started by a retry that answered `apr_1`.
+    fn driving<'a>(mcp: &'a McpChannel, from: &CallContext, waiting: Waiting) -> Driving<'a> {
+        Driving::started(mcp, "apr_1", from, waiting)
+    }
 }

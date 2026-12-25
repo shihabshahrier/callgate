@@ -79,6 +79,8 @@ jsonschema.workspace = true
 callgate-schema.workspace = true
 # A fake worker's directory, in a temporary directory (script.rs tests).
 tempfile.workspace = true
+# A call's end for its client, in the retry tests (approvals/mcp.rs).
+tokio-util.workspace = true
 # Captures the budget ledger's warning in a unit test (budgets.rs, GAT-007).
 tracing-subscriber.workspace = true
 # `test-util`: a paused clock in mcp.rs's bound test (#429, item 2 of
