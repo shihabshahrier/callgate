@@ -318,9 +318,10 @@ impl Approver {
     /// `suspending_wait` (#429): how long a retry that took its answer
     /// waits at most for the call it drives once that call is suspending.
     /// The call has nothing left to wait for a person on; it stores its run
-    /// and ends, with writes bounded by `[journal] write_timeout`, so the
-    /// bound is that plus [`SUSPENDING_MARGIN`], read from the journal in
-    /// effect.
+    /// and ends. `[journal] write_timeout` bounds the journal's writes; the
+    /// stores of runs and approvals have no such bound, so the wait is that
+    /// plus [`SUSPENDING_MARGIN`], read from the journal in effect, which
+    /// leaves them room and does not promise that they fit.
     pub(crate) fn suspending_wait(&self) -> Duration {
         self.journal.write_timeout() + SUSPENDING_MARGIN
     }

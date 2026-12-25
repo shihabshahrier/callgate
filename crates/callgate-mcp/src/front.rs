@@ -267,6 +267,8 @@ struct Waits {
     suspending: std::sync::OnceLock<tokio::time::Instant>,
     /// Wakes [`StoredWaits::until_suspending`] once the mark is set.
     marked: tokio::sync::Notify,
+    /// Whether the call has its run ([`StoredWaits::has_run`]).
+    has_run: std::sync::atomic::AtomicBool,
 }
 
 impl StoredWaits {
@@ -289,6 +291,21 @@ impl StoredWaits {
     /// `approval_id`.
     pub fn on(&self, approval_id: &str) -> bool {
         self.noted().iter().any(|noted| noted == approval_id)
+    }
+
+    /// Says whether the call has its run: it is the run's first call, or it
+    /// claimed the run and goes on with it. A call that found the run in
+    /// another's hands, or left it to another, has not (#429).
+    pub fn set_has_run(&self, has_run: bool) {
+        self.0
+            .has_run
+            .store(has_run, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Whether the call has its run ([`StoredWaits::set_has_run`]): of the
+    /// calls that retries of one request started, its answer is the run's.
+    pub fn has_run(&self) -> bool {
+        self.0.has_run.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// The call gave up a wait for good: it stores its run and ends, with
@@ -522,6 +539,14 @@ impl CallContext {
         self.ended
             .clone()
             .map(|ended| Box::pin(ended.cancelled_owned()) as _)
+    }
+
+    /// Whether the call has ended for its client by now (see
+    /// [`with_ended`](Self::with_ended)).
+    pub fn has_ended(&self) -> bool {
+        self.ended
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
     }
 
     /// A call that retries one that returned `input_required`.

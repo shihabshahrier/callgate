@@ -37,7 +37,11 @@
 //!   that gave up says so ([`StoredWaits`]): it stored its run waiting on
 //!   the request. The retry then goes on as above, once the call has
 //!   ended. A call that went on with its run keeps its result for the
-//!   retry, whatever the store of stored runs says.
+//!   retry, whatever the store of stored runs says. A call that is ending
+//!   is waited for until `suspending_wait` after it said so, however late
+//!   the retry came; past that the retry gets `run_resuming` (#429). A
+//!   retry that ends for its client before its answer puts its call back
+//!   under the request, for the next retry with the same state.
 //! - **A plan's `requestState`** (APP-001, ruling on #288) names the run
 //!   whose script waits for its plan, signed for its own purpose. When runs
 //!   can be stored, the plan's run is stored while it waits (#397), and its
@@ -150,9 +154,11 @@ impl Waiting {
     }
 }
 
-/// The calls waiting for their client's answer, by request.
+/// The calls waiting for their client's answer, by request. A request has
+/// one call, or several when retries with one state overlapped and each
+/// ended for its client while it drove a call ([`McpChannel::keep`]).
 pub(crate) struct McpChannel {
-    waiting: Mutex<HashMap<String, Waiting>>,
+    waiting: Mutex<HashMap<String, Vec<Waiting>>>,
     /// How long a call that has ended is kept at least: [`KEEP_ENDED`].
     keep_ended: u64,
 }
@@ -178,7 +184,32 @@ impl McpChannel {
     /// keeps its result for the client's retry until the later of its
     /// request's expiry and [`KEEP_ENDED`] after it ended.
     pub(crate) fn sweep(&self, now_ms: u64) {
-        lock(&self.waiting).retain(|_, waiting| waiting.kept(now_ms, self.keep_ended));
+        lock(&self.waiting).retain(|_, calls| {
+            calls.retain(|waiting| waiting.kept(now_ms, self.keep_ended));
+            !calls.is_empty()
+        });
+    }
+
+    /// Keeps `waiting` for the next retry that answers request `id`, beside
+    /// any call kept for it already ([`leading`]).
+    fn keep(&self, id: String, waiting: Waiting) {
+        let mut kept = lock(&self.waiting);
+        let calls = kept.entry(id.clone()).or_default();
+        calls.push(waiting);
+        leading(&id, calls);
+    }
+
+    /// Takes the call kept for request `id`: of several, the one whose
+    /// answer is the run's, as far as it is known now ([`leading`]).
+    fn take(&self, id: &str) -> Option<Waiting> {
+        let mut kept = lock(&self.waiting);
+        let calls = kept.get_mut(id)?;
+        leading(id, calls);
+        let taken = (!calls.is_empty()).then(|| calls.remove(0));
+        if calls.is_empty() {
+            kept.remove(id);
+        }
+        taken
     }
 
     /// The channel, keeping a call that has ended for `keep_ended` at least.
@@ -193,7 +224,7 @@ impl McpChannel {
     /// How many calls wait for their client's retry.
     #[cfg(test)]
     fn len(&self) -> usize {
-        lock(&self.waiting).len()
+        lock(&self.waiting).values().map(Vec::len).sum()
     }
 
     /// How many of them have ended.
@@ -201,8 +232,26 @@ impl McpChannel {
     fn ended(&self) -> usize {
         lock(&self.waiting)
             .values()
+            .flatten()
             .filter(|waiting| waiting.ended_ms.load(Ordering::SeqCst) != 0)
             .count()
+    }
+}
+
+/// Of `calls`, kept for one request `id`, leaves those whose answer can be
+/// the run's (B of the architect's read of #469 at `e7dcec2a`): the one that
+/// has the run, unless it stored it waiting on `id`; while none says so,
+/// those that still run, since one of them may yet claim it; and when none
+/// runs, the last. A call dropped here found the run in another's hands, or
+/// left it to another.
+fn leading(id: &str, calls: &mut Vec<Waiting>) {
+    let has_run = |call: &Waiting| call.stored.has_run() && !call.stored.on(id);
+    if calls.iter().any(has_run) {
+        calls.retain(has_run);
+    } else if calls.iter().any(Waiting::running) {
+        calls.retain(Waiting::running);
+    } else if calls.len() > 1 {
+        calls.drain(..calls.len() - 1);
     }
 }
 
@@ -430,6 +479,7 @@ impl Approver {
             return call(from.clone()).await.map(Into::into);
         }
         let waiting = self.start(from, call);
+        waiting.stored.set_has_run(true);
         self.drive(mcp, Driving::first(mcp, waiting)).await
     }
 
@@ -539,7 +589,7 @@ impl Approver {
                 Ok(Took::Left) => Ok(left_elsewhere().into()),
                 Ok(Took::Stored | Took::Decided) => {
                     let planned = self.start(from, call);
-                    self.drive(mcp, Driving::started(mcp, &id, from, planned))
+                    self.drive(mcp, Driving::started(mcp, &state, from, planned))
                         .await
                 }
             };
@@ -649,7 +699,7 @@ impl Approver {
             && let (Some(run_id), Some(resume)) = (state.run_id.as_deref(), resume)
             && (!state.plan || stored_plan)
         {
-            return self.stored_retry(mcp, &from, resume, id, run_id).await;
+            return self.stored_retry(mcp, &from, resume, state, run_id).await;
         }
         Ok(answer)
     }
@@ -697,7 +747,7 @@ impl Approver {
         // The call's own answer gives way to the stored run's: it is not
         // kept for the next retry.
         drop(kept.take());
-        self.stored_retry(mcp, from, resume, id, run_id).await
+        self.stored_retry(mcp, from, resume, state, run_id).await
     }
 
     /// [`went_on`](Self::went_on), or, when the retry has neither a next
@@ -709,12 +759,15 @@ impl Approver {
         mcp: &McpChannel,
         from: &CallContext,
         resume: &dyn Resume,
-        id: &str,
+        state: &RequestState,
         run_id: &str,
     ) -> Result<CallToolResponse, ErrorData> {
-        match self.went_on(mcp, from, resume, id, run_id).await {
+        match self.went_on(mcp, from, resume, state, run_id).await {
             Some(went_on) => went_on,
-            None => Ok(self.ended(id, self.engine().now_ms()).await.into()),
+            None => Ok(self
+                .ended(&state.approval_id, self.engine().now_ms())
+                .await
+                .into()),
         }
     }
 
@@ -730,9 +783,10 @@ impl Approver {
         mcp: &McpChannel,
         from: &CallContext,
         resume: &dyn Resume,
-        id: &str,
+        state: &RequestState,
         run_id: &str,
     ) -> Option<Result<CallToolResponse, ErrorData>> {
+        let id = state.approval_id.as_str();
         if let Some(next) = resume.next_open(run_id, id).await
             && let Ok(Some(row)) = self.engine().row(&next).await
             && let Some(asked) = self.input_required(&row, true)
@@ -742,7 +796,7 @@ impl Approver {
         let replay = resume.claim(run_id, id).await?;
         let replaying = self.start(from, move |from| async move { Ok(replay(from).await) });
         Some(
-            self.drive(mcp, Driving::started(mcp, id, from, replaying))
+            self.drive(mcp, Driving::started(mcp, state, from, replaying))
                 .await,
         )
     }
@@ -815,7 +869,9 @@ impl Approver {
     /// retry answered, and the next retry with the same state gets what it
     /// has. The retry's own answer then reaches no one: rmcp drops it. A
     /// request cancelled as `serve` stops is not such an end: it is driven
-    /// on, since an answer ready within the stop's drain is still sent.
+    /// on. Over stdio an answer ready within the stop's drain is still
+    /// sent; over stateless HTTP rmcp has answered the request itself as
+    /// soon as the server's token was cancelled, and drops this one.
     async fn drive_within(
         self: &Arc<Self>,
         mcp: &McpChannel,
@@ -842,9 +898,11 @@ impl Approver {
         let gone = async {
             if let Some(ended) = ended {
                 ended.await;
-                // `serve`'s own shutdown cancels every request too, and
-                // still sends the answers that are ready within its drain:
-                // the client is there, and the retry gets its answer.
+                // `serve`'s own shutdown cancels every request too. Over
+                // stdio it still sends the answers that are ready within
+                // its drain: the client is there, and the retry gets its
+                // answer. Over stateless HTTP rmcp answers at once, and
+                // this one reaches no one.
                 if !self.engine().stopping() {
                     return;
                 }
@@ -911,14 +969,24 @@ impl Approver {
                             true
                         }
                     };
+                    driving.read = Some(state.approval_id.clone());
                     if !pending {
+                        continue;
+                    }
+                    // The client left while the row was read: the call goes
+                    // back above, not under a request nobody was sent.
+                    if driving.back.is_some()
+                        && driving.from.has_ended()
+                        && !self.engine().stopping()
+                    {
+                        waiting.input.mark_changed();
                         continue;
                     }
                     let Some(mut waiting) = driving.take() else {
                         unreachable!("the call is the retry's until it is let go");
                     };
                     waiting.expires_at_ms = state.expires_at_ms;
-                    lock(&mcp.waiting).insert(state.approval_id, waiting);
+                    mcp.keep(state.approval_id, waiting);
                     // Calls no longer kept go as one is added.
                     mcp.sweep(now);
                     return Ok(Driven::Answer(CallToolResponse::InputRequired(asked)));
@@ -1309,28 +1377,37 @@ pub(crate) struct Driving<'a> {
     from: CallContext,
     /// The call, while the retry holds it.
     waiting: Option<Waiting>,
+    /// The request of the last input request this drive read from the call.
+    read: Option<String>,
 }
 
 impl<'a> Driving<'a> {
     /// The call kept for request `id`, taken by `from`, a retry that
     /// answers it; none when no call is kept for it.
     fn taken(mcp: &'a McpChannel, id: &str, from: &CallContext) -> Self {
-        let waiting = lock(&mcp.waiting).remove(id);
+        let waiting = mcp.take(id);
         Self {
             mcp,
             back: Some(id.to_owned()),
             from: from.clone(),
             waiting,
+            read: None,
         }
     }
 
-    /// `waiting`, started by `from`, a retry that answered request `id`.
-    fn started(mcp: &'a McpChannel, id: &str, from: &CallContext, waiting: Waiting) -> Self {
+    /// `waiting`, started by `from`, a retry with `state`.
+    fn started(
+        mcp: &'a McpChannel,
+        state: &RequestState,
+        from: &CallContext,
+        waiting: Waiting,
+    ) -> Self {
         Self {
             mcp,
-            back: Some(id.to_owned()),
+            back: Some(state.approval_id.clone()),
             from: from.clone(),
             waiting: Some(waiting),
+            read: None,
         }
     }
 
@@ -1341,6 +1418,7 @@ impl<'a> Driving<'a> {
             back: None,
             from: CallContext::default(),
             waiting: Some(waiting),
+            read: None,
         }
     }
 
@@ -1363,16 +1441,17 @@ impl<'a> Driving<'a> {
     /// Puts the call back under the request the retry answered, if the
     /// retry still holds it and is a retry. An input request the retry
     /// read without answering with it is read again by the next retry: a
-    /// request decided meanwhile is skipped then, as it is now.
+    /// request decided meanwhile is skipped then, as it is now. Not the one
+    /// the retry came with: its client has it, and a `cancel` of it waits
+    /// live (C of the architect's read of #469 at `e7dcec2a`).
     fn put_back(&mut self) {
         let (Some(back), Some(mut waiting)) = (self.back.as_ref(), self.waiting.take()) else {
             return;
         };
-        let asked = waiting.input.borrow().is_some();
-        if asked {
+        if self.read.as_ref().is_some_and(|read| read != back) {
             waiting.input.mark_changed();
         }
-        lock(&self.mcp.waiting).insert(back.clone(), waiting);
+        self.mcp.keep(back.clone(), waiting);
     }
 }
 
@@ -2282,7 +2361,7 @@ mod tests {
             until(|| {
                 lock(&mcp.waiting)
                     .get("apr_1")
-                    .is_some_and(|waiting| !waiting.running())
+                    .is_some_and(|calls| calls.iter().all(|waiting| !waiting.running()))
             })
             .await;
         }
@@ -2749,7 +2828,7 @@ mod tests {
             let driven = approver
                 .drive_within(
                     mcp,
-                    Driving::started(mcp, "apr_1", &from, waiting),
+                    driving(mcp, &from, waiting),
                     Some(Suspending {
                         approval_id: "apr_1",
                         run_id: "run_1",
@@ -2823,6 +2902,39 @@ mod tests {
         }
     }
 
+    /// B, once both calls have ended: the answer of the one that had the run
+    /// is kept, whichever goes back first, and the other's is dropped.
+    #[tokio::test]
+    async fn app_002_a_put_back_keeps_the_answer_of_the_call_that_had_the_run() {
+        for own_first in [true, false] {
+            let (approver, _) = approver(60_000);
+            let mcp = approver.mcp().expect("the MCP channel");
+            let from = CallContext::new().with_ask(ClientAsk::InputRequired);
+            let own = ending(&approver, &from, Some("the run's result"));
+            own.stored.set_has_run(true);
+            let other = ending(&approver, &from, Some("run_resuming"));
+            ended(&own).await;
+            ended(&other).await;
+            let (first, second) = if own_first {
+                (own, other)
+            } else {
+                (other, own)
+            };
+            drop(driving(mcp, &from, first));
+            drop(driving(mcp, &from, second));
+            assert_eq!(mcp.len(), 1, "own first: {own_first}");
+            let answer = approver
+                .drive(mcp, Driving::taken(mcp, "apr_1", &from))
+                .await
+                .expect("an answer");
+            let shown = format!("{answer:?}");
+            assert!(
+                shown.contains("the run's result"),
+                "own first: {own_first}: {shown}"
+            );
+        }
+    }
+
     /// C of the same read: a `cancel` retry waits live (interface.md). One
     /// its client drops puts its call back with the request it came with,
     /// so the next `cancel` retry waits live too: it is not asked again
@@ -2882,6 +2994,12 @@ mod tests {
 
     /// `waiting`, started by a retry that answered `apr_1`.
     fn driving<'a>(mcp: &'a McpChannel, from: &CallContext, waiting: Waiting) -> Driving<'a> {
-        Driving::started(mcp, "apr_1", from, waiting)
+        let state = RequestState {
+            approval_id: "apr_1".into(),
+            expires_at_ms: u64::MAX,
+            run_id: Some("run_1".into()),
+            plan: false,
+        };
+        Driving::started(mcp, &state, from, waiting)
     }
 }
