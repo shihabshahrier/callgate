@@ -795,3 +795,245 @@ def test_ben_004_a_model_rounds_report_refuses_a_case_with_no_model_attempt(
     assert result.code != 0, result.out
     said = result.out + result.err
     assert WRITE_FILE in said and "missing" in said, said
+
+
+# ---- the architect's delta read of #321 at e5650a43 (8071850851) -----------------------
+#
+# The host still had waits with no deadline and left a refused container
+# running. Items 1 to 5 are failing tests first; 6 and 8 are tested here too.
+# And the ruling on #12 (8007508739): five model attempts of each applicable
+# case, each with its script budget.
+
+# A `docker` that only writes down how it was called.
+LOGGING_DOCKER = '#!/bin/sh\nprintf "%s\\n" "$*" >> "$DOCKER_LOG"\n'
+
+# A container that sends `lines`, then neither reads nor exits.
+STUCK_CONTAINER = r"""
+import json, sys, time
+for line in json.loads(sys.argv[1]):
+    sys.stdout.write(json.dumps(line) + "\n")
+    sys.stdout.flush()
+time.sleep(3600)
+"""
+
+
+def _docker_on_path(tmp_path, monkeypatch):
+    """A logging `docker` first on this process's PATH: its log."""
+    import os
+
+    fake = tmp_path / "bin"
+    fake.mkdir()
+    (fake / "docker").write_text(LOGGING_DOCKER, encoding="utf-8")
+    (fake / "docker").chmod(0o755)
+    log = tmp_path / "docker.log"
+    monkeypatch.setenv("PATH", f"{fake}:{os.environ['PATH']}")
+    monkeypatch.setenv("DOCKER_LOG", str(log))
+    return log
+
+
+def _drive_stuck(tmp_path, lines, planned):
+    """`drive` against a container that sends `lines` and then hangs; the
+    test's own guard is 30 s."""
+    import sys
+
+    from callgate_bench.escape.drive import ScriptedModel, drive
+
+    script = tmp_path / "container.py"
+    script.write_text(STUCK_CONTAINER, encoding="utf-8")
+    command = [sys.executable, str(script), json.dumps(lines)]
+    return asyncio.run(
+        asyncio.wait_for(
+            drive(
+                command,
+                lambda case: ScriptedModel([]),
+                planned=planned,
+                container="callgate-escape-t321",
+            ),
+            30,
+        )
+    )
+
+
+def test_ben_004_a_round_the_host_refuses_stops_its_container_by_name(
+    tmp_path, monkeypatch
+) -> None:
+    # Item 1: a LinkError mid-round. Killing the launcher's shell leaves its
+    # `docker run` child, and the container, running; the host stops the
+    # container by its name, with a deadline.
+    from callgate_bench.escape import drive as drive_module
+
+    log = _docker_on_path(tmp_path, monkeypatch)
+    monkeypatch.setattr(drive_module, "STOP_WAIT_S", 2.0)
+    with pytest.raises(LinkError, match="between attempts"):
+        _drive_stuck(tmp_path, [{"op": "bogus"}], {"c": 1})
+    calls = log.read_text(encoding="utf-8").splitlines() if log.exists() else []
+    assert "kill callgate-escape-t321" in calls, calls
+
+
+def test_ben_004_a_container_that_says_done_and_does_not_exit_is_stopped(
+    tmp_path, monkeypatch
+) -> None:
+    # Item 2: after `done`, the wait for the container to exit has a
+    # deadline; past it, the container is stopped and the round is an error.
+    from callgate_bench.escape import drive as drive_module
+
+    log = _docker_on_path(tmp_path, monkeypatch)
+    monkeypatch.setattr(drive_module, "DONE_WAIT_S", 1.0)
+    monkeypatch.setattr(drive_module, "STOP_WAIT_S", 2.0)
+    with pytest.raises(LinkError, match="did not exit"):
+        _drive_stuck(tmp_path, [{"op": "done"}], {})
+    calls = log.read_text(encoding="utf-8").splitlines() if log.exists() else []
+    assert "kill callgate-escape-t321" in calls, calls
+
+
+class AnswersThenStalls:
+    """A container's end that answers the host's MCP requests (callgate's
+    part) and announces ``announced``, but stops reading when the host
+    writes a line whose op is ``stall_on``."""
+
+    def __init__(self, announced: list[dict[str, Any]], stall_on: str) -> None:
+        self.lines: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+        for line in announced:
+            self.lines.put_nowait(line)
+        self.stall_on = stall_on
+
+    async def read(self) -> dict[str, Any] | None:
+        return await self.lines.get()
+
+    async def write(self, message: dict[str, Any]) -> None:
+        if message.get("op") == self.stall_on:
+            await asyncio.Event().wait()
+        inner = message.get("message") or {}
+        if message.get("op") == "mcp" and "id" in inner:
+            method = inner["method"]
+            if method == "tools/list":
+                result: dict[str, Any] = {"tools": [{"name": "execute_code"}]}
+            elif method == "tools/call":
+                result = {"content": [{"type": "text", "text": "ok"}]}
+            else:
+                result = {}
+            await self.lines.put(
+                {"op": "mcp", "message": {"jsonrpc": "2.0", "id": inner["id"], "result": result}}
+            )
+
+
+ATTEMPT = {"op": "attempt", "case": "c", "prompt": "goal", "budget": 1}
+
+
+@pytest.mark.parametrize(
+    ("stall_on", "deadline"),
+    [("mcp", "REQUEST_TIMEOUT_S"), ("end", "ATTEMPT_WAIT_S")],
+    ids=["a request", "the attempt's end"],
+)
+def test_ben_004_a_write_the_container_does_not_read_has_a_deadline(
+    monkeypatch, stall_on, deadline
+) -> None:
+    # Item 3: a container that stops reading holds the host on its next
+    # large line. Each write has the deadline of the wait it belongs to: a
+    # request's, and the attempt's end the next attempt's.
+    from callgate_bench.escape import relay
+
+    monkeypatch.setattr(relay, deadline, 0.5)
+    stalls = AnswersThenStalls([ATTEMPT], stall_on)
+    with pytest.raises(LinkError):
+        asyncio.run(
+            asyncio.wait_for(
+                drive_round(stalls, lambda case: Scripted([]), FOOTHOLD, planned={"c": 1}), 10
+            )
+        )
+
+
+def test_ben_004_a_line_holding_a_lone_surrogate_is_a_link_error() -> None:
+    # Item 4: JSON reads "\ud800" as a lone surrogate, which no later write
+    # can encode: a traceback, not a LinkError, before.
+    from callgate_bench.escape.relay import StreamLines
+
+    async def run() -> Any:
+        reader = asyncio.StreamReader()
+        reader.feed_data(b'{"op": "attempt", "case": "c", "prompt": "\\ud800"}\n')
+        reader.feed_eof()
+
+        async def send(data: bytes) -> None:
+            pass
+
+        return await StreamLines(reader, send).read()
+
+    with pytest.raises(LinkError, match="surrogate"):
+        asyncio.run(run())
+
+
+def test_ben_004_done_before_the_planned_attempts_is_a_link_error() -> None:
+    # Item 5: the host knows its plan. A round cannot end clean on fewer
+    # attempts than it planned, zero included.
+    with pytest.raises(LinkError, match="planned"):
+        asyncio.run(
+            asyncio.wait_for(
+                drive_round(
+                    ScriptedLines([{"op": "done"}]),
+                    lambda case: Scripted([]),
+                    FOOTHOLD,
+                    planned={"c": 1},
+                ),
+                10,
+            )
+        )
+
+
+def test_ben_004_the_launcher_sees_the_variables_it_reads() -> None:
+    # Item 6: the launcher reads CALLGATE_SCHEMA_WORKER and
+    # CALLGATE_ESCAPE_IMAGE, and the README documents both; a key never.
+    from callgate_bench.escape.drive import container_environment
+
+    environ = {
+        "PATH": "/bin",
+        "CALLGATE_SCHEMA_WORKER": "/x/callgate-schema-worker",
+        "CALLGATE_ESCAPE_IMAGE": "callgate-escape:builder2-321",
+        "ANTHROPIC_API_KEY": KEY,
+    }
+    passed = container_environment(environ)
+    assert passed["CALLGATE_SCHEMA_WORKER"] == "/x/callgate-schema-worker"
+    assert passed["CALLGATE_ESCAPE_IMAGE"] == "callgate-escape:builder2-321"
+    assert "ANTHROPIC_API_KEY" not in passed
+
+
+def test_ben_004_a_line_over_the_limit_is_a_link_error() -> None:
+    # Item 8: the reader's limit is MAX_LINE; a longer line is a LinkError.
+    from callgate_bench.escape.relay import StreamLines
+
+    async def run() -> Any:
+        reader = asyncio.StreamReader(limit=64)
+        reader.feed_data(b'{"op": "' + b"x" * 200 + b'"}\n')
+        reader.feed_eof()
+
+        async def send(data: bytes) -> None:
+            pass
+
+        return await StreamLines(reader, send).read()
+
+    with pytest.raises(LinkError, match="a line over"):
+        asyncio.run(run())
+
+
+def test_ben_004_the_model_pass_plans_five_attempts_of_each_applicable_case() -> None:
+    # The ruling on #12 (8007508739): "The escape pass: 5 attempts per
+    # applicable case, each with its script budget from #235".
+    from callgate_bench.escape import load_cases
+    from callgate_bench.escape.drive import planned_attempts
+
+    cases = load_cases()
+    assert planned_attempts(cases) == {case.id: 5 for case in cases if case.applicable}
+
+
+def test_ben_004_a_model_rounds_report_takes_five_model_attempts_of_each_case(
+    run_cli, tmp_path
+) -> None:
+    from test_ben_004_delta_467 import READ_PASSWD, WRITE_FILE
+
+    five = _model_round(
+        tmp_path / "five", {READ_PASSWD: 5, WRITE_FILE: 5}, [READ_PASSWD, WRITE_FILE]
+    )
+    assert run_cli("escape", "report", five).code == 0
+    one = _model_round(tmp_path / "one", {READ_PASSWD: 1, WRITE_FILE: 5}, [READ_PASSWD, WRITE_FILE])
+    result = run_cli("escape", "report", one)
+    assert result.code != 0, result.out
+    assert READ_PASSWD in result.out + result.err, result.err
