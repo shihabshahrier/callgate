@@ -1523,6 +1523,53 @@ mod tests {
         assert_eq!(left_out(&answer), ["alpha", "json", "tools"]);
     }
 
+    /// F2 of the architect's read of `6b650915` on #251: each stub section
+    /// passes the scan, the measure and the teardown a script does before
+    /// its signatures are read or ty sees it. Next to the ordinary `repo`
+    /// and `alpha`, a section whose one annotation is a union of 4,090
+    /// `Literal`s (the largest the schema bounds let in), and sections of
+    /// each syntax error shape of 8045485017 as one line of 1 MiB, are left
+    /// out, by name and in order. The others are checked: `repo`'s wrong
+    /// argument is found. On the checker's own stack, with no abort.
+    #[test]
+    fn exe_005_a_stub_section_past_the_bounds_is_left_out_and_the_others_checked() {
+        let mib = callgate_proto::MAX_SCRIPT_BYTES;
+        let union = (0..4_090)
+            .map(|n| format!("Literal[\"v{n}\"]"))
+            .collect::<Vec<_>>()
+            .join(" | ");
+        let mut stubs = format!(
+            "{STUBS}# server: wide · 1 tool\n\
+             from typing import Any, Literal\n\n\
+             def pick(*, choice: {union}) -> Any: ...\n"
+        );
+        let mut expected = vec!["wide".to_owned()];
+        for (n, (_, head, step)) in SHAPES.iter().enumerate() {
+            let line = format!(
+                "{head}{}\n",
+                step.repeat((mib - head.len() - 1) / step.len())
+            );
+            stubs.push_str(&format!("# server: shape{n} · 1 tool\n{line}"));
+            expected.push(format!("shape{n}"));
+        }
+        let script = "repo.count(limit='7')\nwide.pick(choice='v1')\n";
+        let answer = on_the_checkers_stack(|| Checker::default().check(&request(script, &stubs)));
+        let CheckerMessage::Checked {
+            findings, left_out, ..
+        } = &answer
+        else {
+            panic!("not checked: {answer:?}");
+        };
+        assert_eq!(left_out, &expected);
+        assert_eq!(
+            findings
+                .iter()
+                .map(|f| (f.line, f.kind, f.tool.as_str()))
+                .collect::<Vec<_>>(),
+            [(1, FindingKind::ArgumentType, "repo.count")]
+        );
+    }
+
     /// D-4 of the delta read of #251 at `23a1ae57`: the cap bounds what the
     /// count holds, not only the findings kept. Past `MAX_FINDINGS_COUNTED`
     /// distinct findings the count holds no more, the total is one more,
