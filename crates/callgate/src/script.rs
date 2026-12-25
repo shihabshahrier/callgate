@@ -4295,6 +4295,18 @@ async fn end_refused(
                         refused_tools.extend(tool(&request));
                     }
                 }
+                // A plan's request that cannot be read, at the first read
+                // or once its expiry did not take effect: nothing is
+                // journaled, counted or ended, and the run is left to its
+                // lease, as when the expiry cannot be made (item 1 of the
+                // delta read of #444 at `e1aa31fa`). Ended here, its answer
+                // could never be counted: no later claimer counts after
+                // `run_finished`.
+                Err(error) if plan => {
+                    tracing::warn!(run_id, approval_id = id, error = %error, "a plan's request cannot be read");
+                    calls.release(run_id, claim);
+                    return Some(error_result(&store_unavailable(run_id)));
+                }
                 _ => {}
             }
         }
