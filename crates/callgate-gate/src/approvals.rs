@@ -1819,6 +1819,8 @@ mod tests {
             } else {
                 vec!["order".into()]
             },
+            positional: Vec::new(),
+            mapping: Vec::new(),
         };
         let plan = PlanView {
             summary: PlanSummary {
@@ -1895,6 +1897,8 @@ mod tests {
                     depends: true,
                     bound: false,
                     dynamic: vec!["order".into(), "amount".into()],
+                    positional: Vec::new(),
+                    mapping: Vec::new(),
                 }],
             };
             let text = render_plan(&request, &plan, 0);
@@ -1948,6 +1952,8 @@ mod tests {
                 depends: true,
                 bound: false,
                 dynamic: vec!["order".into()],
+                positional: Vec::new(),
+                mapping: Vec::new(),
             }],
         };
         let text = render_plan(&request, &plan, 0);

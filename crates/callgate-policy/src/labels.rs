@@ -737,13 +737,17 @@ mod tests {
             names.dedup();
             names
         };
-        let (uses, unknown) =
-            resolved.preview_uses(&json!({"text": "hi"}), Caller::Code, &["to".to_owned()]);
+        let (uses, unknown) = resolved.preview_uses(
+            &json!({"text": "hi"}),
+            Caller::Code,
+            &["to".to_owned()],
+            false,
+        );
         assert_eq!(names(&uses), ["egress", "public"]);
         assert_eq!(unknown, ["public"]);
         for (to, public) in [("c-1", false), ("everyone", true)] {
             let args = json!({"to": to});
-            let (uses, unknown) = resolved.preview_uses(&args, Caller::Code, &[]);
+            let (uses, unknown) = resolved.preview_uses(&args, Caller::Code, &[], false);
             assert!(unknown.is_empty());
             assert_eq!(uses, resolved.uses(&args, Caller::Code), "{to}");
             assert_eq!(names(&uses).contains(&"public".to_owned()), public, "{to}");

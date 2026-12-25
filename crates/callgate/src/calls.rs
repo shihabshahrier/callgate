@@ -7283,6 +7283,8 @@ mod tests {
                 depends: false,
                 bound: true,
                 dynamic: Vec::new(),
+                positional: Vec::new(),
+                mapping: Vec::new(),
             },
             literal: true,
             dynamic: Vec::new(),

@@ -1134,16 +1134,16 @@ mod tests {
             assert_eq!(site(&plan, line).context.as_str(), context, "line {line}");
         }
         assert_eq!(
-            site(&plan, 3).arguments_json(),
+            site(&plan, 3).keywords_json(),
             json!({"order": "dynamic(order)", "amount": 5})
         );
         assert!(!site(&plan, 3).literal);
         assert_eq!(
-            site(&plan, 4).arguments_json(),
+            site(&plan, 4).keywords_json(),
             json!({"order": "dynamic(f'o-{n}')", "amount": 5})
         );
         assert_eq!(
-            site(&plan, 5).arguments_json(),
+            site(&plan, 5).keywords_json(),
             json!({"order": "o-7", "amount": -5})
         );
         assert!(site(&plan, 5).literal);
@@ -1205,15 +1205,22 @@ mod tests {
         assert_eq!(plan.unresolved, 4, "{plan:?}");
     }
 
-    /// Positional arguments and `**` make a site's arguments unknown.
+    /// Positional arguments and `**` make a site's arguments unknown. Each
+    /// is kept by its kind, apart from the keywords (#403).
     #[test]
     fn app_001_positional_and_spread_arguments_are_not_literal() {
         let plan =
             plan("shop.refund('o-1', amount=5)\nshop.refund(**{'order': 'o-1'})\nshop.refund()\n");
         assert!(!plan.sites[0].literal);
-        assert_eq!(plan.sites[0].arguments_json()["#1"], "o-1");
+        assert_eq!(plan.sites[0].positional(), [(json!("o-1"), false)]);
+        assert_eq!(plan.sites[0].keywords_json(), json!({"amount": 5}));
+        assert!(plan.sites[0].opaque());
         assert!(!plan.sites[1].literal);
+        assert_eq!(plan.sites[1].mappings(), [(json!({"order": "o-1"}), false)]);
+        assert_eq!(plan.sites[1].keywords_json(), json!({}));
+        assert!(plan.sites[1].opaque());
         assert!(plan.sites[2].literal, "no arguments are all literal");
+        assert!(!plan.sites[2].opaque());
     }
 
     /// Literals as the worker sends them; anything else is dynamic.
@@ -1224,7 +1231,7 @@ mod tests {
              g=b'x', h={1, 2}, i=10**3, j=99999999999999999999, k={1: 2})\n",
         );
         assert_eq!(
-            plan.sites[0].arguments_json(),
+            plan.sites[0].keywords_json(),
             json!({"a": "xy", "b": 1.5, "c": true, "d": null, "e": [1, [2, 3]],
                    "f": {"k": [false]}, "g": "dynamic(b'x')", "h": "dynamic({1, 2})",
                    "i": "dynamic(10**3)", "j": "dynamic(99999999999999999999)",
@@ -1240,7 +1247,7 @@ mod tests {
     fn app_001_a_dynamic_argument_is_cut() {
         let long = format!("x + {}", "1 + ".repeat(300));
         let plan = plan(&format!("shop.refund(order={long}1)\n"));
-        let shown = plan.sites[0].arguments_json()["order"]
+        let shown = plan.sites[0].keywords_json()["order"]
             .as_str()
             .expect("text")
             .to_owned();

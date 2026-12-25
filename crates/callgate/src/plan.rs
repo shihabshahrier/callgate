@@ -684,11 +684,12 @@ verdict = "ask"
             for site in plan.sites {
                 let name = site.tool.split_once('.').map_or("", |(_, name)| name);
                 let shown = tool(name);
-                let arguments = site.arguments_json();
+                let arguments = site.keywords_json();
                 let (uses, unknown) = labels.resolve("shop", &shown).preview_uses(
                     &arguments,
                     Caller::Code,
                     &site.dynamic_keys(),
+                    site.opaque(),
                 );
                 taint.extend(split(&uses).0);
                 sites.push((site, shown, arguments, uses, unknown));

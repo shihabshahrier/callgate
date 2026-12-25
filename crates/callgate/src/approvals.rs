@@ -3388,6 +3388,8 @@ mod tests {
                 depends: false,
                 bound,
                 dynamic: dynamic.iter().map(|key| (*key).to_owned()).collect(),
+                positional: Vec::new(),
+                mapping: Vec::new(),
             },
             literal: dynamic.is_empty(),
             dynamic: dynamic.iter().map(|key| (*key).to_owned()).collect(),
@@ -4362,7 +4364,7 @@ mod tests {
             ),
         ] {
             let plan = callgate_catalog::plan::extract(&code, &tools).expect("a plan");
-            let arguments = plan.sites[0].arguments_json();
+            let arguments = plan.sites[0].keywords_json();
             for (name, fixture) in fixtures_with(config.clone()).await {
                 let pending = fixture
                     .engine
@@ -4444,7 +4446,7 @@ mod tests {
             SECRET.repeat(9)
         );
         let plan = callgate_catalog::plan::extract(&code, &tools).expect("a plan");
-        let arguments = plan.sites[0].arguments_json();
+        let arguments = plan.sites[0].keywords_json();
         for (name, fixture) in fixtures_with(config.clone()).await {
             let pending = fixture
                 .engine
@@ -4482,7 +4484,7 @@ mod tests {
         let long = format!("note + '{}'", "q".repeat(600));
         let code = format!("shop.refund(order='o-1', note={long})\n");
         let plan = callgate_catalog::plan::extract(&code, &tools).expect("a plan");
-        let arguments = plan.sites[0].arguments_json();
+        let arguments = plan.sites[0].keywords_json();
         assert!(arguments["note"].as_str().expect("text").len() > 600);
         for (name, fixture) in fixtures().await {
             let pending = fixture
@@ -4594,6 +4596,8 @@ mod tests {
                 depends: true,
                 bound,
                 dynamic: Vec::new(),
+                positional: Vec::new(),
+                mapping: Vec::new(),
             },
             literal: bound,
             dynamic: Vec::new(),

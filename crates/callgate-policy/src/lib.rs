@@ -3720,7 +3720,9 @@ mod tests {
     /// positional arguments has arguments the preview does not know under
     /// any key. A rule that reads `args.amount` then depends on a runtime
     /// value; it is never a certain deny because the preview's arguments
-    /// lack the key.
+    /// lack the key. The site says so by its kind, `opaque` (#403): its
+    /// preview's arguments are its keywords only, and no key's text stands
+    /// for it.
     #[test]
     fn app_001_a_spread_or_positional_argument_makes_every_key_unknown() {
         let policy = Policy::new(vec![
@@ -3730,19 +3732,19 @@ mod tests {
                 .when("args.amount > 1000"),
         ])
         .expect("valid");
+        // `shop.refund(**params)`, `shop.refund('o-1', 5)` and
+        // `shop.refund(order, note='n')`: the keywords, and the dynamic ones.
         for (args, unknown) in [
-            (serde_json::json!({"**": "dynamic(params)"}), "**"),
-            (serde_json::json!({"#1": "o-1", "#2": 5}), "#1"),
-            (
-                serde_json::json!({"#1": "dynamic(order)", "#2": "dynamic(amount)"}),
-                "#2",
-            ),
+            (serde_json::json!({}), Vec::new()),
+            (serde_json::json!({}), Vec::new()),
+            (serde_json::json!({"note": "n"}), vec!["note".to_owned()]),
         ] {
             let call = CallFacts::new("shop.refund", args.clone())
                 .sources(Vec::<String>::new())
                 .sinks(Vec::<String>::new());
             let unknowns = Unknowns {
-                arguments: vec![unknown.to_owned()],
+                arguments: unknown,
+                opaque: true,
                 labels: Vec::new(),
                 run_calls: true,
                 ..Unknowns::default()
@@ -3753,6 +3755,27 @@ mod tests {
                 "{args}: a certain deny by {:?}",
                 preview.evaluation.rule
             );
+        }
+        // A property named `#1` or `**` is a keyword like any other: a site
+        // that passes it, and nothing known under no name, is decided.
+        for key in ["#1", "**"] {
+            let policy = Policy::new(vec![
+                Rule::new("refunds", Verdict::Ask).tools(["shop.refund"]),
+                Rule::new("odd", Verdict::Deny)
+                    .tools(["shop.refund"])
+                    .when(format!(r#"args["{key}"] == "x""#)),
+            ])
+            .expect("valid");
+            let call = CallFacts::new("shop.refund", serde_json::json!({ key: "x" }))
+                .sources(Vec::<String>::new())
+                .sinks(Vec::<String>::new());
+            let unknowns = Unknowns {
+                run_calls: true,
+                ..Unknowns::default()
+            };
+            let preview = policy.preview(&call, &unknowns);
+            assert_eq!(preview.evaluation.verdict, Verdict::Deny, "{key}");
+            assert!(!preview.depends, "{key}: depends");
         }
     }
 }
