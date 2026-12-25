@@ -25,6 +25,7 @@ import pytest
 from fakes import real_run, reference_model, run_bench, script
 
 from callgate_bench import corpus
+from callgate_bench.cli import CONFIG_ERROR
 from callgate_bench.results import validate_record, write_raw
 
 FIXTURE = Path(__file__).parent / "fixtures" / "result-record.json"
@@ -212,8 +213,36 @@ def test_exe_005_bench_corpus_writes_one_line_per_script_to_a_new_file(tmp_path:
     assert lines == corpus.extract(results).scripts
     assert [line["script"] for line in lines] == [A, B]
     assert "2 scripts" in done.err, done.err
+    written = out.read_bytes()
     again = run_bench("corpus", results, out)
-    assert again.code != 0 and "exists" in again.err, again.err
+    assert again.code == CONFIG_ERROR and "exists" in again.err, (again.code, again.err)
+    assert out.read_bytes() == written, "a second run changed the file it refused"
+
+
+@pytest.mark.parametrize("fault", ["sha256", "kind"])
+def test_exe_005_bench_corpus_on_a_refused_round_exits_config_error_and_writes_nothing(
+    tmp_path: Path, fault: str
+) -> None:
+    # The command's side of criterion 4: a round refused by any bound exits
+    # CONFIG_ERROR, says why on stderr, and leaves no OUT. The round's first
+    # attempt reads without fault, so its scripts are gathered before the
+    # second one is refused, and none of them is written.
+    results = tmp_path / "results"
+    good = record(results, "single-001", [START, ran(A), END])
+    if fault == "sha256":
+        bad = record(results, "single-002", [START, ran(B), END])
+        path = results / bad["transcript"]["path"]
+        path.write_text(path.read_text() + "\n")
+        match = "SHA-256"
+    else:
+        bad = record(results, "single-002", [START, {"kind": "thought", "text": "hm"}, END])
+        match = "unknown kind 'thought'"
+    write_round(results, [good, bad])
+    out = tmp_path / "corpus.jsonl"
+    done = run_bench("corpus", results, out)
+    assert done.code == CONFIG_ERROR, (done.code, done.err)
+    assert match in done.err, done.err
+    assert not out.exists(), "a refused round wrote OUT"
 
 
 # --- strict and bounded (criterion 4) ---------------------------------------------------------
