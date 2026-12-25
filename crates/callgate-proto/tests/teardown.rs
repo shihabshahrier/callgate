@@ -1,9 +1,10 @@
 //! Test d of the architect's comment 8045485017 on #251 (#486): a parsed
 //! script's tree is torn down without recursion and without a leak. The
 //! deepest tree the largest script can make (shape 1, `x = a.. .. ..`,
-//! about 700,000 levels in 1 MiB) and deep trees of each kind of node are
-//! torn down on a thread with a small stack, and the bytes allocated
-//! after are back within [`MARGIN`] of before.
+//! about 700,000 levels in 1 MiB), deep trees of each kind of node, and a
+//! deep chain in each field the teardown takes apart (point 2 of the
+//! tester's read of #494) are torn down on a thread with a small stack,
+//! and the bytes allocated after are back within [`MARGIN`] of before.
 //!
 //! The allocator of this test binary counts the bytes it has handed out
 //! and not taken back. The file holds one test, so nothing else allocates
@@ -172,6 +173,107 @@ fn app_001_a_deep_tree_is_torn_down_without_recursion_or_a_leak() {
             "-".repeat(deep)
         ),
     ));
+    // Point 2 of the tester's read of #494 (8054744989): a chain of `deep`
+    // `-` in each field the teardown must take apart, one field a row. A
+    // teardown that let any of these fields drop whole would recurse down
+    // its chain and overflow `SMALL_STACK`. Patterns hold no `-` chain, so
+    // their rows nest the pattern itself, or an attribute chain in a value
+    // pattern.
+    let chain = format!("{}1", "-".repeat(deep));
+    let c = chain.as_str();
+    let case = |pattern: String| format!("match a:\n    case {pattern}:\n        pass\n");
+    kinds.extend([
+        ("a decorator", format!("@{c}\ndef f(): pass\n")),
+        (
+            "a type parameter's bound",
+            format!("def f[T: {c}](): pass\n"),
+        ),
+        (
+            "a type parameter's default",
+            format!("def f[T = {c}](): pass\n"),
+        ),
+        (
+            "a `*` type parameter's default",
+            format!("def f[*T = {c}](): pass\n"),
+        ),
+        (
+            "a `**` type parameter's default",
+            format!("def f[**T = {c}](): pass\n"),
+        ),
+        ("a type alias's value", format!("type T = {c}\n")),
+        ("a class's base", format!("class C({c}): pass\n")),
+        (
+            "a class's keyword",
+            format!("class C(metaclass={c}): pass\n"),
+        ),
+        (
+            "a positional-only parameter's default",
+            format!("def f(a={c}, /): pass\n"),
+        ),
+        (
+            "a positional-only parameter's annotation",
+            format!("def f(a: {c}, /): pass\n"),
+        ),
+        ("a parameter's default", format!("def f(a={c}): pass\n")),
+        ("a parameter's annotation", format!("def f(a: {c}): pass\n")),
+        ("`*args`'s annotation", format!("def f(*a: {c}): pass\n")),
+        (
+            "a keyword-only parameter's default",
+            format!("def f(*, a={c}): pass\n"),
+        ),
+        (
+            "a keyword-only parameter's annotation",
+            format!("def f(*, a: {c}): pass\n"),
+        ),
+        (
+            "`**kwargs`'s annotation",
+            format!("def f(**a: {c}): pass\n"),
+        ),
+        ("a return annotation", format!("def f() -> {c}: pass\n")),
+        ("a slice's lower part", format!("x[{c}:]\n")),
+        ("a slice's upper part", format!("x[:{c}]\n")),
+        ("a slice's step", format!("x[::{c}]\n")),
+        ("a keyword argument", format!("f(k={c})\n")),
+        ("a `*` argument", format!("f(*{c})\n")),
+        ("a `**` argument", format!("f(**{c})\n")),
+        ("a `with` item's context", format!("with {c}: pass\n")),
+        (
+            "a `with` item's target",
+            format!("with a as b[{c}]: pass\n"),
+        ),
+        (
+            "a handler's type",
+            format!("try:\n    pass\nexcept {c}:\n    pass\n"),
+        ),
+        (
+            "a comprehension's target",
+            format!("x = [a for b[{c}] in d]\n"),
+        ),
+        (
+            "a comprehension's iterable",
+            format!("x = [a for b in {c}]\n"),
+        ),
+        (
+            "a comprehension's condition",
+            format!("x = [a for b in d if {c}]\n"),
+        ),
+        ("a dict's key", format!("x = {{{c}: 1}}\n")),
+        ("a dict's value", format!("x = {{1: {c}}}\n")),
+        (
+            "a match subject",
+            format!("match {c}:\n    case _:\n        pass\n"),
+        ),
+        ("a match guard", case(format!("_ if {c}"))),
+        ("a value pattern", case(format!("b{}", ".c".repeat(deep)))),
+        (
+            "a class pattern's arguments",
+            case(format!("{}b{}", "C(".repeat(deep), ")".repeat(deep))),
+        ),
+        (
+            "a class pattern's keywords",
+            case(format!("{}b{}", "C(k=".repeat(deep), ")".repeat(deep))),
+        ),
+    ]);
     let mut wrong = Vec::new();
     for (kind, code) in &kinds {
         let before = LIVE.load(Ordering::Relaxed);

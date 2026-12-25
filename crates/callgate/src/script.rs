@@ -7327,6 +7327,212 @@ mod tests {
         }
     }
 
+    /// Point 4 of the tester's read of #494 (8054744989), for the two
+    /// orders `Scripts::run` takes before a new run: a 2026-07-28 client's
+    /// `requestState` retry under a plan (APP-001, ruling on #288), and
+    /// the join of a stored run of the same script in its conversation
+    /// (#341). A script past `MAX_SCRIPT_BYTES` is refused with
+    /// `limit_exceeded` before either, as a run of its own (#486).
+    ///
+    /// Since #486 no `serve` asks a plan of such a script or stores its
+    /// run, and the MCP channel refuses a plan's state on any other script
+    /// before `Scripts::run` (criterion 8b of #397). So both are built
+    /// here: a plan's state signed under the approval key ring, which the
+    /// retry's branch takes, and a run of the long script stored waiting
+    /// in conversation `conv-1`, which the join's own lookup finds before
+    /// and after. The stored run stays stored and joinable.
+    #[tokio::test]
+    async fn exe_003_a_script_past_the_cap_is_refused_before_a_plan_retry_or_a_join() {
+        use std::sync::Arc;
+        use std::sync::atomic::Ordering::Relaxed;
+
+        use base64::Engine as _;
+        use callgate_journal::{
+            ApprovalItem, ApprovalRow, ApprovalState, ApprovalStore as _, Journal, JournalConfig,
+            MemoryStore, ResultKey,
+        };
+        use callgate_mcp::{ClientAsk, Conversation, Retry};
+
+        let store = Arc::new(MemoryStore::new());
+        let journal = Arc::new(Journal::new(store.clone(), JournalConfig::default()));
+        let clock = Arc::new(SetClock::default());
+        clock.0.store(1_935_817_689_000, Relaxed);
+        let result_key = [3; 32];
+        let suspensions = Arc::new(
+            Suspensions::new(
+                store.clone(),
+                Arc::new(ResultKey::new(result_key)),
+                journal.clone(),
+                Duration::ZERO,
+            )
+            .scripts_keyed(Some(crate::suspend::script_key(&result_key)))
+            .clocked(clock.clone()),
+        );
+        let ring = Arc::new(
+            crate::approvals::parse_key_ring(
+                &base64::engine::general_purpose::STANDARD.encode([7u8; 32]),
+            )
+            .expect("a ring"),
+        );
+        let engine = crate::approvals::Approvals::new(
+            ring.clone(),
+            store.clone(),
+            journal.clone(),
+            Duration::from_secs(60),
+        )
+        .clocked(clock.clone());
+        let (calls, _) = calls();
+        let calls = calls
+            .conversations(store.clone(), Duration::from_secs(3_600), None)
+            .with_approver(Arc::new(
+                Approver::new(Arc::new(engine), journal.clone()).asking_clients(),
+            ));
+        let scripts = Scripts::new(
+            PathBuf::from("/nonexistent/callgate-worker"),
+            1,
+            ScriptLimits::default(),
+            Outputs::default(),
+        )
+        .suspending(suspensions.clone());
+        // A script whose plan would ask, one byte past the cap.
+        let head = "print(svc.refund(n=1))\n#";
+        let code = format!("{head}{}\n", "x".repeat(MAX_SCRIPT_BYTES - head.len()));
+        assert_eq!(code.len(), MAX_SCRIPT_BYTES + 1);
+        let refused = |answer: &CallToolResult, what: &str| -> String {
+            let shown = serde_json::to_value(answer).expect("json");
+            let content = &shown["structuredContent"];
+            assert_eq!(content["code"], "limit_exceeded", "{what}: {shown}");
+            assert_eq!(
+                content["details"]["script_bytes"],
+                json!(MAX_SCRIPT_BYTES + 1),
+                "{what}: {shown}"
+            );
+            content["details"]["run_id"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{what}: no run id: {shown}"))
+                .to_owned()
+        };
+
+        // The retry under a plan: its state verifies and is a plan's, so
+        // the retry's branch would take it and run the script there.
+        let planned = calls
+            .start_script(
+                "print(svc.refund(n=1))\n",
+                1_000,
+                None,
+                ScriptLimits::default().replay_facts(1, 0, ""),
+                &CallContext::new(),
+            )
+            .await;
+        let state = crate::approvals::RequestState {
+            approval_id: "apr_00001".to_owned(),
+            expires_at_ms: clock.0.load(Relaxed) + 60_000,
+            run_id: Some(planned.clone()),
+            plan: true,
+        }
+        .sign(&ring, LOCAL_USER);
+        let retry = CallContext::new()
+            .with_ask(ClientAsk::InputRequired)
+            .with_retry(Retry {
+                state,
+                responses: std::collections::BTreeMap::new(),
+            });
+        assert_eq!(
+            calls
+                .approver()
+                .and_then(|approver| approver.plan_retry(&retry)),
+            Some((planned.clone(), "apr_00001".to_owned())),
+            "the retry's branch does not take the state"
+        );
+        let answer = scripts.run(&calls, &code, &retry, &Unshaped).await;
+        let run = refused(&answer, "the retry under a plan");
+        assert_ne!(run, planned, "the retry ran as the plan's run");
+
+        // The join: a run of the same script, stored waiting for its
+        // request in `conv-1`, which the join's lookup finds.
+        let stored_id = calls
+            .start_script(
+                &code,
+                1_000,
+                None,
+                ScriptLimits::default().replay_facts(1, 0, ""),
+                &CallContext::new(),
+            )
+            .await;
+        let request = callgate_exec::RunRequest::new(
+            stored_id.clone(),
+            callgate_proto::Language::Python,
+            &code,
+        );
+        let mac = suspensions.script_mac(&code).expect("a script key");
+        let snapshot =
+            Snapshot::of(&request, LOCAL_USER, Some("conv-1")).script(Some(mac.clone()), false);
+        Suspend {
+            suspensions: &suspensions,
+            snapshot: &snapshot,
+            stored: &RowHold::new(),
+            waited: &[],
+            floor: &[],
+            resume_run: true,
+        }
+        .store_all(
+            &[Waits {
+                approval_id: "apr_00002".to_owned(),
+                sequence: 1,
+            }],
+            &[],
+        )
+        .await
+        .expect("stored");
+        let now = clock.0.load(Relaxed);
+        store
+            .insert_approval(&ApprovalRow {
+                approval_id: "apr_00002".into(),
+                run_id: stored_id.clone(),
+                user: LOCAL_USER.into(),
+                kind: "call".into(),
+                text: "Approval needed".into(),
+                created_ms: now,
+                expires_at_ms: now + 3_600_000,
+                items: vec![ApprovalItem {
+                    item: 1,
+                    tool: "svc.refund".into(),
+                    args: String::new(),
+                    seal: String::new(),
+                    detail: json!({"verdict": "ask"}),
+                }],
+                state: ApprovalState::Pending,
+                tokens: Default::default(),
+                approver: None,
+                channel: None,
+                decided_ms: None,
+            })
+            .await
+            .expect("stored");
+        let matches = |snapshot: &Snapshot| snapshot.call.is_none() && snapshot.code == code;
+        let joinable =
+            async || match waiting_run(&calls, &suspensions, "conv-1", &mac, &matches, false).await
+            {
+                Ok(found) => found,
+                Err(answer) => panic!("the join's lookup answered {answer:?}"),
+            };
+        assert_eq!(
+            joinable().await,
+            Some(stored_id.clone()),
+            "the join's lookup does not find the stored run"
+        );
+        let joining = CallContext::new()
+            .with_conversation(Conversation::named("conv-1").expect("a conversation"));
+        let answer = scripts.run(&calls, &code, &joining, &Unshaped).await;
+        let run = refused(&answer, "the join");
+        assert_ne!(run, stored_id, "the script joined the stored run");
+        assert_eq!(
+            joinable().await,
+            Some(stored_id),
+            "the stored run no longer waits"
+        );
+    }
+
     /// F1 of the re-check of #291 at `fc0021d5` (`ended_before`): a stored
     /// run whose end was journaled and counted, and whose row was not
     /// finished, is not ended again. In both forms (the ruling on #291's

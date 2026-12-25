@@ -34,15 +34,38 @@ const LIMIT: Duration = Duration::from_secs(120);
 /// The largest script, in bytes.
 const MAX: usize = 1024 * 1024;
 
+/// The terminal approval channel, so that `serve` reads every script's
+/// plan before it runs (APP-001's preview).
+const TERMINAL: &str = "[approvals]\nchannels = [\"terminal\"]\ntimeout = \"60s\"\n";
+
 struct Setup {
     dir: tempfile::TempDir,
     svc: StdioMock,
+    /// Whether `serve` gets the approval secrets (the key ring, the result
+    /// and resume keys) that an approval channel needs.
+    approvals: bool,
 }
 
 impl Setup {
     /// `svc` with one tool, `fetch`, allowed, in code mode, and no approval
     /// channel.
     fn new() -> Setup {
+        Setup::with_approvals("")
+    }
+
+    /// [`Setup::new`] with the terminal approval channel, so every script's
+    /// plan is read in `serve` before it runs (APP-001's preview).
+    fn with_channel() -> Setup {
+        Setup::with_approvals(TERMINAL)
+    }
+
+    /// [`Setup::new`], with `approvals` in its config.
+    fn with_approvals(approvals: &str) -> Setup {
+        Setup::with_rule("allow", approvals)
+    }
+
+    /// [`Setup::with_approvals`], with `svc`'s tools given `verdict`.
+    fn with_rule(verdict: &str, approvals: &str) -> Setup {
         let dir = tempfile::tempdir().expect("dir");
         let scenario = Scenario::from_json(
             &json!({
@@ -75,14 +98,19 @@ args    = [{args}]
 [[rule]]
 id      = "svc"
 tools   = ["svc.*"]
-verdict = "allow"
-"#,
+verdict = {verdict:?}
+
+{approvals}"#,
             journal = format!("sqlite:{}", dir.path().join("journal.db").display()),
             command = svc.program().display().to_string(),
             args = args.join(", "),
         );
         callgate_testkit::home::write_config(&dir.path().join("callgate.toml"), &config);
-        Setup { dir, svc }
+        Setup {
+            dir,
+            svc,
+            approvals: !approvals.is_empty(),
+        }
     }
 
     fn path(&self) -> &Path {
@@ -109,6 +137,9 @@ verdict = "allow"
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .kill_on_drop(true);
+        if self.approvals {
+            command.envs(crate::approval_flows::Setup::env());
+        }
         command
     }
 
@@ -321,6 +352,149 @@ async fn exe_003_a_script_of_1_mib_runs_and_one_byte_more_is_refused_on_http() {
     stop(child, client).await;
     if !run_id.is_empty() {
         check_the_record(&setup, &run_id, &mut wrong).await;
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Shape 1 of 8045485017 (`x = a.. .. ..`), `bytes` long: about three
+/// levels of tree a byte, 700,000 at 1 MiB.
+fn shape_1(bytes: usize) -> String {
+    let head = "x = a";
+    let mut code = format!("{head}{}", ".. ".repeat((bytes - head.len() - 1) / 3));
+    code.push_str(&" ".repeat(bytes - code.len() - 1));
+    code.push('\n');
+    assert_eq!(code.len(), bytes);
+    code
+}
+
+/// The proof of #486 through `serve` (proof 2 of the architect's read of
+/// #494): shape 1 at about 4 MiB, the most the HTTP front's 4 MiB body
+/// carries, sent on stdio and on HTTP to a `serve` whose plan reads every
+/// script (a terminal channel). Since #486 it is refused with
+/// `limit_exceeded` before its plan, and the same `serve` answers the next
+/// script. Before the cap nothing stopped a script this long before its
+/// plan; the PR says what `main` did with this one. A `serve` that ends is
+/// named with how it ended.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exe_003_a_deep_script_past_the_cap_is_refused_and_serve_lives_on() {
+    const BYTES: usize = 4 * 1024 * 1024 - 4096;
+    let deep = shape_1(BYTES);
+    let mut wrong = Vec::new();
+    for front in ["stdio", "http"] {
+        let setup = Setup::with_channel();
+        let (mut child, client) = if front == "stdio" {
+            setup.serve_stdio().await
+        } else {
+            setup.serve_http().await
+        };
+        let mut answers = Vec::new();
+        for code in [deep.as_str(), "print('still here')\n"] {
+            let Value::Object(arguments) = json!({"code": code}) else {
+                unreachable!()
+            };
+            let sent = client
+                .call_tool(CallToolRequestParams::new("execute_code").with_arguments(arguments));
+            match tokio::time::timeout(LIMIT, sent).await {
+                Ok(Ok(result)) => answers.push(Answer::Result(result)),
+                Ok(Err(error)) => {
+                    let ended = tokio::time::timeout(LIMIT, child.wait()).await;
+                    wrong.push(format!(
+                        "{front}: no answer ({error}); serve ended: {ended:?}"
+                    ));
+                    break;
+                }
+                Err(_) => {
+                    wrong.push(format!("{front}: no answer in {LIMIT:?}"));
+                    break;
+                }
+            }
+        }
+        if let [refused, next] = answers.as_slice() {
+            let value = refused.value().unwrap_or(Value::Null);
+            if value["code"] != "limit_exceeded" || value["details"]["script_bytes"] != BYTES {
+                wrong.push(format!(
+                    "{front}: the deep script answered {}",
+                    cut(&refused.text())
+                ));
+            }
+            if next.failed() || !next.text().contains("still here") {
+                wrong.push(format!(
+                    "{front}: the next script answered {}",
+                    cut(&next.text())
+                ));
+            }
+        }
+        if let Ok(Some(status)) = child.try_wait() {
+            wrong.push(format!("{front}: serve exited: {status}"));
+        }
+        stop(child, client).await;
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A script of exactly `bytes` bytes that the plan's scan refuses: a list
+/// nested 201 deep, past the scan's 200 levels of brackets, then a comment.
+fn past_the_scan(bytes: usize) -> String {
+    let start = format!("x = {}1{}\n# ", "[".repeat(201), "]".repeat(201));
+    let code = format!("{start}{}\n", "x".repeat(bytes - start.len() - 1));
+    assert_eq!(code.len(), bytes);
+    code
+}
+
+/// How many approval requests the store `serve` left in `dir` holds.
+async fn approval_requests(dir: &Path) -> Result<i64, sqlx::Error> {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(dir.join("journal.db")))
+        .await?;
+    let count = sqlx::query_scalar("SELECT COUNT(*) FROM approvals")
+        .fetch_one(&pool)
+        .await;
+    pool.close().await;
+    count
+}
+
+/// Point 4 of the tester's read of #494 (8054744989): the cap comes before
+/// the plan. `svc`'s tools are `ask` and a terminal channel reads every
+/// plan. At 1 MiB the scan refuses a list nested past 200 levels with
+/// `script_error`. One byte more, that script and one whose plan would ask
+/// are each refused with `limit_exceeded`, before the plan: no approval
+/// request is raised, no `script_error` is answered, `svc` gets no call, and
+/// each run's record is the cap's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exe_003_a_script_past_the_cap_is_refused_before_its_plan_asks_or_its_scan_refuses() {
+    let setup = Setup::with_rule("ask", TERMINAL);
+    let (child, client) = setup.serve_stdio().await;
+    let mut wrong = Vec::new();
+    let scanned = execute(&client, &past_the_scan(MAX)).await;
+    let value = scanned.value().unwrap_or(Value::Null);
+    if value["code"] != "script_error" {
+        wrong.push(format!("1 MiB past the scan: {}", cut(&scanned.text())));
+    }
+    let mut refused = Vec::new();
+    for (row, code) in [
+        ("a plan that would ask", script(MAX + 1)),
+        ("a scan that would refuse", past_the_scan(MAX + 1)),
+    ] {
+        let over = execute(&client, &code).await;
+        let value = over.value().unwrap_or(Value::Null);
+        if value["code"] != "limit_exceeded" || value["details"]["script_bytes"] != MAX + 1 {
+            wrong.push(format!("{row}, 1 MiB + 1: {}", cut(&over.text())));
+        }
+        if let Some(run_id) = value["details"]["run_id"].as_str() {
+            refused.push(run_id.to_owned());
+        }
+    }
+    stop(child, client).await;
+    match approval_requests(setup.path()).await {
+        Ok(0) => {}
+        Ok(asked) => wrong.push(format!("{asked} approval requests were raised")),
+        Err(error) => wrong.push(format!("the store's approvals cannot be read: {error}")),
+    }
+    if setup.calls() != 0 {
+        wrong.push(format!("svc got {} calls", setup.calls()));
+    }
+    for run_id in &refused {
+        check_the_record(&setup, run_id, &mut wrong).await;
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
