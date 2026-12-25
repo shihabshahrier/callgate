@@ -4324,7 +4324,6 @@ pub(crate) async fn end_claimed_missing(
     retry_now: bool,
 ) -> Option<CallToolResult> {
     let run_id = row.run_id.as_str();
-    let held = row.held();
     // A newer claim of this process runs the run: this claimer writes
     // nothing, not even the other requests' answers (C of the delta read
     // of #466 at `30ecad76`). Another process's claim is asked about right
