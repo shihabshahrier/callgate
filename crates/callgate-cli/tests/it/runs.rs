@@ -687,8 +687,17 @@ fn assert_call_fields(call: &Value) {
         } else {
             "result_hash"
         };
-        // JRN-004 adds `replayed` to every result (cli.md, "Phase 2 adds").
-        let mut expected = set(&["status", "size", "duration_ms", "error_code", "replayed"]);
+        // JRN-004 adds `replayed` to every result (cli.md, "Phase 2 adds"),
+        // #445 its time, `at`, and the #445 follow-up its `cause`.
+        let mut expected = set(&[
+            "status",
+            "size",
+            "duration_ms",
+            "at",
+            "error_code",
+            "cause",
+            "replayed",
+        ]);
         expected.insert(hash.to_owned());
         assert_eq!(result, expected, "{call}");
     }
@@ -1461,15 +1470,17 @@ async fn jrn_002_runs_list_reads_only_what_it_prints() {
 async fn jrn_002_the_stored_script_is_capped_at_1_mib() {
     // Design review on #131, item 4: the journal keeps at most 1 MiB of a
     // script, with a marker, and `script_hash` stays the hash of the whole
-    // script. A 2 MiB script (a long comment, then a print) runs as usual.
+    // script. Since #486 a script past 1 MiB is refused before it runs
+    // (`limit_exceeded`), and its run is recorded with the script cut: a
+    // 2 MiB script (a long comment, then a print) is that record.
     let setup = Setup::new();
     let (child, client) = setup.serve().await;
     let before = run_ids(&setup).await;
     let code = format!("# {}\nprint('long script')\n", "x".repeat(2 * 1024 * 1024));
     let answer = call(&client, "execute_code", json!({"code": code})).await;
-    assert_ne!(
-        answer["isError"],
-        json!(true),
+    assert_eq!(
+        answer["structuredContent"]["code"],
+        json!("limit_exceeded"),
         "{}",
         &answer.to_string()[..500.min(answer.to_string().len())]
     );

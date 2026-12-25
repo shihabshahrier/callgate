@@ -23,6 +23,7 @@ design"): what a reader needs to reproduce the round.
 
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 from datetime import UTC, datetime
@@ -88,8 +89,15 @@ def suite_versions(suites: tuple[str, ...]) -> list[dict[str, Any]]:
     return out
 
 
+# Attempts the runner runs at a time: one, in order (#445, criterion 3).
+RUN_CONCURRENCY = 1
+
+
 def manifest(
     config: RoundConfig,
+    callgate_profile: str | None = None,
+    planned: list[dict[str, Any]] | None = None,
+    *,
     callgate_sha256: str | None = None,
     worker_sha256: str | None = None,
     schema_worker_sha256: str | None = None,
@@ -140,6 +148,12 @@ def manifest(
         "conditions": list(config.conditions),
         "repetitions": config.repetitions,
         "started_at": started,
+        # What the times were measured under (#445, criterion 3): `bench
+        # report` compares times only across runs alike in the first and
+        # last, and marks a cell whose attempts ran above the CPU count.
+        "concurrency": RUN_CONCURRENCY,
+        "cpu_count": os.cpu_count(),
+        "callgate_profile": callgate_profile,
     }
     if binaries_held:
         # How the round holds each binary under `binaries/`: "link" or
@@ -157,12 +171,20 @@ def manifest(
     ruled_out = not_applicable(config)
     if ruled_out:
         out["not_applicable"] = ruled_out
+    # The order the attempts run in (#445); in `task` order, each task the
+    # round means to run, in order, with its repetition and its attempts, so
+    # the report can tell the tasks a stop at the cap cut from the complete.
+    out["order"] = config.order
+    if planned is not None:
+        out["planned"] = planned
     return out
 
 
 def write_manifest(
     results: Path,
     config: RoundConfig,
+    callgate_profile: str | None = None,
+    planned: list[dict[str, Any]] | None = None,
     *,
     callgate_sha256: str | None = None,
     worker_sha256: str | None = None,
@@ -172,7 +194,6 @@ def write_manifest(
 ) -> Path:
     """Writes ``results/manifest.json`` (replacing it atomically)."""
     import json
-    import os
     import tempfile
 
     results.mkdir(parents=True, exist_ok=True)
@@ -181,11 +202,13 @@ def write_manifest(
         json.dumps(
             manifest(
                 config,
-                callgate_sha256,
-                worker_sha256,
-                schema_worker_sha256,
-                binaries_held,
-                setup,
+                callgate_profile,
+                planned,
+                callgate_sha256=callgate_sha256,
+                worker_sha256=worker_sha256,
+                schema_worker_sha256=schema_worker_sha256,
+                binaries_held=binaries_held,
+                setup=setup,
             ),
             indent=2,
             ensure_ascii=False,

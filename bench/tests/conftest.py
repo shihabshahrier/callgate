@@ -13,6 +13,14 @@ import re
 import sys
 from typing import Any, ClassVar
 
+# The MCP client's `stdio_client(server, errlog=sys.stderr)` binds its default
+# when its module is first imported. Imported here, as the session starts,
+# it binds the stream pytest's own capture gives `sys.stderr` (which has a
+# file descriptor), never a test's `capsys` stream: an in-process run
+# (`run_cli`) that imported it first under `capsys` left every later spawn
+# with the default failing with `io.UnsupportedOperation: fileno` (batch
+# 1224c, red on #480).
+import mcp.client.stdio  # noqa: F401
 import pytest
 from support import CliResult
 

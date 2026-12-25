@@ -44,7 +44,7 @@ import httpx2
 from callgate_bench import redact
 from callgate_bench.config import RoundConfig
 from callgate_bench.keys import Key
-from callgate_bench.ledger import Ledger
+from callgate_bench.ledger import Ledger, attempt_identities, regrade_identity
 from callgate_bench.providers import CLIENTS, ProviderError
 from callgate_bench.report import ReportError, read_records
 from callgate_bench.runner import Budget, BudgetStop, _loopback_url, ask_judge, judge_record
@@ -226,6 +226,13 @@ async def regrade(
     # Within the judge key's total across rounds too, each cost in the
     # ledger (#12), when the round has totals.
     budget = Budget(limit_usd, key=judge.key, total=total, ledger=ledger, round=config.name)
+    # Whose cost each regrade is, for the ledger's `entry` (#481): the
+    # judged attempt's record and the judge record it moves aside, as
+    # `ledger add --from` reads them from `regrade.jsonl`.
+    try:
+        identities = attempt_identities(read_records(results))
+    except ReportError as err:
+        raise RegradeError(str(err)) from None
     done = 0
     async with httpx2.AsyncClient(
         timeout=None, trust_env=not _loopback_url(judge.base_url)
@@ -239,8 +246,13 @@ async def regrade(
                 before = suite.grade(task_id, attempt.directory)
             except GradeError:
                 before = None
+            budget.entry = regrade_identity(
+                identities, attempt.directory.name, _next_old(attempt.directory).name
+            )
             try:
-                judged = await ask_judge(client, attempt.system, attempt.text, budget, price)
+                judged = await ask_judge(
+                    client, attempt.system, attempt.text, budget, price, kind="regrade"
+                )
                 answer, usage, counted = judged.text, judged.usage, judged.counted
             except BudgetStop as stop:
                 return Outcome(regraded=done, stopped=str(stop), left=len(attempts) - done)

@@ -127,6 +127,9 @@ class Sent:
     # Requests sent, retries included.
     requests: int = 1
     waits: list[float] = field(default_factory=list)
+    # The time the tries took, each from its send to its answer's last byte,
+    # in milliseconds; the waits between them are not in it (#445).
+    ms: int = 0
 
 
 class Client:
@@ -186,16 +189,19 @@ class Client:
         waits: list[float] = []
         failures: list[str] = []
         detail: str | None = None
+        spent_ns = 0
         for attempt in range(self.settings.max_retries + 1):
             if attempt:
                 await asyncio.sleep(waits[-1])
             meter.before_try()
+            began = time.monotonic_ns()
             try:
                 response = await asyncio.wait_for(
                     self._http.post(self.url(), content=raw, headers=self.headers()),
                     timeout=self.settings.request_timeout_s,
                 )
             except TimeoutError:
+                spent_ns += time.monotonic_ns() - began
                 failure = (
                     f"timed out after {self.settings.request_timeout_s:g} s (request_timeout_s)"
                 )
@@ -204,6 +210,7 @@ class Client:
                 waits.append(_backoff(attempt, None))
                 continue
             except httpx2.HTTPError as err:
+                spent_ns += time.monotonic_ns() - began
                 kind = self._clean(type(err).__name__)
                 if isinstance(err, _NOT_SENT):
                     failures.append(f"could not be sent: {kind}")
@@ -215,9 +222,15 @@ class Client:
                     failures.append(failure)
                 waits.append(_backoff(attempt, None))
                 continue
+            spent_ns += time.monotonic_ns() - began
             status = response.status_code
             if status == 200:
-                return Sent(self._answer(response, meter), requests=attempt + 1, waits=waits)
+                return Sent(
+                    self._answer(response, meter),
+                    requests=attempt + 1,
+                    waits=waits,
+                    ms=spent_ns // 1_000_000,
+                )
             # What the provider said is its own text, kept apart from the
             # harness's sentence (X1 of the review of #450), the key cut out.
             reason = f"answered {status}"

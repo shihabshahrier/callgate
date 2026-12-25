@@ -10,13 +10,15 @@
 # list when the security suites' runners are on main (#395).
 #
 # One of the two pro open models: the first K = 10 tasks (ruling 4 of
-# 8008871436; about 4.5 USD for the two). At n = 10 its cells are reported
+# 8008871436, unchanged at the makers' endpoints' prices in the pins ruling,
+# 8031904109; about 4.5 USD for the two). At n = 10 its cells are reported
 # as indicative (ruling 5). Output is priced at 3 times Sonnet's measured
 # output, for the model's reasoning (ruling 6).
 name = "sweep-open-glm-pro"
 seed = 7
 repetitions = 1
-# The dry run's estimate times 1.2, rounded up (the sizes table on #12).
+# The sizes table's estimate at the maker's endpoint's prices, no caching
+# counted, times 1.2, rounded up to 0.05 (8031904109 on #12).
 budget_usd = 3.0
 suites = ["mcpmark", "mcp-universe"]
 conditions = ["C1", "C2"]
@@ -40,9 +42,9 @@ postgres = "postgresql://cgbench@127.0.0.1:55432/postgres"
 provider = "openai-compatible"
 id = "z-ai/glm-5.4"
 base_url = "https://openrouter.ai/api/v1"
-# Any upstream until pins are read from OpenRouter's endpoint list and ruled
-# (the sizes table on #12); the manifest records which.
-upstream = "any"
+# The maker's own endpoint, Z.AI's (tagged z-ai/fp8), and no other (the pins
+# ruling on #12, 8031904109); OpenRouter is told not to fall back to another.
+upstream = ["z-ai"]
 key = "OPENROUTER_API_KEY"
 
 [run]

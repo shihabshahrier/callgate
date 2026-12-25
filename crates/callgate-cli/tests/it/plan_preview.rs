@@ -1006,6 +1006,88 @@ async fn app_001_a_script_the_parser_refuses_or_that_passes_a_bound_is_a_script_
     assert!(setup.received().is_empty(), "{:?}", setup.received());
 }
 
+/// Test b of the architect's comment 8045485017 on #251 (#486): scripts
+/// of at most 1 MiB, the largest `execute_code` takes, whose syntax-error
+/// trees are as deep as the scan lets a line be long, parsed and measured
+/// on `serve`'s own plan thread. The shapes: attributes with no name
+/// (`a.. ..`, `a.().()`, `a.[0].[0]`), yields after commas, closers of
+/// another kind (`f(],f(]`), and `or`, `and` and `<` under lambdas, as
+/// lines of as many steps as the scan passes, and the last as one line
+/// just past the depth bound of 22,000. Each answer is a `script_error`,
+/// `serve` does not abort, and a script after them runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_001_a_script_whose_tree_is_too_deep_is_a_script_error_and_serve_lives_on() {
+    const MIB: usize = 1024 * 1024;
+    let lines = |head: &str, step: &str, steps: usize| {
+        let line = format!("{head}{}\n", step.repeat(steps));
+        line.repeat(MIB / line.len())
+    };
+    // The step counts are fixed numbers, and two bounds make each row what
+    // its name says (point 3 of the tester's read of #494, 8054744989).
+    // - Every row but the last is lines at the scan's line bound,
+    //   `MAX_CHAIN`: 10,000 tokens in one statement that deepen an
+    //   expression without a bracket, a call's `(` or a subscript's `[`
+    //   counted too. `.. ` is two dots a step, and `.()` and `.[0]` a dot
+    //   and a bracket, so 5,000 steps. `, yield 1` is one `yield`, 9,999
+    //   after the first. `f(],` is one `(`. `1 or 1 and 1 < lambda: ` is
+    //   one `lambda`, as `or`, `and` and `<` do not count. If `MAX_CHAIN`
+    //   moves, these are no longer the longest lines the scan passes.
+    // - The last row is one line of 5,600 steps, four levels each (`or`,
+    //   `and`, `<` and the lambda), about 22,400 deep: just past
+    //   `MAX_DEPTH`, 22,000. If `MAX_DEPTH` moves past it, the row is no
+    //   longer past the bound.
+    let shapes = [
+        ("attributes with no name", lines("x = a", ".. ", 5_000)),
+        (
+            "calls on attributes with no name",
+            lines("x = a", ".()", 5_000),
+        ),
+        (
+            "subscripts on attributes with no name",
+            lines("x = a", ".[0]", 5_000),
+        ),
+        (
+            "yields after commas",
+            lines("x = yield 1", ", yield 1", 9_999),
+        ),
+        ("closers of another kind", lines("x = ", "f(],", 10_000)),
+        (
+            "or, and and < under lambdas",
+            lines("x = ", "1 or 1 and 1 < lambda: ", 10_000),
+        ),
+        (
+            "or, and and < under lambdas, past the bound",
+            format!("x = {}1\n", "1 or 1 and 1 < lambda: ".repeat(5_600)),
+        ),
+    ];
+    let setup = Setup::new("");
+    let (mut child, client) = setup.serve(&[]).await;
+    let mut wrong = Vec::new();
+    for (shape, code) in shapes {
+        assert!(code.len() <= MIB, "{shape}: {} bytes", code.len());
+        let answer = run(&client, &code).await;
+        if answer["structuredContent"]["code"] != "script_error" {
+            wrong.push(format!(
+                "{shape}: {}",
+                answer.to_string().chars().take(400).collect::<String>()
+            ));
+        }
+    }
+    let after = run(&client, "print('still here')\n").await;
+    if after["isError"] == json!(true) || !after.to_string().contains("still here") {
+        wrong.push(format!(
+            "the script after: {}",
+            after.to_string().chars().take(400).collect::<String>()
+        ));
+    }
+    if let Ok(Some(status)) = child.try_wait() {
+        wrong.push(format!("serve ended: {status}"));
+    }
+    stop(child, client).await;
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    assert!(setup.received().is_empty(), "{:?}", setup.received());
+}
+
 // --- criterion 11: one request for BikroyBuddy's leak script ---------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

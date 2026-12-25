@@ -21,6 +21,9 @@ repetitions = 1
 budget_usd = 16.0
 suites = ["mcpmark", "mcp-universe"]
 conditions = ["C1", "C2", "C3"]
+# Each task through its conditions before the next (#445): a stop at the
+# cap, which is below this round's upper bound, cuts tasks, never a condition.
+order = "task"
 task_ids = [
     "financial_analysis/yfinance_task_0001",
     "financial_analysis/yfinance_task_0002",
