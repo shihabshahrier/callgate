@@ -277,6 +277,73 @@ def test_exe_005_a_transcript_that_is_not_strict_json_is_refused(
     refused(results, match)
 
 
+@pytest.mark.parametrize(
+    ("entry", "what"),
+    [
+        (ran("\ud800"), "script"),
+        ({**ran(A), "name": "execute_\udfff"}, "tool's name"),
+    ],
+)
+def test_exe_005_a_tool_entry_string_that_is_not_unicode_text_is_refused(
+    tmp_path: Path, entry: dict[str, Any], what: str
+) -> None:
+    # Item 1 of the architect's read of #520: a transcript line can hold a
+    # lone surrogate as a `\ud800` escape, and `json.loads` gives it back.
+    # The runner's writer would refuse to write one (it writes UTF-8), so
+    # the line is written as another writer would, with `ensure_ascii`. The
+    # round is refused, naming the file and the line, never a traceback.
+    results = tmp_path / "results"
+    made = one_round(results, [START, END])
+    lines = [json.dumps(line, separators=(",", ":")) for line in (START, entry, END)]
+    raw_text(results, made, "".join(f"{line}\n" for line in lines).encode("ascii"))
+    write_round(results, [made])
+    assert "\\ud" in (results / made["transcript"]["path"]).read_text()
+    with pytest.raises(corpus.CorpusError) as refusal:
+        corpus.extract(results)
+    message = str(refusal.value)
+    assert f"{what} is not valid Unicode text" in message, message
+    assert made["transcript"]["path"] in message and "line 2" in message, message
+
+
+@pytest.mark.parametrize(
+    "build",
+    [
+        lambda text: {"kind": text},
+        lambda text: {**ran(A), text: 1},
+    ],
+    ids=["kind", "field"],
+)
+def test_exe_005_transcript_text_in_a_refusal_is_escaped_and_cut(
+    tmp_path: Path, build: Any
+) -> None:
+    # Item 2 of the architect's read of #520: the text is model output, and
+    # the refusal is printed on the terminal.
+    for text, shown in [
+        ("\x1b]0;x\x07", "'\\x1b]0;x\\x07'"),
+        ("k" * 500, "'" + "k" * 79),
+    ]:
+        results = tmp_path / f"results-{len(text)}"
+        one_round(results, [START, build(text), END])
+        with pytest.raises(corpus.CorpusError) as refusal:
+            corpus.extract(results)
+        message = str(refusal.value)
+        assert "\x1b" not in message and "\x07" not in message, repr(message)
+        assert shown in message, repr(message)
+        assert "k" * 81 not in message, repr(message)
+
+
+def test_exe_005_a_key_given_twice_is_escaped_in_its_refusal(tmp_path: Path) -> None:
+    results = tmp_path / "results"
+    made = one_round(results, [START, END])
+    raw_text(results, made, b'{"kind": "end", "\\u001b[2J": 1, "\\u001b[2J": 2}\n')
+    write_round(results, [made])
+    with pytest.raises(corpus.CorpusError) as refusal:
+        corpus.extract(results)
+    message = str(refusal.value)
+    assert "\x1b" not in message, repr(message)
+    assert "'\\x1b[2J' twice" in message, repr(message)
+
+
 def test_exe_005_a_transcript_past_its_size_is_refused_before_it_is_read(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
