@@ -48,7 +48,9 @@ fuzz_target!(|data: &[u8]| {
         return;
     };
     assert!(plan.sites.len() <= MAX_SITES);
-    let lines = source.split('\n').count();
+    // Lines as the plan counts them: `\r\n`, a lone `\r` or `\n` ends one
+    // (D-5 of the delta read of #251; F1 of the read of `6b650915`).
+    let lines = callgate_proto::python::line_starts(source).len();
     for site in &plan.sites {
         assert!(site.line >= 1 && site.line <= lines, "{site:?}");
         assert!(site.column >= 1, "{site:?}");
