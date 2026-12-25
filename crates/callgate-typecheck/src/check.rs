@@ -1566,4 +1566,192 @@ mod tests {
             )]
         );
     }
+
+    /// The four shapes of 8045485017 and shape 1's two variants, each a
+    /// syntax error the parser still builds a whole tree for: one line of
+    /// `step`s after `head`.
+    const SHAPES: [(&str, &str, &str); 6] = [
+        ("1: attributes with no name", "x = a", ".. "),
+        ("1: calls on attributes with no name", "x = a", ".()"),
+        ("1: subscripts on attributes with no name", "x = a", ".[0]"),
+        ("2: yields after commas", "x = yield 1", ", yield 1"),
+        ("3: closers of another kind", "x = ", "f(],"),
+        (
+            "4: or, and and < under lambdas",
+            "x = ",
+            "1 or 1 and 1 < lambda: ",
+        ),
+    ];
+
+    /// `f` on a thread with the checker's own stack, [`crate::STACK_BYTES`].
+    fn on_the_checkers_stack<T: Send>(f: impl FnOnce() -> T + Send) -> T {
+        std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .stack_size(crate::STACK_BYTES)
+                .spawn_scoped(scope, f)
+                .expect("a thread")
+                .join()
+                .expect("no panic")
+        })
+    }
+
+    /// The depth of `source`'s tree, as the checker measures it.
+    fn depth(source: &str) -> usize {
+        callgate_proto::tree::depth_of(source)
+    }
+
+    /// What the checker answers `script` by its bounds: not checked when
+    /// the scan refuses it or its tree is deeper than the type check's
+    /// depth bound, and otherwise no finding (every script here is a syntax
+    /// error, the worker's to report).
+    fn by_its_bounds(script: &str) -> CheckerMessage {
+        if prescan(script, &Bounds::TYPE_CHECK).is_err() || depth(script) > Bounds::TYPE_CHECK.depth
+        {
+            CheckerMessage::Unchecked {
+                cause: Unchecked::Bounds,
+            }
+        } else {
+            clean()
+        }
+    }
+
+    /// The most `step`s after `head` the scan lets one line have, up to a
+    /// line of 1 MiB.
+    fn most_the_scan_passes(head: &str, step: &str) -> usize {
+        let line = |n: usize| format!("{head}{}\n", step.repeat(n));
+        let mut high = (callgate_proto::MAX_SCRIPT_BYTES - head.len() - 1) / step.len();
+        let mut low = 0;
+        if prescan(&line(high), &Bounds::TYPE_CHECK).is_ok() {
+            return high;
+        }
+        while high - low > 1 {
+            let middle = low + (high - low) / 2;
+            if prescan(&line(middle), &Bounds::TYPE_CHECK).is_ok() {
+                low = middle;
+            } else {
+                high = middle;
+            }
+        }
+        low
+    }
+
+    /// The fewest `step`s after `head` whose tree is deeper than the type
+    /// check's depth bound.
+    fn past_the_bound(head: &str, step: &str) -> usize {
+        let line = |n: usize| format!("{head}{}\n", step.repeat(n));
+        let (mut low, mut high) = (0, Bounds::TYPE_CHECK.depth);
+        while high - low > 1 {
+            let middle = low + (high - low) / 2;
+            if depth(&line(middle)) > Bounds::TYPE_CHECK.depth {
+                high = middle;
+            } else {
+                low = middle;
+            }
+        }
+        high
+    }
+
+    /// Test a of 8045485017, the checker's half: each shape at the largest
+    /// script that reaches the checker ([`callgate_proto::MAX_SCRIPT_BYTES`]),
+    /// as one line and as lines of as many steps as the scan lets one line
+    /// have, and one line just past the depth bound, is answered by its
+    /// bounds, on the checker's own stack, with no abort. A tree past the
+    /// bound is measured after the parse and taken apart without recursion
+    /// before anything recursive (ty, the sites' walk, a drop) touches it.
+    /// Run in the debug and the release profile, under `timeout`.
+    #[test]
+    fn exe_005_the_four_shapes_are_answered_by_their_bounds_at_the_largest_script() {
+        let mib = callgate_proto::MAX_SCRIPT_BYTES;
+        let mut wrong = Vec::new();
+        for (shape, head, step) in SHAPES {
+            let one_line = format!(
+                "{head}{}\n",
+                step.repeat((mib - head.len() - 1) / step.len())
+            );
+            let short = format!("{head}{}\n", step.repeat(most_the_scan_passes(head, step)));
+            let lines = short.repeat(mib / short.len());
+            let past = format!("{head}{}\n", step.repeat(past_the_bound(head, step)));
+            for (size, script) in [
+                ("1 MiB, one line", one_line),
+                ("1 MiB of the longest lines the scan passes", lines),
+                ("just past the depth bound", past),
+            ] {
+                assert!(
+                    script.len() <= mib,
+                    "{shape}, {size}: {} bytes",
+                    script.len()
+                );
+                let expected = by_its_bounds(&script);
+                let answer =
+                    on_the_checkers_stack(|| Checker::default().check(&request(&script, STUBS)));
+                if answer != expected {
+                    wrong.push(format!("{shape}, {size}: {answer:?}, not {expected:?}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// Ruling 8044945570 on #251: the deepest scripts the type check's
+    /// bounds admit are checked on a thread of exactly the checker's own
+    /// stack ([`crate::STACK_BYTES`]), in the test profile: 200 calls around
+    /// a 998-operator chain, the chains at the postfix bound, and the depth
+    /// bound's own shape, three groups (or calls) one inside the other with
+    /// as many operators after each as the scan admits. Each is within
+    /// every bound, and is checked (no `crash` of the checker).
+    #[test]
+    fn exe_005_the_deepest_scripts_the_bounds_admit_are_checked_on_the_checkers_stack() {
+        use callgate_proto::prescan::Exceeded;
+        let b = Bounds::TYPE_CHECK;
+        let mut scripts = vec![(
+            "200 calls around 998 operators",
+            format!(
+                "x = {}1{}{}\n",
+                "f(".repeat(b.nesting),
+                " + 1".repeat(b.operators - 2),
+                ")".repeat(b.nesting)
+            ),
+        )];
+        for (name, open) in [
+            ("groups at the depth bound", "("),
+            ("calls at the depth bound", "f("),
+        ] {
+            let shape = |n: usize| {
+                format!(
+                    "x = {}1{}\n",
+                    open.repeat(3),
+                    format!("{})", " + 1".repeat(n)).repeat(3)
+                )
+            };
+            let (mut low, mut high) = (0, b.operators);
+            while high - low > 1 {
+                let middle = low + (high - low) / 2;
+                if prescan(&shape(middle), &b).is_ok() {
+                    low = middle;
+                } else {
+                    high = middle;
+                }
+            }
+            assert_eq!(
+                prescan(&shape(high), &b),
+                Err(Exceeded::Depth),
+                "{name}: one more operator is past the depth bound"
+            );
+            scripts.push((name, shape(low)));
+        }
+        for (unit, each) in [(".type", 1), (".type()", 2), (".match[0]", 2), (".in", 1)] {
+            scripts.push((unit, format!("x = a{}\n", unit.repeat(b.postfix / each))));
+        }
+        for (name, script) in scripts {
+            assert_eq!(prescan(&script, &b), Ok(()), "{name} is within the bounds");
+            let measured = depth(&script);
+            assert!(measured <= b.depth, "{name}: {measured} deep");
+            let answer =
+                on_the_checkers_stack(|| Checker::default().check(&request(&script, STUBS)));
+            assert!(
+                matches!(answer, CheckerMessage::Checked { .. }),
+                "{name}, {measured} deep: {answer:?}"
+            );
+        }
+    }
 }
