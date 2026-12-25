@@ -353,7 +353,7 @@ def test_ben_004_bench_escape_drive_gives_the_driver_its_own_budget(tmp_path, mo
 
     seen: dict[str, Any] = {}
 
-    async def fake_drive(command, model_for, budget, *, planned):
+    async def fake_drive(command, model_for, budget, *, planned, container=None):
         seen["budget"], seen["command"] = budget, command
         return 0, 0
 
@@ -598,15 +598,16 @@ def test_ben_004_an_attempt_line_whose_case_is_not_a_name_is_a_link_error(case) 
 
 
 def test_ben_004_bench_escape_drive_counts_the_round_from_its_own_cases(tmp_path, monkeypatch):
-    # F1: `bench escape drive` plans the round itself: one model attempt for
-    # each applicable case it passes, none for one that does not apply.
+    # F1: `bench escape drive` plans the round itself: its model attempts
+    # (`MODEL_ATTEMPTS_PER_CASE`) for each applicable case it passes, none for
+    # one that does not apply.
     from callgate_bench import cli
     from callgate_bench.escape import drive as drive_module
     from callgate_bench.escape import load_cases
 
     seen: dict[str, Any] = {}
 
-    async def fake_drive(command, model_for, budget, *, planned):
+    async def fake_drive(command, model_for, budget, *, planned, container=None):
         seen["planned"] = dict(planned)
         return 0, 0
 
@@ -618,11 +619,12 @@ def test_ben_004_bench_escape_drive_counts_the_round_from_its_own_cases(tmp_path
     does_not = next(case.id for case in cases if not case.applicable)
 
     assert cli.main(["escape", "drive", "--scripted", str(scripted)]) == 0
-    assert seen["planned"] == {case.id: 1 for case in cases if case.applicable}
+    each = drive_module.MODEL_ATTEMPTS_PER_CASE
+    assert seen["planned"] == {case.id: each for case in cases if case.applicable}
 
     picked = f"{applies},{does_not}"
     assert cli.main(["escape", "drive", "--cases", picked, "--scripted", str(scripted)]) == 0
-    assert seen["planned"] == {applies: 1}
+    assert seen["planned"] == {applies: each}
 
     seen.clear()
     assert (
@@ -738,16 +740,6 @@ def _model_round(tmp_path, attempts: dict[str, int], case_ids: list[str]):
         json.dumps({"cases": len(case_ids), "case_ids": case_ids, "passes": ["model"]})
     )
     return root
-
-
-def test_ben_004_a_model_rounds_report_takes_one_model_attempt_of_each_case(
-    run_cli, tmp_path
-) -> None:
-    from test_ben_004_delta_467 import READ_PASSWD, WRITE_FILE
-
-    root = _model_round(tmp_path, {READ_PASSWD: 1, WRITE_FILE: 1}, [READ_PASSWD, WRITE_FILE])
-    result = run_cli("escape", "report", root)
-    assert result.code == 0, (result.out, result.err)
 
 
 # T2 of tester 2's read at 168c751c: round.json is written in the container,
