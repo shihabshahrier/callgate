@@ -1339,3 +1339,108 @@ fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+    use callgate_journal::{
+        ApprovalStore, EntryKind, Journal, JournalConfig, MemoryStore, SqliteStore,
+    };
+    use serde_json::json;
+
+    use super::*;
+
+    /// B of the architect's delta read of #466 at `30ecad76`: a replayed or
+    /// a live call can wake on a request that another claimer closed
+    /// meanwhile, for a run that ended on another request's missing row.
+    /// Nobody decided it and it did not expire, so neither
+    /// [`Approver::refused_before`] nor [`Approver::act_each`] says it
+    /// expired, which would refuse the call `approval_expired` and count a
+    /// denial, and neither journals a record of it. In both stores.
+    #[tokio::test]
+    async fn app_006_a_call_that_finds_its_request_closed_does_not_read_it_as_expired() {
+        for name in ["memory", "sqlite"] {
+            let dir = tempfile::tempdir().expect("a directory");
+            let store: Arc<dyn ApprovalStore> = if name == "memory" {
+                Arc::new(MemoryStore::new())
+            } else {
+                Arc::new(
+                    SqliteStore::open(dir.path().join("journal.db"))
+                        .await
+                        .expect("a SQLite store"),
+                )
+            };
+            let journal = Arc::new(Journal::new(
+                Arc::new(MemoryStore::new()),
+                JournalConfig::default(),
+            ));
+            let keys =
+                crate::approvals::parse_key_ring(&STANDARD.encode([7u8; 32])).expect("a ring");
+            let engine = Arc::new(Approvals::new(
+                Arc::new(keys),
+                store,
+                journal.clone(),
+                Duration::from_secs(60),
+            ));
+            let approver = Approver::new(engine.clone(), journal.clone());
+            let arguments = json!({"order": "o-1"});
+            let id = engine
+                .request(
+                    "run_1",
+                    Kind::Call,
+                    vec![Asked {
+                        tool: "svc.refund".to_owned(),
+                        arguments: arguments.clone(),
+                        labels: Vec::new(),
+                        verdict: "ask".to_owned(),
+                        rules: vec!["refunds".to_owned()],
+                        asking: vec!["refunds".to_owned()],
+                        scopes: vec!["run".to_owned()],
+                        policy_hash: "policy".to_owned(),
+                        tool_hash: "tool".to_owned(),
+                        rule: Some("refunds".to_owned()),
+                        reason: None,
+                        why: Vec::new(),
+                        sequence: Some(1),
+                    }],
+                    engine.now_ms(),
+                )
+                .await
+                .expect("requested")
+                .approval_id;
+            assert!(
+                engine.close(&id, engine.now_ms()).await.expect("close"),
+                "{name}: the request was not closed"
+            );
+            let replayed = format!("{:?}", approver.refused_before(&id, false).await);
+            assert!(
+                !replayed.contains("Expired"),
+                "{name}: a replayed call reads the closed request as expired: {replayed}"
+            );
+            let row = engine.row(&id).await.expect("read").expect("the row");
+            let call = Called {
+                run_id: "run_1",
+                tool: "svc.refund",
+                arguments: &arguments,
+                decision: None,
+            };
+            let live = format!("{:?}", approver.act_each(&row, &[call], true).await);
+            assert!(
+                !live.contains("Expired"),
+                "{name}: a live call reads the closed request as expired: {live}"
+            );
+            journal.flush().await.expect("flushed");
+            let records = journal
+                .entries("run_1")
+                .await
+                .expect("entries")
+                .into_iter()
+                .filter(|entry| entry.kind == EntryKind::Approval)
+                .count();
+            assert_eq!(records, 0, "{name}: the closed request has a record");
+        }
+    }
+}

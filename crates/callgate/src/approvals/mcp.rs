@@ -2016,6 +2016,15 @@ mod tests {
     /// (`ended_first` false) or once it ended and is kept (true); either
     /// way it gets the call's result, not what a claim of the run answers.
     async fn retried_after_going_on_live(ended_first: bool) -> CallToolResponse {
+        retried_after_going_on_live_over(ended_first, Arc::new(Unreadable)).await
+    }
+
+    /// [`retried_after_going_on_live`], the stored runs claimed through
+    /// `resume`.
+    async fn retried_after_going_on_live_over(
+        ended_first: bool,
+        resume: Arc<dyn Resume>,
+    ) -> CallToolResponse {
         use callgate_journal::ApprovalStore as _;
 
         let (approver, store) = resuming_approver();
@@ -2078,7 +2087,7 @@ mod tests {
                     .with_ask(ClientAsk::InputRequired)
                     .with_retry(Retry { state, responses });
                 approver
-                    .respond(&from, None, None, Some(&Unreadable), &NoRun, |_| async {
+                    .respond(&from, None, None, Some(&*resume), &NoRun, |_| async {
                         Ok(CallToolResult::success(Vec::new()))
                     })
                     .await
@@ -2110,6 +2119,43 @@ mod tests {
         assert!(
             text_of(&answer).contains("the call's result"),
             "the retry lost the call's result: {answer:?}"
+        );
+    }
+
+    /// Stored runs that count what claims them.
+    #[derive(Default)]
+    struct CountsClaims(std::sync::atomic::AtomicUsize);
+
+    #[async_trait::async_trait]
+    impl Resume for CountsClaims {
+        async fn claim(&self, run_id: &str, approval_id: &str) -> Option<Replay> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Unreadable.claim(run_id, approval_id).await
+        }
+
+        async fn next_open(&self, _run_id: &str, _approval_id: &str) -> Option<String> {
+            None
+        }
+    }
+
+    /// The order of the `stored.on(id)` guard in `resume()` (8042014627 on
+    /// #466): a kept call that went on with its run and ended is asked
+    /// about before the stored run is claimed. The retry that reaches the
+    /// guard is answered by it, with the call's own result, and claims no
+    /// run: with the guard after the claim, the claim's answer would come
+    /// first.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn app_006_a_kept_call_that_went_on_answers_its_retry_before_any_claim() {
+        let claims = Arc::new(CountsClaims::default());
+        let answer = retried_after_going_on_live_over(true, claims.clone()).await;
+        assert!(
+            text_of(&answer).contains("the call's result"),
+            "the retry lost the call's result: {answer:?}"
+        );
+        assert_eq!(
+            claims.0.load(Ordering::SeqCst),
+            0,
+            "the retry claimed the stored run"
         );
     }
 

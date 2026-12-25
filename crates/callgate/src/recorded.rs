@@ -1728,6 +1728,70 @@ mod tests {
                 ),
                 None,
             ),
+            // C of the architect's delta read of #466 at `30ecad76`.
+            (
+                "an unknown result, then a known one: the last result stands",
+                with(
+                    script(),
+                    vec![decided(1, "allow"), result(1, "unknown"), result(1, "ok")],
+                ),
+                None,
+            ),
+            (
+                "allowed twice, one result after both",
+                with(
+                    script(),
+                    vec![decided(1, "allow"), decided(1, "allow"), result(1, "ok")],
+                ),
+                None,
+            ),
+            (
+                "allowed again after its result: out again",
+                with(
+                    script(),
+                    vec![decided(1, "allow"), result(1, "ok"), decided(1, "allow")],
+                ),
+                Some((1, Answered::No)),
+            ),
+            (
+                "a call let out after a run_finished still counts",
+                with(
+                    script(),
+                    vec![
+                        decided(1, "allow"),
+                        result(1, "ok"),
+                        entry(EntryKind::RunFinished, json!({"state": "done"})),
+                        call(2),
+                        decided(2, "allow"),
+                    ],
+                ),
+                Some((2, Answered::No)),
+            ),
+            (
+                "a result after a run_finished still settles its call",
+                with(
+                    script(),
+                    vec![
+                        decided(1, "allow"),
+                        entry(EntryKind::RunFinished, json!({"state": "failed"})),
+                        result(1, "ok"),
+                    ],
+                ),
+                None,
+            ),
+            (
+                "sequence 0 is a sequence like any other",
+                with(script(), vec![call(0), decided(0, "allow")]),
+                Some((0, Answered::No)),
+            ),
+            (
+                "a one-call run's call let out, its result unknown",
+                with(
+                    one_call("direct"),
+                    vec![decided(1, "allow"), result(1, "unknown")],
+                ),
+                Some((1, Answered::Unknown)),
+            ),
         ];
         for (name, entries, want) in cases {
             assert_eq!(first_unsettled(&entries), want, "{name}");

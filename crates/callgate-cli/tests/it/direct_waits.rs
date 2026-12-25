@@ -7025,6 +7025,126 @@ async fn app_006_a_claimer_of_each_kind_that_finds_an_end_replays_nothing(
     );
 }
 
+/// A of the architect's delta read of #466 at `30ecad76`: the chain is read
+/// before the stored state is opened. A run of each kind ends after it sent
+/// its refund, its answer is not kept, and its sealed state then stops
+/// opening (a changed row, as a changed `callgate.result-key` leaves it).
+/// The next claimer answers by the end in the chain, `unknown_outcome`: it
+/// journals no second end and no answer of the request, and sends nothing;
+/// the one after it gets the same answer from the row. Before, a claimer
+/// whose state did not open journaled a second `run_finished`
+/// (`journal_error`) without reading the chain.
+#[rstest::rstest]
+#[case::script(Stored::Script)]
+#[case::plan(Stored::Plan)]
+#[case::call(Stored::Call)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_claimer_whose_state_does_not_open_answers_the_end_in_the_chain(
+    #[case] kind: Stored,
+) {
+    let setup = Setup::new("code", "0s");
+    let (child, client) = setup.serve().await;
+    let (run, id) = kind.store(&setup, &client).await;
+    stop(child, client).await;
+    setup.approve(&id).await;
+    let (child, client) = setup.serve().await;
+    let ended = resume_run(&client, Some("c1"), &run).await;
+    stop(child, client).await;
+    assert_ne!(ended["isError"], json!(true), "{kind:?}: {ended}");
+    assert_eq!(ends(setup.path(), &run).await.len(), 1, "{kind:?}: its end");
+    claimed_by_a_stopped_claimer(setup.path(), &run).await;
+    state_does_not_open(setup.path(), &run).await;
+    let before = chain(setup.path(), &run).await;
+    let (child, client) = setup.serve().await;
+    let next = resume_run(&client, Some("c1"), &run).await;
+    let second = resume_run(&client, Some("c1"), &run).await;
+    stop(child, client).await;
+    let after = chain(setup.path(), &run).await;
+    assert_eq!(after, before, "{kind:?}: the chain changed: {next}");
+    assert_eq!(setup.called("refund"), 1, "{kind:?}: the refund");
+    let first = match kind {
+        Stored::Script | Stored::Plan => "svc.ping",
+        Stored::Call => "svc.refund",
+    };
+    ended_after_sending(&next, &run, first, &format!("{kind:?}"));
+    assert_eq!(
+        second["structuredContent"], next["structuredContent"],
+        "{kind:?}: the second asker's answer"
+    );
+}
+
+/// The architect's answer to 8052145558 on #466, rows 2 and 3 of its table,
+/// for a claimer whose state does not open: a chain that is read and does
+/// not verify ends the run once, `journal_error`, as N8 does; one that shows
+/// a `run_finished`, verified or not, never gets another. Either way the
+/// answer is `journal_error`, kept on the row for the next resume, and
+/// nothing is sent again.
+#[rstest::rstest]
+#[case::script(Stored::Script, false)]
+#[case::script_ended(Stored::Script, true)]
+#[case::plan(Stored::Plan, false)]
+#[case::plan_ended(Stored::Plan, true)]
+#[case::call(Stored::Call, false)]
+#[case::call_ended(Stored::Call, true)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_claimer_whose_state_does_not_open_over_a_broken_chain_ends_the_run_once(
+    #[case] kind: Stored,
+    #[case] ended: bool,
+) {
+    let what = format!("{kind:?}, ended: {ended}");
+    let setup = Setup::new("code", "0s");
+    let (child, client) = setup.serve().await;
+    let (run, id) = kind.store(&setup, &client).await;
+    stop(child, client).await;
+    setup.approve(&id).await;
+    if ended {
+        let (child, client) = setup.serve().await;
+        let answer = resume_run(&client, Some("c1"), &run).await;
+        stop(child, client).await;
+        assert_ne!(answer["isError"], json!(true), "{what}: {answer}");
+        claimed_by_a_stopped_claimer(setup.path(), &run).await;
+    }
+    assert_eq!(
+        ends(setup.path(), &run).await.len(),
+        usize::from(ended),
+        "{what}: the ends before"
+    );
+    break_chain(setup.path(), &run).await;
+    state_does_not_open(setup.path(), &run).await;
+    let (child, client) = setup.serve().await;
+    let next = resume_run(&client, Some("c1"), &run).await;
+    let second = resume_run(&client, Some("c1"), &run).await;
+    stop(child, client).await;
+    assert_eq!(code_of(&next), "journal_error", "{what}: {next}");
+    assert_eq!(
+        second["structuredContent"], next["structuredContent"],
+        "{what}: the second asker's answer"
+    );
+    let ends = ends(setup.path(), &run).await;
+    assert_eq!(ends.len(), 1, "{what}: {ends:?}");
+    if !ended {
+        assert_eq!(ends[0]["code"], "journal_error", "{what}: {ends:?}");
+    }
+    assert_eq!(
+        stored_row(setup.path(), &run).await,
+        Some((true, true)),
+        "{what}: the row does not keep the answer"
+    );
+    assert_eq!(setup.called("refund"), usize::from(ended), "{what}");
+}
+
+/// Changes run `run_id`'s sealed state in the store, so it opens under no
+/// key.
+async fn state_does_not_open(dir: &Path, run_id: &str) {
+    let changed = edit_store(
+        dir,
+        "UPDATE suspended SET sealed = x'00' WHERE run_id = ?1",
+        &[run_id],
+    )
+    .await;
+    assert_eq!(changed, 1, "no row of {run_id}");
+}
+
 /// `answer` says that run `run` ended after it let calls out, the lowest
 /// of them to `tool`, and that its answer is not given again:
 /// `unknown_outcome` with the details its other forms have (the
@@ -7041,8 +7161,8 @@ fn ended_after_sending(answer: &Value, run: &str, tool: &str, what: &str) {
 /// script's `requestState` retry: a script, stored at its call's ask or at
 /// its plan, is retried to its end and its answer is then not kept. The
 /// same retry again finds the end: `unknown_outcome`, the refund sent
-/// once, the chain unchanged; the retry after it gets the same answer from
-/// the row.
+/// once, the chain unchanged; a `resume_run` after it gets the same answer
+/// from the row.
 #[rstest::rstest]
 #[case::call(Retried::Call)]
 #[case::plan(Retried::Plan)]
@@ -7085,10 +7205,14 @@ async fn app_006_a_request_state_retry_of_an_ended_script_that_sent_a_call_answe
     let before = chain(setup.path(), &run).await;
     let (child, client) = setup.serve_answering().await;
     let next = complete(once(&client, retry(execute(script), &state, approve())).await);
-    let second = complete(once(&client, retry(execute(script), &state, approve())).await);
     stop_answering(child, client).await;
+    // A finished run's kept answer is given to every later `resume_run`,
+    // and to no `requestState` retry (item 1 of the review of #291's merge
+    // of #417), so the second asker resumes.
+    let (child, client) = setup.serve().await;
+    let second = resume_run(&client, Some("c1"), &run).await;
+    stop(child, client).await;
     let next = serde_json::to_value(next).expect("json");
-    let second = serde_json::to_value(second).expect("json");
     let after = chain(setup.path(), &run).await;
     assert_eq!(after, before, "{kind:?}: the chain changed: {next}");
     assert_eq!(setup.called("refund"), 1, "{kind:?}: the refund");

@@ -5223,6 +5223,111 @@ mod tests {
         }
     }
 
+    /// B of the architect's delta read of #466 at `30ecad76`: a request
+    /// closed for a run that ended on another request's missing row is no
+    /// request that expired. A stored run with one lists as `closed` in
+    /// `runs list` and `runs show`, whatever its other request says, and
+    /// `doctor` does not count it as waiting for a person: nobody is asked,
+    /// and the next claimer ends it.
+    #[tokio::test]
+    async fn app_006_a_stored_run_with_a_closed_request_lists_as_closed() {
+        use crate::{AlsoWaits, ApprovalStore as _, SuspendedRow, SuspendedStore as _};
+
+        for other in [None, Some("no row"), Some("pending"), Some("denied")] {
+            let dir = tempfile::tempdir().expect("dir");
+            let path = dir.path().join("journal.db");
+            let store = Arc::new(SqliteStore::open(&path).await.expect("store"));
+            let journal = Journal::new(
+                store.clone(),
+                JournalConfig::default().clock(Arc::new(Stopped)),
+            );
+            let run_id = "run_R";
+            journal
+                .run_started(RunRecord::new(run_id, "python").wall_ms(1000).mode("code"))
+                .await;
+            journal.run_state(run_id, RunStateKind::Suspended).await;
+            store
+                .put_suspended(&SuspendedRow {
+                    run_id: run_id.to_owned(),
+                    user: "local".to_owned(),
+                    approval_id: "apr_closed".to_owned(),
+                    sequence: 1,
+                    taken: false,
+                    wall_ms: 1000,
+                    claimer: None,
+                    lease_until_ms: 0,
+                    live_until_ms: 0,
+                    sealed: vec![1],
+                    answer: None,
+                    also: other
+                        .iter()
+                        .map(|_| AlsoWaits {
+                            approval_id: "apr_other".to_owned(),
+                            sequence: 2,
+                        })
+                        .collect(),
+                })
+                .await
+                .expect("stored");
+            let mut requests = vec![("apr_closed", "pending")];
+            requests.extend(
+                other
+                    .filter(|state| *state != "no row")
+                    .map(|state| ("apr_other", state)),
+            );
+            for (id, state) in requests {
+                let expires = NOW_MS + 60_000;
+                let data = json!({
+                    "approval_id": id, "run_id": run_id, "user": "local", "kind": "call",
+                    "text": "a request", "created_ms": 0, "expires_at_ms": expires,
+                    "items": [], "state": state, "tokens": {},
+                });
+                sqlx::query(
+                    "INSERT INTO approvals (approval_id, state, expires_at_ms, data) \
+                     VALUES (?1, ?2, ?3, ?4)",
+                )
+                .bind(id)
+                .bind(state)
+                .bind(i64::try_from(expires).expect("ms"))
+                .bind(data.to_string())
+                .execute(store.pool())
+                .await
+                .expect("a request");
+            }
+            store
+                .close_approval("apr_closed", NOW_MS)
+                .await
+                .expect("close")
+                .expect("closed");
+            journal.flush().await.expect("flush");
+            let reader = JournalReader::open(&path).await.expect("reader");
+            let query = RunQuery {
+                now_ms: NOW_MS,
+                since_ms: None,
+                status: None,
+                run_id: Some(run_id.to_owned()),
+                limit: 1,
+            };
+            let shown = reader
+                .run(run_id, NOW_MS)
+                .await
+                .expect("run")
+                .expect("shown")
+                .0
+                .status;
+            assert_eq!(
+                (
+                    reader.runs(&query).await.expect("runs")[0].status.as_str(),
+                    shown.as_str(),
+                    reader.suspended_runs(NOW_MS).await.expect("count"),
+                    reader.suspended_script_runs(NOW_MS).await.expect("count"),
+                ),
+                ("closed", "closed", 0, 0),
+                "the other request: {other:?}: runs list, runs show, and doctor's counts"
+            );
+        }
+    }
+
     /// #459: a stored run's request with no row in `approvals` has not
     /// refused its call. A resume reads it as unanswered and replays the
     /// run, and nothing else ends the run (the builder's read on #459,
