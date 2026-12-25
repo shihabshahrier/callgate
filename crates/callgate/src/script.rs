@@ -2849,7 +2849,8 @@ fn panic_once_if_asked() {}
 ///   tester's list for #431).
 /// - `run_teardown`: a run that stored its row here, once its worker has
 ///   come back and it has concluded, before its records are flushed and
-///   its row is marked as run by no process (#405).
+///   its row is marked as run by no process (#405). A one-call run (#390)
+///   holds it at the same point of its own teardown.
 /// - `conclude`: a run's conclude ([`Scripts::conclude`]), before any of
 ///   its writes: its end or its suspension journaled, its conversation's
 ///   taint, its release (#383, criterion 7).
