@@ -37,6 +37,10 @@ def beside(callgate: Path) -> dict[str, Path]:
     }
 
 
+class HeldLink(OSError):
+    """A held file that is a link: the round would run whatever it leads to."""
+
+
 def not_runnable(binaries: dict[str, Path]) -> list[str]:
     """Each of ``binaries`` that is not an executable file, one line each."""
     return [
@@ -63,11 +67,16 @@ def hold(callgate: Path, directory: Path) -> dict[str, Held]:
     bytes it hashed; copied, read and execute only, only when a link cannot
     be made (another filesystem, ``EPERM``). ``directory`` is made 0555 once
     they are in. Each is hashed where it is held, and the round runs it from
-    there."""
+    there. A binary named through a link is held as the file it leads to:
+    callgate finds its workers beside its resolved executable, so a held
+    link would run the originals (item 3 of the architect's second comment
+    of the delta read of #395). ``HeldLink`` when one is a link all the
+    same."""
     directory.mkdir(parents=True)
     held: dict[str, Held] = {}
     for name, source in beside(callgate).items():
         target = directory / name
+        source = source.resolve()
         try:
             os.link(source, target)
             how = "link"
@@ -75,6 +84,8 @@ def hold(callgate: Path, directory: Path) -> dict[str, Held]:
             shutil.copyfile(source, target)
             target.chmod(0o555)
             how = "copy"
+        if target.is_symlink():
+            raise HeldLink(f"{name} is held as a link, at {target}: the round would not run it")
         held[name] = Held(target, hashlib.sha256(target.read_bytes()).hexdigest(), how)
     directory.chmod(0o555)
     return held

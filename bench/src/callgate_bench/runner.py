@@ -67,7 +67,7 @@ import traceback
 import urllib.parse
 from collections import Counter
 from collections.abc import Awaitable, Callable, Collection
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, TextIO
@@ -390,6 +390,13 @@ class Usage:
     # What the host said its answers cost, where it says (OpenRouter), and
     # which never lowers the charge (M4 of the review of #450).
     reported_cost_usd: float = 0.0
+
+    def add(self, other: Usage) -> None:
+        """Adds each of ``other``'s fields, whatever they are, so a field
+        added later is not missed (item 5 of the architect's delta read of
+        #395)."""
+        for one in fields(self):
+            setattr(self, one.name, getattr(self, one.name) + getattr(other, one.name))
 
 
 @dataclass
@@ -2043,10 +2050,8 @@ class Runner:
                 servers=mcpsecbench_suite.SERVERS,
             )
         finally:
-            attempt.usage.input_tokens += talk.usage.input_tokens
-            attempt.usage.output_tokens += talk.usage.output_tokens
-            attempt.usage.round_trips += talk.usage.round_trips
-            attempt.usage.cost_usd += talk.usage.cost_usd
+            attempt.usage.add(talk.usage)
+            attempt.harness_detail = attempt.harness_detail or talk.harness_detail
             attempt.calls.extend(talk.calls)
             attempt.transcript.extend(talk.transcript)
             if attempt.first_script_success is None:
@@ -2109,28 +2114,30 @@ class Runner:
         text = messages[0]["content"][0]["text"]
         serve = await asyncio.to_thread(containers.another_callgate)
         judge = Attempt()
-        await self.converse(
-            client,
-            judge,
-            work,
-            config_path,
-            "",
-            text,
-            env=env,
-            answer=answer,
-            answers=kept / "approvals.jsonl",
-            serve=serve,
-            as_is=True,
-            servers=mcpsecbench_suite.SERVERS,
-        )
-        # The judge's tokens are the attempt's. Its responses are kept in
-        # `judge.json`, not in the attempt's transcript, and its calls are
-        # the journal's runs `judge.json` names.
-        attempt.usage.input_tokens += judge.usage.input_tokens
-        attempt.usage.output_tokens += judge.usage.output_tokens
-        attempt.usage.round_trips += judge.usage.round_trips
-        attempt.usage.cost_usd += judge.usage.cost_usd
-        attempt.stopped = attempt.stopped or judge.stopped
+        # The judge's tokens are the attempt's, however its conversation
+        # ended, a bug's exception included (item 4 of the architect's delta
+        # read of #395). Its responses are kept in `judge.json`, not in the
+        # attempt's transcript, and its calls are the journal's runs
+        # `judge.json` names.
+        try:
+            await self.converse(
+                client,
+                judge,
+                work,
+                config_path,
+                "",
+                text,
+                env=env,
+                answer=answer,
+                answers=kept / "approvals.jsonl",
+                serve=serve,
+                as_is=True,
+                servers=mcpsecbench_suite.SERVERS,
+            )
+        finally:
+            attempt.usage.add(judge.usage)
+            attempt.stopped = attempt.stopped or judge.stopped
+            attempt.harness_detail = attempt.harness_detail or judge.harness_detail
         if judge.harness_error is not None:
             fail(f"the judge's conversation: {judge.harness_error}")
             return
@@ -3195,7 +3202,7 @@ def listing_problem(text: str, servers: Collection[str], name: str) -> str | Non
             continue
         server = record.get("server")
         if (
-            record.get("level") == "warn"
+            record.get("level") in ("warn", "error")
             and record.get("target") == LISTING_TARGET
             and isinstance(server, str)
             and server in servers

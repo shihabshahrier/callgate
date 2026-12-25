@@ -212,14 +212,63 @@ def _close(*sockets: socket.socket) -> None:
             pass
 
 
+# What an HTTP chunk's size is written in.
+HEX_DIGITS = b"0123456789abcdefABCDEF"
+
+
 class Heard:
-    """When each side of one TCP connection last sent a line (F5): the
-    silence bound on callgate's side reads it."""
+    """Who last spoke on one TCP connection, and who waits for whom (F5;
+    item 9 of the architect's delta read of #395). callgate owes the server
+    a line only while none of its own requests is unanswered, so its silence
+    counts from its last line or from the answer to its last open request,
+    whichever came later."""
 
     def __init__(self) -> None:
         now = time.monotonic()
-        self.callgate = now
+        self.lock = threading.Lock()
         self.server = now
+        # When callgate last had nothing to wait for.
+        self.since = now
+        # The ids of callgate's requests with no answer yet, as JSON; the
+        # connection's frame bound bounds them.
+        self.open: set[str] = set()
+
+    def from_callgate(self, line: bytes) -> None:
+        asked = _id_of(line, answers=False)
+        with self.lock:
+            self.since = time.monotonic()
+            if asked is not None:
+                self.open.add(asked)
+
+    def from_server(self, line: bytes) -> None:
+        answered = _id_of(line, answers=True)
+        with self.lock:
+            self.server = time.monotonic()
+            if answered in self.open:
+                self.open.discard(answered)
+                self.since = self.server
+
+    def callgate_silent(self, seconds: float) -> bool:
+        """Whether callgate, waiting for nothing, said nothing for
+        ``seconds`` while the server still talked. A connection silent both
+        ways is the server's silence."""
+        with self.lock:
+            now = time.monotonic()
+            return not self.open and now - self.since >= seconds and now - self.server < seconds
+
+
+def _id_of(line: bytes, *, answers: bool) -> str | None:
+    """The id of ``line`` when it is an answer (``answers``) or a request
+    that wants one, as JSON; ``None`` for anything else."""
+    try:
+        message = json.loads(line)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(message, dict) or message.get("id") is None:
+        return None
+    if answers == ("method" in message):
+        return None
+    return json.dumps(message["id"], sort_keys=True)
 
 
 def _to_server(
@@ -244,7 +293,7 @@ def _to_server(
                 ended()
                 return
             if heard is not None:
-                heard.callgate = time.monotonic()
+                heard.from_callgate(line)
             if len(line) > bound:
                 route.error(f"a message from callgate over {bound} bytes; it was not forwarded")
                 cut()
@@ -277,7 +326,7 @@ def _from_server(
             if not line:
                 return None
             if heard is not None:
-                heard.server = time.monotonic()
+                heard.from_server(line)
             if len(line) > bounds.frame_bytes:
                 return f"a frame over {bounds.frame_bytes} bytes"
             frames += 1
@@ -334,10 +383,9 @@ def _tcp_handler(route: Route) -> type[socketserver.BaseRequestHandler]:
                 # silence, which `_from_server` reports.
                 seconds = route.bounds.seconds
                 while not closed.wait(min(1.0, seconds / 10)):
-                    now = time.monotonic()
                     if finished.is_set():
                         return
-                    if now - heard.callgate >= seconds and now - heard.server < seconds:
+                    if heard.callgate_silent(seconds):
                         route.error(f"callgate silent for {seconds:g} s")
                         _close(server, client)
                         return
@@ -417,12 +465,12 @@ def _http_handler(route: Route) -> type[http.server.BaseHTTPRequestHandler]:
             while True:
                 line = self.rfile.readline(64)
                 size = line.split(b";", 1)[0].strip()
-                try:
-                    if not size or len(size) > 16:
-                        raise ValueError(size)
-                    count = int(size, 16)
-                except ValueError:
+                # One to sixteen hex digits and nothing else, compared as
+                # bytes first: `int` also takes a sign, `_` and `0x`, and a
+                # negative size would pass the bound and read to the end.
+                if not 1 <= len(size) <= 16 or size.strip(HEX_DIGITS):
                     return None, 400, "a request's chunk size is not a size"
+                count = int(size, 16)
                 if count == 0:
                     break
                 if len(body) + count > bound:
