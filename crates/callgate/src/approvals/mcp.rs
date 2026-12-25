@@ -1395,13 +1395,16 @@ impl<'a> Driving<'a> {
         }
     }
 
-    /// `waiting`, started by `from`, a retry with `state`.
+    /// `waiting`, started by `from`, a retry with `state`. Once it has
+    /// ended it is kept as the call that asked is, to its state's expiry at
+    /// least (A of the architect's read of #469 at `e7dcec2a`).
     fn started(
         mcp: &'a McpChannel,
         state: &RequestState,
         from: &CallContext,
-        waiting: Waiting,
+        mut waiting: Waiting,
     ) -> Self {
+        waiting.expires_at_ms = state.expires_at_ms;
         Self {
             mcp,
             back: Some(state.approval_id.clone()),

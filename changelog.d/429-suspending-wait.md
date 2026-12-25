@@ -10,6 +10,7 @@
   `approval_pending`.
 - A `requestState` retry that its client cancels, or whose session ends, before its answer no
   longer loses the call it was waiting for: the next retry with the same state gets the call's
-  result or its next request, not `approval_decided` (#429). Of two retries at once, both gone,
-  the call that has the run is the one kept, and a `cancel` retry after a dropped one waits as
-  the first did.
+  result or its next request, not `approval_decided` (#429). The call is kept until the request
+  expires, or a minute after it ended if that is later, also when a retry started it. Of two
+  retries at once, both gone, the call that has the run is the one kept, and a `cancel` retry
+  after a dropped one waits as the first did.
