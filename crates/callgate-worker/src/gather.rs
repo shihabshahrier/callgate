@@ -33,6 +33,9 @@ use ruff_text_size::Ranged;
 #[derive(Debug, Default)]
 pub(crate) struct FutureCalls {
     ranges: HashSet<(u32, u32)>,
+    /// The script's tree depth, when it is deeper than [`crate::MAX_DEPTH`]
+    /// (#495): such a tree is not walked, and the worker refuses the script.
+    too_deep: Option<usize>,
 }
 
 impl FutureCalls {
@@ -56,7 +59,14 @@ impl FutureCalls {
         }
         Self {
             ranges: found.ranges,
+            too_deep: None,
         }
+    }
+
+    /// The script's tree depth, if it is deeper than [`crate::MAX_DEPTH`]:
+    /// then it has no futures, and the worker answers it with its depth.
+    pub(crate) fn too_deep(&self) -> Option<usize> {
+        self.too_deep
     }
 
     /// Whether the call at bytes `start..end` is a future.

@@ -109,6 +109,15 @@ pub(crate) fn run(
     // happens between the interpreter's checks.
     let _ = monty_alloc::set_hard_limit(memory_limit_with_headroom(Some(memory), false));
     let baseline = LIVE_MEMORY.load(Ordering::Relaxed);
+    // A tree deeper than the worker reads is refused before the
+    // interpreter sees it, naming its depth (#495).
+    let futures = FutureCalls::of(code);
+    if let Some(depth) = futures.too_deep() {
+        return Ok(Ended {
+            message: too_deep(depth),
+            unread: BTreeSet::new(),
+        });
+    }
     let mut script = Script {
         code,
         modules: Modules::parse(stubs),
@@ -118,7 +127,7 @@ pub(crate) fn run(
         max_suspensions: limits.suspensions,
         baseline,
         peak: 0,
-        futures: FutureCalls::of(code),
+        futures,
         unsent: Vec::new(),
         outstanding: BTreeMap::new(),
         buffered: Vec::new(),
@@ -128,6 +137,23 @@ pub(crate) fn run(
         message,
         unread: script.unread(),
     })
+}
+
+/// The answer to a script whose syntax tree is `depth` levels deep, deeper
+/// than [`crate::MAX_DEPTH`] (#495): a syntax error, as the interpreter
+/// answers a source nested too deep, naming the depth and the bound.
+fn too_deep(depth: usize) -> WorkerMessage {
+    WorkerMessage::Failed {
+        kind: FailureKind::Syntax,
+        message: format!(
+            "SyntaxError: the script's syntax tree is {depth} levels deep, more than the {} \
+             the worker reads",
+            crate::MAX_DEPTH
+        ),
+        line: None,
+        partial_output: String::new(),
+        limit: None,
+    }
 }
 
 /// [`run`]'s script, from its compilation to its end.

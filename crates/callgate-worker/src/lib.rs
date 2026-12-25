@@ -30,6 +30,19 @@ pub(crate) const LIMITS: callgate_confine::Limits = callgate_confine::Limits {
     cpu_seconds: 3600,
 };
 
+/// The stack the worker serves on (#495). The worker grows it on its main
+/// thread before it confines itself, since a confined worker can start no
+/// thread. So what a script may need of the stack does not depend on the
+/// `ulimit -s` of whoever started `serve`, which the worker inherits. The
+/// deepest tree the worker reads, [`MAX_DEPTH`], is proven within it.
+pub const STACK_BYTES: usize = 64 * 1024 * 1024;
+
+/// The deepest syntax tree the worker reads (#495): the plan's own bound
+/// (`callgate_catalog::plan::MAX_DEPTH`), so a script has one depth rule
+/// whether or not a plan read it. A deeper script is answered by the worker
+/// itself, before the interpreter, as a syntax error naming its depth.
+pub const MAX_DEPTH: usize = 22_000;
+
 /// Every allocation is counted, so the interpreter's memory limit holds and
 /// a worker over its hard ceiling exits with `OOM_EXIT_CODE` (EXE-003). The
 /// allocator is the library's, so every binary that runs the worker gets it;
