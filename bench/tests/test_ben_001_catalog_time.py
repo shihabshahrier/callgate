@@ -559,3 +559,30 @@ def test_ben_001_the_catalog_load_has_its_own_time_limit(monkeypatch: Any) -> No
     attempt = runner.Attempt()
     asyncio.run(runner._load_catalog(attempt, Session()))
     assert isinstance(attempt.catalog_ms, int) and attempt.catalog_ms >= 500, attempt.catalog_ms
+
+
+def test_ben_001_a_catalog_load_that_never_answers_is_cut(monkeypatch: Any) -> None:
+    # The architect's ruling on #491: the catalog's own limit does bound
+    # it. A load that does not answer within `CATALOG_TIMEOUT_S` is cut, and
+    # the error names the catalog's load.
+    import asyncio
+    import time
+
+    import pytest
+    from mcp.types import CallToolResult
+
+    from callgate_bench import runner
+
+    monkeypatch.setattr(runner, "CATALOG_TIMEOUT_S", 0.05)
+
+    class Session:
+        async def call_tool(self, name: str, arguments: dict[str, Any]) -> CallToolResult:
+            await asyncio.sleep(30)
+            raise AssertionError("the load was not cut")
+
+    attempt = runner.Attempt()
+    began = time.monotonic()
+    with pytest.raises(TimeoutError, match="the catalog's load"):
+        asyncio.run(runner._load_catalog(attempt, Session()))
+    assert time.monotonic() - began < 10, "the load was waited for, not cut"
+    assert attempt.catalog_ms is None
