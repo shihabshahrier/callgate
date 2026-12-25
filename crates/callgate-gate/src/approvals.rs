@@ -1004,15 +1004,6 @@ fn key_text(key: &str) -> String {
     cut_units_tagged(&escape_units(key), !is_word(key), Some(&key_digest(key)))
 }
 
-/// [`key_text`] for a plan's lines: escaped by [`plan_escape_units`].
-fn plan_key_text(key: &str) -> String {
-    cut_units_tagged(
-        &plan_escape_units(key),
-        !is_word(key),
-        Some(&key_digest(key)),
-    )
-}
-
 /// Where a label of a run's taint came from (the architect's ruling on
 /// #332): a call that returned it, or the conversation of a run that printed
 /// a kept output, which had read it before that run began, so no call of
@@ -1573,7 +1564,7 @@ fn plan_arguments_text(
     let keywords = keys.iter().map(|key| {
         format!(
             "{}={}",
-            plan_key_text(key),
+            plan_cut(key, !is_word(key)),
             plan_value_text(&map[key.as_str()], dynamic.contains(key))
         )
     });
