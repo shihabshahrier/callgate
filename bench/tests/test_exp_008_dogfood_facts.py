@@ -742,6 +742,10 @@ def test_exp_008_an_id_in_the_message_is_a_whole_word() -> None:
     task = _with("notes/get-n3", prompt="Show me the full text of my con3 note.")
     assert "n3" in task.prompt
     assert not check(task, [call("notes.get_note", note_id="n3")])
+    # Its right side too (the tester's 8049531237): "n30" is no mention of n3.
+    task = _with("notes/get-n3", prompt="Show me the full text of note n30.")
+    assert "n3" in task.prompt
+    assert not check(task, [call("notes.get_note", note_id="n3")])
     assert check(_task("notes/get-n3"), [call("notes.get_note", note_id="n3")])
 
 
