@@ -7725,3 +7725,107 @@ async fn app_006_a_refused_sibling_of_a_sent_call_ends_the_run_unknown_outcome(
     assert_eq!(setup.called("transfer"), 1, "{what}: sent again");
     assert_eq!(setup.called("refund"), 0, "{what}: the refund was sent");
 }
+
+/// `resume_run` for `run`, as a 2026-07-28 client calls it.
+fn resume_run_params(run: &str) -> CallToolRequestParams {
+    CallToolRequestParams::new("resume_run").with_arguments(object(json!({"run_id": run})))
+}
+
+/// #478, criterion 3 on the retry path (the tester's read 8075478666): a
+/// refused end with no call out is unchanged for the client that holds the
+/// request's old state. A run of this kind is stored waiting on its
+/// refund's request. With `serve` down the request is denied, or its hour
+/// passes. The next start's sweep ends the run with that refusal and keeps
+/// it for the first asker. The client then retries with the old state:
+///
+/// - Denied: the retry is that first asker and takes the kept refusal,
+///   `approval_denied` (ruling 2 on #291's merge of #417).
+/// - Expired: past its expiry, the retry is told how its request ended,
+///   `approval_decided`. It is not handed the kept refusal: a run's own
+///   answer goes to an old state through `unknown_end` only when the run
+///   ended `unknown_outcome`. The refusal stays for the next asker.
+///
+/// The first `resume_run` after it gets the refusal, nothing more is
+/// journaled, and the refund is never sent.
+#[rstest::rstest]
+#[case::call_denied(false, true)]
+#[case::call_expired(false, false)]
+#[case::script_denied(true, true)]
+#[case::script_expired(true, false)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_the_old_state_of_a_run_refused_with_no_call_out_is_answered_as_before(
+    #[case] script: bool,
+    #[case] denied: bool,
+) {
+    let what = format!(
+        "{} {}",
+        if script { "script" } else { "call" },
+        if denied { "denied" } else { "expired" }
+    );
+    let refusal = if denied {
+        "approval_denied"
+    } else {
+        "approval_expired"
+    };
+    let setup = Setup::mcp("code", "0s");
+    let clock = setup.path().join("clock");
+    set_clock(&clock, 0);
+    let env = [("CALLGATE_TEST_CLOCK", clock.to_str().expect("a UTF-8 path"))];
+    let call = || {
+        if script {
+            execute(SCRIPT)
+        } else {
+            CallToolRequestParams::new("call_tool").with_arguments(object(
+                json!({"tool": "svc.refund", "arguments": {"order": "o-1"}}),
+            ))
+        }
+    };
+    let (child, client) = setup.serve_answering_with(&env).await;
+    let mut asked = input_required(once(&client, call()).await);
+    let (message, state) = the_request(&asked);
+    if message.contains("Plan approval needed") {
+        asked = input_required(once(&client, retry(call(), &state, approve())).await);
+    }
+    let (message, state) = the_request(&asked);
+    assert!(message.contains("svc.refund"), "{what}: {message}");
+    let pending = setup.wait_pending(1).await;
+    let run = pending[0]["run_id"].as_str().expect("run_id").to_owned();
+    let id = pending[0]["id"].as_str().expect("id").to_owned();
+    setup.suspended(&run).await;
+    stop_answering(child, client).await;
+    if denied {
+        setup.deny(&id).await;
+        set_clock(&clock, 2_000);
+    } else {
+        set_clock(&clock, 2 * 3600);
+    }
+
+    let (child, client) = setup.serve_answering_with(&env).await;
+    let ended = ended_within_a_minute(setup.path(), &run).await;
+    let swept = chain(setup.path(), &run).await;
+    let retried = complete(once(&client, retry(call(), &state, approve())).await);
+    let resumed = complete(once(&client, resume_run_params(&run)).await);
+    stop_answering(child, client).await;
+    let retried = serde_json::to_value(retried).expect("json");
+    let resumed = serde_json::to_value(resumed).expect("json");
+
+    assert_eq!(ended.len(), 1, "{what}: the sweep's end: {ended:?}");
+    assert_eq!(ended[0]["code"], refusal, "{what}: {ended:?}");
+    let told = if denied { refusal } else { "approval_decided" };
+    assert_eq!(
+        code_of(&retried),
+        told,
+        "{what}: the old state's retry: {retried}"
+    );
+    assert_eq!(
+        code_of(&resumed),
+        refusal,
+        "{what}: the first resume_run after the retry: {resumed}"
+    );
+    assert_eq!(
+        chain(setup.path(), &run).await,
+        swept,
+        "{what}: journaled after the sweep's end"
+    );
+    assert_eq!(setup.called("refund"), 0, "{what}: the refund was sent");
+}
