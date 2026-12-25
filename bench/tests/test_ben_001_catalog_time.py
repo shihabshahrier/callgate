@@ -534,3 +534,28 @@ def test_ben_001_a_transcript_linked_outside_the_directory_is_not_read(tmp_path:
     assert c2["transcripts_read"] == 2, c2
     assert c2["transcripts_outside"] == 1, c2
     assert c2["meta_tool_ms"]["call_tool"]["calls"] == 2, c2
+
+
+def test_ben_001_the_catalog_load_has_its_own_time_limit(monkeypatch: Any) -> None:
+    # The catalog's load is the harness's call, not the model's: a tool
+    # call's limit (`TOOL_TIMEOUT_S`, which a test may lower to cut the
+    # model's call) does not bound it. Found by
+    # test_ben_001_timing_a_tool_call_the_runner_cut_is_no_disagreement,
+    # which lowers it to 2 s and, at load 30, saw the catalog's load cut
+    # instead (4 of 4 runs).
+    import asyncio
+
+    from mcp.types import CallToolResult, TextContent
+
+    from callgate_bench import runner
+
+    monkeypatch.setattr(runner, "TOOL_TIMEOUT_S", 0.05)
+
+    class Session:
+        async def call_tool(self, name: str, arguments: dict[str, Any]) -> CallToolResult:
+            await asyncio.sleep(0.5)
+            return CallToolResult(content=[TextContent(type="text", text="catalog.x")])
+
+    attempt = runner.Attempt()
+    asyncio.run(runner._load_catalog(attempt, Session()))
+    assert isinstance(attempt.catalog_ms, int) and attempt.catalog_ms >= 500, attempt.catalog_ms
