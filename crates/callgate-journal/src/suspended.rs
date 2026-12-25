@@ -3360,4 +3360,152 @@ mod tests {
         let row = store.suspended("run_1").await.expect("peek");
         assert_eq!(row.map(|row| row.live_until_ms), Some(0));
     }
+
+    /// #435 part 1 (criteria 1 to 3): storing a run that is already stored
+    /// is a compare-and-set on the storer's own claim. The storer's claim
+    /// is the row it stores, as its claim left it: `taken`, its `claimer`
+    /// and its `lease_until_ms` ([`SuspendedRow::held`]). (The test's
+    /// choice; a `test-change:` may pass the claim another way.)
+    ///
+    /// - A run's first store, with no row yet, is as before (criterion 3).
+    /// - A live run storing again under the claim it still holds (N3 of
+    ///   #396) is as before: the row waits again, untaken, on its new
+    ///   request (criterion 3).
+    /// - A storer whose claim another claim took stores nothing, whether
+    ///   the newer claimer is still running (no answer yet) or ended the
+    ///   run (its answer kept): the row is as the newer claimer left it,
+    ///   and a row that holds an answer is never claimed again
+    ///   (criteria 1 and 2). Through both ways to store a row,
+    ///   `store_waiting` and `put_suspended`.
+    async fn stores_again_only_under_its_own_claim(store: &dyn SuspendedStore) {
+        let holding = |run: SuspendedRow, held: &Held| SuspendedRow {
+            taken: true,
+            claimer: Some(held.claimer.clone()),
+            lease_until_ms: held.lease_until_ms,
+            ..run
+        };
+        let waiting_on = |approval_id: &str, sequence: u64| SuspendedRow {
+            sequence,
+            ..row("run_1", approval_id)
+        };
+
+        // The first store.
+        store
+            .store_waiting(&waiting_on("apr_1", 2), None, &[])
+            .await
+            .expect("the first store");
+        let first = store.suspended("run_1").await.expect("peek").expect("row");
+        assert_eq!(first, waiting_on("apr_1", 2), "the first store");
+
+        // A claims it and stores it again under its claim, still held.
+        let a = store
+            .take_suspended("run_1", "apr_1", &claim("srv_a", 10))
+            .await
+            .expect("take")
+            .expect("taken")
+            .held();
+        store
+            .store_waiting(&holding(waiting_on("apr_2", 3), &a), None, &[])
+            .await
+            .expect("stored again under the claim it holds");
+        let again = store.suspended("run_1").await.expect("peek").expect("row");
+        assert_eq!(again.approval_id, "apr_2", "stored again: {again:?}");
+        assert_eq!(again.sequence, 3);
+        assert!(!again.taken, "stored again, the row waits: {again:?}");
+        assert_eq!(again.claimer, None);
+        assert_eq!(again.lease_until_ms, 0);
+        assert_eq!(again.answer, None);
+
+        // A claims it again; its lease passes and B claims it, with no
+        // answer yet. A's store, under the claim B took, stores nothing.
+        let a = store
+            .take_suspended("run_1", "apr_2", &claim("srv_a", 20))
+            .await
+            .expect("take")
+            .expect("taken")
+            .held();
+        let b = store
+            .take_suspended("run_1", "apr_2", &claim("srv_b", a.lease_until_ms))
+            .await
+            .expect("take")
+            .expect("taken by B once A's lease passed")
+            .held();
+        assert_ne!(a, b);
+        let lost = holding(waiting_on("apr_3", 4), &a);
+        let _ = store.store_waiting(&lost, None, &[]).await;
+        let _ = store.put_suspended(&lost).await;
+        let held_by_b = store.suspended("run_1").await.expect("peek").expect("row");
+        assert_eq!(
+            (held_by_b.approval_id.as_str(), held_by_b.sequence),
+            ("apr_2", 3),
+            "A stored the run over B's claim: {held_by_b:?}"
+        );
+        assert!(
+            held_by_b.taken,
+            "A's store gave B's row back: {held_by_b:?}"
+        );
+        assert_eq!(held_by_b.held(), b, "B's claim was written over");
+
+        // B ends the run and keeps its answer. A's store stores nothing:
+        // the row keeps B's answer and is never claimed again.
+        assert!(
+            store
+                .put_answer("run_1", b"B-END", &b)
+                .await
+                .expect("answer"),
+            "B's answer was not kept"
+        );
+        let _ = store.store_waiting(&lost, None, &[]).await;
+        let _ = store.put_suspended(&lost).await;
+        let ended = store.suspended("run_1").await.expect("peek").expect("row");
+        assert_eq!(
+            ended.answer.as_deref(),
+            Some(&b"B-END"[..]),
+            "A's store wrote over B's answer: {ended:?}"
+        );
+        assert_eq!(
+            (ended.approval_id.as_str(), ended.sequence, ended.taken),
+            ("apr_2", 3, true),
+            "{ended:?}"
+        );
+        assert_eq!(ended.held(), b);
+        let later = b.lease_until_ms + 1;
+        assert_eq!(
+            store
+                .take_suspended("run_1", "apr_2", &claim("srv_c", later))
+                .await
+                .expect("take"),
+            None,
+            "a row that holds an answer was claimed"
+        );
+        assert_eq!(
+            store
+                .take_suspended("run_1", "apr_3", &claim("srv_c", later))
+                .await
+                .expect("take"),
+            None,
+            "A's request claims the row"
+        );
+        assert!(
+            !store
+                .claim_to_end("run_1", &claim("srv_c", later))
+                .await
+                .expect("claim to end"),
+            "a row that holds an answer was claimed to end"
+        );
+    }
+
+    #[tokio::test]
+    async fn app_006_a_run_is_stored_again_only_under_its_storers_claim_in_memory() {
+        stores_again_only_under_its_own_claim(&MemoryStore::new()).await;
+    }
+
+    #[tokio::test]
+    async fn app_006_a_run_is_stored_again_only_under_its_storers_claim_in_sqlite() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = SqliteStore::open(dir.path().join("journal.db"))
+            .await
+            .expect("store");
+        stores_again_only_under_its_own_claim(&store).await;
+    }
 }

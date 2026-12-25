@@ -3985,3 +3985,51 @@ async fn app_001_an_approved_plan_wait_over_a_chain_that_does_not_verify_is_not_
     assert_eq!(made(&setup), (0, 0), "a plan wait over a broken chain ran");
     plan_unclaimed(setup.path(), &request).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_an_ended_plan_runs_row_claimed_again_is_not_replayed() {
+    // #435 part 5 (8060881511), a guard: builder 1's read (8066592028) and
+    // the ruling 8071687321 say #466 closes it, by `claimed_chain`, which
+    // `Scripts::replay` reads before the stored state is opened and the
+    // plan claimed. A person approves the stored plan, and `resume_run`
+    // runs it to its end. Then the store looks as if that claimer
+    // journaled `run_finished` and stopped before it kept the end on its
+    // row: the rows are put back as they were stored, taken, its lease
+    // past, as item 2d of #444's tests builds it. The next `serve` (its
+    // sweep or its `resume_run`) claims the row again and must not replay
+    // the run (`continue_plan`): one `run_finished`, each call made once.
+    let setup = Setup::new("0s");
+    let (child, client) = setup.serve().await;
+    let (run, requests) = pending_run(&send(&client, Some("c1"), PLANNED).await);
+    stop(child, client).await;
+    for statement in [
+        "CREATE TABLE suspended_kept AS SELECT * FROM suspended",
+        "CREATE TABLE suspended_requests_kept AS SELECT * FROM suspended_requests",
+    ] {
+        edit_store(setup.path(), statement, &[]).await;
+    }
+    setup.approve(&requests[0]).await;
+    let (child, client) = setup.serve().await;
+    let done = call(&client, Some("c1"), "resume_run", json!({"run_id": run})).await;
+    stop(child, client).await;
+    ran(&done, &run);
+    assert_eq!(made(&setup), (1, 1), "the approved plan's run: {done}");
+    for statement in [
+        "INSERT OR REPLACE INTO suspended SELECT * FROM suspended_kept",
+        "INSERT OR REPLACE INTO suspended_requests SELECT * FROM suspended_requests_kept",
+        "DROP TABLE suspended_kept",
+        "DROP TABLE suspended_requests_kept",
+    ] {
+        edit_store(setup.path(), statement, &[]).await;
+    }
+    stopped_claimer(setup.path(), &run, None).await;
+    let (child, client) = setup.serve().await;
+    let again = call(&client, Some("c1"), "resume_run", json!({"run_id": run})).await;
+    stop(child, client).await;
+    assert_eq!(
+        ends_of(setup.path(), &run).await,
+        1,
+        "the ended run was ended again: {again}"
+    );
+    assert_eq!(made(&setup), (1, 1), "the ended run was replayed: {again}");
+}
