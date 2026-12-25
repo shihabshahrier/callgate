@@ -4546,3 +4546,570 @@ async fn app_004_a_run_claimed_again_over_a_broken_chain_ends_its_run_grants() {
     assert_eq!(pull_requests(&setup), 0, "something ran: {again}");
     assert_eq!(setup.grants(), Vec::<Value>::new(), "the run grant stayed");
 }
+
+// --- #449: a grant's expiry is sealed when it is first made ---------------------------------------
+//
+// The architect's ruling on #449 (option 1) and its answers there: when a
+// grant is first made from an answered request, its `expires_at_ms` is
+// sealed into that request's grant item, a field of its own with its own MAC
+// (purpose `grant_expiry`, the grant id in it). Every later make uses the
+// sealed value, whatever `[taint] conversation_ttl`, `[execute.limits]
+// wall_ms` or `[approvals] timeout` say now; a sealed expiry that is past
+// makes nothing; a store from before the change seals from the grant row's
+// own expiry; a sealed field that was edited makes nothing and journals
+// `approval_invalid`. Each test reads the grants table and the journal, and
+// asserts nothing was sent where nothing may be.
+//
+// A conversation grant lasts `min(1h, conversation_ttl)` from its answer,
+// so these tests start from a `conversation_ttl` of 10 minutes, under the
+// hour: a longer setting then gives a later expiry. A run grant lasts
+// `wall_ms` + `timeout`: 30 s + 60 s here. A maker seals first, then
+// journals the `grant` record, then writes the row (the architect's answer
+// on #449). A grant is made again only once no row is there: after a maker
+// was killed between its seal and its row (held at `grant_sealed`), or after
+// the sweep past its expiry.
+
+/// `[taint] conversation_ttl` these tests start from.
+const TTL_10M: &str = "conversation_ttl = \"10m\"";
+
+/// The `timeout` the conversation cases of criteria 3 and 4 ask under: an
+/// hour.
+///
+/// Past the grant, inside its request. A grant can be past its expiry
+/// while its request is still usable only when the grant is shorter than
+/// the request's own life: an approved request past its expiry (made, plus
+/// the `[approvals] timeout` it was made under) is unused, and its run ends
+/// before any grant is made (`approval_expired`). So the tests of criteria
+/// 3 and 4 take the run up between the two: a conversation grant of 10
+/// minutes from a request asked under a `timeout` of an hour, at 11
+/// minutes; a run grant made under a `timeout` of 10 s (30 s + 10 s,
+/// [`MADE_UNDER_10S`]) from a request asked under 60 s, at 50 s.
+const ASKED_FOR_AN_HOUR: (&str, &str) = ("timeout = \"60s\"", "timeout = \"1h\"");
+
+/// The `timeout` the run case's grant is first made under: 10 s, so the
+/// grant lasts 40 s, inside its request's 60 s.
+const MADE_UNDER_10S: (&str, &str) = ("timeout = \"60s\"", "timeout = \"10s\"");
+
+/// A `Setup` for the #449 tests: `[execute.limits] wall_ms = 30000`,
+/// `conversation_ttl` 10 minutes, a call that asks stored at once, and the
+/// test clock at its start: the setup, and the clock's file.
+fn sealing_setup() -> (Setup, std::path::PathBuf) {
+    let setup = Setup::new("code", "[execute.limits]\nwall_ms = 30000\n");
+    rewrite(&setup, "conversation_ttl = \"2h\"", TTL_10M);
+    rewrite(
+        &setup,
+        "timeout = \"60s\"",
+        "timeout = \"60s\"\nshort_wait = \"0s\"",
+    );
+    let clock = setup.path().join("clock");
+    set_clock(&clock, 0);
+    (setup, clock)
+}
+
+/// THIRD_ASKS's plan, run in `c-1` on `env` and stored at once, approved
+/// through the terminal with a grant on site 3 for `scope`: its run's id
+/// and its request's id.
+async fn plan_answered(setup: &Setup, scope: &str, env: &[(&str, &str)]) -> (String, String) {
+    let (child, client) = setup.serve(env).await;
+    let waiting = direct(&client, "c-1", "execute_code", json!({"code": THIRD_ASKS}))
+        .await
+        .expect("task");
+    stop(child, client).await;
+    assert_eq!(code_of(&waiting), "approval_pending", "{waiting}");
+    let mut watch = watch_with(setup, env);
+    let request = watch.next().await;
+    let run_id = request["run_id"].as_str().expect("its run").to_owned();
+    let approval_id = request["id"].as_str().expect("its id").to_owned();
+    let offer = &request["items"][2]["offer"];
+    assert!(offer.is_object(), "site 3 offers no grant: {request}");
+    watch
+        .answer(json!({"id": request["id"], "answer": "grant", "item": 3,
+                       "scope": scope, "constraints": {"owner": offer["owner"]}}))
+        .await;
+    until_answered(setup).await;
+    (run_id, approval_id)
+}
+
+/// `serve` A, on `env`, takes run `run_id` up and is held at test stage
+/// `stage`: the hold directory, A, its client and its resume's task.
+async fn held_claimer(
+    setup: &Setup,
+    run_id: &str,
+    stage: &str,
+    env: &[(&str, &str)],
+) -> (std::path::PathBuf, Child, Client, JoinHandle<Value>) {
+    let hold = setup.path().join(format!("hold-{stage}"));
+    std::fs::create_dir_all(&hold).expect("a hold directory");
+    let held = format!("hold:{stage}:{}", hold.display());
+    let mut with_hold: Vec<(&str, &str)> = env.to_vec();
+    with_hold.push(("CALLGATE_TEST_STORE", &held));
+    let (child, client) = setup.serve(&with_hold).await;
+    let resumed = direct(&client, "c-1", "resume_run", json!({"run_id": run_id}));
+    let started = std::time::Instant::now();
+    while !hold.join(format!("{stage}-held")).exists() {
+        assert!(
+            started.elapsed() < LIMIT,
+            "A never held at `{stage}`: {}",
+            if resumed.is_finished() {
+                resumed.await.map(|v| v.to_string()).unwrap_or_default()
+            } else {
+                String::new()
+            }
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    (hold, child, client, resumed)
+}
+
+/// [`held_claimer`] at `grant_sealed`, once A sealed the grant's expiry and
+/// before its record and row: A is killed there and its claim's lease runs
+/// out. The grant's id and the sealed expiry, as the store holds them.
+async fn sealed_by_a_killed_claimer(
+    setup: &Setup,
+    run_id: &str,
+    approval_id: &str,
+    env: &[(&str, &str)],
+) -> (String, u64) {
+    let (_hold, mut child, client, resumed) =
+        held_claimer(setup, run_id, "grant_sealed", env).await;
+    let sealed = sealed_expiry(setup, approval_id).await;
+    let made = stored_grants(setup).await;
+    resumed.abort();
+    child.start_kill().expect("kill A");
+    let _ = child.wait().await;
+    drop(client);
+    edit_store(setup, &["UPDATE suspended SET lease_until_ms = 0"]).await;
+    assert_eq!(
+        made,
+        Vec::<(String, Option<i64>)>::new(),
+        "a row before the record"
+    );
+    (
+        format!("grt_{approval_id}_3"),
+        sealed.expect("A held at `grant_sealed` with no expiry sealed"),
+    )
+}
+
+/// [`held_claimer`] at `plan_grants_made`, once A made the plan's grant:
+/// A is killed there and its claim's lease runs out. The grant's row.
+async fn made_by_a_killed_claimer(setup: &Setup, run_id: &str, env: &[(&str, &str)]) -> GrantRow {
+    let (_hold, mut child, client, resumed) =
+        held_claimer(setup, run_id, "plan_grants_made", env).await;
+    let made = rows(setup).await;
+    resumed.abort();
+    child.start_kill().expect("kill A");
+    let _ = child.wait().await;
+    drop(client);
+    edit_store(setup, &["UPDATE suspended SET lease_until_ms = 0"]).await;
+    assert_eq!(made.len(), 1, "A made no grant: {made:?}");
+    made.into_iter().next().expect("one")
+}
+
+/// `serve` B, on `env`, claims run `run_id` again: its answer.
+async fn claimed_again(setup: &Setup, run_id: &str, env: &[(&str, &str)]) -> Value {
+    let (child, client) = setup.serve(env).await;
+    let again = resume_in(&client, "c-1", run_id).await;
+    stop(child, client).await;
+    again
+}
+
+/// Runs `statements`, made at run time, on the store's file.
+async fn store_sql(setup: &Setup, statements: &[String]) {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new().filename(setup.path().join("journal.db")),
+        )
+        .await
+        .expect("open the store");
+    for statement in statements {
+        sqlx::query(sqlx::AssertSqlSafe(statement.clone()))
+            .execute(&pool)
+            .await
+            .unwrap_or_else(|e| panic!("{statement}: {e}"));
+    }
+    pool.close().await;
+}
+
+/// The expiry sealed into request `approval_id`'s item 3, as the store's
+/// file holds it (`items[2].grant_expiry.expires_at_ms`): `None` when none
+/// is sealed.
+async fn sealed_expiry(setup: &Setup, approval_id: &str) -> Option<u64> {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new().filename(setup.path().join("journal.db")),
+        )
+        .await
+        .expect("open the store");
+    let data: String = sqlx::query_scalar("SELECT data FROM approvals WHERE approval_id = ?1")
+        .bind(approval_id)
+        .fetch_one(&pool)
+        .await
+        .expect("the request's row");
+    pool.close().await;
+    let data: Value = serde_json::from_str(&data).expect("JSON");
+    data["items"]
+        .as_array()
+        .and_then(|items| items.iter().find(|item| item["item"] == json!(3)))
+        .and_then(|item| item["grant_expiry"]["expires_at_ms"].as_u64())
+}
+
+/// Every grant row in the store, revoked ones included: `(id, expiry)`.
+async fn stored_grants(setup: &Setup) -> Vec<(String, Option<i64>)> {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new().filename(setup.path().join("journal.db")),
+        )
+        .await
+        .expect("open the store");
+    let found: Vec<(String, Option<i64>)> =
+        sqlx::query_as("SELECT grant_id, expires_at_ms FROM grants ORDER BY grant_id")
+            .fetch_all(&pool)
+            .await
+            .expect("the grants");
+    pool.close().await;
+    found
+}
+
+/// How many times `gh` received a call of `tool`.
+fn sent(setup: &Setup, tool: &str) -> usize {
+    setup.received(tool).len()
+}
+
+/// The `grant` records of grant `grant_id`, and the decisions naming it.
+fn made_and_named(entries: &[Entry], grant_id: &str) -> (Vec<Value>, Vec<Value>) {
+    let made = grant_records(entries)
+        .into_iter()
+        .filter(|record| record["grant_id"] == json!(grant_id))
+        .collect();
+    let named = entries
+        .iter()
+        .filter(|e| e.kind == EntryKind::Decision && e.data["grant_id"] == json!(grant_id))
+        .map(|e| e.data.clone())
+        .collect();
+    (made, named)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_004_a_grant_made_again_keeps_its_sealed_expiry_whatever_the_configuration_says() {
+    // Criterion 2. A claimer seals the grant's expiry and is killed before
+    // its record and row (the architect's answer on #449). The configuration
+    // is longer now, or shorter. The next claimer makes the grant with
+    // exactly the sealed expiry.
+    let cases = [
+        ("conversation", TTL_10M, "conversation_ttl = \"2h\""),
+        ("conversation", TTL_10M, "conversation_ttl = \"5m\""),
+        ("run", "wall_ms = 30000", "wall_ms = 600000"),
+        ("run", "timeout = \"60s\"", "timeout = \"10s\""),
+    ];
+    for (scope, from, to) in cases {
+        let case = format!("{scope}, {from} then {to}");
+        let (setup, clock) = sealing_setup();
+        let clock_env = clock.display().to_string();
+        let env = [("CALLGATE_TEST_CLOCK", clock_env.as_str())];
+        let (run_id, approval_id) = plan_answered(&setup, scope, &env).await;
+        let (grant_id, sealed) =
+            sealed_by_a_killed_claimer(&setup, &run_id, &approval_id, &env).await;
+        rewrite(&setup, from, to);
+
+        let again = claimed_again(&setup, &run_id, &env).await;
+        let stored = stored_grants(&setup).await;
+        assert_eq!(
+            stored,
+            vec![(grant_id.clone(), Some(i64::try_from(sealed).expect("ms")))],
+            "{case}: not made with the sealed expiry {sealed}: {again}"
+        );
+        assert_eq!(
+            sealed_expiry(&setup, &approval_id).await,
+            Some(sealed),
+            "{case}: the seal changed"
+        );
+        let entries = journal_entries(setup.path()).await;
+        let (made, _named) = made_and_named(&entries, &grant_id);
+        assert_eq!(made.len(), 1, "{case}: {made:?}");
+        for record in &made {
+            assert_eq!(record["expires_at_ms"], json!(sealed), "{case}: {record}");
+        }
+        // The grant covers site 3: the run went on and sent it.
+        assert_eq!(sent(&setup, "list_repos"), 2, "{case}: {again}");
+        assert_eq!(sent(&setup, "create_pull_request"), 1, "{case}: {again}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_004_a_grant_whose_sealed_expiry_is_past_is_not_made_again() {
+    // Criterion 3. A claimer makes the grant and is killed. Time passes its
+    // sealed expiry, so the next `serve`'s start sweeps its row, and the
+    // configuration is longer now. The next claimer makes nothing: the call
+    // is decided as if no grant covered it (site 3 asks), no decision names
+    // the grant, and nothing is sent. Each case is taken up past the grant's
+    // expiry and inside its request's own life ([`ASKED_FOR_AN_HOUR`]).
+    let cases = [
+        (
+            "conversation",
+            Some(ASKED_FOR_AN_HOUR),
+            None,
+            TTL_10M,
+            "conversation_ttl = \"2h\"",
+            11 * 60,
+        ),
+        (
+            "run",
+            None,
+            Some(MADE_UNDER_10S),
+            "wall_ms = 30000",
+            "wall_ms = 600000",
+            50,
+        ),
+    ];
+    for (scope, asked_under, made_under, from, to, later) in cases {
+        let case = format!("{scope}, {from} then {to}");
+        let (setup, clock) = sealing_setup();
+        let clock_env = clock.display().to_string();
+        let env = [("CALLGATE_TEST_CLOCK", clock_env.as_str())];
+        if let Some((was, is)) = asked_under {
+            rewrite(&setup, was, is);
+        }
+        let (run_id, _approval_id) = plan_answered(&setup, scope, &env).await;
+        if let Some((was, is)) = made_under {
+            rewrite(&setup, was, is);
+        }
+        let first = made_by_a_killed_claimer(&setup, &run_id, &env).await;
+        set_clock(&clock, later);
+        rewrite(&setup, from, to);
+
+        let again = claimed_again(&setup, &run_id, &env).await;
+        assert_eq!(
+            stored_grants(&setup).await,
+            Vec::<(String, Option<i64>)>::new(),
+            "{case}: a grant was made again past its sealed expiry: {again}"
+        );
+        let entries = journal_entries(setup.path()).await;
+        let (made, named) = made_and_named(&entries, &first.grant_id);
+        assert_eq!(made.len(), 1, "{case}: recorded again: {made:?}");
+        assert_eq!(named, Vec::<Value>::new(), "{case}: a decision names it");
+        assert_eq!(code_of(&again), "approval_pending", "{case}: {again}");
+        assert_eq!(
+            sent(&setup, "list_repos"),
+            2,
+            "{case}: the run did not go on"
+        );
+        assert_eq!(
+            sent(&setup, "create_pull_request"),
+            0,
+            "{case}: site 3 was sent"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_004_a_revoked_grant_stays_revoked_after_its_sweep_under_a_longer_setting() {
+    // Criterion 4, #449's case. A claimer makes the grant and is killed; the
+    // operator revokes it; time passes its expiry, so the next start sweeps
+    // the revoked row; `serve` restarts with a longer setting; a claimer
+    // takes the run up again. No grant is made, and nothing is sent under
+    // it. Three settings: `conversation_ttl` for a conversation grant,
+    // `wall_ms` and `timeout` for a run grant. Each case is taken up past the
+    // grant's expiry and inside its request's own life ([`ASKED_FOR_AN_HOUR`]).
+    let cases = [
+        (
+            "conversation",
+            Some(ASKED_FOR_AN_HOUR),
+            None,
+            TTL_10M,
+            "conversation_ttl = \"2h\"",
+            11 * 60,
+        ),
+        (
+            "run",
+            None,
+            Some(MADE_UNDER_10S),
+            "wall_ms = 30000",
+            "wall_ms = 600000",
+            50,
+        ),
+        (
+            "run",
+            None,
+            Some(MADE_UNDER_10S),
+            "timeout = \"10s\"",
+            "timeout = \"10m\"",
+            50,
+        ),
+    ];
+    for (scope, asked_under, made_under, from, to, later) in cases {
+        let case = format!("{scope}, {from} then {to}");
+        let (setup, clock) = sealing_setup();
+        let clock_env = clock.display().to_string();
+        let env = [("CALLGATE_TEST_CLOCK", clock_env.as_str())];
+        if let Some((was, is)) = asked_under {
+            rewrite(&setup, was, is);
+        }
+        let (run_id, _approval_id) = plan_answered(&setup, scope, &env).await;
+        if let Some((was, is)) = made_under {
+            rewrite(&setup, was, is);
+        }
+        let first = made_by_a_killed_claimer(&setup, &run_id, &env).await;
+        let revoked = setup.callgate(&["grants", "revoke", &first.grant_id]);
+        assert_eq!(revoked.code, Some(0), "{case}: {}", revoked.stderr);
+        set_clock(&clock, later);
+        rewrite(&setup, from, to);
+
+        let again = claimed_again(&setup, &run_id, &env).await;
+        assert_eq!(
+            stored_grants(&setup).await,
+            Vec::<(String, Option<i64>)>::new(),
+            "{case}: the revoked grant was made again: {again}"
+        );
+        let entries = journal_entries(setup.path()).await;
+        let (made, named) = made_and_named(&entries, &first.grant_id);
+        assert_eq!(made.len(), 1, "{case}: recorded again: {made:?}");
+        assert_eq!(named, Vec::<Value>::new(), "{case}: a decision names it");
+        assert_eq!(
+            sent(&setup, "list_repos"),
+            2,
+            "{case}: the run did not go on"
+        );
+        assert_eq!(
+            sent(&setup, "create_pull_request"),
+            0,
+            "{case}: site 3 was sent"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_004_two_makers_of_a_grant_seal_one_expiry() {
+    // Criterion 1, the race. A (`conversation_ttl` 10 minutes) takes the plan
+    // up and is held at `grant_sealing`, past its claim's checks and before
+    // it seals. Its lease runs out, and B (5 minutes) claims the run and
+    // makes the grant. Released, A finds B's seal. The sealed value, the
+    // row and every `grant` record carry B's expiry: the answer plus 5
+    // minutes. A write without the compare-and-set would leave A's.
+    let (setup, clock) = sealing_setup();
+    let clock_env = clock.display().to_string();
+    let env = [("CALLGATE_TEST_CLOCK", clock_env.as_str())];
+    let (run_id, approval_id) = plan_answered(&setup, "conversation", &env).await;
+    let (hold, mut child_a, client_a, resumed_a) =
+        held_claimer(&setup, &run_id, "grant_sealing", &env).await;
+    edit_store(&setup, &["UPDATE suspended SET lease_until_ms = 0"]).await;
+    rewrite(&setup, TTL_10M, "conversation_ttl = \"5m\"");
+    let b = claimed_again(&setup, &run_id, &env).await;
+
+    std::fs::write(hold.join("grant_sealing-release"), "").expect("release A");
+    let a = tokio::time::timeout(LIMIT, resumed_a).await;
+    child_a.start_kill().expect("kill A");
+    let _ = child_a.wait().await;
+    drop(client_a);
+
+    let entries = journal_entries(setup.path()).await;
+    let records = grant_records(&entries);
+    assert!(!records.is_empty(), "B made no grant: {b}");
+    let answered = records[0]["at_ms"].as_u64().expect("its answer time");
+    let b_expiry = answered + 5 * 60 * 1000;
+    assert_eq!(
+        sealed_expiry(&setup, &approval_id).await,
+        Some(b_expiry),
+        "not B's seal (A: {a:?})"
+    );
+    let stored = stored_grants(&setup).await;
+    assert_eq!(stored.len(), 1, "{stored:?}");
+    assert_eq!(stored[0].1, Some(i64::try_from(b_expiry).expect("ms")));
+    for record in &records {
+        assert_eq!(record["expires_at_ms"], json!(b_expiry), "{record}");
+    }
+    assert!(sent(&setup, "create_pull_request") <= 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_004_a_grant_row_from_before_the_seal_seals_from_its_own_expiry() {
+    // Criterion 5. A store from before this change: the grant's row is there
+    // and its request's item holds no sealed expiry (removed here). The
+    // configuration is longer now. The next claimer seals the row's own
+    // expiry, not one from the configuration.
+    let (setup, clock) = sealing_setup();
+    let clock_env = clock.display().to_string();
+    let env = [("CALLGATE_TEST_CLOCK", clock_env.as_str())];
+    let (run_id, approval_id) = plan_answered(&setup, "conversation", &env).await;
+    let first = made_by_a_killed_claimer(&setup, &run_id, &env).await;
+    let own = first.expires_at_ms.expect("a grant that ends");
+    store_sql(
+        &setup,
+        &[format!(
+            "UPDATE approvals SET data = json_remove(data, '$.items[2].grant_expiry') \
+             WHERE approval_id = '{approval_id}'"
+        )],
+    )
+    .await;
+    rewrite(&setup, TTL_10M, "conversation_ttl = \"2h\"");
+
+    let again = claimed_again(&setup, &run_id, &env).await;
+    assert_eq!(
+        sealed_expiry(&setup, &approval_id).await,
+        Some(own),
+        "not sealed from the row's own expiry: {again}"
+    );
+    assert_eq!(
+        stored_grants(&setup).await,
+        vec![(
+            first.grant_id.clone(),
+            Some(i64::try_from(own).expect("ms"))
+        )]
+    );
+    let entries = journal_entries(setup.path()).await;
+    let (made, _named) = made_and_named(&entries, &first.grant_id);
+    assert_eq!(made.len(), 1, "recorded again: {made:?}");
+    assert_eq!(sent(&setup, "create_pull_request"), 1, "{again}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_004_an_edited_sealed_expiry_makes_nothing_and_journals_approval_invalid() {
+    // The architect's answer on #449: a sealed field a writer changed fails
+    // its MAC. A claimer seals the grant's expiry and is killed before its
+    // record and row; the sealed expiry is then moved an hour later in the
+    // store. The next claimer makes nothing, journals `approval_invalid` for
+    // the request, and sends nothing.
+    let (setup, clock) = sealing_setup();
+    let clock_env = clock.display().to_string();
+    let env = [("CALLGATE_TEST_CLOCK", clock_env.as_str())];
+    let (run_id, approval_id) = plan_answered(&setup, "conversation", &env).await;
+    let (grant_id, sealed) = sealed_by_a_killed_claimer(&setup, &run_id, &approval_id, &env).await;
+    store_sql(
+        &setup,
+        &[format!(
+            "UPDATE approvals SET data = \
+             json_set(data, '$.items[2].grant_expiry.expires_at_ms', {}) \
+             WHERE approval_id = '{approval_id}'",
+            sealed + 3_600_000
+        )],
+    )
+    .await;
+
+    let again = claimed_again(&setup, &run_id, &env).await;
+    assert_eq!(
+        stored_grants(&setup).await,
+        Vec::<(String, Option<i64>)>::new(),
+        "made under an edited seal: {again}"
+    );
+    let entries = journal_entries(setup.path()).await;
+    let invalid: Vec<&Entry> = entries
+        .iter()
+        .filter(|e| {
+            e.kind == EntryKind::ApprovalInvalid && e.data["approval_id"] == json!(approval_id)
+        })
+        .collect();
+    assert!(
+        !invalid.is_empty(),
+        "no `approval_invalid` for the request: {again}"
+    );
+    let (made, named) = made_and_named(&entries, &grant_id);
+    assert_eq!(made, Vec::<Value>::new(), "recorded: {made:?}");
+    assert_eq!(named, Vec::<Value>::new(), "a decision names it");
+    assert_eq!(
+        sent(&setup, "create_pull_request"),
+        0,
+        "site 3 was sent: {again}"
+    );
+}
