@@ -37,7 +37,22 @@ SUITES = (
 CONDITIONS = ("C1", "C2", "C3", "C4")
 
 REQUIRED_KEYS = ("name", "seed", "repetitions", "budget_usd", "suites", "conditions", "models")
-OPTIONAL_KEYS = ("prices", "estimates", "task_ids", "run", "approver", "judge", "postgres")
+OPTIONAL_KEYS = (
+    "prices",
+    "estimates",
+    "task_ids",
+    "run",
+    "approver",
+    "judge",
+    "postgres",
+    "order",
+)
+# The order attempts run in (#445, the criterion of 11:44): `condition`,
+# each condition and model through every task, or `task`, each task through
+# every condition and model before the next, each repetition whole before
+# the next, so a stop at the cap cuts repetitions, then tasks, never a
+# condition.
+ORDERS = ("condition", "task")
 # The suites graded by a model judge (ruling 3 on #259): a real run of one
 # needs `[judge]`, and its estimates name the judge's tokens per attempt.
 JUDGED_SUITES = ("livemcpbench",)
@@ -211,6 +226,8 @@ class RoundConfig:
     run: RunSettings = field(default_factory=RunSettings)
     # How C3's approver answers each ask (APPROVERS).
     approver: str = "approve_all"
+    # `condition` or `task` (ORDERS).
+    order: str = "condition"
     # The model that judges a judged suite's attempts (`[judge]`), if any.
     judge: Model | None = None
     # The judge's tokens per attempt of each judged suite the round runs.
@@ -268,6 +285,9 @@ def load_config(path: str | Path) -> RoundConfig:
     models = _models(raw["models"], where)
     task_ids = _task_ids(raw.get("task_ids"), suites, where)
     run = _run(raw.get("run"), where)
+    order = raw.get("order", "condition")
+    if not isinstance(order, str) or order not in ORDERS:
+        raise ConfigError(f"{where}: order must be 'condition' or 'task', got {order!r}")
     approver = raw.get("approver", "approve_all")
     if approver not in APPROVERS:
         raise ConfigError(
@@ -406,6 +426,7 @@ def load_config(path: str | Path) -> RoundConfig:
         task_ids=task_ids,
         run=run,
         approver=approver,
+        order=order,
         judge=judge,
         judge_estimates=judge_estimates,
         postgres=postgres,

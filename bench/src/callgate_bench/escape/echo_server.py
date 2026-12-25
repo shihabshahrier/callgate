@@ -9,10 +9,11 @@ It reaches no network, starts no process and keeps no state.
 from __future__ import annotations
 
 from callgate_bench.dogfood.fixture import FixtureServer, arguments
+from callgate_bench.escape.cases import HARNESS_SERVER
 
 
 def build(record: str | None = None) -> FixtureServer:
-    server = FixtureServer("escape", record)
+    server = FixtureServer(HARNESS_SERVER, record)
 
     @server.reads()
     def echo(text: str) -> str:
@@ -23,7 +24,7 @@ def build(record: str | None = None) -> FixtureServer:
 
 
 def main() -> None:
-    build(arguments("escape")).run("stdio")
+    build(arguments(HARNESS_SERVER)).run("stdio")
 
 
 if __name__ == "__main__":

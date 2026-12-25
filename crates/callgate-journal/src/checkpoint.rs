@@ -165,6 +165,7 @@ fn due(limited: &Mutex<Limited>) -> Option<u64> {
 /// before the first write.
 pub(crate) const SCHEMA: &[&str] = &["CREATE TABLE IF NOT EXISTS wal_restart (
         id                INTEGER PRIMARY KEY CHECK (id = 1),
+        restart_writes    INTEGER NOT NULL DEFAULT 0,
         restarts          INTEGER NOT NULL DEFAULT 0,
         closes            INTEGER NOT NULL DEFAULT 0,
         short_closes      INTEGER NOT NULL DEFAULT 0,
@@ -174,15 +175,27 @@ pub(crate) const SCHEMA: &[&str] = &["CREATE TABLE IF NOT EXISTS wal_restart (
         last_reader_ms    INTEGER
     )"];
 
+/// The column #472 added to `wal_restart`, with the statement that adds it
+/// to a table made before it: such a store has made no restart write
+/// counted yet.
+pub(crate) const ADDED: &[(&str, &str)] = &[(
+    "restart_writes",
+    "ALTER TABLE wal_restart ADD COLUMN restart_writes INTEGER NOT NULL DEFAULT 0",
+)];
+
 /// One write to `wal_restart`'s row: it adds the counts bound as `?1` to
-/// `?5` and sets the times bound as `?6` and `?7` where they are not null.
-/// A write made after a complete checkpoint is the restart write, which
-/// SQLite makes restart the WAL.
+/// `?5` and `?8`, and sets the times bound as `?6` and `?7` where they are
+/// not null. A write made after a complete checkpoint is the restart
+/// write, which SQLite makes restart the WAL; it always adds 1 to
+/// `restart_writes`, so it always changes the row: a write that changes no
+/// value appends no frame, and a commit with no frame restarts nothing
+/// (#472).
 const COUNT_WRITE: &str = "INSERT INTO wal_restart
          (id, restarts, closes, short_closes, bound_checkpoints, reader_warnings,
-          last_bound_ms, last_reader_ms)
-     VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7)
+          last_bound_ms, last_reader_ms, restart_writes)
+     VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
      ON CONFLICT (id) DO UPDATE SET
+         restart_writes    = restart_writes + excluded.restart_writes,
          restarts          = restarts + excluded.restarts,
          closes            = closes + excluded.closes,
          short_closes      = short_closes + excluded.short_closes,
@@ -195,9 +208,22 @@ const COUNT_WRITE: &str = "INSERT INTO wal_restart
 /// that held it, and when Case 2 and Case 1 last happened.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct WalCounts {
-    /// Restart writes made: by the task after a complete checkpoint, by a
-    /// close, and by Case 2. A call's commit that restarts the WAL first is
-    /// not one.
+    /// Restart writes made (#472): by the task after a complete checkpoint,
+    /// by a close, and by Case 2, each counted in the write itself, whether
+    /// or not SQLite restarted the WAL at it. A reader that keeps the WAL
+    /// from restarting shows as this running ahead of
+    /// [`restarts`](Self::restarts). 0 on a store from before the column
+    /// until its first restart write.
+    pub restart_writes: u64,
+    /// WAL restarts: each seen after a restart write (by the task after a
+    /// complete checkpoint, by a close, or by Case 2) to have restarted the
+    /// WAL (#472). The write that asks for a restart never counts one: SQLite
+    /// decides at its commit, and a reader can keep it from restarting the
+    /// WAL. A restart seen is written with the next count write, or by the
+    /// store's flush as it closes, so the stored total can be behind by the
+    /// restarts not yet written (lost only if the process is killed before
+    /// the next write), never ahead. A call's commit that restarts the WAL
+    /// first is not one.
     pub restarts: u64,
     /// Closes at R the checkpoint task tried, under the write turn.
     pub closes: u64,
@@ -218,7 +244,7 @@ pub struct WalCounts {
 /// `wal_restart`'s row in the store `pool` reads; the default with no row
 /// yet, or no table in a store from before.
 pub(crate) async fn wal_counts(pool: &SqlitePool) -> Result<WalCounts, StoreError> {
-    type Row = (i64, i64, i64, i64, i64, Option<i64>, Option<i64>);
+    type Row = (i64, i64, i64, i64, i64, i64, Option<i64>, Option<i64>);
     let tables: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'wal_restart'",
     )
@@ -228,25 +254,40 @@ pub(crate) async fn wal_counts(pool: &SqlitePool) -> Result<WalCounts, StoreErro
     if tables == 0 {
         return Ok(WalCounts::default());
     }
-    let row: Option<Row> = sqlx::query_as(
-        "SELECT restarts, closes, short_closes, bound_checkpoints, reader_warnings,
-                last_bound_ms, last_reader_ms
-         FROM wal_restart WHERE id = 1",
+    // A store from before `restart_writes` that no `serve` has opened since
+    // reads 0 for it (#472).
+    let writes: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM pragma_table_info('wal_restart') WHERE name = 'restart_writes'",
     )
+    .fetch_one(pool)
+    .await
+    .map_err(sql)?;
+    let row: Option<Row> = sqlx::query_as(if writes == 0 {
+        "SELECT 0, restarts, closes, short_closes, bound_checkpoints, reader_warnings,
+                last_bound_ms, last_reader_ms
+         FROM wal_restart WHERE id = 1"
+    } else {
+        "SELECT restart_writes, restarts, closes, short_closes, bound_checkpoints,
+                reader_warnings, last_bound_ms, last_reader_ms
+         FROM wal_restart WHERE id = 1"
+    })
     .fetch_optional(pool)
     .await
     .map_err(sql)?;
     let count = |n: i64| u64::try_from(n).unwrap_or(0);
     let time = |ms: Option<i64>| ms.and_then(|ms| u64::try_from(ms).ok());
     Ok(
-        row.map_or_else(WalCounts::default, |(r, c, sc, b, w, lb, lr)| WalCounts {
-            restarts: count(r),
-            closes: count(c),
-            short_closes: count(sc),
-            bound_checkpoints: count(b),
-            reader_warnings: count(w),
-            last_bound_ms: time(lb),
-            last_reader_ms: time(lr),
+        row.map_or_else(WalCounts::default, |(rw, r, c, sc, b, w, lb, lr)| {
+            WalCounts {
+                restart_writes: count(rw),
+                restarts: count(r),
+                closes: count(c),
+                short_closes: count(sc),
+                bound_checkpoints: count(b),
+                reader_warnings: count(w),
+                last_bound_ms: time(lb),
+                last_reader_ms: time(lr),
+            }
         }),
     )
 }
@@ -256,7 +297,10 @@ pub(crate) async fn wal_counts(pool: &SqlitePool) -> Result<WalCounts, StoreErro
 /// does.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct Count {
-    /// Restart writes.
+    /// Restart writes ([`WalCounts::restart_writes`]): 1 in a restart write,
+    /// never kept for another write.
+    restart_writes: u64,
+    /// WAL restarts seen after a restart write ([`WalCounts::restarts`]).
     restarts: u64,
     /// Closes at R tried.
     closes: u64,
@@ -276,6 +320,7 @@ impl Count {
     /// `self` and `other` together: the sums, and the later of each date.
     fn and(self, other: Self) -> Self {
         Self {
+            restart_writes: self.restart_writes + other.restart_writes,
             restarts: self.restarts + other.restarts,
             closes: self.closes + other.closes,
             short_closes: self.short_closes + other.short_closes,
@@ -385,18 +430,52 @@ async fn count_write(
     written
 }
 
-/// `count`, kept in `pending` for the next write to `wal_restart`, as an
-/// event that happened and could not be counted yet. A restart write that
-/// was not made is not one, so its restart is not kept.
+/// `count`, kept in `pending` for the next write to `wal_restart`, as
+/// events that happened and could not be counted yet. A restart write that
+/// was not made is not one, so its `restart_writes` is not kept. Its
+/// restarts are restarts seen ([`restart_written`]), never asked for, so
+/// they are kept.
 fn keep(pending: &Mutex<Count>, count: Count) {
     let kept = Count {
-        restarts: 0,
+        restart_writes: 0,
         ..count
     };
     let mut pending = pending
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     *pending = pending.and(kept);
+}
+
+/// After the restart write `site` made, with the WAL at `before` and then
+/// at `after`: logs the write and, when the WAL restarted, keeps that
+/// restart for the next count write or the store's flush as it closes, and
+/// logs it too (#472). `true` when it restarted.
+fn restart_written(pending: &Mutex<Count>, site: &'static str, before: Wal, after: Wal) -> bool {
+    let restarted = after.restarted_since(before);
+    tracing::debug!(
+        site,
+        frames_before = before.log,
+        frames_after = after.log,
+        restarted,
+        "the journal made a restart write"
+    );
+    if restarted {
+        keep(
+            pending,
+            Count {
+                restarts: 1,
+                ..Count::default()
+            },
+        );
+        tracing::debug!(
+            site,
+            frames_before = before.log,
+            frames_after = after.log,
+            "the journal's WAL restarted after its restart write; the restart is counted at the \
+             next count write"
+        );
+    }
+    restarted
 }
 
 /// [`count_write`]'s transaction.
@@ -419,6 +498,7 @@ async fn write_count(
         .bind(n(count.reader))
         .bind(count.last_bound_ms)
         .bind(count.last_reader_ms)
+        .bind(n(count.restart_writes))
         .execute(&mut *transaction)
         .await
         .map_err(sql)?;
@@ -1075,8 +1155,10 @@ impl Shared {
         if !wal.all_copied() {
             return Ok(());
         }
+        // The restart write counts itself and the checkpoint; a restart
+        // only once it is seen (#472).
         let count = Count {
-            restarts: 1,
+            restart_writes: 1,
             bound: 1,
             last_bound_ms: self.now_ms(),
             ..Count::default()
@@ -1087,7 +1169,7 @@ impl Shared {
         let mut restarted = false;
         if count_write(conn, count, &self.pending, false).await? {
             let after = wal_checkpoint(conn, NOOP).await?;
-            restarted = after.restarted_since(wal);
+            restarted = restart_written(&self.pending, "case_2", wal, after);
             if restarted {
                 self.restarted(in_use(after.log, self.page));
             }
@@ -1638,15 +1720,17 @@ impl Task {
             // empty, with nothing to start over.
             return Ok(());
         }
+        // The restart write counts itself, never a restart: one is counted
+        // only once it is seen (#472).
         let count = Count {
-            restarts: 1,
+            restart_writes: 1,
             ..Count::default()
         };
         if !count_write(&mut self.conn, count, &self.shared.pending, true).await? {
             return Ok(());
         }
         let after = wal_checkpoint(&mut self.conn, NOOP).await?;
-        if after.restarted_since(before) {
+        if restart_written(&self.shared.pending, "task", before, after) {
             self.shared.restarted(in_use(after.log, self.page));
         }
         Ok(())
@@ -1685,14 +1769,16 @@ impl Task {
             .shared
             .checkpoint_saw(tail, in_use(tail.log, self.page));
         let restarted = if tail.all_copied() {
+            // The restart write counts itself and the close; a restart
+            // only once it is seen (#472).
             let count = Count {
-                restarts: 1,
+                restart_writes: 1,
                 closes: 1,
                 ..Count::default()
             };
             if count_write(&mut self.conn, count, pending, true).await? {
                 let after = wal_checkpoint(&mut self.conn, NOOP).await?;
-                let restarted = after.restarted_since(tail);
+                let restarted = restart_written(pending, "close", tail, after);
                 if restarted {
                     self.shared.restarted(in_use(after.log, self.page));
                     self.unfinished_close = None;

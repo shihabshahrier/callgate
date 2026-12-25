@@ -103,6 +103,9 @@ def export(results: Path, out: Path) -> dict[str, Any]:
         written.append(name)
     transcripts = []
     for record in records:
+        if record["transcript"] is None:
+            # An attempt not run (#445, `order = "task"`): no transcript.
+            continue
         relative = record["transcript"]["path"]
         source = results / relative
         try:
