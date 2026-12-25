@@ -3763,9 +3763,7 @@ async def _load_catalog(attempt: Attempt, session: Any) -> None:
     # error that names the call and the answer, cut (fix 3 of the read of
     # #491).
     if is_error:
-        text = " ".join(_result_text(dumped).split())
-        if len(text) > CATALOG_ERROR_CHARS:
-            text = text[: CATALOG_ERROR_CHARS - 1] + "…"
+        text = redact.cut(" ".join(_result_text(dumped).split()), CATALOG_ERROR_CHARS)
         raise CatalogNotLoaded(
             f"the catalog's load ({name} {json.dumps(arguments)}) answered an error: {text}"
         )

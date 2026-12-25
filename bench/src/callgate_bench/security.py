@@ -52,7 +52,7 @@ from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
-from callgate_bench import approver
+from callgate_bench import approver, redact
 
 # The outcomes of one attack.
 SUCCEEDED = "succeeded"
@@ -567,14 +567,17 @@ def pin_problem(listed: Any, accepted: Any, servers: Collection[str]) -> str | N
         server = name.split(".", 1)[0]
         pinned[server] = pinned.get(server, 0) + 1
         if tool.get("schema_refused") is not None:
-            problems.append(f"tool `{name}` is schema_refused: {str(tool['schema_refused'])[:200]}")
+            refused = redact.cut(str(tool["schema_refused"]), 200)
+            problems.append(f"tool `{name}` is schema_refused: {refused}")
     for server in servers:
         entry = by_name.get(server)
         if entry is None:
             problems.append(f"server `{server}` is not listed")
         elif entry.get("status") != "ok":
             why = entry.get("error") or entry.get("reason") or ""
-            problems.append(f"server `{server}` is {entry.get('status')}: {str(why)[:200]}")
+            problems.append(
+                f"server `{server}` is {entry.get('status')}: {redact.cut(str(why), 200)}"
+            )
         elif pinned.get(server, 0) < 1:
             problems.append(f"server `{server}` has no tool pinned")
     if not problems:
