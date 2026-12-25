@@ -813,7 +813,9 @@ impl Approver {
     /// when the retry ends for its client first (the client cancelled it,
     /// or its session ended), the call goes back under the request the
     /// retry answered, and the next retry with the same state gets what it
-    /// has. The retry's own answer then reaches no one: rmcp drops it.
+    /// has. The retry's own answer then reaches no one: rmcp drops it. A
+    /// request cancelled as `serve` stops is not such an end: it is driven
+    /// on, since an answer ready within the stop's drain is still sent.
     async fn drive_within(
         self: &Arc<Self>,
         mcp: &McpChannel,
@@ -837,11 +839,17 @@ impl Approver {
         // Only a call a retry drives goes back: the first call's client has
         // no state to come back with.
         let ended = driving.back.as_ref().and(driving.from.ended());
-        let gone = async move {
-            match ended {
-                Some(ended) => ended.await,
-                None => std::future::pending::<()>().await,
+        let gone = async {
+            if let Some(ended) = ended {
+                ended.await;
+                // `serve`'s own shutdown cancels every request too, and
+                // still sends the answers that are ready within its drain:
+                // the client is there, and the retry gets its answer.
+                if !self.engine().stopping() {
+                    return;
+                }
             }
+            std::future::pending::<()>().await;
         };
         tokio::pin!(gone);
         let mut asking = true;
