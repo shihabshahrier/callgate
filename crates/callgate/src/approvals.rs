@@ -4440,6 +4440,90 @@ mod tests {
         }
     }
 
+    /// #403: a site's positions and mappings are kept apart from its
+    /// keywords, and redacted as its keywords are: a literal holding a
+    /// loaded secret, a dynamic expression holding one, and a mapping
+    /// holding one show none of it in the request's stored detail, its
+    /// text or its body. Before #403 they were keys of its arguments and
+    /// redacted with them.
+    #[tokio::test]
+    async fn app_001_a_secret_in_a_position_or_a_mapping_is_redacted_in_the_request() {
+        const SECRET: &str = "sk-live-0123456789abcdefghijklmnopqrstuvwxyz";
+        struct Whole;
+        impl callgate_journal::SecretValues for Whole {
+            fn redact(&self, value: &Value) -> Value {
+                match value {
+                    Value::String(text) => Value::String(text.replace(SECRET, "[REDACTED]")),
+                    Value::Array(items) => {
+                        Value::Array(items.iter().map(|item| self.redact(item)).collect())
+                    }
+                    Value::Object(map) => Value::Object(
+                        map.iter()
+                            .map(|(key, item)| {
+                                (key.replace(SECRET, "[REDACTED]"), self.redact(item))
+                            })
+                            .collect(),
+                    ),
+                    other => other.clone(),
+                }
+            }
+
+            fn partial_suffix(&self, text: &str) -> usize {
+                (1..SECRET.len())
+                    .rev()
+                    .find(|&n| text.ends_with(&SECRET[..n]))
+                    .unwrap_or(0)
+            }
+        }
+        let config = JournalConfig::default()
+            .secret_values(Arc::new(Whole))
+            .mac_key([5; 32]);
+        let mut item = plan_item(1, json!({"order": "o-1"}), "once", false, &[]);
+        item.literal = false;
+        item.site.positional = vec![
+            Unnamed {
+                value: json!(format!("pay {SECRET}")),
+                dynamic: false,
+            },
+            Unnamed {
+                value: json!(format!("dynamic(note + '{SECRET}')")),
+                dynamic: true,
+            },
+        ];
+        item.site.mapping = vec![Unnamed {
+            value: json!({"token": SECRET}),
+            dynamic: false,
+        }];
+        let code = format!("shop.refund('pay {SECRET}', note + '{SECRET}', order='o-1', **m)\n");
+        for (name, fixture) in fixtures_with(config.clone()).await {
+            let pending = fixture
+                .engine
+                .request_plan("run_1", vec![item.clone()], SUMMARY, &code, NOW_MS)
+                .await
+                .expect("requested");
+            let stored = pending.row.items[0].detail.to_string();
+            let body = body::request_body(&pending.row).to_string();
+            for (what, shown) in [
+                ("detail", &stored),
+                ("text", &pending.text),
+                ("body", &body),
+            ] {
+                assert!(
+                    !shown.contains(&SECRET[..12]),
+                    "{name}: the secret is in the {what}: {shown}"
+                );
+            }
+            assert_eq!(
+                pending.row.items[0].detail["positional"]
+                    .as_array()
+                    .map(Vec::len),
+                Some(2),
+                "{name}: {stored}"
+            );
+            assert!(stored.contains("[REDACTED]"), "{name}: {stored}");
+        }
+    }
+
     /// Whether a cut in `shown` (its `…`) comes right after the start of
     /// `secret`, however short: one character of it is one too many.
     fn cut_after_part_of(shown: &str, secret: &str) -> bool {
