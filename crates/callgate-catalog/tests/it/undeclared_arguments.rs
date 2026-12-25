@@ -406,7 +406,9 @@ fn typ_001_a_merged_keyword_that_admits_more_names_opens_the_stub(#[case] input:
 /// definition, or whose definition is not there, and a merge deeper than
 /// its depth bound (16) may declare names the stub cannot see, so the
 /// stub takes `**kwargs: Any` after its parameters. So does `dependencies`,
-/// the draft-07 spelling of `dependentSchemas`.
+/// the draft-07 spelling of `dependentSchemas`, and so do `$dynamicRef`
+/// and `$recursiveRef`, references the merge does not follow either (F9
+/// of the architect's read of `6b650915`).
 #[rstest::rstest]
 #[case::remote_ref(json!({
     "type": "object",
@@ -433,6 +435,18 @@ fn typ_001_a_merged_keyword_that_admits_more_names_opens_the_stub(#[case] input:
     "properties": {"a": {"type": "string"}},
     "required": ["a"],
     "dependencies": {"a": {"properties": {"b": {"type": "string"}}}}
+}))]
+#[case::dynamic_ref(json!({
+    "type": "object",
+    "properties": {"a": {"type": "string"}},
+    "required": ["a"],
+    "$dynamicRef": "#meta"
+}))]
+#[case::recursive_ref(json!({
+    "type": "object",
+    "properties": {"a": {"type": "string"}},
+    "required": ["a"],
+    "allOf": [{"$recursiveRef": "#"}]
 }))]
 fn typ_001_a_part_the_merge_cannot_read_opens_the_stub(#[case] input: Value) {
     let stub = stub(input.clone());
