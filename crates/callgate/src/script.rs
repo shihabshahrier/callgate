@@ -3790,7 +3790,7 @@ async fn unjoinable(
             None,
         )
         .await;
-    if suspensions.end_lost(run_id, Some(&held)).await {
+    if suspensions.end_lost(run_id).await {
         return error_result(&join_unavailable(one_call));
     }
     suspensions
@@ -4452,7 +4452,7 @@ pub(crate) async fn end_claimed_missing(
     };
     // Another claim took the run while its end was written: the store took
     // none of it.
-    if suspensions.end_lost(run_id, Some(&held)).await {
+    if suspensions.end_lost(run_id).await {
         return None;
     }
     if let Err(error) = calls.journal().flush_run(run_id).await {
@@ -4884,7 +4884,7 @@ async fn end_refused(
         .await;
     // Another claim took the run while its end was written: the store took
     // none of it.
-    let lost = suspensions.end_lost(run_id, Some(&held)).await;
+    let lost = suspensions.end_lost(run_id).await;
     calls.release(run_id, claim);
     if lost {
         return None;
@@ -6335,6 +6335,10 @@ impl Host<'_> {
     /// is a replay and the call has one; `None` for a call to send.
     async fn served(&self, call: &BatchCall) -> Option<ToolOutcome> {
         let replay = self.replay.as_ref()?;
+        // A claimer whose run another claim took serves nothing more.
+        if self.calls.journal().claim_lost(self.run_id) {
+            return Some(self.stop_with(Stop::Failed(crate::calls::stale_claim(self.run_id))));
+        }
         replay.came(call.seq);
         let args = Value::Object(call.arguments.clone());
         match replay
@@ -6671,6 +6675,13 @@ impl Host<'_> {
     /// normalized and redacted, or an error, and the call's summary line.
     fn outcome(&self, seq: u64, tool: &str, end: CallEnd) -> ToolOutcome {
         let calls = self.calls;
+        // Another claim took the run, as a refused record of it said (#435,
+        // part 3): the run stops at this call, whatever it ended with.
+        let end = if calls.journal().claim_lost(self.run_id) {
+            CallEnd::Lost
+        } else {
+            end
+        };
         match end {
             // A tool's message is redacted before it is cut (#146).
             CallEnd::Answered(result, size) => {
@@ -6753,9 +6764,8 @@ impl Host<'_> {
                 self.record(seq, tool, "failed", Some(&error));
                 self.stop_with(Stop::Failed(error))
             }
-            // Only a one-call run's send checks its claim before its result
-            // is journaled (W of the review at `d3c445c1`); a script's run
-            // never gets here.
+            // A script's run stops here once the store refused a record of
+            // it; its end then answers as `lost_claim` does.
             CallEnd::Lost => {
                 let error = crate::calls::stale_claim(self.run_id);
                 self.record(seq, tool, "failed", Some(&error));

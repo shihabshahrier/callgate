@@ -883,6 +883,13 @@ impl Calls {
             Some(storing) => storing.stored.claim(),
             None => self.claim_of(run_id),
         };
+        // Another claim took the run, as a refused record of it said (#435,
+        // part 3), whatever the call ended with.
+        let end = if self.journal.claim_lost(run_id) {
+            CallEnd::Lost
+        } else {
+            end
+        };
         let (shown, end) = match end {
             CallEnd::Answered(result, _) => (result, RunEnd::Done),
             CallEnd::Rejected(error) => (error_result(&error), RunEnd::Rejected),
@@ -1109,7 +1116,7 @@ impl Calls {
                 unopened.is_none().then_some((SEQUENCE, cause)),
             )
             .await;
-        if suspensions.end_lost(&row.run_id, Some(&row.held())).await {
+        if suspensions.end_lost(&row.run_id).await {
             return lost_claim(self, suspensions, &row.run_id, claim, from).await;
         }
         suspensions

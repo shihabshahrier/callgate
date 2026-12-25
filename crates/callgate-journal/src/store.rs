@@ -1857,9 +1857,9 @@ impl Store for SqliteStore {
         held: &crate::Held,
     ) -> Result<bool, StoreError> {
         let turn = self.write_turn().await?;
-        let mut transaction = self.pool.begin().await.map_err(sql)?;
-        // First, as a write: it takes the write lock, so no other claim is
-        // made between the check and the append.
+        // The write lock first, so no other claim is made between the check,
+        // one read of the row however many records follow, and the append.
+        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await.map_err(sql)?;
         if !crate::suspended::still_held_on(&mut transaction, run_id, held).await? {
             transaction.rollback().await.map_err(sql)?;
             return Ok(false);

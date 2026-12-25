@@ -1028,26 +1028,25 @@ impl MemoryStore {
     }
 }
 
-/// Whether run `run_id`'s row is taken under the claim `held`, asked by a
-/// write on `connection`, so the caller's transaction holds the write lock
-/// from here.
+/// Whether run `run_id`'s row is taken under the claim `held`, exactly:
+/// its claimer and its lease, whatever the time. Read on `connection`,
+/// whose transaction holds the write lock.
 pub(crate) async fn still_held_on(
     connection: &mut sqlx::SqliteConnection,
     run_id: &str,
     held: &Held,
 ) -> Result<bool, StoreError> {
-    let found = sqlx::query(
-        "UPDATE suspended SET taken = 1
+    let found: Option<i64> = sqlx::query_scalar(
+        "SELECT 1 FROM suspended
          WHERE run_id = ?1 AND taken = 1 AND claimer = ?2 AND lease_until_ms = ?3",
     )
     .bind(run_id)
     .bind(&held.claimer)
     .bind(int(held.lease_until_ms))
-    .execute(&mut *connection)
+    .fetch_optional(&mut *connection)
     .await
-    .map_err(sql)?
-    .rows_affected();
-    Ok(found == 1)
+    .map_err(sql)?;
+    Ok(found.is_some())
 }
 
 /// Whether `row` is taken under the claim `held`.

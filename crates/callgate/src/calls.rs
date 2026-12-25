@@ -3829,6 +3829,7 @@ impl Calls {
         }
         claims.remove(run_id);
         self.drop_kept(run_id);
+        self.journal.let_go(run_id);
         true
     }
 

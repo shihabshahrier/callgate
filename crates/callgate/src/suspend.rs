@@ -428,18 +428,19 @@ pub(crate) enum AtStop {
     Broken,
 }
 
-/// A run being stored again under `held` ([`Suspensions::put`]): dropped
-/// with the row not stored, its records are written under `held` as before.
-struct Storing<'a> {
+/// A run whose claimer gives up its claim `held` ([`Suspensions::leaving`]):
+/// dropped with the row still under `held`, its records are written under
+/// `held` as before.
+struct Leaving<'a> {
     journal: &'a Journal,
     run_id: &'a str,
     held: &'a Held,
-    stored: bool,
+    left: bool,
 }
 
-impl Drop for Storing<'_> {
+impl Drop for Leaving<'_> {
     fn drop(&mut self) {
-        if !self.stored {
+        if !self.left {
             self.journal.under_claim(self.run_id, self.held);
         }
     }
@@ -894,8 +895,25 @@ impl Suspensions {
         self.store.suspended(run_id).await
     }
 
+    /// From here this process's records of run `run_id` are not written
+    /// under `held`, which its claimer is giving up: the caller stores what
+    /// is queued under it, then changes the row. So a claimer that stores
+    /// its run again, gives it back or ends its lease loses no record
+    /// itself (condition 1 of the architect's 8075889508 on #435).
+    fn leaving<'a>(&'a self, run_id: &'a str, held: &'a Held) -> Leaving<'a> {
+        self.journal.leave_claim(run_id, held);
+        Leaving {
+            journal: &self.journal,
+            run_id,
+            held,
+            left: false,
+        }
+    }
+
     /// Removes run `run_id`'s row: it ended on its request's refusal (A8).
+    /// Its records queued so far are stored first, while the row is there.
     pub(crate) async fn remove(&self, run_id: &str) {
+        let _ = self.journal.flush_run(run_id).await;
         match self.store.delete_suspended(run_id).await {
             Ok(()) => self.journal.leave_run(run_id),
             Err(error) => {
@@ -1010,6 +1028,10 @@ impl Suspensions {
     /// after this check, past its lease, journals nothing once another
     /// claim has the row (#435, part 3).
     pub(crate) async fn still_holds(&self, run_id: &str, held: &Held) -> bool {
+        // The store refused a record of the run already.
+        if self.journal.claim_lost(run_id) {
+            return false;
+        }
         if self.now_ms() < held.lease_until_ms {
             return true;
         }
@@ -1023,17 +1045,13 @@ impl Suspensions {
         }
     }
 
-    /// Whether what this process journaled for run `run_id` under `held`
+    /// Whether what this process journaled for run `run_id` under its claim
     /// was dropped because another claim has the row, once it is all
     /// written ([`Journal::under_claim`]).
-    pub(crate) async fn end_lost(&self, run_id: &str, held: Option<&Held>) -> bool {
+    pub(crate) async fn end_lost(&self, run_id: &str) -> bool {
         // A record not stored for another reason is `flush`'s to report.
         let _ = self.journal.flush_run(run_id).await;
-        let lost = self.journal.claim_lost(run_id);
-        if lost && let Some(held) = held {
-            self.journal.leave_claim(run_id, held);
-        }
-        lost
+        self.journal.claim_lost(run_id)
     }
 
     /// Claims run `run_id`'s row to end it, reading none of its columns:
@@ -1076,11 +1094,11 @@ impl Suspensions {
     /// failing, is left as it is: the lease then frees it. `true` when it
     /// was given back.
     pub(crate) async fn give_back(&self, run_id: &str, held: &Held) -> bool {
+        let mut leaving = self.leaving(run_id, held);
+        let _ = self.journal.flush_run(run_id).await;
         match self.store.give_back(run_id, held).await {
             Ok(given) => {
-                if given {
-                    self.journal.leave_claim(run_id, held);
-                }
+                leaving.left = given;
                 given
             }
             Err(error) => {
@@ -1099,11 +1117,11 @@ impl Suspensions {
     /// `178378a6`). A row another claim took, or the store failing, is left
     /// as it is: the lease then frees it. `true` when it was ended.
     pub(crate) async fn end_lease(&self, run_id: &str, held: &Held) -> bool {
+        let mut leaving = self.leaving(run_id, held);
+        let _ = self.journal.flush_run(run_id).await;
         match self.store.end_lease(run_id, held).await {
             Ok(ended) => {
-                if ended {
-                    self.journal.leave_claim(run_id, held);
-                }
+                leaving.left = ended;
                 ended
             }
             Err(error) => {
@@ -1278,15 +1296,7 @@ impl Suspensions {
         //
         // What is queued from here is no longer the claim's, which the
         // store ends; it is again if the row is not stored.
-        let storing = held.map(|held| Storing {
-            journal: &self.journal,
-            run_id: &snapshot.run_id,
-            held,
-            stored: false,
-        });
-        if let Some(storing) = &storing {
-            storing.journal.leave_claim(storing.run_id, storing.held);
-        }
+        let leaving = held.map(|held| self.leaving(&snapshot.run_id, held));
         self.journal
             .flush()
             .await
@@ -1368,8 +1378,8 @@ impl Suspensions {
         if !stored {
             return Ok(false);
         }
-        if let Some(mut storing) = storing {
-            storing.stored = true;
+        if let Some(mut leaving) = leaving {
+            leaving.left = true;
         }
         if snapshot.minted && !self.minted_said.swap(true, Ordering::Relaxed) {
             tracing::warn!(
@@ -1623,7 +1633,7 @@ impl RowHold {
     /// another claim has its row ([`Journal::under_claim`]): the run ends
     /// there, and this one answers as a claimer that lost its claim.
     pub(crate) async fn end_lost(&self, suspensions: &Suspensions, run_id: &str) -> bool {
-        self.is_stored() && suspensions.end_lost(run_id, self.held().as_ref()).await
+        self.is_stored() && suspensions.end_lost(run_id).await
     }
 
     /// Keeps `kept`, run `run_id`'s end, on its row when it has one, under

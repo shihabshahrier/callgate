@@ -1379,7 +1379,10 @@ impl Shared {
     /// Run `run_id`'s records are no longer written under `held`.
     fn leave(&self, run_id: &str, held: &Held) {
         let mut claims = lock(&self.claims);
-        if claims.get(run_id).is_some_and(|claim| claim.held == *held) {
+        if claims
+            .get(run_id)
+            .is_some_and(|claim| claim.held == *held && !claim.lost)
+        {
             claims.remove(run_id);
         }
     }
@@ -1807,7 +1810,6 @@ impl Journal {
     /// with no record that says so: a live run that lost its claim to a
     /// resume elsewhere (#393).
     pub fn forget(&self, run_id: &str) {
-        lock(&self.shared.claims).remove(run_id);
         self.push(Item::Forget(run_id.to_owned()), false);
     }
 
@@ -1820,19 +1822,35 @@ impl Journal {
     /// [`ensure_writable`](Self::ensure_writable) refuses the run here.
     /// Another run's `flush` hears nothing of it.
     pub fn under_claim(&self, run_id: &str, held: &Held) {
-        lock(&self.shared.claims).insert(
-            run_id.to_owned(),
-            RunClaim {
-                held: held.clone(),
-                lost: false,
-            },
-        );
+        let mut claims = lock(&self.shared.claims);
+        // The same claim, lost already, stays lost.
+        if claims.get(run_id).is_none_or(|claim| claim.held != *held) {
+            claims.insert(
+                run_id.to_owned(),
+                RunClaim {
+                    held: held.clone(),
+                    lost: false,
+                },
+            );
+        }
     }
 
     /// Run `run_id`'s records are no longer written under `held`, which its
     /// claimer gave up. Records queued already still are.
     pub fn leave_claim(&self, run_id: &str, held: &Held) {
         self.shared.leave(run_id, held);
+    }
+
+    /// This process's claimer of run `run_id` let go of it: its records
+    /// are written under no claim from here. A lost claim stays: whatever
+    /// else of its claimer comes late is refused too, until this process
+    /// claims the run again. Not [`forget`](Self::forget)'s to do: a new
+    /// claimer forgets what an older one kept, right after its own claim.
+    pub fn let_go(&self, run_id: &str) {
+        let mut claims = lock(&self.shared.claims);
+        if claims.get(run_id).is_some_and(|claim| !claim.lost) {
+            claims.remove(run_id);
+        }
     }
 
     /// Run `run_id`'s row is gone: its records are written under no claim.
