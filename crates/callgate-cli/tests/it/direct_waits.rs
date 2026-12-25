@@ -6696,10 +6696,10 @@ async fn update_entries(dir: &Path, statement: &'static str, run_id: &str) -> u6
 /// Item 2 of the delta read of #466, its first bullet, built as the
 /// tester's read 8036609286 (point 3) describes: a chain that holds an
 /// `allow` with no outcome and then a `run_finished`. The run's approved
-/// transfer is out when its `serve` is killed; the test clock then passes
-/// the approval's expiry, so the next start's sweep ends the run
-/// `approval_expired` (an approval not used in time) and leaves the sent
-/// transfer with no result. The row is then found claimed with nothing
+/// transfer is out when its `serve` is killed, and its approval's expiry
+/// passes. An `approval_expired` end is then journaled as a callgate from
+/// before #478 journaled it (its sweep read an approval not used in time),
+/// which leaves the sent transfer with no result. The row is then found claimed with nothing
 /// kept and the request's row gone. The next claimer answers with the end
 /// in the chain and journals nothing: the whole chain is the same after
 /// it, and the row keeps that end as its answer. Before the fix the
@@ -6744,16 +6744,25 @@ async fn app_006_a_claimer_after_an_end_that_left_a_sent_call_without_its_outcom
     let _ = child.wait().await;
     drop(client);
     set_clock(&clock, 2 * 3600);
-    let (child, client) = setup.serve_with(&env).await;
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while ends(setup.path(), &run).await.is_empty() {
-        assert!(
-            Instant::now() < deadline,
-            "{what}: the start sweep did not end the run in 30 s"
+    {
+        use callgate_journal::{Journal, JournalConfig, RunEnd, RunFinished, SqliteStore};
+        let store = SqliteStore::open(&setup.path().join("journal.db"))
+            .await
+            .expect("the store");
+        let journal = Journal::new(
+            std::sync::Arc::new(store),
+            JournalConfig::default().clock(std::sync::Arc::new(callgate::clock::SystemClock)),
         );
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        journal
+            .run_finished(
+                RunFinished::new(&run, RunEnd::Denied)
+                    .code("approval_expired")
+                    .cause("approval_expired")
+                    .approval_id(&id),
+            )
+            .await;
+        journal.close().await.expect("close");
     }
-    stop(child, client).await;
     let before = chain(setup.path(), &run).await;
     // The premise: one end, `approval_expired`, after an `allow` that has
     // no result.
