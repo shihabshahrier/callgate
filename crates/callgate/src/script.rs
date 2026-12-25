@@ -4348,23 +4348,7 @@ pub(crate) async fn end_claimed_missing(
                 seq,
                 "a stored run let out a call with no known outcome, and its approval request is not in the store; the run ends unknown_outcome"
             );
-            let error = match stored
-                .as_ref()
-                .and_then(|stored| stored.snapshot.call.as_ref())
-            {
-                Some(call) => crate::calls::sent_before(run_id, &call.name, &call.full_name()),
-                None => {
-                    let tool = entries
-                        .iter()
-                        .find(|entry| {
-                            entry.kind == callgate_journal::EntryKind::Call
-                                && entry.data["sequence"].as_u64() == Some(seq)
-                        })
-                        .and_then(|entry| entry.data["tool"].as_str())
-                        .unwrap_or("the tool");
-                    crate::recorded::unknown_outcome(run_id, seq, tool)
-                }
-            };
+            let error = unsettled_error(run_id, stored.as_ref(), entries, seq);
             (error, ErrorCode::UnknownOutcome, (seq, None))
         }
         None => {
@@ -4385,9 +4369,88 @@ pub(crate) async fn end_claimed_missing(
     let recorded = chain.approvals();
     let plan = stored.as_ref().is_some_and(|stored| stored.plan);
     let refused_tools = settle_others(calls, run_id, waits, missing, plan, &recorded).await;
+    let conversation = stored.and_then(|stored| stored.snapshot.conversation);
+    finish_claimed(
+        calls,
+        suspensions,
+        row,
+        claim,
+        ClaimedEnd {
+            error,
+            code,
+            at,
+            unsettled,
+            refused_tools,
+            conversation,
+            // `request_missing` is in the journal, which can give it again;
+            // `unknown_outcome` it cannot.
+            again: unsettled
+                .is_none()
+                .then(|| (Rebuilt::missing(run_id), kept_for)),
+        },
+        retry_now,
+    )
+    .await
+}
+
+/// `unknown_outcome` for run `run_id`, whose call `seq` was let out and has
+/// no known outcome in its chain, `entries`: a one-call run's own words, as
+/// its resume says them, or a script's, naming the call.
+fn unsettled_error(
+    run_id: &str,
+    stored: Option<&crate::suspend::Stored>,
+    entries: &[callgate_journal::Entry],
+    seq: u64,
+) -> ModelError {
+    if let Some(call) = stored.and_then(|stored| stored.snapshot.call.as_ref()) {
+        return crate::calls::sent_before(run_id, &call.name, &call.full_name());
+    }
+    let tool = entries
+        .iter()
+        .find(|entry| {
+            entry.kind == callgate_journal::EntryKind::Call
+                && entry.data["sequence"].as_u64() == Some(seq)
+        })
+        .and_then(|entry| entry.data["tool"].as_str())
+        .unwrap_or("the tool");
+    crate::recorded::unknown_outcome(run_id, seq, tool)
+}
+
+/// How a claimer ends a stored run it does not run ([`finish_claimed`]).
+struct ClaimedEnd {
+    error: ModelError,
+    code: ErrorCode,
+    /// The sequence and cause its `run_finished` names.
+    at: (u64, Option<String>),
+    /// The call with no known outcome, when that is what ends the run.
+    unsettled: Option<(u64, crate::recorded::Answered)>,
+    /// The tools whose refusal counts a denial once the end is stored.
+    refused_tools: Vec<String>,
+    /// The conversation the run started in, which counts them.
+    conversation: Option<String>,
+    /// The end as the journal can give it again, and who it is kept for;
+    /// `None` keeps it for every asker.
+    again: Option<(Rebuilt, KeptFor)>,
+}
+
+/// Journals `end` as run `row.run_id`'s end, stores it, counts its denials
+/// and keeps it on the row, under `claim`: the last steps of
+/// [`end_claimed_missing`], which says what each guards, and of an
+/// [`end_refused`] that found a call out (#478). `None` when another claim
+/// took the row first; nothing is journaled then, and the claim here is not
+/// let go.
+async fn finish_claimed(
+    calls: &Calls,
+    suspensions: &Suspensions,
+    row: &SuspendedRow,
+    claim: Option<ClaimToken>,
+    end: ClaimedEnd,
+    retry_now: bool,
+) -> Option<CallToolResult> {
+    let run_id = row.run_id.as_str();
+    let held = row.held();
     // Its earlier claimer may hold the row again by now: this claimer then
-    // ends nothing (item 6 of the delta read of #466), as `end_refused`
-    // checks right before its end.
+    // ends nothing (item 6 of the delta read of #466).
     if !suspensions.still_holds(run_id, &held).await {
         tracing::warn!(
             run_id,
@@ -4398,16 +4461,16 @@ pub(crate) async fn end_claimed_missing(
     // Its result, unless the chain has one already: an `unknown` one an
     // earlier claimer journaled before it stopped, or the result of a
     // one-call run's call, which records none to serve.
-    if let Some((seq, crate::recorded::Answered::No)) = unsettled {
+    if let Some((seq, crate::recorded::Answered::No)) = end.unsettled {
         calls
             .journal()
             .result(callgate_journal::ResultRecord::unknown_outcome(run_id, seq))
             .await;
         outcome_journaled(calls, run_id).await;
     }
-    let answer = error_result(&error);
+    let answer = error_result(&end.error);
     let ended = match calls
-        .try_stop_script(run_id, claim, &answer, code.as_str(), Some(at))
+        .try_stop_script(run_id, claim, &answer, end.code.as_str(), Some(end.at))
         .await
     {
         Ok(ended) => ended,
@@ -4428,18 +4491,14 @@ pub(crate) async fn end_claimed_missing(
         }
         return Some(ended.answer);
     }
-    let conversation = stored.and_then(|stored| stored.snapshot.conversation);
-    for tool in &refused_tools {
+    for tool in &end.refused_tools {
         calls
-            .count_stored_denial(run_id, conversation.as_deref(), tool)
+            .count_stored_denial(run_id, end.conversation.as_deref(), tool)
             .await;
     }
-    // `request_missing` is in the journal now, which can give it again;
-    // `unknown_outcome` it cannot.
-    let kept = if unsettled.is_none() {
-        Kept::again(&Rebuilt::missing(run_id), ended.kept.taint, kept_for)
-    } else {
-        ended.kept
+    let kept = match end.again {
+        Some((rebuilt, kept_for)) => Kept::again(&rebuilt, ended.kept.taint, kept_for),
+        None => ended.kept,
     };
     suspensions
         .keep_answer(run_id, &row.user, &held, &kept)
@@ -4641,6 +4700,11 @@ async fn end_missing(
 /// ([`claimed_chain`]). The test stage `approval_journaled` holds once the
 /// answers are stored, before the run's end.
 ///
+/// A run whose chain holds a call let out with no known outcome
+/// ([`crate::recorded::first_unsettled`]) ends `unknown_outcome` at that
+/// call instead (#478), kept on the row for every asker, its requests'
+/// answers journaled and its denials counted all the same.
+///
 /// Each request it ends that a person denied, or that expired with nobody
 /// answering, counts one denial in the conversation the run started in
 /// (APP-008; F1 of the design review of #291), exactly once: only once
@@ -4697,10 +4761,8 @@ async fn end_refused(
     // The conversation the run started in, as its stored run names it (F2),
     // and whether it waited for its plan: such a run ran nothing, and its
     // refusal says the script was not run (#397).
-    let (conversation, plan) = match suspensions.open(row) {
-        Ok(stored) => (stored.snapshot.conversation, stored.plan),
-        Err(_) => (None, false),
-    };
+    let stored = suspensions.open(row).ok();
+    let plan = stored.as_ref().is_some_and(|stored| stored.plan);
     let mut refused_tools = Vec::new();
     if let Some(approver) = calls.approver() {
         let engine = approver.engine();
@@ -4783,6 +4845,30 @@ async fn end_refused(
         }
         approval_journaled(calls).await;
     }
+    // A call the run let out with no known outcome comes before the refusal
+    // (#478): the refusal says nothing ran, and a caller that believes it
+    // may send the call again. Read from the chain the claim read.
+    if let Some((seq, answered)) = crate::recorded::first_unsettled(chain.entries()) {
+        tracing::warn!(
+            run_id,
+            seq,
+            "a refused stored run let out a call with no known outcome; it ends unknown_outcome"
+        );
+        crate::approvals::terminal::hold_if_asked("run_ending").await;
+        let end = ClaimedEnd {
+            error: unsettled_error(run_id, stored.as_ref(), chain.entries(), seq),
+            code: ErrorCode::UnknownOutcome,
+            at: (seq, None),
+            unsettled: Some((seq, answered)),
+            refused_tools,
+            conversation: stored.and_then(|stored| stored.snapshot.conversation),
+            again: None,
+        };
+        let answer = finish_claimed(calls, suspensions, &taken, claim, end, answering).await;
+        calls.release(run_id, claim);
+        return answer;
+    }
+    let conversation = stored.and_then(|stored| stored.snapshot.conversation);
     let waited_for = if plan {
         WaitedFor::Plan
     } else if is_call_row(suspensions, row) {
