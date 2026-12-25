@@ -8089,9 +8089,9 @@ mod tests {
     /// row (`put_refusal` failed), and an answering end, a `resume_run`'s,
     /// whose row could not be removed (`delete_suspended` failed). Either
     /// way the row stays claimed with no answer. Past the claim's lease a
-    /// `resume_run` claims the row again: `end_refused` finds the run's
-    /// `run_finished`, journals nothing, counts nothing and removes the row,
-    /// and the resume answers from the journal.
+    /// `resume_run` claims the row again: `claimed_chain` finds the run's
+    /// `run_finished`, journals nothing, counts nothing, and answers with
+    /// that end, kept on the row.
     #[tokio::test]
     async fn app_008_an_end_whose_row_was_not_removed_is_not_ended_again() {
         not_ended_again(FailOnce::KeptRefusal).await;
@@ -9511,7 +9511,7 @@ mod tests {
             &chain,
             &waits,
             &missing,
-            false,
+            KeptFor::Every,
             false,
         )
         .await
@@ -9549,7 +9549,7 @@ mod tests {
             &chain,
             &waits,
             &missing,
-            false,
+            KeptFor::Every,
             false,
         )
         .await
@@ -9877,7 +9877,11 @@ mod tests {
         /// clock past `conversation_ttl` and another sweep after the first:
         /// each gets `code`, from the row, and the run has one end.
         async fn every_asker_gets(&self, code: &str, what: &str) {
-            claims_it(&self.serve(), &self.run_id, false).await;
+            let sweeper = self.serve();
+            claims_it(&sweeper, &self.run_id, false).await;
+            // An end over a chain that does not verify is queued, and the
+            // answer does not wait until it is stored.
+            sweeper.calls.journal().flush().await.expect("flushed");
             for asker in 1..=3 {
                 let serve = self.serve();
                 let answer = claims_it(&serve, &self.run_id, true)
