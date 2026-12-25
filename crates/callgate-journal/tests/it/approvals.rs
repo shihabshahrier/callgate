@@ -28,6 +28,7 @@ fn pending(id: &str, expires_at_ms: u64) -> ApprovalRow {
             args: String::new(),
             seal: String::new(),
             detail: json!({}),
+            grant_expiry: None,
         }],
         state: ApprovalState::Pending,
         tokens: BTreeMap::new(),

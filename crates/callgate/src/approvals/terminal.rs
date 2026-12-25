@@ -370,6 +370,14 @@ fn unknown(id: &str) -> Refusal {
 /// - `worker_waiting`: a claimer that runs a worker (a script's replay, a
 ///   plan's continuation), right before it waits for one. So a test can
 ///   place its claim's time, and its wait, in its pre-run window (L).
+/// - `grant_sealing`: a maker of a grant (`make_grants`, for a call or a
+///   plan), past its claim's checks and its reads (the item's sealed
+///   field, the grant's row), right before the store's transaction that
+///   seals the grant's expiry. So a test can let another maker seal first
+///   (criterion 1 of the ruling on #449).
+/// - `grant_sealed`: the same maker once the expiry is sealed, before the
+///   grant's record and its row. So a test can kill it there and leave a
+///   seal with no row (criterion 2 of the ruling on #449).
 ///
 /// It is the same protocol as the stages of #291's runs. Without the
 /// `test-hooks` feature it does nothing, and the variable's name is not in

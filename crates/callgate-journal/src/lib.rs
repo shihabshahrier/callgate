@@ -35,7 +35,7 @@ mod results;
 mod store;
 mod suspended;
 
-pub use approvals::{ApprovalItem, ApprovalRow, ApprovalState, ApprovalStore};
+pub use approvals::{ApprovalItem, ApprovalRow, ApprovalState, ApprovalStore, GrantExpiry};
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
@@ -747,7 +747,12 @@ pub struct GrantRecord {
     pub constraints: serde_json::Map<String, Value>,
     /// `run` or `conversation`.
     pub scope: String,
-    /// When it expires; `None` for a run grant, which ends with its run.
+    /// When it expires: the expiry sealed into the request's item at the
+    /// grant's first make, the same in every record of the grant (APP-004,
+    /// the ruling on #449). A run grant has one too, at most a run's wall
+    /// time plus one wait for a person after it was given, and it also ends
+    /// with its run (R6 of the re-check of #289). `None` only in a record
+    /// written before grants had an expiry each.
     pub expires_at_ms: Option<u64>,
     /// Who gave it.
     pub approver: String,

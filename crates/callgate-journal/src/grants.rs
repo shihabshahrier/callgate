@@ -319,6 +319,11 @@ pub trait GrantStore: Send + Sync {
     /// but not yet swept: a grant that was ever made is never made again
     /// (F1 of the review of #289 at `ad454994`).
     async fn grant_known(&self, grant_id: &str) -> Result<bool, StoreError>;
+    /// The row of grant `grant_id`, as kept, live, revoked or expired but
+    /// not yet swept: `None` when no row has that id. Its seal is not
+    /// checked here. A store from before #449 seals a grant's expiry from
+    /// its row's own (criterion 5 of the ruling).
+    async fn grant(&self, grant_id: &str) -> Result<Option<GrantRow>, StoreError>;
     /// The grants of `tool` live at `now_ms`, by their columns and by
     /// their rows, and the rows of it that grant nothing ([`GrantsRead`]).
     async fn grants_for(&self, tool: &str, now_ms: u64) -> Result<GrantsRead, StoreError>;
@@ -373,6 +378,10 @@ impl GrantStore for MemoryStore {
 
     async fn grant_known(&self, grant_id: &str) -> Result<bool, StoreError> {
         Ok(self.grants().0.contains_key(grant_id))
+    }
+
+    async fn grant(&self, grant_id: &str) -> Result<Option<GrantRow>, StoreError> {
+        Ok(self.grants().0.get(grant_id).cloned())
     }
 
     async fn grants_for(&self, tool: &str, now_ms: u64) -> Result<GrantsRead, StoreError> {
@@ -500,6 +509,16 @@ impl GrantStore for SqliteStore {
             .await
             .map_err(crate::store::sql)?;
         Ok(found.is_some())
+    }
+
+    async fn grant(&self, grant_id: &str) -> Result<Option<GrantRow>, StoreError> {
+        let found: Option<String> =
+            sqlx::query_scalar("SELECT data FROM grants WHERE grant_id = ?1")
+                .bind(grant_id)
+                .fetch_optional(self.pool())
+                .await
+                .map_err(crate::store::sql)?;
+        found.as_deref().map(GrantRow::from_json).transpose()
     }
 
     async fn grants_for(&self, tool: &str, now_ms: u64) -> Result<GrantsRead, StoreError> {

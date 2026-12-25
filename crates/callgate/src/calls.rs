@@ -653,6 +653,58 @@ impl Calls {
         })
     }
 
+    /// The expiry grant `id` is made with, from item `item` of approved
+    /// request `row` (APP-004, the ruling on #449), sealed and checked by
+    /// [`Approvals::seal_grant_expiry`](crate::approvals::Approvals::seal_grant_expiry):
+    /// the item's sealed value; or, at the grant's first make, `configured`,
+    /// what the configuration gives now. A store from before the seal that
+    /// still holds the grant's row seals the row's own expiry instead, once
+    /// the row verifies (criterion 5). With neither a seal nor a row, it
+    /// cannot be told from a first make. `None` makes nothing.
+    async fn sealed_expiry(
+        &self,
+        approver: &Approver,
+        row: &callgate_journal::ApprovalRow,
+        item: &callgate_journal::ApprovalItem,
+        id: &str,
+        configured: u64,
+        now: u64,
+    ) -> Option<u64> {
+        let first = if item.grant_expiry.is_some() {
+            configured
+        } else {
+            match self.grants.grant(id).await {
+                Ok(None) => configured,
+                // Made before the seal existed, under its own seal: its
+                // expiry. A row with none was never written by a `serve`
+                // that seals expiries; it seals what the configuration gives.
+                Ok(Some(made)) if self.grant_sealed(&made, now) => {
+                    made.expires_at_ms.unwrap_or(configured)
+                }
+                // A row that fails its seal grants nothing, and its id is
+                // known, so nothing is made: nothing is sealed from it.
+                Ok(Some(_)) => {
+                    tracing::warn!(run_id = %row.run_id, "a grant's row fails its seal; no expiry is sealed from it, and the grant is not made");
+                    return None;
+                }
+                Err(error) => {
+                    tracing::warn!(run_id = %row.run_id, error = %error, "the grants cannot be read; none is made");
+                    return None;
+                }
+            }
+        };
+        // The test stage `grant_sealing`: a maker past its claim's checks
+        // and its reads (the item's sealed field, the grant's row), right
+        // before the store's transaction, so a test can let another maker
+        // seal first (criterion 1 of the ruling on #449: two makers at
+        // once).
+        crate::approvals::terminal::hold_if_asked("grant_sealing").await;
+        approver
+            .engine()
+            .seal_grant_expiry(row, item, id, first, now)
+            .await
+    }
+
     /// Warns of, and journals once in run `run_id` as `grant_invalid`, a
     /// grant row that failed its seal (R7 of the re-check of #289): its id
     /// as the row names it, if it has a grant id's form, and nothing else of
@@ -829,6 +881,11 @@ impl Calls {
     ///   conversation_ttl` (F2).
     /// - Its time runs from when it was given, the answer's `decided_ms`
     ///   (F8), as an approved plan's does.
+    /// - Its expiry is set by the configuration once, at its first make,
+    ///   and sealed into the request's item before anything else is
+    ///   written: then its `grant` record, then its row. Every later make
+    ///   takes the sealed value, whatever the configuration says then, and
+    ///   a sealed value that is past makes nothing (the ruling on #449).
     /// - A grant whose scope the item did not offer, or whose run has no
     ///   conversation of its own for a conversation grant, or whose
     ///   constraints are not an object, is not made (F9): the call asked,
@@ -930,36 +987,56 @@ impl Calls {
                 .collect();
             labels.sort();
             labels.dedup();
-            // The answer was held to each scope's cap.
+            // The answer was held to each scope's cap. What the
+            // configuration gives is used only at the grant's first make;
+            // the expiry is sealed then (below).
             let lasts = granted["expires_ms"].as_u64();
-            let (grant_keys, expires_at_ms) = match (scope, &own) {
+            let (grant_keys, configured) = match (scope, &own) {
                 // At most the run's own life (R6 of the re-check of #289):
                 // it also leaves the store when the run ends.
                 ("run", _) => (
                     vec![run_id.to_owned()],
-                    Some(given.saturating_add(
+                    given.saturating_add(
                         lasts.map_or(self.run_grant_ms, |ms| ms.min(self.run_grant_ms)),
-                    )),
+                    ),
                 ),
                 ("conversation", Some(own)) => {
                     let ttl = u64::try_from(self.conversation_ttl_ms).unwrap_or(0);
                     let default =
                         u64::try_from(DEFAULT_CONVERSATION_GRANT.as_millis()).unwrap_or(u64::MAX);
                     let lasts = lasts.unwrap_or(default.min(ttl));
-                    (vec![own.clone()], Some(given.saturating_add(lasts)))
+                    (vec![own.clone()], given.saturating_add(lasts))
                 }
                 _ => {
                     tracing::warn!(run_id = %run_id, "a conversation grant for a run with no conversation of its own; none is made");
                     continue;
                 }
             };
+            let id = grant_id(approval_id, item.item);
+            if !still() {
+                return;
+            }
+            // Sealed first, then the record, then the row (the ruling on
+            // #449). A crash after the seal leaves a seal with no row, which
+            // the next make completes with the sealed value, or not at all
+            // once it is past.
+            let Some(expires_at_ms) = self
+                .sealed_expiry(approver, &row, item, &id, configured, now)
+                .await
+            else {
+                continue;
+            };
+            // The test stage `grant_sealed`: a maker once the expiry is
+            // sealed, before its record and its row (criterion 2 of the
+            // ruling on #449).
+            crate::approvals::terminal::hold_if_asked("grant_sealed").await;
             // Past its life when it would be made (a run resumed long after
-            // the answer): no record and no row.
-            if expires_at_ms.is_some_and(|at| at <= now) {
+            // the answer, or after a sealed expiry): no record and no row.
+            if expires_at_ms <= now {
                 continue;
             }
             let mut grant = GrantRow {
-                grant_id: grant_id(approval_id, item.item),
+                grant_id: id,
                 approval_id: approval_id.to_owned(),
                 item: item.item,
                 run_id: run_id.to_owned(),
@@ -969,7 +1046,7 @@ impl Calls {
                 labels,
                 scope: scope.to_owned(),
                 keys: grant_keys,
-                expires_at_ms,
+                expires_at_ms: Some(expires_at_ms),
                 approver: row.approver.clone().unwrap_or_default(),
                 channel: row.channel.clone().unwrap_or_default(),
                 created_ms: given,

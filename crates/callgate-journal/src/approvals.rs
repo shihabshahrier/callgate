@@ -64,6 +64,52 @@ pub struct ApprovalItem {
     /// What the journal's `approval` record holds about the item: its
     /// arguments (redacted), labels, verdict, rules and why. Opaque here.
     pub detail: Value,
+    /// The expiry of the grant made from this item, sealed when the grant
+    /// was first made (APP-004, the ruling on #449): `None` until then, and
+    /// for an item that grants nothing. Outside `detail` and its seal,
+    /// with a MAC of its own.
+    pub grant_expiry: Option<GrantExpiry>,
+}
+
+/// A grant's expiry as its request's item keeps it (APP-004, the ruling on
+/// #449): written once, when the grant is first made, and every later make
+/// of that grant takes it, whatever the configuration says then. Its MAC is
+/// the engine's (`callgate`'s approvals, purpose `grant_expiry`): the store
+/// keeps it and checks nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GrantExpiry {
+    /// When the grant expires, in milliseconds since 1970.
+    pub expires_at_ms: u64,
+    /// Its MAC, in a token's form. A field in the store that does not
+    /// parse is read with an empty one, which never verifies: it makes
+    /// nothing, and is refused as `approval_invalid` like an edited one.
+    pub mac: String,
+}
+
+impl GrantExpiry {
+    fn to_json(&self) -> Value {
+        json!({"expires_at_ms": self.expires_at_ms, "mac": self.mac})
+    }
+
+    /// The field `sealed` as the store holds it: `None` when it is not
+    /// there.
+    fn from_json(sealed: &Value) -> Option<Self> {
+        if sealed.is_null() {
+            return None;
+        }
+        Some(
+            match (sealed["expires_at_ms"].as_u64(), sealed["mac"].as_str()) {
+                (Some(expires_at_ms), Some(mac)) => Self {
+                    expires_at_ms,
+                    mac: mac.to_owned(),
+                },
+                _ => Self {
+                    expires_at_ms: 0,
+                    mac: String::new(),
+                },
+            },
+        )
+    }
 }
 
 /// An approval request as the store keeps it.
@@ -103,13 +149,18 @@ impl ApprovalRow {
             .items
             .iter()
             .map(|item| {
-                json!({
+                let mut stored = json!({
                     "item": item.item,
                     "tool": item.tool,
                     "args": item.args,
                     "seal": item.seal,
                     "detail": item.detail,
-                })
+                });
+                // Only once sealed: a row written before #449 reads the same.
+                if let Some(sealed) = &item.grant_expiry {
+                    stored["grant_expiry"] = sealed.to_json();
+                }
+                stored
             })
             .collect();
         let tokens: Map<String, Value> = self
@@ -154,6 +205,7 @@ impl ApprovalRow {
                     args: item["args"].as_str().ok_or_else(bad)?.to_owned(),
                     seal: item["seal"].as_str().ok_or_else(bad)?.to_owned(),
                     detail: item["detail"].clone(),
+                    grant_expiry: GrantExpiry::from_json(&item["grant_expiry"]),
                 })
             })
             .collect::<Result<Vec<_>, StoreError>>()?;
@@ -244,6 +296,20 @@ pub trait ApprovalStore: Send + Sync {
     /// `serve`). A claim is kept beside the spends, under a number no item
     /// has.
     async fn claim_approval(&self, approval_id: &str, claim: u32) -> Result<bool, StoreError>;
+
+    /// Seals `sealed` as the expiry of the grant made from item `item` of
+    /// approved request `approval_id` (APP-004, the ruling on #449), by
+    /// compare-and-set on "not yet sealed": the item's own field when it has
+    /// one, and nothing is written; else `sealed`, written. `None` when the
+    /// request is not stored, not approved, or has no such item. It checks
+    /// no MAC: the caller verifies what it returns. Two makers at once, in
+    /// one process or two, seal one value, and the loser reads the winner's.
+    async fn seal_grant_expiry(
+        &self,
+        approval_id: &str,
+        item: u32,
+        sealed: &GrantExpiry,
+    ) -> Result<Option<GrantExpiry>, StoreError>;
 
     /// Request `approval_id`, if it is still pending at its expiry, `now_ms`
     /// or before, made expired by compare-and-set and returned as stored
@@ -379,6 +445,27 @@ impl ApprovalStore for MemoryStore {
         }
         approvals.spent.insert(key, None);
         Ok(true)
+    }
+
+    async fn seal_grant_expiry(
+        &self,
+        approval_id: &str,
+        item: u32,
+        sealed: &GrantExpiry,
+    ) -> Result<Option<GrantExpiry>, StoreError> {
+        // One lock, the approvals', held from the read to the write.
+        let mut approvals = self.approvals();
+        Ok(approvals
+            .rows
+            .get_mut(approval_id)
+            .filter(|row| row.state == ApprovalState::Approved)
+            .and_then(|row| row.items.iter_mut().find(|stored| stored.item == item))
+            .map(|stored| {
+                stored
+                    .grant_expiry
+                    .get_or_insert_with(|| sealed.clone())
+                    .clone()
+            }))
     }
 
     async fn expire_approval(
@@ -625,6 +712,49 @@ impl ApprovalStore for SqliteStore {
         Ok(done.rows_affected() == 1)
     }
 
+    async fn seal_grant_expiry(
+        &self,
+        approval_id: &str,
+        item: u32,
+        sealed: &GrantExpiry,
+    ) -> Result<Option<GrantExpiry>, StoreError> {
+        let _turn = self.write_turn().await?;
+        // `BEGIN IMMEDIATE` takes the write lock before the read, as an
+        // expiry does, so a maker in another process cannot seal between
+        // this read and this write: one value is sealed, and the loser reads
+        // it. Returning early rolls back a transaction that wrote nothing.
+        let mut transaction = self
+            .pool()
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(sql)?;
+        let found =
+            sqlx::query("SELECT data FROM approvals WHERE approval_id = ?1 AND state = 'approved'")
+                .bind(approval_id)
+                .fetch_optional(&mut *transaction)
+                .await
+                .map_err(sql)?;
+        let Some(found) = found else {
+            return Ok(None);
+        };
+        let mut row = ApprovalRow::from_json(&found.get::<String, _>("data"))?;
+        let Some(stored) = row.items.iter_mut().find(|stored| stored.item == item) else {
+            return Ok(None);
+        };
+        if let Some(earlier) = &stored.grant_expiry {
+            return Ok(Some(earlier.clone()));
+        }
+        stored.grant_expiry = Some(sealed.clone());
+        sqlx::query("UPDATE approvals SET data = ?1 WHERE approval_id = ?2")
+            .bind(row.to_json())
+            .bind(approval_id)
+            .execute(&mut *transaction)
+            .await
+            .map_err(sql)?;
+        transaction.commit().await.map_err(sql)?;
+        Ok(Some(sealed.clone()))
+    }
+
     async fn expire_approval(
         &self,
         approval_id: &str,
@@ -754,6 +884,7 @@ mod tests {
                 args: String::new(),
                 seal: String::new(),
                 detail: json!({}),
+                grant_expiry: None,
             }],
             state: ApprovalState::Pending,
             tokens: BTreeMap::new(),
@@ -981,6 +1112,115 @@ mod tests {
                 .await
                 .expect("spend"),
             "and the item is not spent twice"
+        );
+    }
+
+    /// The ruling on #449, criterion 1, in the store: a grant's expiry is
+    /// sealed once, by compare-and-set. The first seal is written and
+    /// returned; a second, with another value, writes nothing and returns
+    /// the first; the row read back holds it. A pending request, an item
+    /// it does not have, and an unknown request seal nothing.
+    async fn a_grant_expiry_is_sealed_once(store: &dyn ApprovalStore, name: &str) {
+        let first = GrantExpiry {
+            expires_at_ms: 61_000,
+            mac: "v1.first".to_owned(),
+        };
+        let later = GrantExpiry {
+            expires_at_ms: 3_601_000,
+            mac: "v1.later".to_owned(),
+        };
+        store
+            .insert_approval(&approved("apr_pending"))
+            .await
+            .expect("insert");
+        assert_eq!(
+            store
+                .seal_grant_expiry("apr_pending", 1, &first)
+                .await
+                .expect("seal"),
+            None,
+            "{name}: a pending request"
+        );
+        approve(store, "apr_1").await;
+        for (item, id, what) in [(2, "apr_1", "no such item"), (1, "apr_9", "no request")] {
+            assert_eq!(
+                store
+                    .seal_grant_expiry(id, item, &first)
+                    .await
+                    .expect("seal"),
+                None,
+                "{name}: {what}"
+            );
+        }
+        assert_eq!(
+            store
+                .seal_grant_expiry("apr_1", 1, &first)
+                .await
+                .expect("seal"),
+            Some(first.clone()),
+            "{name}: the first seal"
+        );
+        assert_eq!(
+            store
+                .seal_grant_expiry("apr_1", 1, &later)
+                .await
+                .expect("seal"),
+            Some(first.clone()),
+            "{name}: a second seal reads the first"
+        );
+        let row = store.approval("apr_1").await.expect("read").expect("row");
+        assert_eq!(row.items[0].grant_expiry, Some(first), "{name}: kept");
+        assert_eq!(row.state, ApprovalState::Approved, "{name}: still approved");
+    }
+
+    #[tokio::test]
+    async fn app_004_a_grant_expiry_is_sealed_once_in_memory() {
+        a_grant_expiry_is_sealed_once(&MemoryStore::new(), "memory").await;
+    }
+
+    #[tokio::test]
+    async fn app_004_a_grant_expiry_is_sealed_once_in_sqlite() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let store = SqliteStore::open(dir.path().join("journal.db"))
+            .await
+            .expect("a SQLite store");
+        a_grant_expiry_is_sealed_once(&store, "sqlite").await;
+    }
+
+    /// A row's `grant_expiry` reads back as written, a row without one
+    /// reads as before #449, and a field that does not parse reads as one
+    /// that never verifies (an empty MAC), not as no seal.
+    #[test]
+    fn app_004_a_sealed_expiry_reads_back() {
+        let mut row = approved("apr_1");
+        assert_eq!(
+            ApprovalRow::from_json(&row.to_json()).expect("parse"),
+            row,
+            "with none"
+        );
+        assert!(
+            !row.to_json().contains("grant_expiry"),
+            "none is not written"
+        );
+        row.items[0].grant_expiry = Some(GrantExpiry {
+            expires_at_ms: 61_000,
+            mac: "v1.mac".to_owned(),
+        });
+        assert_eq!(
+            ApprovalRow::from_json(&row.to_json()).expect("parse"),
+            row,
+            "with one"
+        );
+        let mut value: Value = serde_json::from_str(&row.to_json()).expect("JSON");
+        value["items"][0]["grant_expiry"]["expires_at_ms"] = json!("later");
+        let read = ApprovalRow::from_json(&value.to_string()).expect("parse");
+        assert_eq!(
+            read.items[0].grant_expiry,
+            Some(GrantExpiry {
+                expires_at_ms: 0,
+                mac: String::new()
+            }),
+            "a malformed field"
         );
     }
 }

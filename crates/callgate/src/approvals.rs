@@ -65,7 +65,8 @@ use callgate_gate::approvals::{
 };
 use callgate_journal::{
     ApprovalInvalid, ApprovalItem, ApprovalRecord, ApprovalRecordItem, ApprovalRow, ApprovalState,
-    ApprovalStore, DeliveryFailed, Journal, NoMacKey, PlanCounts, SiteRecord, StoreError,
+    ApprovalStore, DeliveryFailed, GrantExpiry, Journal, NoMacKey, PlanCounts, SiteRecord,
+    StoreError,
 };
 use serde_json::{Value, json};
 
@@ -101,6 +102,23 @@ impl Kind {
 
 /// What [`Approvals::request_plan`] signs a plan's script for.
 const PLAN_SCRIPT: &str = "plan_script";
+
+/// What [`Approvals::seal_grant_expiry`] signs a grant's sealed expiry for
+/// (APP-004, the ruling on #449): never a binding's token, an item's seal, a
+/// grant row's MAC (`grant`) or another purpose's token.
+const GRANT_EXPIRY: &str = "grant_expiry";
+
+/// What a grant's sealed expiry is signed over: its request, its item, the
+/// grant's id and the expiry, as canonical JSON, so no two of them read the
+/// same (the ruling on #449).
+fn grant_expiry_bytes(approval_id: &str, item: u32, grant_id: &str, expires_at_ms: u64) -> String {
+    callgate_gate::canonical_json(&json!({
+        "approval_id": approval_id,
+        "item": item,
+        "grant_id": grant_id,
+        "expires_at_ms": expires_at_ms,
+    }))
+}
 
 /// The item a plan's claim spends (APP-001): items are numbered from 1, so
 /// it is none of them. Whoever spends it first, the `serve` whose script
@@ -1238,6 +1256,7 @@ impl Approvals {
                 args: args.to_string(),
                 seal: String::new(),
                 detail: detail.clone(),
+                grant_expiry: None,
             };
             stored.seal = seal(
                 &self.keys,
@@ -1827,6 +1846,70 @@ impl Approvals {
         Ok(self.bindings(&row, now_ms).is_ok().then_some(row))
     }
 
+    /// The expiry of grant `grant_id`, made from item `item` of approved
+    /// request `row` (APP-004, the ruling on #449): sealed once, at the
+    /// grant's first make, and taken by every later make, whatever the
+    /// configuration says then.
+    ///
+    /// - The item's own sealed field when it has one, as `row` was read.
+    /// - Else `first` is sealed, by compare-and-set in the store: the
+    ///   value sealed now, or the one another maker sealed first.
+    /// - Either way its MAC is checked at `now_ms`. One that does not
+    ///   verify (a writer to the store changed it) is journaled as
+    ///   `approval_invalid`, and gives `None`.
+    ///
+    /// `None` too when the store cannot seal: the request is no longer
+    /// approved, or the store fails. The caller makes nothing then.
+    pub(crate) async fn seal_grant_expiry(
+        &self,
+        row: &ApprovalRow,
+        item: &ApprovalItem,
+        grant_id: &str,
+        first: u64,
+        now_ms: u64,
+    ) -> Option<u64> {
+        let sealed = match &item.grant_expiry {
+            Some(sealed) => sealed.clone(),
+            None => {
+                let ours = GrantExpiry {
+                    expires_at_ms: first,
+                    mac: callgate_gate::approvals::sign_for(
+                        &self.keys,
+                        GRANT_EXPIRY,
+                        &grant_expiry_bytes(&row.approval_id, item.item, grant_id, first),
+                    ),
+                };
+                match self
+                    .store
+                    .seal_grant_expiry(&row.approval_id, item.item, &ours)
+                    .await
+                {
+                    Ok(Some(sealed)) => sealed,
+                    Ok(None) => return None,
+                    Err(error) => {
+                        tracing::warn!(approval_id = %row.approval_id, error = %error, "a grant's expiry cannot be sealed; the grant is not made");
+                        return None;
+                    }
+                }
+            }
+        };
+        let bytes = grant_expiry_bytes(&row.approval_id, item.item, grant_id, sealed.expires_at_ms);
+        match callgate_gate::approvals::check_for(
+            &self.keys,
+            GRANT_EXPIRY,
+            &sealed.mac,
+            &bytes,
+            now_ms,
+        ) {
+            Ok(()) => Some(sealed.expires_at_ms),
+            Err(invalid) => {
+                tracing::warn!(approval_id = %row.approval_id, "a grant's sealed expiry does not verify; the grant is not made");
+                self.invalid(row, invalid).await;
+                None
+            }
+        }
+    }
+
     /// The binding of each of `row`'s items, in order, once its seal is
     /// checked at `now_ms` against the binding, the row's text and the
     /// item's detail (R7.1 on #241). A refusal is journaled as
@@ -2210,6 +2293,14 @@ mod tests {
         }
         async fn claim_approval(&self, id: &str, claim: u32) -> Result<bool, StoreError> {
             self.inner.claim_approval(id, claim).await
+        }
+        async fn seal_grant_expiry(
+            &self,
+            id: &str,
+            item: u32,
+            sealed: &callgate_journal::GrantExpiry,
+        ) -> Result<Option<callgate_journal::GrantExpiry>, StoreError> {
+            self.inner.seal_grant_expiry(id, item, sealed).await
         }
         async fn expire_approval(
             &self,

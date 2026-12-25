@@ -1556,6 +1556,7 @@ mod tests {
                 seal: String::new(),
                 detail: json!({"verdict": "ask", "scopes": ["run", "conversation"], "redacted": ["token"], "arguments": {
                     "order": "o-1", "n": 2, "odd key": "x", "token": "[REDACTED:t]"}}),
+                grant_expiry: None,
             }],
             state: ApprovalState::Pending,
             tokens: Default::default(),
@@ -1824,6 +1825,14 @@ mod tests {
             claim: u32,
         ) -> Result<bool, callgate_journal::StoreError> {
             self.inner.claim_approval(id, claim).await
+        }
+        async fn seal_grant_expiry(
+            &self,
+            id: &str,
+            item: u32,
+            sealed: &callgate_journal::GrantExpiry,
+        ) -> Result<Option<callgate_journal::GrantExpiry>, callgate_journal::StoreError> {
+            self.inner.seal_grant_expiry(id, item, sealed).await
         }
         async fn expire_approval(
             &self,
