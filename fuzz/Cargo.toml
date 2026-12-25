@@ -36,6 +36,10 @@ callgate-policy = { path = "../crates/callgate-policy" }
 callgate-secrets = { path = "../crates/callgate-secrets" }
 # EXE-005 (#228): the type checker, which reads the model's script.
 callgate-typecheck = { path = "../crates/callgate-typecheck" }
+# The type check and the depth oracle run on the product's own stack, as
+# `serve` runs the checker and the plan's thread parses (#251): libFuzzer's
+# thread has 8 MiB, and the sanitizer's frames are larger than a release's.
+stacker = "0.1.25"
 # sse_events reads what callgate passes on as rmcp does, with sse-stream
 # (F1 of the review of #339).
 bytes = "1"

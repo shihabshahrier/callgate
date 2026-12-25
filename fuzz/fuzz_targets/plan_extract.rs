@@ -12,7 +12,7 @@
 #![no_main]
 
 use callgate_catalog::plan::{
-    Argument, MAX_DEPTH, MAX_DYNAMIC_CHARS, MAX_SITES, PlanError, Tools, extract,
+    Argument, MAX_DEPTH, MAX_DYNAMIC_CHARS, MAX_SITES, PlanError, STACK_BYTES, Tools, extract,
 };
 use libfuzzer_sys::fuzz_target;
 
@@ -33,7 +33,11 @@ fuzz_target!(|data: &[u8]| {
         ["get_issue"].into_iter().map(str::to_owned).collect(),
     );
     let answer = extract(source, &tools);
-    let depth = callgate_proto::tree::depth_of(source);
+    // The oracle parses every input, also those the scan refuses before any
+    // parse, so it runs on the stack the plan's thread parses on: the parser
+    // grows its own stack for its calls, not for what it drops, and under
+    // the sanitizer that overflowed libFuzzer's 8 MiB thread (#251).
+    let depth = stacker::grow(STACK_BYTES, || callgate_proto::tree::depth_of(source));
     if depth > MAX_DEPTH {
         assert!(
             matches!(answer, Err(PlanError::TooDeep | PlanError::TooLong)),

@@ -20,6 +20,15 @@ const STUBS: &str = "# server: repo · 2 tools\n\
                      def count(*, limit: int) -> Any: ...\n";
 
 fuzz_target!(|data: &[u8]| {
+    // On the checker's own stack, as `serve` checks (serve.rs grows it to
+    // `STACK_BYTES` before anything else): ty's inference needs more than
+    // libFuzzer's 8 MiB thread has under the sanitizer, and the product
+    // never checks on a smaller stack.
+    stacker::grow(callgate_typecheck::STACK_BYTES, || checked(data));
+});
+
+/// The target's work: `data` as frames, then as a script.
+fn checked(data: &[u8]) {
     let mut checker = callgate_typecheck::Checker::default();
     // As frames, as the checker reads its stdin.
     let mut rest = data;
@@ -37,7 +46,7 @@ fuzz_target!(|data: &[u8]| {
         });
         checked_within_the_bound(script, &answer);
     }
-});
+}
 
 /// Test f of 8045485017: a script whose tree is deeper than the type
 /// check's depth bound is not checked, so its tree never reaches ty.
