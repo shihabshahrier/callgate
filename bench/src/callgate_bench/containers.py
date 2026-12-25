@@ -132,6 +132,7 @@ NETWORKS = ("none", "egress")
 # Limits for one server's container.
 PIDS_LIMIT = "256"
 MEMORY_LIMIT = "2g"
+CPU_LIMIT = "2"
 # How long `docker image inspect` may take.
 INSPECT_TIMEOUT_S = 60.0
 
@@ -257,6 +258,8 @@ def docker_argv(
         PIDS_LIMIT,
         "--memory",
         MEMORY_LIMIT,
+        "--cpus",
+        CPU_LIMIT,
         "--user",
         f"{os.getuid()}:{os.getgid()}",
         "--label",
@@ -633,6 +636,9 @@ def docker_runner(docker: str) -> DockerRun:
     return run
 
 
+_DOCKER_ID = re.compile(r"[0-9a-f]{12,64}")
+
+
 def labelled(run: DockerRun, value: str | None = None) -> list[Labelled]:
     """Every container, in any state, then every network, that carries the
     bench's label; with ``value``, only those whose label is exactly
@@ -655,7 +661,8 @@ def labelled(run: DockerRun, value: str | None = None) -> list[Labelled]:
             raise Unrunnable(f"{what} exited {done.returncode}: {first}")
         for line in done.stdout.splitlines():
             fields = line.split("\t")
-            if len(fields) != 3 or not fields[0] or not fields[1]:
+            # An id is hex: nothing else goes on a removal's command line.
+            if len(fields) != 3 or not _DOCKER_ID.fullmatch(fields[0]) or not fields[1]:
                 raise Unrunnable(
                     f"{what} printed a line the bench cannot read: {redact.cut(line, 200)!r}"
                 )
@@ -703,7 +710,7 @@ def reap(run: DockerRun, value: str | None = None, only: Collection[str] | None 
         except (OSError, subprocess.SubprocessError) as err:
             problems.append(f"{one.kind} {one.name} ({LABEL}={one.value}): {err}")
             continue
-        if done.returncode != 0 and not _gone(done.stderr):
+        if done.returncode != 0 and not _gone(done.stderr, one.kind):
             first = redact.cut((done.stderr.strip().splitlines() or [""])[0])
             problems.append(f"{one.kind} {one.name} ({LABEL}={one.value}): {first}")
             continue
@@ -711,15 +718,13 @@ def reap(run: DockerRun, value: str | None = None, only: Collection[str] | None 
     return Reaped(removed, problems)
 
 
-def _gone(stderr: str) -> bool:
-    """Whether a removal failed only because the container or network is
-    gone already, or is being removed (a ``--rm`` container that ended)."""
-    return (
-        "No such container" in stderr
-        or "No such network" in stderr
-        or ("network" in stderr and "not found" in stderr)
-        or "is already in progress" in stderr
-    )
+def _gone(stderr: str, kind: str) -> bool:
+    """Whether the removal of a ``kind``, a container or a network, failed
+    only because that one is gone already, or is being removed (a ``--rm``
+    container that ended)."""
+    if kind == "container":
+        return "No such container" in stderr or "is already in progress" in stderr
+    return "No such network" in stderr or ("network" in stderr and "not found" in stderr)
 
 
 def image_id(docker: str, image: str) -> str:
@@ -794,6 +799,8 @@ class Egress:
             PIDS_LIMIT,
             "--memory",
             MEMORY_LIMIT,
+            "--cpus",
+            CPU_LIMIT,
             "--user",
             f"{os.getuid()}:{os.getgid()}",
             "--label",

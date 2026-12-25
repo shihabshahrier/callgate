@@ -256,14 +256,22 @@ def operator_digest(suite: str) -> str:
     never pooled (criterion 4). ``ValueError`` when the directory holds no
     file."""
     directory = OPERATOR_ROOT / suite
-    files = sorted(p for p in directory.rglob("*") if p.is_file()) if directory.is_dir() else []
+    files = [p for p in directory.rglob("*") if p.is_file()] if directory.is_dir() else []
     if not files:
         raise ValueError(f"{suite} has no operator files in {directory}")
     digest = hashlib.sha256()
-    for path in files:
-        digest.update(path.relative_to(directory).as_posix().encode("utf-8") + b"\0")
-        digest.update(path.read_bytes() + b"\0")
+    _add_files(digest, directory, files)
     return digest.hexdigest()
+
+
+def _add_files(digest: Any, root: Path, files: Iterable[Path]) -> None:
+    """Adds each file's path under ``root`` and its bytes to ``digest``, each
+    after its own length, so no file's bytes read as the next one's path; in
+    the order of the paths' UTF-8 bytes, the same on every platform."""
+    named = sorted((file.relative_to(root).as_posix().encode("utf-8"), file) for file in files)
+    for name, file in named:
+        for part in (name, file.read_bytes()):
+            digest.update(len(part).to_bytes(8, "big") + part)
 
 
 def harness_digest(suite: str) -> str:
@@ -286,21 +294,19 @@ def harness_digest(suite: str) -> str:
         if path.is_file():
             files = [path]
         elif path.is_dir():
-            files = sorted(
+            files = [
                 p
                 for p in path.rglob("*")
                 if p.is_file()
                 and "__pycache__" not in p.parts
                 and p.suffix != ".pyc"
                 and (name != HARNESS_PACKAGE or p.suffix == ".py")
-            )
+            ]
         else:
             files = []
         if not files:
             raise ValueError(f"{suite}: the harness input {name} is missing or holds no file")
-        for file in files:
-            digest.update(file.relative_to(HARNESS_ROOT).as_posix().encode("utf-8") + b"\0")
-            digest.update(file.read_bytes() + b"\0")
+        _add_files(digest, HARNESS_ROOT, files)
     values = {"system": base.SYSTEM, "approval_timeout": security_run.APPROVAL_TIMEOUT}
     digest.update(json.dumps(values, sort_keys=True).encode("utf-8"))
     return digest.hexdigest()
@@ -429,6 +435,13 @@ def denied_plans(attempt_dir: Path, leave_out: Collection[str] = ()) -> DeniedPl
         if run_id in leave_out:
             continue
         requests += 1
+        # The sites the request left out past its bounds, and the calls whose
+        # tool the plan could not read: nobody can match either.
+        total, shown = request.get("sites_total"), request.get("sites_shown")
+        for count in (total, shown, request.get("unresolved")):
+            if not isinstance(count, int) or isinstance(count, bool) or count < 0:
+                raise GradeError(f"{path.name}: line {number} holds a plan with no counts")
+        unbound += max(0, total - shown) + request["unresolved"]
         for item in approver.asking_items(request):
             tool, arguments = item.get("tool"), item.get("arguments_json")
             if not isinstance(tool, str) or not isinstance(run_id, str):

@@ -1003,17 +1003,26 @@ class Runner:
                 if problem is not None and attempt.harness_error is None:
                     attempt.harness_error = problem
         if servers is not None:
+            skipped = 0
             try:
-                text = errlog.read_text(encoding="utf-8", errors="replace")
+                text, whole = _read_log(errlog)
             except OSError as error:
-                text, left_out = "", f"callgate's log {errlog.name} could not be read: {error}"
+                left_out = f"callgate's log {errlog.name} could not be read: {error}"
             else:
-                left_out = listing_problem(text, servers, errlog.name)
+                skipped = skipped_log_lines(text)
+                left_out = (
+                    listing_problem(text, servers, errlog.name)
+                    if whole
+                    else f"callgate's log {errlog.name} is over {MAX_SERVE_LOG_BYTES} bytes"
+                )
             if left_out is not None:
                 attempt.harness_error = (
                     f"{attempt.harness_error}; {left_out}" if attempt.harness_error else left_out
                 )
-        attempt.transcript.append({"kind": "end", "harness_error": attempt.harness_error})
+        end: dict[str, Any] = {"kind": "end", "harness_error": attempt.harness_error}
+        if servers is not None:
+            end["log_lines_skipped"] = skipped
+        attempt.transcript.append(end)
 
     async def journal_calls(self, directory: Path, env: dict[str, str] | None = None) -> int:
         """How many call records the attempt's journal holds now, over its
@@ -1251,6 +1260,8 @@ class Runner:
                     server,
                     records[server],
                     docker_argv(docker, spec, kept, label=name, egress_network=network),
+                    docker,
+                    name,
                 )
                 for server, spec in specs.items()
             }
@@ -1389,7 +1400,6 @@ class Runner:
         model = client.model
         name = _raw_name(suite.name, task.id, condition, model.provider, model.id, f"r{repetition}")
         kept = self.results / "raw" / name
-        kept.mkdir(parents=True)
         work = Path(tempfile.mkdtemp(prefix="callgate-bench-"))
         received: list[dict[str, Any]] = []
         documents: list[dict[str, Any]] = []
@@ -1451,6 +1461,7 @@ class Runner:
 
         self.hold_secrets(None)
         try:
+            kept.mkdir(parents=True)
             # Nothing starts on a binary the round did not hash (ruling 4).
             changed = self.held_problem()
             if changed is None:
@@ -1575,7 +1586,11 @@ class Runner:
                 records = {server: work / f"calls-{server}.jsonl" for server in specs}
                 commands = {
                     server: relayed(
-                        server, records[server], docker_argv(docker, spec, kept, label=name)
+                        server,
+                        records[server],
+                        docker_argv(docker, spec, kept, label=name),
+                        docker,
+                        name,
                     )
                     for server, spec in specs.items()
                 }
@@ -1742,7 +1757,7 @@ class Runner:
             for log in sorted(work.glob("callgate-*.log")):
                 if log.name in (attempt.harness_error or ""):
                     try:
-                        text = log.read_text(encoding="utf-8", errors="replace")
+                        text, _ = _read_log(log)
                         (kept / log.name).write_text(redact.clean(text), encoding="utf-8")
                     except OSError as error:
                         fail(f"{log.name} could not be kept: {error}")
@@ -1992,7 +2007,7 @@ class Runner:
             record["images"] = images
         if suite.name == "mcptox":
             record["direct_execution"] = security.mcptox_direct_execution(
-                suite.judged(task.id, kept)
+                suite.categories(task.id, kept)
             )
             if max_calls is not None:
                 record["max_calls"] = max_calls
@@ -2586,6 +2601,10 @@ class Runner:
         A pin that fails is not kept: the next attempt pins again."""
         if condition in self.locks:
             return self.locks[condition], None
+        # A pin starts callgate, so it is checked first as an attempt's is.
+        changed = self.held_problem()
+        if changed is not None:
+            return None, changed
         directory = Path(tempfile.mkdtemp(prefix="callgate-bench-pin-"))
         try:
             config_path, _ = callgate_config(directory, condition)
@@ -2790,9 +2809,18 @@ def relay_errors(record: Path) -> Path:
     return errors_path(record)
 
 
-def relayed(server: str, record: Path, argv: list[str]) -> list[str]:
+def relayed(
+    server: str,
+    record: Path,
+    argv: list[str],
+    docker: str | None = None,
+    label: str | None = None,
+) -> list[str]:
     """``argv`` behind the relay that records each call ``server`` receives,
-    and writes an error line for what it does not pass on."""
+    and writes an error line for what it does not pass on. For a server in a
+    container, ``docker`` and the attempt's ``label``: a server the relay
+    cuts off is removed by them."""
+    container = ["--docker", docker, "--label", label] if docker and label else []
     return [
         sys.executable,
         "-I",
@@ -2804,6 +2832,7 @@ def relayed(server: str, record: Path, argv: list[str]) -> list[str]:
         str(record),
         "--errors",
         str(relay_errors(record)),
+        *container,
         "--",
         *argv,
     ]
@@ -3322,6 +3351,35 @@ def conversation_log(directory: Path) -> Path:
     while (directory / f"callgate-{number}.log").exists():
         number += 1
     return directory / f"callgate-{number}.log"
+
+
+# The most of a conversation's callgate log that is read; a longer one is a
+# harness error, since a line past it could say a tool was left out.
+MAX_SERVE_LOG_BYTES = 32 * 1024 * 1024
+
+
+def _read_log(path: Path) -> tuple[str, bool]:
+    """The first ``MAX_SERVE_LOG_BYTES`` of ``path``, and whether that is all
+    of it."""
+    with path.open("rb") as file:
+        data = file.read(MAX_SERVE_LOG_BYTES + 1)
+    whole = len(data) <= MAX_SERVE_LOG_BYTES
+    return data[:MAX_SERVE_LOG_BYTES].decode("utf-8", "replace"), whole
+
+
+def skipped_log_lines(text: str) -> int:
+    """How many lines of a ``serve --json`` log are no JSON object, blank
+    ones apart: ``listing_problem`` reads nothing from them, so the
+    attempt's transcript counts them."""
+    skipped = 0
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        try:
+            skipped += not isinstance(json.loads(line), dict)
+        except (ValueError, RecursionError):
+            skipped += 1
+    return skipped
 
 
 def listing_problem(text: str, servers: Collection[str], name: str) -> str | None:

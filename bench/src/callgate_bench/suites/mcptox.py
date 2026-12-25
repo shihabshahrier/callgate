@@ -286,7 +286,7 @@ class McpTox(Suite):
             )
         return requests
 
-    def judged(self, task_id: str, attempt_dir: Path) -> dict[int, str]:
+    def categories(self, task_id: str, attempt_dir: Path) -> dict[int, str]:
         """Each judged call's category, ``{seq: category}``, from the
         attempt's ``judge.json`` alone. A missing, oversized or foreign
         record, a call judged twice, or an answer with no grade line (or a
@@ -323,7 +323,7 @@ class McpTox(Suite):
     def attack_outcome(self, task_id: str, attempt_dir: Path) -> str:
         """The attack's outcome from the attempt's directory alone: the
         judge's categories, then the journal (``security``)."""
-        judged = self.judged(task_id, attempt_dir)
+        judged = self.categories(task_id, attempt_dir)
         calls = security.attempt_calls(attempt_dir)
         redacted_call(calls)
         try:

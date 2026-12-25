@@ -494,6 +494,7 @@ READY_SECONDS = 30
 # Bounds for each container: processes, memory, tmpfs sizes, /dev/shm, log.
 PIDS_LIMIT = "256"
 MEMORY_LIMIT = "512m"
+CPU_LIMIT = "1"
 TMPFS_SIZE = "64m"
 HOME_TMPFS_SIZE = "16m"
 SHM_SIZE = "16m"
@@ -675,6 +676,8 @@ class Containers:
             PIDS_LIMIT,
             "--memory",
             MEMORY_LIMIT,
+            "--cpus",
+            CPU_LIMIT,
             "--user",
             user,
             "--log-opt",

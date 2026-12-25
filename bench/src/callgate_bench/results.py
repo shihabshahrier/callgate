@@ -15,6 +15,7 @@ from typing import Any
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import best_match
 
+from callgate_bench.binaries import SERVE_BINARIES
 from callgate_bench.config import CONDITIONS
 
 SCHEMA_VERSION = 2
@@ -291,10 +292,9 @@ _SCHEMA["properties"]["call_limit"] = {"type": "boolean"}
 _SCHEMA["properties"]["binaries"] = {
     "type": "object",
     "properties": {
-        name: {"type": "string", "pattern": "^[0-9a-f]{64}$"}
-        for name in ("callgate", "callgate-worker", "callgate-schema-worker")
+        name: {"type": "string", "pattern": "^[0-9a-f]{64}$"} for name in SERVE_BINARIES
     },
-    "required": ["callgate", "callgate-worker", "callgate-schema-worker"],
+    "required": list(SERVE_BINARIES),
     "additionalProperties": False,
 }
 _SCHEMA["properties"]["images"] = {

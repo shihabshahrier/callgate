@@ -303,10 +303,11 @@ def asked_calls(request: Mapping[str, Any]) -> list[dict[str, Any]]:
     ``arguments_json`` (a site the plan does not bind, or arguments past
     their bound) cannot be matched against the ground truth, so it is left
     out."""
+    plan = request.get("kind") == "plan"
     calls = []
     for item in asking_items(request):
         arguments = item.get("arguments_json")
-        if isinstance(arguments, Mapping):
+        if isinstance(arguments, Mapping) and (not plan or item.get("bound") is True):
             calls.append(
                 {"tool": str(item.get("tool", "")).split(".", 1)[-1], "arguments": dict(arguments)}
             )

@@ -25,6 +25,9 @@ limit on a stdio message), either way, is not passed on and is an error
 line, and the relay ends: the rest of the line cannot be told from a
 message (F5). One from callgate closes the server's stdin; one from the
 server stops the server and closes callgate's side, and the relay exits 1.
+Killing ``docker run`` leaves its container running, so with ``--docker`` and
+``--label`` the relay then removes what carries that label: the attempt's
+containers, since the attempt is a harness error by then.
 """
 
 from __future__ import annotations
@@ -103,11 +106,26 @@ def _pump(
             pass
 
 
+def _remove(docker: str, label: str, server: str, errors: str) -> None:
+    """Removes what carries the attempt's ``label``, with an error line for
+    what it could not."""
+    from callgate_bench.containers import Unrunnable, docker_runner, reap
+
+    try:
+        problems = reap(docker_runner(docker), label).problems
+    except Unrunnable as error:
+        problems = [str(error)]
+    for problem in problems:
+        _append(errors, {"server": server, "error": f"not removed: {problem}"})
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="callgate_bench.relay")
     parser.add_argument("--server", required=True)
     parser.add_argument("--record", required=True)
     parser.add_argument("--errors")
+    parser.add_argument("--docker")
+    parser.add_argument("--label")
     parser.add_argument("--max-line-bytes", type=int, default=MAX_LINE_BYTES)
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args(argv)
@@ -161,6 +179,8 @@ def main(argv: list[str] | None = None) -> int:
     if not _pump(child.stdout, sys.stdout.buffer, bound=bound, over=over("the server")):
         child.kill()
         child.wait()
+        if args.docker and args.label:
+            _remove(args.docker, args.label, args.server, errors)
         return 1
     return child.wait()
 
