@@ -6136,11 +6136,11 @@ async fn app_006_a_claimer_after_an_unkept_unknown_outcome_end_journals_nothing(
     );
     assert_eq!(after, before, "the chain changed: {next}");
     assert_eq!(setup.called("refund"), 1, "the refund was sent again");
-    assert_eq!(code_of(&next), "unknown_run", "{next}");
-    // An end the journal cannot give again (`unknown_outcome`) has its row
-    // removed, and the answer is `unknown_run`, as for a run with no row
-    // (item 4 of the delta read; item 7's row-removed branch).
-    assert_eq!(row, None, "the row of an end of another kind stays");
+    // An end that let the call out is never answered as "no run" (the
+    // architect's ruling on #466 at `30ecad76`, question 2), though its
+    // request is gone; the answer is kept on the row.
+    ended_after_sending(&next, &run, "svc.refund", "the third claimer");
+    assert_eq!(row, Some((true, true)), "the row does not keep the answer");
 }
 
 /// The config line that makes `svc.transfer`, whose answer takes 5 s, a
@@ -6938,17 +6938,26 @@ async fn app_006_a_run_with_a_later_call_out_ends_unknown_outcome_at_it_though_i
 /// claimer (a script's replay, a plan's continuation, a one-call run's
 /// send) finds the end in the chain it reads under its claim: it replays
 /// nothing, sends nothing and journals nothing, so the chain is the same
-/// after it. The end is of a kind the journal cannot give again. A
-/// script's row is removed and the answer is `unknown_run`; a one-call
-/// run, whose call was sent, answers `unknown_outcome`, kept on its row.
-/// Before, a script was replayed after its end, and a one-call run
-/// journaled a second one.
+/// after it. The end is of a kind the journal cannot give again, and the
+/// run let calls out, so the answer is `unknown_outcome`, naming the
+/// lowest of them and kept on the row: never `unknown_run`, which would
+/// invite the caller to send them again (the architect's ruling on #466 at
+/// `30ecad76`, question 2). The claimer is a `resume_run` or, `again`, the
+/// same script or call sent again; the one after it gets the same answer,
+/// from the row. Before, a script was replayed after its end, and a
+/// one-call run journaled a second one.
 #[rstest::rstest]
-#[case::script(Stored::Script)]
-#[case::plan(Stored::Plan)]
-#[case::call(Stored::Call)]
+#[case::script(Stored::Script, false)]
+#[case::script_sent_again(Stored::Script, true)]
+#[case::plan(Stored::Plan, false)]
+#[case::plan_sent_again(Stored::Plan, true)]
+#[case::call(Stored::Call, false)]
+#[case::call_sent_again(Stored::Call, true)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn app_006_a_claimer_of_each_kind_that_finds_an_end_replays_nothing(#[case] kind: Stored) {
+async fn app_006_a_claimer_of_each_kind_that_finds_an_end_replays_nothing(
+    #[case] kind: Stored,
+    #[case] again: bool,
+) {
     let setup = Setup::new("code", "0s");
     let (child, client) = setup.serve().await;
     let (run, id) = kind.store(&setup, &client).await;
@@ -6975,7 +6984,22 @@ async fn app_006_a_claimer_of_each_kind_that_finds_an_end_replays_nothing(#[case
     claimed_by_a_stopped_claimer(setup.path(), &run).await;
     let before = chain(setup.path(), &run).await;
     let (child, client) = setup.serve().await;
-    let next = resume_run(&client, Some("c1"), &run).await;
+    let script = |code: &'static str| {
+        call_within(
+            PAST_THE_SHORT_WAIT,
+            &client,
+            Some("c1"),
+            "execute_code",
+            json!({"code": code}),
+        )
+    };
+    let next = match (again, kind) {
+        (false, _) => resume_run(&client, Some("c1"), &run).await,
+        (true, Stored::Script) => script(SCRIPT).await,
+        (true, Stored::Plan) => script(PLANNED).await,
+        (true, Stored::Call) => refund(&client, Some("c1"), "o-1").await,
+    };
+    let second = resume_run(&client, Some("c1"), &run).await;
     stop(child, client).await;
     let after = chain(setup.path(), &run).await;
     assert_eq!(after, before, "{kind:?}: the chain changed: {next}");
@@ -6984,14 +7008,146 @@ async fn app_006_a_claimer_of_each_kind_that_finds_an_end_replays_nothing(#[case
         1,
         "{kind:?}: the refund was sent again"
     );
-    let (code, row) = match kind {
-        Stored::Script | Stored::Plan => ("unknown_run", None),
-        Stored::Call => ("unknown_outcome", Some((true, true))),
+    // `svc.ping()` is the first call of the script and of the plan's.
+    let first = match kind {
+        Stored::Script | Stored::Plan => "svc.ping",
+        Stored::Call => "svc.refund",
     };
-    assert_eq!(code_of(&next), code, "{kind:?}: {next}");
+    ended_after_sending(&next, &run, first, &format!("{kind:?}, again: {again}"));
+    assert_eq!(
+        second["structuredContent"], next["structuredContent"],
+        "{kind:?}: the second asker's answer"
+    );
     assert_eq!(
         stored_row(setup.path(), &run).await,
-        row,
-        "{kind:?}: the row"
+        Some((true, true)),
+        "{kind:?}: the row does not keep the answer"
+    );
+}
+
+/// `answer` says that run `run` ended after it let calls out, the lowest
+/// of them to `tool`, and that its answer is not given again:
+/// `unknown_outcome` with the details its other forms have (the
+/// architect's ruling on #466 at `30ecad76`, question 2).
+fn ended_after_sending(answer: &Value, run: &str, tool: &str, what: &str) {
+    assert_eq!(code_of(answer), "unknown_outcome", "{what}: {answer}");
+    let details = &answer["structuredContent"]["details"];
+    assert_eq!(details["run_id"], run, "{what}: {answer}");
+    assert_eq!(details["tool"], tool, "{what}: {answer}");
+    assert!(details["seq"].is_u64(), "{what}: {answer}");
+}
+
+/// The architect's ruling on #466 at `30ecad76`, question 2, for a
+/// script's `requestState` retry: a script, stored at its call's ask or at
+/// its plan, is retried to its end and its answer is then not kept. The
+/// same retry again finds the end: `unknown_outcome`, the refund sent
+/// once, the chain unchanged; the retry after it gets the same answer from
+/// the row.
+#[rstest::rstest]
+#[case::call(Retried::Call)]
+#[case::plan(Retried::Plan)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_request_state_retry_of_an_ended_script_that_sent_a_call_answers_unknown_outcome(
+    #[case] kind: Retried,
+) {
+    let setup = Setup::mcp("code", "0s");
+    let (child, client) = setup.serve_answering().await;
+    let script = match kind {
+        Retried::Plan => PLANNED_REFUND,
+        Retried::Call | Retried::Sibling => {
+            "for _ in range(1):\n    svc.refund(order='o-1')\nprint('done')\n"
+        }
+    };
+    let mut asked = input_required(once(&client, execute(script)).await);
+    let (message, state) = the_request(&asked);
+    if matches!(kind, Retried::Call) && message.contains("Plan approval needed") {
+        asked = input_required(once(&client, retry(execute(script), &state, approve())).await);
+    }
+    let (_, state) = the_request(&asked);
+    let pending = setup.wait_pending(1).await;
+    let run = pending[0]["run_id"].as_str().expect("run_id").to_owned();
+    assert_eq!(
+        pending[0]["kind"] == "plan",
+        matches!(kind, Retried::Plan),
+        "{kind:?}: {pending:?}"
+    );
+    if matches!(kind, Retried::Call) {
+        setup.suspended(&run).await;
+    }
+    // On a `serve` that did not ask, so the retry runs the stored run.
+    stop_answering(child, client).await;
+    let (child, client) = setup.serve_answering().await;
+    let ended = complete(once(&client, retry(execute(script), &state, approve())).await);
+    stop_answering(child, client).await;
+    assert_ne!(ended.is_error, Some(true), "{kind:?}: {ended:?}");
+    assert_eq!(ends(setup.path(), &run).await.len(), 1, "{kind:?}: its end");
+    claimed_by_a_stopped_claimer(setup.path(), &run).await;
+    let before = chain(setup.path(), &run).await;
+    let (child, client) = setup.serve_answering().await;
+    let next = complete(once(&client, retry(execute(script), &state, approve())).await);
+    let second = complete(once(&client, retry(execute(script), &state, approve())).await);
+    stop_answering(child, client).await;
+    let next = serde_json::to_value(next).expect("json");
+    let second = serde_json::to_value(second).expect("json");
+    let after = chain(setup.path(), &run).await;
+    assert_eq!(after, before, "{kind:?}: the chain changed: {next}");
+    assert_eq!(setup.called("refund"), 1, "{kind:?}: the refund");
+    ended_after_sending(&next, &run, "svc.refund", &format!("{kind:?}"));
+    assert_eq!(
+        second["structuredContent"], next["structuredContent"],
+        "{kind:?}: the second asker's answer"
+    );
+}
+
+/// The guard of the same ruling: a run that ended and let nothing out
+/// answers `unknown_run`, as before, and its row is removed. The policy
+/// denies the refund by the time the approved run resumes, so the run ends
+/// with that denial, an end the journal cannot give again. Nothing was
+/// sent, so making it again is safe.
+#[rstest::rstest]
+#[case::script(true)]
+#[case::call(false)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_an_ended_run_that_let_nothing_out_answers_unknown_run(#[case] script: bool) {
+    let what = if script { "script" } else { "call" };
+    let setup = Setup::new("code", "0s");
+    let (child, client) = setup.serve().await;
+    let answer = if script {
+        let code = "for _ in range(1):\n    svc.refund(order='o-1')\nprint('done')\n";
+        setup.past_plans(&client, "c1", code).await
+    } else {
+        refund(&client, Some("c1"), "o-1").await
+    };
+    let (run, id) = waiting(&answer);
+    stop(child, client).await;
+    setup.approve(&id).await;
+    let config = setup.path().join("callgate.toml");
+    let text = std::fs::read_to_string(&config).expect("config");
+    let denies = text.replacen("verdict = \"ask\"", "verdict = \"deny\"", 1);
+    assert_ne!(denies, text, "no rule asks");
+    std::fs::write(&config, denies).expect("write the config");
+    let (child, client) = setup.serve().await;
+    let ended = resume_run(&client, Some("c1"), &run).await;
+    stop(child, client).await;
+    assert_eq!(ended["isError"], json!(true), "{what}: {ended}");
+    let before = chain(setup.path(), &run).await;
+    assert_eq!(ends(setup.path(), &run).await.len(), 1, "{what}: its end");
+    assert!(
+        !before.iter().any(|(kind, data)| {
+            *kind == callgate_journal::EntryKind::Decision && data["verdict"] == "allow"
+        }),
+        "{what}: a call was let out: {before:?}"
+    );
+    claimed_by_a_stopped_claimer(setup.path(), &run).await;
+    let (child, client) = setup.serve().await;
+    let next = resume_run(&client, Some("c1"), &run).await;
+    stop(child, client).await;
+    assert_eq!(chain(setup.path(), &run).await, before, "{what}: {next}");
+    assert_eq!(setup.called("refund"), 0, "{what}: the refund was sent");
+    assert_eq!(code_of(&next), "unknown_run", "{what}: {next}");
+    assert_eq!(
+        stored_row(setup.path(), &run).await,
+        None,
+        "{what}: its row"
     );
 }
