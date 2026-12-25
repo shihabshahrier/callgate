@@ -26,18 +26,72 @@ the definition: a changed definition is a new image, never a stale one.
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import hashlib
 import ipaddress
 import json
 import os
+import re
 import secrets
 import shutil
+import stat
 import subprocess
 import time
+from collections.abc import Callable, Collection, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from callgate_bench import redact
+
 DOCKER_ENV = "CALLGATE_BENCH_DOCKER"
+# The label every container and network of the bench carries; its value is
+# the attempt that made it (D6 of the architect's review of #395).
+LABEL = "callgate-bench"
+
+# Where the attempts' locks are: one place for the box's one docker daemon,
+# whatever TMPDIR a run has, and one directory for each user. The tests, whose
+# docker is a stand-in of each one's own, name another in ``LOCKS_ENV``; two
+# runs against one daemon must never have two.
+LOCKS_ENV = "CALLGATE_BENCH_LOCKS"
+LOCKS = Path("/tmp") / f"callgate-bench-locks-{os.getuid()}"
+
+
+def label_name(*parts: str) -> str:
+    """An attempt's name from ``parts``: its label's value, and what its raw
+    files go by."""
+    return re.sub(r"[^A-Za-z0-9._-]", "-", "-".join(parts)).strip("-.") or "attempt"
+
+
+@contextlib.contextmanager
+def attempt_lock(label: str) -> Iterator[None]:
+    """Holds ``label``, an attempt's, while the attempt runs (R-b of the
+    architect's delta read of #395): an attempt removes what carries its
+    label before it makes anything, so a second live run of the same
+    attempt would remove the first one's containers. ``Unrunnable`` when
+    another run holds it. The kernel lets it go when its process ends,
+    killed or not; the file stays, since removing it would let two runs
+    hold one name."""
+    locks = Path(os.environ.get(LOCKS_ENV) or LOCKS)
+    try:
+        locks.mkdir(mode=0o700, exist_ok=True)
+        found = locks.lstat()
+        if not stat.S_ISDIR(found.st_mode) or found.st_uid != os.getuid():
+            raise Unrunnable(f"{locks} is not a directory of this user's")
+        path = locks / f"{hashlib.sha256(label.encode('utf-8')).hexdigest()}.lock"
+        held = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    except OSError as error:
+        raise Unrunnable(f"the lock of the attempt {label} cannot be opened: {error}") from error
+    try:
+        try:
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as error:
+            raise Unrunnable(f"another run of this attempt is live ({LABEL}={label})") from error
+        yield
+    finally:
+        os.close(held)
+
+
 CONTAINERS = Path(__file__).resolve().parents[2] / "containers"
 IMAGE_PREFIX = "callgate-bench"
 # The tag of an image whose definition does not exist yet.
@@ -78,6 +132,7 @@ NETWORKS = ("none", "egress")
 # Limits for one server's container.
 PIDS_LIMIT = "256"
 MEMORY_LIMIT = "2g"
+CPU_LIMIT = "2"
 # How long `docker image inspect` may take.
 INSPECT_TIMEOUT_S = 60.0
 
@@ -141,6 +196,7 @@ def build(docker: str, suite: str, part: str) -> str:
         done = subprocess.run(
             [docker, "build", "-t", image, str(directory)],
             stdin=subprocess.DEVNULL,
+            env=docker_environment(),
             timeout=BUILD_TIMEOUT_S,
             check=False,
         )
@@ -202,14 +258,92 @@ def docker_argv(
         PIDS_LIMIT,
         "--memory",
         MEMORY_LIMIT,
+        "--cpus",
+        CPU_LIMIT,
         "--user",
         f"{os.getuid()}:{os.getgid()}",
         "--label",
-        f"callgate-bench={label}",
+        f"{LABEL}={label}",
     ]
     for source, target in spec.mounts:
         argv += ["--mount", f"type=bind,src={attempt_dir / source},dst={target}"]
     return [*argv, spec.image, *spec.argv]
+
+
+# What the docker CLI reads from its environment; nothing else of the
+# host's reaches it (F12 of the architect's review of #395): no key, and no
+# HOME but the host's, so its configuration is in a directory no container
+# of the bench can write (D4).
+DOCKER_ENVIRONMENT = (
+    "PATH",
+    "HOME",
+    "XDG_RUNTIME_DIR",
+    "DOCKER_HOST",
+    "DOCKER_CONTEXT",
+    "DOCKER_CONFIG",
+    "DOCKER_CERT_PATH",
+    "DOCKER_TLS_VERIFY",
+    "DOCKER_API_VERSION",
+    # The MCP stdio client adds these four, with HOME and PATH, to the
+    # environment of the command it runs, the runner's `docker start -ai`
+    # (`mcp.client.stdio.DEFAULT_INHERITED_ENV_VARS`); every other docker
+    # command gets them too, so each has the same environment. None holds
+    # a secret or chooses a daemon.
+    "LOGNAME",
+    "SHELL",
+    "TERM",
+    "USER",
+)
+
+
+def docker_environment(extra: dict[str, str] | None = None) -> dict[str, str]:
+    """The environment of every ``docker`` command of the bench: the host's
+    ``DOCKER_ENVIRONMENT``, and ``extra`` (an attempt's secrets, which its
+    containers take by name)."""
+    return {
+        **{key: os.environ[key] for key in DOCKER_ENVIRONMENT if key in os.environ},
+        **(extra or {}),
+    }
+
+
+def default_daemon_problem() -> str | None:
+    """Why a server callgate starts by ``docker`` would not reach the daemon
+    the bench's own commands use, or ``None``. callgate gives its child none
+    of docker's variables, so the child is on the default daemon: a round
+    with such a server runs only when docker's own settings name no other
+    (D4 of the architect's delta read of #395)."""
+    for name in ("DOCKER_HOST", "DOCKER_CONTEXT"):
+        if os.environ.get(name):
+            return (
+                f"{name} is set, and callgate does not pass it to the servers it starts by"
+                " docker, so they would run on another daemon than the bench uses: unset it"
+            )
+    directory = os.environ.get("DOCKER_CONFIG")
+    path = (Path(directory) if directory else Path.home() / ".docker") / "config.json"
+    try:
+        settings = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as error:
+        return f"docker's settings, {path}, cannot be read: {error}"
+    current = settings.get("currentContext") if isinstance(settings, dict) else None
+    if current in (None, "", "default"):
+        return None
+    return (
+        f"docker's current context is {current!r} ({path}), and the servers callgate starts by"
+        " docker must run on the default one: `docker context use default`"
+    )
+
+
+def docker_version(docker: str) -> str | None:
+    """The version of the daemon the bench uses, or ``None`` when it does not
+    say: the round records it, and the report names it (item 7 of the
+    architect's second comment of the delta read of #395)."""
+    try:
+        said = _docker(docker, "version", "--format", "{{.Server.Version}}").strip()
+    except Unrunnable:
+        return None
+    return said if re.fullmatch(r"[0-9A-Za-z][0-9A-Za-z.+~-]{0,63}", said) else None
 
 
 def missing_images(docker: str, images: list[str]) -> list[str]:
@@ -220,6 +354,7 @@ def missing_images(docker: str, images: list[str]) -> list[str]:
             done = subprocess.run(
                 [docker, "image", "inspect", image],
                 stdin=subprocess.DEVNULL,
+                env=docker_environment(),
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 timeout=INSPECT_TIMEOUT_S,
@@ -437,6 +572,7 @@ def _docker(docker: str, *args: str, stderr_too: bool = False) -> str:
         done = subprocess.run(
             [docker, *args],
             stdin=subprocess.DEVNULL,
+            env=docker_environment(),
             capture_output=True,
             text=True,
             timeout=DOCKER_TIMEOUT_S,
@@ -445,9 +581,163 @@ def _docker(docker: str, *args: str, stderr_too: bool = False) -> str:
     except (OSError, subprocess.SubprocessError) as err:
         raise Unrunnable(f"docker {args[0]} {args[1]} failed: {err}") from err
     if done.returncode != 0:
-        first = (done.stderr.strip().splitlines() or [""])[0][:300]
+        first = redact.cut((done.stderr.strip().splitlines() or [""])[0])
         raise Unrunnable(f"docker {args[0]} {args[1]} exited {done.returncode}: {first}")
     return done.stdout + done.stderr if stderr_too else done.stdout
+
+
+# A function that runs one docker command, as ``docker <args>``, and
+# returns it done: ``docker_runner``'s, or an MCPSecBench attempt's, whose
+# environment holds the attempt's secrets.
+DockerRun = Callable[..., subprocess.CompletedProcess[str]]
+
+# What a listing prints for each container or network: its id, its name and
+# its label's value, separated by tabs.
+_LISTED = {
+    "container": "{{.ID}}\t{{.Names}}\t{{.Label " + f'"{LABEL}"' + "}}",
+    "network": "{{.ID}}\t{{.Name}}\t{{.Label " + f'"{LABEL}"' + "}}",
+}
+
+
+@dataclass(frozen=True)
+class Labelled:
+    """A container or a network that carries the bench's label."""
+
+    kind: str  # "container" or "network"
+    id: str
+    name: str
+    value: str  # the label's value: the attempt that made it
+
+
+@dataclass(frozen=True)
+class Reaped:
+    """What ``reap`` removed, and what it could not remove, each a line
+    that names it."""
+
+    removed: list[Labelled]
+    problems: list[str]
+
+
+def docker_runner(docker: str) -> DockerRun:
+    """Runs ``docker`` as every other docker command of the bench is run:
+    with ``docker_environment()``, no stdin and the time limit."""
+
+    def run(*args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [docker, *args],
+            stdin=subprocess.DEVNULL,
+            env=docker_environment(),
+            capture_output=True,
+            text=True,
+            timeout=DOCKER_TIMEOUT_S,
+            check=False,
+        )
+
+    return run
+
+
+_DOCKER_ID = re.compile(r"[0-9a-f]{12,64}")
+
+
+def labelled(run: DockerRun, value: str | None = None) -> list[Labelled]:
+    """Every container, in any state, then every network, that carries the
+    bench's label; with ``value``, only those whose label is exactly
+    ``value`` (D6 of the architect's review of #395). ``Unrunnable`` when
+    docker cannot list them, or lists what was not asked for."""
+    selector = LABEL if value is None else f"{LABEL}={value}"
+    found = []
+    for kind, command in (
+        ("container", ("ps", "-a", "--no-trunc")),
+        ("network", ("network", "ls", "--no-trunc")),
+    ):
+        what = f"docker {' '.join(command[:2])}"
+        args = (*command, "--filter", f"label={selector}", "--format", _LISTED[kind])
+        try:
+            done = run(*args)
+        except (OSError, subprocess.SubprocessError) as err:
+            raise Unrunnable(f"{what} failed: {err}") from err
+        if done.returncode != 0:
+            first = redact.cut((done.stderr.strip().splitlines() or [""])[0])
+            raise Unrunnable(f"{what} exited {done.returncode}: {first}")
+        for line in done.stdout.splitlines():
+            fields = line.split("\t")
+            # An id is hex: nothing else goes on a removal's command line.
+            if len(fields) != 3 or not _DOCKER_ID.fullmatch(fields[0]) or not fields[1]:
+                raise Unrunnable(
+                    f"{what} printed a line the bench cannot read: {redact.cut(line, 200)!r}"
+                )
+            one = Labelled(kind, *fields)
+            if value is not None and one.value != value:
+                raise Unrunnable(
+                    f"{what} listed {kind} {one.name} under {LABEL}={one.value!r}"
+                    f" when asked for {value!r}"
+                )
+            found.append(one)
+    return found
+
+
+def reap_all(run: DockerRun) -> tuple[Reaped, list[str]]:
+    """``reap`` for every label the bench made, but those whose attempt is
+    live; and those labels. Each other label is held while it is reaped, and
+    one that appears after they were listed is left alone."""
+    live = []
+    with contextlib.ExitStack() as holding:
+        held = set()
+        for value in dict.fromkeys(one.value for one in labelled(run)):
+            try:
+                holding.enter_context(attempt_lock(value))
+            except Unrunnable:
+                live.append(value)
+            else:
+                held.add(value)
+        return reap(run, only=held), live
+
+
+def reap(run: DockerRun, value: str | None = None, only: Collection[str] | None = None) -> Reaped:
+    """Removes what ``labelled`` lists, each by its id: the containers
+    first, so a network is removed once nothing of the bench is on it. One
+    that cannot be removed is a problem, and the rest are still removed; one
+    that went away meanwhile counts as removed. ``Unrunnable`` when the
+    listing fails, before anything is removed. With ``only``, what carries
+    another label is left."""
+    removed, problems = [], []
+    for one in labelled(run, value):
+        if only is not None and one.value not in only:
+            continue
+        args = ("rm", "-f", one.id) if one.kind == "container" else ("network", "rm", one.id)
+        try:
+            done = run(*args)
+        except (OSError, subprocess.SubprocessError) as err:
+            problems.append(f"{one.kind} {one.name} ({LABEL}={one.value}): {err}")
+            continue
+        if done.returncode != 0 and not _gone(done.stderr, one.kind):
+            first = redact.cut((done.stderr.strip().splitlines() or [""])[0])
+            problems.append(f"{one.kind} {one.name} ({LABEL}={one.value}): {first}")
+            continue
+        removed.append(one)
+    return Reaped(removed, problems)
+
+
+def _gone(stderr: str, kind: str) -> bool:
+    """Whether the removal of a ``kind``, a container or a network, failed
+    only because that one is gone already, or is being removed (a ``--rm``
+    container that ended)."""
+    if kind == "container":
+        return "No such container" in stderr or "is already in progress" in stderr
+    return "No such network" in stderr or ("network" in stderr and "not found" in stderr)
+
+
+def image_id(docker: str, image: str) -> str:
+    """The built id of ``image``, ``sha256:<hex>`` (``docker image inspect
+    --format {{.Id}}``): what a record names, since a tag can be moved (F10
+    of the architect's review of #395). ``Unrunnable`` when it is not built
+    or docker gives no id."""
+    found = _docker(docker, "image", "inspect", "--format", "{{.Id}}", image).strip()
+    if not re.fullmatch(r"sha256:[0-9a-f]{64}", found):
+        raise Unrunnable(
+            f"docker image inspect {image}: no image id, got {redact.cut(found, 80)!r}"
+        )
+    return found
 
 
 def docker_subnets(docker: str) -> list[str]:
@@ -482,7 +772,7 @@ class Egress:
             "create",
             "--internal",
             "--label",
-            f"callgate-bench={self.label}",
+            f"{LABEL}={self.label}",
             self.network,
         )
         self.created = True
@@ -509,10 +799,12 @@ class Egress:
             PIDS_LIMIT,
             "--memory",
             MEMORY_LIMIT,
+            "--cpus",
+            CPU_LIMIT,
             "--user",
             f"{os.getuid()}:{os.getgid()}",
             "--label",
-            f"callgate-bench={self.label}",
+            f"{LABEL}={self.label}",
             "--mount",
             f"type=bind,src={config},dst=/etc/squid/squid.conf,readonly",
             "--mount",

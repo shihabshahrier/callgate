@@ -5,7 +5,7 @@
 //! that stub. The fan shape is never built above fan 5 (#349).
 
 use std::process::Stdio;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use callgate_testkit::Revision;
 use callgate_testkit::stdio::{Scenario, StdioMock};
@@ -16,7 +16,13 @@ use rmcp::transport::async_rw::TransportAdapterAsyncRW;
 use serde_json::{Map, Value, json};
 use tokio::process::Command;
 
-const LIMIT: Duration = Duration::from_secs(60);
+/// A hang guard, not a budget (#452): how long any one step may take, here
+/// and in `tools show`, before the test gives up on it. That the stub
+/// generator stopped at its visit budget is told by what it wrote: the
+/// `Any` stub with its reason is written only past the budget. The visits
+/// and the time are bounded in `callgate-catalog`'s `stub_budget`, where no
+/// process start or busy box is part of them.
+const HANG_GUARD: Duration = Duration::from_secs(60);
 
 /// `svc`'s credential, `secret:svc-token`: a loaded secret, which also
 /// appears in the fanned schema's text (tester's review of #353).
@@ -43,10 +49,9 @@ fn fanned() -> Value {
     json!({"type": "object", "properties": {"p": {"$ref": "#/$defs/a0"}}, "$defs": defs})
 }
 
-/// Each call's answer as text, and how long it took.
+/// Each call's answer as text.
 struct Answer {
     text: String,
-    took: Duration,
 }
 
 /// Starts `serve` in code mode with a server `svc` offering `fanned` and a
@@ -127,7 +132,7 @@ async fn served_with(schemas: Value, calls: &[(&str, Value)]) -> Served {
             child.stdin.take().expect("stdin"),
         ));
     let client = tokio::time::timeout(
-        LIMIT,
+        HANG_GUARD,
         rmcp::serve_client_with_lifecycle((), transport, Revision::V2026_07_28.lifecycle()),
     )
     .await
@@ -138,15 +143,13 @@ async fn served_with(schemas: Value, calls: &[(&str, Value)]) -> Served {
         let Value::Object(arguments) = arguments.clone() else {
             panic!("arguments must be an object")
         };
-        let started = Instant::now();
         let answer = tokio::time::timeout(
-            LIMIT,
+            HANG_GUARD,
             client.call_tool(
                 CallToolRequestParams::new((*name).to_owned()).with_arguments(arguments),
             ),
         )
         .await;
-        let took = started.elapsed();
         let text = match answer {
             Ok(Ok(result)) => format!(
                 "result: {}",
@@ -155,14 +158,13 @@ async fn served_with(schemas: Value, calls: &[(&str, Value)]) -> Served {
             Ok(Err(error)) => format!("error: {error}"),
             Err(_) => "no answer in 60 s".to_owned(),
         };
-        answers.push(Answer { text, took });
+        answers.push(Answer { text });
     }
     tokio::time::sleep(Duration::from_millis(500)).await;
     let running = child.try_wait().expect("status").is_none();
     drop(client);
-    let started = Instant::now();
     let show = tokio::time::timeout(
-        LIMIT,
+        HANG_GUARD,
         Command::new(env!("CARGO_BIN_EXE_callgate"))
             .args(["tools", "show", "svc.fanned", "--json"])
             .current_dir(dir.path())
@@ -190,7 +192,6 @@ async fn served_with(schemas: Value, calls: &[(&str, Value)]) -> Served {
             Ok(Err(error)) => format!("error: {error}"),
             Err(_) => "no answer in 60 s".to_owned(),
         },
-        took: started.elapsed(),
     };
     Served {
         answers,
@@ -202,7 +203,7 @@ async fn served_with(schemas: Value, calls: &[(&str, Value)]) -> Served {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn typ_001_serve_runs_a_script_and_shows_get_tool_with_a_tool_over_the_stub_budget() {
     // Criterion 3: with `svc.fanned` listed, `execute_code` runs a script
-    // that does not call it, and prints, within 5 s; `get_tool` for it
+    // that does not call it, and prints; `get_tool` for it
     // answers with the schema and the `Any` stub. Before the budget, the
     // stub generator made about 390,000 visits on a tokio worker first.
     let (answers, running) = serve_and_calls(&[
@@ -222,11 +223,6 @@ async fn typ_001_serve_runs_a_script_and_shows_get_tool_with_a_tool_over_the_stu
     );
     let script = &answers[0];
     assert!(script.text.contains("still here"), "{}", script.text);
-    assert!(
-        script.took < Duration::from_secs(5),
-        "the script took {:?}",
-        script.took
-    );
     let shown = &answers[1];
     assert!(
         shown.text.contains("def fanned() -> Any:"),
@@ -243,11 +239,6 @@ async fn typ_001_serve_runs_a_script_and_shows_get_tool_with_a_tool_over_the_stu
         "the schema itself is shown: {}",
         shown.text
     );
-    assert!(
-        shown.took < Duration::from_secs(5),
-        "get_tool took {:?}",
-        shown.took
-    );
     let plain = &answers[2];
     assert!(plain.text.contains("def plain("), "{}", plain.text);
     assert!(
@@ -262,7 +253,7 @@ async fn typ_001_every_way_to_a_tool_over_the_stub_budget_answers_in_time_and_re
     // Tester's review of #353. #349 names four callers of the stub
     // generator: `execute_code` and `get_tool` (criterion 3, above), and
     // `search_tools` with signatures and `callgate tools show`. Each answers
-    // within 5 s with the `Any` stub. `get_tool` now shows the schemas
+    // with the `Any` stub. `get_tool` now shows the schemas
     // themselves "as listed and redacted": the fanned schema's text holds
     // `svc`'s loaded secret, which no answer may carry (CRD-003). A plain
     // tool's `get_tool` is unchanged: one text block, no schemas.
@@ -284,11 +275,6 @@ async fn typ_001_every_way_to_a_tool_over_the_stub_budget_answers_in_time_and_re
             answer.text.contains("fanned()") && answer.text.contains("Any"),
             "{what}: {}",
             answer.text
-        );
-        assert!(
-            answer.took < Duration::from_secs(5),
-            "{what} took {:?}",
-            answer.took
         );
         assert!(!answer.text.contains(SECRET), "{what}: {}", answer.text);
     }
@@ -323,11 +309,6 @@ async fn typ_001_every_way_to_a_tool_over_the_stub_budget_answers_in_time_and_re
             && tools_show.text.contains("too large to describe"),
         "{}",
         tools_show.text
-    );
-    assert!(
-        tools_show.took < Duration::from_secs(5),
-        "tools show took {:?}",
-        tools_show.took
     );
     assert!(!tools_show.text.contains(SECRET), "{}", tools_show.text);
 }
