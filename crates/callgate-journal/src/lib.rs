@@ -2946,8 +2946,10 @@ impl Writer {
                     // `arguments` do, and `redacted` says so (item 1 of the
                     // architect's source read of #509). They come from the
                     // stored row as it is, so an entry may be any JSON
-                    // value: an object has its `value` redacted, and any
-                    // other entry is redacted whole (B of the delta read).
+                    // value: an object has its `value` redacted, then goes
+                    // through the redaction whole, so a secret under any
+                    // other key is not kept either; any other entry is
+                    // redacted whole (B of the delta read, and its answer).
                     for (key, entries) in
                         [("positional", &site.positional), ("mapping", &site.mapping)]
                     {
@@ -2969,7 +2971,9 @@ impl Writer {
                                     touched |= redacted;
                                     *value = redone;
                                 }
-                                entry
+                                let (whole, redacted) = self.redact_arguments(&entry);
+                                touched |= redacted;
+                                whole
                             })
                             .collect();
                         data[key] = Value::Array(redone);
