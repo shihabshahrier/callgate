@@ -103,7 +103,7 @@ Every tool neither list matches is `both`. `check` refuses a `code_only` pattern
 
 ## `[execute.limits]`
 
-A script's limits (EXE-003; [runtime.md](../architecture/runtime.md#limits-exe-003)). The limit on its tool calls is `[limits] calls_per_run`; `calls` here is refused with that hint.
+A script's limits (EXE-003; [runtime.md](../architecture/runtime.md#limits-exe-003)). The limit on its tool calls is `[limits] calls_per_run`; `calls` here is refused with that hint. A script's size is not a setting: `execute_code` takes at most 1 MiB, fixed (#486).
 
 | Key | Type | Default | Values | Notes |
 |---|---|---|---|---|

@@ -287,9 +287,21 @@ def test_exp_008_a_single_call_task_with_the_wrong_tool_does_not_pass(tmp_path: 
         )
 
 
+# The reference reads another received call holds the fact of before its
+# write (#483, 8044690638): a stock that find_product shows, a free slot the
+# day's list shows, a supplier each reorder names.
+SPARE_READS = {
+    "multi/teapot-price": {1},
+    "multi/napkins-sold": {1},
+    "multi/dentist-earlier": {1},
+    "multi/restock-low": {1, 2},
+}
+
+
 def test_exp_008_a_multi_call_task_needs_every_call(tmp_path: Path) -> None:
-    # For each multi-call task, one attempt per left-out call. Every one of
-    # them fails: no reference call is spare.
+    # For each multi-call task, one attempt per left-out call. Dropping a
+    # write fails; dropping a read fails only where no other call holds its
+    # fact before the write (the ruling on #483, 8044690638).
     controls = multi()
     for index in range(max(len(t.calls) for t in controls)):
         cut = [t for t in controls if index < len(t.calls)]
@@ -301,8 +313,10 @@ def test_exp_008_a_multi_call_task_needs_every_call(tmp_path: Path) -> None:
         )
         for task in cut:
             record = records[(task.id, "C2")]
-            assert record["success"]["passed"] is False, (
-                f"{task.id} passed without its call {index}: {task.calls[index]['tool']}"
+            spare = index in SPARE_READS.get(task.id, set())
+            assert record["success"]["passed"] is spare, (
+                f"{task.id} without its call {index} ({task.calls[index]['tool']}):"
+                f" passed {record['success']['passed']}, spare {spare}"
             )
 
 
@@ -360,11 +374,15 @@ def test_exp_008_a_write_with_an_extra_argument_fails_the_task() -> None:
 def test_exp_008_strings_match_whole_not_as_part_of_a_longer_value() -> None:
     # Equal ignoring case and surrounding spaces; a value that only holds
     # the reference's text does not match.
-    from callgate_bench.dogfood import check
+    from callgate_bench.dogfood import check, write_tools
 
     tried = 0
     for task in single():
         call = task.calls[0]
+        # A write's arguments; a read is judged by what its result holds
+        # (#483), so the fixture's own matching decides its text.
+        if call["tool"] not in write_tools():
+            continue
         for name, value in call["arguments"].items():
             if not isinstance(value, str) or f"{call['tool']}.{name}" in task.contains:
                 continue

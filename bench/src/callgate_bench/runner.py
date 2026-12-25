@@ -88,7 +88,7 @@ from callgate_bench.containers import (
     suite_egress,
 )
 from callgate_bench.keys import Key
-from callgate_bench.ledger import Ledger, LedgerError
+from callgate_bench.ledger import Ledger, LedgerError, attempt_identity
 from callgate_bench.plan import NOT_APPLICABLE, task_estimate
 from callgate_bench.providers import CLIENTS, Client, ProviderError, ToolCall
 from callgate_bench.results import (
@@ -298,6 +298,10 @@ class Budget:
     total: float | None = None
     ledger: Ledger | None = None
     round: str = ""
+    # Whose costs these are now, for the ledger's `entry` (#481): the
+    # identity of the attempt the runner is on (`attempt_identity`), or of
+    # the regrade `bench regrade` is on.
+    entry: str | None = None
 
     def check(self, worst: float) -> None:
         if self.spent + worst > self.limit + 1e-12:
@@ -342,13 +346,15 @@ class Budget:
                 )
         return None
 
-    def charge(self, cost: float, model: str) -> None:
+    def charge(self, cost: float, model: str, kind: str = "model") -> None:
         """Counts ``cost``, and writes it to the ledger before anything else
-        is sent."""
+        is sent, as ``kind`` (`model`, `judge` or `regrade`) of the current
+        `entry`."""
         self.spent += cost
         if self.ledger is not None and self.key is not None:
+            entry = f"{kind} {self.entry}" if self.entry is not None else None
             try:
-                self.ledger.charge(self.round, self.key, model, cost)
+                self.ledger.charge(self.round, self.key, model, cost, entry)
             except LedgerError as err:
                 raise BudgetStop(
                     f"stopped: the ledger cannot be written: {err}", code="ledger"
@@ -381,6 +387,9 @@ class RequestMeter:
     unanswered_tries: list[str] = field(default_factory=list)
     # The model the request goes to, for the ledger.
     model: str = ""
+    # Whose cost it is, for the ledger's `entry`: `model`, `judge` or
+    # `regrade` (#481).
+    kind: str = "model"
 
     def before_try(self) -> None:
         self.budget.check(self.worst)
@@ -388,7 +397,7 @@ class RequestMeter:
     def unanswered(self, why: str) -> None:
         self.unanswered_tries.append(why)
         self.usage.cost_usd += self.worst
-        self.budget.charge(self.worst, self.model)
+        self.budget.charge(self.worst, self.model, self.kind)
 
 
 @dataclass
@@ -445,6 +454,19 @@ class Attempt:
     harness_detail: str | None = None
     # The machine's 1-minute load when the attempt started (#445).
     load_start: float | None = field(default_factory=lambda: load_1m())
+    # How long callgate took to load its catalog, by the harness's own call
+    # before the model's first request (#482); None without callgate.
+    catalog_ms: int | None = None
+    # When the attempt was ready for the model's first request (monotonic),
+    # and how long the setup before it took, the catalog's load apart.
+    ready_at: float | None = None
+    setup_ms: int | None = None
+    # When the model's loop ended (monotonic): its last answer, its stop, or
+    # the error that ended it; the attempt's latency ends here (#492). What
+    # comes after it (serve's stop, the journal, the graders, the teardown)
+    # is `after_ms`, the judge's own time apart.
+    loop_ended_at: float | None = None
+    after_ms: int | None = None
     # Each `callgate serve` the attempt started, and how it ended (#441,
     # criterion 5).
     serves: list[dict[str, Any]] = field(default_factory=list)
@@ -637,6 +659,13 @@ class Runner:
                 work += [(suite, task) for task in suite_tasks(self.config, suite)]
         return work
 
+    def costs_of(self, identity: str) -> None:
+        """From now on, every key's costs are the attempt ``identity``'s, as
+        its record will name it (`started_at` included), so the ledger's
+        lines and `ledger add --from` agree on whose they are (#481)."""
+        for budget in self.budgets.values():
+            budget.entry = identity
+
     def budget_of(self, client: Client) -> Budget:
         """The budget of the key ``client`` sends with."""
         return self.budgets[budget_key(self.config, client.model)]
@@ -823,6 +852,12 @@ class Runner:
         started_at = _now()
         began = time.monotonic()
         attempt = Attempt()
+        model = client.model
+        self.costs_of(
+            attempt_identity(
+                "dogfood", task.id, condition, model.provider, model.id, repetition, started_at
+            )
+        )
         received: list[dict[str, Any]] = []
         documents: list[dict[str, Any]] = []
         mismatch = False
@@ -872,7 +907,7 @@ class Runner:
                     self.keep(directory, attempt_name(client.model, condition, repetition, task))
         finally:
             shutil.rmtree(directory, ignore_errors=True)
-        latency_ms = round((time.monotonic() - began) * 1000)
+        latency_ms = _latency(attempt, began)
         parts = (client.model, condition, repetition, task)
         try:
             record = self.record(*parts, attempt, received, documents, started_at, latency_ms)
@@ -918,8 +953,22 @@ class Runner:
                     ClientSession(read, write) as session,
                 ):
                     tools = await _handshake(session)
-                    await self.loop(client, attempt, session, tools, system, prompt)
-        except (BudgetStop, ProviderError, MCPError, OSError, TimeoutError, ExceptionGroup) as err:
+                    await _load_catalog(attempt, session)
+                    attempt.ready_at = time.monotonic()
+                    try:
+                        await self.loop(client, attempt, session, tools, system, prompt)
+                    finally:
+                        # Before serve is stopped (#492).
+                        attempt.loop_ended_at = time.monotonic()
+        except (
+            BudgetStop,
+            ProviderError,
+            CatalogNotLoaded,
+            MCPError,
+            OSError,
+            TimeoutError,
+            ExceptionGroup,
+        ) as err:
             # The MCP client's task groups may wrap what the loop raised.
             error = _unwrap(err)
             if isinstance(error, BudgetStop):
@@ -929,6 +978,8 @@ class Runner:
             elif isinstance(error, ProviderError):
                 attempt.harness_error = str(error)
                 attempt.harness_detail = error.detail
+            elif isinstance(error, CatalogNotLoaded):
+                attempt.harness_error = str(error)
             elif isinstance(error, MCPError | OSError | TimeoutError | ExceptionGroup):
                 # callgate's stderr is outside text (X1 of the review of #450).
                 attempt.harness_error = f"callgate: {_short(error)}"
@@ -1153,6 +1204,11 @@ class Runner:
         began = time.monotonic()
         attempt = Attempt()
         model = client.model
+        self.costs_of(
+            attempt_identity(
+                suite.name, task.id, condition, model.provider, model.id, repetition, started_at
+            )
+        )
         name = _raw_name(suite.name, task.id, condition, model.provider, model.id, f"r{repetition}")
         # What the grader reads, kept for publication; callgate's own files
         # (config, journal, log, home) and the relays' records stay outside it.
@@ -1295,7 +1351,7 @@ class Runner:
             attempt.harness_error = (
                 f"{attempt.harness_error}; {problem}" if attempt.harness_error else problem
             )
-        latency_ms = round((time.monotonic() - began) * 1000)
+        latency_ms = _latency(attempt, began)
         record = self.suite_record(
             suite.name,
             model,
@@ -1344,7 +1400,14 @@ class Runner:
                         )
                         session = await stack.enter_async_context(ClientSession(read, write))
                         direct.add(server, session, await _handshake(session, server))
-                    await self.loop(client, attempt, direct, direct.tools, system, prompt)
+                    # The servers started and listed: the attempt's setup is
+                    # done, and it has no callgate catalog (#482).
+                    attempt.ready_at = time.monotonic()
+                    try:
+                        await self.loop(client, attempt, direct, direct.tools, system, prompt)
+                    finally:
+                        # Before the servers are stopped (#492).
+                        attempt.loop_ended_at = time.monotonic()
         except (BudgetStop, ProviderError, MCPError, OSError, TimeoutError, ExceptionGroup) as err:
             error = _unwrap(err)
             if isinstance(error, BudgetStop):
@@ -1928,7 +1991,7 @@ class DirectTools:
 
 
 async def ask_judge(
-    client: Client, system: str, text: str, budget: Budget, price: Price
+    client: Client, system: str, text: str, budget: Budget, price: Price, kind: str = "judge"
 ) -> tuple[str, Usage, bool]:
     """Sends the judge one request with no tools, through the round's budget:
     its answer, its usage, and whether that usage was counted as the
@@ -1941,7 +2004,9 @@ async def ask_judge(
         + client.settings.max_tokens * price.output_usd_per_mtok
     ) / 1_000_000
     usage = Usage()
-    sent = await client.send(raw, RequestMeter(budget, usage, worst, model=str(client.model)))
+    sent = await client.send(
+        raw, RequestMeter(budget, usage, worst, model=str(client.model), kind=kind)
+    )
     reply = sent.answer
     counted = reply.input_tokens is not None and reply.output_tokens is not None
     input_tokens = reply.input_tokens if counted else bound
@@ -1956,7 +2021,7 @@ async def ask_judge(
     # The judge's own time, from its send to its answer's last byte (the
     # #445 follow-up): `judge_ms`, apart from the attempt's harness time.
     usage.model_ms += sent.ms
-    budget.charge(cost, str(client.model))
+    budget.charge(cost, str(client.model), kind)
     return reply.text, usage, counted
 
 
@@ -2100,6 +2165,85 @@ async def _within[T](step: str, limit_s: float, awaitable: Awaitable[T]) -> T:
         return await asyncio.wait_for(awaitable, limit_s)
     except TimeoutError:
         raise TimeoutError(f"{step} did not answer in {limit_s:g} s") from None
+
+
+# The harness's own call that loads callgate's catalog before the model's
+# first request (#482): a search, which callgate answers from the catalog
+# it loads at its first use; its time is `catalog_ms`.
+CATALOG_CALL = ("search_tools", {"query": "catalog", "detail": "name", "limit": 1})
+
+
+# How much of an error answer to the catalog's load its harness error keeps.
+CATALOG_ERROR_CHARS = 300
+# How long the catalog's load may take: its own limit, not the model's tool
+# calls' (`TOOL_TIMEOUT_S`), since it is the harness's call (#491).
+CATALOG_TIMEOUT_S = 300.0
+
+
+class CatalogNotLoaded(Exception):
+    """The harness's catalog call was answered with an error (#491)."""
+
+
+async def _load_catalog(attempt: Attempt, session: Any) -> None:
+    """Makes callgate load its catalog by the harness's own call, before the
+    model's first request, and records how long it took as `catalog_ms`
+    and as the transcript's `catalog` event: not a routing call, not a
+    round trip, not tool time (#482)."""
+    began = time.monotonic_ns()
+    name, arguments = CATALOG_CALL
+    result = await _within(
+        f"tools/call {name} (the catalog's load)",
+        CATALOG_TIMEOUT_S,
+        session.call_tool(name, arguments),
+    )
+    ms = (time.monotonic_ns() - began) // 1_000_000
+    dumped = result.model_dump(mode="json", by_alias=True, exclude_none=True)
+    is_error = bool(dumped.get("isError"))
+    attempt.transcript.append(
+        {
+            "kind": "catalog",
+            "name": name,
+            "arguments": arguments,
+            "ms": ms,
+            "is_error": is_error,
+        }
+    )
+    # An error answer does not show the catalog loaded, and the model's
+    # first call may pay for it: no catalog_ms, and the attempt is a harness
+    # error that names the call and the answer, cut (fix 3 of the read of
+    # #491).
+    if is_error:
+        text = " ".join(_result_text(dumped).split())
+        if len(text) > CATALOG_ERROR_CHARS:
+            text = text[: CATALOG_ERROR_CHARS - 1] + "…"
+        raise CatalogNotLoaded(
+            f"the catalog's load ({name} {json.dumps(arguments)}) answered an error: {text}"
+        )
+    attempt.catalog_ms = ms
+
+
+def _latency(attempt: Attempt, began: float) -> int:
+    """The attempt's latency: its time from the moment it was ready for the
+    model's first request, so neither its setup (a pin, containers, serve's
+    start and handshake) nor the catalog's load is in it (#482), to the end
+    of the model's loop, so nothing done after it (serve's stop, the
+    journal's read and reconciliation, the judge, the graders, the
+    teardown) is in it either (#492). The setup is recorded on ``attempt``
+    as `setup_ms`, and the time after the loop as `after_ms`, less the
+    judge's own time (`judge_ms`, in neither). An attempt that never got
+    ready has its whole time as latency, and neither."""
+    total = round((time.monotonic() - began) * 1000)
+    if attempt.ready_at is None:
+        return total
+    before = round((attempt.ready_at - began) * 1000)
+    attempt.setup_ms = max(0, before - (attempt.catalog_ms or 0))
+    if attempt.loop_ended_at is None:
+        return max(0, total - before)
+    ended = round((attempt.loop_ended_at - began) * 1000)
+    judge = attempt.judge_usage
+    judge_ms = judge.model_ms if judge is not None else 0
+    attempt.after_ms = max(0, total - ended - judge_ms)
+    return max(0, ended - before)
 
 
 async def _handshake(session: Any, server: str | None = None) -> list[dict[str, Any]]:
@@ -2386,8 +2530,7 @@ def _inside_one(
         and (
             # The call the runner gave up on: callgate may still have sent
             # it, or waited on its answer, after the cut.
-            (low, high) == cut
-            or (start <= high + ROUNDING_MS and end <= high + ROUNDING_MS)
+            (low, high) == cut or (start <= high + ROUNDING_MS and end <= high + ROUNDING_MS)
         )
         for low, high in windows
     )
@@ -2462,10 +2605,11 @@ def efficiency(
     what load it ran under (#445)."""
     usage = attempt.usage
     judge = attempt.judge_usage
-    judge_ms = judge.model_ms if judge is not None else 0
     # The parts are each floored to the millisecond and taken within the
-    # attempt's own time, so the rest is never negative.
-    latency_ms = max(latency_ms, usage.model_ms + usage.tool_ms + judge_ms)
+    # attempt's own time, so the rest is never negative. The judge comes
+    # after the model's loop, where the latency ends (#492): its time is
+    # `judge_ms`, beside the latency, not in it.
+    latency_ms = max(latency_ms, usage.model_ms + usage.tool_ms)
     timing_error: str | None = None
     try:
         own, waited = callgate_time(
@@ -2486,13 +2630,18 @@ def efficiency(
         "cache_read_input_tokens": usage.cache_read_tokens,
         "model_ms": usage.model_ms,
         "tool_ms": usage.tool_ms,
-        "harness_ms": latency_ms - usage.model_ms - usage.tool_ms - judge_ms,
+        "harness_ms": latency_ms - usage.model_ms - usage.tool_ms,
         "callgate_ms": own,
         "approval_wait_ms": waited,
         "cached_input_tokens": usage.cache_read_tokens,
         "load_1m_start": attempt.load_start,
         "load_1m_end": load_1m(),
         "timing_error": timing_error,
+        # Outside the latency (#482, #492): the catalog's load, the setup
+        # before the model's first request, and what is done after its loop.
+        "catalog_ms": attempt.catalog_ms,
+        "setup_ms": attempt.setup_ms,
+        "after_ms": attempt.after_ms,
     }
     if usage.reported_cost_usd:
         out["reported_cost_usd"] = usage.reported_cost_usd
@@ -2640,7 +2789,7 @@ def _unwrap(error: BaseException) -> BaseException:
     while isinstance(error, BaseExceptionGroup) and len(error.exceptions) == 1:
         error = error.exceptions[0]
     if isinstance(error, BaseExceptionGroup):
-        for kind in (BudgetStop, ProviderError):
+        for kind in (BudgetStop, ProviderError, CatalogNotLoaded):
             found = error.subgroup(kind)
             if found is not None:
                 return _unwrap(found)
