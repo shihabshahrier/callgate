@@ -832,4 +832,40 @@ mod tests {
             );
         }
     }
+
+    /// #403, criterion 4: a plan's item from before #403 has no
+    /// `positional` in its sealed detail, and its `arguments` may key a
+    /// position `#1`, which cannot be told from a property of that name.
+    /// It offers no grant: refused closed. The same item made since, with
+    /// its positions apart, offers every keyword, `#1` included.
+    #[test]
+    fn app_001_a_plan_item_from_before_kinds_offers_no_grant() {
+        let detail = |kinds: bool| {
+            let mut detail = json!({
+                "arguments": {"#1": "o-1", "amount": 5},
+                "verdict": "ask",
+                "scopes": ["run"],
+                "dynamic": [],
+                "site": {"line": 1, "column": 1},
+                "context": "once",
+                "bound": false,
+                "literal": false,
+                "plan": {"sites_total": 1, "sites_shown": 1, "unresolved": 0},
+            });
+            if kinds {
+                detail["positional"] = json!([]);
+                detail["mapping"] = json!([]);
+            }
+            detail
+        };
+        assert_eq!(
+            offer(&detail(false)),
+            None,
+            "an item from before #403 offers"
+        );
+        assert_eq!(
+            offer(&detail(true)).map(Value::Object),
+            Some(json!({"#1": "o-1", "amount": 5}))
+        );
+    }
 }
