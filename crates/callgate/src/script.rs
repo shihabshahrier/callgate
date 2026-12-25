@@ -2162,6 +2162,38 @@ impl Scripts {
                     None,
                 )
             }
+            // #495: the worker found the script too deep to read, so it did
+            // not run. The answer and the run's end are the plan's own
+            // refusal's (`Calls::refuse_script_kept`): failed, with the
+            // answer's code, and no output or failure (condition 5 of the
+            // ruling).
+            Ok(RunOutcome::Failed {
+                kind: FailureKind::TooDeep,
+                message,
+                ..
+            }) => {
+                if let Some(suspend) = suspend
+                    && !suspend.ending().await
+                {
+                    return lost_claim(calls, suspend.suspensions, &run_id, claim, client).await;
+                }
+                let answer = error_result(&too_deep(&run_id, &message));
+                let ended = calls
+                    .finish_script(
+                        &run_id,
+                        claim,
+                        RunEnd::Failed,
+                        &answer,
+                        None,
+                        None,
+                        crate::calls::answer_code(&answer),
+                    )
+                    .await;
+                if let Some(suspend) = suspend {
+                    suspend.answered(&ended.kept).await;
+                }
+                return ended.answer;
+            }
             Ok(RunOutcome::Failed {
                 kind: FailureKind::Internal,
                 message,
@@ -6429,14 +6461,16 @@ fn done_redacted(
 
 /// `kind` as `run_finished.failure` records it (F1 of the review of
 /// #277): `syntax`, `unsupported_feature`, `runtime`, `limit` or
-/// `internal`.
+/// `internal`. A script too deep to read records none, as the plan's
+/// refusal of one records none (#495), so the two paths read the same.
 pub(crate) fn failure_kind(kind: FailureKind) -> Option<&'static str> {
     Some(match kind {
-        FailureKind::Syntax | FailureKind::TooDeep => "syntax",
+        FailureKind::Syntax => "syntax",
         FailureKind::UnsupportedFeature => "unsupported_feature",
         FailureKind::Runtime => "runtime",
         FailureKind::Limit => "limit",
         FailureKind::Internal => "internal",
+        FailureKind::TooDeep => return None,
     })
 }
 
@@ -6469,6 +6503,26 @@ fn script_too_long(run_id: &str, bytes: usize) -> ModelError {
         "limit_bytes": MAX_SCRIPT_BYTES,
         "script_bytes": bytes,
     }))
+}
+
+/// The answer to a script the worker found too deep to read (#495): the
+/// plan's own refusal of one ([`crate::plan::script_error`]), with the
+/// depth the worker measured and the bound in its first sentence. Nothing
+/// ran, so there is no second or third block, and `details` hold only
+/// `run_id`. `depth` is the worker's message, which the protocol holds to
+/// a depth past the bound in decimal.
+fn too_deep(run_id: &str, depth: &str) -> ModelError {
+    ModelError::new(
+        ErrorCode::ScriptError,
+        format!(
+            "The script was not run: it nests too deep: its syntax tree is {depth} levels deep, \
+             more than {}.",
+            callgate_proto::tree::MAX_DEPTH
+        ),
+        "Every script's tool calls are read before it runs, and this one cannot be read.",
+        "Split the work into smaller, simpler scripts.",
+    )
+    .details(json!({"run_id": run_id}))
 }
 
 /// The answer to a script that failed: a DX-002 error, then what it printed
@@ -6504,7 +6558,8 @@ fn failed(
             },
             "Do less in one script: fewer calls, smaller values, or print only what you need.",
         ),
-        FailureKind::Syntax | FailureKind::TooDeep => (
+        FailureKind::TooDeep => return error_result(&too_deep(run_id, message)),
+        FailureKind::Syntax => (
             ErrorCode::ScriptError,
             format!("The script does not parse{place}: {}", stop(message)),
             "It must be valid Python.".to_owned(),

@@ -33,8 +33,8 @@ use serde_json::{Map, Value, json};
 
 /// The protocol version both sides must agree on. Version 2 added the
 /// `calls` message (EXE-006); version 3 the `type_error` call error kind
-/// (#399).
-pub const PROTOCOL_VERSION: u32 = 3;
+/// (#399); version 4 the `too_deep` failure kind (#495).
+pub const PROTOCOL_VERSION: u32 = 4;
 
 /// Most tool calls a run may have out at once (EXE-006, ruling 5 on #229):
 /// the worker refuses a gather of more before it sends anything, and the
@@ -461,7 +461,10 @@ impl WorkerMessage {
     /// `failed` has a `limit` exactly when its `kind` is `limit` (EXE-003),
     /// and a `calls` holds at least one call (EXE-006). The worker is
     /// untrusted, so a mismatch would let it record a limit that was never
-    /// hit, or hide which one was.
+    /// hit, or hide which one was. A `too_deep` failure carries a depth past
+    /// [`tree::MAX_DEPTH`] in canonical decimal, and no line or output: the
+    /// script was not run, and the host words the answer from the depth
+    /// alone (#495).
     fn check(&self) -> Result<(), ProtocolError> {
         match self {
             Self::Calls { calls } if calls.is_empty() => Err(ProtocolError::Malformed {
@@ -477,6 +480,34 @@ impl WorkerMessage {
                         "a `failed` of kind `limit` names no `limit`".into()
                     },
                 })
+            }
+            Self::Failed {
+                kind: FailureKind::TooDeep,
+                message,
+                line,
+                partial_output,
+                ..
+            } => {
+                let depth = message
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|depth| depth.to_string() == *message);
+                if !depth.is_some_and(|depth| depth > tree::MAX_DEPTH) {
+                    return Err(ProtocolError::Malformed {
+                        reason: format!(
+                            "a `failed` of kind `too_deep` names no depth past {}",
+                            tree::MAX_DEPTH
+                        ),
+                    });
+                }
+                if line.is_some() || !partial_output.is_empty() {
+                    return Err(ProtocolError::Malformed {
+                        reason: "a `failed` of kind `too_deep` has a line or output, but its \
+                                 script was not run"
+                            .into(),
+                    });
+                }
+                Ok(())
             }
             _ => Ok(()),
         }

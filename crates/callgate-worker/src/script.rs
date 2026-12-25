@@ -140,16 +140,13 @@ pub(crate) fn run(
 }
 
 /// The answer to a script whose syntax tree is `depth` levels deep, deeper
-/// than [`crate::MAX_DEPTH`] (#495): a syntax error, as the interpreter
-/// answers a source nested too deep, naming the depth and the bound.
+/// than [`crate::MAX_DEPTH`] (#495): `too_deep`, with the depth in decimal
+/// and nothing else. The host words it as the plan's own refusal, so a
+/// script has one answer whichever process measured it.
 fn too_deep(depth: usize) -> WorkerMessage {
     WorkerMessage::Failed {
-        kind: FailureKind::Syntax,
-        message: format!(
-            "SyntaxError: the script's syntax tree is {depth} levels deep, more than the {} \
-             the worker reads",
-            crate::MAX_DEPTH
-        ),
+        kind: FailureKind::TooDeep,
+        message: depth.to_string(),
         line: None,
         partial_output: String::new(),
         limit: None,
