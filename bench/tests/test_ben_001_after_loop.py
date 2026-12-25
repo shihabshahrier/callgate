@@ -337,7 +337,9 @@ def test_ben_001_an_attempt_that_never_got_ready_has_no_after_ms(
     read = runner.Runner.journal
 
     async def journal(self: Any, directory: Path) -> Any:
-        await asyncio.sleep(1.0)
+        # 2 s, so the latency below is 1 s or more from a latency that
+        # stopped at the failed pin (#523, #488).
+        await asyncio.sleep(2.0)
         return await read(self, directory)
 
     monkeypatch.setattr(runner.Runner, "pin", pin)
@@ -357,6 +359,6 @@ def test_ben_001_an_attempt_that_never_got_ready_has_no_after_ms(
     assert "after_ms" in efficiency and efficiency["after_ms"] is None, efficiency
     assert efficiency["setup_ms"] is None, efficiency
     assert efficiency["catalog_ms"] is None, efficiency
-    assert efficiency["latency_ms"] >= 1000, efficiency
+    assert efficiency["latency_ms"] >= 2000, efficiency
     _adds_up(efficiency)
     assert report._efficiency([record])["after_in_latency"] == 0

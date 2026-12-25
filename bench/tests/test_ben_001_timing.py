@@ -83,8 +83,9 @@ from fakes import (
 from test_ben_002_run import _DOCKER, TESTS, suite_round
 
 REPO = Path(__file__).resolve().parents[2]
-# How long the fake provider waits before each answer.
-DELAY_S = 0.3
+# How long the fake provider waits before each answer: 1 s, so a model time
+# that left the wait out (0) is 1 s or more below the bound (#523, #488).
+DELAY_S = 1.0
 # How long the stand-in's `list_directory` sleeps.
 SLOW_TOOL_S = 1.5
 # The provider's cache reads on the final answer of the transcript test.
