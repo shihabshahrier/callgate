@@ -29,6 +29,9 @@ ruff_python_parser.workspace = true
 ruff_text_size.workspace = true
 # The checker's JSON diagnostics.
 serde_json.workspace = true
+# Its own stack, of a named size (`STACK_BYTES`), so a check never depends
+# on the stack limit the process inherits (ruling 8044945570 on #251).
+stacker.workspace = true
 
 [lints]
 workspace = true

@@ -46,6 +46,17 @@ impl From<ProtocolError> for Fatal {
 }
 
 pub(crate) fn main() -> ExitCode {
+    // On a stack of a named size, never the limit the process inherits (a
+    // host's `ulimit -s`, a container's default; ruling 8044945570 on
+    // #251). It is allocated here, on the main thread, before the
+    // confinement, and everything below runs on it: the confinement allows
+    // no new thread, and a thread started before it would leave the main
+    // thread unconfined, sharing its memory.
+    stacker::grow(crate::STACK_BYTES, confined)
+}
+
+/// The checker's life, on its own stack.
+fn confined() -> ExitCode {
     // Confined first, before anything else runs (D1 of the architect's
     // review of #251): seccomp, `no_new_privs` and Landlock apply per
     // thread, and the confinement allows no new thread, so a thread started
