@@ -1485,10 +1485,10 @@ mod tests {
                 engine.close(&id, engine.now_ms()).await.expect("close"),
                 "{name}: the request was not closed"
             );
-            let replayed = format!("{:?}", approver.refused_before(&id, false).await);
+            let replayed = approver.refused_before(&id, false).await;
             assert!(
-                !replayed.contains("Expired"),
-                "{name}: a replayed call reads the closed request as expired: {replayed}"
+                matches!(replayed, Before::Closed),
+                "{name}: a replayed call reads the closed request as {replayed:?}"
             );
             let row = engine.row(&id).await.expect("read").expect("the row");
             let call = Called {
@@ -1497,17 +1497,14 @@ mod tests {
                 arguments: &arguments,
                 decision: None,
             };
-            let live = format!("{:?}", approver.act_each(&row, &[call], true).await);
+            // Any answer, an expiry or a denial, would refuse the call, and
+            // could count a denial (item 3 of the read at `1564b28a`).
+            // `act_each` is asked here past the checks its callers make
+            // first.
+            let live = approver.act_each(&row, &[call], true).await;
             assert!(
-                !live.contains("Expired"),
-                "{name}: a live call reads the closed request as expired: {live}"
-            );
-            // Nor as unavailable, which refuses the call and counts a
-            // denial (item 3 of the read at `1564b28a`): `act_each` is asked
-            // here past the checks its callers make first.
-            assert!(
-                !live.contains("Unavailable"),
-                "{name}: a closed request refuses the call, a counted denial: {live}"
+                live.is_none(),
+                "{name}: a live call reads the closed request as {live:?}"
             );
             journal.flush().await.expect("flushed");
             let records = journal

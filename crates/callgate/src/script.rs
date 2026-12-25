@@ -8590,6 +8590,23 @@ mod tests {
             .expect("peek")
             .unwrap_or_else(|| panic!("{what:?}: the row was removed"));
         assert!(row.answer.is_some(), "{what:?}: no answer kept: {row:?}");
+        let third = scripts
+            .resume(&calls, &run_id, &CallContext::new(), &Unshaped)
+            .await;
+        assert_eq!(
+            third.structured_content, answer.structured_content,
+            "{what:?}: the kept answer: {third:?}"
+        );
+        assert_eq!(
+            records().await,
+            (mine, approvals),
+            "{what:?}: the third resume journaled"
+        );
+        assert_eq!(
+            denials().await,
+            1,
+            "{what:?}: the third resume counted a denial"
+        );
     }
 
     /// A run a sweep ended on its request's refusal, with the refusal kept
@@ -10279,8 +10296,14 @@ mod tests {
                 let serve = run.serve();
                 run.chain.reads(Read::Fails);
                 let answer = claims_it(&serve, &run.run_id, by_resume).await;
+                // Not `state_unreadable`, whose text says that the run
+                // stopped: the next claimer still ends it.
                 if let Some(answer) = &answer {
-                    assert_eq!(code_in(answer), "journal_error", "{what}: {answer:?}");
+                    assert_eq!(
+                        answer.structured_content,
+                        error_result(&store_unavailable(&run.run_id)).structured_content,
+                        "{what}: {answer:?}"
+                    );
                 }
                 let _ = serve.calls.journal().flush().await;
                 run.chain.reads(Read::Whole);
@@ -10545,9 +10568,10 @@ mod tests {
     /// say, such as the request's id, in the answer.
     #[tokio::test]
     async fn app_006_an_ended_run_whose_journal_does_not_read_is_not_answered_as_no_run() {
+        type Says = fn(&str) -> ModelError;
         for (read, says) in [
-            (Read::Fails, "could not read the stored run"),
-            (Read::Broken, "journal"),
+            (Read::Fails, store_unavailable as Says),
+            (Read::Broken, crate::recorded::unresumable as Says),
         ] {
             let run = refusable(Why::Denied).await;
             let serve = run.serve();
@@ -10565,9 +10589,12 @@ mod tests {
             let answer = claims_it(&run.serve(), &run.run_id, true)
                 .await
                 .expect("an answer");
-            assert_eq!(code_in(&answer), "journal_error", "{read:?}: {answer:?}");
+            assert_eq!(
+                answer.structured_content,
+                error_result(&says(&run.run_id)).structured_content,
+                "{read:?}: {answer:?}"
+            );
             let text = format!("{answer:?}");
-            assert!(text.contains(says), "{read:?}: {text}");
             assert!(!text.contains(&run.request), "{read:?}: {text}");
         }
     }
@@ -10583,7 +10610,7 @@ mod tests {
         let before = run.chain.stored(&run.run_id).await;
         run.chain.reads(Read::Fails);
         let stop = serve.suspensions.at_stop(&run.run_id).await;
-        assert!(!matches!(stop, AtStop::Waiting), "{stop:?}");
+        assert!(matches!(stop, AtStop::Unread), "{stop:?}");
         run.chain.reads(Read::Whole);
         serve.calls.journal().flush().await.expect("flushed");
         assert_eq!(
@@ -10605,7 +10632,7 @@ mod tests {
         let before = run.chain.stored(&run.run_id).await;
         run.chain.reads(Read::Broken);
         let stop = serve.suspensions.at_stop(&run.run_id).await;
-        assert!(!matches!(stop, AtStop::Waiting), "{stop:?}");
+        assert!(matches!(stop, AtStop::Broken), "{stop:?}");
         run.chain.reads(Read::Whole);
         serve.calls.journal().flush().await.expect("flushed");
         assert_eq!(

@@ -7374,7 +7374,8 @@ fn ended_after_sending(answer: &Value, run: &str, tool: &str, what: &str) {
     let details = &answer["structuredContent"]["details"];
     assert_eq!(details["run_id"], run, "{what}: {answer}");
     assert_eq!(details["tool"], tool, "{what}: {answer}");
-    assert!(details["seq"].is_u64(), "{what}: {answer}");
+    // The lowest call let out: each run asked about here sent its first.
+    assert_eq!(details["seq"], 1, "{what}: {answer}");
 }
 
 /// The architect's ruling on #466 at `30ecad76`, question 2, for a
