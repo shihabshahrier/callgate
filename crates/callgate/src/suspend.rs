@@ -713,9 +713,12 @@ impl Suspensions {
     /// Run `run_id` no longer runs: it suspended or ended, so it is
     /// released. A sweep on any process may end its row at once, and a
     /// resume anywhere may claim it (#383). A failure leaves the row to its
-    /// wall-time deadline, and is logged.
-    pub(crate) async fn not_running(&self, run_id: &str) {
-        if let Err(error) = self.store.not_running(run_id).await {
+    /// wall-time deadline, and is logged. `approval_id` is the request this
+    /// runner stored it under ([`RowHold::stored_here`]): a row a newer
+    /// claimer stored again waits on another, and is left as it is (#435,
+    /// criterion 12).
+    pub(crate) async fn not_running(&self, run_id: &str, approval_id: &str) {
+        if let Err(error) = self.store.not_running(run_id, approval_id).await {
             tracing::warn!(
                 run_id,
                 error = %error,
@@ -1457,10 +1460,11 @@ pub(crate) fn start_by_ms(lease_until_ms: u64, duration_ms: u64) -> u64 {
 #[derive(Debug, Default)]
 pub(crate) struct RowHold {
     stored: AtomicBool,
-    /// Whether this runner stored the run, for the first time or again,
-    /// and not only resumed it from its row: its row's `live_until_ms` is
-    /// then this runner's to clear (N2 of the re-check of #291).
-    stored_here: AtomicBool,
+    /// The request this runner last stored the run under, for the first
+    /// time or again; `None` when it only resumed it from its row. While the
+    /// row waits on that request, its `live_until_ms` is this runner's to
+    /// clear (N2 of the re-check of #291; #435, criterion 12).
+    stored_here: std::sync::Mutex<Option<String>>,
     held: std::sync::Mutex<Option<Held>>,
     /// Whether its claimer journaled the request's answer already, once
     /// (E of the architect's review of #396): the call it decides again
@@ -1500,7 +1504,7 @@ impl RowHold {
     pub(crate) fn claimed(row: &SuspendedRow) -> Self {
         Self {
             stored: AtomicBool::new(true),
-            stored_here: AtomicBool::new(false),
+            stored_here: std::sync::Mutex::new(None),
             held: std::sync::Mutex::new(Some(row.held())),
             answer_journaled: AtomicBool::new(false),
             claim: std::sync::Mutex::new(None),
@@ -1557,11 +1561,15 @@ impl RowHold {
         self.stored.load(Ordering::Relaxed)
     }
 
-    /// Whether this runner stored the run's row, for the first time or
-    /// again ([`is_stored`](Self::is_stored) is also true for a run resumed
-    /// from its row).
-    pub(crate) fn stored_here(&self) -> bool {
-        self.stored_here.load(Ordering::Relaxed)
+    /// The request this runner last stored the run's row under, when it
+    /// stored it, for the first time or again
+    /// ([`is_stored`](Self::is_stored) is also true for a run resumed from
+    /// its row).
+    pub(crate) fn stored_here(&self) -> Option<String> {
+        self.stored_here
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// The run is stored, again or for the first time: its row is reset,
@@ -1569,9 +1577,12 @@ impl RowHold {
     /// longer holds (N3 of the architect's review of #396 at `7f02e192`).
     /// Its end then claims the row to end it, as a run that never claimed
     /// it does, unless its next wait claims it first.
-    fn set_stored(&self) {
+    fn set_stored(&self, approval_id: &str) {
         self.stored.store(true, Ordering::Relaxed);
-        self.stored_here.store(true, Ordering::Relaxed);
+        *self
+            .stored_here
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(approval_id.to_owned());
         *self
             .held
             .lock()
@@ -1836,7 +1847,9 @@ impl<'a> Suspend<'a> {
                 not_stored(&self.snapshot.run_id)
             })?;
         if stored {
-            self.stored.set_stored();
+            if let Some(first) = waits.first() {
+                self.stored.set_stored(&first.approval_id);
+            }
         } else {
             tracing::warn!(
                 run_id = %self.snapshot.run_id,
@@ -2396,11 +2409,11 @@ impl SuspendedStore for FailingPut {
         self.0.delete_suspended(run_id).await
     }
 
-    async fn not_running(&self, run_id: &str) -> Result<(), StoreError> {
+    async fn not_running(&self, run_id: &str, approval_id: &str) -> Result<(), StoreError> {
         if self.1 == Fails::Release {
             return Err(StoreError::new("not_running fails (CALLGATE_TEST_STORE)"));
         }
-        self.0.not_running(run_id).await
+        self.0.not_running(run_id, approval_id).await
     }
 
     async fn claim_suspended(

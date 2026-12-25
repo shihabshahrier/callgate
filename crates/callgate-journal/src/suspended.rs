@@ -461,7 +461,10 @@ pub trait SuspendedStore: Send + Sync {
 
     /// Marks run `run_id`'s row as run by no process: its run suspended or
     /// ended, so a sweep may end it at once ([`SuspendedRow::live_until_ms`]).
-    async fn not_running(&self, run_id: &str) -> Result<(), StoreError>;
+    /// Only the row stored waiting on `approval_id`, the request the caller
+    /// stored it under: one stored again since waits on a later request and
+    /// is a newer claimer's, whose run may still run (#435).
+    async fn not_running(&self, run_id: &str, approval_id: &str) -> Result<(), StoreError>;
 
     /// Keeps `script`, the script key of its run's row (#341), in place of
     /// an earlier one of the run.
@@ -942,8 +945,12 @@ impl SuspendedStore for MemoryStore {
         Ok(joins)
     }
 
-    async fn not_running(&self, run_id: &str) -> Result<(), StoreError> {
-        if let Some(row) = self.suspended_rows().get_mut(run_id) {
+    async fn not_running(&self, run_id: &str, approval_id: &str) -> Result<(), StoreError> {
+        if let Some(row) = self
+            .suspended_rows()
+            .get_mut(run_id)
+            .filter(|row| row.approval_id == approval_id)
+        {
             row.live_until_ms = 0;
         }
         Ok(())
@@ -1406,13 +1413,16 @@ impl SuspendedStore for SqliteStore {
         Ok(widened)
     }
 
-    async fn not_running(&self, run_id: &str) -> Result<(), StoreError> {
+    async fn not_running(&self, run_id: &str, approval_id: &str) -> Result<(), StoreError> {
         let _turn = self.write_turn().await?;
-        sqlx::query("UPDATE suspended SET live_until_ms = 0 WHERE run_id = ?1")
-            .bind(run_id)
-            .execute(self.pool())
-            .await
-            .map_err(sql)?;
+        sqlx::query(
+            "UPDATE suspended SET live_until_ms = 0 WHERE run_id = ?1 AND approval_id = ?2",
+        )
+        .bind(run_id)
+        .bind(approval_id)
+        .execute(self.pool())
+        .await
+        .map_err(sql)?;
         Ok(())
     }
 

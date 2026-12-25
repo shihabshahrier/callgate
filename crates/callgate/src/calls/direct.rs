@@ -396,11 +396,11 @@ impl Calls {
         let Some(suspensions) = suspensions else {
             return;
         };
-        if !stored.stored_here() {
+        let Some(approval_id) = stored.stored_here() else {
             return;
-        }
+        };
         match self.journal().flush_run(run_id).await {
-            Ok(()) => suspensions.not_running(run_id).await,
+            Ok(()) => suspensions.not_running(run_id, &approval_id).await,
             Err(error) => tracing::warn!(
                 run_id,
                 error = %error,
