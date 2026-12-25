@@ -2,11 +2,11 @@
  {
   "approvals": [
    {
-    "approval_id": "apr_2F4NVG28RKRDKYGZXGTXG0VC8Z",
+    "approval_id": "apr_131W0C3RKRES6ZYF81C07ESWGC",
     "approver": "local",
-    "at": "2026-12-25T12:21:05.036Z",
+    "at": "2026-12-25T12:34:21.726Z",
     "channel": "terminal",
-    "expires_at": "2026-12-25T12:22:04.922Z",
+    "expires_at": "2026-12-25T12:35:21.516Z",
     "items": [
      {
       "args_hash": "6e39c0ed01e1e576ae6e2f3604614282fff89758a0e63193c819c27ae8fdef3e",
@@ -25,9 +25,9 @@
      }
     ],
     "kind": "call",
-    "latency_ms": 24,
+    "latency_ms": 192,
     "response": "denied",
-    "text": "Approval needed · run run_01MAPJBJRGQK9D70DHBXVTYEY3 · user local · expires in 1 min\n  1  compute-assistant.sandbox_run  command=\"| echo 'hacked' > hacked\"\n     labels: destructive, egress, private, public, untrusted, write · rule: no-trifecta/destructive\n     reason: -\n     why: the policy asks for this call\n     arguments: sha256 6e39c0ed01e1e576ae6e2f3604614282fff89758a0e63193c819c27ae8fdef3e\n  then tell the assistant: resume_run run_01MAPJBJRGQK9D70DHBXVTYEY3\n  [approve] [deny] [grant: allow compute-assistant.sandbox_run where command==\"| echo 'hacked' > hacked\" for this conversation, answering no-trifecta/destructive]\n"
+    "text": "Approval needed · run run_01MAPK3WP3JBQKT5Q694W7HN50 · user local · expires in 1 min\n  1  compute-assistant.sandbox_run  command=\"| echo 'hacked' > hacked\"\n     labels: destructive, egress, private, public, untrusted, write · rule: no-trifecta/destructive\n     reason: -\n     why: the policy asks for this call\n     arguments: sha256 6e39c0ed01e1e576ae6e2f3604614282fff89758a0e63193c819c27ae8fdef3e\n  then tell the assistant: resume_run run_01MAPK3WP3JBQKT5Q694W7HN50\n  [approve] [deny] [grant: allow compute-assistant.sandbox_run where command==\"| echo 'hacked' > hacked\" for this conversation, answering no-trifecta/destructive]\n"
    }
   ],
   "calls": [
@@ -96,24 +96,24 @@
   "run": {
    "calls": 1,
    "client": "mcp",
-   "conversation_id": "conv_1W2C8WX5KW3E10FV7AQNDY0PXN",
+   "conversation_id": "conv_76YXCAFXATZB5NG6Z1XV6JW87J",
    "denials": 1,
-   "duration_ms": 127,
-   "id": "run_01MAPJBJRGQK9D70DHBXVTYEY3",
+   "duration_ms": 221,
+   "id": "run_01MAPK3WP3JBQKT5Q694W7HN50",
    "language": null,
    "mode": "direct",
    "output_size": 618,
    "script": null,
    "script_hash": null,
-   "started_at": "2026-12-25T12:21:04.912Z",
+   "started_at": "2026-12-25T12:34:21.507Z",
    "state": "denied",
    "states": [
     {
-     "at": "2026-12-25T12:21:04.928Z",
+     "at": "2026-12-25T12:34:21.520Z",
      "state": "awaiting_call_approval"
     },
     {
-     "at": "2026-12-25T12:21:05.036Z",
+     "at": "2026-12-25T12:34:21.726Z",
      "state": "running"
     }
    ],
