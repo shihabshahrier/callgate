@@ -206,16 +206,16 @@ A stored run whose journal cannot be read, or whose chain does not verify, is no
 journal_error: callgate could not read the recorded result of call #3, so the run stopped. A recorded result that does not open is never served, and its call is not sent again. Tell the user the recorded results of this run cannot be read.
 ```
 
-A plan's answer (APP-001, #397) whose record callgate could not store or read back from the run's chain, or that the store could not count (APP-008), neither goes on with the run nor ends it: the run is left, claimed, to its lease, and the next continuation writes the record if the chain lacks it and counts the answer (data.md, "Suspended runs"). `details` is `{"run_id"}`:
-
-```text
-journal_error: callgate could not store the record of the plan's answer, read it back, or count it, so it did not go on with the run or end it. A plan's answer counts, and its run goes on or ends, only once its record is stored and the answer counted. Try again later; if it keeps failing, tell the user the journal is unavailable.
-```
-
 A call made again in its conversation (a direct or passthrough call, #390), when the stored runs it would join cannot be read, is not made, as a script sent again does not run (N6 of the architect's review of #396):
 
 ```text
 journal_error: callgate could not read the stored runs of this conversation, so this call was not made: a run of it may be waiting already, and making it again could repeat what it did. The same call joins its waiting run once the store can be read. Try again later; if it keeps failing, tell the user the journal is unavailable.
+```
+
+A plan's answer (APP-001, #397) whose record callgate could not store or read back from the run's chain, or that the store could not count (APP-008), neither goes on with the run nor ends it: the run is left, claimed, to its lease, and the next continuation writes the record if the chain lacks it and counts the answer (data.md, "Suspended runs"). `details` is `{"run_id"}`:
+
+```text
+journal_error: callgate could not store the record of the plan's answer, read it back, or count it, so it did not go on with the run or end it. A plan's answer counts, and its run goes on or ends, only once its record is stored and the answer counted. Try again later; if it keeps failing, tell the user the journal is unavailable.
 ```
 
 ### unknown_outcome
