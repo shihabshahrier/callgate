@@ -4244,9 +4244,14 @@ async fn end_refused(
                 Ok(Some(request)) => {
                     if plan {
                         // Decided after the sweep or the resume read it
-                        // past its expiry: it ends as it was decided.
-                        if request.state == ApprovalState::Denied {
-                            refusal = Refusal::Denied;
+                        // past its expiry: it ends as it was decided, a
+                        // denial as denied, an approval as approved and
+                        // left unused, never as an expiry nobody answered
+                        // (item 3 of the delta read of #444 at `e1aa31fa`).
+                        match request.state {
+                            ApprovalState::Denied => refusal = Refusal::Denied,
+                            ApprovalState::Approved => refusal = Refusal::Unused,
+                            ApprovalState::Pending | ApprovalState::Expired => {}
                         }
                         match engine.claim_plan(id).await {
                             // Claimed here, or by its earlier claimer, which
