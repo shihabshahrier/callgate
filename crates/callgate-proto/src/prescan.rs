@@ -1270,13 +1270,9 @@ mod tests {
     /// again and again), `a.().()` and `a.[0].[0]` chain as `a.b.b` does.
     #[test]
     fn exe_005_every_dot_is_a_postfix_step() {
-        let shapes: [(&str, fn(usize) -> String); 3] = [
-            ("a.. ..", |n| format!("x = a{}\n", ". ".repeat(n))),
-            ("a.().()", |n| format!("x = a{}\n", ".()".repeat(n))),
-            ("a.[0].[0]", |n| format!("x = a{}\n", ".[0]".repeat(n))),
-        ];
-        for (name, shape) in shapes {
-            assert_eq!(scan(&shape(251)), Err(Exceeded::Postfix), "{name}");
+        for step in [". ", ".()", ".[0]"] {
+            let shape = format!("x = a{}\n", step.repeat(251));
+            assert_eq!(scan(&shape), Err(Exceeded::Postfix), "{step}");
         }
         // Each `.` counts once, as one step of `a.b.b`.
         assert_eq!(scan(&format!("x = a{}\n", ". ".repeat(250))), Ok(()));
