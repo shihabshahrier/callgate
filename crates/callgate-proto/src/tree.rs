@@ -27,6 +27,15 @@ use ruff_python_ast::{
     TypeParams, WithItem,
 };
 
+/// The deepest syntax tree a script may have, as [`measure`] counts it:
+/// one depth rule for a script, whichever process meets the script first
+/// (#495). The plan's extractor in `serve` refuses a deeper script before
+/// any worker (#486), and the script worker refuses one before its
+/// interpreter, on the paths that read no plan. Each proves the bound on
+/// its own stack: the extractor's `plan/depth_tests.rs`, the worker's
+/// `gather.rs` tests and `exe_003_a_deep_script_…` through `serve`.
+pub const MAX_DEPTH: usize = 22_000;
+
 /// What [`measure`] found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Measured {

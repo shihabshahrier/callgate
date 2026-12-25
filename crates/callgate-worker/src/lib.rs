@@ -44,11 +44,12 @@ pub(crate) const LIMITS: callgate_confine::Limits = callgate_confine::Limits {
 /// (`LIMITS`, 4 GiB); only the pages a run touches are memory.
 pub const STACK_BYTES: usize = 64 * 1024 * 1024;
 
-/// The deepest syntax tree the worker reads (#495): the plan's own bound
-/// (`callgate_catalog::plan::MAX_DEPTH`), so a script has one depth rule
-/// whether or not a plan read it. A deeper script is answered by the worker
-/// itself, before the interpreter, as a syntax error naming its depth.
-pub const MAX_DEPTH: usize = 22_000;
+/// The deepest syntax tree the worker reads (#495): the one bound of
+/// `callgate_proto::tree`, which the plan's extractor reads too, so a
+/// script has one depth rule whether or not a plan read it. A deeper
+/// script is answered by the worker itself, before the interpreter, naming
+/// its depth.
+pub use callgate_proto::tree::MAX_DEPTH;
 
 /// Every allocation is counted, so the interpreter's memory limit holds and
 /// a worker over its hard ceiling exits with `OOM_EXIT_CODE` (EXE-003). The
