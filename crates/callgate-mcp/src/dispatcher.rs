@@ -244,6 +244,7 @@ impl Dispatcher {
                 .map(|cursor| PaginatedRequestParams::default().with_cursor(Some(cursor)));
             let page = request(
                 server,
+                server.timeout(),
                 redactor.as_deref(),
                 list_page(&lease.peer, &lease.oversized, params),
             )
@@ -369,7 +370,34 @@ impl Dispatcher {
             }
         };
 
-        let lease = self.lease(server).await?;
+        // A stored one-call run's claim has this long left before its send
+        // (B of the review of #396): past it, the call is not sent. With
+        // none left, it is not sent even to a free server (N1 of the review
+        // of `7f02e192`): a timeout polls its future once before its
+        // deadline.
+        let not_in_time = || {
+            DispatchError::new(
+                "not_sent_in_time",
+                Some(server_name),
+                "the call's time to be sent ran out before the server could take it (the \
+                 server was busy or still starting, or the call was decided too late), so \
+                 it was not sent",
+            )
+        };
+        // A call whose answer may be waited for no time at all (a zero bound
+        // from N9's stored timeout) is not sent either: a send bounded by
+        // zero could reach the server and still be reported `timeout` (Z of
+        // the architect's review of #396 at `d3c445c1`).
+        if call.timeout_bound().is_some_and(|bound| bound.is_zero()) {
+            return Err(not_in_time());
+        }
+        let lease = match call.send_wait() {
+            Some(wait) if wait.is_zero() => return Err(not_in_time()),
+            Some(wait) => tokio::time::timeout(wait, self.lease(server))
+                .await
+                .map_err(|_| not_in_time())??,
+            None => self.lease(server).await?,
+        };
         // C2 of the review of #275: its tool was checked at a listing epoch.
         // A reconnect in this lease, or a `list_changed` since, moved it,
         // and the call is not sent on a listing that is out of date.
@@ -424,9 +452,16 @@ impl Dispatcher {
             Ended::NotAllowed(url) => DispatchError::not_allowed(server_name, &url),
             Ended::Refused(refusal) => refused_answer(server_name, &refusal, redactor.as_deref()),
         };
+        // A resumed one-call run's send is bounded by the timeout its claim's
+        // lease was measured by, when that is shorter (N9 of the review of
+        // `34b9457c`).
+        let timeout = call
+            .timeout_bound()
+            .map_or(server.timeout(), |bound| bound.min(server.timeout()));
         let response = match progress {
             None => request(
                 server,
+                timeout,
                 redactor.as_deref(),
                 call_once(&lease.peer, &lease.oversized, params, sent),
             )
@@ -448,7 +483,7 @@ impl Dispatcher {
                     redactor.as_deref(),
                     sent,
                 );
-                let (response, dropped) = request(server, redactor.as_deref(), followed)
+                let (response, dropped) = request(server, timeout, redactor.as_deref(), followed)
                     .await?
                     .map_err(ended)?;
                 if dropped > 0 {
@@ -534,6 +569,11 @@ impl Dispatcher {
     /// group gets SIGTERM, and SIGKILL after another grace. The groups of
     /// servers that failed to start are ended too. Returns once they are
     /// gone and what they wrote on stderr is logged.
+    ///
+    /// It is final (#383, criterion 7; A of the review of #388): from its
+    /// start, the dispatcher gives no lease and starts no server, and every
+    /// request is refused with `stopping` and sends nothing. A start under
+    /// way when it begins finishes first, and its server is stopped here.
     pub async fn shutdown(&self) {
         let mut stopping = JoinSet::new();
         for server in self.inner.servers.values() {
@@ -548,7 +588,6 @@ impl Dispatcher {
         // for a process that left its group and still holds the pipe.
         self.inner.drains.close();
         let _ = tokio::time::timeout(crate::SERVER_STOP_GRACE, self.inner.drains.wait()).await;
-        self.inner.drains.reopen();
     }
 
     fn server(&self, name: &str) -> Result<&Server, DispatchError> {
@@ -972,15 +1011,17 @@ impl Drop for Abandoned {
     }
 }
 
-/// One request to `server`, bounded by its timeout.
+/// One request to `server`, bounded by `timeout`: its own timeout, or a
+/// shorter bound the call carries.
 async fn request<T>(
     server: &Server,
+    timeout: Duration,
     redactor: Option<&dyn LineRedactor>,
     request: impl Future<Output = Result<T, ServiceError>>,
 ) -> Result<T, DispatchError> {
-    match tokio::time::timeout(server.timeout(), request).await {
+    match tokio::time::timeout(timeout, request).await {
         Ok(result) => result.map_err(|error| service_error(server.name(), error, redactor)),
-        Err(_) => Err(timed_out(server.name(), server.timeout())),
+        Err(_) => Err(timed_out(server.name(), timeout)),
     }
 }
 
@@ -1525,6 +1566,50 @@ mod tests {
         assert_eq!(authorization, &format!("Bearer {TOKEN}"));
     }
 
+    /// Condition 3 of the architect's answer (a) on item 2 of #396: a
+    /// refusal with `stopping` writes nothing to the server. Its one site is
+    /// `Connection::peer` (`DispatchError::stopping`), before the request
+    /// has a handle to the server; the slot's own refusal at shutdown is
+    /// another error. An HTTP server that stays up past the dispatcher's
+    /// shutdown hears no request at all once the call is refused, and the
+    /// tool was called once, before the shutdown.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn app_002_i2_a_stopping_refusal_writes_nothing_to_the_server() {
+        use callgate_testkit::{MockServer, MockTool, Response};
+
+        let server = MockServer::builder("shop")
+            .tool(
+                MockTool::new("refund")
+                    .input_schema(json!({"type": "object"}))
+                    .respond(Response::text("refunded")),
+            )
+            .build();
+        let http = server.serve_http().await.expect("serve");
+        let dispatcher =
+            Dispatcher::new(vec![ServerConfig::http("shop", http.url())]).expect("valid");
+        let call = Call::new("shop.refund", json!({"order": "o-1"}));
+        let permit = allowed(&call).await;
+        dispatcher
+            .call(permit, call.clone())
+            .await
+            .expect("answered before the shutdown");
+        assert_eq!(server.recorder().calls_to("refund").len(), 1);
+        dispatcher.shutdown().await;
+        let heard = server.recorder().requests().len();
+        let permit = allowed(&call).await;
+        let error = dispatcher
+            .call(permit, call)
+            .await
+            .expect_err("answered after the shutdown");
+        assert_eq!(error.code(), "stopping", "{error}");
+        assert_eq!(
+            server.recorder().requests().len(),
+            heard,
+            "a request reached the server once the call was refused with `stopping`"
+        );
+        assert_eq!(server.recorder().calls_to("refund").len(), 1);
+    }
+
     /// What the sink got, in order.
     #[derive(Default)]
     struct Recorded(std::sync::Mutex<Vec<crate::Update>>);
@@ -1706,6 +1791,83 @@ mod tests {
             ),
         ] {
             assert_eq!(read(extra.clone()), expected, "{extra}");
+        }
+    }
+
+    /// Whether process `pid` still runs: on Linux, from `/proc/<pid>/stat`,
+    /// a zombie or a dead process not counted. Elsewhere it cannot tell,
+    /// and says no.
+    fn still_runs(pid: u32) -> bool {
+        if !cfg!(target_os = "linux") {
+            return false;
+        }
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            return false;
+        };
+        let state = stat
+            .rsplit_once(')')
+            .and_then(|(_, rest)| rest.trim_start().chars().next());
+        !matches!(state, None | Some('Z' | 'X'))
+    }
+
+    /// #383, criterion 7 (A of the architect's review of #388 at
+    /// `52dd9d12`): once `shutdown` has begun, the dispatcher gives no
+    /// lease and starts no server. A request after it is refused with
+    /// `stopping`, and nothing is sent. A start that races the shutdown
+    /// either finishes first, and the shutdown stops what it started, or
+    /// is refused: once `shutdown` returns, no process of the server runs.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn app_006_no_server_starts_once_the_dispatcher_has_shut_down() {
+        let scenario = Scenario::from_json(
+            &json!({"name": "svc",
+                    "tools": [{"name": "ping", "inputSchema": {"type": "object"}}]})
+            .to_string(),
+        )
+        .expect("a valid scenario");
+        let mock = StdioMock::new(&scenario);
+        for round in 0..8 {
+            let dispatcher = Arc::new(
+                Dispatcher::new(vec![
+                    ServerConfig::stdio("svc", mock.program()).args(mock.args()),
+                ])
+                .expect("valid"),
+            );
+            let before = mock.pids().len();
+            let racing = {
+                let dispatcher = Arc::clone(&dispatcher);
+                tokio::spawn(async move { dispatcher.list_tools("svc").await.map(|_| ()) })
+            };
+            // Odd rounds let the start reach the server's state first.
+            if round % 2 == 1 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            dispatcher.shutdown().await;
+            let raced = racing.await.expect("the racing start");
+            // A start that took the server's state before the shutdown did
+            // finishes, and its request may fail as the shutdown stops the
+            // server; one that came after is refused and starts nothing.
+            if mock.pids().len() == before {
+                let error = raced.expect_err("served with no server started");
+                assert_eq!(error.code(), "stopping", "round {round}: {error}");
+            }
+            let running: Vec<u32> = mock
+                .pids()
+                .into_iter()
+                .filter(|pid| still_runs(*pid))
+                .collect();
+            assert!(
+                running.is_empty(),
+                "round {round}: processes of the server run after the shutdown: {running:?}"
+            );
+            let started = mock.pids().len();
+            let after = dispatcher.list_tools("svc").await;
+            let error = after.expect_err("a request after the shutdown was served");
+            assert_eq!(error.code(), "stopping", "round {round}: {error}");
+            assert_eq!(
+                mock.pids().len(),
+                started,
+                "round {round}: a request after the shutdown started the server"
+            );
         }
     }
 }

@@ -1,7 +1,10 @@
 //! Running the `callgate` binary in a clean environment and checking its output.
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use tokio::io::AsyncBufReadExt as _;
 
 /// Upper bound for one `callgate` run. A run that hits it is killed and fails
 /// the test instead of hanging the suite.
@@ -99,6 +102,10 @@ pub fn run_with_env(
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("NO_COLOR", "1")
         .env("HOME", home)
+        // The scratch root of the workers it starts: the test's own
+        // directory, so a run the test kills leaves nothing outside it
+        // (EXE-003, #422). Every test's own spawn sets it the same way.
+        .env("TMPDIR", home)
         .env("USERPROFILE", home)
         .env("XDG_CONFIG_HOME", home.join(".config"))
         .env("XDG_DATA_HOME", home.join(".local/share"));
@@ -349,4 +356,157 @@ pub async fn approve_plan(callgate: impl Fn(&[&str]) -> Run) -> (String, String)
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+}
+
+/// How long a test waits for `serve`'s script sandbox (#497). On a loaded
+/// host the pool's first start can fail: a worker not `ready` within
+/// `READY_LIMIT` (10 s, `callgate-exec`'s `sandbox.rs`) fails it, and a
+/// script is answered `executor_unavailable`. `serve` starts the pool
+/// again on a script once the backoff is over (`FIRST_RETRY`, 1 s,
+/// doubling to `MAX_RETRY`, 60 s; `script.rs`). With every start taking
+/// its full 10 s, they begin at 0, 11, 23, 37, 55 and 81 s, the last ending
+/// at 91 s: 120 s outlasts the first start and five retries, with room.
+pub const SANDBOX_DEADLINE: Duration = Duration::from_secs(120);
+
+/// The wait between two tries of a script `serve` had no sandbox for: the
+/// first backoff, so a try comes as each backoff ends, and the journal
+/// gets at most one refused run a second.
+const SANDBOX_TRY: Duration = Duration::from_secs(1);
+
+/// The lines of `serve`'s stderr, each also written to the test's own
+/// stderr as an inherited stderr was: what [`with_sandbox`] quotes when
+/// the sandbox never starts.
+#[derive(Clone, Default)]
+pub struct ServeStderr(Arc<Mutex<Vec<String>>>);
+
+impl ServeStderr {
+    /// Reads `child`'s stderr, which must be piped, to its end.
+    pub fn keep(&self, child: &mut tokio::process::Child) {
+        let stderr = child.stderr.take().expect("serve's stderr is piped");
+        let kept = Arc::clone(&self.0);
+        tokio::spawn(async move {
+            let mut lines = tokio::io::BufReader::new(stderr).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                eprintln!("{line}");
+                kept.lock().expect("serve's stderr").push(line);
+            }
+        });
+    }
+
+    /// The lines read so far that contain `text`.
+    pub fn lines_with(&self, text: &str) -> Vec<String> {
+        let kept = self.0.lock().expect("serve's stderr");
+        kept.iter()
+            .filter(|line| line.contains(text))
+            .cloned()
+            .collect()
+    }
+}
+
+/// The answer `send` gets for a script, sent again while `serve` answers
+/// it `executor_unavailable` (#497): a test that needs a script to run does
+/// not assume the pool's first start made it. Only that code is tried
+/// again; any other answer is returned as it came, for the test to judge,
+/// and a test whose subject is `executor_unavailable` does not use this.
+/// Each refused try is a failed run in the journal (`run_started` and
+/// `run_finished`, nothing sent), and a refused `resume_run` leaves its run
+/// stored, unclaimed. Past [`SANDBOX_DEADLINE`] the test fails, quoting
+/// `serve`'s "could not start" line from `stderr`.
+pub async fn with_sandbox(
+    stderr: &ServeStderr,
+    mut send: impl AsyncFnMut() -> serde_json::Value,
+) -> serde_json::Value {
+    let started = Instant::now();
+    loop {
+        let answer = send().await;
+        if answer["structuredContent"]["code"] != "executor_unavailable" {
+            return answer;
+        }
+        assert!(
+            started.elapsed() < SANDBOX_DEADLINE,
+            "serve's script sandbox did not start within {SANDBOX_DEADLINE:?}: {:?}; the last \
+             answer: {answer}",
+            stderr.lines_with("could not start")
+        );
+        tokio::time::sleep(SANDBOX_TRY).await;
+    }
+}
+
+/// The pids of the processes whose command line holds `pattern`. `pgrep`
+/// ends with 1 when none does; any other failure is its own, and fails the
+/// test instead of reading as none (#489).
+#[cfg(unix)]
+pub fn processes(pattern: &str) -> Vec<String> {
+    let out = std::process::Command::new("pgrep")
+        .args(["-f", pattern])
+        .output()
+        .expect("pgrep");
+    assert!(
+        matches!(out.status.code(), Some(0 | 1)),
+        "pgrep -f {pattern:?} failed: {}: {}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Whether a process whose command line holds `pattern` runs within
+/// `within`. A wrapper's `sleep <mark> &` is the wrapper's own copy until
+/// that copy runs `sleep`, which on a loaded machine may be after the
+/// server the wrapper became has answered (#489).
+#[cfg(unix)]
+pub fn runs_within(pattern: &str, within: std::time::Duration) -> bool {
+    let deadline = std::time::Instant::now() + within;
+    loop {
+        if !processes(pattern).is_empty() {
+            return true;
+        }
+        if std::time::Instant::now() > deadline {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+/// The pids of processes whose command line holds `pattern`, after they
+/// had `within` to go; then any left are killed, so a failure leaves none.
+#[cfg(unix)]
+pub fn left_after(pattern: &str, within: std::time::Duration) -> Vec<String> {
+    let deadline = std::time::Instant::now() + within;
+    loop {
+        let pids = processes(pattern);
+        if pids.is_empty() || std::time::Instant::now() > deadline {
+            for pid in &pids {
+                let _ = std::process::Command::new("kill")
+                    .args(["-9", pid])
+                    .status();
+            }
+            return pids;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+/// The denials conversation `key` has counted, as the store in `dir` holds
+/// them.
+pub async fn denials_counted(dir: &std::path::Path, key: &str) -> Option<i64> {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(dir.join("journal.db"))
+                .read_only(true),
+        )
+        .await
+        .expect("open the store read-only");
+    let counted = sqlx::query_scalar("SELECT denials FROM conversations WHERE key = ?")
+        .bind(key)
+        .fetch_optional(&pool)
+        .await
+        .expect("read the conversation");
+    pool.close().await;
+    counted
 }

@@ -1,6 +1,6 @@
-//! `callgate-worker probe <name> [port]` (decision on #27): runs the same
-//! start-up and confinement as a worker, then attempts one forbidden
-//! operation and prints one JSON line, `{"probe", "result", "errno"}`:
+//! `<worker> probe <name> [port]` (decision on #27): runs the same start-up
+//! and confinement as a worker, then attempts one forbidden operation and
+//! prints one JSON line, `{"probe", "result", "errno"}`:
 //! `blocked` when the sandbox refused it, `allowed` otherwise. Never what it
 //! read. The red-team suite asserts every probe is `blocked`; `callgate
 //! doctor` reports them.
@@ -13,8 +13,6 @@ use std::io::{self, Write as _};
 use std::path::PathBuf;
 
 use serde_json::json;
-
-use crate::confine;
 
 /// The probes, as named on the command line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,18 +103,20 @@ fn prepare() -> Prepared {
     }
 }
 
-/// Runs `callgate-worker probe <args>`. Returns the exit code.
-pub(crate) fn main(args: &[OsString]) -> u8 {
+/// Runs `<program> probe <args>`, confined within `limits` as the worker
+/// `program` is: the script worker and the schema worker (#347, criterion
+/// 7) answer the same probes. Returns the exit code.
+pub fn main(program: &str, limits: crate::Limits, args: &[OsString]) -> u8 {
     let Some(probe) = Probe::parse(args) else {
         eprintln!(
-            "callgate-worker probe: usage: probe <connect PORT | read_ssh | parent_env | \
+            "{program} probe: usage: probe <connect PORT | read_ssh | parent_env | \
              write_outside | fork | ptrace | exec | inherited_fd>"
         );
         return 2;
     };
     let prepared = prepare();
-    if let Err(error) = confine::confine() {
-        eprintln!("callgate-worker probe: {error}");
+    if let Err(error) = crate::confine(limits) {
+        eprintln!("{program} probe: {error}");
         return 3;
     }
     // A script that escaped the interpreter could close a descriptor to get
@@ -131,7 +131,7 @@ pub(crate) fn main(args: &[OsString]) -> u8 {
             // Neither a refusal nor the operation reaching anything: the
             // probe did not test what it names. No report.
             eprintln!(
-                "callgate-worker probe: {} is inconclusive: {}",
+                "{program} probe: {} is inconclusive: {}",
                 probe.name(),
                 io::Error::from_raw_os_error(errno)
             );

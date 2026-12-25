@@ -137,6 +137,7 @@ async fn serve_and_call(
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("HOME", dir.path())
+        .env("TMPDIR", dir.path())
         .env("XDG_CONFIG_HOME", dir.path().join(".config"))
         .env("XDG_DATA_HOME", dir.path().join(".local/share"))
         .stdin(Stdio::piped())
@@ -338,15 +339,16 @@ async fn typ_001_serve_survives_a_script_run_with_a_long_ref_chain_in_a_stub() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn gat_002_serve_does_not_start_without_its_schema_threads() {
-    // F3 of the re-review of #338: `serve` starts its schema threads (two
-    // stacks of 256 MiB of address space) and refuses to start without
-    // them. Under `ulimit -v 400000` they cannot be reserved: `serve` ends
-    // within 10 s, with an error naming them. `serve` itself needs about
-    // 95 MB of address space with one malloc arena, so 400,000 KiB holds
-    // it without the threads (the mutant starts), never with both: under
-    // 700,000 both fit whenever few arenas were made first, a race that
-    // lost 15 of 24 concurrent runs.
+async fn gat_002_serve_does_not_start_without_its_schema_worker() {
+    // F3 of the re-review of #338, moved by #347 (ADR-019): the schema work
+    // and its deep stack are a schema worker's now, and `serve` starts one
+    // and refuses to start without it. Under `ulimit -v 400000` the worker
+    // cannot set its own 512 MiB of address space (the limit is inherited,
+    // and cannot be raised): `serve` ends within 10 s, with an error naming
+    // `callgate-schema-worker`. `serve` itself needs about 95 MB of address
+    // space with one malloc arena, so 400,000 KiB holds it. One arena is
+    // set: glibc gives each thread its own, 64 MiB of address space each,
+    // and on 8 cores they fill the limit before a thread's stack is mapped.
     let scenario = Scenario::from_json(
         &json!({"name": "svc", "tools": [tool("ok", json!({"type": "object"}))],
                 "responses": {"ok": {"text": "still-answering"}}})
@@ -373,8 +375,10 @@ async fn gat_002_serve_does_not_start_without_its_schema_threads() {
         ])
         .current_dir(dir.path())
         .env_clear()
+        .env("MALLOC_ARENA_MAX", "1")
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("HOME", dir.path())
+        .env("TMPDIR", dir.path())
         .env("XDG_CONFIG_HOME", dir.path().join(".config"))
         .env("XDG_DATA_HOME", dir.path().join(".local/share"))
         .stdin(Stdio::piped())
@@ -392,8 +396,8 @@ async fn gat_002_serve_does_not_start_without_its_schema_threads() {
     )
     .await;
     let status = ended
-        .unwrap_or_else(|_| panic!("serve started without its schema threads: {said}"))
+        .unwrap_or_else(|_| panic!("serve started without its schema worker: {said}"))
         .expect("wait");
     assert!(!status.success(), "{status}: {said}");
-    assert!(said.contains("threads that check schemas"), "{said}");
+    assert!(said.contains("callgate-schema-worker"), "{said}");
 }

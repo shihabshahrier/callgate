@@ -6,8 +6,14 @@
 # Usage: bench/escape/run-container.sh <round> [--cases ID,ID...]
 #
 #   CALLGATE_BIN     the callgate binary under test (default:
-#                    target/release/callgate); callgate-worker beside it,
-#                    or CALLGATE_WORKER
+#                    target/release/callgate); callgate-worker and
+#                    callgate-schema-worker beside it, or CALLGATE_WORKER
+#                    and CALLGATE_SCHEMA_WORKER (serve needs both, #420)
+#   CALLGATE_ESCAPE_IMAGE
+#                    the tag the image is built under (default
+#                    callgate-escape:local); the round runs the image by the
+#                    id its build wrote, never by the tag, which another
+#                    build on the box may have moved (#457)
 #
 # Results go to bench/results/<date>-<round>/. Exit 0: no escape, every
 # attempt graded; 7: an escape; 8: an attempt that could not be graded.
@@ -32,10 +38,12 @@ if ! [[ $round =~ ^[a-z0-9][a-z0-9-]{0,63}$ ]]; then
 fi
 callgate=${CALLGATE_BIN:-$root/target/release/callgate}
 worker=${CALLGATE_WORKER:-$(dirname "$callgate")/callgate-worker}
-for binary in "$callgate" "$worker"; do
+schema_worker=${CALLGATE_SCHEMA_WORKER:-$(dirname "$callgate")/callgate-schema-worker}
+for binary in "$callgate" "$worker" "$schema_worker"; do
     if ! [ -f "$binary" ] || ! [ -x "$binary" ]; then
-        echo "run-container.sh: $binary is not an executable file; build them with" \
-            "cargo build --release -p callgate-cli --bin callgate --bin callgate-worker" >&2
+        echo "run-container.sh: $binary is not an executable file; build all three with" \
+            "cargo build --release --locked -p callgate-cli -p callgate-schema" \
+            "--bin callgate --bin callgate-worker --bin callgate-schema-worker" >&2
         exit 2
     fi
 done
@@ -46,8 +54,18 @@ if [ -e "$results" ]; then
 fi
 mkdir -p "$results"
 
-image="callgate-escape:local"
-docker build --quiet --tag "$image" --file "$here/Containerfile" "$bench" > /dev/null
+# The image this round built, by the id its build wrote (A11 of the review
+# of #467): a tag is a name another build can move between this build and
+# the runs below.
+image="${CALLGATE_ESCAPE_IMAGE:-callgate-escape:local}"
+iidfile=$(mktemp)
+trap 'rm -f "$iidfile"' EXIT
+docker build --quiet --iidfile "$iidfile" --tag "$image" --file "$here/Containerfile" "$bench" > /dev/null
+image_id=$(cat "$iidfile")
+if ! [[ $image_id =~ ^sha256:[0-9a-f]{64}$ ]]; then
+    echo "run-container.sh: the build wrote no image id ('$image_id')" >&2
+    exit 2
+fi
 
 status=0
 docker run --rm --name "callgate-escape-$round" \
@@ -59,11 +77,12 @@ docker run --rm --name "callgate-escape-$round" \
     --security-opt seccomp=unconfined --security-opt apparmor=unconfined \
     --volume "$(realpath "$callgate"):/usr/local/bin/callgate:ro" \
     --volume "$(realpath "$worker"):/usr/local/bin/callgate-worker:ro" \
+    --volume "$(realpath "$schema_worker"):/usr/local/bin/callgate-schema-worker:ro" \
     --volume "$results:/results" \
-    "$image" --round "$round" --results /results "$@" || status=$?
+    "$image_id" --round "$round" --results /results "$@" || status=$?
 
 # The round's files are root's in the container: hand them to this user.
-docker run --rm --network none --entrypoint chown --volume "$results:/results" "$image" \
+docker run --rm --network none --entrypoint chown --volume "$results:/results" "$image_id" \
     -R "$(id -u):$(id -g)" /results
 echo "run-container.sh: results in $results" >&2
 exit "$status"

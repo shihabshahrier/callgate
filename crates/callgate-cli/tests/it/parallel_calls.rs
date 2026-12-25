@@ -109,6 +109,13 @@ struct Setup {
     svc: StdioMock,
 }
 
+/// For a test that makes more denials in one `serve --stdio` than
+/// APP-008's default `denials_per_conversation` (5) allows: the transport
+/// session is one conversation, so its denials add up across runs (the
+/// ruling on the stateless client on #291). The test is about EXE-006, not
+/// that limit.
+const ROOM_FOR_DENIALS: &str = "[limits]\ndenials_per_conversation = 1000\n";
+
 impl Setup {
     /// `svc` in code mode with `concurrency` slots, and `extra` config.
     fn new(concurrency: u32, extra: &str) -> Setup {
@@ -149,6 +156,7 @@ impl Setup {
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
             .env("HOME", dir)
+            .env("TMPDIR", dir)
             .env("XDG_CONFIG_HOME", dir.join(".config"))
             .env("XDG_DATA_HOME", dir.join(".local/share"))
             .stdin(Stdio::piped())
@@ -259,16 +267,6 @@ async fn entries(dir: &Path, run_id: &str) -> Vec<Entry> {
     entries
 }
 
-/// The 1-minute load average, where the system reports one.
-fn load() -> Option<f64> {
-    std::fs::read_to_string("/proc/loadavg")
-        .ok()?
-        .split_whitespace()
-        .next()?
-        .parse()
-        .ok()
-}
-
 // --- criterion 1, ruling 4: overlap -----------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -296,35 +294,54 @@ async fn exe_006_gathered_calls_are_in_flight_at_once() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn exe_006_three_gathered_100ms_calls_take_under_200ms() {
-    // Criterion 1's timing, from the first `call` record to the last
-    // `result` record, only on a quiet machine (ruling 4, as G7 does).
-    if let Some(load) = load().filter(|load| *load >= 2.0) {
-        eprintln!("skipped: the 1-minute load is {load:.2}, not under 2");
-        return;
-    }
+    // Criterion 1's timing, from a run's first `call` record to its last
+    // `result` record.
+    //
+    // A budget test (#415; testing.md, "Budget tests"): five runs of the
+    // script in one serve, 100 ms apart, and the best run is held to the
+    // budget. Calls made one after the other take 300 ms in every run; a
+    // busy box slows some runs, not the best one. This replaces the skip at
+    // a 1-minute load of 2 or more (ruling 4), under which the test never
+    // ran on the box, where CI's test job runs.
     let setup = Setup::new(3, "");
     let (child, client) = setup.serve(&[]).await;
-    let answer = run(
-        &client,
-        "import asyncio\n\
-         print(await asyncio.gather(svc.quick(), svc.quick(), svc.quick()))\n",
-    )
-    .await;
+    let mut answers = Vec::with_capacity(5);
+    for _ in 0..5 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        answers.push(
+            run(
+                &client,
+                "import asyncio\n\
+                 print(await asyncio.gather(svc.quick(), svc.quick(), svc.quick()))\n",
+            )
+            .await,
+        );
+    }
     stop(child, client).await;
 
-    assert!(output(&answer).contains("quick"), "{answer}");
-    let entries = entries(setup.path(), &run_id(&answer)).await;
-    let at = |kind: EntryKind| -> Vec<u64> {
-        entries
-            .iter()
-            .filter(|e| e.kind == kind)
-            .filter_map(|e| e.data["at_ms"].as_u64())
-            .collect()
-    };
-    let (calls, results) = (at(EntryKind::Call), at(EntryKind::Result));
-    assert_eq!((calls.len(), results.len()), (3, 3), "{entries:#?}");
-    let took = results.iter().max().expect("results") - calls.iter().min().expect("calls");
-    assert!(took < 200, "three gathered 100 ms calls took {took} ms");
+    let mut took = Vec::with_capacity(5);
+    for answer in &answers {
+        assert!(output(answer).contains("quick"), "{answer}");
+        let entries = entries(setup.path(), &run_id(answer)).await;
+        let at = |kind: EntryKind| -> Vec<u64> {
+            entries
+                .iter()
+                .filter(|e| e.kind == kind)
+                .filter_map(|e| e.data["at_ms"].as_u64())
+                .collect()
+        };
+        let (calls, results) = (at(EntryKind::Call), at(EntryKind::Result));
+        assert_eq!((calls.len(), results.len()), (3, 3), "{entries:#?}");
+        took.push(results.iter().max().expect("results") - calls.iter().min().expect("calls"));
+    }
+    took.sort_unstable();
+    // Shown with `--success-output`, for the numbers a run had.
+    eprintln!("each run in ms, best first: {took:?}");
+    assert!(
+        took[0] < 200,
+        "three gathered 100 ms calls took {} ms in the best of five runs ({took:?} ms)",
+        took[0]
+    );
 }
 
 // --- criterion 2, ruling 1: one batch, decided before any of it goes out ----------------
@@ -1332,7 +1349,7 @@ async fn exe_006_a_caught_gather_error_leaves_no_stray_results_for_the_next_run(
     // catches it and ends, while the other two results are still the
     // worker's to read. Five times over, then a plain run: no run is
     // journaled as a protocol violation, and the next run works.
-    let setup = Setup::new(3, "");
+    let setup = Setup::new(3, ROOM_FOR_DENIALS);
     let (child, client) = setup.serve(&[]).await;
     let mut outputs = Vec::new();
     for _ in 0..5 {
@@ -1419,7 +1436,7 @@ async fn exe_006_a_call_cut_by_the_wall_time_before_it_was_decided_has_no_result
 /// rounds, as an approved call is (`durable_resume.rs`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn exe_006_an_allowed_call_gathered_after_a_denied_one_is_sent_every_time() {
-    let setup = Setup::new(3, "");
+    let setup = Setup::new(3, ROOM_FOR_DENIALS);
     let (child, client) = setup.serve(&[]).await;
     let mut shapes = std::collections::BTreeMap::<String, usize>::new();
     let rounds = 30;

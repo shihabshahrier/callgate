@@ -13,14 +13,16 @@
 
 use std::time::{Duration, Instant};
 
-use callgate_catalog::{ArgumentsError, InputSchemas};
+use callgate_catalog::ArgumentsError;
 use serde_json::{Map, Value, json};
+
+use crate::in_process::check_args;
 
 fn check(schema: &Value, value: &Value) -> Result<(), ArgumentsError> {
     let Value::Object(schema) = schema.clone() else {
         panic!("a schema object")
     };
-    InputSchemas::new().check(&schema, value)
+    check_args(&schema, value)
 }
 
 /// Whether `result` refuses the schema for a count of 256, naming `count`.

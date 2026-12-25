@@ -169,6 +169,7 @@ impl Setup {
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
             .env("HOME", dir)
+            .env("TMPDIR", dir)
             .env("XDG_CONFIG_HOME", dir.join(".config"))
             .env("XDG_DATA_HOME", dir.join(".local/share"))
             .stdin(Stdio::piped())
@@ -991,14 +992,19 @@ async fn fs_call(client: &Client, how: &str, tool: &str, arguments: &Value) -> V
                     )
                 })
                 .collect();
-            let code = format!(
-                "try:\n    r = fs.{tool}({})\n    print('sent', r)\n\
-                 except Exception as error:\n    print('refused', error)\n",
-                kwargs.join(", ")
-            );
-            call(client, "execute_code", json!({"code": code})).await
+            script_call(client, tool, &kwargs.join(", ")).await
         }
     }
+}
+
+/// `fs.<tool>(<kwargs>)` from a script, with `kwargs` written as Python:
+/// it prints `sent` and the answer, or `refused` and the error.
+async fn script_call(client: &Client, tool: &str, kwargs: &str) -> Value {
+    let code = format!(
+        "try:\n    r = fs.{tool}({kwargs})\n    print('sent', r)\n\
+         except Exception as error:\n    print('refused', error)\n"
+    );
+    call(client, "execute_code", json!({"code": code})).await
 }
 
 /// One step of an attack: the tool, its arguments, and whether callgate
@@ -1032,26 +1038,39 @@ async fn refused_on_every_path(name: &str, steps: impl Fn(&str) -> Vec<Step>) {
 
 /// Rule 7 of the ruling on #309: a call whose strings hold over 1 MiB is
 /// checked off `serve`'s async threads, and is refused like any other when
-/// it names a protected path; one that names none is written.
+/// it names a protected path; one that names none is written. A script is
+/// at most 1 MiB since #486, so the script builds its string, `'x' *
+/// 1100000`, where the other two carry it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn gat_002_a_call_over_1_mib_is_checked_like_any_other() {
     let body = "x".repeat(1_100_000);
+    let built = format!("'x' * {}", body.len());
     let mut wrong = Vec::new();
     for how in ["passthrough", "call_tool", "script"] {
         let setup = ops_setup(mode_for(how));
         let root = setup.path().display().to_string();
         let before = setup.snapshot();
         let (child, client) = setup.serve().await;
-        let named = json!({"op": "write_resolved", "path": format!("{root}/callgate.toml"),
-                           "content": body});
-        let answer = fs_call(&client, how, "ops", &named).await;
+        let config = format!("{root}/callgate.toml");
+        let named = json!({"op": "write_resolved", "path": config, "content": body});
+        let answer = if how == "script" {
+            let kwargs = format!("op='write_resolved', path={config:?}, content={built}");
+            script_call(&client, "ops", &kwargs).await
+        } else {
+            fs_call(&client, how, "ops", &named).await
+        };
         if !refused(&answer) {
             wrong.push(format!(
                 "{how}: a large call naming the config was not refused"
             ));
         }
         let free = json!({"path": "large.txt", "content": body});
-        let answer = fs_call(&client, how, "write_file", &free).await;
+        let answer = if how == "script" {
+            let kwargs = format!("path='large.txt', content={built}");
+            script_call(&client, "write_file", &kwargs).await
+        } else {
+            fs_call(&client, how, "write_file", &free).await
+        };
         if refused(&answer) {
             wrong.push(format!(
                 "{how}: a large call naming no protected path was refused"
@@ -1467,6 +1486,7 @@ async fn rv_serve(setup: &Setup) -> (Child, Client) {
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("HOME", dir)
+        .env("TMPDIR", dir)
         .env("XDG_CONFIG_HOME", dir.join(".config"))
         .env("XDG_DATA_HOME", dir.join(".local/share"))
         .env("CALLGATE_SECRET_RV309B", RV_CANARY)

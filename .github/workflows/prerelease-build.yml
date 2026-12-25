@@ -31,7 +31,7 @@ jobs:
           persist-credentials: false
       - name: Install toolchain from rust-toolchain.toml
         run: rustup toolchain install
-      - uses: astral-sh/setup-uv@07a047e608db84b3d8c06cd9a7c7dcc9c355c18e # v10.3.2
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           version: "0.13.0"
           enable-cache: false
@@ -80,7 +80,8 @@ jobs:
         if: matrix.platform == 'darwin-x64'
         run: arch -x86_64 /usr/bin/true 2> /dev/null || sudo softwareupdate --install-rosetta --agree-to-license
       - name: Build
-        run: cargo build --release --locked -p callgate-cli --target "$TARGET"
+        # The schema worker is callgate-schema's binary (#347), built beside the others.
+        run: cargo build --release --locked -p callgate-cli -p callgate-schema --target "$TARGET"
       - name: Smoke test the binary
         run: |
           bin="target/$TARGET/release/$EXE"
@@ -161,12 +162,23 @@ jobs:
       - name: Install Rosetta 2 (x86_64 Python on Apple silicon)
         if: matrix.platform == 'darwin-x64'
         run: arch -x86_64 /usr/bin/true 2> /dev/null || sudo softwareupdate --install-rosetta --agree-to-license
+      # The schema worker (#347) goes into the wheel through maturin's `data`
+      # directory: built and staged first, on Linux inside the manylinux
+      # container (before-script-linux), elsewhere on the runner.
+      - name: Stage the schema worker for the wheel
+        if: runner.os != 'Linux'
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          rustup target add "$TARGET"
+          .github/scripts/stage-schema-worker.sh "$TARGET"
       # Linux wheels build in the manylinux container, so pip on older glibc accepts them.
       - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
           maturin-version: "1.16.0"
           target: ${{ matrix.target }}
           manylinux: auto
+          before-script-linux: .github/scripts/stage-schema-worker.sh
           args: --release --locked --out dist -m crates/callgate-cli/Cargo.toml
       - name: Smoke test the wheel in a clean venv
         env:
@@ -177,6 +189,10 @@ jobs:
           if [ -d venv/Scripts ]; then bin=venv/Scripts; else bin=venv/bin; fi
           $RUN "$bin/python" -m pip install --no-index --find-links dist callgate
           $RUN "$bin/callgate" --version
+          # The three binaries, side by side (#112, #347).
+          for name in callgate-worker callgate-schema-worker; do
+            test -f "$bin/$name" || test -f "$bin/$name.exe"
+          done
           printf 'version = 1\n\n[server.echo]\ncommand = "echo-mcp-server"\n' > smoke.toml
           $RUN "$bin/callgate" check smoke.toml
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

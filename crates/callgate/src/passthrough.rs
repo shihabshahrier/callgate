@@ -11,13 +11,15 @@ use rmcp::ErrorData;
 use rmcp::model::{CallToolRequestParams, CallToolResponse, CallToolResult, Tool};
 use serde_json::Value;
 
+use crate::approvals::{Replay, Resume};
 use crate::calling::CallingMode;
 use crate::calls::{
-    Calls, dispatch_error, not_allowed, not_listed, quarantined_tool, quotable, unknown_tool,
+    Calls, Retried, Shaper, dispatch_error, not_allowed, not_listed, quarantined_tool, quotable,
+    unknown_tool,
 };
 use crate::listing::Lookup;
 use crate::outputs::{Outputs, Scope};
-use crate::sizes::{Keep, cut_blocks};
+use crate::sizes::{Keep, Shaped, cut_blocks};
 
 /// What separates the server from the tool in a passthrough name.
 pub(crate) const SEPARATOR: &str = "__";
@@ -110,21 +112,95 @@ impl Surface for Passthrough {
     ) -> Result<CallToolResponse, ErrorData> {
         // Whatever the answer, a loaded secret in it does not reach the
         // model; a call can wait for its client's approval (APP-005).
-        match self.calls.approver() {
+        let answer = match self.calls.approver() {
             Some(approver) => {
                 let direct = self.clone();
+                let retried = from.retry().map(|_| request.clone());
                 approver
-                    .respond(from, None, &*self.calls, move |from| async move {
-                        let answer = direct.answer(request, &from).await;
-                        Ok(direct.calls.secrets().result(answer))
-                    })
+                    // No call here is a script: a plan's `requestState`
+                    // on it is refused (criterion 8b of #397), and so is a
+                    // script's. A retry resumes the call's own stored run
+                    // (A of the review of #396), and only that (N7).
+                    .respond(
+                        from,
+                        None,
+                        retried.as_ref(),
+                        Some(self),
+                        &*self.calls,
+                        move |from| async move {
+                            let answer = direct.answer(request, &from).await;
+                            Ok(direct.calls.secrets().result(answer))
+                        },
+                    )
                     .await
             }
             None => {
                 let answer = self.answer(request, from).await;
                 Ok(self.calls.secrets().result(answer).into())
             }
-        }
+        };
+        crate::approvals::terminal::write_held_if_asked(&self.calls).await;
+        answer
+    }
+}
+
+/// A `requestState` retry resumes the call's stored one-call run (#390; A
+/// of the review of #396), with no worker; a script's state is refused.
+/// The answer is redacted as every answer here is.
+#[async_trait]
+impl Resume for Passthrough {
+    async fn refused(
+        &self,
+        run_id: &str,
+        approval_id: &str,
+        retried: &CallToolRequestParams,
+    ) -> Option<CallToolResult> {
+        let tool = retried
+            .name
+            .split_once(SEPARATOR)
+            .map(|(server, tool)| format!("{server}.{tool}"));
+        let arguments = Value::Object(retried.arguments.clone().unwrap_or_default());
+        let retried = match tool.as_deref() {
+            Some(tool) => Retried::Call(tool, &arguments),
+            None => Retried::Other,
+        };
+        self.calls
+            .retry_refused(run_id, approval_id, retried, false)
+            .await
+    }
+
+    /// A one-call run waits on one request.
+    async fn next_open(&self, _run_id: &str, _approval_id: &str) -> Option<String> {
+        None
+    }
+
+    async fn claim(&self, run_id: &str, approval_id: &str) -> Option<Replay> {
+        let suspensions = Arc::clone(self.calls.suspensions()?);
+        // A run task from before the claim to the call's end, as a script's
+        // resume holds one (code.rs): `serve`'s stop waits for it. None
+        // begins once the stop has begun, and nothing is claimed then (item
+        // 2 of the architect's read of #396 at `e838de3c`).
+        let task = self.calls.run_tasks().begin(Some(run_id));
+        let claimed = self
+            .calls
+            .claim_call(&suspensions, run_id, approval_id, task.is_none())
+            .await?;
+        let direct = self.clone();
+        Some(Box::new(move |from: CallContext| {
+            Box::pin(async move {
+                let _task = task;
+                let answer = match claimed {
+                    Ok(row) => {
+                        direct
+                            .calls
+                            .send_claimed(&suspensions, row, &from, None, &direct)
+                            .await
+                    }
+                    Err(answer) => answer,
+                };
+                direct.calls.secrets().result(answer)
+            })
+        }))
     }
 }
 
@@ -202,13 +278,6 @@ impl Passthrough {
         // server's progress, when the client asked for it (decision on #19).
         // Past it, the result is redacted, then cut block by block; only
         // `hybrid`, which offers scripts, keeps the whole (DAT-002).
-        let secrets = calls.secrets();
-        let max = calls.size_limits().result_bytes();
-        let outputs = self.outputs.as_deref();
-        let scope = Scope::of(from);
-        // D1 of the review of #271: a tool with an output schema must get its
-        // structured content.
-        let typed = found.output_schema.is_some();
         calls
             .run(
                 MODE,
@@ -218,18 +287,47 @@ impl Passthrough {
                 arguments,
                 from,
                 from.progress(),
-                |run_id, result| {
-                    // A kept result carries its run's taint, this call's
-                    // labels, and its conversation's floor, to a script that
-                    // reads it (GAT-004; #332).
-                    let taint = calls.output_why(run_id);
-                    let keep = outputs.map(|outputs| -> Keep<'_> {
-                        Box::new(move |text| outputs.store(scope, run_id, text, &taint))
-                    });
-                    cut_blocks(secrets.result(result), max, keep, typed)
-                },
+                self,
             )
             .await
+    }
+}
+
+/// A call's result as passthrough gives it: unchanged within `result_kb`;
+/// past it, redacted, then cut block by block; only `hybrid`, which offers
+/// scripts, keeps the whole (DAT-002). A tool with an output schema gets
+/// its structured content (D1 of the review of #271). A stored one-call
+/// run's result is given so when the same call resumes it (#390).
+impl Shaper for Passthrough {
+    fn shape(
+        &self,
+        calls: &Calls,
+        run_id: &str,
+        _name: &str,
+        tool: &Tool,
+        result: CallToolResult,
+        from: &CallContext,
+    ) -> Shaped {
+        let outputs = self.outputs.as_deref();
+        let scope = Scope::of(from);
+        // A kept result carries its run's taint, this call's labels, and its
+        // conversation's floor, to a script that reads it (GAT-004; #332).
+        let taint = calls.output_why(run_id);
+        let keep = outputs.map(|outputs| -> Keep<'_> {
+            Box::new(move |text| outputs.store(scope, run_id, text, &taint))
+        });
+        cut_blocks(
+            calls.secrets().result(result),
+            calls.size_limits().result_bytes(),
+            keep,
+            tool.output_schema.is_some(),
+        )
+    }
+
+    /// Passthrough offers no `resume_run`, so the same call resumes a
+    /// stored one; `hybrid` offers it with code mode's meta-tools.
+    fn offers_resume_run(&self) -> bool {
+        self.hybrid
     }
 }
 

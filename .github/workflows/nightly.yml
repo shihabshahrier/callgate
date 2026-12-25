@@ -40,10 +40,12 @@ jobs:
           - meta_tool_arguments
           - lock_parse
           - approval_answer
+          - approval_body
           - traceparent
           - policy_fixtures
           - policy_call
           - redact_json
+          - schema_answer
           - schema_paths
           - protected_paths
           - repeated_keys

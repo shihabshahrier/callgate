@@ -199,6 +199,16 @@ pub struct Call {
     /// dispatcher sends it only while it is still the epoch (C2 of the
     /// review of #275). It plays no part in the decision.
     listed_at: Option<u64>,
+    /// How long the dispatcher may wait for the server's concurrency slot,
+    /// and for the server to start, before it sends the call: the time a
+    /// stored one-call run's claim has left before its send (B of the
+    /// review of #396). It plays no part in the decision.
+    send_within: Option<std::time::Duration>,
+    /// The longest its request waits for an answer, below the server's own
+    /// timeout: a resumed one-call run's stored timeout (N9 of the
+    /// architect's review of #396 at `34b9457c`). It plays no part in the
+    /// decision.
+    timeout_within: Option<std::time::Duration>,
     /// A person's refusal of this same call, before its run was suspended:
     /// final whatever the policy says now (APP-006).
     refused: Option<Refused>,
@@ -290,6 +300,8 @@ impl Call {
             traceparent: None,
             labels: None,
             listed_at: None,
+            send_within: None,
+            timeout_within: None,
             refused: None,
             plan: None,
         }
@@ -314,6 +326,33 @@ impl Call {
     /// The listing epoch [`listed_at`](Self::listed_at) set, if any.
     pub fn listing_epoch(&self) -> Option<u64> {
         self.listed_at
+    }
+
+    /// The call is sent only if its server's concurrency slot is free, and
+    /// the server running, within `wait`; otherwise it is not sent (B of
+    /// the review of #396).
+    pub fn send_within(mut self, wait: std::time::Duration) -> Self {
+        self.send_within = Some(wait);
+        self
+    }
+
+    /// The wait [`send_within`](Self::send_within) set, if any.
+    pub fn send_wait(&self) -> Option<std::time::Duration> {
+        self.send_within
+    }
+
+    /// The call's request waits for its answer at most `timeout`, or the
+    /// server's request timeout if that is shorter (N9 of the architect's
+    /// review of #396 at `34b9457c`): a resumed one-call run's send is
+    /// bounded by the timeout its claim's lease was measured by.
+    pub fn timeout_within(mut self, timeout: std::time::Duration) -> Self {
+        self.timeout_within = Some(timeout);
+        self
+    }
+
+    /// The bound [`timeout_within`](Self::timeout_within) set, if any.
+    pub fn timeout_bound(&self) -> Option<std::time::Duration> {
+        self.timeout_within
     }
 
     /// The call, which a person refused before its run was suspended: its
@@ -395,6 +434,59 @@ pub struct RunState {
     /// The conversation's taint, sorted and without repeats; `None` when
     /// the host could not read it (GAT-005).
     conversation_taint: Option<Vec<String>>,
+    /// Why the conversation refuses every direct call, when its denials
+    /// reached `denials_per_conversation` (APP-008).
+    conversation_spent: Option<String>,
+    /// The grants live for the call: of its tool, for its run or one of
+    /// its conversations, not revoked and not expired (APP-004). The host
+    /// reads them; the gate only matches them.
+    grants: Vec<LiveGrant>,
+}
+
+/// A grant the host found live for a call (APP-004; gate.md, "Grants"): it
+/// turns the call's ask into an allow when the call's arguments equal its
+/// constraints and every rule asking is among the rules it answered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveGrant {
+    /// Its id, which the decision it allows names.
+    pub grant_id: String,
+    /// The one tool it names, `server.tool`.
+    pub tool: String,
+    /// Equalities on top-level arguments, compared as canonical JSON.
+    pub constraints: serde_json::Map<String, Value>,
+    /// The ids of the rules whose ask it answered.
+    pub rules: Vec<String>,
+    /// The labels of the call its approver saw, sorted (R4 of the re-check
+    /// of #289).
+    pub labels: Vec<String>,
+}
+
+impl LiveGrant {
+    /// Whether this grant covers a call to `tool` with `args` that asks
+    /// under `asking` with `labels`: its tool, every constraint equal to
+    /// the call's argument, every asking rule among its rules (ruling 4 on
+    /// #216), and every label of the call among the labels its approver
+    /// saw (R4 of the re-check of #289), so a `when` label the asked call
+    /// did not carry asks again.
+    fn covers(&self, tool: &str, args: &Value, asking: &[&str], labels: &[&str]) -> bool {
+        self.tool == tool
+            && labels
+                .iter()
+                .all(|label| self.labels.iter().any(|seen| seen == label))
+            && self.constraints.iter().all(|(key, value)| {
+                args.get(key).is_some_and(|given| {
+                    // A number past a double's exact range, written with a
+                    // fraction or an exponent, equals nothing (R9 of the
+                    // re-check of #289): its raw literal goes downstream.
+                    canonical::compares_exactly(given)
+                        && canonical::compares_exactly(value)
+                        && canonical_json(given) == canonical_json(value)
+                })
+            })
+            && asking
+                .iter()
+                .all(|rule| self.rules.iter().any(|own| own == rule))
+    }
 }
 
 impl RunState {
@@ -405,7 +497,16 @@ impl RunState {
             calls: 0,
             taint: Vec::new(),
             conversation_taint: Some(Vec::new()),
+            grants: Vec::new(),
+            conversation_spent: None,
         }
+    }
+
+    /// The grants live for the call (APP-004): the host chose them, by
+    /// tool, scope, expiry and revocation.
+    pub fn grants(mut self, grants: impl IntoIterator<Item = LiveGrant>) -> Self {
+        self.grants = grants.into_iter().collect();
+        self
     }
 
     /// Calls already made in this run (`run.calls` in conditions).
@@ -446,6 +547,16 @@ impl RunState {
         self
     }
 
+    /// The call's conversation counted `denials_per_conversation` denials
+    /// (APP-008; gate.md, "Escalation and fatigue"), for the host's
+    /// `reason`: the call is denied with `too_many_denials` before any rule
+    /// is evaluated, whatever the policy would say. The host says it only
+    /// of a direct call.
+    pub fn conversation_spent(mut self, reason: impl Into<String>) -> Self {
+        self.conversation_spent = Some(reason.into());
+        self
+    }
+
     /// The run's id.
     pub fn run_id(&self) -> &str {
         &self.run_id
@@ -468,8 +579,8 @@ pub struct Decision {
     /// is enforced as a deny.
     pub verdict: Verdict,
     /// Why the call was not allowed: `no_matching_rule`, `denied_by_rule`,
-    /// `approval_unavailable`, `budget_exceeded`, `taint_unavailable` or
-    /// `decision_log_unavailable`.
+    /// `approval_unavailable`, `budget_exceeded`, `taint_unavailable`,
+    /// `too_many_denials`, `protected_path` or `decision_log_unavailable`.
     pub code: Option<String>,
     /// The ids of the matching rules, sorted.
     pub rules: Vec<String>,
@@ -500,12 +611,17 @@ pub struct Decision {
     /// Every budget that applied to the call, sorted by id, with the count
     /// it had before the call (GAT-007); empty when none did.
     pub budgets: Vec<BudgetUse>,
-    /// What allowed an allow that was not a rule's own: `approval` for an
-    /// answered ask (APP-005; data.md, "Phase 2 records").
+    /// What allowed an allow (data.md, "Phase 2 records"; ruling 3 on
+    /// #214): `rule` when the policy's rules did ([`Gate::check`]), `plan`
+    /// or `approval` for an answered ask ([`Gate::answer`]; APP-001,
+    /// APP-005). `None` on every other verdict.
     pub allowed_by: Option<String>,
     /// The approval that answered this call's ask: approved, denied or
     /// expired.
     pub approval_id: Option<String>,
+    /// The grant that allowed this call's ask (APP-004), beside
+    /// `allowed_by: "grant"`.
+    pub grant_id: Option<String>,
     /// For the answer to an ask ([`Gate::answer`]), the ask's decision: the
     /// journal writes the answer at the call the ask was about.
     pub answers: Option<DecisionId>,
@@ -866,6 +982,11 @@ impl Gate {
         }
     }
 
+    /// The policy this gate decides with.
+    pub fn policy(&self) -> &Policy {
+        &self.policy
+    }
+
     /// What the policy sees of `call` in `run`: the call's labels (the
     /// pessimistic default when it has none), and the facts conditions read.
     /// [`check`](Self::check) and [`preview`](Self::preview) decide with the
@@ -928,8 +1049,11 @@ impl Gate {
     /// If [`check`](Self::check) would ask about `call` in `run` before
     /// its budgets, the rules that ask: those of its matching rules whose
     /// verdict is `ask` (APP-001). A call that names a protected path, a
-    /// run whose conversation taint is unknown, or a call refused before
-    /// is not asked about: `None`. Nothing is recorded or allowed.
+    /// run whose conversation taint is unknown, a call refused before, or
+    /// a call one of `run`'s live grants covers is not asked about: `None`.
+    /// [`check`](Self::check) allows that call by the grant (step 4), so a
+    /// plan's site is never spent on it: one call spends one authority
+    /// (ruling 1 of 22 Dec on #289). Nothing is recorded or allowed.
     ///
     /// The host asks this before the check, so an approved plan answers
     /// the call or the ask's one record says why it did not (the ruling of
@@ -942,10 +1066,23 @@ impl Gate {
         {
             return None;
         }
-        let (_, facts) = Self::facts(call, run);
+        let (used, facts) = Self::facts(call, run);
         let evaluation = self.policy.evaluate(&facts);
-        (evaluation.verdict == Verdict::Ask && evaluation.code.is_none())
-            .then(|| self.policy.asking(&evaluation.matched))
+        if evaluation.verdict != Verdict::Ask || evaluation.code.is_some() {
+            return None;
+        }
+        let asking = self.policy.asking(&evaluation.matched);
+        // Step 4 of `check`, by the same test on the same grants.
+        let rules: Vec<&str> = asking.iter().map(String::as_str).collect();
+        let labels: Vec<&str> = used.iter().map(|used| used.label.as_str()).collect();
+        if run
+            .grants
+            .iter()
+            .any(|grant| grant.covers(&call.tool, &call.args, &rules, &labels))
+        {
+            return None;
+        }
+        Some(asking)
     }
 
     /// The gate, refusing with `protected_path`, before its policy, every
@@ -1024,12 +1161,22 @@ impl Gate {
                 reason: None,
                 rule: None,
             }
+        } else if let Some(reason) = &run.conversation_spent {
+            // APP-008: a spent conversation is decided by no rule either.
+            Evaluation {
+                verdict: Verdict::Deny,
+                matched: Vec::new(),
+                code: None,
+                reason: Some(reason.clone()),
+                rule: None,
+            }
         } else {
             self.policy.evaluate(&facts)
         };
         let code = match (evaluation.verdict, evaluation.code) {
             _ if refused => Some("protected_path"),
             (_, None) if run.conversation_taint.is_none() => Some("taint_unavailable"),
+            (_, None) if run.conversation_spent.is_some() => Some("too_many_denials"),
             (_, Some(DenyCode::NoMatchingRule)) => Some("no_matching_rule"),
             (_, Some(DenyCode::Rule)) => Some("denied_by_rule"),
             // gate.md, step 3: with no channel, an ask is enforced as a deny
@@ -1057,9 +1204,36 @@ impl Gate {
             budgets: Vec::new(),
             allowed_by: None,
             approval_id: None,
+            grant_id: None,
             answers: None,
             plan: None,
         };
+        // Step 4 (APP-004): an ask a live grant covers is an allow, named by
+        // the grant. Only an ask: a deny is never loosened, and a person's
+        // refusal below still stands.
+        if decision.verdict == Verdict::Ask && call.refused.is_none() {
+            let asking: Vec<&str> = decision
+                .rules
+                .iter()
+                .map(String::as_str)
+                .filter(|rule| self.policy.verdict_of(rule) == Some(Verdict::Ask))
+                .collect();
+            let labels: Vec<&str> = decision
+                .labels
+                .iter()
+                .map(|used| used.label.as_str())
+                .collect();
+            if let Some(grant) = run
+                .grants
+                .iter()
+                .find(|grant| grant.covers(&call.tool, &call.args, &asking, &labels))
+            {
+                decision.verdict = Verdict::Allow;
+                decision.code = None;
+                decision.allowed_by = Some("grant".to_owned());
+                decision.grant_id = Some(grant.grant_id.clone());
+            }
+        }
         // A person's refusal before the run was suspended stands: the
         // policy now can make the call stricter, never looser (A3 of the
         // review of #280). A deny keeps its own code.
@@ -1076,6 +1250,13 @@ impl Gate {
         if matches!(decision.verdict, Verdict::Allow | Verdict::Ask) {
             self.budgets(&mut decision).await;
         }
+        // An allow here that no grant answered needed nobody: the policy's
+        // rules allowed it (`allowed_by: "rule"`, ruling 3 on #214;
+        // APP-002). A grant's allow keeps `"grant"` (APP-004, #289). A
+        // plan's or a person's approval allows only through `answer`.
+        if decision.verdict == Verdict::Allow && decision.allowed_by.is_none() {
+            decision.allowed_by = Some("rule".to_owned());
+        }
 
         // A call that still asks, which the run's approved plan did not
         // answer: its decision says why (APP-001).
@@ -1083,8 +1264,9 @@ impl Gate {
             decision.plan = call.plan.clone();
         }
         if self.log.record(&decision).await.is_err() {
-            // I1: no record, no permit.
+            // I1: no record, no permit, and nothing allowed it.
             decision.code = Some("decision_log_unavailable".to_owned());
+            decision.allowed_by = None;
             decision.plan = None;
             return Outcome::Denied(decision);
         }
@@ -1211,6 +1393,55 @@ mod tests {
         for refused in ["", "a-b", "é", &"x".repeat(MAX_INSTANCE_CHARS + 1)] {
             assert!(Instance::new(refused).is_none(), "{refused:?}");
         }
+    }
+
+    /// APP-008 (#219), the architect's review of #291: a spent conversation
+    /// is checked after a protected path and an unread conversation taint,
+    /// and before the policy, so no rule decides a call of a spent
+    /// conversation, an allowing one included.
+    #[tokio::test]
+    async fn app_008_a_spent_conversation_comes_after_protected_paths_and_taint_and_before_the_policy()
+     {
+        let policy = Policy::new(vec![Rule::new("all", Verdict::Allow)]).expect("policy");
+        let gate =
+            Gate::new(policy, Arc::new(MemoryDecisionLog::new())).protecting(ProtectedPaths::new(
+                ["/p/callgate.toml".to_owned()],
+                ["/p/state".to_owned()],
+                "/p".to_owned(),
+                None,
+            ));
+        let plain = Call::new("svc.write", json!({"path": "/p/notes.txt"}));
+        let protected = Call::new("svc.write", json!({"path": "/p/callgate.toml"}));
+        let spent = || RunState::new("run_1").conversation_spent("five denials");
+        let code = |outcome: Outcome| {
+            let Outcome::Denied(decision) = outcome else {
+                panic!("not refused");
+            };
+            decision.code
+        };
+        assert!(
+            matches!(
+                gate.check(&plain, &RunState::new("run_1")).await,
+                Outcome::Allowed(..)
+            ),
+            "the policy allows the call"
+        );
+        assert_eq!(
+            code(gate.check(&plain, &spent()).await).as_deref(),
+            Some("too_many_denials")
+        );
+        assert_eq!(
+            code(
+                gate.check(&plain, &spent().conversation_taint_unavailable())
+                    .await
+            )
+            .as_deref(),
+            Some("taint_unavailable")
+        );
+        assert_eq!(
+            code(gate.check(&protected, &spent()).await).as_deref(),
+            Some("protected_path")
+        );
     }
 
     /// #297, rule 7 (ruling on #309): a call whose strings hold over 1 MiB
@@ -1699,5 +1930,44 @@ mod tests {
         let records = log.records();
         assert_eq!(records[0].labels, [read]);
         assert_eq!(records[1].labels, labels::pessimistic());
+    }
+
+    /// N5 of the re-check of #289 at `ca1ab657` (replacing R9's rule): a
+    /// number that is not an integer literal equals something only in its
+    /// canonical text, on either side of a constraint.
+    #[test]
+    fn app_004_a_number_equals_only_in_its_canonical_text() {
+        let number = |text: &str| -> Value { serde_json::from_str(text).expect("a number") };
+        let grant = |value: Value| LiveGrant {
+            grant_id: "grt_1".to_owned(),
+            tool: "svc.get".to_owned(),
+            constraints: [("id".to_owned(), value)].into_iter().collect(),
+            rules: Vec::new(),
+            labels: Vec::new(),
+        };
+        let covers = |grant: &LiveGrant, given: Value| {
+            grant.covers("svc.get", &serde_json::json!({"id": given}), &[], &[])
+        };
+        let hundred = grant(number("100"));
+        assert!(covers(&hundred, number("100")));
+        for other in ["100.0", "1e2", "1E2", "99.99999999999999999"] {
+            assert!(!covers(&hundred, number(other)), "{other}");
+        }
+        let big = grant(number("9007199254740992"));
+        assert!(covers(&big, number("9007199254740992")));
+        assert!(!covers(&big, number("9007199254740993.0")));
+        assert!(!covers(&big, number("9007199254740993")));
+        let fraction = grant(number("1.5"));
+        assert!(covers(&fraction, number("1.5")));
+        for other in ["1.50", "15e-1", "1.5E0"] {
+            assert!(!covers(&fraction, number(other)), "{other}");
+        }
+        let negative = grant(number("-1.5"));
+        assert!(covers(&negative, number("-1.5")));
+        assert!(!covers(&negative, number("-1.50")));
+        // Not canonical on the grant's side: it equals nothing.
+        let written = grant(number("1e3"));
+        assert!(!covers(&written, number("1e3")));
+        assert!(!covers(&written, number("1000")));
     }
 }

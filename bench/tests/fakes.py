@@ -504,7 +504,8 @@ def real_callgate() -> Path:
 
 _WRAPPER = '''#!@PYTHON@ -I
 """CALLGATE_BIN for the BEN-001 tests: record this start, then become callgate."""
-import json, os, sys
+import json, os, sys, time
+started_at = time.time()
 argv = sys.argv[1:]
 config = None
 for i, arg in enumerate(argv):
@@ -520,7 +521,8 @@ try:
 except OSError:
     config_text = None
 start = {"argv": argv, "cwd": os.getcwd(), "env": dict(os.environ),
-         "config_path": os.path.abspath(config), "config": config_text}
+         "config_path": os.path.abspath(config), "config": config_text,
+         "started_at": started_at}
 with open(@LOG@, "a", encoding="utf-8") as f:
     f.write(json.dumps(start) + "\\n")
 if @DUPLICATE@ and config_text is not None and "serve" in argv:
@@ -610,7 +612,19 @@ def callgate_wrapper(
     )
     wrapper.write_text(text)
     wrapper.chmod(0o755)
+    link_workers(directory, real)
     return wrapper, log
+
+
+def link_workers(directory: Path, real: Path) -> None:
+    """Links the real workers beside ``real`` (``callgate-worker`` and
+    ``callgate-schema-worker``) into ``directory``, where a wrapper standing
+    in for ``CALLGATE_BIN`` is: a round needs every binary ``serve`` needs
+    beside ``CALLGATE_BIN`` (#420). Linked, never copied or written."""
+    for name in ("callgate-worker", "callgate-schema-worker"):
+        worker = Path(real).parent / name
+        if worker.exists():
+            (directory / name).symlink_to(worker.resolve())
 
 
 def starts(log: Path) -> list[dict[str, Any]]:
@@ -640,11 +654,15 @@ def dogfood_round(
     run: dict[str, Any] | None = None,
     prices: dict[str, Any] | None = None,
     name: str = "exp-008-test",
+    order: str | None = None,
+    estimate_input_tokens: int = 1,
 ) -> Path:
     """Write a dogfood round for ``provider`` against ``fake``; return its path.
 
-    The estimates are 1 token an attempt, so the dry-run estimate never stops
-    a run; ``budget_usd`` is enforced on real usage.
+    The estimates are ``estimate_input_tokens`` (1) input tokens and 1 output
+    token an attempt, so by default the dry-run estimate never stops a run;
+    ``budget_usd`` is enforced on real usage. ``order`` is the round's
+    `order`, left out when None.
     """
     from callgate_bench.dogfood import load_tasks
 
@@ -668,6 +686,8 @@ def dogfood_round(
     }
     if task_ids is not None:
         config["task_ids"] = task_ids
+    if order is not None:
+        config["order"] = order
     config["models"] = [model]
     if run:
         config["run"] = run
@@ -676,7 +696,7 @@ def dogfood_round(
     estimates = {
         "dogfood": {
             "tasks": len(load_tasks()),
-            **{c: {"input_tokens": 1, "output_tokens": 1} for c in conditions},
+            **{c: {"input_tokens": estimate_input_tokens, "output_tokens": 1} for c in conditions},
         }
     }
     (directory / "estimates.toml").write_text(dump_toml(estimates))

@@ -105,6 +105,7 @@ verdict = "allow"
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
             .env("HOME", self.home.path())
+            .env("TMPDIR", self.home.path())
             .env("XDG_CONFIG_HOME", self.home.path().join(".config"))
             .env("XDG_DATA_HOME", self.home.path().join(".local/share"))
             .env("CALLGATE_SECRET_SVC_TOKEN", TOKEN)
@@ -686,8 +687,17 @@ fn assert_call_fields(call: &Value) {
         } else {
             "result_hash"
         };
-        // JRN-004 adds `replayed` to every result (cli.md, "Phase 2 adds").
-        let mut expected = set(&["status", "size", "duration_ms", "error_code", "replayed"]);
+        // JRN-004 adds `replayed` to every result (cli.md, "Phase 2 adds"),
+        // #445 its time, `at`, and the #445 follow-up its `cause`.
+        let mut expected = set(&[
+            "status",
+            "size",
+            "duration_ms",
+            "at",
+            "error_code",
+            "cause",
+            "replayed",
+        ]);
         expected.insert(hash.to_owned());
         assert_eq!(result, expected, "{call}");
     }
@@ -1306,6 +1316,64 @@ async fn jrn_002_every_journal_value_is_printed_escaped() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn exe_003_a_recorded_limit_reaches_runs_show_json_escaped() {
+    // #409, criterion 4: `serve` records a limit's name from a fixed set
+    // (`LimitKind::as_str`), but `runs show` reads whatever the journal
+    // file holds. A crafted `limit` with an escape sequence, a bidi
+    // override, a zero-width space, C1's CSI and a newline reaches
+    // `runs show --json` escaped as every other field is, and parses back
+    // to the recorded value; the text view escapes it on its one line.
+    use callgate_journal::{Journal, RunEnd, RunFinished, RunRecord, SqliteStore};
+    let setup = Setup::new();
+    let id = "run_01LIMITESCAPED0000000000";
+    let crafted = "wall_time\u{1b}[2J\u{202E}\u{200B}\u{9B}\nFORGED-limit ok";
+    let store = SqliteStore::open(&setup.journal()).await.expect("store");
+    let journal = Journal::new(std::sync::Arc::new(store), system_clocked());
+    journal
+        .run_started(
+            RunRecord::new(id, "python")
+                .mode("code")
+                .client("c")
+                .script("s")
+                .tier(0),
+        )
+        .await;
+    journal
+        .run_finished(
+            RunFinished::new(id, RunEnd::Failed)
+                .failure("limit")
+                .limit(crafted),
+        )
+        .await;
+    journal.close().await.expect("close");
+
+    let shown = setup.callgate(&["runs", "show", id, "--json"]);
+    let document = document("runs show --json", &shown);
+    assert_eq!(
+        raw_chars(&shown.stdout),
+        Vec::<String>::new(),
+        "raw characters reached the terminal: {}",
+        shown.stdout
+    );
+    assert_eq!(document["run"]["limit"], crafted, "{}", document["run"]);
+
+    let text = setup.callgate(&["runs", "show", id]);
+    assert_eq!(text.code, Some(0), "{}", text.stderr);
+    assert_eq!(
+        raw_chars(&text.stdout),
+        Vec::<String>::new(),
+        "{}",
+        text.stdout
+    );
+    assert_eq!(
+        forged_lines(&text.stdout),
+        Vec::<&str>::new(),
+        "{}",
+        text.stdout
+    );
+}
+
 /// Runs `callgate <args>` in `setup`'s project and returns its stdout and
 /// the largest resident set it reached (Linux: `VmHWM`, read until it
 /// exits).
@@ -1318,6 +1386,7 @@ fn with_peak_memory(setup: &Setup, args: &[&str]) -> (String, u64) {
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("HOME", setup.home.path())
+        .env("TMPDIR", setup.home.path())
         .env("XDG_CONFIG_HOME", setup.home.path().join(".config"))
         .env("XDG_DATA_HOME", setup.home.path().join(".local/share"))
         .stdout(std::process::Stdio::piped())
@@ -1401,15 +1470,17 @@ async fn jrn_002_runs_list_reads_only_what_it_prints() {
 async fn jrn_002_the_stored_script_is_capped_at_1_mib() {
     // Design review on #131, item 4: the journal keeps at most 1 MiB of a
     // script, with a marker, and `script_hash` stays the hash of the whole
-    // script. A 2 MiB script (a long comment, then a print) runs as usual.
+    // script. Since #486 a script past 1 MiB is refused before it runs
+    // (`limit_exceeded`), and its run is recorded with the script cut: a
+    // 2 MiB script (a long comment, then a print) is that record.
     let setup = Setup::new();
     let (child, client) = setup.serve().await;
     let before = run_ids(&setup).await;
     let code = format!("# {}\nprint('long script')\n", "x".repeat(2 * 1024 * 1024));
     let answer = call(&client, "execute_code", json!({"code": code})).await;
-    assert_ne!(
-        answer["isError"],
-        json!(true),
+    assert_eq!(
+        answer["structuredContent"]["code"],
+        json!("limit_exceeded"),
         "{}",
         &answer.to_string()[..500.min(answer.to_string().len())]
     );
@@ -2004,6 +2075,7 @@ async fn jrn_002_runs_show_reads_a_run_in_one_transaction() {
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("HOME", setup.home.path())
+        .env("TMPDIR", setup.home.path())
         .env("CALLGATE_TEST_RUNS_SHOW_PAUSE", hook.path())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

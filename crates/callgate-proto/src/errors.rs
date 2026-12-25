@@ -58,6 +58,10 @@ pub enum ErrorCode {
     /// config, policy, lock, journal, keys or state), so the gate refused it
     /// before its policy, and nothing can allow it (#297; invariant I4).
     ProtectedPath,
+    /// A run reached its `[limits] denials_per_run`th denied call, which
+    /// ended it (APP-008): the message names the refused tools, never
+    /// their arguments.
+    TooManyDenials,
     /// The gate could not record its decision, so it refused the call: no
     /// audit, no action.
     DecisionLogUnavailable,
@@ -142,6 +146,7 @@ impl ErrorCode {
         ErrorCode::BudgetExceeded,
         ErrorCode::TaintUnavailable,
         ErrorCode::ProtectedPath,
+        ErrorCode::TooManyDenials,
         ErrorCode::DecisionLogUnavailable,
         ErrorCode::JournalError,
         ErrorCode::UnknownOutcome,
@@ -180,6 +185,7 @@ impl ErrorCode {
             ErrorCode::BudgetExceeded => "budget_exceeded",
             ErrorCode::TaintUnavailable => "taint_unavailable",
             ErrorCode::ProtectedPath => "protected_path",
+            ErrorCode::TooManyDenials => "too_many_denials",
             ErrorCode::InvalidAnswer => "invalid_answer",
             ErrorCode::ApprovalDecided => "approval_decided",
             ErrorCode::UnknownApproval => "unknown_approval",

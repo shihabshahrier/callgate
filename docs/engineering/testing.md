@@ -10,7 +10,7 @@ callgate is a security product. Its tests are the specification we can run. Ever
 2. **Tests name requirements.** Test function names start with the requirement ID in lower case: `gat_004_trifecta_run_needs_approval`. A test covering several IDs names the main one and lists the others in a doc comment.
 3. **Tests change only on purpose.** An implementation commit never edits a test silently. Changes to tests written by the tester go in a separate commit starting with `test-change:` with a reason, and the tester approves it.
 4. **Invariants are tests.** Each threat-model invariant (I1–I8) has a test suite that runs on every pull request. Breaking one blocks the merge.
-5. **Budgets are tests.** Performance budgets from [overview.md](../architecture/overview.md#performance-budgets) are benchmark assertions (`cargo xtask bench-check`); a regression past the budget fails the box nightly. CI does not time anything, because shared-runner timing is noise.
+5. **Budgets are tests.** Performance budgets from [overview.md](../architecture/overview.md#performance-budgets) are benchmark assertions (`cargo xtask bench-check`); a regression past the budget fails the box nightly. A few requirements' budgets are also asserted in the functional suite on every pull request. Those measure as [Budget tests](#budget-tests) says, so a busy box does not decide them.
 6. **Untrusted input means fuzzing.** Every parser that reads untrusted input gets a fuzz target in the same pull request that adds the parser.
 7. **No real models or real accounts in CI.** CI uses the scripted fake model and mock servers. Real-model runs belong to the benchmark ([plan.md](../benchmark/plan.md)).
 8. **Deterministic or quarantined.** A flaky test is fixed or moved to a quarantine group within a day, with an issue. Tests never sleep to wait; they wait on events with timeouts.
@@ -78,6 +78,37 @@ A non-published crate that every test layer uses.
 | I7 suspended state | Tampered snapshot bytes and resume tokens are rejected; a resume token works once |
 | I8 no network in workers | From inside the sandbox: TCP, UDP, Unix sockets, DNS, `AF_ALG`, raw sockets all fail |
 
+## Budget tests
+
+A budget test asserts a requirement's wall-clock budget against the code under test in the functional suite. So it runs on every pull request, beside the rest of the suite, on the box where several sessions build at once (#415). It measures so that time the test was not running does not decide the result:
+
+- **Batches.** It takes its samples in five batches, 100 ms apart. Each batch is one whole measurement of the budget (for example, 10,000 writes on an empty queue). The test computes the budget's figure (a p50, a p99, or one run's time) for each batch.
+- **The best batch decides.** The test passes when the best batch is within the budget. Slower code is slower in every batch, so it still fails; a busy box slows some batches, not the best one.
+- **The CPU clock for a path that only computes.** A measured path that runs on the test's own thread and never waits (DIS-001's search) is timed on that thread's CPU clock (`CLOCK_THREAD_CPUTIME_ID`, through `rustix`; the wall clock where there is none). Time the thread waited for a CPU is then not counted at all. With the wall clock, a search of about 1 ms was held off its CPU in more than 1% of every batch at a load of 12 to 18. A path that waits on a queue, a lock, a process or I/O stays on the wall clock, since its waits are part of its time.
+- **Nothing else.** No retry of the whole test, no `#[ignore]`, no skip on a busy machine, no wider budget. The 100 ms pauses spread the batches over time; they are not waits for an event (rule 8).
+- **The numbers are printed.** Each batch's figure goes to stderr, best first, and into the failure message; `--success-output final` shows them for a run that passed.
+- **Optimized code where the budget is for it.** A crate whose budget would measure debug code generation is optimized in test builds with `[profile.dev.package.<crate>] opt-level = 3` in the workspace `Cargo.toml`: today `callgate-journal`, the cipher's two crates, and `callgate-catalog`.
+- **Proof that it still catches slower code.** Before a budget test lands, a mutant that adds the budget's size to the measured path (to 2% of calls for a p99, to every call for a p50 or one run) fails it on each of 20 passes. On the CPU clock a sleep costs nothing, so there the mutant does the path's work more times (DIS-001's: eight times).
+
+| Test | Where | Budget |
+|---|---|---|
+| `jrn_001_hot_path_write_p99_is_under_1_ms` | `crates/callgate-journal/tests/it/hot_path.rs` | JRN-001: a hot-path write, p99 under 1 ms |
+| `jrn_004_recording_an_outcome_adds_under_1_ms_p99` | `crates/callgate-journal/src/lib.rs` | JRN-004: recording a 4 KiB outcome, p99 under 1 ms |
+| `dis_001_search_latency_p99_is_under_5_ms` | `crates/callgate-catalog/tests/it/search.rs` | DIS-001: a search over 500 and over 5,000 tools, p99 under 5 ms |
+| `exe_002_pool_checkout_p50_is_under_5_ms` | `crates/callgate-exec/tests/it/pool.rs` | EXE-002: a warm pool's checkout, p50 under 5 ms |
+| `exe_006_three_gathered_100ms_calls_take_under_200ms` | `crates/callgate-cli/tests/it/parallel_calls.rs` | EXE-006: three gathered calls of 100 ms each, under 200 ms from the first call to the last result |
+| `typ_001_a_fan_over_the_budget_is_any_with_the_reason_and_the_next_stub_is_right` | `crates/callgate-catalog/tests/it/stub_budget.rs` | TYP-001: a stub past the visit budget, module and single tool, under 2 s |
+
+A new budget test uses the same method and is added to this table.
+
+These are not budget tests, and do not use the method:
+
+- **Hang bounds:** a limit ten or more times the normal time, which catches code that never ends or waits for the wrong event (`REFUSED_WITHIN`, `AT_ONCE`).
+- **Timer checks:** a timeout or limit fires near its configured time (`>= limit` and `< limit + margin`). Their margins hold at the box's load (#267).
+- **Complexity bounds:** far above what a linear run takes and far below a quadratic or exponential one.
+- **Behaviour bounds:** a limit set just under the slower of two behaviours (a stop that waits out a grace, a queue that runs one at a time), not at the normal time.
+- The benches' budgets (`cargo xtask bench-check`, rule 5), measured in release on the box.
+
 ## Fuzzing
 
 Every parser of untrusted input (what a model, a script, a downstream server or a client controls) is fuzzed (TRU-003, invariant I6; rulings on #232).
@@ -98,7 +129,8 @@ Every parser of untrusted input (what a model, a script, a downstream server or 
 | `sse_events` | `callgate_mcp::Events` | SSE events split within the bound, with the same allocation bound |
 | `policy_conditions` | `callgate_policy::Policy` | Any condition and pattern load or are refused; evaluation is deterministic and gives a rule's own verdict or the default deny, with only that rule's id |
 | `result_normalizer` | `callgate_catalog::Normalized` | TYP-003: an error message is at most 2,000 characters and the marker, image and audio bytes are never passed on, one text block of JSON is that value, and the output is deterministic |
-| `schema_paths` | `callgate_catalog::OverBound` | Any schema and value go the whole schema path, the bound, compiling, a call's arguments and a result's output schema, with no abort; a schema over 4,096 objects and arrays is refused, and vouches for nothing (#334, R6 of the review of #338) |
+| `schema_paths` | `callgate_catalog::OverBound` | Any schema and value go the whole schema path, the bound, compiling, a call's arguments and a result's output schema, with no abort; a schema over any bound is refused for it, by its own reason, and vouches for nothing. Checked in process here, as a schema worker checks it in `serve` (#334, R6 of the review of #338, #340, #347) |
+| `schema_answer` | `callgate_proto::SchemaAnswer` | A schema worker's byte stream decodes to answers or an error, allocating at most 16 times its size plus 64 KiB, no frame over 64 KiB; every answer that decodes encodes and decodes to itself (#347, criterion 6) |
 | `server_messages` | `callgate_mcp::ServerJsonRpcMessage` | What a downstream server sends parses or is refused, and what parses writes back to the same JSON |
 | `client_messages` | `callgate_mcp::ClientJsonRpcMessage` | The same, for what a client sends the front end |
 | `repeated_keys` | `callgate_mcp::KeyScan` | The scan for a repeated key agrees with serde's reading, and the stdio front end's line rule never passes on a line that repeats a key and passes every other line byte for byte (#336) |
@@ -107,6 +139,7 @@ Every parser of untrusted input (what a model, a script, a downstream server or 
 | `meta_tool_arguments` | `callgate::MetaToolCall` | Any arguments of the four meta-tools, or of an unknown name, parse or give a DX-002 error whose sentences are at most 1,024 bytes and which quotes no key over 256 bytes escaped (#146, #147) |
 | `lock_parse` | `callgate_catalog::Lock` | Any `callgate.lock` text parses or is refused with a message, and a lock that parses writes back to text that parses to the same lock (CON-004) |
 | `approval_answer` | `callgate::AnswerForm` | Any bytes parse into an approval answer or are refused with `invalid_answer`; an answer that parses names a well-formed approval id, has at most 100 grants, and parses the same again from its own form (APP-005) |
+| `approval_body` | `callgate::RequestBody` | Any arguments, as a call's item, a plan's bound site and a listed site, build the approval request body without a panic and within the callback's 1 MiB; a call's item and a bound site have `arguments_json`, equal to the arguments and hashing to `args_hash`, exactly when it is at most 8,192 bytes of compact JSON, else `arguments_json_omitted`; a listed site has neither (APP-005, #428) |
 | `approval_token` | `callgate_gate::TokenForm` | Any text has an approval token's form (`v1`, a 16-hex key id, a 32-byte base64url tag, at most 128 characters) or is refused as malformed, with at most 1 KiB allocated; a form that parses writes back to the same text; a token checks under a ring only as the token its key signs, and a malformed one is refused before its key is looked up (APP-003) |
 | `key_ring` | `callgate::KeyRingText` | Any key ring text parses or is refused, with at most 64 KiB allocated whatever its length: at most 8 lines are read and no field is decoded unless it has a key's length; a ring that parses holds one distinct key per line, 1 to 8; a refusal names a line from 1 to 8, or none, and quotes no key (APP-003) |
 | `request_state` | `callgate::RequestState` | Any `requestState` verifies or is refused, under the resume key ring or without it, with at most 256 KiB allocated, and one over 2,048 characters is refused before it is decoded; what verifies is the text `RequestState::sign` writes for it, so one state has one text; a stored run's state verifies only under the resume key ring and for its own user (APP-005) |
@@ -238,6 +271,13 @@ cargo llvm-cov nextest --workspace --lcov --output-path lcov.info
 - **p50 and p99.** p50 is criterion's median estimate. Criterion reports no percentiles, so p99 is taken from calls the bench times one by one after criterion's run: 2,000 for `gate_overhead`, 200 for `tier0_latency` and 20,000 for `gate_check` and `label_resolution`.
 - **Output.** It compares the numbers with overview.md's budgets, writes `target/bench/phase1.json` (schema 1, described in `xtask/src/bench.rs`) and exits 1 on any miss. The report records the machine and its 1-minute load at the start and end, because the box is shared and a busy night is not a regression. `scripts/phase1-gate.sh` reads the report for G7 only when it is of the gate's commit, from a clean tree, and whole (all four budgeted entries, `gate_overhead`, `tier0_latency`, `gate_check` and `label_resolution`, with their numbers). Another budgeted entry, such as `gate_overhead_telemetry`, is judged the same way when the report has it. Anything else leaves G7 not run, with the reason, and never stops the gate.
 - **Where it runs.** CI does not run it, because shared-runner timing is noise; the box nightly does.
+
+**Counted work** (#12, #373). On a shared box, time per call moves with load, but the system calls a call makes do not. `crates/callgate/benches/counted.rs` (Linux only, not a criterion bench, not run by `bench-check`) makes `gate_overhead`'s `calls_call` a number of times, so a change to the call path can be judged by what it makes the process do. Its header lists the variables; in short:
+
+- **Build** a release worker and the harness at the commit to check: `cargo build --release --locked -p callgate-cli --bin callgate-worker`, then `cargo bench --locked -p callgate --bench counted --no-run`, which prints the harness's path. Copy both binaries out of `target/` before building another commit.
+- **Run** it with `CALLGATE_WORKER` set to that worker. `COUNTED_N` calls (default 4,000) follow `COUNTED_WARM` (200). `COUNTED_MODE` is `call` (one direct call at a time, the default), `mock` (straight to the downstream server, as `mock_alone`), `pair` (two direct calls at once in one conversation), `script` (direct calls while another task runs scripts through `execute_code`), or `new` and `new_pair` (each call in a conversation of its own, which its answer writes, one at a time or two at once). It prints one JSON line: CPU time, context switches and minor faults per call, from `getrusage`. `COUNTED_DURABILITY` (`process` or `fsync`) sets the journal's durability, and `COUNTED_TIMES=<file>` writes each call's start and end, in microseconds on the wall clock, to line them up with `strace -ttt` (#378). `COUNTED_LOG=<filter>` (a `tracing` filter, such as `callgate_journal=debug`) sends callgate's log to stderr, where each close of the WAL's cycle says how long it held the write turn.
+- **Count system calls** with `COUNTED_GATE=1`: the harness prints `ready <pid>` after the warm-up and waits for a line on stdin. Attach `strace -f -c -p <pid>` (totals) or `strace -f -y -e trace=pwrite64,pread64,fcntl,clock_nanosleep -o <file> -p <pid>` (with each file descriptor's path, to count by file), send a line, wait for `done`, stop strace with SIGINT, send another line, and divide by `COUNTED_N`.
+- **What to read.** `pwrite64` to `journal.db-wal` and `fcntl` on `journal.db-shm` count the store's transactions. `clock_nanosleep` in the `serve` process is one of two things, told apart by the time it asks for (the `timespec` in the trace): 1 ms or more is SQLite's busy handler, a connection that waited for another's lock, and with one process it should be about 0 (#373); microseconds are `walTryBeginRead` trying a read's start again after the WAL index changed under it, which both designs show a few times per 2,000 calls (data.md, "Known remainders"). Run each commit three times, interleaved with the one it is compared with, and compare counts rather than time.
 
 The report starts with the commit it ran on, so it can be posted on the pull request as that commit's checks. To keep the report equal to what CI would say:
 

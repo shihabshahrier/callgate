@@ -339,6 +339,9 @@ pub struct Detail {
     pub output: Option<String>,
     /// The limit that stopped it (EXE-003).
     pub limit: Option<String>,
+    /// `run_finished`'s `code`, for a run that did not end `done` with one,
+    /// such as `too_many_denials` (APP-008; data.md, "Phase 2 records").
+    pub code: Option<String>,
     /// For a run whose only call was refused before the gate, the
     /// refusal's code, such as `unknown_tool`.
     pub rejected: Option<String>,
@@ -350,10 +353,20 @@ pub struct Detail {
     /// Its answers whose token authorized nothing: each `approval_invalid`
     /// record, its time as RFC 3339.
     pub approvals_invalid: Vec<Value>,
+    /// The scoped grants its answers made (APP-004): each `grant` record,
+    /// its times as RFC 3339.
+    pub grants: Vec<Value>,
+    /// Grant rows its calls read that failed their seal (R7 of the
+    /// re-check of #289): each `grant_invalid` record, its time as RFC 3339.
+    pub grants_invalid: Vec<Value>,
     /// Its changes of state (APP-001, APP-006): each `run_state` record,
     /// its time as RFC 3339. None for a run that never asked and had no
     /// plan preview.
     pub states: Vec<Value>,
+    /// The resubmissions that joined it while it waited (#341, criterion
+    /// 7): each `{"at_ms", "conversation"}`, the conversation as the store
+    /// keys it. None for a run never joined.
+    pub joined: Vec<Value>,
     /// Its state now (runtime.md, "Run lifecycle"): its end's `state` once
     /// it ended, else its last `run_state`, else `running`.
     pub state: String,
@@ -432,8 +445,17 @@ pub struct ResultView {
     pub hash_key: (&'static str, Value),
     /// How long it took.
     pub duration_ms: Option<u64>,
+    /// When the journal recorded it, RFC 3339 in UTC to the millisecond: the
+    /// call's end, so with `duration_ms` it gives the call's time on the
+    /// wall (#445).
+    pub at: Option<String>,
     /// The model-facing code of a call that did not succeed.
     pub error_code: Option<String>,
+    /// Why a `server_unavailable` call was not made, as the result entry
+    /// holds it: one of the causes callgate names
+    /// ([`callgate_journal::SERVER_UNAVAILABLE_CAUSES`]; `stopping`: nothing
+    /// was sent), or `None` (#445 follow-up).
+    pub cause: Option<String>,
     /// How many times a resume served it from the recorded results
     /// (`replayed` records; JRN-004).
     pub replayed: u64,
@@ -462,9 +484,16 @@ impl Detail {
             if let Some(plan) = &self.plan {
                 fields.insert("plan".into(), plan.clone());
             }
+            // EXE-003, #409: the limit that stopped it, as the text view's
+            // ` (limit: …)` names it; no field when none did.
+            if let Some(limit) = &self.limit {
+                fields.insert("limit".into(), json!(limit));
+            }
             // Decision on #131: why a rejected run is an `error`.
             if let Some(code) = &self.rejected {
                 fields.insert("reason".into(), json!("rejected"));
+                fields.insert("code".into(), json!(code));
+            } else if let Some(code) = &self.code {
                 fields.insert("code".into(), json!(code));
             }
             if let Some(bytes) = self.script_cut {
@@ -485,6 +514,15 @@ impl Detail {
         }
         if !self.approvals_invalid.is_empty() {
             document["approvals_invalid"] = json!(self.approvals_invalid);
+        }
+        if !self.grants_invalid.is_empty() {
+            document["grants_invalid"] = json!(self.grants_invalid);
+        }
+        if !self.grants.is_empty() {
+            document["grants"] = json!(self.grants);
+        }
+        if !self.joined.is_empty() {
+            document["joined"] = json!(self.joined);
         }
         document
     }
@@ -532,7 +570,9 @@ impl CallView {
                 result.insert("size".into(), json!(r.size));
                 result.insert(r.hash_key.0.into(), r.hash_key.1.clone());
                 result.insert("duration_ms".into(), json!(r.duration_ms));
+                result.insert("at".into(), json!(r.at));
                 result.insert("error_code".into(), json!(r.error_code));
+                result.insert("cause".into(), json!(r.cause));
                 result.insert("replayed".into(), json!(r.replayed));
                 if let Some(truncated) = &r.truncated {
                     result.insert("truncated".into(), truncated.clone());
@@ -555,11 +595,49 @@ pub async fn show(
     let Some((row, found)) = reader.run(id, now_ms).await? else {
         return Ok(None);
     };
-    Ok(Some(detail(
-        Summary::new(row),
-        &found.entries,
-        found.unknown,
-    )))
+    let given_back = row.given_back;
+    let mut detail = detail(Summary::new(row), &found.entries, found.unknown);
+    // A run its claimer gave back waits for a resume, as before the claim
+    // (ruling 1 of the architect's read of #396 at `e838de3c`); its states
+    // stay the journal's, the claimer's `running` included.
+    if given_back {
+        "suspended".clone_into(&mut detail.state);
+    }
+    // Kept beside the run's chain, which has one writer (#341).
+    detail.joined = reader
+        .suspended_joins(id)
+        .await?
+        .into_iter()
+        .map(|join| {
+            json!({"at_ms": join.at_ms, "conversation": join.conversation, "count": join.count})
+        })
+        .collect();
+    // A grant's revocation is in a chain of its own, the grant's: shown
+    // with the grant (F9 of the review of #289).
+    for grant in &mut detail.grants {
+        let Some(grant_id) = grant["grant_id"].as_str().map(str::to_owned) else {
+            continue;
+        };
+        if let Some(revoked) = revocation(reader, &grant_id).await? {
+            grant["revoked"] = revoked;
+        }
+    }
+    Ok(Some(detail))
+}
+
+/// Grant `grant_id`'s revocation (`grant_revoked`, APP-004), as `runs show`
+/// shows it: who revoked it and when (`at`); `None` while it is not
+/// revoked.
+pub async fn revocation(
+    reader: &JournalReader,
+    grant_id: &str,
+) -> Result<Option<Value>, RunsError> {
+    let found = reader.entries(grant_id).await?;
+    Ok(found
+        .entries
+        .iter()
+        .find(|entry| entry.kind == EntryKind::GrantRevoked)
+        .map(|entry| with_times(&entry.data)))
 }
 
 fn strings(value: &Value) -> Vec<String> {
@@ -607,6 +685,8 @@ fn detail(summary: Summary, entries: &[Entry], unknown: usize) -> Detail {
     let mut calls: BTreeMap<u64, CallView> = BTreeMap::new();
     let mut approvals = Vec::new();
     let mut approvals_invalid = Vec::new();
+    let mut grants_invalid = Vec::new();
+    let mut grants = Vec::new();
     let mut states = Vec::new();
     for entry in entries {
         let data = &entry.data;
@@ -662,11 +742,16 @@ fn detail(summary: Summary, entries: &[Entry], unknown: usize) -> Detail {
             }
             EntryKind::Approval => approvals.push(with_times(data)),
             EntryKind::ApprovalInvalid => approvals_invalid.push(with_times(data)),
+            EntryKind::Grant => grants.push(with_times(data)),
+            EntryKind::GrantInvalid => grants_invalid.push(with_times(data)),
             EntryKind::RunState => states.push(with_times(data)),
             EntryKind::RunStarted
             | EntryKind::RunFinished
             | EntryKind::ReadOutput
-            | EntryKind::ApprovalDeliveryFailed => {}
+            | EntryKind::ApprovalDeliveryFailed
+            // A revocation is in a chain of its own, the grant's, never a
+            // run's.
+            | EntryKind::GrantRevoked => {}
         }
     }
     let rejected = (finished.and_then(|f| f["state"].as_str()) == Some("rejected")).then(|| {
@@ -695,10 +780,14 @@ fn detail(summary: Summary, entries: &[Entry], unknown: usize) -> Detail {
         output_size: finished.and_then(|f| f["output_size"].as_u64()),
         output: finished.and_then(|f| text(&f["output"])),
         limit: finished.and_then(|f| text(&f["limit"])),
+        code: finished.and_then(|f| text(&f["code"])),
         calls: calls.into_values().collect(),
         approvals,
         approvals_invalid,
+        grants,
+        grants_invalid,
         states,
+        joined: Vec::new(),
         state,
         plan: started.and_then(|s| s.get("plan")).cloned(),
     }
@@ -716,6 +805,10 @@ fn with_times(data: &Value) -> Value {
         match (key.strip_suffix("_ms"), value.as_u64()) {
             (Some(name), Some(ms)) if matches!(name, "at" | "expires_at") => {
                 shown.insert(name.to_owned(), json!(rfc3339(ms)));
+            }
+            // A run grant has no expiry: it ends with its run (APP-004).
+            (Some(name), None) if matches!(name, "at" | "expires_at") && value.is_null() => {
+                shown.insert(name.to_owned(), Value::Null);
             }
             _ => {
                 shown.insert(key.clone(), value.clone());
@@ -749,7 +842,9 @@ fn call_view(seq: u64, data: &Value) -> CallView {
             size: None,
             hash_key: ("result_hash", Value::Null),
             duration_ms: None,
+            at: data["at_ms"].as_u64().and_then(rfc3339),
             error_code: text(&data["code"]),
+            cause: None,
             replayed: 0,
             truncated: None,
         }),
@@ -768,7 +863,12 @@ fn result_view(data: &Value) -> ResultView {
         size: data["size"].as_u64(),
         hash_key,
         duration_ms: data["duration_ms"].as_u64(),
+        at: data["at_ms"].as_u64().and_then(rfc3339),
         error_code: text(&data["error_code"]),
+        // Only a cause callgate names (fix 7 of the read of #480 at
+        // `449a10ae`): a journal written elsewhere may hold any text.
+        cause: text(&data["cause"])
+            .filter(|cause| callgate_journal::SERVER_UNAVAILABLE_CAUSES.contains(&cause.as_str())),
         replayed: 0,
         truncated: data.get("truncated").filter(|t| t.is_object()).cloned(),
     }
@@ -797,6 +897,71 @@ fn budgets_view(budgets: &Value) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Ruling 1 of the architect's read of #396 at `e838de3c`: `runs show`
+    /// of a run its claimer gave back (`taken = 1`, lease 0) says `waiting`,
+    /// with the run's state `suspended`, read from its row, at once and
+    /// after its wall time plus 30 s. Its states stay the journal's, the
+    /// claimer's `running` included.
+    #[tokio::test]
+    async fn app_006_runs_show_reads_a_given_back_run_as_suspended() {
+        use callgate_journal::{
+            Claim, Journal, JournalConfig, RunRecord, RunStateKind, SqliteStore, SuspendedRow,
+            SuspendedStore as _,
+        };
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("journal.db");
+        let store = std::sync::Arc::new(SqliteStore::open(&path).await.expect("store"));
+        let journal = Journal::new(store.clone(), JournalConfig::default());
+        let run_id = "run_01JDA8Z0J5V3Q2F6K9M4N7P1R8";
+        journal
+            .run_started(RunRecord::new(run_id, "python").wall_ms(1_000))
+            .await;
+        journal.run_state(run_id, RunStateKind::Suspended).await;
+        store
+            .put_suspended(&SuspendedRow {
+                run_id: run_id.to_owned(),
+                user: "local".to_owned(),
+                approval_id: "apr_1".to_owned(),
+                sequence: 1,
+                taken: false,
+                wall_ms: 61_000,
+                claimer: None,
+                lease_until_ms: 0,
+                live_until_ms: 0,
+                sealed: vec![1],
+                answer: None,
+                also: Vec::new(),
+            })
+            .await
+            .expect("stored");
+        let now = crate::clock::now_ms(crate::clock::from_env().as_ref());
+        let taken = store
+            .take_suspended(
+                run_id,
+                "apr_1",
+                &Claim {
+                    claimer: "srv_a".to_owned(),
+                    now_ms: now,
+                },
+            )
+            .await
+            .expect("take")
+            .expect("taken");
+        journal.run_state(run_id, RunStateKind::Running).await;
+        assert!(store.end_lease(run_id, &taken.held()).await.expect("ended"));
+        journal.flush().await.expect("flush");
+        let reader = callgate_journal::JournalReader::open(&path)
+            .await
+            .expect("reader");
+        for at in [now, now + 1_000 + 30_000 + 1, taken.lease_until_ms] {
+            let detail = show(&reader, run_id, at).await.expect("show").expect("run");
+            assert_eq!(detail.summary.status, Status::Waiting, "at {at}");
+            assert_eq!(detail.state, "suspended", "at {at}");
+            let states: Vec<&Value> = detail.states.iter().map(|s| &s["state"]).collect();
+            assert_eq!(states, [&json!("suspended"), &json!("running")], "at {at}");
+        }
+    }
 
     #[test]
     fn jrn_002_short_ids_tell_every_run_apart() {
@@ -925,6 +1090,165 @@ mod tests {
         assert_eq!(calls[1]["result"]["size"], Value::Null);
     }
 
+    /// JRN-002 (#473): `runs show --json` gives each call's result the time
+    /// the journal recorded it, its entry's `at_ms` as `at` in RFC 3339 with
+    /// milliseconds, the form approvals and grants have theirs in. It is the
+    /// result's own time: a later replay of it does not move it. A call
+    /// with no result has no time. The bench takes a call's interval as
+    /// `[at - duration_ms, at]`.
+    #[test]
+    fn jrn_002_runs_show_json_gives_each_result_its_time_as_at() {
+        let call = |index, seq| {
+            entry(
+                index,
+                EntryKind::Call,
+                json!({"sequence": seq, "tool": "a.b", "caller": "code",
+                "arguments": {}, "args_hash": "ah", "at_ms": 1_798_113_600_000_u64}),
+            )
+        };
+        let entries = [
+            entry(
+                0,
+                EntryKind::RunStarted,
+                json!({"mode": "code", "at_ms": 1_798_113_600_000_u64}),
+            ),
+            call(1, 1),
+            call(2, 2),
+            entry(
+                3,
+                EntryKind::Result,
+                json!({"sequence": 1, "status": "ok", "size": 2, "result_hash": "rh",
+                "duration_ms": 300, "at_ms": 1_798_113_600_305_u64}),
+            ),
+            entry(
+                4,
+                EntryKind::Result,
+                json!({"sequence": 2, "status": "ok", "size": 2, "result_hash": "rh",
+                "duration_ms": 300, "at_ms": 1_798_113_600_310_u64}),
+            ),
+            entry(
+                5,
+                EntryKind::Replayed,
+                json!({"sequence": 1, "idempotency_key": "k", "result_hash": "rh",
+                "at_ms": 1_798_113_660_000_u64}),
+            ),
+            call(6, 3),
+            entry(
+                7,
+                EntryKind::Result,
+                json!({"sequence": 3, "status": "unknown", "error_code": "unknown_outcome",
+                "at_ms": 1_798_113_661_007_u64}),
+            ),
+            call(8, 4),
+        ];
+        let json = detail(summary(Status::Error), &entries, 0).json();
+        let calls = json["calls"].as_array().expect("calls");
+        assert_eq!(calls.len(), 4, "{json:#}");
+        assert_eq!(calls[0]["result"]["at"], "2026-12-24T12:00:00.305Z");
+        assert_eq!(calls[0]["result"]["duration_ms"], 300);
+        assert_eq!(calls[0]["result"]["replayed"], 1);
+        assert_eq!(calls[1]["result"]["at"], "2026-12-24T12:00:00.310Z");
+        assert_eq!(calls[2]["result"]["at"], "2026-12-24T12:01:01.007Z");
+        assert_eq!(calls[2]["result"]["duration_ms"], Value::Null);
+        assert_eq!(calls[3]["result"], Value::Null);
+    }
+
+    /// Fix 7 of the architect's read of #480 at `449a10ae`: a result's
+    /// `cause` is shown only when it is one callgate names
+    /// ([`callgate_journal::SERVER_UNAVAILABLE_CAUSES`]); any other text in
+    /// the entry (a journal file written elsewhere) shows as no cause.
+    #[test]
+    fn jrn_002_runs_show_json_shows_no_cause_callgate_does_not_name() {
+        let entries = [
+            entry(
+                0,
+                EntryKind::RunStarted,
+                json!({"mode": "code", "at_ms": 1_798_113_600_000_u64}),
+            ),
+            entry(
+                1,
+                EntryKind::Call,
+                json!({"sequence": 1, "tool": "a.b", "caller": "code",
+                "arguments": {}, "args_hash": "ah", "at_ms": 1_798_113_600_000_u64}),
+            ),
+            entry(
+                2,
+                EntryKind::Result,
+                json!({"sequence": 1, "status": "failed", "error_code": "server_unavailable",
+                "cause": "the server said so", "at_ms": 1_798_113_600_001_u64}),
+            ),
+        ];
+        let json = detail(summary(Status::Error), &entries, 0).json();
+        let result = &json["calls"][0]["result"];
+        assert_eq!(result["error_code"], "server_unavailable", "{json:#}");
+        assert_eq!(result["cause"], Value::Null, "{json:#}");
+    }
+
+    /// #445 follow-up (item 2; the architect's answer 8039576742): each
+    /// result gives the `cause` its entry holds, the reason callgate names
+    /// for a `server_unavailable` (`stopping`: nothing was sent), and null
+    /// when the entry has none. A call refused before the gate has no result
+    /// entry, so no cause.
+    #[test]
+    fn jrn_002_runs_show_json_gives_each_result_its_cause() {
+        let call = |index, seq| {
+            entry(
+                index,
+                EntryKind::Call,
+                json!({"sequence": seq, "tool": "a.b", "caller": "code",
+                "arguments": {}, "args_hash": "ah", "at_ms": 1_798_113_600_000_u64}),
+            )
+        };
+        let entries = [
+            entry(
+                0,
+                EntryKind::RunStarted,
+                json!({"mode": "code", "at_ms": 1_798_113_600_000_u64}),
+            ),
+            call(1, 1),
+            entry(
+                2,
+                EntryKind::Result,
+                json!({"sequence": 1, "status": "failed", "error_code": "server_unavailable",
+                "cause": "stopping", "at_ms": 1_798_113_600_001_u64}),
+            ),
+            call(3, 2),
+            entry(
+                4,
+                EntryKind::Result,
+                json!({"sequence": 2, "status": "failed", "error_code": "server_unavailable",
+                "at_ms": 1_798_113_600_002_u64}),
+            ),
+            call(5, 3),
+            entry(
+                6,
+                EntryKind::Result,
+                json!({"sequence": 3, "status": "ok", "size": 2, "result_hash": "rh",
+                "duration_ms": 1, "at_ms": 1_798_113_600_004_u64}),
+            ),
+            entry(
+                7,
+                EntryKind::Call,
+                json!({"sequence": 4, "tool": "a.c", "caller": "code", "arguments": {},
+                "args_hash": "ah", "status": "rejected", "code": "unknown_tool",
+                "at_ms": 1_798_113_600_005_u64}),
+            ),
+        ];
+        let json = detail(summary(Status::Error), &entries, 0).json();
+        let calls = json["calls"].as_array().expect("calls");
+        assert_eq!(calls.len(), 4, "{json:#}");
+        assert_eq!(calls[0]["result"]["cause"], "stopping", "{json:#}");
+        assert_eq!(calls[0]["result"]["error_code"], "server_unavailable");
+        for (index, call) in calls.iter().enumerate().skip(1) {
+            let result = call["result"].as_object().expect("a result");
+            assert_eq!(
+                result.get("cause"),
+                Some(&Value::Null),
+                "call {index}: {call}"
+            );
+        }
+    }
+
     #[test]
     fn jrn_002_a_run_in_full_pairs_calls_decisions_and_results() {
         let entries = [
@@ -996,6 +1320,10 @@ mod tests {
         assert_eq!(calls[2]["decision"], Value::Null, "refused before the gate");
         assert_eq!(calls[2]["result"]["status"], "rejected");
         assert_eq!(calls[2]["result"]["error_code"], "unknown_tool");
+        assert_eq!(
+            calls[2]["result"]["at"], "1970-01-01T00:00:01.006Z",
+            "a call refused before the gate has its time too (#445)"
+        );
         assert_eq!(json["output"], "printed\n");
         assert_eq!(json["run"]["output_size"], 77);
         assert_eq!(json["run"]["started_at"], "1970-01-01T00:00:01.000Z");
@@ -1073,5 +1401,59 @@ mod tests {
         assert_eq!(json["run"]["script_truncated"], true);
         assert_eq!(json["run"]["script_bytes"], 2_000_000);
         assert_eq!(json["skipped_entries"], 2);
+    }
+
+    #[test]
+    fn exe_003_runs_show_json_names_each_limit_that_stops_a_run() {
+        // #409: `run.limit` is the limit `run_finished` recorded, the value
+        // the text view shows as ` (limit: …)`, for every limit the journal
+        // can record. A run no limit stopped has no `limit`, as a run that
+        // was not rejected has no `reason`.
+        let ended = |finished: Value| {
+            [
+                entry(
+                    0,
+                    EntryKind::RunStarted,
+                    json!({"language": "python", "mode": "code", "at_ms": 1000}),
+                ),
+                entry(1, EntryKind::RunFinished, finished),
+            ]
+        };
+        let mut wrong = Vec::new();
+        for kind in callgate_proto::LimitKind::ALL {
+            let name = kind.as_str();
+            let entries = ended(json!({"state": "failed", "failure": "limit",
+                                       "limit": name, "output_size": 10, "at_ms": 1500}));
+            let shown = detail(summary(Status::Error), &entries, 0);
+            assert_eq!(shown.limit.as_deref(), Some(name), "the text view's value");
+            let json = shown.json();
+            if json["run"]["limit"] != name {
+                wrong.push(format!("{name}: {}", json["run"]));
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "run.limit is not the recorded limit:\n{}",
+            wrong.join("\n")
+        );
+        for finished in [
+            json!({"state": "done", "output_size": 3, "at_ms": 1500}),
+            json!({"state": "failed", "failure": "runtime", "output_size": 3, "at_ms": 1500}),
+        ] {
+            let json = detail(summary(Status::Error), &ended(finished.clone()), 0).json();
+            assert!(
+                json["run"].get("limit").is_none(),
+                "no limit stopped {finished}: {}",
+                json["run"]
+            );
+        }
+        // A run that has not ended has no limit either.
+        let started = [entry(
+            0,
+            EntryKind::RunStarted,
+            json!({"mode": "code", "at_ms": 1000}),
+        )];
+        let json = detail(summary(Status::Running), &started, 0).json();
+        assert!(json["run"].get("limit").is_none(), "{}", json["run"]);
     }
 }

@@ -65,23 +65,13 @@ fn dx_001_check_accepts_policy_example() {
     // give none since GAT-003 (criterion 7). Its preset gives none since
     // GAT-006 (#210, criterion 8). Its ask rule, with no `[approvals]
     // channels`, warns that every ask is refused at once (APP-005, #217).
+    // Its denial limits, `denials_per_run` on line 40 and
+    // `denials_per_conversation` on line 41, give none since APP-008 (#219,
+    // criterion 5).
     assert_valid_with_warnings_saying(
         &check_fixture("valid", "policy.toml"),
         "policy.toml",
-        &[
-            ("policy.toml", 29, "names no channel"),
-            // Denial limits have no effect yet either (the ruling on #177).
-            (
-                "policy.toml",
-                40,
-                "`denials_per_run` in [limits] has no effect until APP-008",
-            ),
-            (
-                "policy.toml",
-                41,
-                "`denials_per_conversation` in [limits] has no effect until APP-008",
-            ),
-        ],
+        &[("policy.toml", 29, "names no channel")],
     );
 }
 
@@ -600,24 +590,16 @@ fn dx_001_check_warns_for_each_key_with_no_effect_yet() {
         &[
             // `direct` is in effect since EXP-004: no warning for line 8,
             // and `conversation_ttl` since GAT-005 (#209, criterion 13): no
-            // warning for line 11.
-            (
-                "callgate.toml",
-                14,
-                "`denials_per_run` in [limits] has no effect until APP-008 (Phase 2)",
-            ),
-            (
-                "callgate.toml",
-                15,
-                "`denials_per_conversation` in [limits] has no effect until APP-008 (Phase 2)",
-            ),
+            // warning for line 11. `denials_per_run` and
+            // `denials_per_conversation` are in effect since APP-008 (#219,
+            // criterion 5): no warning for lines 14 and 15.
             // `channels` and `timeout` are in effect since APP-005 (no
             // warning for lines 18 and 19), and `otlp_endpoint` since
             // JRN-006 (line 22).
         ],
     );
     let said = "it is accepted so configs written for later phases still load";
-    assert_eq!(result.stderr.matches(said).count(), 2, "{}", result.stderr);
+    assert_eq!(result.stderr.matches(said).count(), 0, "{}", result.stderr);
 }
 
 /// GAT-003 criterion 9: `[[label]]`, `[label_kinds]` and
@@ -1282,12 +1264,8 @@ fn config_with_limit(key: &str, value: &str) -> String {
 fn dx_001_check_limits_denials_per_conversation_accepts_1_to_1000() {
     for value in ["1", "5", "1000"] {
         let result = check_text(&config_with_limit("denials_per_conversation", value));
-        // Valid, with the warning that it has no effect yet (the ruling on #177).
-        assert_valid_with_warnings_saying(
-            &result,
-            "callgate.toml",
-            &[("callgate.toml", 7, "has no effect until APP-008")],
-        );
+        // Valid, and in effect since APP-008 (#219, criterion 5): no warning.
+        assert_valid(&result, "callgate.toml");
     }
 }
 
@@ -1330,12 +1308,8 @@ fn dx_001_check_limits_denials_per_conversation_zero_is_error() {
 fn dx_001_check_limits_denials_per_run_is_1_to_1000_too() {
     for value in ["1", "3", "1000"] {
         let result = check_text(&config_with_limit("denials_per_run", value));
-        // Valid, with the warning that it has no effect yet (the ruling on #177).
-        assert_valid_with_warnings_saying(
-            &result,
-            "callgate.toml",
-            &[("callgate.toml", 7, "has no effect until APP-008")],
-        );
+        // Valid, and in effect since APP-008 (#219, criterion 5): no warning.
+        assert_valid(&result, "callgate.toml");
     }
     for value in ["0", "-3", "1001"] {
         let result = check_text(&config_with_limit("denials_per_run", value));

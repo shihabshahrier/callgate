@@ -17,8 +17,10 @@
 pub mod clock;
 pub mod errors;
 pub mod python;
+pub mod schema;
 pub mod text;
 pub mod trace;
+pub mod tree;
 
 use std::fmt;
 
@@ -41,6 +43,14 @@ pub const MAX_CALLS_IN_FLIGHT: u64 = 64;
 
 /// Largest payload of one frame, in bytes (after the 4-byte length).
 pub const MAX_MESSAGE_BYTES: usize = 8 * 1024 * 1024;
+
+/// Largest script `execute_code` takes, in bytes of its `code` as UTF-8
+/// (#486; the architect's ruling 8045617870 on #251): a longer one is
+/// refused with `limit_exceeded` before its plan, its check or any worker,
+/// and exactly this many is accepted. Not a setting: what the parser, the
+/// teardown and their memory are proven at. The journal stores a script
+/// of up to this many bytes whole.
+pub const MAX_SCRIPT_BYTES: usize = 1024 * 1024;
 
 /// Deepest nesting of arrays and objects in one message, the message object
 /// itself included.
@@ -380,11 +390,12 @@ pub enum CallErrorKind {
 /// A frame or message the protocol does not allow.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProtocolError {
-    /// The frame's length is over [`MAX_MESSAGE_BYTES`].
+    /// The frame's length is over its bound: [`MAX_MESSAGE_BYTES`], or
+    /// [`schema::MAX_SCHEMA_ANSWER_BYTES`] for a schema worker's answer.
     TooLarge {
         /// The length the frame claims (or the encoded size).
         length: usize,
-        /// [`MAX_MESSAGE_BYTES`].
+        /// The bound.
         max: usize,
     },
     /// Arrays and objects nest deeper than [`MAX_NESTING_DEPTH`].
@@ -591,11 +602,17 @@ fn nullable_limit(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
 }
 
 fn encode<T: Serialize>(message: &T) -> Result<Vec<u8>, ProtocolError> {
+    encode_bounded(message, MAX_MESSAGE_BYTES)
+}
+
+/// [`encode`], with frames of at most `max` bytes (the schema worker's
+/// answers have a bound of their own).
+fn encode_bounded<T: Serialize>(message: &T, max: usize) -> Result<Vec<u8>, ProtocolError> {
     let payload = serde_json::to_vec(message).map_err(malformed)?;
-    if payload.len() > MAX_MESSAGE_BYTES {
+    if payload.len() > max {
         return Err(ProtocolError::TooLarge {
             length: payload.len(),
-            max: MAX_MESSAGE_BYTES,
+            max,
         });
     }
     let length = u32::try_from(payload.len()).expect("MAX_MESSAGE_BYTES fits in a u32");
@@ -606,16 +623,21 @@ fn encode<T: Serialize>(message: &T) -> Result<Vec<u8>, ProtocolError> {
 }
 
 fn decode<T: DeserializeOwned>(buf: &[u8]) -> Result<Option<(T, usize)>, ProtocolError> {
+    decode_bounded(buf, MAX_MESSAGE_BYTES)
+}
+
+/// [`decode`], with frames of at most `max` bytes.
+fn decode_bounded<T: DeserializeOwned>(
+    buf: &[u8],
+    max: usize,
+) -> Result<Option<(T, usize)>, ProtocolError> {
     let Some(header) = buf.first_chunk::<HEADER_BYTES>() else {
         return Ok(None);
     };
     // Decided from the header alone: nothing is read or allocated for the body first.
     let length = usize::try_from(u32::from_be_bytes(*header)).unwrap_or(usize::MAX);
-    if length > MAX_MESSAGE_BYTES {
-        return Err(ProtocolError::TooLarge {
-            length,
-            max: MAX_MESSAGE_BYTES,
-        });
+    if length > max {
+        return Err(ProtocolError::TooLarge { length, max });
     }
     if length == 0 {
         return Err(ProtocolError::EmptyFrame);

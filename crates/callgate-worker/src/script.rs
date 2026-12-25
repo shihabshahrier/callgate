@@ -30,17 +30,20 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use callgate_proto::python::{HOST_MODULE, READ_OUTPUT, READ_OUTPUT_LIMIT, identifier};
+use callgate_proto::python::{
+    HOST_MODULE, READ_OUTPUT, READ_OUTPUT_HANDLE_BYTES, READ_OUTPUT_LIMIT, identifier,
+};
 use callgate_proto::{
     CallErrorKind, CallOutcome, FailureKind, HostMessage, LimitKind, Limits, MAX_CALLS_IN_FLIGHT,
     Position, ProtocolError, Stats, Stream, ToolCall, WorkerMessage,
 };
 use monty::{FunctionCall, MontyRun, NameLookup, ResolveFutures, RunProgress};
 use monty_types::{
-    CallArgs, CompileOptions, DateTimeSource, ExcType, ExtFunctionResult, LIVE_MEMORY,
-    MontyException, MontyObject, MontyUuid, NameLookupResult, OsFunctionCall, OsPolicy,
-    PrintWriter, PrintWriterCallback, ProcessTime, RandomSeed, RandomStart, ResourceLimits,
-    ResourceTracker, SleepMode, memory_limit_with_headroom,
+    AssertMessageAnnotations, CallArgs, CompileOptions, DateTimeSource, ExcType, ExtFunctionResult,
+    LIVE_MEMORY, MontyException, MontyObject, MontyUuid, NameLookupResult, OsFunctionCall,
+    OsPolicy, PrintWriter, PrintWriterCallback, ProcessTime, RandomSeed, RandomStart,
+    ResourceLimits, ResourceTracker, SOURCE_SCAN_THRESHOLD, SandboxTimeZone, SleepMode,
+    memory_limit_with_headroom,
 };
 use serde_json::{Map, Value};
 
@@ -76,7 +79,7 @@ pub(crate) fn warm_up() {
         "x = [n * n for n in range(3)]\nstr(sum(x))".to_owned(),
         SCRIPT_NAME,
         Vec::new(),
-        CompileOptions::default(),
+        compile_options(),
     ) {
         let _ = run.run_no_limits(Vec::new());
     }
@@ -139,17 +142,28 @@ fn execute(
         script.code.to_owned(),
         SCRIPT_NAME,
         Vec::new(),
-        CompileOptions::default(),
+        compile_options(),
     ) {
         Ok(runner) => runner.with_os_policy(os_policy(seed, clock_ms)),
         Err(exception) => return Ok(script.failed(&exception, true)),
     };
+    // Every field is written out (no `..default()`), so a field a later
+    // Monty adds fails to compile here and a person decides its value. The
+    // tracker keeps `ResourceTracker::new`'s wall clock: monty-types'
+    // `cpu-clock` feature is compiled in, but nothing selects its clock.
     let tracker = ResourceTracker::new(ResourceLimits {
         max_feed_duration: Some(Duration::from_millis(limits.duration_ms)),
+        // A turn is the stretch between two host calls; the host's
+        // wall-time kill of the worker bounds it.
+        max_turn_duration: None,
         max_memory: Some(memory),
+        // Monty's own interval, `DEFAULT_GC_INTERVAL`.
+        gc_interval: None,
         max_recursion_depth: usize::try_from(limits.recursion_depth).unwrap_or(usize::MAX),
         max_suspensions: usize::try_from(limits.suspensions).unwrap_or(usize::MAX),
-        ..ResourceLimits::default()
+        // `SleepMode::Zero` (`os_policy`): no sleep is real, so none is
+        // counted.
+        max_total_sleep: None,
     });
     let mut progress = runner.start(
         Vec::new(),
@@ -212,10 +226,27 @@ fn os_policy(seed: u64, clock_ms: u64) -> OsPolicy {
             unix_seconds,
             microsecond,
         },
+        // UTC, never the host's zone.
+        timezone: SandboxTimeZone::utc(),
         sleep: SleepMode::Zero,
         process_time: ProcessTime::Zero,
         random_start: RandomStart::Seed(RandomSeed::Int(seed.into())),
-        ..OsPolicy::default()
+    }
+}
+
+/// How the interpreter compiles a script, every field written out (no
+/// `..default()`), so a field a later Monty adds fails to compile here and
+/// a person decides its value.
+fn compile_options() -> CompileOptions {
+    CompileOptions {
+        // Monty's default: a failed `assert` names its operands' values,
+        // each cut to 120 bytes; the message is the script's own output.
+        assert_message_annotations: AssertMessageAnnotations::MaxBytes(
+            AssertMessageAnnotations::DEFAULT_MAX_BYTES,
+        ),
+        // Monty's default: a source over this many bytes is scanned for
+        // nesting before the parser reads it.
+        source_scan_threshold: SOURCE_SCAN_THRESHOLD,
     }
 }
 
@@ -413,6 +444,11 @@ impl Script<'_> {
     fn send_calls(&mut self, message: &WorkerMessage) -> Result<Option<WorkerMessage>, Fatal> {
         match message.encode() {
             Ok(frame) => {
+                // What the script printed so far goes first, a line not yet
+                // ended included: the host keeps the output as it was when
+                // each call was made, and a run that a call ends prints only
+                // that much (D1 of the ruling on #291's replay).
+                self.printer.flush()?;
                 write_frame(&frame)?;
                 Ok(None)
             }
@@ -679,6 +715,17 @@ fn read_output_arguments(args: &CallArgs) -> Result<Map<String, Value>, MontyExc
             ));
         }
     };
+    // The host takes no longer handle: one from the worker would be a
+    // protocol violation, which a script must not be able to cause (F1 of
+    // the review of the race fixes on #291).
+    if handle.len() > READ_OUTPUT_HANDLE_BYTES {
+        return Err(MontyException::new(
+            ExcType::ValueError,
+            Some(format!(
+                "read_output() handle must be at most {READ_OUTPUT_HANDLE_BYTES} bytes"
+            )),
+        ));
+    }
     let bytes = |name: &str, value: Option<monty_types::ObjectRef<'_>>, default: u64| match value {
         None => Ok(default),
         Some(value) if value.type_name() == "int" => value
@@ -805,15 +852,23 @@ impl Modules {
     }
 
     /// What the worker answers for an operation Monty hands to the host.
+    ///
+    /// An import is answered from the host modules only, by its module name:
+    /// since Monty 1.5 it also sends a search path for a `.py` file, which the worker
+    /// never reads (scripts have no files), so any other module is not found.
     fn os_call(&self, call: &OsFunctionCall) -> ExtFunctionResult {
         match call {
-            OsFunctionCall::Import(name) if name == TOOLS_MODULE => {
+            OsFunctionCall::Import(import) if import.module == TOOLS_MODULE => {
                 ExtFunctionResult::Return(self.tools())
             }
-            OsFunctionCall::Import(name) => match self.module(name) {
+            OsFunctionCall::Import(import) => match self.module(&import.module) {
                 Some(module) => ExtFunctionResult::Return(module),
-                None => ExtFunctionResult::NotFound(name.clone()),
+                None => ExtFunctionResult::NotFound(import.module.clone()),
             },
+            // `typing.get_type_hints()` of a tool function (Monty 1.5 on): no
+            // hints, as Monty gives when a host does not handle it. A tool's
+            // types are in its stub, which `get_tool` shows.
+            OsFunctionCall::GetTypeHints(_) => ExtFunctionResult::Return(MontyObject::dict([])),
             OsFunctionCall::ImportStubs(names) => {
                 ExtFunctionResult::NotFound(names.first().cloned().unwrap_or_default())
             }
@@ -1003,6 +1058,120 @@ def get_customer(*, id: str) -> Any: ...
         );
     }
 
+    /// Monty 1.5 and later (#228 step 2): an import is answered from the host modules
+    /// by its module name, and its file search path is never read, so a
+    /// module that is not a server's, `tools` or `callgate` is not found,
+    /// even with a search path; `typing.get_type_hints()` of a tool function
+    /// is `{}`, not an error.
+    #[test]
+    fn exe_002_imports_name_host_modules_only_and_type_hints_are_empty() {
+        let modules = Modules::parse(STUBS);
+        let import = |module: &str| {
+            modules.os_call(&OsFunctionCall::Import(monty_types::ImportArgs {
+                module: module.to_owned(),
+                search_path: vec!["/".to_owned(), "/tmp".to_owned()],
+            }))
+        };
+        for found in ["repo", "my_crm", "tools", HOST_MODULE] {
+            assert!(
+                matches!(import(found), ExtFunctionResult::Return(ref module) if module.type_name() == "module"),
+                "{found}"
+            );
+        }
+        for missing in ["os", "sys", "repo.list_issues", "secrets"] {
+            assert!(
+                matches!(import(missing), ExtFunctionResult::NotFound(ref name) if name == missing),
+                "{missing}"
+            );
+        }
+        let hints = modules.os_call(&OsFunctionCall::GetTypeHints(
+            monty_types::TypeHintsTarget::Function("repo.list_issues".to_owned()),
+        ));
+        let ExtFunctionResult::Return(hints) = hints else {
+            panic!("get_type_hints: {hints:?}");
+        };
+        assert_eq!(to_json(hints.as_ref()), serde_json::json!({}));
+    }
+
+    /// S2 (i) of the architect's read of #315: a module file planted in a
+    /// directory of the search path Monty sends is never read; the import is
+    /// not found.
+    #[test]
+    fn exe_002_a_module_file_on_the_search_path_is_never_imported() {
+        let dir =
+            std::env::temp_dir().join(format!("callgate-worker-planted-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a directory");
+        std::fs::write(dir.join("planted.py"), "X = 1\n").expect("a module file");
+        let found =
+            Modules::parse(STUBS).os_call(&OsFunctionCall::Import(monty_types::ImportArgs {
+                module: "planted".to_owned(),
+                search_path: vec![dir.display().to_string()],
+            }));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            matches!(found, ExtFunctionResult::NotFound(ref name) if name == "planted"),
+            "{found:?}"
+        );
+    }
+
+    /// S2 (ii) of the architect's read of #315: `open`, and the two OS
+    /// calls Monty 1.7 added (an exclusive creation and a write at an
+    /// offset), are refused as every other OS call is, and change no file:
+    /// none is created, and one that exists keeps its bytes (the re-review
+    /// of #315: a handler that wrote and then refused would pass a check of
+    /// the answer alone).
+    #[test]
+    fn exe_002_open_and_the_os_calls_monty_1_7_added_are_refused() {
+        let modules = Modules::parse(STUBS);
+        let dir =
+            std::env::temp_dir().join(format!("callgate-worker-written-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("a directory");
+        let kept = dir.join("kept");
+        std::fs::write(&kept, b"kept\n").expect("a file");
+        let listing = || {
+            let mut names: Vec<_> = std::fs::read_dir(&dir)
+                .expect("the directory")
+                .map(|entry| entry.expect("an entry").file_name())
+                .collect();
+            names.sort();
+            names
+        };
+        let before = listing();
+        for target in [dir.join("created"), kept.clone()] {
+            let path = || monty_types::MontyPath::from(target.display().to_string());
+            for call in [
+                OsFunctionCall::Open(monty_types::OpenCallArgs {
+                    path: path(),
+                    mode: monty_types::FileMode::Write(false),
+                }),
+                OsFunctionCall::CreateExclusive(monty_types::CreateExclusiveCallArgs {
+                    path: path(),
+                    mode: monty_types::FileMode::Write(false),
+                    permissions: 0o600,
+                }),
+                OsFunctionCall::WriteBytesAt(monty_types::WriteBytesAtArgs {
+                    path: path(),
+                    offset: 1,
+                    data: b"x".to_vec(),
+                }),
+            ] {
+                let answer = modules.os_call(&call);
+                let unchanged = (listing(), std::fs::read(&kept).ok());
+                assert!(
+                    matches!(answer, ExtFunctionResult::Error(ref error) if error.exc_type() == ExcType::PermissionError),
+                    "{call:?}: {answer:?}"
+                );
+                assert_eq!(
+                    unchanged,
+                    (before.clone(), Some(b"kept\n".to_vec())),
+                    "{call:?} changed a file"
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn args(positional: Vec<MontyObject>, keywords: Vec<(&str, MontyObject)>) -> CallArgs {
         let mut args = CallArgs::new();
         for value in positional {
@@ -1105,6 +1274,34 @@ def get_customer(*, id: str) -> Any: ...
             ExcType::TypeError,
             "offset must be an int",
         );
+    }
+
+    #[test]
+    fn exe_004_read_output_refuses_a_handle_longer_than_the_host_takes() {
+        // F1 of the architect's review of the race fixes on #291: the host
+        // takes a handle of at most 128 bytes and reads a longer one as a
+        // worker that is not ours (a protocol violation). A script must not
+        // be able to cause that, so the worker refuses such a handle first:
+        // the script gets a `ValueError`, as for a bad `offset` or `limit`,
+        // and nothing is sent.
+        let read = |handle: String| {
+            read_output_arguments(&args(vec![MontyObject::string(handle)], vec![]))
+        };
+        let longest = "h".repeat(128);
+        let taken = read(longest.clone()).unwrap_or_else(|e| panic!("refused: {}", e.summary()));
+        assert_eq!(taken["handle"], Value::String(longest));
+        // Counted in bytes, as the host counts them: 64 two-byte
+        // characters are 128 bytes, 65 are 130.
+        assert!(read("é".repeat(64)).is_ok(), "64 two-byte characters");
+        for long in ["h".repeat(129), "é".repeat(65)] {
+            let error = read(long).expect_err("a handle over 128 bytes was taken");
+            assert_eq!(error.exc_type(), ExcType::ValueError, "{}", error.summary());
+            assert!(
+                error.summary().contains("handle must be at most 128 bytes"),
+                "{}",
+                error.summary()
+            );
+        }
     }
 
     #[test]

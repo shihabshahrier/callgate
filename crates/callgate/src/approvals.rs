@@ -40,8 +40,8 @@ mod mcp;
 pub mod terminal;
 
 pub use answer::{
-    AnswerForm, AnswerRefused, Grant as AnswerGrant, MAX_ANSWER_BYTES, Scope as AnswerScope,
-    Verdict as AnswerVerdict,
+    AnswerForm, AnswerRefused, Grant as AnswerGrant, MAX_ANSWER_BYTES, NotItemNumbers,
+    Scope as AnswerScope, Verdict as AnswerVerdict, item_numbers,
 };
 
 pub(crate) use answer::NoRepeatedKey;
@@ -61,7 +61,7 @@ use callgate_gate::PlanMiss;
 use callgate_gate::approvals::{
     Approval, Binding, BoundArgs, Invalid, Item, KeyRing, MAX_BOUND_SITES, MAX_LISTED_SITES,
     PlanSite, PlanSummary, PlanView, Request, Spend, Taint, approve, check, check_seal,
-    plan_binds_whole, render, render_plan, seal, sign,
+    plan_binds_whole, render_plan_with_offers, render_with_offers, seal, sign,
 };
 use callgate_journal::{
     ApprovalInvalid, ApprovalItem, ApprovalRecord, ApprovalRecordItem, ApprovalRow, ApprovalState,
@@ -76,6 +76,8 @@ use crate::serve::APPROVAL_KEY_SECRET;
 
 mod key_ring;
 
+pub use body::{MAX_ARGUMENTS_JSON_BYTES, RequestBody};
+pub use callback::MAX_REQUEST_BYTES;
 pub use key_ring::KeyRingText;
 pub(crate) use key_ring::parse_key_ring;
 pub use mcp::{MAX_REQUEST_STATE_CHARS, RequestState};
@@ -252,6 +254,17 @@ pub(crate) struct Asked {
     pub(crate) verdict: String,
     /// The rules that matched.
     pub(crate) rules: Vec<String>,
+    /// The matching rules that ask, which a grant of this item answers
+    /// (APP-004, ruling 4 on #216).
+    pub(crate) asking: Vec<String>,
+    /// The scopes a grant of this item may take: those that can cover a
+    /// later call (F1 and F7 of the review of #289). None: no grant.
+    pub(crate) scopes: Vec<String>,
+    /// The hash of the policy the call was decided under, and the pinned
+    /// definition hash of its tool: a grant is made only while both are
+    /// still in force (R2 of the re-check of #289).
+    pub(crate) policy_hash: String,
+    pub(crate) tool_hash: String,
     /// The deciding rule.
     pub(crate) rule: Option<String>,
     /// The deciding rule's reason.
@@ -275,6 +288,41 @@ pub(crate) struct Pending {
     pub(crate) row: ApprovalRow,
 }
 
+/// What a stored run's request tells the person to give the assistant
+/// once they answer, so a client that lost the run's `approval_pending`
+/// reaches it again (#341, criterion 9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ResumeLine {
+    /// No line: the run is not stored while it waits.
+    None,
+    /// `resume_run <run_id>`: the surface offers `resume_run` (code mode,
+    /// hybrid).
+    ResumeRun,
+    /// The same call again: passthrough offers no `resume_run`, and the
+    /// identical call resumes its one-call run there (C of the
+    /// architect's review of #396).
+    SameCall,
+}
+
+/// `text`, a rendered request, with a line before its last that tells the
+/// person what to give the assistant once they answer ([`ResumeLine`]).
+/// The run id is callgate's own, in the form `is_run_id` checks, so it
+/// needs no escaping.
+fn with_resume_line(text: String, run_id: &str, resume: ResumeLine) -> String {
+    let line = match resume {
+        ResumeLine::None => return text,
+        ResumeLine::ResumeRun => format!("  then tell the assistant: resume_run {run_id}\n"),
+        ResumeLine::SameCall => {
+            "  then tell the assistant to make the same call again\n".to_owned()
+        }
+    };
+    let body = text.strip_suffix('\n').unwrap_or(&text);
+    match body.rfind('\n') {
+        Some(at) => format!("{}{line}{}\n", &text[..=at], &body[at + 1..]),
+        None => format!("{line}{text}"),
+    }
+}
+
 /// An approver's answer to a whole request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Answer {
@@ -289,6 +337,10 @@ pub(crate) struct Called<'c> {
     pub(crate) tool: &'c str,
     /// The call's real arguments, bound again as the request bound them.
     pub(crate) arguments: &'c Value,
+    /// The id of the decision the call's approval answers, when it is
+    /// known: kept with the item's spend, so that decision alone can give
+    /// the spend back (answer (i) on item 2 of #396).
+    pub(crate) decision: Option<&'c str>,
 }
 
 /// Why a request was not made.
@@ -300,6 +352,9 @@ pub(crate) enum RequestError {
     /// A call's arguments hold a redacted value, and there is no journal
     /// MAC key to bind them by.
     Unbound(NoMacKey),
+    /// A call's request asked for with other than exactly one item, this
+    /// many (#428, the architect on #434): a call's request is for one call.
+    CallItems(usize),
     /// The store failed.
     Store(StoreError),
 }
@@ -328,6 +383,10 @@ pub(crate) enum AnswerError {
     /// An item's seal does not verify: the request was changed in the
     /// store (journaled as `approval_invalid`).
     Invalid(Invalid),
+    /// A grant names an item, a scope or a key the request did not offer
+    /// (`invalid_answer`): it is refused whole, never narrowed (R8 of the
+    /// re-check of #289). Callgate's words.
+    Refused(String),
     /// The store failed.
     Store(StoreError),
 }
@@ -383,6 +442,67 @@ enum Used {
     Quiet,
 }
 
+/// A bound on what the size rule's line adds to the body (the architect's
+/// addition on #289, 15:30), escaped as JSON.
+const LEFT_OUT_LINE_BYTES: usize = 160;
+
+/// What item `index`'s offer adds to the request's body, in bytes, with
+/// some to spare: its line in the text, escaped as JSON in the body's
+/// `text`; its `offer`; and its `scopes`, which are empty without an offer
+/// (item 3 of the review of `2d47678b` on #289). The request is written
+/// again to check it.
+fn offer_cost(
+    request: &Request,
+    plan: Option<&PlanParts>,
+    asked: &Asked,
+    detail: &Value,
+    index: usize,
+) -> usize {
+    let mut whole = detail.clone();
+    if let Value::Object(fields) = &mut whole {
+        fields.remove("offer_left_out");
+    }
+    let Some(constraints) = answer::offer(&whole) else {
+        return 0;
+    };
+    let offer = callgate_gate::approvals::Offer {
+        constraints,
+        rules: asked.asking.clone(),
+        scopes: asked.scopes.clone(),
+    };
+    let listed = plan
+        .and_then(|plan| plan.sites.get(index))
+        .is_some_and(|site| !site.site.bound);
+    let line = callgate_gate::approvals::plan_offer_line(request, index, &offer, listed)
+        .unwrap_or_default();
+    let escaped = |value: &Value| value.to_string().len();
+    let shown = callgate_gate::approvals::shown_arguments(&Value::Object(offer.constraints));
+    let scopes: Vec<&str> = answer::offered_scopes(&whole)
+        .into_iter()
+        .map(|scope| match scope {
+            AnswerScope::Run => "run",
+            AnswerScope::Conversation => "conversation",
+        })
+        .collect();
+    escaped(&json!(line)) + r#","offer":"#.len() + escaped(&shown) + escaped(&json!(scopes)) + 16
+}
+
+/// What a request is written from, before the size rule
+/// ([`Approvals::prepare_parts`]).
+struct Parts {
+    approval_id: String,
+    expires_at_ms: u64,
+    request: Request,
+    plan: Option<PlanParts>,
+    items: Vec<Asked>,
+    details: Vec<Value>,
+    args: Vec<BoundArgs>,
+    kind: Kind,
+    now_ms: u64,
+    /// The items that offer a grant, in order, before the size rule.
+    offering: Vec<usize>,
+}
+
 /// Whether approving `row` mints a token for `item`: every item of a
 /// call's request, and a plan's sites that bind their call (APP-001). The
 /// `bound` flag is in the item's sealed detail, so it cannot be changed in
@@ -402,6 +522,7 @@ impl Spend for Spent {
 }
 
 /// The approval engine.
+#[derive(Clone)]
 pub(crate) struct Approvals {
     keys: Arc<KeyRing>,
     store: Arc<dyn ApprovalStore>,
@@ -413,6 +534,12 @@ pub(crate) struct Approvals {
     timeout_ms: u64,
     /// The host's clock, which dates every request and answer (#266).
     clock: Arc<dyn Clock>,
+    /// `[taint] conversation_ttl`: the longest a conversation grant may
+    /// last (APP-004, ruling 2 on #216).
+    conversation_ttl: Duration,
+    /// Woken each time this engine stores a denial: `serve` ends the stored
+    /// run that waited on it then (R6 of the re-check of #291).
+    refused: Arc<tokio::sync::Notify>,
     /// Set once `serve` has begun its own shutdown: a call it cancels then
     /// is not a client going away (#350, the ruling of 05:20).
     stopping: Arc<AtomicBool>,
@@ -443,6 +570,8 @@ impl Approvals {
             journal: Some(journal),
             timeout_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
             clock: Arc::new(SystemClock),
+            conversation_ttl: answer::CONVERSATION_TTL,
+            refused: Arc::new(tokio::sync::Notify::new()),
             stopping: Arc::default(),
         }
     }
@@ -457,8 +586,22 @@ impl Approvals {
             journal: None,
             timeout_ms: 0,
             clock: Arc::new(SystemClock),
+            conversation_ttl: answer::CONVERSATION_TTL,
+            refused: Arc::new(tokio::sync::Notify::new()),
             stopping: Arc::default(),
         }
+    }
+
+    /// The engine, capping a conversation grant at `ttl`, the config's
+    /// `[taint] conversation_ttl` (APP-004, ruling 2 on #216).
+    pub(crate) fn conversation_ttl(mut self, ttl: Duration) -> Self {
+        self.conversation_ttl = ttl;
+        self
+    }
+
+    /// The longest a conversation grant may last.
+    pub(crate) fn grant_cap(&self) -> Duration {
+        self.conversation_ttl
     }
 
     /// The engine, reading the time from `clock` (#266): `serve`'s one
@@ -466,6 +609,13 @@ impl Approvals {
     pub(crate) fn clocked(mut self, clock: Arc<dyn Clock>) -> Self {
         self.clock = clock;
         self
+    }
+
+    /// Woken each time this engine stores a denial (R6 of the re-check of
+    /// #291). Another process's denial does not wake it: `serve` finds
+    /// that one at its next sweep.
+    pub(crate) fn refused(&self) -> &Arc<tokio::sync::Notify> {
+        &self.refused
     }
 
     /// The engine, told by `stopping` when `serve` begins its own shutdown.
@@ -589,7 +739,7 @@ impl Approvals {
         Ok(pending)
     }
 
-    /// Stores `pending`, a request [`prepare`](Self::prepare) made: from
+    /// Stores `pending`, a request [`prepare_for`](Self::prepare_for) made: from
     /// now on it can be answered.
     pub(crate) async fn insert(&self, pending: &Pending) -> Result<(), RequestError> {
         self.store.insert_approval(&pending.row).await?;
@@ -597,9 +747,12 @@ impl Approvals {
     }
 
     /// Makes a request in run `run_id` for `items`, at `now_ms`, sealed and
-    /// pending, without storing it: a suspendable run is stored first, under
-    /// the request's id (APP-006, ruling 4 on #218), and only then the
-    /// request ([`insert`](Self::insert)).
+    /// pending, without storing it: a suspendable run and its requests are
+    /// stored together, in one transaction, under the request's id (APP-006,
+    /// ruling 4 on #218, N1 of the re-check of #368); outside a stored run,
+    /// [`insert`](Self::insert) stores it. Asks use
+    /// [`prepare_for`](Self::prepare_for).
+    #[cfg(test)]
     pub(crate) fn prepare(
         &self,
         run_id: &str,
@@ -607,7 +760,23 @@ impl Approvals {
         items: Vec<Asked>,
         now_ms: u64,
     ) -> Result<Pending, RequestError> {
-        self.prepare_with(run_id, kind, items, None, now_ms)
+        self.prepare_with(run_id, kind, items, None, now_ms, ResumeLine::None)
+    }
+
+    /// [`prepare`](Self::prepare), for a run that is stored while it waits
+    /// unless `resume` is [`ResumeLine::None`]: its text then also says what
+    /// to give the assistant, `resume_run <run_id>` or the same call, so a
+    /// person can lead a client that lost the answer back to the run (#341,
+    /// criterion 9; C of the architect's review of #396).
+    pub(crate) fn prepare_for(
+        &self,
+        run_id: &str,
+        kind: Kind,
+        items: Vec<Asked>,
+        now_ms: u64,
+        resume: ResumeLine,
+    ) -> Result<Pending, RequestError> {
+        self.prepare_with(run_id, kind, items, None, now_ms, resume)
     }
 
     /// Makes and stores the one request for the plan of run `run_id`'s
@@ -630,6 +799,39 @@ impl Approvals {
         script: &str,
         now_ms: u64,
     ) -> Result<Pending, RequestError> {
+        // Building the largest plan's request is a few renders of a 1 MiB
+        // body (item 3 of the review of `2d47678b` on #289): CPU work, off
+        // the async threads, as the plan's extraction is.
+        let engine = self.clone();
+        let (run_id, script) = (run_id.to_owned(), script.to_owned());
+        let pending = tokio::task::spawn_blocking(move || {
+            engine.prepare_plan(&run_id, items, summary, &script, now_ms, false)
+        })
+        .await
+        .map_err(|error| {
+            tracing::error!(error = %error, "a plan's approval request could not be built");
+            RequestError::Store(StoreError::new(
+                "the plan's approval request could not be built",
+            ))
+        })??;
+        self.insert(&pending).await?;
+        Ok(pending)
+    }
+
+    /// [`request_plan`](Self::request_plan)'s request, made and sealed but
+    /// not stored: a run stored while it waits for its plan is stored with
+    /// it, in one transaction (#397; N1 of the re-check of #368). Its text
+    /// then also says what to give the assistant, `resume_run <run_id>`,
+    /// when `resumable`, as a stored call's does (#341, criterion 9).
+    pub(crate) fn prepare_plan(
+        &self,
+        run_id: &str,
+        items: Vec<PlanItem>,
+        summary: PlanSummary,
+        script: &str,
+        now_ms: u64,
+        resumable: bool,
+    ) -> Result<Pending, RequestError> {
         let mut asked = Vec::with_capacity(items.len());
         let mut sites = Vec::with_capacity(items.len());
         for item in items {
@@ -645,19 +847,33 @@ impl Approvals {
             summary,
             script: script.to_owned(),
         };
-        let pending = self.prepare_with(run_id, Kind::Plan, asked, Some(plan), now_ms)?;
-        self.insert(&pending).await?;
-        Ok(pending)
+        // A plan is a script's, and only code mode and hybrid run scripts:
+        // both offer `resume_run`.
+        let resume = if resumable {
+            ResumeLine::ResumeRun
+        } else {
+            ResumeLine::None
+        };
+        self.prepare_with(run_id, Kind::Plan, asked, Some(plan), now_ms, resume)
     }
 
-    fn prepare_with(
+    /// What request `run_id`'s text and row are written from (APP-003,
+    /// APP-001, APP-004): its id and expiry, the request the gate renders,
+    /// each item's sealed detail, built once, and the items that offer a
+    /// grant before the size rule ([`prepare_with`](Self::prepare_with)).
+    fn prepare_parts(
         &self,
         run_id: &str,
         kind: Kind,
         items: Vec<Asked>,
         mut plan: Option<PlanParts>,
         now_ms: u64,
-    ) -> Result<Pending, RequestError> {
+    ) -> Result<Parts, RequestError> {
+        // A call's request is for one call: its callers pass one item each,
+        // and a request of more or none is refused before anything is made.
+        if kind == Kind::Call && items.len() != 1 {
+            return Err(RequestError::CallItems(items.len()));
+        }
         let journal = self.journal()?;
         // A request signed with an expired key could never be answered.
         self.keys.check(now_ms).map_err(|error| {
@@ -728,17 +944,6 @@ impl Approvals {
                 })
                 .collect(),
         };
-        let text = match &plan {
-            Some(plan) => render_plan(
-                &request,
-                &PlanView {
-                    summary: plan.summary,
-                    sites: plan.sites.iter().map(|shown| shown.site.clone()).collect(),
-                },
-                now_ms,
-            ),
-            None => render(&request, now_ms),
-        };
         let script_mac = plan.as_ref().map(|plan| {
             callgate_gate::approvals::sign_for(
                 &self.keys,
@@ -746,70 +951,189 @@ impl Approvals {
                 &plan_script_claims(&approval_id, run_id, &plan.script),
             )
         });
-        let mut row = ApprovalRow {
-            approval_id: approval_id.clone(),
-            run_id: run_id.to_owned(),
-            user: LOCAL_USER.to_owned(),
-            kind: kind.as_str().to_owned(),
-            text: text.clone(),
-            created_ms: now_ms,
+        // Each item's detail, built once and sealed as built (item 9 of the
+        // review of `2d47678b` on #289): the text's offers, the body and the
+        // engine all read this one.
+        let details: Vec<Value> = items
+            .iter()
+            .zip(&bound)
+            .enumerate()
+            .map(|(index, (asked, (arguments, _, keys)))| {
+                let mut detail = detail(asked, arguments, keys);
+                // A plan's item: its site, sealed with the rest (APP-001).
+                if let (Some(plan), Value::Object(fields)) = (&plan, &mut detail)
+                    && let Some(PlanItemSite {
+                        site,
+                        literal,
+                        dynamic,
+                    }) = plan.sites.get(index)
+                {
+                    let summary = &plan.summary;
+                    fields.insert(
+                        "site".into(),
+                        json!({"line": site.line, "column": site.column}),
+                    );
+                    fields.insert("context".into(), json!(site.context));
+                    fields.insert("depends".into(), json!(site.depends));
+                    fields.insert("bound".into(), json!(site.bound));
+                    fields.insert("literal".into(), json!(literal));
+                    fields.insert("dynamic".into(), json!(dynamic));
+                    fields.insert(
+                        "plan".into(),
+                        json!({
+                            "sites_total": summary.sites_total,
+                            "sites_shown": summary.sites_shown,
+                            "unresolved": summary.unresolved,
+                            "script_mac": script_mac,
+                            // The plan's own `timeout`, sealed with the item:
+                            // approved, it answers that long from its answer
+                            // (ruling 6; N1 of the re-check of #288).
+                            "timeout_ms": self.timeout_ms,
+                        }),
+                    );
+                }
+                detail
+            })
+            .collect();
+        let args: Vec<BoundArgs> = bound.iter().map(|(_, args, _)| *args).collect();
+        // APP-004: each item that asks offers a grant, from the call's
+        // literal arguments that redaction left alone, answering its asking
+        // rules. A plan's site too (ruling 2 of 22 Dec on #289), never on a
+        // dynamic argument. The callback's 1 MiB holds by construction
+        // (item 3 of the review of `2d47678b`): when every offer would take
+        // the body past it, offers are made in item order while it fits, and
+        // an item past that has `offer_left_out` sealed in its detail, so the
+        // text, the body and the engine all read it as offering none.
+        let offering: Vec<usize> = details
+            .iter()
+            .enumerate()
+            .filter(|(index, detail)| {
+                items[*index].verdict == "ask" && answer::offer(detail).is_some()
+            })
+            .map(|(index, _)| index)
+            .collect();
+        Ok(Parts {
+            approval_id,
             expires_at_ms,
-            items: Vec::with_capacity(items.len()),
-            state: ApprovalState::Pending,
-            tokens: BTreeMap::new(),
-            approver: None,
-            channel: None,
-            decided_ms: None,
-        };
-        for (index, (asked, (arguments, args, keys))) in items.iter().zip(bound).enumerate() {
-            let item = u32::try_from(index + 1).unwrap_or(u32::MAX);
-            let mut detail = detail(asked, &arguments, &keys);
-            // A plan's item: its site, sealed with the rest (APP-001).
-            if let (Some(plan), Value::Object(fields)) = (&plan, &mut detail)
-                && let Some(PlanItemSite {
-                    site,
-                    literal,
-                    dynamic,
-                }) = plan.sites.get(index)
-            {
-                let summary = &plan.summary;
-                fields.insert(
-                    "site".into(),
-                    json!({"line": site.line, "column": site.column}),
-                );
-                fields.insert("context".into(), json!(site.context));
-                fields.insert("depends".into(), json!(site.depends));
-                fields.insert("bound".into(), json!(site.bound));
-                fields.insert("literal".into(), json!(literal));
-                fields.insert("dynamic".into(), json!(dynamic));
-                fields.insert(
-                    "plan".into(),
-                    json!({
-                        "sites_total": summary.sites_total,
-                        "sites_shown": summary.sites_shown,
-                        "unresolved": summary.unresolved,
-                        "script_mac": script_mac,
-                        // The plan's own `timeout`, sealed with the item:
-                        // approved, it answers that long from its answer
-                        // (ruling 6; N1 of the re-check of #288).
-                        "timeout_ms": self.timeout_ms,
-                    }),
-                );
-            }
-            let mut stored = ApprovalItem {
-                item,
-                tool: asked.tool.clone(),
-                args: args.to_string(),
-                seal: String::new(),
-                detail,
+            request,
+            plan,
+            items,
+            details,
+            args,
+            kind,
+            now_ms,
+            offering,
+        })
+    }
+
+    fn prepare_with(
+        &self,
+        run_id: &str,
+        kind: Kind,
+        items: Vec<Asked>,
+        plan: Option<PlanParts>,
+        now_ms: u64,
+        resume: ResumeLine,
+    ) -> Result<Pending, RequestError> {
+        let Parts {
+            approval_id,
+            expires_at_ms,
+            request,
+            plan,
+            items,
+            mut details,
+            args,
+            kind,
+            now_ms,
+            offering,
+        } = self.prepare_parts(run_id, kind, items, plan, now_ms)?;
+        let (mut text, mut row) = self.request_row(
+            &request,
+            plan.as_ref(),
+            &items,
+            &details,
+            &args,
+            kind,
+            now_ms,
+            resume,
+        );
+        if body::request_body(&row).to_string().len() > callback::MAX_REQUEST_BYTES {
+            // The most items, in order, whose offers the body holds. Each
+            // offer adds its own bytes, so they are priced from the pieces
+            // the text and the body write (its line, escaped as JSON, its
+            // `offer` and its `scopes`) on top of the body with none, and the
+            // request is written again only to check the price: three
+            // writes, not a search's ten.
+            let set_left_out = |details: &mut [Value], keep: usize| {
+                for (rank, index) in offering.iter().enumerate() {
+                    if let Value::Object(fields) = &mut details[*index] {
+                        if rank < keep {
+                            fields.remove("offer_left_out");
+                        } else {
+                            fields.insert("offer_left_out".into(), json!(true));
+                        }
+                    }
+                }
             };
-            stored.seal = seal(
-                &self.keys,
-                &binding(&row, &stored, args),
-                &row.text,
-                &stored.detail,
+            let costs: Vec<usize> = offering
+                .iter()
+                .map(|index| {
+                    offer_cost(
+                        &request,
+                        plan.as_ref(),
+                        &items[*index],
+                        &details[*index],
+                        *index,
+                    )
+                })
+                .collect();
+            set_left_out(&mut details, 0);
+            let (_, none) = self.request_row(
+                &request,
+                plan.as_ref(),
+                &items,
+                &details,
+                &args,
+                kind,
+                now_ms,
+                resume,
             );
-            row.items.push(stored);
+            let base = body::request_body(&none).to_string().len();
+            let mut keep = 0;
+            let mut used = base + LEFT_OUT_LINE_BYTES;
+            for cost in &costs {
+                if used + cost > callback::MAX_REQUEST_BYTES {
+                    break;
+                }
+                used += cost;
+                keep += 1;
+            }
+            loop {
+                set_left_out(&mut details, keep);
+                (text, row) = self.request_row(
+                    &request,
+                    plan.as_ref(),
+                    &items,
+                    &details,
+                    &args,
+                    kind,
+                    now_ms,
+                    resume,
+                );
+                if keep == 0
+                    || body::request_body(&row).to_string().len() <= callback::MAX_REQUEST_BYTES
+                {
+                    break;
+                }
+                // The price was short: one offer fewer. A guard that no test
+                // reaches: `app_004_an_offers_price_is_at_least_what_it_adds_to_the_body`
+                // holds every offer's price at or above what it adds to the
+                // body, so the prefix the prices pick always fits (the
+                // tester's `size_no_correction`, accepted as equivalent on
+                // #289). If that test goes red, this step is what still keeps
+                // the request under the bound.
+                keep -= 1;
+            }
         }
         Ok(Pending {
             approval_id,
@@ -817,6 +1141,113 @@ impl Approvals {
             expires_at_ms,
             row,
         })
+    }
+
+    /// Request `request`'s text and its stored row, every item sealed, from
+    /// `details`, each item's sealed detail: the offers the text shows are
+    /// those `answer::offer` reads from the same details, so the text, the
+    /// body and the engine agree (items 3 and 9 of the review of `2d47678b`
+    /// on #289).
+    #[allow(clippy::too_many_arguments)]
+    fn request_row(
+        &self,
+        request: &Request,
+        plan: Option<&PlanParts>,
+        items: &[Asked],
+        details: &[Value],
+        args: &[BoundArgs],
+        kind: Kind,
+        now_ms: u64,
+        resume: ResumeLine,
+    ) -> (String, ApprovalRow) {
+        let offers: Vec<Option<callgate_gate::approvals::Offer>> = items
+            .iter()
+            .zip(details)
+            .map(|(asked, detail)| {
+                if asked.verdict != "ask" {
+                    return None;
+                }
+                answer::offer(detail).map(|constraints| callgate_gate::approvals::Offer {
+                    constraints,
+                    rules: asked.asking.clone(),
+                    scopes: asked.scopes.clone(),
+                })
+            })
+            .collect();
+        let mut text = match plan {
+            Some(plan) => render_plan_with_offers(
+                request,
+                &PlanView {
+                    summary: plan.summary,
+                    sites: plan.sites.iter().map(|shown| shown.site.clone()).collect(),
+                },
+                &offers,
+                now_ms,
+            ),
+            None => render_with_offers(request, &offers, now_ms),
+        };
+        // A run stored while it waits says what to give the assistant (#341,
+        // criterion 9), on the line before its choices, before any notice
+        // is appended: it is part of the text the seals cover.
+        text = with_resume_line(text, &request.run_id, resume);
+        // Said once when the size rule left offers out (the architect's
+        // addition on #289, 15:30), so an approver who sees offers stop
+        // knows it was the request's size, not the sites.
+        let left_out = details
+            .iter()
+            .filter(|detail| detail["offer_left_out"] == Value::Bool(true))
+            .count();
+        if left_out > 0 {
+            let last = offers
+                .iter()
+                .rposition(Option::is_some)
+                .map_or(0, |index| index + 1);
+            let notice = if last == 0 {
+                format!(
+                    "  No site offers a grant: the request is at its size limit \
+                     ({left_out} left out)\n"
+                )
+            } else {
+                format!(
+                    "  Sites after {last} offer no grant: the request is at its size limit \
+                     ({left_out} left out)\n"
+                )
+            };
+            text.push_str(&notice);
+        }
+        let mut row = ApprovalRow {
+            approval_id: request.approval_id.clone(),
+            run_id: request.run_id.clone(),
+            user: LOCAL_USER.to_owned(),
+            kind: kind.as_str().to_owned(),
+            text: text.clone(),
+            created_ms: now_ms,
+            expires_at_ms: request.expires_at_ms,
+            items: Vec::with_capacity(items.len()),
+            state: ApprovalState::Pending,
+            tokens: BTreeMap::new(),
+            approver: None,
+            channel: None,
+            decided_ms: None,
+        };
+        for (index, ((asked, detail), args)) in items.iter().zip(details).zip(args).enumerate() {
+            let item = u32::try_from(index + 1).unwrap_or(u32::MAX);
+            let mut stored = ApprovalItem {
+                item,
+                tool: asked.tool.clone(),
+                args: args.to_string(),
+                seal: String::new(),
+                detail: detail.clone(),
+            };
+            stored.seal = seal(
+                &self.keys,
+                &binding(&row, &stored, *args),
+                &row.text,
+                &stored.detail,
+            );
+            row.items.push(stored);
+        }
+        (text, row)
     }
 
     /// The text of request `approval_id`, for a channel to show at
@@ -837,10 +1268,33 @@ impl Approvals {
     /// Takes `answer` to request `approval_id` from `approver` through
     /// `channel`, at `now_ms`: once, while it is pending and unexpired. It
     /// is only stored: the wait of the call that asked journals it.
+    #[cfg(test)]
     pub(crate) async fn answer(
         &self,
         approval_id: &str,
         answer: Answer,
+        approver: &str,
+        channel: &str,
+        now_ms: u64,
+    ) -> Result<(), AnswerError> {
+        self.answer_with_grants(approval_id, answer, &[], approver, channel, now_ms)
+            .await
+    }
+
+    /// [`answer`](Self::answer), with the grants an approval carries
+    /// (APP-004): each is kept with the item it answers, in the decided
+    /// request (`detail.granted`: its scope, its constraints with the
+    /// call's own value for each key the approver kept, and how long it
+    /// lasts), and the run that asked makes it when it sees the answer.
+    /// The answer was checked against the request first
+    /// ([`AnswerForm::check`]). A denial wakes [`refused`](Self::refused),
+    /// so a stored run that waited on the request ends then (R6 of the
+    /// re-check of #291).
+    pub(crate) async fn answer_with_grants(
+        &self,
+        approval_id: &str,
+        answer: Answer,
+        grants: &[AnswerGrant],
         approver: &str,
         channel: &str,
         now_ms: u64,
@@ -888,6 +1342,66 @@ impl Approvals {
                     decided.tokens.insert(bound.item, sign(&self.keys, &bound));
                 }
             }
+            for grant in grants {
+                // A grant the request did not offer is refused whole, never
+                // narrowed to what it did (R8 of the re-check of #289): a
+                // caller that skipped the answer's check gets no wider grant.
+                let refused = |what: &str| {
+                    AnswerError::Refused(format!("item {}'s grant {what}", grant.item))
+                };
+                let Some(item) = decided
+                    .items
+                    .iter_mut()
+                    .find(|item| item.item == grant.item)
+                else {
+                    return Err(refused("names no item of the request"));
+                };
+                if item.detail["verdict"] != "ask" {
+                    return Err(refused("is for an item that did not ask"));
+                }
+                let Some(offered) = answer::offer(&item.detail) else {
+                    return Err(refused("was not offered"));
+                };
+                if !answer::scopes(&item.detail).contains(&grant.scope) {
+                    return Err(refused("takes a scope it was not offered"));
+                }
+                // Held to its scope's cap here too (R8 (b) of the re-check
+                // of #289 at `ca1ab657`), not only by the answer's check.
+                let cap = match grant.scope {
+                    AnswerScope::Run => answer::RUN_CAP,
+                    AnswerScope::Conversation => self.grant_cap(),
+                };
+                if grant.expires.is_some_and(|expires| expires > cap) {
+                    return Err(refused("expires past its scope's cap"));
+                }
+                // By key: the value is the call's own (finding 6 of the
+                // review of #273); a plan's item takes its whole offer (item
+                // 4 of the review of `2d47678b`).
+                let Ok(constraints) =
+                    answer::granted_constraints(&item.detail, &offered, &grant.constraints)
+                else {
+                    return Err(refused("names constraints it was not offered as they are"));
+                };
+                item.detail["granted"] = json!({
+                    "scope": match grant.scope {
+                        AnswerScope::Run => "run",
+                        AnswerScope::Conversation => "conversation",
+                    },
+                    "constraints": constraints,
+                    "expires_ms": grant
+                        .expires
+                        .map(|expires| u64::try_from(expires.as_millis()).unwrap_or(u64::MAX)),
+                    // When it was given, under the item's seal (N1 of the
+                    // re-check of #289): a grant's life counts from here,
+                    // never from the row's `decided_ms`, which no seal covers.
+                    "answered_ms": now_ms,
+                });
+                // The grant is sealed with the item, so whoever can write
+                // the store cannot widen it (APP-004; R7.1 on #241).
+                if let Some(bound) = bindings.iter().find(|bound| bound.item == item.item) {
+                    item.seal = seal(&self.keys, bound, &row.text, &item.detail);
+                }
+            }
         }
         decided.state = match answer {
             Answer::Approve => ApprovalState::Approved,
@@ -903,6 +1417,9 @@ impl Approvals {
                 Some(state) => AnswerError::Decided(state),
                 None => AnswerError::Unknown,
             });
+        }
+        if answer == Answer::Deny {
+            self.refused.notify_one();
         }
         Ok(())
     }
@@ -1225,7 +1742,10 @@ impl Approvals {
         };
         // The store spends the item by compare-and-set; then the gate makes
         // the proof, only if it did.
-        let spent = self.store.spend_approval(approval_id, item).await?;
+        let spent = self
+            .store
+            .spend_approval(approval_id, item, call.decision)
+            .await?;
         match approve(&self.keys, token, &bound, called, now_ms, &mut Spent(spent)) {
             Ok(approval) => Ok(approval),
             Err(Invalid::Expired) => {
@@ -1244,31 +1764,21 @@ impl Approvals {
         }
     }
 
-    /// Withdraws request `pending`, stored and still pending: it is made
-    /// expired now, by compare-and-set, and journaled so, as a request
-    /// nobody can answer any more. A batch whose requests could not all be
-    /// stored withdraws those that were, so nobody is asked about a run
-    /// that cannot go on (F7 of the re-check of #285). `true` when it did;
-    /// `false` when it was answered first.
-    pub(crate) async fn withdraw(
+    /// Gives back the spend of item `item` of request `approval_id` that
+    /// decision `decision_id` made, by compare-and-set on that decision
+    /// ([`ApprovalStore::unspend_approval`]): only the claimer whose own
+    /// call it was, when its send was refused with `stopping` before any
+    /// byte was written (answer (i) on item 2 of #396). `true` when the
+    /// item is unused again.
+    pub(crate) async fn give_back_spend(
         &self,
-        pending: &Pending,
-        now_ms: u64,
+        approval_id: &str,
+        item: u32,
+        decision_id: &str,
     ) -> Result<bool, StoreError> {
-        let journal = self.journal()?;
-        let mut row = pending.row.clone();
-        row.state = ApprovalState::Expired;
-        row.decided_ms = Some(now_ms);
-        if !self.store.decide_approval(&row, now_ms).await? {
-            return Ok(false);
-        }
-        if let Ok(bindings) = self.sealed(&row, now_ms).await {
-            let failures = self.failures(&row.approval_id).await;
-            journal
-                .approval(record(&row, &bindings, now_ms, failures))
-                .await;
-        }
-        Ok(true)
+        self.store
+            .unspend_approval(approval_id, item, decision_id)
+            .await
     }
 
     /// Expires request `approval_id` if it is still pending at its expiry,
@@ -1291,13 +1801,47 @@ impl Approvals {
         Ok(true)
     }
 
+    /// Whether every item of `row` is sealed as callgate made it, checked
+    /// and nothing written: for a listing, which reads only (N3 of the
+    /// re-check of #368). The record of a row that fails is written by
+    /// whoever next acts on that request, under the run's claim.
+    pub(crate) fn seals_hold_read_only(&self, row: &ApprovalRow, now_ms: u64) -> bool {
+        self.bindings(row, now_ms).is_ok()
+    }
+
+    /// Request `approval_id`, approved, with its seals checked (APP-004):
+    /// what the run that asked makes its grants from. `None` for a request
+    /// that is not approved, or whose seals do not verify; the wait that
+    /// took the answer journals that refusal, so this journals nothing.
+    pub(crate) async fn approved(
+        &self,
+        approval_id: &str,
+        now_ms: u64,
+    ) -> Result<Option<ApprovalRow>, StoreError> {
+        let Some(row) = self.store.approval(approval_id).await? else {
+            return Ok(None);
+        };
+        if row.state != ApprovalState::Approved {
+            return Ok(None);
+        }
+        Ok(self.bindings(&row, now_ms).is_ok().then_some(row))
+    }
+
     /// The binding of each of `row`'s items, in order, once its seal is
     /// checked at `now_ms` against the binding, the row's text and the
     /// item's detail (R7.1 on #241). A refusal is journaled as
     /// `approval_invalid`.
     async fn sealed(&self, row: &ApprovalRow, now_ms: u64) -> Result<Vec<Binding>, Invalid> {
-        let checked = row
-            .items
+        let checked = self.bindings(row, now_ms);
+        if let Err(invalid) = checked {
+            self.invalid(row, invalid).await;
+        }
+        checked
+    }
+
+    /// [`sealed`](Self::sealed)'s check, journaling nothing.
+    fn bindings(&self, row: &ApprovalRow, now_ms: u64) -> Result<Vec<Binding>, Invalid> {
+        row.items
             .iter()
             .map(|item| {
                 let bound = stored_binding(row, item).map_err(|_| Invalid::Tampered)?;
@@ -1311,11 +1855,7 @@ impl Approvals {
                 )?;
                 Ok(bound)
             })
-            .collect::<Result<Vec<_>, Invalid>>();
-        if let Err(invalid) = checked {
-            self.invalid(row, invalid).await;
-        }
-        checked
+            .collect()
     }
 
     async fn invalid(&self, row: &ApprovalRow, invalid: Invalid) {
@@ -1450,6 +1990,10 @@ fn detail(asked: &Asked, arguments: &Value, keys: &ShownKeys) -> Value {
         "labels": asked.labels,
         "verdict": asked.verdict,
         "rules": asked.rules,
+        "asking": asked.asking,
+        "scopes": asked.scopes,
+        "policy_hash": asked.policy_hash,
+        "tool_hash": asked.tool_hash,
         "rule": asked.rule,
         "reason": asked.reason,
         "why": asked.why.iter().map(Taint::json).collect::<Vec<_>>(),
@@ -1565,6 +2109,41 @@ mod tests {
     const TIMEOUT: Duration = Duration::from_secs(600);
     const TIMEOUT_MS: u64 = 600_000;
 
+    /// #341, criterion 9: a stored run's request says what to give the
+    /// assistant, on the line before its choices.
+    #[test]
+    fn app_006_a_stored_runs_request_says_what_to_give_the_assistant() {
+        let text = "Approval needed · run run_1\n  1  svc.refund  order=o-1\n  [approve] [deny]\n";
+        let shown = with_resume_line(
+            text.to_owned(),
+            "run_01JDA8Z0J5V3Q2F6K9M4N7P1R8",
+            ResumeLine::ResumeRun,
+        );
+        assert_eq!(
+            shown,
+            "Approval needed · run run_1\n  1  svc.refund  order=o-1\n  then tell the assistant: \
+             resume_run run_01JDA8Z0J5V3Q2F6K9M4N7P1R8\n  [approve] [deny]\n"
+        );
+    }
+
+    /// C of the architect's review of #396: passthrough offers no
+    /// `resume_run`, so a one-call run's request there says to make the
+    /// same call again, and names no run; a run not stored gets no line.
+    #[test]
+    fn app_002_c_a_passthrough_runs_request_says_to_make_the_same_call() {
+        let text = "Approval needed · run run_1\n  1  svc.refund  order=o-1\n  [approve] [deny]\n";
+        let run = "run_01JDA8Z0J5V3Q2F6K9M4N7P1R8";
+        assert_eq!(
+            with_resume_line(text.to_owned(), run, ResumeLine::SameCall),
+            "Approval needed · run run_1\n  1  svc.refund  order=o-1\n  then tell the assistant to \
+             make the same call again\n  [approve] [deny]\n"
+        );
+        assert_eq!(
+            with_resume_line(text.to_owned(), run, ResumeLine::None),
+            text
+        );
+    }
+
     /// A store that can edit an item's binding as it reads the request
     /// back, as a write to the store's file would.
     struct Tamper {
@@ -1610,8 +2189,21 @@ mod tests {
         async fn decide_approval(&self, row: &ApprovalRow, now: u64) -> Result<bool, StoreError> {
             self.inner.decide_approval(row, now).await
         }
-        async fn spend_approval(&self, id: &str, item: u32) -> Result<bool, StoreError> {
-            self.inner.spend_approval(id, item).await
+        async fn spend_approval(
+            &self,
+            id: &str,
+            item: u32,
+            spender: Option<&str>,
+        ) -> Result<bool, StoreError> {
+            self.inner.spend_approval(id, item, spender).await
+        }
+        async fn unspend_approval(
+            &self,
+            id: &str,
+            item: u32,
+            spender: &str,
+        ) -> Result<bool, StoreError> {
+            self.inner.unspend_approval(id, item, spender).await
         }
         async fn approval_spent(&self, id: &str, item: u32) -> Result<bool, StoreError> {
             self.inner.approval_spent(id, item).await
@@ -1735,6 +2327,10 @@ mod tests {
             labels: vec!["write".to_owned()],
             verdict: "ask".to_owned(),
             rules: vec!["needs-a-person".to_owned()],
+            asking: vec!["needs-a-person".to_owned()],
+            scopes: vec!["run".to_owned(), "conversation".to_owned()],
+            policy_hash: "policy".to_owned(),
+            tool_hash: "tool".to_owned(),
             rule: Some("needs-a-person".to_owned()),
             reason: Some("Pull requests need a person.".to_owned()),
             why: vec![Taint::call(
@@ -1751,6 +2347,7 @@ mod tests {
             run_id: "run_1",
             tool: "github.create_pull_request",
             arguments,
+            decision: None,
         }
     }
 
@@ -1853,6 +2450,194 @@ mod tests {
         }
     }
 
+    /// APP-004: an approval's grant is sealed with its item, with the
+    /// call's own value for each key kept. The answered request still
+    /// verifies, so its `approval` record is journaled, not
+    /// `approval_invalid`; and a grant changed in the store makes none.
+    #[tokio::test]
+    async fn app_004_a_grant_is_sealed_with_its_item() {
+        for (name, fixture) in fixtures().await {
+            let pending = requested(&fixture).await;
+            let id = &pending.approval_id;
+            let engine = &fixture.engine;
+            let grant = AnswerGrant {
+                item: 1,
+                scope: AnswerScope::Run,
+                constraints: [("owner".to_owned(), json!("other"))].into_iter().collect(),
+                expires: None,
+            };
+            assert_eq!(
+                engine
+                    .answer_with_grants(
+                        id,
+                        Answer::Approve,
+                        &[grant],
+                        "local",
+                        "terminal",
+                        NOW_MS + 1_000
+                    )
+                    .await,
+                Ok(()),
+                "{name}"
+            );
+            let approved = engine
+                .approved(id, NOW_MS + 1_000)
+                .await
+                .expect("read")
+                .expect("approved, and its seals verify");
+            assert_eq!(
+                approved.items[0].detail["granted"],
+                json!({"scope": "run", "constraints": {"owner": "acme"}, "expires_ms": null,
+                       "answered_ms": NOW_MS + 1_000}),
+                "{name}: the call's own value, and the answer's time"
+            );
+            journal_decided(&fixture, id, NOW_MS + 1_000).await;
+            let records = fixture.records("run_1").await;
+            let kinds: Vec<EntryKind> = records.iter().map(|(kind, _)| *kind).collect();
+            assert_eq!(kinds, [EntryKind::Approval], "{name}: {records:?}");
+            fixture.store.detail.store(true, Ordering::SeqCst);
+            assert!(
+                engine
+                    .approved(id, NOW_MS + 2_000)
+                    .await
+                    .expect("read")
+                    .is_none(),
+                "{name}: a grant changed in the store makes none"
+            );
+            fixture.store.detail.store(false, Ordering::SeqCst);
+        }
+    }
+
+    /// R8 of the re-check of #289: a grant the request did not offer, for
+    /// an item it lacks, a scope or a key, is refused whole, never narrowed,
+    /// even from a caller that skipped the answer's check; the request stays
+    /// pending.
+    #[tokio::test]
+    async fn app_004_an_unoffered_grant_is_refused_whole() {
+        for (name, fixture) in fixtures().await {
+            let pending = requested(&fixture).await;
+            let id = &pending.approval_id;
+            let engine = &fixture.engine;
+            let grant = |item: u32, key: &str| AnswerGrant {
+                item,
+                scope: AnswerScope::Run,
+                constraints: [(key.to_owned(), json!("any"))].into_iter().collect(),
+                expires: None,
+            };
+            for (what, grants) in [
+                ("a key", vec![grant(1, "owner"), grant(1, "nope")]),
+                ("an item", vec![grant(9, "owner")]),
+            ] {
+                let answered = engine
+                    .answer_with_grants(
+                        id,
+                        Answer::Approve,
+                        &grants,
+                        "local",
+                        "terminal",
+                        NOW_MS + 1_000,
+                    )
+                    .await;
+                assert!(
+                    matches!(answered, Err(AnswerError::Refused(_))),
+                    "{name}: {what}: {answered:?}"
+                );
+            }
+            assert_eq!(
+                engine.row(id).await.expect("read").map(|row| row.state),
+                Some(ApprovalState::Pending),
+                "{name}"
+            );
+            // R8 (b) of the re-check at `ca1ab657`: a scope the item did not
+            // offer, an `expires` past the scope's cap, and an item that did
+            // not ask, each refused by the engine itself. A call's request
+            // holds one item, which asks (#428), so the item that did not ask
+            // is a plan's site: an asking site that offers `run` alone, and
+            // an `allow` site beside it.
+            let asking = plan_item(1, json!({"owner": "acme"}), "once", true, &[]);
+            let mut allowed = plan_item(2, json!({"owner": "acme"}), "once", false, &[]);
+            allowed.asked.verdict = "allow".to_owned();
+            allowed.site.verdict = "allow".to_owned();
+            let summary = PlanSummary {
+                sites_total: 2,
+                sites_shown: 2,
+                unresolved: 0,
+            };
+            let other = engine
+                .request_plan("run_2", vec![asking, allowed], summary, "code", NOW_MS)
+                .await
+                .expect("requested");
+            let with = |item: u32, scope: AnswerScope, expires: Option<Duration>| AnswerGrant {
+                item,
+                scope,
+                constraints: [("owner".to_owned(), json!("any"))].into_iter().collect(),
+                expires,
+            };
+            for (what, grant) in [
+                ("a scope", with(1, AnswerScope::Conversation, None)),
+                (
+                    "an expiry",
+                    with(
+                        1,
+                        AnswerScope::Run,
+                        Some(answer::RUN_CAP + Duration::from_secs(1)),
+                    ),
+                ),
+                ("an item that did not ask", with(2, AnswerScope::Run, None)),
+            ] {
+                let answered = engine
+                    .answer_with_grants(
+                        &other.approval_id,
+                        Answer::Approve,
+                        &[grant],
+                        "local",
+                        "terminal",
+                        NOW_MS + 1_000,
+                    )
+                    .await;
+                assert!(
+                    matches!(answered, Err(AnswerError::Refused(_))),
+                    "{name}: {what}: {answered:?}"
+                );
+            }
+        }
+    }
+
+    /// APP-004 (mutant on the review of #289): only a request that is
+    /// approved makes grants. A pending request and a denied one, whose
+    /// seals still verify, give the run nothing to make a grant from.
+    #[tokio::test]
+    async fn app_004_only_an_approved_request_makes_grants() {
+        for (name, fixture) in fixtures().await {
+            let pending = requested(&fixture).await;
+            let id = &pending.approval_id;
+            let engine = &fixture.engine;
+            assert!(
+                engine
+                    .approved(id, NOW_MS + 1_000)
+                    .await
+                    .expect("read")
+                    .is_none(),
+                "{name}: a pending request makes no grant"
+            );
+            assert_eq!(
+                engine
+                    .answer_with_grants(id, Answer::Deny, &[], "local", "terminal", NOW_MS + 1_000)
+                    .await,
+                Ok(()),
+                "{name}"
+            );
+            assert!(
+                engine
+                    .approved(id, NOW_MS + 2_000)
+                    .await
+                    .expect("read")
+                    .is_none(),
+                "{name}: a denied request makes no grant"
+            );
+        }
+    }
+
     /// The ruling on #215's scope: a second answer is `approval_decided`.
     #[tokio::test]
     async fn app_003_a_second_answer_is_refused() {
@@ -1877,6 +2662,40 @@ mod tests {
                 Err(AnswerError::Unknown),
                 "{name}"
             );
+        }
+    }
+
+    /// R6 of the re-check of #291: a denial this engine stores wakes
+    /// `refused`, so `serve` ends the stored run that waited on it then;
+    /// an approval, or an answer refused, wakes nothing.
+    #[tokio::test]
+    async fn app_008_a_stored_denial_wakes_the_sweep() {
+        for (name, fixture) in fixtures().await {
+            let engine = &fixture.engine;
+            let woken = || {
+                let refused = engine.refused().clone();
+                async move {
+                    tokio::time::timeout(Duration::from_millis(200), refused.notified())
+                        .await
+                        .is_ok()
+                }
+            };
+            let approved = requested(&fixture).await.approval_id;
+            engine
+                .answer(&approved, Answer::Approve, "local", "terminal", NOW_MS)
+                .await
+                .expect("approved");
+            assert!(!woken().await, "{name}: an approval woke the sweep");
+            let _ = engine
+                .answer(&approved, Answer::Deny, "other", "mcp", NOW_MS + 1)
+                .await;
+            assert!(!woken().await, "{name}: a refused answer woke the sweep");
+            let denied = requested(&fixture).await.approval_id;
+            engine
+                .answer(&denied, Answer::Deny, "local", "mcp", NOW_MS)
+                .await
+                .expect("denied");
+            assert!(woken().await, "{name}: a denial did not wake the sweep");
         }
     }
 
@@ -1932,7 +2751,7 @@ mod tests {
                 );
             }
             assert_eq!(
-                fixture.store.spend_approval(&id, 1).await,
+                fixture.store.spend_approval(&id, 1, None).await,
                 Ok(true),
                 "{name}: the item was never spent"
             );
@@ -2062,74 +2881,6 @@ mod tests {
                 Err(PermitError::NotApproved(ApprovalState::Denied)),
                 "{name}"
             );
-        }
-    }
-
-    /// `withdraw` expires a pending request at once, journaled as expired,
-    /// and an answer after it is refused; a request answered first stays
-    /// as it was answered (F7 of the re-check of #285).
-    #[tokio::test]
-    async fn exe_006_withdraw_expires_a_pending_request_at_once() {
-        for (name, fixture) in fixtures().await {
-            let engine = &fixture.engine;
-            let pending = requested(&fixture).await;
-            let answered = requested(&fixture).await;
-            engine
-                .answer(
-                    &answered.approval_id,
-                    Answer::Approve,
-                    "local",
-                    "terminal",
-                    NOW_MS,
-                )
-                .await
-                .expect("approved");
-            assert_eq!(engine.withdraw(&pending, NOW_MS).await, Ok(true), "{name}");
-            assert_eq!(
-                engine.withdraw(&pending, NOW_MS).await,
-                Ok(false),
-                "{name}: once"
-            );
-            assert_eq!(
-                engine.withdraw(&answered, NOW_MS).await,
-                Ok(false),
-                "{name}: an answered request stays answered"
-            );
-            for (id, state) in [
-                (&pending.approval_id, ApprovalState::Expired),
-                (&answered.approval_id, ApprovalState::Approved),
-            ] {
-                let row = fixture
-                    .store
-                    .approval(id)
-                    .await
-                    .expect("read")
-                    .expect("stored");
-                assert_eq!(row.state, state, "{name}: {id}");
-            }
-            assert_eq!(
-                engine
-                    .answer(
-                        &pending.approval_id,
-                        Answer::Approve,
-                        "local",
-                        "terminal",
-                        NOW_MS
-                    )
-                    .await,
-                Err(AnswerError::Decided(ApprovalState::Expired)),
-                "{name}"
-            );
-            let expired: Vec<Value> = fixture
-                .records("run_1")
-                .await
-                .into_iter()
-                .filter(|(kind, data)| {
-                    *kind == EntryKind::Approval && data["response"] == "expired"
-                })
-                .map(|(_, data)| data["approval_id"].clone())
-                .collect();
-            assert_eq!(expired, [json!(pending.approval_id)], "{name}");
         }
     }
 
@@ -2358,7 +3109,7 @@ mod tests {
                 "{name}"
             );
             assert_eq!(
-                fixture.store.spend_approval(&id, 1).await,
+                fixture.store.spend_approval(&id, 1, None).await,
                 Ok(true),
                 "{name}: nothing was spent"
             );
@@ -2620,6 +3371,10 @@ mod tests {
                 labels: Vec::new(),
                 verdict: "ask".to_owned(),
                 rules: vec!["refunds".to_owned()],
+                asking: vec!["refunds".to_owned()],
+                scopes: vec!["run".to_owned()],
+                policy_hash: "policy".to_owned(),
+                tool_hash: "tool".to_owned(),
                 rule: Some("refunds".to_owned()),
                 reason: Some("Refunds need a person.".to_owned()),
                 why: Vec::new(),
@@ -2644,6 +3399,577 @@ mod tests {
             run_id: "run_1",
             tool: "shop.refund",
             arguments,
+            decision: None,
+        }
+    }
+
+    /// Item 3 of the architect's review of `2d47678b` on #289: the
+    /// callback's 1 MiB holds for the caps, not for a fixture. The worst case
+    /// is built from the constants: every tool name, and every tool in
+    /// `why`, at the listing's 128 characters; rule ids at
+    /// `MAX_RULE_ID_CHARS`; on every site the largest arguments (a list
+    /// literal, never offered) beside an offer near `MAX_OFFER_BYTES` of
+    /// `"`, the costliest character. The body stays under the limit by
+    /// construction: offers are made in site order while it fits, and a
+    /// site past that offers none, the same in the text, the body and the
+    /// engine.
+    #[tokio::test]
+    async fn app_004_offers_stop_where_the_body_would_pass_its_limit() {
+        use callgate_gate::approvals::{MAX_SHOWN_ARGUMENTS, MAX_VALUE_CHARS};
+        use callgate_policy::MAX_RULE_ID_CHARS;
+        let tool = format!("shop.{}", "t".repeat(128));
+        let rule = |n: usize| format!("{n}{}", "r".repeat(MAX_RULE_ID_CHARS - 1));
+        // Offered: strings of `"`, as many as fit the offer line's bound.
+        let mut offered = serde_json::Map::new();
+        for key in 0.. {
+            let mut more = offered.clone();
+            more.insert(format!("a{key}"), json!("\"".repeat(20)));
+            if !callgate_gate::approvals::offer_shown_whole(&more) {
+                break;
+            }
+            offered = more;
+        }
+        assert!(!offered.is_empty() && offered.len() < MAX_SHOWN_ARGUMENTS);
+        let emoji = "😀".repeat(MAX_VALUE_CHARS);
+        let arguments = |bound: bool| {
+            let mut arguments = offered.clone();
+            if bound {
+                // The rest of the bound site's 2,048 bytes: a list of `"`,
+                // never offered, as long as the site still binds.
+                let mut list = Vec::new();
+                loop {
+                    let mut more = arguments.clone();
+                    let mut longer = list.clone();
+                    longer.push(json!("\"".repeat(10)));
+                    more.insert("z".to_owned(), json!(longer));
+                    if !plan_binds_whole(&Value::Object(more)) {
+                        break;
+                    }
+                    list = longer;
+                }
+                arguments.insert("z".to_owned(), json!(list));
+            } else {
+                for key in 0..MAX_SHOWN_ARGUMENTS - offered.len() {
+                    arguments.insert(format!("z{key:02}"), json!([emoji]));
+                }
+            }
+            Value::Object(arguments)
+        };
+        let why: Vec<Taint> = ["untrusted", "private", "egress"]
+            .iter()
+            .map(|label| Taint::call(*label, format!("shop.{}", "w".repeat(128)), None))
+            .collect();
+        let site = |line: usize, bound: bool| {
+            let mut item = plan_item(line, arguments(bound), "conditional", bound, &[]);
+            item.asked.tool = tool.clone();
+            item.asked.labels = vec!["write".into(), "money".into(), "egress".into()];
+            item.asked.rules = (0..4).map(rule).collect();
+            item.asked.asking = (0..3).map(rule).collect();
+            item.asked.rule = Some(rule(3));
+            item.asked.scopes = vec!["run".to_owned(), "conversation".to_owned()];
+            item.asked.why = why.clone();
+            // A rule's reason has no cap until #407. With today's caps and
+            // every site offering, the body is about 988 KB; 400 characters
+            // of reason take it past 1 MiB with every offer, and leave it
+            // under without them, so the size rule decides.
+            item.asked.reason = Some("r".repeat(400));
+            item
+        };
+        let mut items: Vec<PlanItem> = (1..=MAX_BOUND_SITES).map(|line| site(line, true)).collect();
+        items.extend(
+            (MAX_BOUND_SITES + 1..=MAX_BOUND_SITES + MAX_LISTED_SITES)
+                .map(|line| site(line, false)),
+        );
+        let summary = PlanSummary {
+            sites_total: items.len(),
+            sites_shown: items.len(),
+            unresolved: 0,
+        };
+        for (name, fixture) in fixtures().await {
+            let started = std::time::Instant::now();
+            let pending = fixture
+                .engine
+                .request_plan("run_1", items.clone(), summary, "code", NOW_MS)
+                .await
+                .expect("requested");
+            // What the size search costs (the architect's check on #289,
+            // 15:30), shown with `--nocapture`.
+            eprintln!(
+                "{name}: the worst plan's request took {} ms",
+                started.elapsed().as_millis()
+            );
+            let body = body::request_body(&pending.row);
+            let size = body.to_string().len();
+            assert!(
+                size <= callback::MAX_REQUEST_BYTES,
+                "{name}: the worst plan's body is {size} bytes"
+            );
+            let shown = body["items"].as_array().expect("items");
+            let mut offering = Vec::new();
+            for (index, item) in shown.iter().enumerate() {
+                let number = index + 1;
+                let in_text = pending.text.contains(&format!("[grant {number}: "));
+                let in_body = item.get("offer").is_some();
+                assert_eq!(
+                    in_text, in_body,
+                    "{name}: site {number}: the text and the body"
+                );
+                if in_body {
+                    offering.push(number);
+                }
+            }
+            assert!(
+                offering.first() == Some(&1),
+                "{name}: the first site offers"
+            );
+            // The request says once that its size left offers out (the
+            // architect's addition on #289, 15:30): a line in the text, and
+            // `offers_left_out` in the body.
+            let left = shown.len() - offering.len();
+            assert!(
+                left > 0,
+                "{name}: the worst plan left no offer out ({size} bytes)"
+            );
+            assert_eq!(body["offers_left_out"], json!(left), "{name}");
+            assert_eq!(
+                pending
+                    .text
+                    .matches("offer no grant: the request is at its size limit")
+                    .count(),
+                1,
+                "{name}: {}",
+                pending.text.lines().last().unwrap_or_default()
+            );
+            // Offers are made in site order: those that offer come first.
+            assert_eq!(offering, (1..=offering.len()).collect::<Vec<_>>(), "{name}");
+            // The engine agrees, at the edge: the last site that offers takes
+            // a grant, and the first that does not is refused.
+            let grant = |item: usize| AnswerGrant {
+                item: u32::try_from(item).expect("small"),
+                scope: AnswerScope::Run,
+                // A plan's site takes its whole offer (item 4).
+                constraints: serde_json::Map::new(),
+                expires: None,
+            };
+            if offering.len() < shown.len() {
+                let refused = fixture
+                    .engine
+                    .answer_with_grants(
+                        &pending.approval_id,
+                        Answer::Approve,
+                        &[grant(offering.len() + 1)],
+                        "local",
+                        "terminal",
+                        NOW_MS + 1_000,
+                    )
+                    .await;
+                assert!(
+                    matches!(refused, Err(AnswerError::Refused(_))),
+                    "{name}: a site past the limit took a grant: {refused:?}"
+                );
+            }
+            let taken = fixture
+                .engine
+                .answer_with_grants(
+                    &pending.approval_id,
+                    Answer::Approve,
+                    &[grant(offering.len())],
+                    "local",
+                    "terminal",
+                    NOW_MS + 1_000,
+                )
+                .await;
+            assert!(taken.is_ok(), "{name}: {taken:?}");
+        }
+    }
+
+    /// Item 4 of the architect's review of `2d47678b` on #289: an answer can
+    /// grant every site a plan shows. A plan's item takes its whole offer or
+    /// none, so its grant entry need not carry `constraints`: absent (or
+    /// empty) is the whole offer, and present it must name the offer exactly.
+    /// One answer granting all 320 sites is under the answer's 64 KiB, and
+    /// each grant is the site's whole offer.
+    #[tokio::test]
+    async fn app_004_one_answer_grants_every_site_a_plan_shows() {
+        let sites = MAX_BOUND_SITES + MAX_LISTED_SITES;
+        let items: Vec<PlanItem> = (1..=sites)
+            .map(|line| {
+                let arguments = json!({"order": format!("o-{line}"), "amount": line});
+                plan_item(line, arguments, "conditional", line <= MAX_BOUND_SITES, &[])
+            })
+            .collect();
+        let summary = PlanSummary {
+            sites_total: sites,
+            sites_shown: sites,
+            unresolved: 0,
+        };
+        for (name, fixture) in fixtures().await {
+            let engine = &fixture.engine;
+            let pending = engine
+                .request_plan("run_1", items.clone(), summary, "code", NOW_MS)
+                .await
+                .expect("requested");
+            let grants: Vec<Value> = (1..=sites)
+                .map(|item| json!({"item": item, "scope": "run"}))
+                .collect();
+            let text = json!({"id": pending.approval_id, "answer": "approve", "grants": grants})
+                .to_string();
+            assert!(
+                text.len() <= answer::MAX_ANSWER_BYTES,
+                "{name}: {} bytes",
+                text.len()
+            );
+            let form = AnswerForm::parse(text.as_bytes()).expect("parses");
+            assert!(
+                form.check(&pending.row, answer::CONVERSATION_TTL).is_ok(),
+                "{name}"
+            );
+            // Part of a plan site's offer is refused: it is whole or none.
+            let part = json!({"id": pending.approval_id, "answer": "approve",
+                              "grants": [{"item": 1, "scope": "run",
+                                          "constraints": {"order": "o-1"}}]});
+            let part = AnswerForm::from_value(&part).expect("parses");
+            assert!(
+                part.check(&pending.row, answer::CONVERSATION_TTL).is_err(),
+                "{name}: a part was taken"
+            );
+            // The engine makes each grant the site's whole offer.
+            let all: Vec<AnswerGrant> = (1..=sites)
+                .map(|item| AnswerGrant {
+                    item: u32::try_from(item).expect("small"),
+                    scope: AnswerScope::Run,
+                    constraints: serde_json::Map::new(),
+                    expires: None,
+                })
+                .collect();
+            engine
+                .answer_with_grants(
+                    &pending.approval_id,
+                    Answer::Approve,
+                    &all,
+                    "local",
+                    "terminal",
+                    NOW_MS + 1_000,
+                )
+                .await
+                .expect("answered");
+            let row = engine
+                .row(&pending.approval_id)
+                .await
+                .expect("read")
+                .expect("row");
+            for item in &row.items {
+                assert_eq!(
+                    item.detail["granted"]["constraints"],
+                    json!({"order": format!("o-{}", item.item), "amount": item.item}),
+                    "{name}: item {}",
+                    item.item
+                );
+            }
+        }
+    }
+
+    /// Item 5 of the architect's review of `2d47678b` on #289: `rules` in an
+    /// item's body keeps #288's meaning, every rule that matched, on every
+    /// kind of request; the rules a grant answers are `answering`, as the
+    /// text says, on every kind too.
+    #[tokio::test]
+    async fn app_004_the_body_says_rules_and_answering_apart() {
+        let matched = vec!["reads".to_owned(), "refunds".to_owned()];
+        let answering = vec!["refunds".to_owned()];
+        for (name, fixture) in fixtures().await {
+            let engine = &fixture.engine;
+            let mut call = asked();
+            call.rules = matched.clone();
+            call.asking = answering.clone();
+            let pending = engine
+                .request("run_1", Kind::Call, vec![call], NOW_MS)
+                .await
+                .expect("requested");
+            let mut site = plan_item(1, json!({"order": "o-1"}), "once", true, &[]);
+            site.asked.rules = matched.clone();
+            site.asked.asking = answering.clone();
+            let summary = PlanSummary {
+                sites_total: 1,
+                sites_shown: 1,
+                unresolved: 0,
+            };
+            let planned = engine
+                .request_plan("run_2", vec![site], summary, "code", NOW_MS)
+                .await
+                .expect("requested");
+            for row in [&pending.row, &planned.row] {
+                let body = body::request_body(row);
+                let item = &body["items"][0];
+                assert_eq!(item["rules"], json!(matched), "{name}: {body}");
+                assert_eq!(item["answering"], json!(answering), "{name}: {body}");
+            }
+        }
+    }
+
+    /// Item 11 of the architect's review of `2d47678b` on #289 (G3): a
+    /// listed site's offer is whole in the body, never cut. One argument of
+    /// 93 newlines fits the offer line (each `\\n`, two characters), and its
+    /// JSON in the body is past the 256 bytes the body once cut it at.
+    #[tokio::test]
+    async fn app_004_a_listed_sites_offer_is_whole_in_the_body() {
+        let value = "\n".repeat(93);
+        let site = plan_item(
+            1,
+            json!({"k": value, "n": "dynamic(x)"}),
+            "once",
+            false,
+            &["n"],
+        );
+        let summary = PlanSummary {
+            sites_total: 1,
+            sites_shown: 1,
+            unresolved: 0,
+        };
+        for (name, fixture) in fixtures().await {
+            let pending = fixture
+                .engine
+                .request_plan("run_1", vec![site.clone()], summary, "code", NOW_MS)
+                .await
+                .expect("requested");
+            let body = body::request_body(&pending.row);
+            let offer = &body["items"][0]["offer"];
+            assert!(offer.to_string().len() > 256, "{name}: {offer}");
+            assert_eq!(
+                *offer,
+                callgate_gate::approvals::shown_arguments(&json!({"k": value})),
+                "{name}: the body's offer is cut"
+            );
+            assert!(
+                pending.text.contains("[grant: "),
+                "{name}: {}",
+                pending.text
+            );
+        }
+    }
+
+    /// Item 11 of the architect's review of `2d47678b` on #289 (G6): the
+    /// labels a listed site's offer line names are the labels its sealed
+    /// detail carries, which its grant is made with (`make_grants` reads
+    /// `detail.labels`).
+    #[tokio::test]
+    async fn app_004_a_listed_sites_line_names_the_labels_its_grant_takes() {
+        let mut site = plan_item(
+            1,
+            json!({"order": "o-1", "n": "dynamic(x)"}),
+            "once",
+            false,
+            &["n"],
+        );
+        site.asked.labels = vec!["egress".to_owned(), "public".to_owned()];
+        let summary = PlanSummary {
+            sites_total: 1,
+            sites_shown: 1,
+            unresolved: 0,
+        };
+        for (name, fixture) in fixtures().await {
+            let pending = fixture
+                .engine
+                .request_plan("run_1", vec![site.clone()], summary, "code", NOW_MS)
+                .await
+                .expect("requested");
+            let sealed: Vec<String> = pending.row.items[0].detail["labels"]
+                .as_array()
+                .expect("labels")
+                .iter()
+                .filter_map(|label| label.as_str().map(str::to_owned))
+                .collect();
+            assert_eq!(sealed, ["egress", "public"], "{name}");
+            assert!(
+                pending
+                    .text
+                    .contains(&format!("with labels {}]", sealed.join(", "))),
+                "{name}: {}",
+                pending.text
+            );
+        }
+    }
+
+    /// The architect's answer 1 on #289 (15:30): a value the offer line
+    /// would cut is left free on a single request, where the approver looks
+    /// at one call and one offer; on a plan, where an offer is taken whole by
+    /// number, the site makes no offer at all.
+    #[tokio::test]
+    async fn app_004_a_cut_literal_is_left_free_alone_and_offers_nothing_in_a_plan() {
+        use callgate_gate::approvals::MAX_VALUE_CHARS;
+        let arguments = json!({"order": "a".repeat(MAX_VALUE_CHARS + 1), "amount": 5});
+        for (name, fixture) in fixtures().await {
+            let engine = &fixture.engine;
+            let mut call = asked();
+            call.arguments = arguments.clone();
+            let single = engine
+                .request("run_1", Kind::Call, vec![call], NOW_MS)
+                .await
+                .expect("requested");
+            let body = body::request_body(&single.row);
+            assert_eq!(
+                body["items"][0]["offer"],
+                json!({"amount": 5}),
+                "{name}: {body}"
+            );
+            assert!(
+                single.text.contains("(left free: order)"),
+                "{name}: {}",
+                single.text
+            );
+            let site = plan_item(1, arguments.clone(), "once", false, &[]);
+            let summary = PlanSummary {
+                sites_total: 1,
+                sites_shown: 1,
+                unresolved: 0,
+            };
+            let plan = engine
+                .request_plan("run_2", vec![site], summary, "code", NOW_MS)
+                .await
+                .expect("requested");
+            let body = body::request_body(&plan.row);
+            assert!(body["items"][0].get("offer").is_none(), "{name}: {body}");
+            assert!(!plan.text.contains("[grant"), "{name}: {}", plan.text);
+        }
+    }
+
+    /// A small plan whose offers escape badly, as parts the size rule writes
+    /// from: a bound site with `"` and `\\`, one scope; a listed site with
+    /// labels and a value outside ASCII (the line writes `\\u{…}`, which JSON
+    /// escapes again), two scopes; a bound site of mixed kinds, two scopes.
+    async fn priced_parts(engine: &Approvals) -> Parts {
+        let site = |line: usize,
+                    arguments: Value,
+                    bound: bool,
+                    dynamic: &[&str],
+                    labels: &[&str],
+                    scopes: &[&str]| {
+            let mut item = plan_item(line, arguments, "once", bound, dynamic);
+            item.asked.labels = labels.iter().map(|l| (*l).to_owned()).collect();
+            item.asked.scopes = scopes.iter().map(|s| (*s).to_owned()).collect();
+            item
+        };
+        let items = vec![
+            site(1, json!({"q": "\"\\\"\\\\"}), true, &[], &[], &["run"]),
+            site(
+                2,
+                json!({"k": "ключ😀\u{202e}", "n": "dynamic(x)"}),
+                false,
+                &["n"],
+                &["egress", "public"],
+                &["run", "conversation"],
+            ),
+            site(
+                3,
+                json!({"a": 1, "b": true, "c": "x\ny\t\"z\""}),
+                true,
+                &[],
+                &["write"],
+                &["run", "conversation"],
+            ),
+        ];
+        let mut asked = Vec::new();
+        let mut sites = Vec::new();
+        for item in items {
+            asked.push(item.asked);
+            sites.push(PlanItemSite {
+                site: item.site,
+                literal: item.literal,
+                dynamic: item.dynamic,
+            });
+        }
+        let plan = PlanParts {
+            sites,
+            summary: PlanSummary {
+                sites_total: 3,
+                sites_shown: 3,
+                unresolved: 0,
+            },
+            script: "code".to_owned(),
+        };
+        engine
+            .prepare_parts("run_1", Kind::Plan, asked, Some(plan), NOW_MS)
+            .expect("parts")
+    }
+
+    /// The body's length when only the items in `keep` keep their offers.
+    fn body_with(engine: &Approvals, parts: &Parts, keep: &[usize]) -> (String, usize) {
+        let mut details = parts.details.clone();
+        for index in &parts.offering {
+            if let Value::Object(fields) = &mut details[*index] {
+                if keep.contains(index) {
+                    fields.remove("offer_left_out");
+                } else {
+                    fields.insert("offer_left_out".into(), json!(true));
+                }
+            }
+        }
+        let (text, row) = engine.request_row(
+            &parts.request,
+            parts.plan.as_ref(),
+            &parts.items,
+            &details,
+            &parts.args,
+            parts.kind,
+            parts.now_ms,
+            ResumeLine::None,
+        );
+        (text, body::request_body(&row).to_string().len())
+    }
+
+    /// Item 1 of the architect's comment on #289 (16:29): an offer's price
+    /// is an upper bound on what it adds to the body, so the size rule's
+    /// prefix never needs the loop's one-offer-fewer check: for each
+    /// offering item, the body with only it offering, less the body with
+    /// none, is at most its `offer_cost`.
+    #[tokio::test]
+    async fn app_004_an_offers_price_is_at_least_what_it_adds_to_the_body() {
+        for (name, fixture) in fixtures().await {
+            let engine = &fixture.engine;
+            let parts = priced_parts(engine).await;
+            assert_eq!(parts.offering, [0, 1, 2], "{name}");
+            let (_, none) = body_with(engine, &parts, &[]);
+            for index in &parts.offering {
+                let cost = offer_cost(
+                    &parts.request,
+                    parts.plan.as_ref(),
+                    &parts.items[*index],
+                    &parts.details[*index],
+                    *index,
+                );
+                let (_, only) = body_with(engine, &parts, &[*index]);
+                assert!(
+                    only - none <= cost,
+                    "{name}: item {}'s offer adds {} bytes, priced {cost}",
+                    index + 1,
+                    only - none
+                );
+            }
+        }
+    }
+
+    /// Item 2 of the architect's comment on #289 (16:29): when the size rule
+    /// leaves every offer out, the text does not say "Sites after 0".
+    #[tokio::test]
+    async fn app_004_the_size_notice_says_when_no_site_offers() {
+        for (name, fixture) in fixtures().await {
+            let engine = &fixture.engine;
+            let parts = priced_parts(engine).await;
+            let (text, _) = body_with(engine, &parts, &[]);
+            assert!(
+                text.contains(
+                    "No site offers a grant: the request is at its size limit (3 left out)"
+                ),
+                "{name}: {text}"
+            );
+            assert!(!text.contains("Sites after 0"), "{name}: {text}");
+            let (text, _) = body_with(engine, &parts, &[0]);
+            assert!(
+                text.contains(
+                    "Sites after 1 offer no grant: the request is at its size limit (2 left out)"
+                ),
+                "{name}: {text}"
+            );
         }
     }
 
@@ -2652,6 +3978,97 @@ mod tests {
         sites_shown: 4,
         unresolved: 1,
     };
+
+    /// G2 and G3 of the architect's review of `8d148ea7` on #289: a plan
+    /// site's offer is shown whole or not made. One function decides it, so
+    /// the text, the body and the engine agree: a site whose offer cannot be
+    /// shown whole (a value past [`MAX_VALUE_CHARS`], or constraints past
+    /// [`MAX_OFFER_BYTES`]) has no grant choice in the text, no `offer` in
+    /// the body, and an answer that grants it is refused; a site whose offer
+    /// fits shows it whole in both.
+    #[tokio::test]
+    async fn app_004_a_plan_sites_offer_is_whole_or_not_made() {
+        use callgate_gate::approvals::{MAX_OFFER_BYTES, MAX_VALUE_CHARS};
+        let hundred = "v".repeat(100);
+        let constraints = |n: usize| -> serde_json::Map<String, Value> {
+            (0..n)
+                .map(|k| (format!("k{k:02}"), json!(hundred)))
+                .collect()
+        };
+        let site = |line: usize, mut literal: serde_json::Map<String, Value>| {
+            literal.insert("amount".to_owned(), json!("dynamic(x)"));
+            plan_item(line, Value::Object(literal), "once", false, &["amount"])
+        };
+        let mut long = serde_json::Map::new();
+        long.insert("order".to_owned(), json!("a".repeat(MAX_VALUE_CHARS + 1)));
+        let fits = constraints(MAX_OFFER_BYTES / 110);
+        let items = vec![
+            site(1, long),
+            site(2, fits.clone()),
+            site(3, constraints(MAX_OFFER_BYTES / 100 + 1)),
+        ];
+        let summary = PlanSummary {
+            sites_total: 3,
+            sites_shown: 3,
+            unresolved: 0,
+        };
+        for (name, fixture) in fixtures().await {
+            let engine = &fixture.engine;
+            let pending = engine
+                .request_plan("run_1", items.clone(), summary, "code", NOW_MS)
+                .await
+                .expect("requested");
+            let offered: Vec<&str> = pending
+                .text
+                .lines()
+                .filter_map(|line| line.trim_start().strip_prefix("[grant "))
+                .collect();
+            assert_eq!(offered.len(), 1, "{name}: one offer:\n{}", pending.text);
+            assert!(offered[0].starts_with("2:"), "{name}: {}", offered[0]);
+            for (key, value) in &fits {
+                let shown = format!("{key}=={}", value.as_str().expect("a string"));
+                assert!(offered[0].contains(&shown), "{name}: {}", offered[0]);
+            }
+            let body = body::request_body(&pending.row);
+            let items = body["items"].as_array().expect("items");
+            assert!(items[0].get("offer").is_none(), "{name}: {}", items[0]);
+            assert_eq!(items[1]["offer"], Value::Object(fits.clone()), "{name}");
+            assert!(items[2].get("offer").is_none(), "{name}: {}", items[2]);
+            let grant = |item: u32, key: &str| AnswerGrant {
+                item,
+                scope: AnswerScope::Run,
+                constraints: [(key.to_owned(), json!("any"))].into_iter().collect(),
+                expires: None,
+            };
+            for (item, key) in [(1, "order"), (3, "k00")] {
+                let answered = engine
+                    .answer_with_grants(
+                        &pending.approval_id,
+                        Answer::Approve,
+                        &[grant(item, key)],
+                        "local",
+                        "terminal",
+                        NOW_MS + 1_000,
+                    )
+                    .await;
+                assert!(
+                    matches!(answered, Err(AnswerError::Refused(_))),
+                    "{name}: a grant of item {item}: {answered:?}"
+                );
+            }
+            let answered = engine
+                .answer_with_grants(
+                    &pending.approval_id,
+                    Answer::Approve,
+                    &[grant(2, "k00")],
+                    "local",
+                    "terminal",
+                    NOW_MS + 1_000,
+                )
+                .await;
+            assert!(answered.is_ok(), "{name}: {answered:?}");
+        }
+    }
 
     /// Approved, journaled at `NOW_MS + 1_000`: a plan with a bound literal
     /// site (line 1), the same call again on line 2, a dynamic site (line
@@ -3113,6 +4530,14 @@ mod tests {
     ///
     /// Also: the first 64 bind and no more, and the listed ones are not
     /// bound.
+    ///
+    /// G2 of the architect's review of `8d148ea7` on #289: an offer is shown
+    /// whole or not made, and the bound on an offer line keeps the largest
+    /// plan, with every site offering, under 1 MiB. So every site offers a
+    /// grant in both scopes, and the plan is checked twice: with the
+    /// arguments above (a site whose offer does not fit offers none), and
+    /// with each site's arguments the longest constraints the gate still
+    /// offers whole ([`longest_offered`]), where every site must offer.
     #[tokio::test]
     async fn app_001_the_largest_plan_fits_the_callbacks_limit() {
         use callgate_gate::approvals::{MAX_SHOWN_ARGUMENTS, MAX_VALUE_CHARS};
@@ -3150,6 +4575,12 @@ mod tests {
                 ]
                 .map(str::to_owned)
                 .to_vec(),
+                asking: ["refunds", "big-refunds", "tainted-replies"]
+                    .map(str::to_owned)
+                    .to_vec(),
+                scopes: vec!["run".to_owned(), "conversation".to_owned()],
+                policy_hash: "policy".to_owned(),
+                tool_hash: "tool".to_owned(),
                 rule: Some("no-trifecta/exfiltration".to_owned()),
                 reason: Some("r".repeat(200)),
                 why: why.clone(),
@@ -3169,55 +4600,194 @@ mod tests {
         };
         let bindable = MAX_BOUND_SITES + 4;
         let listed = MAX_LISTED_SITES + 10;
-        let mut items: Vec<PlanItem> = (1..=bindable)
-            .map(|line| site(line, &whole, true))
-            .collect();
-        items.extend((bindable + 1..=bindable + listed).map(|line| site(line, &wide, false)));
-        let total = items.len();
-        let summary = PlanSummary {
-            sites_total: total,
-            sites_shown: total,
-            unresolved: 3,
+        let plan = |bound: &Value, unbound: &Value| {
+            let mut items: Vec<PlanItem> =
+                (1..=bindable).map(|line| site(line, bound, true)).collect();
+            items.extend((bindable + 1..=bindable + listed).map(|line| site(line, unbound, false)));
+            items
         };
-        for (name, fixture) in fixtures().await {
-            let pending = fixture
-                .engine
-                .request_plan("run_1", items.clone(), summary, "code", NOW_MS)
-                .await
-                .expect("requested");
-            let body = body::request_body(&pending.row).to_string();
-            assert!(
-                body.len() <= callback::MAX_REQUEST_BYTES,
-                "{name}: the largest plan's body is {} bytes, its text {}",
-                body.len(),
-                pending.text.len()
-            );
-            let bound: Vec<u64> = pending
-                .row
-                .items
-                .iter()
-                .filter(|item| binds(&pending.row, item))
-                .filter_map(|item| item.detail["site"]["line"].as_u64())
-                .collect();
-            assert_eq!(bound, (1..=64).collect::<Vec<u64>>(), "{name}");
-            assert_eq!(
-                pending.row.items.len(),
-                MAX_BOUND_SITES + MAX_LISTED_SITES,
-                "{name}"
-            );
-            assert!(
-                pending.text.contains(&format!(
-                    "  {} more sites not shown; each is decided when it runs",
-                    total - MAX_BOUND_SITES - MAX_LISTED_SITES
-                )),
-                "{name}"
-            );
-            println!(
-                "{name}: body {} bytes, text {} bytes",
-                body.len(),
-                pending.text.len()
-            );
+        let (_, probe) = fixtures().await.remove(0);
+        let offers = |arguments: Value, bound: bool| {
+            let item = site(1, &arguments, bound);
+            let engine = Arc::clone(&probe.engine);
+            async move {
+                let pending = engine
+                    .request_plan(
+                        "run_probe",
+                        vec![item],
+                        PlanSummary {
+                            sites_total: 1,
+                            sites_shown: 1,
+                            unresolved: 0,
+                        },
+                        "code",
+                        NOW_MS,
+                    )
+                    .await
+                    .expect("requested");
+                let body = body::request_body(&pending.row);
+                let offered = body["items"][0]["offer"]
+                    .as_object()
+                    .map(serde_json::Map::len);
+                offered == arguments.as_object().map(serde_json::Map::len)
+                    && pending.text.contains("[grant")
+            }
+        };
+        let bound_offer = longest_offered(&quotes, |arguments| {
+            let binds = plan_binds_whole(&arguments);
+            let offered = offers(arguments, true);
+            async move { binds && offered.await }
+        })
+        .await;
+        let listed_offer = longest_offered(&quotes, |arguments| offers(arguments, false)).await;
+        let plans = [
+            ("the largest arguments", plan(&whole, &wide)),
+            ("the longest offers", plan(&bound_offer, &listed_offer)),
+        ];
+        for (shape, items) in plans {
+            let total = items.len();
+            let summary = PlanSummary {
+                sites_total: total,
+                sites_shown: total,
+                unresolved: 3,
+            };
+            for (name, fixture) in fixtures().await {
+                let pending = fixture
+                    .engine
+                    .request_plan("run_1", items.clone(), summary, "code", NOW_MS)
+                    .await
+                    .expect("requested");
+                let shown = body::request_body(&pending.row);
+                let body = shown.to_string();
+                assert!(
+                    body.len() <= callback::MAX_REQUEST_BYTES,
+                    "{name}, {shape}: the largest plan's body is {} bytes, its text {}",
+                    body.len(),
+                    pending.text.len()
+                );
+                if shape == "the longest offers" {
+                    let offering = shown["items"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter(|item| {
+                            item["offer"]
+                                .as_object()
+                                .is_some_and(|offer| !offer.is_empty())
+                        })
+                        .count();
+                    assert_eq!(
+                        offering,
+                        MAX_BOUND_SITES + MAX_LISTED_SITES,
+                        "{name}: every site offers"
+                    );
+                    assert_eq!(
+                        pending.text.matches("[grant ").count(),
+                        MAX_BOUND_SITES + MAX_LISTED_SITES,
+                        "{name}: every site's offer is in the text"
+                    );
+                }
+                let bound: Vec<u64> = pending
+                    .row
+                    .items
+                    .iter()
+                    .filter(|item| binds(&pending.row, item))
+                    .filter_map(|item| item.detail["site"]["line"].as_u64())
+                    .collect();
+                assert_eq!(bound, (1..=64).collect::<Vec<u64>>(), "{name}");
+                assert_eq!(
+                    pending.row.items.len(),
+                    MAX_BOUND_SITES + MAX_LISTED_SITES,
+                    "{name}"
+                );
+                assert!(
+                    pending.text.contains(&format!(
+                        "  {} more sites not shown; each is decided when it runs",
+                        total - MAX_BOUND_SITES - MAX_LISTED_SITES
+                    )),
+                    "{name}"
+                );
+                println!(
+                    "{name}, {shape}: body {} bytes, text {} bytes",
+                    body.len(),
+                    pending.text.len()
+                );
+                // G of the review of #419: a plan stored with its run (#397)
+                // also says what to give the assistant once answered, so its
+                // text is the longest a plan's request has. Run ids are of one
+                // length, so any is the longest.
+                const RUN: &str = "run_01JDA8Z0J5V3Q2F6K9M4N7P1R8";
+                let stored = fixture
+                    .engine
+                    .prepare_plan(RUN, items.clone(), summary, "code", NOW_MS, true)
+                    .expect("prepared");
+                assert!(
+                    stored
+                        .text
+                        .contains(&format!("then tell the assistant: resume_run {RUN}")),
+                    "{name}: no resume line"
+                );
+                let stored_body = body::request_body(&stored.row).to_string();
+                assert!(
+                    stored_body.len() > body.len(),
+                    "{name}: the resume line is not in the body"
+                );
+                assert!(
+                    stored_body.len() <= callback::MAX_REQUEST_BYTES,
+                    "{name}: the largest stored plan's body is {} bytes, its text {}",
+                    stored_body.len(),
+                    stored.text.len()
+                );
+                println!(
+                    "{name}: stored: body {} bytes, text {} bytes",
+                    stored_body.len(),
+                    stored.text.len()
+                );
+            }
         }
+    }
+
+    /// The longest arguments `offered` takes (G2 of the review of `8d148ea7`
+    /// on #289): keys `k00`, `k01`, … of `value`, as many as it takes, then
+    /// one more key with the longest prefix of `value` it takes. Each count
+    /// is searched by halving, as taking fewer or shorter ones never stops
+    /// an offer that more or longer ones get.
+    async fn longest_offered<F, Fut>(value: &str, offered: F) -> Value
+    where
+        F: Fn(Value) -> Fut,
+        Fut: std::future::Future<Output = bool>,
+    {
+        use callgate_gate::approvals::MAX_SHOWN_ARGUMENTS;
+        let arguments = |keys: usize, last: usize| -> Value {
+            let mut map: serde_json::Map<String, Value> = (0..keys)
+                .map(|key| (format!("k{key:02}"), json!(value)))
+                .collect();
+            if last > 0 && keys < MAX_SHOWN_ARGUMENTS {
+                let cut: String = value.chars().take(last).collect();
+                map.insert(format!("k{keys:02}"), json!(cut));
+            }
+            Value::Object(map)
+        };
+        let (mut low, mut high) = (0, MAX_SHOWN_ARGUMENTS);
+        while low < high {
+            let mid = (low + high).div_ceil(2);
+            if offered(arguments(mid, 0)).await {
+                low = mid;
+            } else {
+                high = mid - 1;
+            }
+        }
+        let keys = low;
+        let (mut low, mut high) = (0, value.chars().count());
+        while low < high {
+            let mid = (low + high).div_ceil(2);
+            if offered(arguments(keys, mid)).await {
+                low = mid;
+            } else {
+                high = mid - 1;
+            }
+        }
+        arguments(keys, low)
     }
 
     /// APP-001, ruling 6 of the review of #288: the request still expires
@@ -3395,6 +4965,342 @@ mod tests {
                 assert_eq!(item["bound"], json!(bound), "{name}: item {n}");
                 assert_eq!(item["depends"], json!(false), "{name}: item {n}");
             }
+        }
+    }
+
+    // --- APP-005: a call's arguments as values (#428) ---------------------------------
+
+    /// The arguments of #428's criterion 1: a list, an empty list, a nested
+    /// object, `null`, a number, a boolean, a string of 300 characters and a
+    /// string with a newline and U+202E; and, item 2 of the tester's review
+    /// of #434, an integer past 2^53 and one past `u64`, where callgate's
+    /// canonical JSON keeps the exact digits and RFC 8785 would not.
+    fn every_kind() -> Value {
+        let mut arguments = json!({
+            "id": 9_007_199_254_740_993_u64,
+            "recipients": ["a@x.org", "b@x.org"],
+            "cc": [],
+            "meta": {"thread": {"id": 7, "tags": ["x"]}},
+            "reply_to": null,
+            "count": 3,
+            "ratio": 0.5,
+            "urgent": true,
+            "body": "b".repeat(300),
+            "subject": "line one\nline two \u{202e}gnp.exe",
+        });
+        arguments["big"] =
+            serde_json::from_str("18446744073709551617").expect("an integer past u64");
+        arguments
+    }
+
+    /// #428, criteria 1 and 2: a call's item has `arguments_json`, the
+    /// arguments the client sent, value for value; `arguments` is what it
+    /// was; and the gate's own hash of `arguments_json` is the item's
+    /// `args_hash`.
+    #[tokio::test]
+    async fn app_005_a_calls_arguments_json_is_its_arguments_and_hashes_to_its_binding() {
+        let arguments = every_kind();
+        for (name, fixture) in fixtures().await {
+            let mut asked = asked();
+            asked.arguments = arguments.clone();
+            let pending = fixture
+                .engine
+                .request("run_1", Kind::Call, vec![asked], NOW_MS)
+                .await
+                .expect("requested");
+            let body = body::request_body(&pending.row);
+            let item = &body["items"][0];
+            assert_eq!(item["arguments_json"], arguments, "{name}");
+            assert_eq!(
+                item["arguments"],
+                callgate_gate::approvals::shown_arguments(&arguments),
+                "{name}: `arguments` as today"
+            );
+            assert_eq!(
+                item["arguments"]["recipients"],
+                json!(r#"["a@x.org","b@x.org"]"#),
+                "{name}: a list is still shown as its text"
+            );
+            assert_eq!(
+                item["args_hash"],
+                json!(args_hash(&item["arguments_json"]).to_string()),
+                "{name}"
+            );
+            assert!(item.get("arguments_json_omitted").is_none(), "{name}");
+        }
+    }
+
+    /// #428, criterion 3: each bound site of a plan has `arguments_json`;
+    /// a site it does not bind (dynamic, in a loop) has neither it nor
+    /// `arguments_json_omitted`.
+    #[tokio::test]
+    async fn app_005_a_plans_bound_sites_have_arguments_json_and_no_other_site_does() {
+        for (name, fixture) in fixtures().await {
+            let id = approved_plan(&fixture).await;
+            let row = fixture
+                .engine
+                .row(&id)
+                .await
+                .expect("read")
+                .expect("stored");
+            let body = body::request_body(&row);
+            let items = body["items"].as_array().expect("items");
+            assert_eq!(items.len(), 4, "{name}");
+            for item in &items[..2] {
+                assert_eq!(
+                    item["arguments_json"],
+                    json!({"order": "o-1", "amount": 5}),
+                    "{name}"
+                );
+                assert_eq!(
+                    item["args_hash"],
+                    json!(args_hash(&item["arguments_json"]).to_string()),
+                    "{name}"
+                );
+            }
+            for item in &items[2..] {
+                assert!(item.get("arguments_json").is_none(), "{name}: {item}");
+                assert!(item.get("arguments_json_omitted").is_none(), "{name}");
+            }
+        }
+    }
+
+    /// #428, criterion 4: a redacted argument is its marker in
+    /// `arguments_json`, never the secret, and the item is bound by its MAC.
+    #[tokio::test]
+    async fn app_005_a_redacted_argument_is_its_marker_in_arguments_json() {
+        const MAC_KEY: [u8; 32] = [5; 32];
+        let config = JournalConfig::default()
+            .redact(["args.code"])
+            .mac_key(MAC_KEY);
+        let real = json!({"to": "bob", "code": "492817", "list": ["x"]});
+        for (name, fixture) in fixtures_with(config).await {
+            let mut asked = asked();
+            asked.arguments = real.clone();
+            let pending = fixture
+                .engine
+                .request("run_1", Kind::Call, vec![asked], NOW_MS)
+                .await
+                .expect("requested");
+            let body = body::request_body(&pending.row);
+            let item = &body["items"][0];
+            assert!(!body.to_string().contains("492817"), "{name}: {body}");
+            assert_eq!(item["arguments_json"]["to"], "bob", "{name}");
+            assert_eq!(item["arguments_json"]["list"], json!(["x"]), "{name}");
+            // The journal's marker (`callgate_journal`'s `REDACTED`), not a
+            // hash of the secret or another stand-in.
+            assert_eq!(item["arguments_json"]["code"], "[redacted]", "{name}");
+            assert_eq!(
+                item["args_mac"],
+                json!(callgate_gate::args_mac(&MAC_KEY, &real).to_string()),
+                "{name}"
+            );
+            assert!(item.get("args_hash").is_none(), "{name}");
+        }
+    }
+
+    /// #428, criterion 5: an item whose arguments are at most
+    /// `MAX_ARGUMENTS_JSON_BYTES` of compact JSON has `arguments_json`; one
+    /// byte more and it has `"arguments_json_omitted": "too_large"` instead,
+    /// and the request is still made and answered.
+    #[tokio::test]
+    async fn app_005_arguments_json_past_its_bound_is_omitted_and_the_request_still_answers() {
+        // `{"text":"…"}` is 11 bytes around the text.
+        let sized = |bytes: usize| json!({"text": "x".repeat(bytes - 11)});
+        let under = sized(body::MAX_ARGUMENTS_JSON_BYTES);
+        let over = sized(body::MAX_ARGUMENTS_JSON_BYTES + 1);
+        assert_eq!(under.to_string().len(), body::MAX_ARGUMENTS_JSON_BYTES);
+        for (name, fixture) in fixtures().await {
+            for (arguments, kept) in [(&under, true), (&over, false)] {
+                let mut asked = asked();
+                asked.arguments = arguments.clone();
+                let pending = fixture
+                    .engine
+                    .request("run_1", Kind::Call, vec![asked], NOW_MS)
+                    .await
+                    .expect("requested");
+                let body = body::request_body(&pending.row);
+                let item = &body["items"][0];
+                if kept {
+                    assert_eq!(&item["arguments_json"], arguments, "{name}");
+                    assert!(item.get("arguments_json_omitted").is_none(), "{name}");
+                } else {
+                    assert!(item.get("arguments_json").is_none(), "{name}");
+                    assert_eq!(item["arguments_json_omitted"], "too_large", "{name}");
+                }
+                assert!(item["args_hash"].is_string(), "{name}");
+                let id = &pending.approval_id;
+                fixture
+                    .engine
+                    .answer(id, Answer::Approve, "local", "terminal", NOW_MS)
+                    .await
+                    .expect("answered");
+                journal_decided(&fixture, id, NOW_MS).await;
+                assert!(
+                    fixture
+                        .engine
+                        .permit(id, 1, &call(arguments), NOW_MS + 1)
+                        .await
+                        .is_ok(),
+                    "{name}: kept {kept}"
+                );
+            }
+        }
+    }
+
+    /// #428, criterion 6: the largest plan, 64 bound sites with the largest
+    /// arguments a site is bound with and the listed sites past them, each
+    /// bound site with its `arguments_json`, stays within the callback's
+    /// 1 MiB. (A bound site's arguments are shown whole in at most
+    /// `MAX_BOUND_ARGUMENT_BYTES`, so they never reach
+    /// `MAX_ARGUMENTS_JSON_BYTES`.)
+    #[tokio::test]
+    async fn app_005_the_largest_plan_with_its_arguments_json_fits_the_callbacks_limit() {
+        use callgate_gate::approvals::{MAX_SHOWN_ARGUMENTS, MAX_VALUE_CHARS};
+        // The most keys a bound site's arguments can hold, each a value
+        // whose shown text is longest for its JSON.
+        let quotes = "\"".repeat(MAX_VALUE_CHARS / 2);
+        let mut whole = serde_json::Map::new();
+        for key in 0.. {
+            let mut more = whole.clone();
+            more.insert(format!("k{key:02}"), json!(quotes));
+            if !callgate_gate::approvals::plan_binds_whole(&Value::Object(more.clone())) {
+                break;
+            }
+            whole = more;
+        }
+        let whole = Value::Object(whole);
+        let wide: Value = (0..MAX_SHOWN_ARGUMENTS)
+            .map(|key| (format!("k{key:02}"), json!("😀".repeat(MAX_VALUE_CHARS))))
+            .collect::<serde_json::Map<_, _>>()
+            .into();
+        let mut items: Vec<PlanItem> = (1..=MAX_BOUND_SITES + 4)
+            .map(|line| plan_item(line, whole.clone(), "conditional", true, &[]))
+            .collect();
+        let first_listed = items.len() + 1;
+        items.extend(
+            (first_listed..first_listed + MAX_LISTED_SITES + 10)
+                .map(|line| plan_item(line, wide.clone(), "conditional", false, &[])),
+        );
+        let summary = PlanSummary {
+            sites_total: items.len(),
+            sites_shown: items.len(),
+            unresolved: 3,
+        };
+        for (name, fixture) in fixtures().await {
+            let pending = fixture
+                .engine
+                .request_plan("run_1", items.clone(), summary, "code", NOW_MS)
+                .await
+                .expect("requested");
+            let body = body::request_body(&pending.row);
+            let with: Vec<&Value> = body["items"]
+                .as_array()
+                .expect("items")
+                .iter()
+                .filter(|item| item.get("arguments_json").is_some())
+                .collect();
+            assert_eq!(with.len(), MAX_BOUND_SITES, "{name}");
+            assert!(
+                with.iter().all(|item| item["arguments_json"] == whole),
+                "{name}"
+            );
+            let bytes = body.to_string().len();
+            assert!(
+                bytes <= callback::MAX_REQUEST_BYTES,
+                "{name}: the largest plan's body is {bytes} bytes"
+            );
+            println!("{name}: body {bytes} bytes with arguments_json");
+        }
+    }
+
+    /// #434's A1: a call's request holds one item. Both places that make
+    /// one, `Approver::ask` and the batch's asks (`approvals/ask.rs`), pass
+    /// one item each. So the largest call request is one item whose
+    /// arguments are `MAX_ARGUMENTS_JSON_BYTES` of compact JSON in the shape
+    /// that makes `arguments` shown largest:
+    /// - `MAX_SHOWN_ARGUMENTS` values of U+202E, 3 bytes of JSON each and
+    ///   `\u{202e}`, 8 characters, shown, each cut at `MAX_VALUE_CHARS`;
+    /// - one more argument, sorted after them and so not shown, filling the
+    ///   rest.
+    #[tokio::test]
+    async fn app_005_the_largest_call_request_with_its_arguments_json_fits_the_callbacks_limit() {
+        use callgate_gate::approvals::{MAX_SHOWN_ARGUMENTS, MAX_VALUE_CHARS};
+        let mut arguments = serde_json::Map::new();
+        for key in 0..MAX_SHOWN_ARGUMENTS {
+            arguments.insert(
+                format!("k{key:02}"),
+                json!("\u{202e}".repeat(MAX_VALUE_CHARS / 8 + 1)),
+            );
+        }
+        let base = Value::Object(arguments.clone()).to_string().len();
+        // `,"zz":""` is 8 bytes around the filler.
+        arguments.insert(
+            "zz".to_owned(),
+            json!("x".repeat(body::MAX_ARGUMENTS_JSON_BYTES - base - 8)),
+        );
+        let arguments = Value::Object(arguments);
+        assert_eq!(arguments.to_string().len(), body::MAX_ARGUMENTS_JSON_BYTES);
+        for (name, fixture) in fixtures().await {
+            let mut asked = asked();
+            asked.arguments = arguments.clone();
+            let pending = fixture
+                .engine
+                .request("run_1", Kind::Call, vec![asked], NOW_MS)
+                .await
+                .expect("requested");
+            let body = body::request_body(&pending.row);
+            let item = &body["items"][0];
+            assert_eq!(body["items"].as_array().map(Vec::len), Some(1), "{name}");
+            assert_eq!(item["arguments_json"], arguments, "{name}");
+            assert!(
+                item["arguments"]["k00"]
+                    .as_str()
+                    .is_some_and(|shown| shown.contains("\\u{202e}")),
+                "{name}: {}",
+                item["arguments"]["k00"]
+            );
+            let bytes = body.to_string().len();
+            assert!(
+                bytes <= callback::MAX_REQUEST_BYTES,
+                "{name}: the largest call request's body is {bytes} bytes"
+            );
+            println!("{name}: body {bytes} bytes for the largest call request");
+        }
+    }
+
+    /// #434: a call's request holds exactly one item. `prepare_for` refuses
+    /// one with no item or with two, so the bound is a rule and not a habit
+    /// of its two callers: nothing is stored, and the caller answers
+    /// `Unavailable`, as for any request that cannot be made.
+    #[tokio::test]
+    async fn app_005_a_call_request_of_other_than_one_item_is_refused_and_nothing_stored() {
+        for (name, fixture) in fixtures().await {
+            for items in [Vec::new(), vec![asked(), asked()]] {
+                let count = items.len();
+                let error = fixture
+                    .engine
+                    .request("run_1", Kind::Call, items, NOW_MS)
+                    .await
+                    .err();
+                assert!(
+                    matches!(error, Some(RequestError::CallItems(n)) if n == count),
+                    "{name}: {count} items: {error:?}"
+                );
+                assert_eq!(
+                    fixture.engine.pending(NOW_MS).await.expect("listed").len(),
+                    0,
+                    "{name}: {count} items stored a request"
+                );
+            }
+            assert!(
+                fixture
+                    .engine
+                    .request("run_1", Kind::Call, vec![asked()], NOW_MS)
+                    .await
+                    .is_ok(),
+                "{name}: one item"
+            );
         }
     }
 }
