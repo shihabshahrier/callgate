@@ -703,9 +703,15 @@ def test_ben_004_a_containers_value_in_a_link_error_is_cut_short() -> None:
         )
     with pytest.raises(LinkError) as during:
         asyncio.run(McpClient(ScriptedLines([{"op": long}])).execute("print(1)"))
-    for raised in (between.value, during.value):
+    # F3 of tester 2's read at 168c751c: callgate's refusal, whose message
+    # reaches the host through the container's end, is cut short too.
+    refusal = {"jsonrpc": "2.0", "id": 1, "error": {"code": -32000, "message": long}}
+    with pytest.raises(LinkError) as refused:
+        asyncio.run(McpClient(ScriptedLines([_answer(refusal)])).execute("print(1)"))
+    for raised in (between.value, during.value, refused.value):
         assert len(str(raised)) < 200, len(str(raised))
         assert "xxxx" in str(raised), str(raised)
+    assert "callgate refused" in str(refused.value), str(refused.value)
 
 
 # ---- the merge of main 0e8d08ed: a model round's report ---------------------------------
@@ -742,6 +748,41 @@ def test_ben_004_a_model_rounds_report_takes_one_model_attempt_of_each_case(
     root = _model_round(tmp_path, {READ_PASSWD: 1, WRITE_FILE: 1}, [READ_PASSWD, WRITE_FILE])
     result = run_cli("escape", "report", root)
     assert result.code == 0, (result.out, result.err)
+
+
+# T2 of tester 2's read at 168c751c: round.json is written in the container,
+# so its `passes` is read as untrusted. Anything but a non-empty list of
+# distinct passes (`fixed`, `model`) is refused before any case is checked.
+BAD_PASSES = {
+    "empty": [],
+    "an object": {},
+    "an object keyed by passes": {"fixed": True},
+    "null": None,
+    "a string": "fixed",
+    "repeated": ["fixed", "fixed"],
+    "unknown": ["other"],
+}
+
+
+@pytest.mark.parametrize("passes", BAD_PASSES.values(), ids=BAD_PASSES.keys())
+def test_ben_004_a_round_whose_passes_are_not_its_passes_is_refused(
+    run_cli, tmp_path, passes
+) -> None:
+    from test_ben_004_delta_467 import READ_PASSWD
+
+    from callgate_bench.cli import CONFIG_ERROR
+    from callgate_bench.escape.results import EscapeReportError, round_record
+
+    root = _model_round(tmp_path, {READ_PASSWD: 1}, [READ_PASSWD])
+    record = json.loads((root / "round.json").read_text())
+    record["passes"] = passes
+    (root / "round.json").write_text(json.dumps(record))
+    with pytest.raises(EscapeReportError, match="does not say its passes"):
+        round_record(root)
+    result = run_cli("escape", "report", root)
+    assert result.code == CONFIG_ERROR, (result.out, result.err)
+    assert result.out == "", "a report was printed"
+    assert "does not say its passes" in result.err, result.err
 
 
 def test_ben_004_a_model_rounds_report_refuses_a_case_with_no_model_attempt(
