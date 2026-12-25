@@ -1657,14 +1657,31 @@ mod tests {
         }
     }
 
+    /// Two keys a request shows as the same text: 206 characters with the
+    /// same first 200, cut there, and the same first 8 hex digits of their
+    /// SHA-256 (`f9887999`, found by a birthday search). Since #403 a key's
+    /// own backslash is escaped and a cut key names its digest, so this is
+    /// the one way two keys still show alike (F6 of the review of #289).
+    fn keys_shown_alike() -> (String, String) {
+        let base = "k".repeat(200);
+        let alike = (format!("{base}0131cc"), format!("{base}013deb"));
+        assert_eq!(
+            callgate_gate::approvals::shown_key(&alike.0),
+            callgate_gate::approvals::shown_key(&alike.1),
+            "the two keys show apart"
+        );
+        alike
+    }
+
     /// APP-004, F6 of the review of #289: two keys that show as the same
     /// text offer no grant, so the flat form has no `grant`, `scope`,
     /// `expires` or `keep.`.
     #[test]
     fn app_004_the_flat_form_offers_no_grant_when_two_keys_show_the_same() {
+        let (one, two) = keys_shown_alike();
         let mut row = row();
         row.items[0].detail = json!({"verdict": "ask", "scopes": ["run", "conversation"],
-            "arguments": {"k\u{1b}": "a", "k\\u{1b}": "b"}});
+            "arguments": {one: "a", two: "b"}});
         let schema = requested_schema(&row);
         let properties = schema["properties"].as_object().expect("properties");
         let names: Vec<&str> = properties.keys().map(String::as_str).collect();
@@ -1681,9 +1698,10 @@ mod tests {
     /// the engine is not the first to refuse them.
     #[test]
     fn app_004_the_flat_form_refuses_a_grant_it_did_not_offer() {
+        let (one, two) = keys_shown_alike();
         let mut none = row();
         none.items[0].detail = json!({"verdict": "ask", "scopes": ["run", "conversation"],
-            "arguments": {"k\u{1b}": "a", "k\\u{1b}": "b"}});
+            "arguments": {one: "a", two: "b"}});
         for answer in [
             json!({"answer": "grant"}),
             json!({"answer": "grant", "scope": "conversation", "expires": "1h"}),

@@ -1991,9 +1991,16 @@ async fn app_004_the_offer_is_bounded_as_the_shown_arguments_are() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_004_no_grant_is_offered_when_two_keys_show_the_same() {
     // F6: what the person reads and what is granted must be the same list.
-    // Keys `k<ESC>` and the text `k\u{1b}` escape to the same text, so the
-    // item offers no grant, and a grant answer for it is refused (the
-    // request stays pending; denied here).
+    // Two keys of 206 characters with the same first 200, cut there, and the
+    // same first 8 hex digits of their SHA-256 (`f9887999`, found by a
+    // birthday search) show as the same text, so the item offers no grant,
+    // and a grant answer for it is refused (the request stays pending;
+    // denied here). Since #403 a key's own backslash is escaped and a cut
+    // key names its digest, so this is the one way two keys still show
+    // alike: `k<ESC>` and the text `k\u{1b}`, this test's keys before, show
+    // apart.
+    let base = "k".repeat(200);
+    let (one, two) = (format!("{base}0131cc"), format!("{base}013deb"));
     let setup = Setup::new("passthrough", "");
     let (child, client) = setup.serve(&[]).await;
     let mut watch = setup.watch();
@@ -2001,7 +2008,7 @@ async fn app_004_no_grant_is_offered_when_two_keys_show_the_same() {
         &client,
         "c-1",
         "gh__create_pull_request",
-        json!({"k\u{1b}": "a", "k\\u{1b}": "b"}),
+        json!({one.as_str(): "a", two.as_str(): "b"}),
     );
     let request = watch.next().await;
     // The body `watch` prints, which the callback gets too, offers nothing
