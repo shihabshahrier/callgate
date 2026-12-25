@@ -137,13 +137,25 @@ impl Setup {
 
     /// [`Setup::exposed`], with `journal` (lines) in `[journal]`.
     fn exposed_with(mode: &str, short_wait: &str, channels: &str, journal: &str) -> Setup {
+        Setup::exposed_timed(mode, short_wait, channels, journal, "60s")
+    }
+
+    /// [`Setup::exposed_with`], each request expiring `timeout` after it
+    /// is asked (`[approvals] timeout`).
+    fn exposed_timed(
+        mode: &str,
+        short_wait: &str,
+        channels: &str,
+        journal: &str,
+        timeout: &str,
+    ) -> Setup {
         let dir = tempfile::tempdir().expect("dir");
         let scenario = svc();
         let mock = StdioMock::new(&scenario);
         let config = format!(
             "version = 1\n\n[expose]\nmode = {mode:?}\n\n[journal]\n{journal}store = {store:?}\n\n\
              [secrets]\nbackend = \"env\"\n\n[approvals]\nchannels = {channels}\n\
-             timeout = \"60s\"\n{short_wait}\n\
+             timeout = {timeout:?}\n{short_wait}\n\
              [server.svc]\ncommand = {command:?}\nargs = {args:?}\n\n{POLICY}",
             store = format!("sqlite:{}", dir.path().join("journal.db").display()),
             command = mock.program().display().to_string(),
@@ -1887,6 +1899,113 @@ async fn app_002_a_retry_dropped_before_the_call_suspends_or_twice_leaves_the_ru
     setup
         .exactly_once(asks.refunds(), asks.requests(), &what)
         .await;
+    stop(child, client).await;
+}
+
+#[rstest::rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_002_a_replay_put_back_and_ended_keeps_the_runs_result_to_the_requests_expiry(
+    #[values(30, 61)] seconds: u64,
+) {
+    // Item A of the architect's review of `e7dcec2a` on #469 (8071934645):
+    // a call a retry starts is kept to the later of its request's expiry
+    // and one minute after it ends (interface.md), as any call is. The run
+    // is stored; a retry claims it and replays; its client drops that
+    // retry while the replay holds before its refund (`script_call`), so
+    // the replay goes back under the request. Let go, it ends. The same state 61 s later, after a sweep (a new call's
+    // request adds a call, which sweeps), gets the run's result: the
+    // request expires 10 minutes after it was asked. When the replay is
+    // kept only one minute after it ends, the sweep drops it, the stored
+    // run has finished, and the retry is told `approval_decided`, that the
+    // call went on with its decision. At 30 s, within the minute, the
+    // replay is kept either way: the case that shows the call was put back
+    // and only the sweep past the minute drops it.
+    let what = &format!("a replay put back and ended, the same state {seconds} s later");
+    let setup = Setup::exposed_timed(
+        "code",
+        "short_wait = \"0s\"\n",
+        "[\"mcp\"]",
+        ONE_SECOND_WRITES,
+        "10m",
+    );
+    let clock = setup.clock();
+    let (child, client) = setup.serve("script_call").await;
+    // The live run's call passes `script_call` once; the hold's files are
+    // then removed, so the replay's call holds there again.
+    let first = sent(&client, execute(ONE_CALL));
+    setup
+        .held("script_call", &format!("{what}: the live run's call"))
+        .await;
+    setup.release("script_call");
+    let state = asked_the_call(first.await.expect("task"), what);
+    for file in ["script_call-held", "script_call-release"] {
+        std::fs::remove_file(setup.hold().join(file)).expect("the hold's file");
+    }
+    // The call gives up its 0 s wait, stores its run and ends.
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while setup.stored().await == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{what}: the run was not stored in 20 s"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(ENDS).await;
+    // A retry approves, claims the stored run and replays it; the replay
+    // holds before it sends the refund. Its client drops the retry there
+    // (rmcp's `call_tool_once` sends `notifications/cancelled`), so the
+    // replay goes back under the request.
+    let replay = sent(&client, retry(execute(ONE_CALL), &state, approve()));
+    setup
+        .held("script_call", &format!("{what}: the replay's refund"))
+        .await;
+    assert_eq!(
+        setup.received("refund"),
+        0,
+        "{what}: a refund sent before the replay was let go"
+    );
+    replay.abort();
+    assert!(
+        replay.await.is_err_and(|error| error.is_cancelled()),
+        "{what}: the retry was answered as it was dropped"
+    );
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    // The replay goes on, sends the refund and ends.
+    setup.release("script_call");
+    setup.finished_run(what).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        setup.received("refund"),
+        1,
+        "{what}: the replay did not send its refund once"
+    );
+    // On the test clock: 61 s is past one minute after the replay ended,
+    // and both are well before the request's expiry. A new call's request
+    // sweeps.
+    set_clock(&clock, seconds);
+    asked_the_call(
+        once(
+            &client,
+            execute("refund = svc.refund\nprint(refund(n=2))\n"),
+        )
+        .await,
+        &format!("{what}: a new call, which sweeps"),
+    );
+    let answer = once(&client, retry(execute(ONE_CALL), &state, approve())).await;
+    let seen = shown(&answer);
+    let told = told(&answer).unwrap_or_else(|| panic!("{what}: not a complete answer: {seen}"));
+    assert_eq!(
+        told.code.as_deref(),
+        None,
+        "{what}: the retry got {:?}, not the run's result: {seen}",
+        told.code
+    );
+    assert!(told.text.contains("refunded"), "{what}: {seen}");
+    assert_eq!(
+        setup.received("refund"),
+        1,
+        "{what}: the refund was sent again"
+    );
     stop(child, client).await;
 }
 
