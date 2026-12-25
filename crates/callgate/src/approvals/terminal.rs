@@ -363,6 +363,11 @@ fn unknown(id: &str) -> Refusal {
 ///   journaling the request's answer once, before the request is read. So
 ///   a test can change the request or the chain before that read (N11 of
 ///   the tester's list on #396).
+/// - `refusal_journaled`: a resumed call refused by its request's denial
+///   or expiry (`refused_before`), once the refusal's `approval` record is
+///   in the store, before the call's outcome is recorded. So a test can
+///   stop that claimer there and have the next claim decide the call again
+///   (tester 2's M2 on #503).
 /// - `script_call`: a script's calls, a live run's or a resumed one's, as
 ///   they reach the host, before anything is decided, while the run holds
 ///   its worker. So a test can keep the pool's one worker busy (L of the

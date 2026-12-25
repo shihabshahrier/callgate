@@ -1125,6 +1125,16 @@ impl Approver {
         };
         self.journal_answer_once(run_id, approval_id, hold, None)
             .await;
+        // The test stage `refusal_journaled`: the refusal's record is in the
+        // store, and the refused call's outcome is not recorded yet, so a
+        // test can stop this claimer there and let the next claim decide
+        // the call again (M2 of #503).
+        #[cfg(feature = "test-hooks")]
+        {
+            if self.journal.flush().await.is_ok() {
+                super::terminal::hold_if_asked("refusal_journaled").await;
+            }
+        }
         Some(refused)
     }
 
