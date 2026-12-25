@@ -1503,16 +1503,18 @@ mod tests {
         depth: usize::MAX,
     };
 
-    /// D-1 of the delta read of #251 at `23a1ae57`: the walk does not rely
-    /// on the scan. With the scan's bounds raised, a tree deeper than
-    /// [`MAX_DEPTH`] is refused by the walk itself, not walked off its
-    /// stack, and one at it is extracted. Each shape's deepest node is two
-    /// under the statement's (the assignment and its value), so `n` of a
-    /// shape's steps make a tree `n + 2` deep as the walk counts it.
+    /// D-1 of the delta read of #251 at `23a1ae57`, and #486: the walk
+    /// does not rely on the scan. With the scan's bounds raised, a tree
+    /// deeper than [`MAX_DEPTH`] is refused after the parse, not walked off
+    /// its stack, and one at it is extracted. The bound is the depth
+    /// [`callgate_proto::tree::measure`] counts, the module counted, so `n`
+    /// of a shape's steps make a tree `n + 3` deep (the module, the
+    /// assignment, the steps and the leaf). The walk's own count leaves the
+    /// module out, so it refuses one level deeper, behind the measure.
     #[test]
     fn app_001_the_walk_refuses_a_tree_deeper_than_its_bound() {
         let tools = shop();
-        let at = MAX_DEPTH - 2;
+        let at = MAX_DEPTH - 3;
         for (shape, step) in [
             ("unary", "-"),
             ("calls", "()"),
