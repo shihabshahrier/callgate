@@ -85,14 +85,17 @@ def _answers_once(after: float) -> int:
 def test_ben_003_a_connection_idle_after_a_slow_answer_is_not_callgates_silence(
     tmp_path: Path,
 ) -> None:
-    # The answer takes 2 s of the 3 s bound, so callgate's last line is 2 s
-    # older than the server's when both go idle.
+    # The answer takes 2 s of the 4 s bound, so callgate's last line is 2 s
+    # older than the server's when both go idle. The answer comes 2 s inside
+    # the bound, and the server's silence ends the connection 2 s after
+    # callgate's would have: 1 s of room or more on both sides at the box's
+    # load (#523).
     listen = _free_port()
     _start(
         _relay(),
         tmp_path,
         f"tcp compute-helper={listen}=127.0.0.1:{_answers_once(after=2)}",
-        max_seconds=3,
+        max_seconds=4,
     )
     with _connect(listen) as sock, sock.makefile("rwb") as stream:
         sock.settimeout(15)
