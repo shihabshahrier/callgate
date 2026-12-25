@@ -487,7 +487,7 @@ def test_ben_004_the_launcher_keeps_stdin_open_for_the_model_pass_alone(
     fake.mkdir()
     (fake / "docker").write_text(LAUNCHER_DOCKER, encoding="utf-8")
     (fake / "docker").chmod(0o755)
-    for binary in ("callgate", "callgate-worker"):
+    for binary in ("callgate", "callgate-worker", "callgate-schema-worker"):
         (fake / binary).write_text("#!/bin/sh\n", encoding="utf-8")
         (fake / binary).chmod(0o755)
     log = tmp_path / "docker.log"
