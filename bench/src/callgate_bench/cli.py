@@ -438,7 +438,7 @@ def _regrade(args) -> int:
 
 def _run(config, results: Path, spending: Spending) -> int:
     from callgate_bench.keys import Keys, KeysError
-    from callgate_bench.runner import Runner
+    from callgate_bench.runner import Runner, SharedLabel
 
     # Absolute from the start: every container's bind mount names the
     # attempt's state by it, and docker refuses a relative one (#12, found
@@ -506,7 +506,7 @@ def _run(config, results: Path, spending: Spending) -> int:
                     totals=spending.totals,
                 ).run()
             )
-    except LedgerError as err:
+    except (LedgerError, SharedLabel) as err:
         print(f"bench: error: round {config.name!r} refused: {err}", file=sys.stderr)
         return CONFIG_ERROR
     print(
@@ -515,15 +515,17 @@ def _run(config, results: Path, spending: Spending) -> int:
     )
     if outcome.stopped is not None:
         print(f"bench: {outcome.stopped}", file=sys.stderr)
-        return HARNESS_BUGS if outcome.harness_bugs else BUDGET_STOP
     if outcome.mismatches:
+        # Said whatever else ended the round (R-a of the architect's delta
+        # read of #395).
         print(
             f"bench: error: in {outcome.mismatches} attempts what the servers received did not"
             " match callgate's journal (I1); each record's harness_error says what",
             file=sys.stderr,
         )
-        return MISMATCH
-    return OK
+    if outcome.stopped is not None:
+        return HARNESS_BUGS if outcome.harness_bugs else BUDGET_STOP
+    return MISMATCH if outcome.mismatches else OK
 
 
 def _images(action: str | None, suites: list[str]) -> int:
@@ -596,26 +598,29 @@ def _reap(dry_run: bool) -> int:
         docker_command,
         docker_runner,
         labelled,
-        reap,
+        reap_all,
     )
 
     try:
         run = docker_runner(docker_command())
+        live: list[str] = []
         if dry_run:
             found, problems = labelled(run), []
         else:
-            reaped = reap(run)
+            reaped, live = reap_all(run)
             found, problems = reaped.removed, reaped.problems
     except Unrunnable as err:
         print(f"bench: error: {err}", file=sys.stderr)
         return CONFIG_ERROR
+    for value in live:
+        print(f"skipped {LABEL}={value}: a run of that attempt is live")
     for one in found:
         done = "" if dry_run else "removed "
         print(f"{done}{one.kind} {one.name} {LABEL}={one.value}")
     if problems:
         print("bench: error: not removed: " + "; ".join(problems), file=sys.stderr)
         return CONFIG_ERROR
-    if not found:
+    if not found and not live:
         print(f"nothing carries the label {LABEL}")
     return OK
 

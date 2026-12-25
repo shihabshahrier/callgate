@@ -26,6 +26,8 @@ the definition: a changed definition is a new image, never a stale one.
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import hashlib
 import ipaddress
 import json
@@ -33,9 +35,10 @@ import os
 import re
 import secrets
 import shutil
+import stat
 import subprocess
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Collection, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -43,6 +46,50 @@ DOCKER_ENV = "CALLGATE_BENCH_DOCKER"
 # The label every container and network of the bench carries; its value is
 # the attempt that made it (D6 of the architect's review of #395).
 LABEL = "callgate-bench"
+
+# Where the attempts' locks are: one place for the box's one docker daemon,
+# whatever TMPDIR a run has, and one directory for each user. The tests, whose
+# docker is a stand-in of each one's own, name another in ``LOCKS_ENV``; two
+# runs against one daemon must never have two.
+LOCKS_ENV = "CALLGATE_BENCH_LOCKS"
+LOCKS = Path("/tmp") / f"callgate-bench-locks-{os.getuid()}"
+
+
+def label_name(*parts: str) -> str:
+    """An attempt's name from ``parts``: its label's value, and what its raw
+    files go by."""
+    return re.sub(r"[^A-Za-z0-9._-]", "-", "-".join(parts)).strip("-.") or "attempt"
+
+
+@contextlib.contextmanager
+def attempt_lock(label: str) -> Iterator[None]:
+    """Holds ``label``, an attempt's, while the attempt runs (R-b of the
+    architect's delta read of #395): an attempt removes what carries its
+    label before it makes anything, so a second live run of the same
+    attempt would remove the first one's containers. ``Unrunnable`` when
+    another run holds it. The kernel lets it go when its process ends,
+    killed or not; the file stays, since removing it would let two runs
+    hold one name."""
+    locks = Path(os.environ.get(LOCKS_ENV) or LOCKS)
+    try:
+        locks.mkdir(mode=0o700, exist_ok=True)
+        found = locks.lstat()
+        if not stat.S_ISDIR(found.st_mode) or found.st_uid != os.getuid():
+            raise Unrunnable(f"{locks} is not a directory of this user's")
+        path = locks / f"{hashlib.sha256(label.encode('utf-8')).hexdigest()}.lock"
+        held = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    except OSError as error:
+        raise Unrunnable(f"the lock of the attempt {label} cannot be opened: {error}") from error
+    try:
+        try:
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as error:
+            raise Unrunnable(f"another run of this attempt is live ({LABEL}={label})") from error
+        yield
+    finally:
+        os.close(held)
+
+
 CONTAINERS = Path(__file__).resolve().parents[2] / "containers"
 IMAGE_PREFIX = "callgate-bench"
 # The tag of an image whose definition does not exist yet.
@@ -578,14 +625,34 @@ def labelled(run: DockerRun, value: str | None = None) -> list[Labelled]:
     return found
 
 
-def reap(run: DockerRun, value: str | None = None) -> Reaped:
+def reap_all(run: DockerRun) -> tuple[Reaped, list[str]]:
+    """``reap`` for every label the bench made, but those whose attempt is
+    live; and those labels. Each other label is held while it is reaped, and
+    one that appears after they were listed is left alone."""
+    live = []
+    with contextlib.ExitStack() as holding:
+        held = set()
+        for value in dict.fromkeys(one.value for one in labelled(run)):
+            try:
+                holding.enter_context(attempt_lock(value))
+            except Unrunnable:
+                live.append(value)
+            else:
+                held.add(value)
+        return reap(run, only=held), live
+
+
+def reap(run: DockerRun, value: str | None = None, only: Collection[str] | None = None) -> Reaped:
     """Removes what ``labelled`` lists, each by its id: the containers
     first, so a network is removed once nothing of the bench is on it. One
     that cannot be removed is a problem, and the rest are still removed; one
     that went away meanwhile counts as removed. ``Unrunnable`` when the
-    listing fails, before anything is removed."""
+    listing fails, before anything is removed. With ``only``, what carries
+    another label is left."""
     removed, problems = [], []
     for one in labelled(run, value):
+        if only is not None and one.value not in only:
+            continue
         args = ("rm", "-f", one.id) if one.kind == "container" else ("network", "rm", one.id)
         try:
             done = run(*args)

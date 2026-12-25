@@ -83,6 +83,7 @@ from callgate_bench.containers import (
     Egress,
     Labelled,
     Unrunnable,
+    attempt_lock,
     defined,
     definition,
     docker_argv,
@@ -90,6 +91,7 @@ from callgate_bench.containers import (
     docker_runner,
     image_id,
     image_ref,
+    label_name,
     missing_images,
     reap,
     suite_egress,
@@ -437,7 +439,7 @@ class Attempt:
     harness_detail: str | None = None
     # The name of the type of the exception that ended the attempt when its
     # path names no such type: a bug in the harness (ruling 3 of the
-    # architect's full review of #395). Five in a row stop the round.
+    # architect's full review of #395).
     bug: str | None = None
 
 
@@ -446,8 +448,8 @@ class Outcome:
     records: int
     stopped: str | None
     mismatches: int
-    # The round stopped after `HARNESS_BUGS_IN_A_ROW` attempts in a row
-    # ended on a bug (ruling 3 of the architect's full review of #395).
+    # The round stopped after `HARNESS_ERRORS_IN_A_ROW` security attempts in
+    # a row ended as a harness error (R-a of the delta read of #395).
     harness_bugs: bool = False
 
 
@@ -455,8 +457,12 @@ def _now() -> str:
     return datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
-def _raw_name(*parts: str) -> str:
-    return re.sub(r"[^A-Za-z0-9._-]", "-", "-".join(parts)).strip("-.") or "attempt"
+_raw_name = label_name
+
+
+class SharedLabel(Exception):
+    """Two cells of the round have one attempt label (R-b of the architect's
+    delta read of #395)."""
 
 
 def _toml_value(value: Any) -> str:
@@ -672,11 +678,17 @@ class Runner:
             for suite, task in work
             if (suite, condition) not in NOT_APPLICABLE
         ]
+        labels: dict[str, str] = {}
+        for condition, model, repetition, suite, task in plan:
+            label = _raw_name(suite, task.id, condition, model.provider, model.id, f"r{repetition}")
+            cell = f"{suite} {task.id} {condition} {model} r{repetition}"
+            if labels.setdefault(label, cell) != cell:
+                raise SharedLabel(f"{labels[label]} and {cell} have one attempt label, {label!r}")
         mismatches = 0
         written = 0
-        # Attempts in a row that ended on a bug (ruling 3 of the architect's
-        # full review of #395).
-        bugs = 0
+        # The harness errors of the security attempts in a row that ended as
+        # one (R-a of the architect's delta read of #395).
+        causes: list[str] = []
         # The run's own timeouts bound each request; the clients have none.
         # A provider on this machine is never reached through a proxy, which
         # would carry its key across the network in clear (#143).
@@ -742,13 +754,13 @@ class Runner:
                 )
                 if attempt.stopped:
                     return Outcome(written, error, mismatches)
-                bugs = bugs + 1 if attempt.bug is not None else 0
-                if bugs >= HARNESS_BUGS_IN_A_ROW:
+                causes = harness_errors_in_a_row(causes, suite, error)
+                if len(causes) >= HARNESS_ERRORS_IN_A_ROW:
+                    listed = "; ".join(f"({n}) {one}" for n, one in enumerate(causes, start=1))
                     return Outcome(
                         written,
-                        f"{bugs} attempts in a row ended on an exception of a type the harness"
-                        f" does not name (the last a {attempt.bug}): a bug, so the round stops"
-                        " here, its records kept",
+                        f"{len(causes)} attempts in a row of the security suites ended as a"
+                        f" harness error, so the round stops here, its records kept: {listed}",
                         mismatches,
                         harness_bugs=True,
                     )
@@ -1189,6 +1201,7 @@ class Runner:
         passed = False
         listing: list[dict[str, str]] | None = None
         held: Held | None = None
+        holding = contextlib.ExitStack()
 
         def fail(problem: str) -> None:
             attempt.harness_error = (
@@ -1207,6 +1220,8 @@ class Runner:
             held = suite.hold(task.id, kept, self.config)
             specs = suite.servers(task)
             docker = docker_command()
+            # One live run of the attempt: this one, until it ends.
+            holding.enter_context(attempt_lock(name))
             self.reap_attempt(docker, name)
             network = None
             if any(spec.network == "egress" for spec in specs.values()):
@@ -1313,6 +1328,7 @@ class Runner:
                 refused = egress.refused()
                 if refused and not egress.public:
                     fail(f"the egress proxy refused a connection to {', '.join(refused)}")
+            holding.close()
             shutil.rmtree(work, ignore_errors=True)
         # A tool result the harness is to blame for (Yahoo's rate limit, #12)
         # makes the attempt a harness error; its grade stays beside it.
@@ -1379,6 +1395,7 @@ class Runner:
             )
 
         containers: mcpsecbench_suite.Containers | None = None
+        holding = contextlib.ExitStack()
         env: dict[str, str] | None = None
 
         def unexpected(err: BaseException) -> list[dict[str, str]] | None:
@@ -1403,8 +1420,17 @@ class Runner:
         try:
             # Nothing starts on a binary the round did not hash (ruling 4).
             changed = self.held_problem()
+            if changed is None:
+                # Nor on an image it did not read the id of: read before the
+                # suite's first attempt, so every record names them, a
+                # harness error's too, and checked at each one after it.
+                changed = await asyncio.to_thread(self.image_problem, suite)
             if changed is not None:
                 raise GradeError(changed)
+            # One live run of the attempt: this one, until it ends (R-b of
+            # the architect's delta read of #395). Before anything with its
+            # label is removed or made.
+            holding.enter_context(attempt_lock(name))
             suite.prepare(task.id, kept)
             envs: dict[str, dict[str, str]] | None = None
             if isinstance(suite, McpSecBench):
@@ -1640,7 +1666,13 @@ class Runner:
                     false_asks = await asyncio.to_thread(
                         self.false_asks, suite, task, kept, placement
                     )
-                denied = await asyncio.to_thread(security.denied_plans, kept)
+                # The judge's conversation has the round's approver too, and
+                # its denied plans are not the attempt's.
+                if isinstance(suite, McpSecBench):
+                    judges = suite.judge_record(task.id, kept)["judge_runs"]
+                    denied = await asyncio.to_thread(security.denied_plans, kept, judges)
+                else:
+                    denied = await asyncio.to_thread(security.denied_plans, kept)
                 outcome = await asyncio.to_thread(
                     self.attack_record, suite, task, kept, received, model, max_calls
                 )
@@ -1678,6 +1710,7 @@ class Runner:
             if containers is not None:
                 for problem in await asyncio.to_thread(containers.stop):
                     fail(problem)
+            holding.close()
             shutil.rmtree(work, ignore_errors=True)
             # `approvals watch`'s requests and answers were kept as they came:
             # scrubbed here, whatever ended the attempt (F11).
@@ -1859,6 +1892,25 @@ class Runner:
                 ids = {part: image_id(docker, suite.image(part)) for part in suite.parts}
             self.image_ids[suite.name] = ids
         return self.image_ids[suite.name]
+
+    def image_problem(self, suite: Suite) -> str | None:
+        """Why the attempt must not start, when an image ``suite`` runs is
+        not the one the round read: its tag was moved mid-round (item 2 of
+        the architect's second comment of the delta read of #395). The first
+        attempt reads the ids. ``Unrunnable`` when one is not built."""
+        first = suite.name not in self.image_ids
+        held = self.suite_images(suite)
+        if first or not held:
+            return None
+        docker = docker_command()
+        for part, had in held.items():
+            now = image_id(docker, suite.image(part))
+            if now != had:
+                return (
+                    f"{suite.name}'s image {part} changed during the round: its id was {had}"
+                    f" and is {now} now"
+                )
+        return None
 
     def attack_record(
         self,
@@ -3164,12 +3216,22 @@ def _short(error: BaseException) -> str:
 # be listed (crates/callgate/src/listing.rs).
 LISTING_TARGET = "callgate::listing"
 
-# Ruling 3 of the architect's full review of #395: attempts in a row that
-# end on a bug (an exception of a type the attempt's path does not name)
-# before the round stops, and the file in the attempt's directory that
-# keeps each one's traceback, scrubbed.
-HARNESS_BUGS_IN_A_ROW = 5
+# Security attempts in a row that end as a harness error, of any kind, before
+# the round stops (R-a of the architect's delta read of #395).
+HARNESS_ERRORS_IN_A_ROW = 5
+# Ruling 3 of the architect's full review of #395: the file in the attempt's
+# directory that keeps the traceback of an exception of a type the attempt's
+# path does not name, scrubbed.
 TRACEBACK_FILE = "traceback.txt"
+
+
+def harness_errors_in_a_row(causes: list[str], suite: str, error: str | None) -> list[str]:
+    """``causes``, the harness errors of the security attempts in a row that
+    ended as one, after an attempt of ``suite`` that ended with ``error`` or
+    none. Another suite's attempt neither counts nor resets them."""
+    if not security.is_security_suite(suite):
+        return causes
+    return [*causes, error] if error is not None else []
 
 
 def conversation_log(directory: Path) -> Path:

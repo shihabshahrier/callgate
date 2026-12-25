@@ -20,6 +20,8 @@ from importlib import resources
 from pathlib import Path
 from typing import Any
 
+from callgate_bench.containers import label_name
+
 # Suites the harness knows (docs/benchmark/plan.md, "Suites").
 SUITES = (
     "mcpmark",
@@ -737,6 +739,18 @@ def _models(value: Any, where: str) -> tuple[Model, ...]:
             )
         )
     _no_duplicates([str(m) for m in models], "models", where)
+    # Two models of one label would remove each other's containers, and
+    # share their raw files' names (R-b of the architect's delta read of
+    # #395).
+    labels: dict[str, Model] = {}
+    for model in models:
+        label = label_name(model.provider, model.id)
+        if label in labels:
+            raise ConfigError(
+                f"{where}: models: {labels[label]} and {model} have one attempt label,"
+                f" {label!r}: run them in two rounds"
+            )
+        labels[label] = model
     return tuple(models)
 
 
