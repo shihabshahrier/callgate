@@ -1761,12 +1761,12 @@ async fn app_002_retries_at_once_across_the_bound_and_the_put_back_drive_the_run
             );
         }
     }
+    // The call let go may still be ending, and `run_resuming` is then the
+    // right answer to a retry for the batch's other request too.
+    tokio::time::sleep(ENDS).await;
     let answer = match output.or(asked) {
         Some(answer) => answer,
-        None => {
-            tokio::time::sleep(ENDS).await;
-            settled(&client, again, &what).await
-        }
+        None => settled(&client, again, &what).await,
     };
     approved_to_the_end(&client, asks, answer, &what).await;
     setup
