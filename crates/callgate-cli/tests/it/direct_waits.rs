@@ -3238,8 +3238,13 @@ async fn app_006_a_live_run_that_cannot_read_its_end_is_not_answered_as_waiting(
     let holds = setup.path().join("holds");
     std::fs::create_dir(&holds).expect("the holds directory");
     let hook = format!("hold:run_stopping:{}", holds.display());
+    let (reads, reads_file) = reads_fail_env(setup.path());
     let (child, client) = setup
-        .serve_with(&[clock_env, ("CALLGATE_TEST_STORE", &hook)])
+        .serve_with(&[
+            clock_env,
+            ("CALLGATE_TEST_STORE", &hook),
+            (reads, reads_file.as_str()),
+        ])
         .await;
     let (other, joiner) = setup.serve_with(&[clock_env]).await;
     let execute = |client| {
@@ -3289,14 +3294,7 @@ async fn app_006_a_live_run_that_cannot_read_its_end_is_not_answered_as_waiting(
     };
     stop(other, joiner).await;
     stop(child, client).await;
-    let restored = update_entries(
-        setup.path(),
-        "UPDATE journal_entries SET kind = substr(kind, 9) WHERE run_id = ?1 \
-         AND kind LIKE 'unknown_%'",
-        &run,
-    )
-    .await;
-    assert_eq!(restored, 1, "{kind:?}: the entry was not put back");
+    std::fs::remove_file(reads_fail(setup.path())).expect("the reads work again");
     assert_eq!(code_of(&live), "journal_error", "{kind:?}: {live}");
     assert!(
         text_of(&live).contains(STORE_UNAVAILABLE),
@@ -5734,11 +5732,12 @@ enum EndFault {
     /// The chain cannot be read, so whether the run ended already is not
     /// known: `journal_entries` is gone.
     ReadFails,
-    /// The chain cannot be read while writes still work: the run's first
-    /// entry's kind is one callgate does not know (the delta read of #466,
-    /// tests for item 3). Entries are append-only, so the change is made
-    /// with the store's update trigger dropped, and the trigger is put back
-    /// at once ([`update_entries`]).
+    /// The chain cannot be read while writes still work (the delta read of
+    /// #466, tests for item 3): the journal store's reads fail while the
+    /// file [`reads_fail`] names exists, and its writes go on. A real store
+    /// failure (#498): an entry that does not decode is a chain that cannot
+    /// be trusted, not one that cannot be read. `serve` gets the hook from
+    /// [`reads_fail_env`].
     ReadFailsWritesWork,
 }
 
@@ -5759,17 +5758,26 @@ impl EndFault {
                 rename_table(dir, "journal_entries", "journal_entries_gone").await;
             }
             Self::ReadFailsWritesWork => {
-                let changed = update_entries(
-                    dir,
-                    "UPDATE journal_entries SET kind = 'unknown_' || kind WHERE run_id = ?1 \
-                     AND idx = (SELECT MIN(idx) FROM journal_entries WHERE run_id = ?1)",
-                    run,
-                )
-                .await;
-                assert_eq!(changed, 1, "{what}: no entry of {run}");
+                let _ = run;
+                std::fs::write(reads_fail(dir), b"").unwrap_or_else(|e| panic!("{what}: {e}"));
             }
         }
     }
+}
+
+/// The file whose presence makes the journal store's reads fail, in a
+/// `serve` started with [`reads_fail_env`] (#498).
+fn reads_fail(dir: &Path) -> std::path::PathBuf {
+    dir.join("reads-fail")
+}
+
+/// `CALLGATE_TEST_READS_FAIL` for a `serve` of `dir`: its journal store's
+/// reads fail while [`reads_fail`] exists, its writes go on.
+fn reads_fail_env(dir: &Path) -> (&'static str, String) {
+    (
+        "CALLGATE_TEST_READS_FAIL",
+        reads_fail(dir).to_str().expect("a UTF-8 path").to_owned(),
+    )
 }
 
 /// Item 3 of the review of #466: the journal fails under a claimer
@@ -5810,8 +5818,13 @@ async fn app_006_a_claimer_whose_end_is_not_stored_keeps_nothing_and_the_next_en
     let holds = setup.path().join("holds");
     std::fs::create_dir(&holds).expect("the holds directory");
     let hook = format!("hold:run_ending:{}", holds.display());
+    let (reads, reads_file) = reads_fail_env(setup.path());
     let (child, client) = setup
-        .serve_with(&[clock_env, ("CALLGATE_TEST_STORE", &hook)])
+        .serve_with(&[
+            clock_env,
+            ("CALLGATE_TEST_STORE", &hook),
+            (reads, reads_file.as_str()),
+        ])
         .await;
     remove_request(setup.path(), &id).await;
     let first = if matches!(fault, EndFault::WriteFails) {
@@ -5835,14 +5848,7 @@ async fn app_006_a_claimer_whose_end_is_not_stored_keeps_nothing_and_the_next_en
             rename_table(setup.path(), "journal_entries_gone", "journal_entries").await;
         }
         EndFault::ReadFailsWritesWork => {
-            let restored = update_entries(
-                setup.path(),
-                "UPDATE journal_entries SET kind = substr(kind, 9) WHERE run_id = ?1 \
-                 AND kind LIKE 'unknown_%'",
-                &run,
-            )
-            .await;
-            assert_eq!(restored, 1, "{what}: the entry was not put back");
+            std::fs::remove_file(reads_fail(setup.path())).expect("the reads work again");
         }
     }
     let row = stored_row(setup.path(), &run).await;
@@ -6675,22 +6681,6 @@ async fn app_006_a_script_claimed_with_no_worker_is_given_back_or_ended(#[case] 
         Some((false, false)),
         "the run was not given back, untaken: {resumed}"
     );
-}
-
-/// Runs `statement` on run `run_id`'s journal entries, which are
-/// append-only, with the store's update trigger dropped for it: the
-/// trigger is created again right after, as the store creates it.
-async fn update_entries(dir: &Path, statement: &'static str, run_id: &str) -> u64 {
-    edit_store(dir, "DROP TRIGGER journal_entries_no_update", &[]).await;
-    let changed = edit_store(dir, statement, &[run_id]).await;
-    edit_store(
-        dir,
-        "CREATE TRIGGER journal_entries_no_update BEFORE UPDATE ON journal_entries \
-         BEGIN SELECT RAISE(ABORT, 'journal entries are append-only'); END",
-        &[],
-    )
-    .await;
-    changed
 }
 
 /// Item 2 of the delta read of #466, its first bullet, built as the
