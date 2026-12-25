@@ -835,9 +835,11 @@ pub struct Offer {
 ///   as it is shown, and the grant keeps the call's whole value (finding 6
 ///   of the review of #273).
 /// - When two of the shown keys read the same, in the text (escaped, and
-///   cut) or in the request's body (`k<ESC>` and the text `k\u{1b}`), the
-///   item offers no grant (F6): what a person reads and what is granted
-///   are one list.
+///   cut) or in the request's body, the item offers no grant (F6): what a
+///   person reads and what is granted are one list. A key's own backslash
+///   is escaped and a cut key names its digest ([`shown_name`],
+///   [`key_text`]; #403), so that is only two cut keys whose digests
+///   collide.
 pub fn offer_constraints(
     arguments: &Value,
     redacted: &HashSet<&str>,
