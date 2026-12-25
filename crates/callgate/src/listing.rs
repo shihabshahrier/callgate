@@ -1040,11 +1040,20 @@ pub(crate) fn usable(server: &str, tools: Vec<Tool>) -> Vec<Tool> {
                     .chars()
                     .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'));
             if !valid {
-                tracing::warn!(server, "a tool with an invalid name is left out");
+                tracing::warn!(
+                    server,
+                    error = "its name is not 1 to 128 letters, digits, `_`, `-` and `.`",
+                    "a tool with an invalid name is left out"
+                );
                 return false;
             }
             if !seen.insert(name.to_owned()) {
-                tracing::warn!(server, tool = name, "a duplicate tool is left out");
+                tracing::warn!(
+                    server,
+                    tool = name,
+                    error = "a tool of this name is listed already",
+                    "a duplicate tool is left out"
+                );
                 return false;
             }
             true
