@@ -5564,6 +5564,24 @@ async fn call_answered(
     (run_id, approval_id)
 }
 
+/// Run `run_id`'s claim's lease, as the store's file holds it.
+async fn run_lease(setup: &Setup, run_id: &str) -> u64 {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new().filename(setup.path().join("journal.db")),
+        )
+        .await
+        .expect("open the store");
+    let lease: i64 = sqlx::query_scalar("SELECT lease_until_ms FROM suspended WHERE run_id = ?1")
+        .bind(run_id)
+        .fetch_one(&pool)
+        .await
+        .expect("the run's row");
+    pool.close().await;
+    u64::try_from(lease).expect("a lease")
+}
+
 /// The expiry sealed into item `item` of request `approval_id`, as the
 /// store's file holds it: `None` when none is sealed.
 async fn item_sealed_expiry(setup: &Setup, approval_id: &str, item: u64) -> Option<u64> {
@@ -5689,5 +5707,62 @@ async fn app_004_a_malformed_sealed_expiry_makes_no_grant_and_the_approval_still
             .iter()
             .any(|decision| decision["allowed_by"] == "approval"),
         "not allowed by its approval: {allowed:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_004_a_calls_claimer_that_lost_its_run_to_another_serve_seals_nothing() {
+    // (3) of the architect's read of #508 (8074869727): item 2 on the call
+    // path. A stored one-call run is granted for the conversation. Its
+    // claimer A spends the approval and is held at `grant_claim_checking`,
+    // before the store's check of its claim. The clock passes A's lease by
+    // 2 s (a one-call run's lease is its claim's time, its call's wall time
+    // and the grace, read from the store; the request was asked under an
+    // hour, so it is still usable) and B claims the run: B finds the
+    // approval spent and makes nothing.
+    // Released, A finds in the store that the run is no longer its own: it
+    // seals no expiry, journals no `grant` and writes no row. A's claim in
+    // its process (`still()`) cannot see B: without the store's check
+    // (`Making::Call(None)`), A seals its 10 minutes and makes the grant.
+    let (setup, clock) = sealing_setup();
+    let clock_env = clock.display().to_string();
+    let env = [("CALLGATE_TEST_CLOCK", clock_env.as_str())];
+    rewrite(&setup, ASKED_FOR_AN_HOUR.0, ASKED_FOR_AN_HOUR.1);
+    let (run_id, approval_id) = call_answered(&setup, &env, &[]).await;
+    let (hold_a, mut child_a, client_a, resumed_a) =
+        held_claimer(&setup, &run_id, "grant_claim_checking", &env).await;
+    // Past A's lease, as A's clock reads it too: A's check of the store
+    // trusts its own lease while it lasts.
+    let lease_until_ms = run_lease(&setup, &run_id).await;
+    let past = (lease_until_ms - T0_MS).div_ceil(1000) + 2;
+    assert!(
+        past + 2 < 3600,
+        "A's lease ends {past} s in, past its request's hour"
+    );
+    set_clock(&clock, past);
+    let b = claimed_again(&setup, &run_id, &env).await;
+
+    std::fs::write(hold_a.join("grant_claim_checking-release"), "").expect("release A");
+    let a = tokio::time::timeout(LIMIT, resumed_a).await;
+    let sealed = item_sealed_expiry(&setup, &approval_id, 1).await;
+    let made = stored_grants(&setup).await;
+    let entries = journal_entries(setup.path()).await;
+    child_a.start_kill().expect("kill A");
+    let _ = child_a.wait().await;
+    drop(client_a);
+    assert!(matches!(a, Ok(Ok(_))), "A did not answer: {a:?}");
+    assert_eq!(
+        sealed, None,
+        "A sealed an expiry in B's run (A: {a:?}, B: {b})"
+    );
+    assert_eq!(
+        grant_records(&entries),
+        Vec::<Value>::new(),
+        "A journaled a grant in B's run (B: {b})"
+    );
+    assert_eq!(
+        made,
+        Vec::<(String, Option<i64>)>::new(),
+        "A wrote a row (B: {b})"
     );
 }
