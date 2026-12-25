@@ -1025,18 +1025,6 @@ mod tests {
         assert_eq!(scan(&siblings), Ok(()));
     }
 
-    /// Runs `measure` on a thread whose stack holds the trees measured.
-    fn on_a_large_stack<T: Send>(measure: impl FnOnce() -> T + Send) -> T {
-        std::thread::scope(|scope| {
-            std::thread::Builder::new()
-                .stack_size(256 * 1024 * 1024)
-                .spawn_scoped(scope, measure)
-                .expect("a thread")
-                .join()
-                .expect("measured")
-        })
-    }
-
     /// Scripts of every statement and bracket kind, and the shapes of these
     /// tests at small sizes.
     fn shapes() -> Vec<String> {
@@ -1130,35 +1118,80 @@ mod tests {
             }
         }
         shapes.push(blocks);
+        shapes.extend(undercounted().into_iter().map(|(_, shape)| shape));
+        // Shape 1's root and shape 3 of 8045485017, which the scan counts
+        // since its two fixes.
+        shapes.push(format!("x = a{}\n", ".. ".repeat(deep)));
+        shapes.push(format!("x = a{}\n", ".()".repeat(deep)));
+        shapes.push(format!("x = a{}\n", ".[0]".repeat(deep)));
+        shapes.push(format!("x = {}\n", "f(],".repeat(deep)));
+        // Blocks after an unclosed bracket, which the parser reads as
+        // logical lines with their indents, where the scan sees one bracket
+        // and no block (8045485017).
+        let mut unclosed = String::from("f(\n");
+        for level in 0..deep {
+            unclosed.push_str(&" ".repeat(level));
+            unclosed.push_str("if a:\n");
+        }
+        unclosed.push_str(&" ".repeat(deep));
+        unclosed.push_str("pass\n");
+        shapes.push(unclosed);
         shapes
     }
 
-    /// D-1, the invariant: the scan bounds the depth of the tree the parser
-    /// builds, for every shape, so a script within a caller's bounds has a
-    /// tree within [`Bounds::depth`]. The fuzz targets check the same of
-    /// every input.
-    #[test]
-    fn exe_005_the_scan_bounds_the_trees_depth() {
-        for source in shapes() {
-            let bounded = super::scan(&source, &UNBOUNDED).expect("nothing bounded");
-            let depth = on_a_large_stack(|| tree_depth(&source));
-            assert!(
-                depth <= bounded,
-                "a tree {depth} deep, the scan says {bounded}: {source:?}"
-            );
-        }
+    /// The shapes whose tree the scan's depth estimate is under, at small
+    /// sizes: shapes 2 and 4 of 8045485017. Rule 5 leaves them to rule 1:
+    /// the tree is measured after the parse, and refused past the bound.
+    fn undercounted() -> Vec<(&'static str, String)> {
+        let deep = 60;
+        vec![
+            (
+                "2: yields after commas",
+                format!("x = yield 1{}\n", ", yield 1".repeat(deep)),
+            ),
+            (
+                "4: or, and and < under lambdas",
+                format!("x = {}1\n", "1 or 1 and 1 < lambda: ".repeat(deep)),
+            ),
+        ]
     }
 
-    /// [`tree_depth`] counts every node on the deepest path.
+    /// Rule 5 of 8045485017: the scan's depth estimate is an early exit,
+    /// not a guarantee. It is at least the tree's depth, as
+    /// `callgate_proto::tree` measures it, for every shape but those listed
+    /// in [`undercounted`], which the estimate is under and which the
+    /// measure after the parse refuses (rule 1). A new shape the estimate
+    /// is under fails here, to be listed or counted. The fuzz targets check
+    /// that no tree past a bound reaches the walk or the type check.
     #[test]
-    fn exe_005_tree_depth_counts_every_node() {
+    fn exe_005_the_scans_estimate_is_under_the_depth_only_where_listed() {
+        let listed: Vec<String> = undercounted().into_iter().map(|(_, shape)| shape).collect();
+        let mut wrong = Vec::new();
+        for source in shapes() {
+            let bounded = super::scan(&source, &UNBOUNDED).expect("nothing bounded");
+            let depth = crate::tree::depth_of(&source);
+            let under = bounded < depth;
+            if under != listed.contains(&source) {
+                wrong.push(format!(
+                    "a tree {depth} deep, the scan says {bounded}: {:?}",
+                    &source[..source.len().min(80)]
+                ));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// `callgate_proto::tree::depth_of` counts every node on the deepest
+    /// path, as the plan and the checker measure a tree.
+    #[test]
+    fn exe_005_depth_of_counts_every_node() {
+        use crate::tree::depth_of;
         // The module, the statement, the attribute and the name.
-        assert_eq!(tree_depth("a.b\n"), 4);
+        assert_eq!(depth_of("a.b\n"), 4);
         // The module, the assignment, three binary operations, a number.
-        assert_eq!(tree_depth("x = 1 + 1 + 1 + 1\n"), 6);
-        assert_eq!(tree_depth(""), 1);
-        let deep = on_a_large_stack(|| tree_depth(&format!("x = {}1\n", "-".repeat(5_000))));
-        assert_eq!(deep, 5_003);
+        assert_eq!(depth_of("x = 1 + 1 + 1 + 1\n"), 6);
+        assert_eq!(depth_of(""), 1);
+        assert_eq!(depth_of(&format!("x = {}1\n", "-".repeat(5_000))), 5_003);
     }
 
     /// Rule 5 of 8045485017, its first fix: every `.` is a postfix step and
