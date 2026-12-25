@@ -52,6 +52,17 @@ pub const MAX_MESSAGE_BYTES: usize = 8 * 1024 * 1024;
 /// of up to this many bytes whole.
 pub const MAX_SCRIPT_BYTES: usize = 1024 * 1024;
 
+/// The stack the script worker and the type checker each run on (#495,
+/// #251): one constant for both (the architect's read of #251,
+/// 8072073775). Each process grows it on its main thread with
+/// `stacker::grow` before it confines itself, since a confined process can
+/// start no thread, so what a script needs of the stack never depends on
+/// the `ulimit -s` of whoever started `serve`. It counts in each one's
+/// address space; only the pages a script touches are memory. Each crate
+/// proves its own bounds on it, and gives its measured needs where it
+/// re-exports it.
+pub const STACK_BYTES: usize = 64 * 1024 * 1024;
+
 /// Deepest nesting of arrays and objects in one message, the message object
 /// itself included.
 pub const MAX_NESTING_DEPTH: usize = 64;

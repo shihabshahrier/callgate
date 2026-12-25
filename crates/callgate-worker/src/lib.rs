@@ -42,7 +42,7 @@ pub(crate) const LIMITS: callgate_confine::Limits = callgate_confine::Limits {
 /// lambdas, inside its own bound), so 64 MiB is three times the most a
 /// debug build needs. The 64 MiB count in the worker's address space
 /// (`LIMITS`, 4 GiB); only the pages a run touches are memory.
-pub const STACK_BYTES: usize = 64 * 1024 * 1024;
+pub use callgate_proto::STACK_BYTES;
 
 /// The deepest syntax tree the worker reads (#495): the one bound of
 /// `callgate_proto::tree`, which the plan's extractor reads too, so a
