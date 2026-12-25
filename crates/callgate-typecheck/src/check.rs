@@ -2074,7 +2074,7 @@ mod tests {
     /// tokens in all, two tokens each; an odd rest ends with `-a`, three.
     fn filled(head: &str, head_tokens: usize, n: usize) -> String {
         let rest = n - head_tokens;
-        let tail = if rest % 2 == 0 {
+        let tail = if rest.is_multiple_of(2) {
             "pass\n".repeat(rest / 2)
         } else {
             format!("{}-a\n", "pass\n".repeat((rest - 3) / 2))

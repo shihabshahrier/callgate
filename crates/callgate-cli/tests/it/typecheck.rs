@@ -1026,7 +1026,7 @@ async fn exe_005_scripts_past_the_token_bound_run_unchecked_and_count_no_pause()
     // `pass` statements, two each, and an odd rest ends with `-1`, three.
     let past = callgate_proto::prescan::Bounds::TYPE_CHECK.tokens + 1;
     let rest = past - 5;
-    let filler = if rest % 2 == 0 {
+    let filler = if rest.is_multiple_of(2) {
         "pass\n".repeat(rest / 2)
     } else {
         format!("{}-1\n", "pass\n".repeat((rest - 3) / 2))

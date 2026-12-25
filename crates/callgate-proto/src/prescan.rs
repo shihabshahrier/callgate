@@ -1345,7 +1345,7 @@ mod tests {
     /// tokens each (`pass` and its line's end), and one of three (`-a`)
     /// for an odd `n`.
     fn statements(n: usize) -> String {
-        if n % 2 == 0 {
+        if n.is_multiple_of(2) {
             "pass\n".repeat(n / 2)
         } else {
             format!("{}-a\n", "pass\n".repeat((n - 3) / 2))
