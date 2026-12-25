@@ -92,10 +92,32 @@ verdict = "allow"
 
     /// [`Setup::serve`] with `CALLGATE_WORKER` set to `worker`.
     async fn serve_with_worker(&self, worker: Option<&Path>) -> Session {
+        self.serve_in(worker, None).await
+    }
+
+    /// [`Setup::serve_with_worker`], and with `stack_kib`, `serve` starts
+    /// with that soft stack limit (`ulimit -s`), which its workers inherit.
+    async fn serve_in(&self, worker: Option<&Path>, stack_kib: Option<u32>) -> Session {
         let dir = self.dir.path();
-        let mut command = Command::new(env!("CARGO_BIN_EXE_callgate"));
+        let callgate = env!("CARGO_BIN_EXE_callgate");
+        let mut command = match stack_kib {
+            None => {
+                let mut command = Command::new(callgate);
+                command.args(["serve", "--stdio"]);
+                command
+            }
+            Some(kib) => {
+                let mut command = Command::new("/bin/sh");
+                command.args([
+                    "-c",
+                    "ulimit -s \"$1\" && exec \"$0\" serve --stdio",
+                    callgate,
+                    &kib.to_string(),
+                ]);
+                command
+            }
+        };
         command
-            .args(["serve", "--stdio"])
             .current_dir(dir)
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
