@@ -294,6 +294,8 @@ fn prescan_at(source: &str, bounds: &Bounds) -> Result<(), PlanError> {
         Ok(()) => Ok(()),
         Err(Exceeded::Nesting | Exceeded::Depth) => Err(PlanError::TooDeep),
         Err(Exceeded::Operators | Exceeded::Postfix) => Err(PlanError::TooLong),
+        // Never under the plan's bounds, which count no tokens.
+        Err(Exceeded::Tokens) => Err(PlanError::TooLong),
     }
 }
 

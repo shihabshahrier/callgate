@@ -78,6 +78,11 @@ pub struct Bounds {
     /// The depth of the tree the parser builds: the scan's estimate is an
     /// early exit, and the caller measures the tree itself against it.
     pub depth: usize,
+    /// The tokens a script may have: every token but a comment, a line
+    /// break inside brackets or on a blank line, and the end. A consumer's
+    /// memory grows with statements and tokens, not bytes, so a long
+    /// string literal or a long comment is one token, or none.
+    pub tokens: usize,
 }
 
 impl Bounds {
@@ -89,11 +94,18 @@ impl Bounds {
     /// estimates at 1,804. The checker checks on a stack of its own named
     /// size (`callgate_typecheck::STACK_BYTES`), proven against the deepest
     /// scripts these bounds admit (ruling 8044945570 on #251).
+    ///
+    /// Its token bound keeps the checker within its address space (the
+    /// ruling on #251's 1 MiB finding): the checker holds about 2.4 MB a
+    /// KiB of short statements, so a 1 MiB script of them does not fit its
+    /// 832 MiB. Past the bound a script is not checked, as `bounds`, and
+    /// runs.
     pub const TYPE_CHECK: Bounds = Bounds {
         nesting: 200,
         operators: 1000,
         postfix: 250,
         depth: 2_000,
+        tokens: 100_000,
     };
 
     /// APP-001's plan extractor's bounds (D3 of the architect's review of
@@ -102,11 +114,14 @@ impl Bounds {
     /// is refused (fail closed). The depth bound is twice the chain bound
     /// and ten for each level of nesting, room for both chains at their
     /// bound under every level.
+    /// It counts no tokens: the plan reads a script of any size the 1 MiB
+    /// limit lets in.
     pub const PLAN: Bounds = Bounds {
         nesting: 200,
         operators: 10_000,
         postfix: 10_000,
         depth: 22_000,
+        tokens: usize::MAX,
     };
 }
 
@@ -121,6 +136,8 @@ pub enum Exceeded {
     Postfix,
     /// Its tree would be deeper than [`Bounds::depth`].
     Depth,
+    /// It has more tokens than [`Bounds::tokens`].
+    Tokens,
 }
 
 impl std::fmt::Display for Exceeded {
@@ -130,6 +147,7 @@ impl std::fmt::Display for Exceeded {
             Self::Operators => "an expression chains too many operators",
             Self::Postfix => "an expression chains too many attributes, calls or subscripts",
             Self::Depth => "its expressions nest too deep",
+            Self::Tokens => "it has too many tokens",
         })
     }
 }
