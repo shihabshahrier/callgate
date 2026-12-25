@@ -6016,6 +6016,9 @@ fn asking_tool(items: &[crate::approvals::PlanItem]) -> String {
 /// The error of a script whose plan a person refused, or nobody answered
 /// (APP-001): no call of it was made.
 fn plan_refused(run_id: &str, answer: &PlanAnswer) -> ModelError {
+    if let PlanAnswer::TooLarge(line) = answer {
+        return plan_too_large(run_id, *line);
+    }
     let (code, message, reason, approval_id) = match answer {
         PlanAnswer::Denied { approval_id } => (
             ErrorCode::ApprovalDenied,
@@ -6032,6 +6035,7 @@ fn plan_refused(run_id: &str, answer: &PlanAnswer) -> ModelError {
         PlanAnswer::Approved { .. }
         | PlanAnswer::Elsewhere { .. }
         | PlanAnswer::Unavailable
+        | PlanAnswer::TooLarge(_)
         | PlanAnswer::Stored { .. }
         | PlanAnswer::Failed(_) => (
             ErrorCode::ApprovalUnavailable,
@@ -6052,6 +6056,29 @@ fn plan_refused(run_id: &str, answer: &PlanAnswer) -> ModelError {
         "Do not run it again on your own; ask the user.",
     )
     .details(details)
+}
+
+/// The error of a script whose plan could not be asked about, since the site
+/// on `line`, its first, alone is larger than a request may be (#407).
+fn plan_too_large(run_id: &str, line: usize) -> ModelError {
+    let limit = crate::approvals::MAX_REQUEST_BYTES;
+    ModelError::new(
+        ErrorCode::ApprovalUnavailable,
+        format!(
+            "The script was not run: its plan needs a person's approval, and the request would \
+             pass {limit} bytes (1 MiB) with its first call alone, on line {line}."
+        ),
+        "A request names every rule and label that applies to a call, and this call has too many \
+         to show, so nobody was asked.",
+        "Do not run it again on your own; ask the user to make fewer rules or labels apply to \
+         that call.",
+    )
+    .details(json!({
+        "run_id": run_id,
+        "line": line,
+        "limit": "request_bytes",
+        "limit_bytes": limit,
+    }))
 }
 
 /// The error of a plan's retry whose script, or whose plan analyzed again,
@@ -8331,6 +8358,17 @@ mod tests {
                 .expect("refusals"),
             vec!["run_01".to_owned()],
             "the kept answer is not a refusal with its end"
+        );
+    }
+
+    /// #407: a plan whose first site no request can show is refused with
+    /// errors.md's second example of its code, to the byte.
+    #[test]
+    fn app_001_a_plan_too_large_to_ask_about_is_errors_md_golden() {
+        let error = plan_refused("run_1", &PlanAnswer::TooLarge(3));
+        assert_eq!(
+            error.text(),
+            crate::suspend::errors_md_example("approval_unavailable", 2)
         );
     }
 

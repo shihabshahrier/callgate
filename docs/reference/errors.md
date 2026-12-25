@@ -51,6 +51,12 @@ A script whose plan wait was stored (APP-001, #397) gets it too when the plan it
 approval_unavailable: `shop__orders_refund` needs a person's approval (rule `refunds-need-approval`). Refunds over 100 need a person. Do not retry this call; ask the user to make it, or to change the policy.
 ```
 
+A script gets it too when no request can show its plan (#407). A request's body is at most 1 MiB and never shows a call in part, so when the first call of the plan does not fit alone, because very many rules or labels apply to it, nobody is asked and the script does not run. `details` holds `run_id`, `line`, `limit` (`request_bytes`) and `limit_bytes`.
+
+```text
+approval_unavailable: The script was not run: its plan needs a person's approval, and the request would pass 1048576 bytes (1 MiB) with its first call alone, on line 3. A request names every rule and label that applies to a call, and this call has too many to show, so nobody was asked. Do not run it again on your own; ask the user to make fewer rules or labels apply to that call.
+```
+
 ### approval_expired
 
 The policy asked for a person's approval, and the request expired before anyone answered it (`[approvals] timeout`, 10 minutes by default). Pending approvals fail closed, so the call is refused (APP-003). A script sees it as a `PermissionError`.

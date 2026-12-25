@@ -41,7 +41,9 @@ use tokio::sync::Notify;
 use super::body::request_body;
 use super::callback::Callback;
 use super::mcp::McpChannel;
-use super::{Approvals, Asked, Called, Kind, Pending, PermitError, PlanItem, ResumeLine};
+use super::{
+    Approvals, Asked, Called, Kind, Pending, PermitError, PlanItem, RequestError, ResumeLine,
+};
 use crate::suspend::{LiveWait, Open, Suspend, Waits};
 
 /// How often a waiting call reads its request again, for an answer another
@@ -160,6 +162,9 @@ pub(crate) enum PlanAnswer {
     Elsewhere { approval_id: String },
     /// No request could be made or read.
     Unavailable,
+    /// The plan's first site, on this line of its script, is too large for
+    /// any request to show (#407): nobody was asked.
+    TooLarge(usize),
     /// The short wait passed with request `approval_id` still pending
     /// (#397): the run is stored, waiting for it, until `expires_at_ms`,
     /// and its next continuation (`resume_run`, a `requestState` retry or
@@ -171,6 +176,15 @@ pub(crate) enum PlanAnswer {
     /// The run could not be stored before its request (#397): no request
     /// exists, and the run stops with this error (`journal_error`).
     Failed(ModelError),
+}
+
+/// The answer for a plan of run `run_id` whose request was not made.
+fn plan_not_asked(run_id: &str, error: &RequestError) -> PlanAnswer {
+    tracing::warn!(run_id = %run_id, error = ?error, "a plan's approval request could not be made");
+    match error {
+        RequestError::SiteTooLarge(line) => PlanAnswer::TooLarge(*line),
+        _ => PlanAnswer::Unavailable,
+    }
 }
 
 /// How an ask ended.
@@ -818,19 +832,13 @@ impl Approver {
             // A stored run and its plan's request are written together,
             // all or none (ruling 4 on #218, N1 of the re-check of #368).
             Some(suspend) => {
-                let pending = match self.engine.prepare_plan(
-                    ask.run_id,
-                    ask.items,
-                    ask.summary,
-                    ask.script,
-                    now,
-                    true,
-                ) {
+                let pending = match self
+                    .engine
+                    .plan_request(ask.run_id, ask.items, ask.summary, ask.script, now, true)
+                    .await
+                {
                     Ok(pending) => pending,
-                    Err(error) => {
-                        tracing::warn!(run_id = %ask.run_id, error = ?error, "a plan's approval request could not be made");
-                        return PlanAnswer::Unavailable;
-                    }
+                    Err(error) => return plan_not_asked(ask.run_id, &error),
                 };
                 if let Err(error) = suspend.store_plan(&pending.row).await {
                     return PlanAnswer::Failed(error);
@@ -843,10 +851,7 @@ impl Approver {
                 .await
             {
                 Ok(pending) => pending,
-                Err(error) => {
-                    tracing::warn!(run_id = %ask.run_id, error = ?error, "a plan's approval request could not be made");
-                    return PlanAnswer::Unavailable;
-                }
+                Err(error) => return plan_not_asked(ask.run_id, &error),
             },
         };
         let approval_id = pending.approval_id.clone();
