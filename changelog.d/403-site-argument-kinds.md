@@ -12,4 +12,5 @@
   mapping as `**=`, which no property name can look like. A plan request made before this change
   still answers, but its sites offer no grant, and a retry of one whose site has positions is
   refused, since the plan it asked no longer matches. Two property names that would show alike, a
-  character and its escape's text or two long names cut alike, are now shown apart.
+  character and its escape's text or two long names cut alike, are now shown apart: a cut name
+  ends with 32 hex digits of the name's SHA-256.

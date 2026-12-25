@@ -837,9 +837,9 @@ pub struct Offer {
 /// - When two of the shown keys read the same, in the text (escaped, and
 ///   cut) or in the request's body, the item offers no grant (F6): what a
 ///   person reads and what is granted are one list. A key's own backslash
-///   is escaped and a cut key names its digest ([`shown_name`],
-///   [`key_text`]; #403), so that is only two cut keys whose digests
-///   collide.
+///   is escaped and a cut key names 32 hex digits of its digest
+///   ([`shown_name`], [`key_text`]; #403, #509), so no two keys read the
+///   same while that rule holds, and the check fails closed if it changes.
 pub fn offer_constraints(
     arguments: &Value,
     redacted: &HashSet<&str>,
@@ -867,10 +867,14 @@ pub fn offer_constraints_after(
     let mut keys: Vec<&String> = map.keys().collect();
     keys.sort_unstable();
     keys.truncate(budget);
+    // F6: two keys that read as one text offer no grant. A key's shown
+    // name is one-to-one ([`shown_name`], [`key_text`]), so this cannot
+    // fire while that holds; it stays so that the offer fails closed if the
+    // rule ever changes (A of the architect's delta read of #509).
     let mut texts = HashSet::new();
     let mut bodies = HashSet::new();
     for key in &keys {
-        if !texts.insert(key_shown(key)) || !bodies.insert(shown_name(key)) {
+        if !texts.insert(key_text(key)) || !bodies.insert(shown_name(key)) {
             return None;
         }
     }
@@ -992,13 +996,8 @@ pub fn offer_leaves_cut_after(
     })
 }
 
-/// A key as the request's text shows it.
-fn key_shown(key: &str) -> String {
-    key_text(key)
-}
-
 /// A key as a request's text shows it: [`cut`], quoted unless it is a
-/// word, and a cut key's note names the first 8 hex digits of its SHA-256
+/// word, and a cut key's note names the first 32 hex digits of its SHA-256
 /// ([`key_digest`]), so two keys cut alike stay apart in the text too.
 fn key_text(key: &str) -> String {
     cut_units_tagged(&escape_units(key), !is_word(key), Some(&key_digest(key)))
@@ -1800,9 +1799,12 @@ pub fn shown_key(key: &str) -> String {
 /// is made (the architect's addition to criterion 5 of #403, 8071700881):
 /// escaped by the fail-safe rule as a value is, and its own backslash too,
 /// so a name that is the text of an escape never reads as the character it
-/// escapes; cut as a value is, and a cut name ends `…` and the first 8 hex
-/// digits of its SHA-256, so two names cut alike stay apart. No two keys of
-/// one object share a shown name but by a digest collision.
+/// escapes; cut as a value is, and a cut name ends `…` and the first 32
+/// hex digits of its SHA-256 (A of the architect's delta read of #509).
+/// One-to-one by construction: a unit is at most 10 characters, so a cut
+/// name keeps at least 191 and is at least 224 characters long, longer
+/// than any name that is not cut (200 at most); and two cut names are
+/// equal only for a 128-bit collision of their digests.
 fn shown_name(key: &str) -> String {
     let units: Vec<String> = raw_chars(key)
         .map(|(c, raw)| match c {
@@ -1829,12 +1831,12 @@ fn shown_name(key: &str) -> String {
     shown
 }
 
-/// The first 8 hex digits of `key`'s SHA-256: what tells two keys cut
-/// alike apart ([`shown_name`], [`key_text`]).
+/// The first 32 hex digits (128 bits) of `key`'s SHA-256: what tells two
+/// keys cut alike apart ([`shown_name`], [`key_text`]).
 fn key_digest(key: &str) -> String {
     Sha256::digest(key.as_bytes())
         .iter()
-        .take(4)
+        .take(16)
         .map(|byte| format!("{byte:02x}"))
         .collect()
 }
