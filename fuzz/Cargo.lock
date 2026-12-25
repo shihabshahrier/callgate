@@ -775,6 +775,7 @@ dependencies = [
  "salsa-macro-rules",
  "salsa-macros",
  "serde_json",
+ "stacker",
 ]
 
 [[package]]
