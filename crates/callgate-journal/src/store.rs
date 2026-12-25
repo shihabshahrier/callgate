@@ -759,6 +759,7 @@ impl SqliteStore {
         crate::conversations::add_columns(&pool, "suspended", crate::suspended::ADDED).await?;
         crate::conversations::add_columns(&pool, "approval_spends", crate::approvals::ADDED)
             .await?;
+        crate::conversations::add_columns(&pool, "wal_restart", crate::checkpoint::ADDED).await?;
         let shared = if serving {
             Some(Arc::new(Shared::open(wal_path(path), &options).await?))
         } else {
@@ -2614,11 +2615,14 @@ mod tests {
             .expect("the pragma")
     }
 
-    /// The `-wal` file's checkpoint sequence (bytes 12 to 15 of its header),
-    /// which each restart of the WAL moves on; `None` without a header.
-    fn wal_checkpoint_sequence(wal: &Path) -> Option<u32> {
+    /// The `-wal` header's first salt (bytes 16 to 19); `None` without a
+    /// header. SQLite adds 1 to it at every restart of the WAL, whichever
+    /// connection makes it. The checkpoint sequence (bytes 12 to 15) is the
+    /// restarting connection's own count, so a restart by another of the
+    /// pool's connections can leave it as it was (#472).
+    fn wal_first_salt(wal: &Path) -> Option<u32> {
         let bytes = std::fs::read(wal).ok()?;
-        let field = bytes.get(12..16)?;
+        let field = bytes.get(16..20)?;
         Some(u32::from_be_bytes(field.try_into().ok()?))
     }
 
@@ -2830,7 +2834,7 @@ mod tests {
             sequence += 1;
             assert!(sequence < 1_000, "the WAL never passed B");
         }
-        let before = wal_checkpoint_sequence(&wal).expect("a WAL header");
+        let before = wal_first_salt(&wal).expect("a WAL header");
         sqlx::query("COMMIT")
             .execute(&mut reader)
             .await
@@ -2839,14 +2843,23 @@ mod tests {
         append_bytes(&store, sequence, 1 << 10).await;
 
         let deadline = std::time::Instant::now() + RESTARTED_WITHIN;
-        while wal_checkpoint_sequence(&wal) == Some(before) {
+        while wal_first_salt(&wal) == Some(before) {
             assert!(
                 std::time::Instant::now() < deadline,
                 "the WAL did not restart within {RESTARTED_WITHIN:?} of the reader letting go"
             );
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
-        let size = std::fs::metadata(&wal).expect("the -wal file").len();
+        // SQLite writes the restarted header first and cuts the file to
+        // `journal_size_limit` at the end of that commit, so a read between
+        // the two still sees the old size: the cut is waited for, at most
+        // 2 s, and the bound is asserted on the file as it is then.
+        let cut_by = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut size = std::fs::metadata(&wal).expect("the -wal file").len();
+        while size > limit && std::time::Instant::now() < cut_by {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            size = std::fs::metadata(&wal).expect("the -wal file").len();
+        }
         assert!(
             size <= limit,
             "the -wal file is {size} bytes after the restart, past journal_size_limit {limit}"
