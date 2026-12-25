@@ -2791,12 +2791,12 @@ impl Calls {
         // A person's refusal of the call before its run was suspended is
         // final: the policy now can make it stricter, never looser (A3 of
         // the review of #280).
-        let journaled = suspend.is_some_and(|suspend| suspend.stored.answer_journaled());
         // A request refused before the call (denied, expired) is journaled
-        // by `refused_before`, once.
+        // by `refused_before`, once, through `journal_answer_once`.
+        let hold = suspend.as_ref().map(|suspend| suspend.stored);
         let mut refused_before = false;
         if let (Some(approval_id), Some(approver)) = (resume, &self.approver)
-            && let Some(refused) = approver.refused_before(approval_id, journaled).await
+            && let Some(refused) = approver.refused_before(run_id, approval_id, hold).await
         {
             call = call.refused_before(refused);
             refused_before = true;
@@ -2878,18 +2878,19 @@ impl Calls {
         // path. gate.md: every request a person answered gets its
         // `approval` record once, whether or not its call is sent; so the
         // answer is journaled here, before the call's decision, and
-        // nothing is spent. A claimer that journaled it
-        // already, here or at its claim, is not repeated: the run's chain
-        // tells (`journal_answer_once`), and the claim's flag keeps the
-        // ask's own path from journaling it again.
-        if let (Some(approval_id), Some(suspend)) = (resume, suspend.as_ref())
+        // nothing is spent. It goes through `journal_answer_once`, the one
+        // way a stored run's request gets its record (the ruling on #503):
+        // the claim's set of requests, one entry for each, keeps any other
+        // path of this claim from journaling this request again, and the
+        // run's chain keeps it from journaling one an earlier claimer got
+        // stored. Another request's record of the batch stands in for none.
+        if let (Some(approval_id), Some(hold)) = (resume, hold)
             && self.approver.is_some()
             && !refused_before
-            && !suspend.stored.answer_journaled()
             && self.gate.asking(&call, &state).await.is_none()
-            && self.journal_answer_once(run_id, approval_id, None).await
         {
-            suspend.stored.set_answer_journaled();
+            self.journal_answer_once(run_id, approval_id, Some(hold), None)
+                .await;
         }
         let outcome = self.gate.check(&call, &state).await;
         // An ask names the call that first added each label of the taint
@@ -4277,6 +4278,17 @@ impl Begun<'_> {
     /// suspended, if it is one.
     pub(crate) fn resumed_from(&self) -> Option<&str> {
         self.resume
+    }
+
+    /// Its run's id.
+    pub(crate) fn run_id(&self) -> &str {
+        self.run_id
+    }
+
+    /// The claim's requests whose answers it journaled ([`RowHold`]), for
+    /// a call of a run that has a row.
+    pub(crate) fn hold(&self) -> Option<&RowHold> {
+        self.suspend.as_ref().map(|suspend| suspend.stored)
     }
 
     /// The code the caller gets when the gate denied the call at once;

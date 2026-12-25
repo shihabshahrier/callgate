@@ -22,7 +22,7 @@
 //!   its result's taint are what they would have been had it not waited.
 //!   The answer is kept on the run's row for every later resume.
 
-use callgate_journal::{ApprovalState, Held, RunEnd, SuspendedRow};
+use callgate_journal::{Held, RunEnd, SuspendedRow};
 use callgate_mcp::{CallContext, error_result};
 use callgate_proto::errors::{ErrorCode, ModelError};
 use rmcp::model::{CallToolResult, Tool};
@@ -35,9 +35,8 @@ use super::{
 use crate::listing::Lookup;
 use crate::recorded::{Recorded, Served};
 use crate::script::{
-    BeforeClaim, RowKind, before_claim, claimed, ended_answer, ending, joined,
-    journal_decided_once, kept_refusal, let_go, lost_claim, retried_row, take, take_retried,
-    waiting_run,
+    BeforeClaim, RowKind, before_claim, claimed, ended_answer, ending, joined, kept_refusal,
+    let_go, lost_claim, retried_row, take, take_retried, waiting_run,
 };
 use crate::sizes::Shaped;
 use crate::suspend::{
@@ -575,12 +574,8 @@ impl Calls {
         if let Some(claim) = claim {
             resumed.set_claim(claim);
         }
-        if self
-            .journal_answer_once(run_id, &stored.approval_id, Some(&recorded))
-            .await
-        {
-            resumed.set_answer_journaled();
-        }
+        self.journal_answer_once(run_id, &stored.approval_id, Some(&resumed), Some(&recorded))
+            .await;
         // The run goes on here, in the conversation it started in and the
         // resumer's (GAT-005, the ruling on #281), from the floor its stored
         // run kept. It joins them before anything is served from its
@@ -992,51 +987,26 @@ impl Calls {
     }
 
     /// Journals request `approval_id`'s answer in claimed run `run_id`
-    /// once, when it is decided (E of the architect's review of #396):
-    /// unless the run's chain holds its record, an earlier claimer having
-    /// got it stored. `recorded` is the chain already read and verified;
-    /// with none it is read here. Whether the call decided again must not
-    /// journal it: the answer is in the chain now, or the request could
-    /// not be read (N11). A request still pending past its expiry is not:
-    /// the call's decision expires it, and the expiry is journaled there.
+    /// once, when it is decided, through the approver's
+    /// [`journal_answer_once`](crate::approvals::Approver::journal_answer_once),
+    /// the one way a stored run's request gets its record (the ruling on
+    /// #503): `hold` is the claim's requests, `recorded` the chain already
+    /// read. `false` with no approver.
     pub(super) async fn journal_answer_once(
         &self,
         run_id: &str,
         approval_id: &str,
+        hold: Option<&RowHold>,
         recorded: Option<&Recorded>,
     ) -> bool {
-        let Some(approver) = self.approver() else {
-            return false;
-        };
-        let engine = approver.engine();
-        // The test stage `answer_journaling`: before the request is read.
-        crate::approvals::terminal::hold_if_asked("answer_journaling").await;
-        let request = match engine.row(approval_id).await {
-            Ok(Some(request)) if request.state != ApprovalState::Pending => request,
-            Ok(_) => return false,
-            // A failed read journals nothing, here or when the call is
-            // decided again (N11 of the architect's review of #396 at
-            // `7f02e192`): an earlier claimer may have stored the record,
-            // and a second `approval` record would then be in the chain.
-            Err(error) => {
-                tracing::warn!(run_id, approval_id, error = %error, "an approval request cannot be read");
-                return true;
+        match self.approver() {
+            Some(approver) => {
+                approver
+                    .journal_answer_once(run_id, approval_id, hold, recorded)
+                    .await
             }
-        };
-        let chain = match recorded {
-            Some(recorded) => Ok(recorded.holds_approval(approval_id)),
-            None => crate::recorded::approvals_recorded(&self.journal, run_id)
-                .await
-                .map(|recorded| recorded.contains(approval_id)),
-        };
-        let journaled = !matches!(chain, Ok(true));
-        journal_decided_once(engine, run_id, &request, engine.now_ms(), chain).await;
-        // The test stage `approval_journaled`, for the claimer that
-        // journaled it (C of the review at `d3c445c1`).
-        if journaled {
-            crate::script::approval_journaled(self).await;
+            None => false,
         }
-        true
     }
 
     /// Ends one-call run `row`, claimed, with `error`, its call not sent:
@@ -1061,7 +1031,7 @@ impl Calls {
         // still gets its request's answer, once (E of the architect's
         // review of #396); one ended at its call got it already.
         if !at_call {
-            self.journal_answer_once(&row.run_id, &row.approval_id, None)
+            self.journal_answer_once(&row.run_id, &row.approval_id, None, None)
                 .await;
         }
         let answer = error_result(error);

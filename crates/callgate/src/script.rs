@@ -1819,7 +1819,7 @@ impl Scripts {
                 return error_result(&store_unavailable(run_id));
             }
         }
-        approval_journaled(calls).await;
+        approval_journaled(calls.journal()).await;
         // A person refused the plan, or nobody answered it in time.
         let refused = match request.state {
             ApprovalState::Denied => Some(PlanAnswer::Denied {
@@ -3770,15 +3770,15 @@ pub(crate) async fn journal_decided_once(
 /// record is in the store, before the run goes on or ends, so a test can
 /// stop its claimer there. Without the feature it does nothing, and
 /// waits for no store.
-pub(crate) async fn approval_journaled(calls: &Calls) {
+pub(crate) async fn approval_journaled(journal: &callgate_journal::Journal) {
     #[cfg(feature = "test-hooks")]
     {
-        if calls.journal().flush().await.is_ok() {
+        if journal.flush().await.is_ok() {
             crate::approvals::terminal::hold_if_asked("approval_journaled").await;
         }
     }
     #[cfg(not(feature = "test-hooks"))]
-    let _ = calls;
+    let _ = journal;
 }
 
 /// Ends stored run `row`, whose every request refused its call (A3 and A8
@@ -3963,7 +3963,7 @@ async fn end_refused(
                 _ => {}
             }
         }
-        approval_journaled(calls).await;
+        approval_journaled(calls.journal()).await;
     }
     let error = if plan {
         plan_wait_refused(run_id, approval_id, refusal)
@@ -5546,7 +5546,9 @@ impl Host<'_> {
     /// though the call is not sent (R4 of the re-check of #291).
     async fn journal_unacted(&self, begun: &Begun<'_>) {
         if let (Some(approval_id), Some(approver)) = (begun.resumed_from(), self.calls.approver()) {
-            approver.journal_unacted(approval_id).await;
+            approver
+                .journal_unacted(begun.run_id(), approval_id, begun.hold())
+                .await;
         }
     }
 
