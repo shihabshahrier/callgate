@@ -1968,6 +1968,78 @@ async fn app_008_a_plan_answer_the_store_cannot_count_leaves_the_run_to_a_later_
     assert_eq!(setup.received("refund"), usize::from(approve));
 }
 
+#[rstest::rstest]
+#[case::denied("deny", "fail:add_conversation_denial")]
+#[case::approved("approve", "fail:reset_conversation_denials")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_a_live_plan_wait_whose_count_fails_leaves_the_stored_run_to_a_later_claimer(
+    #[case] verdict: &str,
+    #[case] fails: &str,
+) {
+    // Item 2c. One denial in c1 for the approval's case. The run is stored
+    // before its plan request goes out, and waits for it live, within its
+    // short wait; a person answers it there. The live wait's record is
+    // stored, and the store cannot count it. A row stores the run, so the
+    // live wait gives up: the run neither goes on nor ends, and the row is
+    // left to its lease. (Its `journal_error` stays with the client's call,
+    // which this 2026-07-28 client got as `input_required`: the test reads
+    // the store, and gives a run that goes on or ends 5 s to show.)
+    // (Mutant: the live count always says `Ok(())`, and the run ends or
+    // runs with its answer never counted.) The next `serve`'s
+    // `resume_run`, once the lease passed, counts it once.
+    let approve = verdict == "approve";
+    let setup = Setup::with("1h", "30s", false);
+    let (child, client) = setup.serve_failing("sweep_held", fails).await;
+    if approve {
+        blocked(&client).await;
+    }
+    let peer = client.peer().clone();
+    let asking = tokio::spawn(async move { peer.call_tool_once(execute()).await });
+    let (run, request) = setup.until_stored().await;
+    setup.answer(verdict, &request);
+    let recorded = std::time::Instant::now() + Duration::from_secs(20);
+    while setup.records(&run, &request).await.0 == 0 {
+        assert!(
+            std::time::Instant::now() < recorded,
+            "the live wait's record was not stored in 20 s"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let at_failure = (
+        setup.records(&run, &request).await,
+        setup.denials().await,
+        setup.received("refund"),
+    );
+    asking.abort();
+    stop(child, client).await;
+    assert_eq!(
+        at_failure,
+        ((1, 0, 0), i64::from(approve), 0),
+        "a live count the store could not make, yet the run ended or ran, or the count changed"
+    );
+    setup.lease_past(&run).await;
+    let (child, client) = setup.serve(Some("sweep_held")).await;
+    let ended = resume_run(&client, &run).await;
+    stop(child, client).await;
+    if approve {
+        refunded(&ended, "resume_run of the run the live wait left");
+    } else {
+        denied(&ended, "resume_run of the run the live wait left");
+    }
+    assert_eq!(
+        setup.records(&run, &request).await,
+        (1, 0, 1),
+        "the live wait's record, and the run's end, not once"
+    );
+    assert_eq!(
+        setup.denials().await,
+        i64::from(!approve),
+        "the answer was not counted once"
+    );
+    assert_eq!(setup.received("refund"), usize::from(approve));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_008_an_approved_plan_over_a_chain_that_does_not_verify_resets_nothing() {
     // One denial in c1. A person approves the stored plan while `serve` is
