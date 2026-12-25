@@ -5,7 +5,10 @@
 //! - **Bounds first.** The token pre-scan (`callgate_proto::prescan`)
 //!   refuses a script that nests or chains past [`Bounds::TYPE_CHECK`]
 //!   before anything recurses over it: the checker would overflow its stack
-//!   or run for minutes. Such a script is not checked, and runs unchecked.
+//!   or run for minutes. It refuses one with more tokens than the bound
+//!   too, before the parse: the checker's memory grows with them, and past
+//!   the bound it would not fit its address space (the ruling on #251's
+//!   1 MiB finding). Such a script is not checked, and runs unchecked.
 //!   Each stub section passes the same scan, measure and teardown before
 //!   its signatures are read or ty sees it, since its text comes from
 //!   server schemas: one past them is left out, and the others are checked

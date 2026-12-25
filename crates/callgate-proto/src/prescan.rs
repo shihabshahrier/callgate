@@ -59,6 +59,13 @@
 //!   recursion ([`crate::tree::measure`]), and refuses it past
 //!   [`Bounds::depth`] (#486).
 //!
+//! - **Tokens:** every token but a comment, a line break inside brackets or
+//!   on a blank line, and the end (the ruling on #251's 1 MiB finding). A
+//!   consumer's memory follows statements and tokens, not bytes: the type
+//!   checker holds about 2.4 MB a KiB of short statements, so a long string
+//!   literal or comment stays checked and a long run of statements does
+//!   not. The scan stops at the first token past the bound.
+//!
 //! The operator and chain counts are summed over the open brackets: a chain
 //! inside a call inside a chain deepens the tree by both. Every bound is
 //! deterministic: the same script passes or fails on any machine.
@@ -450,6 +457,8 @@ fn scan(source: &str, bounds: &Bounds) -> Result<usize, Exceeded> {
     };
     let mut depth = Depth::new();
     let mut deepest = 0;
+    // The tokens counted against `bounds.tokens`.
+    let mut tokens = 0usize;
     // Whether the last token ends a primary, which a postfix operation
     // continues.
     let mut primary = false;
@@ -461,6 +470,15 @@ fn scan(source: &str, bounds: &Bounds) -> Result<usize, Exceeded> {
     let mut openers: Vec<TokenKind> = Vec::new();
     loop {
         let kind = lexer.next_token();
+        if !matches!(
+            kind,
+            TokenKind::Comment | TokenKind::NonLogicalNewline | TokenKind::EndOfFile
+        ) {
+            tokens += 1;
+            if tokens > bounds.tokens {
+                return Err(Exceeded::Tokens);
+            }
+        }
         let mut ends_primary = false;
         // The depth a closing bracket's level reached, checked below with
         // what stays open around it.
