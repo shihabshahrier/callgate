@@ -1010,19 +1010,36 @@ mod tests {
 
     /// D-1 and D-2: every keyword as an operand: an operator after it is
     /// counted, in a lambda's default as anywhere, so a chain of
-    /// `bounds.operators + 1` of them is refused, at both callers' bounds.
+    /// `bounds.operators + 1` of them is refused, at both callers' bounds,
+    /// by the bound it reaches first. That is the operators' for most. Each
+    /// `as`, `elif`, `except`, `import` and `with` is also a node the depth
+    /// counts, and each `lambda` opens its parameters, so at the type
+    /// check's bounds their depth passes 2,000 before their operators pass
+    /// 1,000. At the plan's, only a `lambda` with a marker after it does,
+    /// since a `*`, `**` or `/` directly after `lambda` counts nothing.
     #[test]
     fn exe_005_every_keyword_as_an_operand_has_its_operators_counted() {
         for bounds in [Bounds::TYPE_CHECK, Bounds::PLAN] {
             for keyword in KEYWORDS {
                 for op in ["*", "**", "/", "+"] {
+                    let deeper = if bounds == Bounds::TYPE_CHECK {
+                        ["as", "elif", "except", "import", "with", "lambda"].contains(keyword)
+                    } else {
+                        *keyword == "lambda" && op != "+"
+                    };
+                    let expected = if deeper {
+                        Exceeded::Depth
+                    } else {
+                        Exceeded::Operators
+                    };
                     let terms = format!("{op}{keyword}").repeat(bounds.operators + 1);
                     for source in [
                         format!("x = {keyword}{terms}\n"),
                         format!("f = lambda a={keyword}{terms}: 0\n"),
                     ] {
-                        assert!(
-                            prescan(&source, &bounds).is_err(),
+                        assert_eq!(
+                            prescan(&source, &bounds),
+                            Err(expected),
                             "{keyword} {op} at {bounds:?}: {}",
                             &source[..40]
                         );
