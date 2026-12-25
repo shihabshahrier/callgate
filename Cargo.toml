@@ -123,6 +123,10 @@ unicode-normalization = "0.1.26"
 # monty, monty-types, monty-alloc and the ruff pins below together (ADR-013).
 monty = { version = "=1.7.0", default-features = false }
 monty-types = { version = "=1.7.0", default-features = false }
+# A stack of a named size on a confined process's main thread, allocated
+# before it is confined: the worker's (#495). Already in the lockfile,
+# through the parser's `stacker` feature.
+stacker = "0.1.25"
 # Integers of any size between JSON and the interpreter (the worker).
 num-bigint = "0.4.8"
 # The worker's global allocator, so Monty's memory limit holds (EXE-003).

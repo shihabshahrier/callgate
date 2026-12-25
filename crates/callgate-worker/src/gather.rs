@@ -26,7 +26,7 @@
 use std::collections::HashSet;
 
 use ruff_python_ast::visitor::{Visitor, walk_expr, walk_stmt};
-use ruff_python_ast::{Expr, Stmt};
+use ruff_python_ast::{Expr, ModModule, PySourceType, Stmt};
 use ruff_text_size::Ranged;
 
 /// The byte ranges of a script's calls whose value is a future.
@@ -39,13 +39,33 @@ pub(crate) struct FutureCalls {
 }
 
 impl FutureCalls {
-    /// The future calls of `code`. A script that does not parse has none:
-    /// Monty refuses it before any call.
+    /// The future calls of `code`. Its tree is measured before anything
+    /// walks it (#495, with `callgate_proto::tree`): a tree deeper than
+    /// [`crate::MAX_DEPTH`] is not walked, and keeps its depth for the
+    /// worker's answer. A script that does not parse has no futures: Monty
+    /// refuses it before any call. Every tree is then taken apart without
+    /// recursion, whatever its depth.
     pub(crate) fn of(code: &str) -> Self {
-        let Ok(parsed) = ruff_python_parser::parse_module(code) else {
-            return Self::default();
+        let parsed = ruff_python_parser::parse_unchecked_source(code, PySourceType::Python);
+        let depth = callgate_proto::tree::measure(parsed.syntax()).depth;
+        let read = if depth > crate::MAX_DEPTH {
+            Self {
+                too_deep: Some(depth),
+                ..Self::default()
+            }
+        } else if parsed.errors().is_empty() {
+            Self::walked(parsed.syntax())
+        } else {
+            Self::default()
         };
-        let body = &parsed.syntax().body;
+        callgate_proto::tree::teardown(parsed.into_syntax());
+        read
+    }
+
+    /// The future calls of `module`, a tree within [`crate::MAX_DEPTH`]
+    /// with no syntax error: two walks, which recurse once per level.
+    fn walked(module: &ModModule) -> Self {
+        let body = &module.body;
         let mut names = Names::default();
         for stmt in body {
             names.visit_stmt(stmt);
