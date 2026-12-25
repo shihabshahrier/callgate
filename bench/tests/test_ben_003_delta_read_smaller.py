@@ -168,7 +168,7 @@ def test_ben_003_a_logs_lines_that_are_not_json_are_counted(
     done, out = _run(tmp_path, monkeypatch, run_cli, READS, {})
     assert done.code == 0, done.err
     (record,) = results(out)
-    transcript = (out / record["raw"]["transcript"]["path"]).read_text(encoding="utf-8")
+    transcript = (out / record["transcript"]["path"]).read_text(encoding="utf-8")
     (end,) = [e for e in map(json.loads, transcript.splitlines()) if e["kind"] == "end"]
     assert end["log_lines_skipped"] == 0, end
 

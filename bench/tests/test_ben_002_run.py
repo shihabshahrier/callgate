@@ -71,7 +71,7 @@ if argv[:1] == ["ps"] or argv[:2] == ["network", "ls"]:
     sys.exit(0)
 if argv[:1] != ["run"]:
     sys.exit(125)
-valued = {"--network", "--cap-drop", "--security-opt", "--pids-limit", "--memory",
+valued = {"--network", "--cap-drop", "--security-opt", "--pids-limit", "--memory", "--cpus",
           "--user", "--mount", "--label", "--name"}
 mounts, i = {}, 1
 while i < len(argv) and argv[i].startswith("-"):

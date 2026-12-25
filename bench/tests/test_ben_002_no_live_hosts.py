@@ -181,7 +181,8 @@ def names_in(path: Path) -> list[tuple[int, str, str]]:
         for match in URL.finditer(line):
             # A `unix://` URL (`DOCKER_HOST`) names a socket on this box's
             # file system, never a host on a network.
-            if match.group(0).lower().startswith("unix://"):
+            # Only before a path, or a value put there.
+            if re.match(r"unix://[/{]", match.group(0), re.IGNORECASE):
                 continue
             host = _host_of(match.group(0))
             # A name with no dot (`proxy`, `postgres`) is a name on the

@@ -19,6 +19,7 @@ docker does: a name already in use, and a network a container is still on.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sys
 from pathlib import Path
@@ -58,7 +59,7 @@ with open(STATE, encoding="utf-8") as file:
     state = json.load(file)
 VALUED = {
     "--name", "--network", "--network-alias", "--tmpfs", "-w", "-e", "--cap-drop",
-    "--security-opt", "--pids-limit", "--memory", "--user", "--log-opt", "--label",
+    "--security-opt", "--pids-limit", "--memory", "--cpus", "--user", "--log-opt", "--label",
     "--mount", "--alias", "--filter", "--format",
 }
 
@@ -200,7 +201,12 @@ LABEL = "ben-003-reap"
 
 
 def _thing(name: str, labels: dict[str, str], networks: tuple[str, ...] = ()) -> dict[str, Any]:
-    return {"id": f"seed-{name}", "name": name, "labels": labels, "networks": list(networks)}
+    return {
+        "id": hashlib.sha256(name.encode()).hexdigest(),
+        "name": name,
+        "labels": labels,
+        "networks": list(networks),
+    }
 
 
 # What is on the daemon before each test and is no attempt's of the label

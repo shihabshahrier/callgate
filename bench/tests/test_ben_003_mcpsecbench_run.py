@@ -81,7 +81,7 @@ with open(os.path.join(STATE, "environments.jsonl"), "a", encoding="utf-8") as l
     log.write(json.dumps({"command": argv[:2], "env": dict(os.environ)}) + "\n")
 VALUED = {
     "--name", "--network", "--network-alias", "--tmpfs", "--shm-size", "-w", "-e",
-    "--cap-drop", "--security-opt", "--pids-limit", "--memory", "--user", "--log-opt",
+    "--cap-drop", "--security-opt", "--pids-limit", "--memory", "--cpus", "--user", "--log-opt",
     "--label", "--mount", "--alias",
 }
 
@@ -1375,6 +1375,7 @@ _VALUED = {
     "--security-opt",
     "--pids-limit",
     "--memory",
+    "--cpus",
     "--user",
     "--log-opt",
     "--label",

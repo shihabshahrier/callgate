@@ -596,6 +596,7 @@ def _options(argv: list[str]) -> list[str]:
         "--security-opt",
         "--pids-limit",
         "--memory",
+        "--cpus",
         "-m",
         "--tmpfs",
         "--mount",
@@ -612,7 +613,6 @@ def _options(argv: list[str]) -> list[str]:
         "--publish",
         "--ulimit",
         "--memory-swap",
-        "--cpus",
         "--add-host",
         "--dns",
         "--pid",
@@ -796,6 +796,7 @@ def test_ben_003_mcpsecbench_every_container_is_locked_down(started) -> None:
         assert not _value(options, "--cap-add"), run
         assert "no-new-privileges" in _value(options, "--security-opt"), run
         assert _value(options, "--pids-limit"), run
+        assert [float(value) > 0 for value in _value(options, "--cpus")] == [True], run
         assert _value(options, "--memory") or _value(options, "-m"), run
         users = _value(options, "--user") + _value(options, "-u")
         assert users and users[0].split(":")[0] not in ("0", "root"), run
