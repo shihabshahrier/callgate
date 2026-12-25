@@ -318,3 +318,45 @@ def test_ben_001_plan_md_defines_latency_harness_and_after_ms() -> None:
         "harness_ms"
     ]
     assert "`judge_ms` and `harness_ms` add up to its `latency_ms`" not in text
+
+
+def test_ben_001_an_attempt_that_never_got_ready_has_no_after_ms(
+    run_cli, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The tester's point 2 on #496: a dogfood attempt whose pin fails never
+    # reaches the model's loop. Its record has no `after_ms` (null) and no
+    # `setup_ms`, and its whole time is `latency_ms`, the work after the
+    # pin included (its journal read here waits 1 s). The report's count of
+    # records from before #492 (`after_in_latency`) does not take it: its
+    # key is there, null.
+    from callgate_bench import report
+
+    async def pin(self: Any, directory: Path, config_path: Path) -> str | None:
+        return "error: a pin that fails, for #492"
+
+    read = runner.Runner.journal
+
+    async def journal(self: Any, directory: Path) -> Any:
+        await asyncio.sleep(1.0)
+        return await read(self, directory)
+
+    monkeypatch.setattr(runner.Runner, "pin", pin)
+    monkeypatch.setattr(runner.Runner, "journal", journal)
+    wrapper, _ = callgate_wrapper(tmp_path / "bin", real_callgate())
+    monkeypatch.setenv("CALLGATE_BIN", str(wrapper))
+    monkeypatch.setenv(KEY_VARIABLES[ANTHROPIC], CANARY_KEYS[ANTHROPIC])
+    chosen = _single_tasks(1)
+    with FakeProvider(reference_model(chosen)) as fake:
+        round_path = dogfood_round(tmp_path / "round", fake, task_ids=[t.id for t in chosen])
+        out = tmp_path / "results"
+        run_cli("run", "--results", out, round_path)
+        assert fake.model_requests() == [], "the model was asked though the pin failed"
+    (record,) = results(out)
+    assert "a pin that fails" in (record["harness_error"] or ""), record["harness_error"]
+    efficiency = record["efficiency"]
+    assert "after_ms" in efficiency and efficiency["after_ms"] is None, efficiency
+    assert efficiency["setup_ms"] is None, efficiency
+    assert efficiency["catalog_ms"] is None, efficiency
+    assert efficiency["latency_ms"] >= 1000, efficiency
+    _adds_up(efficiency)
+    assert report._efficiency([record])["after_in_latency"] == 0
