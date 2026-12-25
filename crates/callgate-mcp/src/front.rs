@@ -252,7 +252,8 @@ pub type InputSender = tokio::sync::watch::Sender<Option<rmcp::model::InputRequi
 /// It also says when the call is suspending (#429): it gave up a wait for
 /// good, so it has nothing left to wait for a person on, and it stores its
 /// run and ends. A retry that drives the call waits for that end for a
-/// bounded time only from then on ([`StoredWaits::until_suspending`]).
+/// bounded time from then on ([`StoredWaits::until_suspending`]): the bound
+/// runs from the mark, not from the retry (item 2 of the review of #469).
 #[derive(Clone, Debug, Default)]
 pub struct StoredWaits(Arc<Waits>);
 
@@ -261,8 +262,9 @@ pub struct StoredWaits(Arc<Waits>);
 struct Waits {
     /// The requests the call noted.
     noted: std::sync::Mutex<Vec<String>>,
-    /// Set once the call is suspending; never cleared.
-    suspending: std::sync::atomic::AtomicBool,
+    /// When the call became suspending, on tokio's clock: set once, by the
+    /// first mark, and never cleared.
+    suspending: std::sync::OnceLock<tokio::time::Instant>,
     /// Wakes [`StoredWaits::until_suspending`] once the mark is set.
     marked: tokio::sync::Notify,
 }
@@ -290,25 +292,30 @@ impl StoredWaits {
     }
 
     /// The call gave up a wait for good: it stores its run and ends, with
-    /// nothing left to wait for a person on (#429).
+    /// nothing left to wait for a person on (#429). The first mark's time
+    /// is kept; a later mark changes nothing.
     pub fn suspending(&self) {
-        self.0
-            .suspending
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let _ = self.0.suspending.set(tokio::time::Instant::now());
         self.0.marked.notify_waiters();
     }
 
+    /// When the call became suspending ([`StoredWaits::suspending`]), if it
+    /// has.
+    pub fn suspending_since(&self) -> Option<tokio::time::Instant> {
+        self.0.suspending.get().copied()
+    }
+
     /// Resolves once the call is suspending ([`StoredWaits::suspending`]),
-    /// at once if it is already.
-    pub async fn until_suspending(&self) {
+    /// at once if it is already, with when it became so.
+    pub async fn until_suspending(&self) -> tokio::time::Instant {
         loop {
             let marked = self.0.marked.notified();
             tokio::pin!(marked);
             // Registered before the mark is read, so a mark set in between
             // still wakes it.
             marked.as_mut().enable();
-            if self.0.suspending.load(std::sync::atomic::Ordering::SeqCst) {
-                return;
+            if let Some(since) = self.suspending_since() {
+                return since;
             }
             marked.await;
         }
@@ -1339,8 +1346,9 @@ mod tests {
     use super::StoredWaits;
 
     /// #429: a retry's bound starts once the call is suspending. The wait
-    /// for it resolves on the mark, at once when it is set already, on a
-    /// note too, and a note taken back leaves the call suspending.
+    /// for it resolves on the mark, at once when it is set already, with the
+    /// first mark's time, which a later mark keeps; on a note too, and a
+    /// note taken back leaves the call suspending.
     #[tokio::test]
     async fn app_002_until_suspending_resolves_once_the_call_is_suspending() {
         let short = std::time::Duration::from_millis(50);
@@ -1356,9 +1364,18 @@ mod tests {
             .await
             .expect("the mark wakes the wait")
             .expect("the wait's task");
-        tokio::time::timeout(short, waits.until_suspending())
+        let since = tokio::time::timeout(short, waits.until_suspending())
             .await
             .expect("at once once marked");
+        // The bound runs from the first mark (item 2 of the review of
+        // #469): a later mark, as a note makes, keeps its time.
+        tokio::time::sleep(short).await;
+        waits.note("ap_0");
+        assert_eq!(
+            waits.suspending_since(),
+            Some(since),
+            "a later mark moved it"
+        );
 
         let noted = StoredWaits::default();
         assert!(
