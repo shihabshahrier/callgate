@@ -315,14 +315,21 @@ async fn app_001_an_ask_on_a_property_named_like_a_marker_is_certain_at_the_prev
 /// A site with a position and the property `#1`, or with a `**mapping` and
 /// the property `**`, shows both, in the request's JSON, in its text and in
 /// the journal's `approval` record. Before #403 both are keyed alike and
-/// the request shows one of them.
+/// the request shows one of them. The text shows a dynamic argument's
+/// expression quoted, `dynamic("m")` (R4 of the re-check of #288), and the
+/// JSON and the record as `"dynamic(m)"`.
 #[rstest::rstest]
-#[case::position_and_property("svc.mark('pos-value', _1='kw-value')\n", "pos-value")]
-#[case::mapping_and_property("m = {'to': 'c'}\nsvc.mark(**m, __='kw-value')\n", "dynamic(m)")]
+#[case::position_and_property("svc.mark('pos-value', _1='kw-value')\n", "pos-value", "pos-value")]
+#[case::mapping_and_property(
+    "m = {'to': 'c'}\nsvc.mark(**m, __='kw-value')\n",
+    "dynamic(m)",
+    "dynamic(\"m\")"
+)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_001_a_site_with_a_marker_and_a_property_named_like_it_shows_both(
     #[case] code: &str,
     #[case] other: &str,
+    #[case] other_in_text: &str,
 ) {
     let setup = Setup::new(ASK_EVERY_MARK);
     let (item, request) = setup.plan_item(code).await;
@@ -334,8 +341,8 @@ async fn app_001_a_site_with_a_marker_and_a_property_named_like_it_shows_both(
     );
     let text = request["text"].as_str().expect("the request's text");
     assert!(
-        text.contains("kw-value") && text.contains(other),
-        "the text does not show both `kw-value` and `{other}`: {text}"
+        text.contains("kw-value") && text.contains(other_in_text),
+        "the text does not show both `kw-value` and `{other_in_text}`: {text}"
     );
     assert_eq!(records.len(), 1, "{records:?}");
     let recorded = records[0].to_string();
