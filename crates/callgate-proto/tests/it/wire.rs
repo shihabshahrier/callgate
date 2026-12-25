@@ -380,3 +380,82 @@ fn exe_003_wire_failed_limit_goes_with_kind_limit_only() {
         );
     }
 }
+
+/// Condition 5 of the ruling on #495 (8072097425): `too_deep` is decoded
+/// strictly. The worker is untrusted, and the host words the answer itself
+/// from the depth, so a `too_deep` failure carries exactly a depth past
+/// `tree::MAX_DEPTH`, in canonical decimal, and nothing a run would have
+/// left: no line, no output, no limit.
+#[test]
+fn exe_001_a_too_deep_failure_is_decoded_strictly() {
+    let bound = callgate_proto::tree::MAX_DEPTH;
+    let failed = |message: &str, line: Option<u32>, partial_output: &str| {
+        WorkerMessage::Failed {
+            kind: FailureKind::TooDeep,
+            message: message.into(),
+            line,
+            partial_output: partial_output.into(),
+            limit: None,
+        }
+        .encode()
+        .expect("encode")
+    };
+    for depth in [bound + 1, 30_003, 1_048_576] {
+        let frame = failed(&depth.to_string(), None, "");
+        let (decoded, used) = callgate_proto::decode_worker_message(&frame)
+            .expect("decode")
+            .expect("a whole frame");
+        assert_eq!(used, frame.len());
+        assert_eq!(
+            decoded,
+            WorkerMessage::Failed {
+                kind: FailureKind::TooDeep,
+                message: depth.to_string(),
+                line: None,
+                partial_output: String::new(),
+                limit: None,
+            }
+        );
+    }
+    let at_bound = bound.to_string();
+    let zero_led = format!("0{}", bound + 1);
+    let signed = format!("+{}", bound + 1);
+    let spaced = format!("{} ", bound + 1);
+    let worded = format!("its syntax tree is {} levels deep", bound + 1);
+    let past_usize = format!("{}0", usize::MAX);
+    let refused = [
+        ("no depth", failed("", None, "")),
+        ("not a number", failed("deep", None, "")),
+        ("the bound itself", failed(&at_bound, None, "")),
+        ("a small depth", failed("1", None, "")),
+        ("a leading zero", failed(&zero_led, None, "")),
+        ("a sign", failed(&signed, None, "")),
+        ("a space", failed(&spaced, None, "")),
+        ("words", failed(&worded, None, "")),
+        ("past usize", failed(&past_usize, None, "")),
+        ("a line", failed("22001", Some(1), "")),
+        ("output", failed("22001", None, "printed\n")),
+        (
+            "a limit",
+            WorkerMessage::Failed {
+                kind: FailureKind::TooDeep,
+                message: "22001".into(),
+                line: None,
+                partial_output: String::new(),
+                limit: Some(LimitKind::Memory),
+            }
+            .encode()
+            .expect("encode"),
+        ),
+    ];
+    for (case, frame) in refused {
+        let decoded = callgate_proto::decode_worker_message(&frame);
+        assert!(
+            matches!(
+                decoded,
+                Err(callgate_proto::ProtocolError::Malformed { .. })
+            ),
+            "{case}: {decoded:?}"
+        );
+    }
+}
