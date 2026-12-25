@@ -1801,6 +1801,63 @@ async fn app_008_a_plans_request_that_cannot_be_read_leaves_the_run_to_a_later_c
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_a_plan_approved_between_its_read_and_its_expiry_ends_as_approved_and_unused() {
+    // Item 3 of the delta read of #444 at `e1aa31fa`: one denial in c1; a
+    // stored plan past its expiry, read pending by `resume_run`'s end
+    // (`expiry_read`). A person approves it before the expiry is made (the
+    // test clock is set back for the approval), so the expiry does not
+    // take effect here, and the end reads it again: approved, past its
+    // expiry, never used. The run ends `approval_expired` with the text of
+    // an approval left unused, not one that says nobody answered. The
+    // approval's record is journaled once, and it resets c1, as an
+    // approval left unused does.
+    let setup = Setup::with("60s", "0s", true);
+    let (child, client) = setup.serve(Some("sweep_held")).await;
+    blocked(&client).await;
+    let (run, request, _) = setup.stored_plan(&client).await;
+    stop(child, client).await;
+    setup.set_clock(61);
+    let (child, client) = setup.serve(Some("expiry_read,sweep_held")).await;
+    let peer = client.peer().clone();
+    let run_id = run.clone();
+    let resuming = tokio::spawn(async move {
+        peer.call_tool_once(params("resume_run", json!({"run_id": run_id})))
+            .await
+    });
+    setup.held("expiry_read").await;
+    setup.set_clock(30);
+    setup.answer("approve", &request);
+    setup.set_clock(61);
+    setup.release("expiry_read");
+    let ended = answered(resuming, "resume_run").await;
+    stop(child, client).await;
+    expired(
+        &ended,
+        "resume_run of the plan approved before its expiry took effect",
+    );
+    assert!(
+        texts(&ended).contains("its plan was approved"),
+        "an approval that came, answered as none: {}",
+        texts(&ended)
+    );
+    assert_eq!(
+        end_code(&setup, &run).await.as_deref(),
+        Some("approval_expired")
+    );
+    assert_eq!(
+        setup.records(&run, &request).await,
+        (1, 0, 1),
+        "the approval's record, and the run's end, not once"
+    );
+    assert_eq!(
+        setup.denials().await,
+        0,
+        "the approval left unused did not reset c1"
+    );
+    assert_eq!(setup.received("refund"), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_008_an_approved_plan_over_a_chain_that_does_not_verify_resets_nothing() {
     // One denial in c1. A person approves the stored plan while `serve` is
     // down, and the run's chain is then changed in the store. The next
