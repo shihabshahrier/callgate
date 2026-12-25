@@ -354,3 +354,61 @@ pub async fn approve_plan(callgate: impl Fn(&[&str]) -> Run) -> (String, String)
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
+
+/// The pids of the processes whose command line holds `pattern`. `pgrep`
+/// ends with 1 when none does; any other failure is its own, and fails the
+/// test instead of reading as none (#489).
+#[cfg(unix)]
+pub fn processes(pattern: &str) -> Vec<String> {
+    let out = std::process::Command::new("pgrep")
+        .args(["-f", pattern])
+        .output()
+        .expect("pgrep");
+    assert!(
+        matches!(out.status.code(), Some(0 | 1)),
+        "pgrep -f {pattern:?} failed: {}: {}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout)
+        .split_whitespace()
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Whether a process whose command line holds `pattern` runs within
+/// `within`. A wrapper's `sleep <mark> &` is the wrapper's own copy until
+/// that copy runs `sleep`, which on a loaded machine may be after the
+/// server the wrapper became has answered (#489).
+#[cfg(unix)]
+pub fn runs_within(pattern: &str, within: std::time::Duration) -> bool {
+    let deadline = std::time::Instant::now() + within;
+    loop {
+        if !processes(pattern).is_empty() {
+            return true;
+        }
+        if std::time::Instant::now() > deadline {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+/// The pids of processes whose command line holds `pattern`, after they
+/// had `within` to go; then any left are killed, so a failure leaves none.
+#[cfg(unix)]
+pub fn left_after(pattern: &str, within: std::time::Duration) -> Vec<String> {
+    let deadline = std::time::Instant::now() + within;
+    loop {
+        let pids = processes(pattern);
+        if pids.is_empty() || std::time::Instant::now() > deadline {
+            for pid in &pids {
+                let _ = std::process::Command::new("kill")
+                    .args(["-9", pid])
+                    .status();
+            }
+            return pids;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
