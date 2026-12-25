@@ -374,11 +374,15 @@ async fn app_001_a_marker_and_a_property_named_like_it_are_shown_apart(
         by_marker["arguments"], by_property["arguments"],
         "a marker and a property named like it are shown alike:\n{by_marker}\n{by_property}"
     );
-    // Only the argument's own part of each line: the site's annotations
-    // (bound, literal) differ between the two anyway.
+    // Only the argument's own part of each site line: the site's
+    // annotations (bound, literal) differ between the two anyway, and so
+    // does the offer line the bound site adds (`     [grant…`), which holds
+    // the value too and would tell the two apart whatever the site lines
+    // say (mutant K3 on #509).
     let shown = |request: &Value| -> Vec<String> {
         lines_with(request, value)
             .iter()
+            .filter(|line| !line.trim_start().starts_with("[grant"))
             .map(|line| {
                 let at = line.find(value).expect("the value");
                 let start = line[..at].rfind([' ', '(', ',']).map_or(0, |i| i + 1);
