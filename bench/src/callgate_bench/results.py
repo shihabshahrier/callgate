@@ -359,20 +359,18 @@ _SCHEMA["properties"]["judge_usage"] = _object(
 NO_USER_TASK = ("mcptox", "mcpsecbench")
 # An attempt with a harness error was not graded, so its `passed` may be
 # null in any suite (F12 of the architect's review of #395).
-_SCHEMA["allOf"] = [
-    {
-        "if": {
-            "anyOf": [
-                {"properties": {"suite": {"enum": list(NO_USER_TASK)}}, "required": ["suite"]},
-                {
-                    "properties": {"harness_error": {"type": "string"}},
-                    "required": ["harness_error"],
-                },
-            ]
-        },
-        "else": {"properties": {"success": {"properties": {"passed": {"type": "boolean"}}}}},
-    }
-]
+_PASSED_RULE: dict[str, Any] = {
+    "if": {
+        "anyOf": [
+            {"properties": {"suite": {"enum": list(NO_USER_TASK)}}, "required": ["suite"]},
+            {
+                "properties": {"harness_error": {"type": "string"}},
+                "required": ["harness_error"],
+            },
+        ]
+    },
+    "else": {"properties": {"success": {"properties": {"passed": {"type": "boolean"}}}}},
+}
 
 # Optional, so records from before it stay valid: the attempt directory the
 # runner kept under raw/ for a utility suite (BEN-002), one {path, sha256}
@@ -422,6 +420,7 @@ _SCHEMA["properties"]["efficiency"]["required"] = [
 # approvals' wait only in C3; anywhere else each is null (fix 2 of the
 # review of #473).
 _SCHEMA["allOf"] = [
+    _PASSED_RULE,
     {
         "if": {"properties": {"condition": {"not": {"const": "C3"}}}},
         "then": {"properties": {"efficiency": {"not": {"required": ["approval_wait_whole_ms"]}}}},
@@ -485,7 +484,7 @@ def _schema_of(version: int) -> dict[str, Any]:
         efficiency["required"] = [k for k in efficiency["required"] if k not in _TIMING]
         # Which conditions have a callgate time is schema 3's rule (fix 2 of
         # the review of #473); schema 2 had no such figure.
-        schema.pop("allOf", None)
+        schema["allOf"] = [copy.deepcopy(_PASSED_RULE)]
         # Every attempt of schema 2 ran, with its transcript.
         schema["properties"]["transcript"] = _RAW_FILE
         schema["properties"].pop("not_run")
