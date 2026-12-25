@@ -8641,3 +8641,152 @@ async fn app_006_a_stale_claimers_conclude_journals_nothing() {
         "each call sent once"
     );
 }
+
+/// Which of #435 part 3's two places ends the run: `end_refused` for a
+/// denied request, `end_claimed_missing` for a request with no row.
+#[derive(Debug, Clone, Copy)]
+enum Ending {
+    Refused,
+    Missing,
+}
+
+/// Every request row in the store, by id, as its data reads.
+async fn request_rows(dir: &Path) -> Vec<(String, String)> {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(dir.join("journal.db")))
+        .await
+        .expect("open the store");
+    let rows = sqlx::query_as("SELECT approval_id, data FROM approvals ORDER BY approval_id")
+        .fetch_all(&pool)
+        .await
+        .expect("the requests");
+    pool.close().await;
+    rows
+}
+
+/// #435 part 3 (ruling (a), 8073866823): a claimer that ends a stored run
+/// it does not run writes for it only while the store says the run is
+/// still its claim, checked before its first write after the chain read.
+///
+/// [`TWO_REFUNDS`] is stored waiting on its two requests. Its second is
+/// approved, or left pending. A `serve` runs with the stage
+/// `ending_chain_read`; the clock passes the requests' hour (a sweep ends
+/// a run only once no request of it is open or approved in time), and the
+/// first request is denied (or its row removed). Claimer A, that `serve`'s
+/// sweep, ends the run and is held right after it read the run's chain,
+/// which has no end and no `approval` record yet. The clock passes A's lease,
+/// and claimer B, the start sweep of another `serve`, ends the run
+/// (`approval_denied`, or `request_missing`) and settles both requests:
+/// it journals each decided request's `approval` record once, and expires
+/// or closes a pending one. A is released. Before the fix it journals the
+/// `approval` records again from its own read of the chain, and only then
+/// finds the run is no longer its claim.
+///
+/// Required: one end; each request's `approval` record at most once;
+/// nothing journaled after B's end; every request row as B left it; no
+/// refund sent. With the second request pending and the first one's row
+/// gone, B closes the second, and A, finding it closed, writes nothing
+/// today: that case is the guard.
+#[rstest::rstest]
+#[case::refused_sibling_approved(Ending::Refused, true)]
+#[case::refused_sibling_pending(Ending::Refused, false)]
+#[case::missing_sibling_approved(Ending::Missing, true)]
+#[case::missing_sibling_pending(Ending::Missing, false)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_claimer_held_after_its_chain_read_writes_nothing_for_a_run_a_newer_claimer_ended(
+    #[case] ending: Ending,
+    #[case] approved: bool,
+) {
+    let what = format!(
+        "{ending:?}, the other request {}",
+        if approved { "approved" } else { "pending" }
+    );
+    let setup = Setup::new("code", "0s");
+    let clock = setup.path().join("clock");
+    set_clock(&clock, 0);
+    let holds = setup.path().join("holds");
+    std::fs::create_dir(&holds).expect("the holds directory");
+    let timed = ("CALLGATE_TEST_CLOCK", clock.to_str().expect("a UTF-8 path"));
+    let (child, client) = setup.serve_with(&[timed]).await;
+    let stored = call_within(
+        PAST_THE_SHORT_WAIT,
+        &client,
+        Some("c1"),
+        "execute_code",
+        json!({"code": TWO_REFUNDS}),
+    )
+    .await;
+    // Two requests: `waiting` reads one request's answer only.
+    assert_eq!(code_of(&stored), "approval_pending", "{what}: {stored}");
+    let run = stored["structuredContent"]["details"]["run_id"]
+        .as_str()
+        .expect("run_id")
+        .to_owned();
+    setup.wait_pending(2).await;
+    setup.suspended(&run).await;
+    stop(child, client).await;
+    let (first, second) = requests_by_order(setup.path(), &run).await;
+    if approved {
+        setup.approve(&second).await;
+    }
+
+    let hook = format!("hold:ending_chain_read:{}", holds.display());
+    let (a_child, a_client) = setup
+        .serve_with(&[timed, ("CALLGATE_TEST_STORE", hook.as_str())])
+        .await;
+    set_clock(&clock, 3_700);
+    match ending {
+        Ending::Refused => setup.deny(&first).await,
+        Ending::Missing => remove_request(setup.path(), &first).await,
+    }
+    let held = holds.join("ending_chain_read-held");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !held.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "{what}: A's sweep never reached ending_chain_read"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    set_clock(&clock, 8_000);
+    let (child, client) = setup.serve_with(&[timed]).await;
+    stop(child, client).await;
+    let ended = ends(setup.path(), &run).await;
+    let settled = chain(setup.path(), &run).await;
+    let rows = request_rows(setup.path()).await;
+    std::fs::write(holds.join("ending_chain_read-release"), b"").expect("release");
+    stop(a_child, a_client).await;
+    let after = chain(setup.path(), &run).await;
+
+    assert_eq!(ended.len(), 1, "{what}: B's end: {ended:?}");
+    match ending {
+        Ending::Refused => assert_eq!(ended[0]["code"], "approval_denied", "{what}: {ended:?}"),
+        Ending::Missing => assert_eq!(ended[0]["cause"], "request_missing", "{what}: {ended:?}"),
+    }
+    for id in [&first, &second] {
+        let records: Vec<&Value> = after
+            .iter()
+            .filter(|(kind, data)| {
+                *kind == callgate_journal::EntryKind::Approval && data["approval_id"] == id.as_str()
+            })
+            .map(|(_, data)| data)
+            .collect();
+        assert!(
+            records.len() <= 1,
+            "{what}: request {id}'s `approval` record journaled again: {records:#?}"
+        );
+    }
+    let added = after.get(settled.len()..).unwrap_or_default();
+    assert!(
+        added.is_empty(),
+        "{what}: A journaled after B's end: {added:#?}"
+    );
+    assert_eq!(after, settled, "{what}: the chain changed after B's end");
+    assert_eq!(
+        request_rows(setup.path()).await,
+        rows,
+        "{what}: A changed a request B settled"
+    );
+    assert_eq!(setup.called("refund"), 0, "{what}: a refund was sent");
+}
