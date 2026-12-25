@@ -2414,23 +2414,9 @@ async fn app_008_a_denied_stored_run_counts_without_a_resume() {
 
 /// The denials conversation `key` has counted, as the store holds them.
 async fn denials_counted(setup: &Setup, key: &str) -> Option<i64> {
-    let pool = sqlx::sqlite::SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect_with(
-            sqlx::sqlite::SqliteConnectOptions::new()
-                .filename(setup.path().join("journal.db"))
-                .read_only(true),
-        )
-        .await
-        .expect("open the store read-only");
-    let counted = sqlx::query_scalar("SELECT denials FROM conversations WHERE key = ?")
-        .bind(key)
-        .fetch_optional(&pool)
-        .await
-        .expect("read the conversation");
-    pool.close().await;
-    counted
+    crate::support::denials_counted(setup.path(), key).await
 }
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_008_a_sweep_counts_each_refused_request_of_a_stored_batch() {
     // Ruling 2 on #291 (`end_refused`): [ask 1, ask 2], both denied after

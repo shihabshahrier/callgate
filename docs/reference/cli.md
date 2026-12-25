@@ -213,7 +213,7 @@ Without `--json`: the run, its script (redacted), each call in order with its ar
  "output": "Crash on start\n"}
 ```
 
-- `run` has the list's fields, then `language` (`python`; `null` for a direct or passthrough call), `tier`, `script_hash` (the SHA-256 of the whole script, redacted) and `output_size` (bytes of the answer the client got). A script longer than 1 MiB is kept only to its first 1 MiB; `run` then also has `"script_truncated": true` and `script_bytes`, the size in bytes of the whole script after redaction.
+- `run` has the list's fields, then `language` (`python`; `null` for a direct or passthrough call), `tier`, `script_hash` (the SHA-256 of the whole script, redacted) and `output_size` (bytes of the answer the client got). A script longer than 1 MiB is kept only to its first 1 MiB; `run` then also has `"script_truncated": true` and `script_bytes`, the size in bytes of the whole script after redaction. Since #486 such a script is refused before it runs (`limit_exceeded`), so only a refused run, or one stored before that cap, has these fields.
 - `run.script` is the script as journaled, redacted (#131), or `null` for a direct or passthrough call.
 - A call has `args_mac` instead of `args_hash` when its arguments were redacted (`redacted: true`), and its result `result_mac` instead of `result_hash` when the result held a secret.
 - A run whose only call was refused before the gate (status `error`) also has `"reason": "rejected"` and `"code"`, the refusal's code, such as `unknown_tool` (decision on #131). No other run has these two fields.
@@ -279,7 +279,7 @@ Re-runs a recorded script against its recorded results and compares its output w
 | Code | Exit | Meaning |
 |---|---|---|
 | `not_a_script_run` | 1 | The run ran no script: it was a direct or passthrough call |
-| `script_truncated` | 1 | The journal kept only the first 1 MiB of the script, so the script that ran is not there |
+| `script_truncated` | 1 | The journal kept only the first 1 MiB of the script: a script refused for its size, which never ran (#486), or one stored before that cap, whose script is not there |
 | `script_redacted` | 1 | The journal kept the script redacted (it held a loaded secret's value), so the script that ran is not there |
 | `run_not_finished` | 1 | The run has no end in the journal, so there is no output to compare: the message says its state (waiting for an approval, still running, interrupted, abandoned) |
 | `output_missing` | 1 | The run's end kept no output: the host stopped it, or its worker failed |

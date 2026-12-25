@@ -144,9 +144,13 @@ proptest = "1.12.0"
 rstest = "0.28.0"
 # Python's parser, pinned to the version Monty uses (ADR-013): the catalog's
 # tests check that generated stubs parse and define what they should
-# (TYP-001). Internal Astral crates, so exact versions.
+# (TYP-001), and the plan extractor parses scripts with it (APP-001).
+# Internal Astral crates, so exact versions. `stacker` grows the parser's
+# stack on the heap where a script recurses it deep (#486): named here, so
+# every crate that parses a script has it, not only those that build with
+# Monty.
 ruff_python_ast = "=0.0.21"
-ruff_python_parser = "=0.0.21"
+ruff_python_parser = { version = "=0.0.21", features = ["stacker"] }
 ruff_text_size = "=0.0.21"
 # A descriptor without close-on-exec, for the sandbox test that a worker
 # inherits only stdin, stdout and stderr (EXE-002). Already in the lockfile.

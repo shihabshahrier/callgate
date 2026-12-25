@@ -159,6 +159,7 @@ def test_ben_001_ledger_add_counts_the_judge_and_the_regrades(tmp_path: Path) ->
     (out / "manifest.json").write_text(json.dumps(manifest))
     regrade = {
         "attempt": records[0]["transcript"]["path"],
+        "previous": "judge.1.json",
         "judge_model": {"provider": "anthropic", "id": "test-judge-1"},
         "cost_usd": 0.005,
     }
