@@ -4,12 +4,13 @@
 //! model's script with a large parser and type engine. Any byte stream
 //! decodes to requests or an error, and any text checked as a script, under
 //! a server's stubs, gives an answer: no panic, no hang past the pre-scan's
-//! bounds, whatever the script holds. A script the pre-scan lets through
-//! has a tree within the scan's depth bound.
+//! bounds, whatever the script holds. A tree deeper than the type check's
+//! depth bound, as `callgate_proto::tree` measures it, never reaches ty:
+//! the answer is "not checked (bounds)" (test f of 8045485017).
 #![no_main]
 
-use callgate_proto::prescan::{Bounds, prescan, tree_depth};
-use callgate_proto::typecheck::{CheckRequest, decode_check_request};
+use callgate_proto::prescan::Bounds;
+use callgate_proto::typecheck::{CheckRequest, CheckerMessage, Unchecked, decode_check_request};
 use libfuzzer_sys::fuzz_target;
 
 const STUBS: &str = "# server: repo · 2 tools\n\
@@ -23,44 +24,34 @@ fuzz_target!(|data: &[u8]| {
     // As frames, as the checker reads its stdin.
     let mut rest = data;
     while let Ok(Some((request, used))) = decode_check_request(rest) {
-        let _ = checker.check(&request);
+        let answer = checker.check(&request);
+        checked_within_the_bound(&request.script, &answer);
         rest = &rest[used..];
     }
     // As a script, checked against a server's stubs.
     if let Ok(script) = std::str::from_utf8(data) {
-        depth_within_bounds(script);
-        let _ = checker.check(&CheckRequest {
+        let answer = checker.check(&CheckRequest {
             script: script.to_owned(),
             stubs: STUBS.to_owned(),
             callable: vec!["repo.list_issues".into(), "repo.count".into()],
         });
+        checked_within_the_bound(script, &answer);
     }
 });
 
-/// D-1 of the delta read of #251 at `23a1ae57`: a script the pre-scan lets
-/// through, at either caller's bounds, has a tree within those bounds'
-/// depth, measured without recursion on a stack that holds the parse. A
-/// deeper tree is a crash of this target.
-fn depth_within_bounds(source: &str) {
-    let passed: Vec<Bounds> = [Bounds::TYPE_CHECK, Bounds::PLAN]
-        .into_iter()
-        .filter(|bounds| prescan(source, bounds).is_ok())
-        .collect();
-    let Some(deepest_bound) = passed.iter().map(|bounds| bounds.depth).max() else {
-        return;
-    };
-    let depth = std::thread::scope(|scope| {
-        std::thread::Builder::new()
-            .stack_size(256 * 1024 * 1024)
-            .spawn_scoped(scope, || tree_depth(source))
-            .expect("a thread")
-            .join()
-            .expect("measured")
-    });
-    for bounds in &passed {
+/// Test f of 8045485017: a script whose tree is deeper than the type
+/// check's depth bound is not checked, so its tree never reaches ty.
+fn checked_within_the_bound(script: &str, answer: &CheckerMessage) {
+    let depth = callgate_proto::tree::depth_of(script);
+    if depth > Bounds::TYPE_CHECK.depth {
         assert!(
-            depth <= bounds.depth,
-            "a tree {depth} deep passed the scan at {bounds:?} (bound {deepest_bound})"
+            matches!(
+                answer,
+                CheckerMessage::Unchecked {
+                    cause: Unchecked::Bounds
+                }
+            ),
+            "a tree {depth} deep was checked: {answer:?}"
         );
     }
 }
