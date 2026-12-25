@@ -76,8 +76,14 @@ pub fn measure(module: &ModModule) -> Measured {
 /// The depth of the tree the parser builds of `source`, errors included, as
 /// [`measure`] counts it; the tree is then taken apart with [`teardown`].
 /// For the tests and the fuzz targets, which hold a script's text and no
-/// tree: the parser grows its own stack (its `stacker` feature), and the
-/// rest uses none, so any thread can call it.
+/// tree. [`measure`] and [`teardown`] use no recursion, but the parse does:
+/// the parser grows its own stack only for its own calls (its `stacker`
+/// feature, by 1 MiB once less than 100 KiB is left), and a subtree it
+/// drops while it parses is dropped with plain recursion, inside such a
+/// piece. In a sanitizer build that overflowed libFuzzer's 8 MiB thread,
+/// on a script whose tree is 2,830 levels deep (#251). So call it on a
+/// stack the size of the product's, which the type checker and the plan's
+/// thread parse on (64 MiB).
 pub fn depth_of(source: &str) -> usize {
     let parsed =
         ruff_python_parser::parse_unchecked_source(source, ruff_python_ast::PySourceType::Python);
