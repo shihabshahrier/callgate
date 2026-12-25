@@ -63,9 +63,18 @@ from test_ben_002_run import _DOCKER, TESTS, suite_round
 
 REPO = Path(__file__).resolve().parents[2]
 # How long the stand-in filesystem server takes to start serving. The
-# acceptance in #482 names 500 ms; 2 s leaves the one fast call a wide gap
-# below it on a loaded box.
-SLOW_START_S = 2.0
+# acceptance in #482 names 500 ms. At 2 s, the tester's eight runs on #491
+# (8054608048, load 30 to 37) saw an attempt's latency reach 2180 to 5233 ms;
+# 5 s gives it room under load (the architect's 8054650143), and each bound
+# below stays below one slow start, so a start that leaked into the bounded
+# time still fails it. The time bounds in this file, and their room:
+# - `>= SLOW_START_MS` (catalog_ms, setup_ms): the stand-in sleeps all of
+#   SLOW_START_S before it serves, so the time cannot be shorter; it has no
+#   upper bound.
+# - `< SLOW_START_MS` (tool_ms, the first call's ms, latency_ms): a fast
+#   call or attempt, with 5 s under the bound.
+# The other tests start the stand-in in 0.1 s and bound no time.
+SLOW_START_S = 5.0
 SLOW_START_MS = int(SLOW_START_S * 1000)
 
 _SLOW_START_SERVER = """\
@@ -143,10 +152,9 @@ def test_ben_001_catalog_ms_is_outside_tool_time(tmp_path: Path) -> None:
     # The runner waited for the slow start before the model's first request.
     assert catalog >= SLOW_START_MS, efficiency
     # ... and none of it is tool time or callgate's own time: the model's
-    # first call does not pay the load. (latency_ms is not bounded here: an
-    # MCPMark attempt's clock also holds its pin, `callgate tools list` and
-    # `tools accept --all` with their own start of the slow server, and the
-    # graders; reported on #482.)
+    # first call does not pay the load. (latency_ms is bounded in
+    # test_ben_001_setup_and_catalog_are_outside_the_attempts_latency: the
+    # pin and its own start of the slow server are setup_ms since #482.)
     assert efficiency["tool_ms"] < SLOW_START_MS, efficiency
     assert isinstance(efficiency["callgate_ms"], int), efficiency
     assert 0 <= efficiency["callgate_ms"] <= efficiency["tool_ms"], efficiency
