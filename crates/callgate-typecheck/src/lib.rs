@@ -53,7 +53,7 @@ pub const LIMITS: callgate_confine::Limits = callgate_confine::Limits {
 /// build and 5.2 MiB in release (200 calls around 998 operators): the size
 /// is set for debug, with 4 times its need. The tests check those scripts
 /// on a thread of exactly this stack.
-pub const STACK_BYTES: usize = 64 * 1024 * 1024;
+pub use callgate_proto::STACK_BYTES;
 
 /// The checker's entry point: what the `callgate-typecheck` binary runs.
 pub fn main() -> ExitCode {
