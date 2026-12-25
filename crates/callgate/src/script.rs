@@ -1705,11 +1705,13 @@ impl Scripts {
     /// Once the seals hold, the plan is claimed and its answer journaled
     /// before the run ends or starts, so the journal has the person's
     /// answer however the run ends, once (ruling E of the review of #419).
-    /// The continuation that writes that record counts the answer for
-    /// APP-008, as [`end_refused`] does: a denial or an expiry is one
-    /// denial, an approval resets ([`count_plan_answer`]; rule 1 of
-    /// 7987645961 on #291). A run claimed again whose chain holds the
-    /// record counts nothing.
+    /// The answer counts for APP-008 by the request's `counted` mark, as
+    /// in [`end_refused`]: a denial or an expiry is one denial, an
+    /// approval resets ([`count_plan_answer`]; the delta read of #444,
+    /// 8032492977). Whoever sets the mark once the record is in the run's
+    /// chain counts, whoever wrote the record; a continuation that finds
+    /// the mark set counts nothing, and one that cannot count leaves the
+    /// run to its lease.
     #[allow(clippy::too_many_arguments)]
     async fn continue_plan(
         &self,
@@ -3922,30 +3924,33 @@ async fn live_plan_counted(
 /// rule of the delta read of #444, 8032492977, which amends rule 1 of
 /// 7987645961 on #291 and F1 of 8025202700). A claimer of a stored run,
 /// the live run and the expiry arm of [`end_refused`] all count here,
-/// once the record is journaled or found journaled, in this order:
+/// once the record is journaled or found journaled, checking in this
+/// order:
 ///
-/// - (a) the request's `approval` record is in the run's chain as the
-///   store holds it, read once every record queued before this call is
-///   stored or failed. Not taken from what this process wrote, or failed
-///   to write: the record of a claimer that outlived its lease may be
-///   stored late, and one that failed may be stored by a later claimer of
-///   this process.
-/// - (b) the chain verifies and the request's seals hold.
-/// - (c) the compare-and-set of the mark returns `true`
+/// - (a) the request's seals hold;
+/// - (b) every record queued before this call is stored or failed, and
+///   the run's chain is read from the store: not taken from what this
+///   process wrote, or failed to write, since the record of a claimer that
+///   outlived its lease may be stored late, and one that failed may be
+///   stored by a later claimer of this process;
+/// - (c) the chain verifies;
+/// - (d) the chain holds no `run_finished`;
+/// - (e) the chain holds the request's `approval` record;
+/// - (f) the compare-and-set of the mark returns `true`
 ///   ([`Calls::count_plan_answer`]): a denial or an expiry counts one
 ///   denial of the plan's first site that asks, an approval the reset, in
 ///   `key`, the conversation the run started in, in the transaction that
 ///   sets the mark.
 ///
-/// `Err` with the store's error when the record is not in the chain, or
-/// the store cannot read the chain or count: nothing is marked or
+/// `Err` ([`record_unstored`]) when the store cannot read the chain, the
+/// record is not in it, or the store cannot count: nothing is marked or
 /// counted, and the caller gives up, its run left to its lease. The next
 /// claimer, in this process or another, writes the record if the chain
-/// lacks it and counts by this rule. A broken seal, checked first since
-/// it never has a record, and a chain that does not verify count
-/// nothing, and the caller goes on: neither is a person's answer. A run
-/// whose `run_finished` is in the chain counts nothing either: it was
-/// counted before it ended.
+/// lacks it and counts by this rule. A broken seal (a), checked first
+/// since it never has a record, and a chain that does not verify (c)
+/// count nothing, and the caller goes on: neither is a person's answer.
+/// A run whose `run_finished` is in the chain (d) counts nothing either:
+/// every claimer counts before it ends its run.
 pub(crate) async fn count_plan_answer(
     calls: &Calls,
     engine: &Approvals,
@@ -4080,12 +4085,14 @@ pub(crate) async fn approval_journaled(calls: &Calls) {
 /// `run_finished` is recorded, and only by the call that records it first,
 /// so a retry after a failed flush, a resume and a sweep count it once
 /// between them. An approval nobody used in time is no
-/// denial. A run that waited for its plan counts its plan's refusal at the
-/// request's `approval` record instead, as [`Scripts::continue_plan`]
-/// does, by the claimer that writes it ([`count_plan_answer`]; rule 1 of
-/// 7987645961 on #291): a row claimed again whose chain holds the record
-/// counts nothing, and a broken seal, which writes no record, counts
-/// nothing.
+/// denial. A run that waited for its plan counts its plan's answer by the
+/// request's `counted` mark instead, as [`Scripts::continue_plan`] does
+/// ([`count_plan_answer`]; the delta read of #444, 8032492977): whoever
+/// sets the mark once the record is in the run's chain counts, whoever
+/// wrote the record, and a claimer that finds it set counts nothing. A
+/// broken seal, which writes no record, counts nothing. A plan's request
+/// that cannot be read, cannot be expired, or whose answer cannot be
+/// counted leaves the run to its lease, unended.
 async fn end_refused(
     calls: &Calls,
     suspensions: &Suspensions,

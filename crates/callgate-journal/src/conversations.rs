@@ -598,7 +598,8 @@ impl Conversations for SqliteStore {
             .await
             .map_err(sql)?;
         if !crate::approvals::mark_counted_on(&mut tx, approval_id).await? {
-            // Nothing was written: the transaction ends with nothing.
+            // Nothing was written: the transaction is rolled back.
+            tx.rollback().await.map_err(sql)?;
             return Ok(false);
         }
         if let Some(key) = key {

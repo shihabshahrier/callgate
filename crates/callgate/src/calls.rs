@@ -1569,10 +1569,12 @@ impl Calls {
         self.denial_key(run_id)
     }
 
-    /// A person approved a request of run `run_id` (APP-008; ruling 2 on
-    /// #219), its plan's included (ruling 3 on the merge of #288 into
-    /// #291): the run's own conversation ([`denial_key`](Self::denial_key))
-    /// counts its denials from none again, and no other.
+    /// A person approved a call's request of run `run_id` (APP-008;
+    /// ruling 2 on #219): the run's own conversation
+    /// ([`denial_key`](Self::denial_key)) counts its denials from none
+    /// again, and no other. A plan's approval resets by its request's
+    /// `counted` mark instead ([`count_plan_answer`](Self::count_plan_answer);
+    /// the delta read of #444).
     pub(crate) async fn reset_denials(&self, run_id: &str) {
         let Some(key) = self.denial_key(run_id) else {
             return;

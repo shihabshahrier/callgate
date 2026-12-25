@@ -1736,8 +1736,8 @@ pub(crate) fn store_unavailable(run_id: &str) -> ModelError {
 pub(crate) fn record_unstored(run_id: &str) -> ModelError {
     ModelError::new(
         ErrorCode::JournalError,
-        "callgate could not store the record of the plan's answer, so it did not go on with the run or end it.",
-        "A plan's answer counts, and its run goes on or ends, only once its record is stored.",
+        "callgate could not store the record of the plan's answer, read it back, or count it, so it did not go on with the run or end it.",
+        "A plan's answer counts, and its run goes on or ends, only once its record is stored and the answer counted.",
         "Try again later; if it keeps failing, tell the user the journal is unavailable.",
     )
     .details(json!({"run_id": run_id}))
