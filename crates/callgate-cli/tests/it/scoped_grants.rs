@@ -5237,3 +5237,112 @@ async fn app_004_an_approved_stored_call_after_the_denial_that_ends_its_run_jour
         "{ask_2:?}: ask 1's update was sent"
     );
 }
+
+/// [`POLICY`]'s rule `updates` allows repository updates from now on.
+fn updates_allowed(setup: &Setup) {
+    rewrite(
+        setup,
+        "tools   = [\"gh.update_repo\"]\nverdict = \"ask\"\n",
+        "tools   = [\"gh.update_repo\"]\nverdict = \"allow\"\n",
+    );
+}
+
+/// What the policy says of a resumed batch's two approved calls.
+#[derive(Clone, Copy, Debug)]
+enum Now {
+    /// Ask 1 is asked again; rule `prs` now allows ask 2.
+    Ask2Allowed,
+    /// Rules `updates` and `prs` now allow both.
+    BothAllowed,
+}
+
+#[rstest::rstest]
+#[case::ask_2_allowed(Now::Ask2Allowed)]
+#[case::both_allowed(Now::BothAllowed)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_004_each_approved_request_of_a_resumed_batch_allowed_outright_has_its_record_once(
+    #[case] now: Now,
+) {
+    // #503, from the red test above: the claim's `answer_journaled` flag is
+    // one for the stored run (E of the review of #396, made for a one-call
+    // run's one request), and #503's new journaling sets it for the first
+    // call of a batch it journals. A stored batch `[ask 1, ask 2]`, both
+    // approved after the short wait; before it resumes, the policy allows
+    // ask 2 outright (and ask 1 too, in the second case). Nothing ends the
+    // run, so both calls are sent, as the live run would send them. Each
+    // request a person answered has its `approval` record once (gate.md);
+    // only a call whose decision used its approval spends it.
+    let setup = Setup::new("code", "");
+    stored_at_once(&setup);
+    let (child, client) = setup.serve(&[]).await;
+    let mut watch = setup.watch();
+    let first = direct(&client, "c-1", "execute_code", update_then_pr("first"))
+        .await
+        .expect("task");
+    assert_eq!(code_of(&first), "approval_pending", "{first}");
+    let (a, b) = (watch.next().await, watch.next().await);
+    let (update, pr) = if a.to_string().contains("gh.update_repo") {
+        (a, b)
+    } else {
+        (b, a)
+    };
+    let run_one = run_of(&pr);
+    for request in [&update, &pr] {
+        watch
+            .answer(json!({"id": request["id"], "answer": "approve"}))
+            .await;
+    }
+    until_answered(&setup).await;
+    stop(child, client).await;
+    prs_allowed(&setup);
+    if let Now::BothAllowed = now {
+        updates_allowed(&setup);
+    }
+    let (child, client) = setup.serve(&[]).await;
+    let resumed = resume_in(&client, "c-1", &run_one).await;
+    stop(child, client).await;
+
+    let entries = journal_entries(setup.path()).await;
+    let chain = chain_of(&entries, &run_one);
+    assert_ne!(
+        resumed["isError"],
+        json!(true),
+        "{now:?}: {resumed}; run 1: {chain:#?}"
+    );
+    assert_eq!(
+        titles(&setup),
+        [json!("first")],
+        "{now:?}: run 1: {chain:#?}"
+    );
+    assert_eq!(
+        setup.received("update_repo").len(),
+        1,
+        "{now:?}: run 1: {chain:#?}"
+    );
+    for (ask, request) in [("ask 1", &update), ("ask 2", &pr)] {
+        let records = records_of(&entries, &request["id"]);
+        assert_eq!(
+            records.len(),
+            1,
+            "{now:?}: {ask}'s `approval` records: {records:?}; run 1: {chain:#?}"
+        );
+        assert_eq!(
+            records[0]["response"], "approved",
+            "{now:?}: {ask}: {records:?}"
+        );
+    }
+    let ask_1_spent = match now {
+        Now::Ask2Allowed => 1,
+        Now::BothAllowed => 0,
+    };
+    assert_eq!(
+        spends_of(&setup, &update["id"]).await,
+        ask_1_spent,
+        "{now:?}: ask 1's spends"
+    );
+    assert_eq!(
+        spends_of(&setup, &pr["id"]).await,
+        0,
+        "{now:?}: ask 2's spends"
+    );
+}
