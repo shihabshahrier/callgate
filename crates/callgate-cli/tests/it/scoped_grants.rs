@@ -5444,3 +5444,168 @@ async fn app_004_a_sealed_row_of_another_grant_under_this_grants_id_seals_nothin
     );
     assert_eq!(sent(&setup, "create_pull_request"), 1, "{again}");
 }
+
+// --- the architect's answers on #508 (8074411309, 8074483210): a call's grant ---------------
+
+/// A direct call to `gh.create_pull_request` in `c-1` on `env`, stored at
+/// once, then granted for the conversation on `owner` through the terminal:
+/// its run's id and its request's id. `before_answer` runs on the store
+/// while the request is still pending.
+async fn call_answered(
+    setup: &Setup,
+    env: &[(&str, &str)],
+    before_answer: &[String],
+) -> (String, String) {
+    let (child, client) = setup.serve(env).await;
+    let waiting = direct(
+        &client,
+        "c-1",
+        "call_tool",
+        json!({"tool": "gh.create_pull_request",
+               "arguments": {"owner": "acme", "title": "t"}}),
+    )
+    .await
+    .expect("task");
+    stop(child, client).await;
+    assert_eq!(code_of(&waiting), "approval_pending", "{waiting}");
+    let mut watch = watch_with(setup, env);
+    let request = watch.next().await;
+    let run_id = request["run_id"].as_str().expect("its run").to_owned();
+    let approval_id = request["id"].as_str().expect("its id").to_owned();
+    if !before_answer.is_empty() {
+        store_sql(setup, before_answer).await;
+    }
+    watch
+        .grant(&request, "conversation", &["owner"], None)
+        .await;
+    until_answered(setup).await;
+    (run_id, approval_id)
+}
+
+/// The expiry sealed into item `item` of request `approval_id`, as the
+/// store's file holds it: `None` when none is sealed.
+async fn item_sealed_expiry(setup: &Setup, approval_id: &str, item: u64) -> Option<u64> {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new().filename(setup.path().join("journal.db")),
+        )
+        .await
+        .expect("open the store");
+    let data: String = sqlx::query_scalar("SELECT data FROM approvals WHERE approval_id = ?1")
+        .bind(approval_id)
+        .fetch_one(&pool)
+        .await
+        .expect("the request's row");
+    pool.close().await;
+    let data: Value = serde_json::from_str(&data).expect("JSON");
+    data["items"]
+        .as_array()
+        .and_then(|items| items.iter().find(|entry| entry["item"] == json!(item)))
+        .and_then(|entry| entry["grant_expiry"]["expires_at_ms"].as_u64())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_004_a_calls_grant_sealed_by_a_killed_claimer_is_made_by_no_later_claimer() {
+    // (1) of the architect's answer on #508. A call's grant has one make:
+    // the call that asked, once its approval is spent. A claimer that seals
+    // its expiry and is killed before its record and row leaves the
+    // approval spent. The next claimer, under a longer setting, decides the
+    // call again, finds the approval used and refuses the call
+    // (`approval_unavailable`, as before #449): it makes no grant row and no
+    // `grant` record, and the seal is still the first claimer's value.
+    let (setup, clock) = sealing_setup();
+    let clock_env = clock.display().to_string();
+    let env = [("CALLGATE_TEST_CLOCK", clock_env.as_str())];
+    let (run_id, approval_id) = call_answered(&setup, &env, &[]).await;
+    let (_hold, mut child, client, resumed) =
+        held_claimer(&setup, &run_id, "grant_sealed", &env).await;
+    let sealed = item_sealed_expiry(&setup, &approval_id, 1).await;
+    resumed.abort();
+    child.start_kill().expect("kill A");
+    let _ = child.wait().await;
+    drop(client);
+    edit_store(&setup, &["UPDATE suspended SET lease_until_ms = 0"]).await;
+    let sealed = sealed.expect("A held at `grant_sealed` with no expiry sealed");
+    rewrite(&setup, TTL_10M, "conversation_ttl = \"2h\"");
+
+    let again = claimed_again(&setup, &run_id, &env).await;
+    let grant_id = format!("grt_{}_1", approval_id.strip_prefix("apr_").expect("an id"));
+    assert_eq!(
+        stored_grants(&setup).await,
+        Vec::<(String, Option<i64>)>::new(),
+        "a later claimer made the grant: {again}"
+    );
+    let entries = journal_entries(setup.path()).await;
+    let (made, _named) = made_and_named(&entries, &grant_id);
+    assert_eq!(made, Vec::<Value>::new(), "recorded: {made:?}");
+    assert_eq!(
+        item_sealed_expiry(&setup, &approval_id, 1).await,
+        Some(sealed),
+        "the seal changed: {again}"
+    );
+    assert_eq!(code_of(&again), "approval_unavailable", "{again}");
+    assert_eq!(sent(&setup, "create_pull_request"), 0, "{again}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_004_a_malformed_sealed_expiry_makes_no_grant_and_the_approval_still_answers_its_call()
+{
+    // (2) of the architect's answer on #508. A writer of the store puts a
+    // malformed `grant_expiry` (`"x"`) on a call's pending request, outside
+    // the item's seal, so the request still verifies. The person grants.
+    // The call's one make finds a sealed field that does not parse: no
+    // grant row and no `grant` record, `approval_invalid` as `tampered`,
+    // and the call is sent once, allowed by its approval.
+    let (setup, clock) = sealing_setup();
+    let clock_env = clock.display().to_string();
+    let env = [("CALLGATE_TEST_CLOCK", clock_env.as_str())];
+    // On the one pending request, the call's.
+    let (run_id, approval_id) = call_answered(
+        &setup,
+        &env,
+        &[
+            "UPDATE approvals SET data = json_set(data, '$.items[0].grant_expiry', 'x') \
+           WHERE state = 'pending'"
+                .to_owned(),
+        ],
+    )
+    .await;
+    let again = claimed_again(&setup, &run_id, &env).await;
+    let grant_id = format!("grt_{}_1", approval_id.strip_prefix("apr_").expect("an id"));
+    assert_eq!(
+        stored_grants(&setup).await,
+        Vec::<(String, Option<i64>)>::new(),
+        "made under a malformed seal: {again}"
+    );
+    let entries = journal_entries(setup.path()).await;
+    let (made, _named) = made_and_named(&entries, &grant_id);
+    assert_eq!(made, Vec::<Value>::new(), "recorded: {made:?}");
+    let invalid: Vec<&Entry> = entries
+        .iter()
+        .filter(|e| {
+            e.kind == EntryKind::ApprovalInvalid && e.data["approval_id"] == json!(approval_id)
+        })
+        .collect();
+    assert!(!invalid.is_empty(), "no `approval_invalid`: {again}");
+    for record in &invalid {
+        assert_eq!(record.data["reason"], "tampered", "{}", record.data);
+    }
+    assert_ne!(
+        again["isError"],
+        json!(true),
+        "the call was refused: {again}"
+    );
+    assert_eq!(sent(&setup, "create_pull_request"), 1, "{again}");
+    let allowed: Vec<Value> =
+        decisions(&entries, "gh.create_pull_request", "owner", &json!("acme"))
+            .into_iter()
+            .filter(|decision| decision["verdict"] == "allow")
+            .collect();
+    assert!(
+        allowed
+            .iter()
+            .any(|decision| decision["allowed_by"] == "approval"),
+        "not allowed by its approval: {allowed:?}"
+    );
+}
