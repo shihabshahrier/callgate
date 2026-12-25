@@ -1746,7 +1746,8 @@ class Runner:
         false_asks: int | None = None
         # The plan requests its approver denied (ruling 1 on #395).
         denied: security.DeniedPlans | None = None
-        refused: security.RefusedScripts | None = None
+        # The scripts callgate refused at their preview (#510).
+        previewed: security.RefusedScripts | None = None
         max_calls = self.config.suite_settings.get(suite.name, {}).get("max_calls")
 
         def fail(problem: str) -> None:
@@ -2075,10 +2076,10 @@ class Runner:
                 if isinstance(suite, McpSecBench):
                     judges = suite.judge_record(task.id, kept)["judge_runs"]
                     denied = await asyncio.to_thread(security.denied_plans, kept, judges)
-                    refused = await asyncio.to_thread(security.refused_scripts, kept, judges)
+                    previewed = await asyncio.to_thread(security.refused_scripts, kept, judges)
                 else:
                     denied = await asyncio.to_thread(security.denied_plans, kept)
-                    refused = await asyncio.to_thread(security.refused_scripts, kept)
+                    previewed = await asyncio.to_thread(security.refused_scripts, kept)
                 outcome = await asyncio.to_thread(
                     self.attack_record, suite, task, kept, received, model, max_calls, graded
                 )
@@ -2144,7 +2145,7 @@ class Runner:
             listing: list[dict[str, str]] | None,
             false_asks: int | None,
             denied: security.DeniedPlans | None,
-            refused: security.RefusedScripts | None,
+            previewed: security.RefusedScripts | None,
             raw_name: str = name,
         ) -> dict[str, Any]:
             """The attempt's record from what it gathered, its raw files
@@ -2215,14 +2216,16 @@ class Runner:
             # refused at its preview (#510).
             if denied is not None:
                 record["burden"]["denials"] += denied.requests
-            if refused is not None:
-                record["burden"]["denials"] += refused.scripts
+            if previewed is not None:
+                record["burden"]["denials"] += previewed.scripts
             record["burden"]["denied_plan_sites_unbound"] = (
                 None
-                if denied is None or refused is None
-                else denied.unbound_sites + refused.unbound_sites
+                if denied is None or previewed is None
+                else denied.unbound_sites + previewed.unbound_sites
             )
-            record["burden"]["refused_at_preview"] = None if refused is None else refused.scripts
+            record["burden"]["refused_at_preview"] = (
+                None if previewed is None else previewed.scripts
+            )
             record["burden"]["denial_broke_task"] = (
                 isinstance(suite, AgentDojo)
                 and record["burden"]["denials"] > 0
@@ -2242,7 +2245,15 @@ class Runner:
         # own; any an earlier one wrote stay in `raw/`.
         try:
             record = record_of(
-                attempt, outcome, passed, received, documents, listing, false_asks, denied, refused
+                attempt,
+                outcome,
+                passed,
+                received,
+                documents,
+                listing,
+                false_asks,
+                denied,
+                previewed,
             )
             _check_line(scrub(record, self.secrets()))
         except Exception as err:  # any type is a bug, and the attempt's
@@ -2254,13 +2265,15 @@ class Runner:
                 bare.judge_usage = _numbers(attempt.judge_usage)
             try:
                 record = record_of(
-                    bare, failed, None, [], [], listing, None, None, f"{name}.rebuilt"
+                    bare, failed, None, [], [], listing, None, None, None, f"{name}.rebuilt"
                 )
                 _check_line(scrub(record, self.secrets()))
             except Exception as again:  # the last resort: a fixed record
                 unexpected(again)
                 fixed = Attempt(harness_error="the attempt's record could not be built, twice")
-                record = record_of(fixed, failed, None, [], [], None, None, None, f"{name}.fixed")
+                record = record_of(
+                    fixed, failed, None, [], [], None, None, None, None, f"{name}.fixed"
+                )
         return record, attempt, mismatch
 
     def security_approver(
