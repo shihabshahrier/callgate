@@ -1882,10 +1882,6 @@ async fn app_008_an_expiry_whose_record_is_not_stored_leaves_the_run_to_a_later_
     let failed = resume_run(&client, &run).await;
     let at_failure = (setup.records(&run, &request).await, setup.denials().await);
     stop(child, client).await;
-    setup.lease_past(&run).await;
-    let (child, client) = setup.serve(Some("sweep_held")).await;
-    let ended = resume_run(&client, &run).await;
-    stop(child, client).await;
     assert_eq!(
         code(&failed).as_deref(),
         Some("journal_error"),
@@ -1897,6 +1893,10 @@ async fn app_008_an_expiry_whose_record_is_not_stored_leaves_the_run_to_a_later_
         ((0, 0, 0), 0),
         "an expiry whose record the store did not take, yet counted or ended"
     );
+    setup.lease_past(&run).await;
+    let (child, client) = setup.serve(Some("sweep_held")).await;
+    let ended = resume_run(&client, &run).await;
+    stop(child, client).await;
     expired(&ended, "resume_run once the lease passed");
     assert_eq!(
         setup.records(&run, &request).await,
@@ -1935,10 +1935,6 @@ async fn app_008_a_plan_answer_the_store_cannot_count_leaves_the_run_to_a_later_
     let failed = resume_run(&client, &run).await;
     let at_failure = (setup.records(&run, &request).await, setup.denials().await);
     stop(child, client).await;
-    setup.lease_past(&run).await;
-    let (child, client) = setup.serve(Some("sweep_held")).await;
-    let ended = resume_run(&client, &run).await;
-    stop(child, client).await;
     assert_eq!(
         code(&failed).as_deref(),
         Some("journal_error"),
@@ -1950,6 +1946,10 @@ async fn app_008_a_plan_answer_the_store_cannot_count_leaves_the_run_to_a_later_
         ((1, 0, 0), i64::from(approve)),
         "a count the store could not make, yet the run ended, or the count changed"
     );
+    setup.lease_past(&run).await;
+    let (child, client) = setup.serve(Some("sweep_held")).await;
+    let ended = resume_run(&client, &run).await;
+    stop(child, client).await;
     if approve {
         refunded(&ended, "resume_run once the lease passed");
     } else {
