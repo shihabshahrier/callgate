@@ -1238,8 +1238,9 @@ async fn app_008_a_stored_plans_expiry_counts_once() {
 async fn app_008_a_denied_plan_over_a_chain_that_does_not_verify_counts_nothing() {
     // A person denies the stored plan while `serve` is down, and the run's
     // chain is then changed in the store. The next continuation reads a
-    // chain that does not verify and ends the run there, nothing run: that
-    // is no person's answer it can stand on, so nothing is counted. A later
+    // chain that does not verify and ends the run there, nothing run, with
+    // `journal_error` (its claimer's one read of the chain, #466): that is
+    // no person's answer it can stand on, so nothing is counted. A later
     // denial still counts. The second `serve`'s sweep is held
     // (`sweep_held`), so `resume_run` is the continuation.
     let setup = Setup::new();
@@ -1255,7 +1256,7 @@ async fn app_008_a_denied_plan_over_a_chain_that_does_not_verify_counts_nothing(
     stop(child, client).await;
     assert_eq!(
         code(&ended).as_deref(),
-        Some("approval_denied"),
+        Some("journal_error"),
         "resume_run over the broken chain: {}",
         texts(&ended)
     );
