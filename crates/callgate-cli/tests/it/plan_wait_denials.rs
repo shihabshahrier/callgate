@@ -2041,6 +2041,75 @@ async fn app_008_a_live_plan_wait_whose_count_fails_leaves_the_stored_run_to_a_l
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_an_ended_runs_approved_plan_found_unmarked_by_continue_plan_resets_nothing() {
+    // Item 2d. A person approves the stored plan, and `resume_run` runs it
+    // to its end: the approval's record, the reset's mark, the run's end.
+    // Then the store looks as if that claimer stopped after the run's end
+    // and before it kept the end on its row: the row is put back as it was
+    // stored, taken, its lease past,
+    // and the store is one from before the `counted` column, so the next
+    // `serve` reads the mark unset. c1 gets one denial. The next
+    // `resume_run` claims the row again and goes on through
+    // `continue_plan`, which finds the record in the chain and the mark
+    // unset: only the count's own check of `run_finished` keeps it from
+    // counting the reset a second time. (Mutant: that check deleted, and
+    // c1's denial is reset.) What the claimer then does with the ended run
+    // is printed, not asserted: item 2d asks for the count's check.
+    let setup = Setup::new();
+    let (child, client) = setup.serve(Some("sweep_held")).await;
+    let (run, request, _) = setup.stored_plan(&client).await;
+    for statement in [
+        "CREATE TABLE suspended_kept AS SELECT * FROM suspended",
+        "CREATE TABLE suspended_requests_kept AS SELECT * FROM suspended_requests",
+    ] {
+        setup.edit(statement, &[]).await;
+    }
+    setup.answer("approve", &request);
+    let ran = resume_run(&client, &run).await;
+    stop(child, client).await;
+    refunded(&ran, "resume_run of the approved plan");
+    assert_eq!(
+        (
+            setup.records(&run, &request).await,
+            counted(&setup, &request).await
+        ),
+        ((1, 0, 1), 1),
+        "the run that went on: its record, its end and the reset's mark"
+    );
+    for statement in [
+        "INSERT OR REPLACE INTO suspended SELECT * FROM suspended_kept",
+        "INSERT OR REPLACE INTO suspended_requests SELECT * FROM suspended_requests_kept",
+        "DROP TABLE suspended_kept",
+        "DROP TABLE suspended_requests_kept",
+    ] {
+        setup.edit(statement, &[]).await;
+    }
+    setup.stopped_claimer(&run, None).await;
+    drop_counted_column(&setup).await;
+    let (child, client) = setup.serve(Some("sweep_held")).await;
+    blocked(&client).await;
+    let again = resume_run(&client, &run).await;
+    stop(child, client).await;
+    eprintln!(
+        "the ended run's row claimed again: {:?} {}; refunds sent {}, records {:?}",
+        code(&again),
+        texts(&again),
+        setup.received("refund"),
+        setup.records(&run, &request).await,
+    );
+    assert_eq!(
+        setup.denials().await,
+        1,
+        "the approval of an ended run was counted again"
+    );
+    assert_eq!(
+        counted(&setup, &request).await,
+        0,
+        "the ended run's request was marked again"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_008_an_approved_plan_over_a_chain_that_does_not_verify_resets_nothing() {
     // One denial in c1. A person approves the stored plan while `serve` is
     // down, and the run's chain is then changed in the store. The next
