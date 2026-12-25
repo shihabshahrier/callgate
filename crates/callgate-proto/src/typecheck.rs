@@ -949,6 +949,91 @@ mod tests {
         }
     }
 
+    /// Item 1 of the architect's delta read of #251 at `24a8732a`: a name
+    /// is an identifier by its raw characters, as Python's tokenizer and
+    /// ruff's lexer test it, with no normalization: `_` or `XID_Start`,
+    /// then `XID_Continue`.
+    #[test]
+    fn exe_005_an_identifier_is_tested_on_its_raw_characters() {
+        for name in [
+            "ชื่อ",
+            "নাম্বার",
+            "_x",
+            // `ℌ`, an `XID_Start` letter whose NFKC is `H`.
+            "\u{210C}",
+            // A middle dot is `XID_Continue`; so are the zero width
+            // non-joiner and joiner, since Unicode 15.1.
+            "a\u{B7}b",
+            "a\u{200C}b",
+            "a\u{200D}b",
+        ] {
+            assert!(is_identifier(name), "{name:?}");
+        }
+        for name in [
+            // `㎠`, whose NFKC is `cm2`, and `™`, whose NFKC is `TM`:
+            // Python refuses both in a name.
+            "\u{33A0}",
+            "x\u{2122}",
+            // A ligature whose NFKC is 18 characters, spaces among them.
+            "\u{FDFA}",
+            // Format characters that are in neither class.
+            "\u{FEFF}a",
+            "a\u{AD}b",
+            "a\u{2060}b",
+            "a\u{202E}b",
+            "1a",
+            "a b",
+            "",
+        ] {
+            assert!(!is_identifier(name), "{name:?}");
+        }
+    }
+
+    /// Item 1: a module left out longer than [`MAX_NAME_BYTES`] is refused
+    /// before it is tested, and an answer that leaves out more modules than
+    /// its request's stubs have sections is refused before any is looked up.
+    #[test]
+    fn exe_005_a_module_left_out_is_bounded_before_it_is_tested() {
+        let leaving = |left_out: Vec<String>| CheckerMessage::Checked {
+            findings: Vec::new(),
+            findings_total: 0,
+            left_out,
+        };
+        let refused = |answer: Result<CheckerMessage, ProtocolError>, said: &str| match answer {
+            Err(ProtocolError::Malformed { reason }) => {
+                assert!(reason.contains(said), "{reason}");
+            }
+            other => panic!("{other:?}"),
+        };
+        assert!(roundtrip(&leaving(vec!["a".repeat(MAX_NAME_BYTES)])).is_ok());
+        refused(
+            roundtrip(&leaving(vec!["a".repeat(MAX_NAME_BYTES + 1)])),
+            "longer than a name",
+        );
+        refused(
+            roundtrip(&leaving(vec!["\u{FDFA}".repeat(MAX_NAME_BYTES)])),
+            "longer than a name",
+        );
+        refused(
+            roundtrip(&leaving(vec!["\u{33A0}".into()])),
+            "no identifier",
+        );
+        let request = CheckRequest {
+            script: "a = 1\n".into(),
+            stubs: "# server: repo · 1 tool\nx = 1\n# server: alpha · 1 tool\ny = 2\n".into(),
+            callable: Vec::new(),
+        };
+        refused(
+            check_answer(
+                &request,
+                &functions(),
+                &leaving(vec!["repo".into(), "alpha".into(), "repo".into()]),
+            )
+            .map(|()| leaving(Vec::new())),
+            "more modules left out than",
+        );
+    }
+
     /// D-4 of the delta read of #251 at `23a1ae57`: a `findings_total` of
     /// one more than `MAX_FINDINGS_COUNTED` says "at least that many"; none
     /// is higher.

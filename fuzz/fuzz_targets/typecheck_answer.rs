@@ -63,16 +63,16 @@ static REQUEST: LazyLock<(CheckRequest, Functions)> = LazyLock::new(|| {
     )
 });
 
-/// An identifier, as Python reads one and the host does, written apart
-/// from `check_answer`'s: after NFKC, `XID_Start` or `_`, then
-/// `XID_Continue` (F7 of the architect's read of `6b650915` on #251).
+/// An identifier, as Python's tokenizer and ruff's lexer test one and the
+/// host does, written apart from `check_answer`'s: the raw characters, with
+/// no normalization, `XID_Start` or `_`, then `XID_Continue` (item 1 of the
+/// architect's delta read of #251 at `24a8732a`).
 fn identifier(name: &str) -> bool {
-    use unicode_normalization::UnicodeNormalization as _;
-    let normal: Vec<char> = name.nfkc().collect();
-    normal
-        .first()
-        .is_some_and(|first| *first == '_' || unicode_ident::is_xid_start(*first))
-        && normal.iter().copied().all(unicode_ident::is_xid_continue)
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|first| first == '_' || unicode_ident::is_xid_start(first))
+        && chars.all(unicode_ident::is_xid_continue)
 }
 
 /// An identifier, or the marker of a name over the bound (C3).
@@ -116,8 +116,12 @@ fuzz_target!(|data: &[u8]| {
                 // F8: the count's bound, one past it saying "at least".
                 assert!(*findings_total <= MAX_FINDINGS_COUNTED + 1);
                 assert!(*findings_total as usize >= findings.len());
-                // F8: the modules left out are the request's, each once.
+                // F8: the modules left out are the request's, each once;
+                // item 1 of the delta read at `24a8732a`: names within the
+                // bound, of identifier shape, no more than its sections.
+                assert!(left_out.len() <= MODULES.len());
                 for (n, module) in left_out.iter().enumerate() {
+                    assert!(module.len() <= MAX_NAME_BYTES && identifier(module));
                     assert!(MODULES.contains(&module.as_str()), "{module}");
                     assert!(!left_out[..n].contains(module), "{module} twice");
                 }

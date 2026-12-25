@@ -30,8 +30,9 @@ callgate-schema = { path = "../crates/callgate-schema" }
 # GAT-002 (#297): the protected paths read every string a call holds.
 callgate-gate = { path = "../crates/callgate-gate" }
 # The protected-path oracle's readers normalize as servers do (#309), and
-# the type check answers' oracle reads identifiers as Python does (XID after
-# NFKC; F7 of the architect's read of `6b650915` on #251).
+# the type check answers' oracle reads identifiers as Python's tokenizer
+# does (XID on the raw characters; item 1 of the architect's delta read of
+# #251 at `24a8732a`).
 unicode-ident = "1.0.27"
 unicode-normalization = "0.1.26"
 callgate-policy = { path = "../crates/callgate-policy" }

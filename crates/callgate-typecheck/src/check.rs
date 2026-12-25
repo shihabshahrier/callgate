@@ -2086,10 +2086,7 @@ mod tests {
         let bound = Bounds::TYPE_CHECK.tokens;
         let (at, past) = (filled(head, 9, bound), filled(head, 9, bound + 1));
         assert_eq!(prescan(&at, &Bounds::TYPE_CHECK), Ok(()));
-        assert_eq!(
-            prescan(&past, &Bounds::TYPE_CHECK),
-            Err(Exceeded::Tokens)
-        );
+        assert_eq!(prescan(&past, &Bounds::TYPE_CHECK), Err(Exceeded::Tokens));
         let (at, past) = on_the_checkers_stack(|| {
             let mut checker = Checker::default();
             (
@@ -2113,6 +2110,40 @@ mod tests {
             ),
             "{past:?}"
         );
+    }
+
+    /// Item 5 of the architect's delta read of #251 at `24a8732a`: a script
+    /// may start with a byte order mark (U+FEFF), which the worker's parser
+    /// skips. Each finding is where it is in the script without the mark, at
+    /// the same line and column, as ruff's line index counts no column for
+    /// the mark: a wrong argument on line 1 is still refused.
+    #[test]
+    fn exe_005_a_script_that_starts_with_a_byte_order_mark_is_refused_where_it_is_wrong() {
+        let script = "x = repo.count(limit='7')\nrepo.list_issues(owner='a', repository='d')\n";
+        let marked = format!("\u{FEFF}{script}");
+        let (plain, with_mark) = on_the_checkers_stack(|| {
+            let mut checker = Checker::default();
+            (
+                checker.check(&request(script, STUBS)),
+                checker.check(&request(&marked, STUBS)),
+            )
+        });
+        let at = |message: &CheckerMessage| match message {
+            CheckerMessage::Checked { findings, .. } => findings
+                .iter()
+                .map(|f| (f.line, f.column, f.kind, f.tool.clone(), f.argument.clone()))
+                .collect::<Vec<_>>(),
+            other => panic!("not checked: {other:?}"),
+        };
+        assert!(
+            at(&plain)
+                .iter()
+                .any(|(line, _, kind, tool, _)| (*line, *kind, tool.as_str())
+                    == (1, FindingKind::ArgumentType, "repo.count")),
+            "{:?}",
+            at(&plain)
+        );
+        assert_eq!(at(&with_mark), at(&plain));
     }
 
     /// The named case of the ruling: 1 MiB of `a` statements, whose check

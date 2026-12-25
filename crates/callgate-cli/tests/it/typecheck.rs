@@ -987,6 +987,29 @@ async fn exe_005_a_wrong_argument_named_in_any_script_is_refused(#[case] name: &
 
 // --- the ruling on #251's 1 MiB finding: the type check's token bound -------------------------
 
+/// Item 5 of the architect's delta read of #251 at `24a8732a`: a script
+/// that starts with a byte order mark (U+FEFF), which the worker's parser
+/// skips, is refused for a wrong argument on line 1, at the line and column
+/// the same script has without the mark.
+#[tokio::test(flavor = "multi_thread")]
+async fn exe_005_a_script_that_starts_with_a_byte_order_mark_is_refused_at_its_column() {
+    let project = Project::new("code");
+    let (_serve, client) = project.serve().await;
+    let script = "repo.create_pull_request(owner=\"acme\", repository=\"docs\", title=\"t\", head=\"h\", base=\"b\")\n";
+    let plain = run(&client, script).await;
+    let marked = run(&client, &format!("\u{FEFF}{script}")).await;
+    for result in [&plain, &marked] {
+        assert_type_error(result, &["Line 1", "\"repository\""]);
+    }
+    let at = |result: &CallToolResult| {
+        let details = result.structured_content.clone().unwrap_or_default()["details"].clone();
+        (details["line"].clone(), details["column"].clone())
+    };
+    assert_eq!(at(&plain).0, json!(1), "{:?}", at(&plain));
+    assert_eq!(at(&marked), at(&plain));
+    assert_eq!(project.calls_received(), 0);
+}
+
 /// The architect's ruling on #251's 1 MiB finding: a script one token past
 /// the type check's token bound runs unchecked, as `bounds`, and is not a
 /// failure of the checker: three such scripts in a row count no pause, so
@@ -1008,11 +1031,26 @@ async fn exe_005_scripts_past_the_token_bound_run_unchecked_and_count_no_pause()
     for n in 1..=3 {
         let result = run(&client, &script).await;
         assert_ne!(result.is_error, Some(true), "script {n}: {}", text(&result));
-        assert!(text(&result).contains("ran"), "script {n}: {}", text(&result));
+        assert!(
+            text(&result).contains("ran"),
+            "script {n}: {}",
+            text(&result)
+        );
         let type_check = project.newest_run()["run"]["type_check"].clone();
-        assert_eq!(type_check["state"], json!("unchecked"), "script {n}: {type_check}");
-        assert_eq!(type_check["cause"], json!("bounds"), "script {n}: {type_check}");
-        assert!(type_check.get("failures").is_none(), "script {n}: {type_check}");
+        assert_eq!(
+            type_check["state"],
+            json!("unchecked"),
+            "script {n}: {type_check}"
+        );
+        assert_eq!(
+            type_check["cause"],
+            json!("bounds"),
+            "script {n}: {type_check}"
+        );
+        assert!(
+            type_check.get("failures").is_none(),
+            "script {n}: {type_check}"
+        );
     }
     let result = run(
         &client,
