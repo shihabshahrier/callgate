@@ -1768,10 +1768,12 @@ mod tests {
     /// Ruling 8044945570 on #251: the deepest scripts the type check's
     /// bounds admit are checked on a thread of exactly the checker's own
     /// stack ([`crate::STACK_BYTES`]), in the test profile: 200 calls around
-    /// a 998-operator chain, the chains at the postfix bound, and the depth
+    /// a 998-operator chain, the chains at the postfix bound, the depth
     /// bound's own shape, three groups (or calls) one inside the other with
-    /// as many operators after each as the scan admits. Each is within
-    /// every bound, and is checked (no `crash` of the checker).
+    /// as many operators after each as the scan admits, and a lambda chain
+    /// and a conditional-expression chain as long as the bounds admit (F10
+    /// of the read of `6b650915`). Each is within every bound, and is
+    /// checked (no `crash` of the checker).
     #[test]
     fn exe_005_the_deepest_scripts_the_bounds_admit_are_checked_on_the_checkers_stack() {
         use callgate_proto::prescan::Exceeded;
@@ -1814,6 +1816,29 @@ mod tests {
         }
         for (unit, each) in [(".type", 1), (".type()", 2), (".match[0]", 2), (".in", 1)] {
             scripts.push((unit, format!("x = a{}\n", unit.repeat(b.postfix / each))));
+        }
+        // F10 of the architect's read of `6b650915`: a lambda chain and a
+        // conditional-expression chain, each as long as the bounds admit:
+        // one more link is past the scan or the depth bound.
+        for (name, link) in [
+            ("a lambda chain at the bound", "lambda: "),
+            ("a conditional chain at the bound", "1 if 1 else "),
+        ] {
+            let shape = |n: usize| format!("x = {}1\n", link.repeat(n));
+            let admitted =
+                |n: usize| prescan(&shape(n), &b).is_ok() && depth(&shape(n)) <= b.depth;
+            let (mut low, mut high) = (0, b.depth + 1);
+            assert!(!admitted(high), "{name}: a link adds no level");
+            while high - low > 1 {
+                let middle = low + (high - low) / 2;
+                if admitted(middle) {
+                    low = middle;
+                } else {
+                    high = middle;
+                }
+            }
+            assert!(low > 0, "{name}: no link is admitted");
+            scripts.push((name, shape(low)));
         }
         for (name, script) in scripts {
             assert_eq!(prescan(&script, &b), Ok(()), "{name} is within the bounds");
