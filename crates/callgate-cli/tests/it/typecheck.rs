@@ -51,13 +51,23 @@ struct Project {
 
 impl Project {
     fn new(mode: &str) -> Project {
+        Project::with(mode, Vec::new(), "")
+    }
+
+    /// [`new`](Self::new), serving `more` servers too, after the four, and
+    /// with `extra` (TOML tables) before the rules.
+    fn with(mode: &str, more: Vec<(&'static str, Scenario)>, extra: &str) -> Project {
         let dir = tempfile::tempdir().expect("dir");
-        let mocks = vec![
+        let mut mocks = vec![
             ("repo", StdioMock::new(&Scenario::builtin("repo"))),
             ("crm", StdioMock::new(&Scenario::builtin("crm"))),
             ("alpha", StdioMock::new(&lookup_server("alpha"))),
             ("beta", StdioMock::new(&lookup_server("beta"))),
         ];
+        mocks.extend(
+            more.iter()
+                .map(|(name, scenario)| (*name, StdioMock::new(scenario))),
+        );
         let journal = format!("sqlite:{}", dir.path().join("journal.db").display());
         let mut config = format!(
             "version = 1\n\n[expose]\nmode = {mode:?}\n\n[journal]\nstore = {journal:?}\n\n\
@@ -74,6 +84,7 @@ impl Project {
             }
             config.push('\n');
         }
+        config.push_str(extra);
         config.push_str("[[rule]]\nid      = \"all\"\nverdict = \"allow\"\n");
         callgate_testkit::home::write_config(&dir.path().join("callgate.toml"), &config);
         Project { dir, mocks }
@@ -762,4 +773,214 @@ async fn exe_005_runs_show_has_the_pause_of_a_script_refused_a_check() {
         }
     }
     panic!("no script was refused a check: {seen:?}");
+}
+
+// --- the architect's read of `6b650915` (8072073775): F2, F3, F4 and F7 ------------------------
+
+/// A server whose tool takes one of `members` constants: its stub's
+/// annotation is a union of that many `Literal`s, one `|` each.
+fn wide_server(name: &str, members: usize) -> Scenario {
+    let choices: Vec<Value> = (0..members)
+        .map(|n| json!({"const": format!("v{n}")}))
+        .collect();
+    Scenario::from_json(
+        &json!({"name": name, "tools": [{"name": "pick", "description": "Picks one.",
+            "inputSchema": {"type": "object", "properties": {"choice": {"anyOf": choices}},
+                            "required": ["choice"]}}]})
+        .to_string(),
+    )
+    .expect("scenario")
+}
+
+/// EXE-005, F2 of the architect's read of `6b650915` on #251 (8072073775):
+/// each stub section passes the scan, measure and teardown a script does
+/// before it is parsed for signatures or handed to ty. A server whose stub
+/// has the largest union the schema bounds let in, next to ordinary ones:
+/// an `anyOf` of 4,090 constants, `Literal["v0"] | Literal["v1"] | ...`.
+/// Its section is checked within the budget or left out (D-3), and either
+/// way the others are checked: the ordinary server's wrong argument is
+/// refused before and after a clean script that calls both servers, so the
+/// checker is alive for the next script, and the clean script's run is
+/// checked or names the large server in `left_out`, never `timeout` or
+/// `crash`. Every answer comes within `LIMIT`, under the nextest memory cap
+/// (#349).
+///
+/// Not the 12,000 members F2 names: a tool's input schema holds at most
+/// 4096 objects and arrays (past that, the tool gets the stub of a refused
+/// schema and its call is refused `tool_schema_invalid`), and an `enum`
+/// past 50 values is `str`. This schema has 4,090 member objects, the
+/// root, `properties`, `choice`, `anyOf` and `required`: 4,095.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exe_005_a_stub_with_the_largest_union_the_bounds_let_in_leaves_the_others_checked() {
+    let project = Project::with(
+        "code",
+        vec![("wide", wide_server("wide", 4_090))],
+        "[limits]\ntool_schema_kb = 1024\n\n",
+    );
+    let (_serve, client) = project.serve().await;
+    let wrong = "alpha.lookup(kee=\"k\")\n";
+    let refused = run(&client, wrong).await;
+    assert_type_error(&refused, &["Line 1", "alpha.lookup", "\"kee\"", "key"]);
+    let clean = run(
+        &client,
+        "print(alpha.lookup(key=\"k\"))\nprint(wide.pick(choice=\"v1\"))\n",
+    )
+    .await;
+    assert_ne!(clean.is_error, Some(true), "{}", text(&clean));
+    let shown = project.newest_run();
+    let type_check = &shown["run"]["type_check"];
+    assert!(
+        type_check.is_null()
+            || (type_check["state"] == "partial"
+                && type_check["cause"] == "left_out"
+                && type_check["servers"] == json!(["wide"])),
+        "the clean script was neither checked nor checked with the large section left out: \
+         {type_check:#}"
+    );
+    let again = run(&client, wrong).await;
+    assert_type_error(&again, &["Line 1", "alpha.lookup", "\"kee\""]);
+    assert_eq!(
+        project.calls_received(),
+        2,
+        "only the clean script's two calls are made"
+    );
+}
+
+/// EXE-005, F3 of the architect's read of `6b650915` on #251: the work per
+/// diagnostic does not grow with its column, the sites or the calls. A
+/// line of `a;` yields a diagnostic per statement, none at a call site; its
+/// check answers within the budget (the script is checked: its run has no
+/// `type_check` entry), not as `timeout`. The script then runs and stops
+/// at its first `a`. `lines` is the control: the same statements one to a
+/// line.
+///
+/// The size is 100 KiB, not the 1 MiB F3 names: at 1 MiB, in a debug build
+/// at `6b650915`, both shapes run out of the budget (`timeout`, 11.7 s on
+/// one line and 12.5 s over lines), so the case would not single out the
+/// line. At 100 KiB the lines are checked in 6.1 s and the one line runs out
+/// of the budget (10.4 s).
+#[rstest::rstest]
+#[case::one_line(true)]
+#[case::lines(false)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exe_005_many_diagnostics_on_one_line_are_checked_within_the_budget(
+    #[case] one_line: bool,
+) {
+    let project = Project::new("code");
+    let (_serve, client) = project.serve().await;
+    let head = "x = repo.list_issues(owner=\"acme\", repo=\"docs\")\n";
+    let statement = if one_line { "a;" } else { "a\n" };
+    let script = format!(
+        "{head}{}\n",
+        statement.repeat((100 * 1024 - head.len() - 64) / 2)
+    );
+    let started = std::time::Instant::now();
+    let result = run(&client, &script).await;
+    let took = started.elapsed();
+    assert_ne!(
+        code(&result).as_deref(),
+        Some("type_error"),
+        "{}",
+        text(&result)
+    );
+    let shown = project.newest_run();
+    assert!(
+        shown["run"]["type_check"].is_null(),
+        "one line: {one_line}: the script was not checked within its budget (took {took:?}): {:#}",
+        shown["run"]["type_check"]
+    );
+    assert!(
+        took < Duration::from_secs(30),
+        "one line: {one_line}: took {took:?}"
+    );
+}
+
+/// EXE-005, F4 of the architect's read of `6b650915` on #251: a checker
+/// that says `ready` and then dies on every script counts toward the
+/// backoff as a check that ran out of its budget does (A-7). After three
+/// in a row, scripts are not checked (`unavailable`) for a while, and the
+/// run of a script refused a check then shows the pause: its failures and
+/// a reason. The reason is not `start_failed`: every start succeeded.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exe_005_a_checker_that_dies_after_ready_backs_off() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let project = Project::new("code");
+    let ready = project.dir.path().join("ready.frame");
+    std::fs::write(
+        &ready,
+        callgate_proto::typecheck::CheckerMessage::Ready {
+            protocol: callgate_proto::PROTOCOL_VERSION,
+        }
+        .encode()
+        .expect("encode ready"),
+    )
+    .expect("write the ready frame");
+    // It says `ready`, takes the first byte of a request and dies.
+    let dying = project.dir.path().join("dying-checker");
+    std::fs::write(
+        &dying,
+        format!(
+            "#!/bin/sh\n/bin/cat {:?}\n/bin/dd bs=1 count=1 of=/dev/null 2>/dev/null\nexit 1\n",
+            ready.display().to_string()
+        ),
+    )
+    .expect("write the dying checker");
+    std::fs::set_permissions(&dying, std::fs::Permissions::from_mode(0o755))
+        .expect("make it runnable");
+    let (_serve, client) = project
+        .serve_with(&[("CALLGATE_TYPECHECK", dying.as_os_str())])
+        .await;
+    let mut seen = Vec::new();
+    for _ in 0..6 {
+        let run = call(&client, "execute_code", json!({"code": "print(1)\n"})).await;
+        assert_ne!(run.is_error, Some(true), "{}", text(&run));
+        let type_check = project.newest_run()["run"]["type_check"].clone();
+        seen.push(type_check.clone());
+        if type_check["cause"] == "unavailable" {
+            assert_eq!(type_check["state"], "unchecked", "{type_check}");
+            assert!(
+                type_check["failures"].as_u64().is_some_and(|n| n >= 3),
+                "{type_check}"
+            );
+            let reason = type_check["reason"].as_str().expect("a reason");
+            assert_ne!(reason, "start_failed", "{type_check}");
+            assert!(
+                seen.iter().any(|one| one["cause"] == "crash"),
+                "no script before the pause ended as a crash: {seen:?}"
+            );
+            return;
+        }
+    }
+    panic!("checks never paused for a checker that dies on every script: {seen:?}");
+}
+
+/// EXE-005, F7 of the architect's read of `6b650915` on #251: an argument
+/// name is an identifier by Python's rule (`XID_Start`, then
+/// `XID_Continue`, after NFKC), combining marks included. A wrong argument
+/// named in Thai, or in Bengali with a hasanta (U+09CD), is refused as a
+/// Latin one is: the checker's finding is believed, not taken for a broken
+/// answer that kills the checker and runs the script unchecked.
+#[rstest]
+#[case::thai("ชื่อ")]
+#[case::bengali_with_a_hasanta("নাম্বার")]
+#[tokio::test(flavor = "multi_thread")]
+async fn exe_005_a_wrong_argument_named_in_any_script_is_refused(#[case] name: &str) {
+    let project = Project::new("code");
+    let (_serve, client) = project.serve().await;
+    let script = format!(
+        "repo.create_pull_request(owner=\"acme\", repo=\"docs\", title=\"t\", head=\"h\", base=\"b\", {name}=1)\n"
+    );
+    let result = run(&client, &script).await;
+    assert_type_error(
+        &result,
+        &["Line 1", "repo.create_pull_request", &format!("\"{name}\"")],
+    );
+    assert_eq!(project.calls_received(), 0, "the script ran unchecked");
+    let after = run(
+        &client,
+        "repo.create_pull_request(owner=\"acme\", repository=\"docs\", title=\"t\", head=\"h\", base=\"b\")\n",
+    )
+    .await;
+    assert_type_error(&after, &["\"repository\""]);
 }
