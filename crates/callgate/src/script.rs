@@ -1709,6 +1709,19 @@ impl Scripts {
         let request = snapshot.request_with(&current.parameters);
         let resumed = RowHold::claimed(&row);
         resumed.set_claim(token);
+        // Each request the run waited on that a person answered gets its
+        // `approval` record now, once, before a worker runs: however the run
+        // ends after that, its chain holds the answer first (#427). A
+        // request still pending is no answer, and gets none here.
+        if let Some(approver) = calls.approver() {
+            for waits in &waited {
+                let id = &waits.approval_id;
+                let holds = recorded.holds_approval(id);
+                approver
+                    .journal_answer_once(run_id, id, Some(&resumed), Some(holds))
+                    .await;
+            }
+        }
         let scope = Scope::of(from);
         let host = Host {
             calls,
