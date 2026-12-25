@@ -786,6 +786,34 @@ fn set_clock(file: &Path, seconds: u64) {
     std::fs::write(file, at).expect("write the clock");
 }
 
+/// The test clock [`set_clock`] wrote, for a journal the test itself writes
+/// to, so its entries are dated as `serve`'s are.
+#[derive(Debug)]
+struct ClockFile(std::path::PathBuf);
+
+impl callgate::clock::Clock for ClockFile {
+    fn now(&self) -> Result<std::time::SystemTime, String> {
+        let text = std::fs::read_to_string(&self.0).map_err(|error| error.to_string())?;
+        let time = text
+            .split_once('T')
+            .and_then(|(day, time)| (day == "2031-05-06").then_some(time))
+            .ok_or("not a time `set_clock` writes")?;
+        let parts: Vec<u64> = time
+            .trim()
+            .trim_end_matches('Z')
+            .split(':')
+            .map(|part| part.parse().map_err(|_| "not a time".to_owned()))
+            .collect::<Result<_, String>>()?;
+        let [hours, minutes, seconds] = parts[..] else {
+            return Err("not a time".to_owned());
+        };
+        // 2031-05-06T00:00:00Z.
+        let day = std::time::Duration::from_secs(1_935_792_000);
+        let time = std::time::Duration::from_secs(hours * 3600 + minutes * 60 + seconds);
+        Ok(std::time::SystemTime::UNIX_EPOCH + day + time)
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_002_a_denied_call_answers_the_first_identical_call_then_is_gone() {
     let setup = Setup::new("code", "0s");
@@ -6751,7 +6779,7 @@ async fn app_006_a_claimer_after_an_end_that_left_a_sent_call_without_its_outcom
             .expect("the store");
         let journal = Journal::new(
             std::sync::Arc::new(store),
-            JournalConfig::default().clock(std::sync::Arc::new(callgate::clock::SystemClock)),
+            JournalConfig::default().clock(std::sync::Arc::new(ClockFile(clock.clone()))),
         );
         journal
             .run_finished(
