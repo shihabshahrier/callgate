@@ -3400,4 +3400,207 @@ mod tests {
         };
         Driving::started(mcp, &state, from, waiting)
     }
+
+    /// A store of requests whose reads of request `held` wait until `until`,
+    /// the retry's end for its client, is cancelled, and say when one has
+    /// begun (`reading`).
+    struct RowReadWaits {
+        inner: callgate_journal::MemoryStore,
+        held: &'static str,
+        until: tokio_util::sync::CancellationToken,
+        reading: tokio::sync::Notify,
+    }
+
+    #[async_trait::async_trait]
+    impl callgate_journal::ApprovalStore for RowReadWaits {
+        async fn insert_approval(
+            &self,
+            row: &ApprovalRow,
+        ) -> Result<(), callgate_journal::StoreError> {
+            self.inner.insert_approval(row).await
+        }
+        async fn approval(
+            &self,
+            id: &str,
+        ) -> Result<Option<ApprovalRow>, callgate_journal::StoreError> {
+            if id == self.held && !self.until.is_cancelled() {
+                self.reading.notify_one();
+                self.until.cancelled().await;
+            }
+            self.inner.approval(id).await
+        }
+        async fn decide_approval(
+            &self,
+            row: &ApprovalRow,
+            now: u64,
+        ) -> Result<bool, callgate_journal::StoreError> {
+            self.inner.decide_approval(row, now).await
+        }
+        async fn spend_approval(
+            &self,
+            id: &str,
+            item: u32,
+            spender: Option<&str>,
+        ) -> Result<bool, callgate_journal::StoreError> {
+            self.inner.spend_approval(id, item, spender).await
+        }
+        async fn unspend_approval(
+            &self,
+            id: &str,
+            item: u32,
+            spender: &str,
+        ) -> Result<bool, callgate_journal::StoreError> {
+            self.inner.unspend_approval(id, item, spender).await
+        }
+        async fn approval_spent(
+            &self,
+            id: &str,
+            item: u32,
+        ) -> Result<bool, callgate_journal::StoreError> {
+            self.inner.approval_spent(id, item).await
+        }
+        async fn claim_approval(
+            &self,
+            id: &str,
+            claim: u32,
+        ) -> Result<bool, callgate_journal::StoreError> {
+            self.inner.claim_approval(id, claim).await
+        }
+        async fn expire_approval(
+            &self,
+            id: &str,
+            now: u64,
+        ) -> Result<Option<ApprovalRow>, callgate_journal::StoreError> {
+            self.inner.expire_approval(id, now).await
+        }
+        async fn close_approval(
+            &self,
+            id: &str,
+            now: u64,
+        ) -> Result<Option<ApprovalRow>, callgate_journal::StoreError> {
+            self.inner.close_approval(id, now).await
+        }
+        async fn pending_approvals(
+            &self,
+            now: u64,
+        ) -> Result<Vec<ApprovalRow>, callgate_journal::StoreError> {
+            self.inner.pending_approvals(now).await
+        }
+        async fn note_delivery_failure(
+            &self,
+            approval_id: &str,
+            channel: &str,
+            cap: u32,
+        ) -> Result<Option<u32>, callgate_journal::StoreError> {
+            self.inner
+                .note_delivery_failure(approval_id, channel, cap)
+                .await
+        }
+        async fn delivery_failures(
+            &self,
+            approval_id: &str,
+        ) -> Result<std::collections::BTreeMap<String, u32>, callgate_journal::StoreError> {
+            self.inner.delivery_failures(approval_id).await
+        }
+    }
+
+    /// The architect's delta read of #469 at `53f15c60`: the re-check of the
+    /// retry's token after the row read in `drive`'s input arm. A retry
+    /// with `apr_1`'s state takes the call kept for it, and the call then
+    /// hands its next request, `apr_2`. The drive reads `apr_2`'s row, and
+    /// the client leaves while it does: the store's read waits until the
+    /// retry's token is cancelled. The call goes back under `apr_1`, the
+    /// request the retry came with, not under `apr_2`, which its client was
+    /// never sent, and the retry is not answered. The next retry with
+    /// `apr_1`'s state is handed `apr_2`.
+    ///
+    /// Mutant: the re-check removed. The call is kept under `apr_2`, and
+    /// `apr_2` is the answer to a client that left.
+    #[tokio::test]
+    async fn app_002_a_client_that_left_while_its_next_request_was_read_gets_its_call_back_under_its_own()
+     {
+        use base64::engine::general_purpose::STANDARD;
+        use callgate_journal::{ApprovalStore as _, Journal, JournalConfig, MemoryStore};
+
+        let keys = crate::approvals::parse_key_ring(&STANDARD.encode([7u8; 32])).expect("a ring");
+        let journal = Arc::new(Journal::new(
+            Arc::new(MemoryStore::new()),
+            JournalConfig::default(),
+        ));
+        let gone = tokio_util::sync::CancellationToken::new();
+        let store = Arc::new(RowReadWaits {
+            inner: MemoryStore::new(),
+            held: "apr_2",
+            until: gone.clone(),
+            reading: tokio::sync::Notify::new(),
+        });
+        let engine = crate::approvals::Approvals::new(
+            Arc::new(keys),
+            store.clone(),
+            journal.clone(),
+            std::time::Duration::from_secs(60),
+        );
+        let approver =
+            Arc::new(Approver::new(Arc::new(engine), journal).asking(McpChannel::keeping(60_000)));
+        let mcp = approver.mcp().expect("the MCP channel");
+        let first = row();
+        let mut next = row();
+        next.approval_id = "apr_2".into();
+        store.insert_approval(&first).await.expect("stored");
+        store.insert_approval(&next).await.expect("stored");
+        let asked_first = approver
+            .input_required(&first, false)
+            .expect("an input request");
+        let asked_next = approver
+            .input_required(&next, false)
+            .expect("an input request");
+        let next_state = asked_next.request_state.clone();
+        assert!(next_state.is_some(), "{asked_next:?}");
+        let (hand_next, handed) = tokio::sync::oneshot::channel::<()>();
+        let from = CallContext::new().with_ask(ClientAsk::InputRequired);
+        let answer = approver
+            .respond(&from, None, None, None, &NoRun, move |context| async move {
+                let input = context.input().expect("a channel for input").clone();
+                input.send_replace(Some(asked_first));
+                let _ = handed.await;
+                input.send_replace(Some(asked_next));
+                std::future::pending().await
+            })
+            .await
+            .expect("a response");
+        assert!(matches!(answer, CallToolResponse::InputRequired(_)));
+        hand_next
+            .send(())
+            .expect("the call waits to hand its next request");
+        let left = from.clone().with_ended(gone.clone());
+        let (driven, ()) = tokio::join!(
+            approver.drive(mcp, Driving::taken(mcp, "apr_1", &left)),
+            async {
+                store.reading.notified().await;
+                gone.cancel();
+            }
+        );
+        let under_next = Driving::taken(mcp, "apr_2", &from);
+        assert!(
+            under_next.is_empty(),
+            "the call went under apr_2, which its client was never sent: {driven:?}"
+        );
+        drop(under_next);
+        assert!(
+            driven.is_err(),
+            "a retry whose client left was answered: {driven:?}"
+        );
+        assert_eq!(mcp.len(), 1, "the call was not put back");
+        let again = approver
+            .drive(mcp, Driving::taken(mcp, "apr_1", &from))
+            .await
+            .expect("an answer");
+        match again {
+            CallToolResponse::InputRequired(asked) => assert_eq!(
+                asked.request_state, next_state,
+                "the next retry was not handed apr_2"
+            ),
+            other => panic!("the next retry was not handed apr_2: {other:?}"),
+        }
+    }
 }
