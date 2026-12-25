@@ -19,3 +19,10 @@
   the stored state (#462): a run whose state does not open, or whose request was refused,
   no longer gets a second end when its chain holds one, and a refusal no longer ends a run
   whose chain could not be read.
+- An answer `serve`'s sweep ended a stored run with is given to the first caller alone only
+  when the journal can give it again (`approval_denied`, `approval_expired`, or a request
+  with no approval row). An `unknown_outcome`, or the `journal_error` of a broken journal, now
+  answers every `resume_run`; before, the second one answered `unknown_run`, for a run that
+  may have sent a call (#462).
+- A run whose stored row is gone and whose journal cannot be read or does not verify answers
+  `journal_error`, not `unknown_run` or `approval_pending` (#462).
