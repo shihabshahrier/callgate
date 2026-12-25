@@ -107,6 +107,26 @@ def test_ben_001_a_call_with_unicode_text_is_not_counted() -> None:
     assert attempt.calls_not_unicode == 0
 
 
+def test_ben_001_text_kept_or_sent_back_has_each_lone_surrogate_escaped() -> None:
+    # What the runner keeps or echoes: each lone surrogate, in a key or a
+    # value at any depth, becomes its escape as text; a value with none is
+    # returned as it is, and the value given is never changed.
+    from callgate_bench.unicode_text import escaped, first_lone_surrogate
+
+    given = {"a\ud800": {"b": ["ok", "x\udfff"]}, "n": 1}
+    assert escaped(given) == {"a\\ud800": {"b": ["ok", "x\\udfff"]}, "n": 1}
+    assert given == {"a\ud800": {"b": ["ok", "x\udfff"]}, "n": 1}
+    clean = {"a": ["b", {"c": "d"}]}
+    assert escaped(clean) is clean
+    assert first_lone_surrogate(clean) is None
+    # Nested deeper than a recursive walk goes: no `RecursionError`.
+    deep: Any = ["\ud800"]
+    for _ in range(5000):
+        deep = [deep]
+    assert first_lone_surrogate(deep) == "\ud800"
+    assert first_lone_surrogate(escaped(deep)) is None
+
+
 def _turn(text: str, calls: list[tuple[str, dict[str, Any]]]) -> Raw:
     """One Anthropic response: ``text``, then a ``tool_use`` block per call."""
     blocks = [
