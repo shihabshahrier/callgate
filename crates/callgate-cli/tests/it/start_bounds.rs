@@ -376,16 +376,18 @@ async fn ops_441_a_normal_start_logs_each_step_with_its_duration() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ops_441_a_start_slower_than_5_s_names_its_slowest_step() {
-    // The sweep held 7 s, under a limit of 60 s: the start ends, slow.
+    // The journal held 7 s, under a limit of 60 s: the start ends, slow.
+    // The journal is not the last step (the sweep is), so the line names
+    // the slowest step, not the last one (X4 of the tester's read of #562).
     let said = started(&[
-        ("CALLGATE_TEST_START_HOLD", "sweep"),
+        ("CALLGATE_TEST_START_HOLD", "journal"),
         ("CALLGATE_TEST_START_HOLD_MS", "7000"),
         ("CALLGATE_TEST_START_LIMIT_MS", "60000"),
     ])
     .await;
     let slow: Vec<&str> = said
         .lines()
-        .filter(|line| line.contains("INFO") && line.contains("slowest=sweep"))
+        .filter(|line| line.contains("INFO") && line.contains("slowest=journal"))
         .collect();
     assert_eq!(slow.len(), 1, "{said}");
 }
