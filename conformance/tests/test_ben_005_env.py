@@ -413,7 +413,12 @@ def test_ben_005_env_a_results_directory_that_is_not_empty_starts_nothing(tmp_pa
 
 @pytest.mark.parametrize(
     ("writes", "case"),
-    [(None, "nothing written"), ("ok\n", "not a number"), ("256\n", "out of range")],
+    [
+        (None, "nothing written"),
+        ("ok\n", "not a number"),
+        ("256\n", "out of range"),
+        (" 0\n", "a space before the number"),
+    ],
 )
 def test_ben_005_env_a_vm_that_ends_without_a_good_exit_code_fails_the_run(
     tmp_path: Path, writes: str | None, case: str
@@ -783,6 +788,7 @@ done = subprocess.run(
     env={
         "PATH": os.environ["PATH"],
         "home": os.path.join(guest, "home"),
+        "held": os.path.join(guest, "held"),
         "results": results,
         "log": os.path.join(guest, "log", "run.log"),
         "code": "7",
@@ -793,6 +799,8 @@ sys.exit(done.returncode)
 )
 
 THE_LOG = "the run's own log\n"
+# A link the suite makes under `out/callgate-default/`, to a file of its own.
+LINKED = "../../../elsewhere/not-the-log"
 
 
 def suite_wrote(guest: Path, case: str) -> None:
@@ -809,6 +817,7 @@ def suite_wrote(guest: Path, case: str) -> None:
         return
     (out / "callgate-default").mkdir(parents=True)
     (out / "callgate-default" / "report.json").write_text('{"the": "report"}\n')
+    (out / "callgate-default" / "linked").symlink_to(LINKED)
     if case == "exit_code_a_link_to_0":
         (out / "exit-code").symlink_to("0")
     elif case == "exit_code_a_directory":
@@ -828,6 +837,7 @@ def test_ben_005_env_what_the_run_tests_cannot_write_the_runs_result(
     guest = tmp_path / "guest"
     suite_wrote(guest, case)
     (guest / "log").mkdir()
+    (guest / "held").mkdir(mode=0o700)
     (guest / "log" / "run.log").write_text(THE_LOG)
     finish = tmp_path / "finish.sh"
     finish.write_text(vm().FINISH)
@@ -856,6 +866,12 @@ def test_ben_005_env_what_the_run_tests_cannot_write_the_runs_result(
         # The suite's report is under `out/`.
         report = results / "out" / "callgate-default" / "report.json"
         assert report.read_text() == '{"the": "report"}\n'
+        # A link under `out/` is copied as a link, not followed as root.
+        linked = results / "out" / "callgate-default" / "linked"
+        assert linked.is_symlink() and os.readlink(linked) == LINKED, linked
+    # The home's `out` was moved to root's before it was tested and copied
+    # (C1 of tester 2's delta read), whatever it was.
+    assert not os.path.lexists(guest / "home" / "out"), sorted((guest / "home").iterdir())
 
 
 def test_ben_005_env_root_writes_the_results_only_after_conformance_has_ended() -> None:
@@ -1002,6 +1018,7 @@ def test_ben_005_env_a_path_the_host_cannot_measure_stops_the_run_with_its_messa
     assert "Traceback" not in done.stderr, done.stderr
     assert "could not be measured" in done.stderr, done.stderr
     assert "ENAMETOOLONG" in done.stderr, done.stderr
+    assert "d" * 248 not in done.stderr, "the message quotes a name the guest chose"
     assert (tmp_path / "results" / "vm-serial.log").read_text() == "the console\n"
     assert not scratch_left(tmp_path), scratch_left(tmp_path)
 
