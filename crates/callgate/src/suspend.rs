@@ -4303,16 +4303,21 @@ mod tests {
         }
     }
 
-    /// Who makes the run's next call when a newer claim of this process
-    /// takes the run's row (#544).
+    /// Who makes the run's next call when a newer claim, C2, takes the
+    /// run's row (#544).
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum Runner {
         /// C1: claimed the row and took the process's token, as a replay
-        /// does (criteria 1 and 3).
+        /// does (criteria 1 and 3). C2 is a claim of the same process.
         Claimed,
         /// A run live in this process that never claimed its row (the third
-        /// case of criterion 3, accepted on #544).
+        /// case of criterion 3, accepted on #544). C2 is a retry in the
+        /// same process.
         Live,
+        /// The same live run, with C2 made by a second `serve` on the same
+        /// store (the architect's ruling on #544, criterion 4 as amended):
+        /// the runner's process never hears of C2.
+        LiveElsewhere,
     }
 
     /// How far the newer claim of this process, C2, went when the runner's
@@ -4340,6 +4345,13 @@ mod tests {
     /// next call is decided nothing: it gets no result, `svc.refund` is not
     /// called, and nothing of the call is stored, then or after C2's own
     /// records, which are stored.
+    ///
+    /// With [`Runner::LiveElsewhere`], C2 is made by a second `serve`: its
+    /// own journal and claimer, over the same store and result key. Its
+    /// `Journaled` moment is its own journal's `under_claim`, which the
+    /// runner's process does not see, and there is no `Token` moment: the
+    /// token is the runner's process's, and a second `serve` takes none
+    /// of it.
     async fn a_newer_claim_of_the_process_decides_for_the_run(runner: Runner) {
         use callgate_journal::{EntryKind, RunRecord};
         use callgate_policy::{Caller, Policy, Rule, Verdict};
@@ -4356,7 +4368,12 @@ mod tests {
                 failed.push(what);
             }
         };
-        for newer in [Newer::None, Newer::Stored, Newer::Journaled, Newer::Token] {
+        let moments: &[Newer] = if runner == Runner::LiveElsewhere {
+            &[Newer::None, Newer::Stored, Newer::Journaled]
+        } else {
+            &[Newer::None, Newer::Stored, Newer::Journaled, Newer::Token]
+        };
+        for &newer in moments {
             let what = format!("{runner:?}, {newer:?}");
             let mock = MockServer::builder("svc")
                 .tool(
@@ -4405,8 +4422,20 @@ mod tests {
             let clock = Arc::new(SetClock::default());
             clock.at(1_935_817_689_000);
             let key = Arc::new(ResultKey::new([3; 32]));
-            let suspensions = Suspensions::new(store.clone(), key, journal.clone(), Duration::ZERO)
-                .clocked(clock.clone());
+            let suspensions =
+                Suspensions::new(store.clone(), key.clone(), journal.clone(), Duration::ZERO)
+                    .clocked(clock.clone());
+            // Where C2 is made: this process, or a second `serve` on the
+            // same store, with its own journal and claimer.
+            let (c2_journal, elsewhere) = if runner == Runner::LiveElsewhere {
+                let other = Arc::new(Journal::new(store.rows.clone(), JournalConfig::default()));
+                let serve = Suspensions::new(store.clone(), key, other.clone(), Duration::ZERO)
+                    .clocked(clock.clone());
+                (other, Some(serve))
+            } else {
+                (journal.clone(), None)
+            };
+            let claiming = elsewhere.as_ref().unwrap_or(&suspensions);
             let hold = match runner {
                 // The run's row is stored; C1 claims it and takes the
                 // process's token, as a replay does; C2 comes past C1's
@@ -4424,7 +4453,7 @@ mod tests {
                 }
                 // A run started here holds its start's token (as
                 // `Calls::start_script` takes it) and never claims a row.
-                Runner::Live => {
+                Runner::Live | Runner::LiveElsewhere => {
                     let hold = RowHold::new();
                     hold.set_claim(calls.take_claim(RUN));
                     hold
@@ -4436,7 +4465,7 @@ mod tests {
                 .await
                 .unwrap_or_else(|e| panic!("{what}: the run's start: {e:?}"));
             let snapshot = snapshot();
-            if runner == Runner::Live {
+            if runner != Runner::Claimed {
                 // The live run waits for `apr_1` and stores its row, which
                 // it does not claim, so a retry may claim it.
                 let suspend = Suspend {
@@ -4499,11 +4528,11 @@ mod tests {
                         store.go.notify_one();
                         end
                     };
-                    let (taken, end) = tokio::join!(suspensions.take_seen(RUN, "apr_1"), held);
+                    let (taken, end) = tokio::join!(claiming.take_seen(RUN, "apr_1"), held);
                     (end, taken.expect("C2's claim"))
                 }
                 Newer::Journaled | Newer::Token => {
-                    let taken = suspensions.take_seen(RUN, "apr_1").await;
+                    let taken = claiming.take_seen(RUN, "apr_1").await;
                     let taken = taken.expect("C2's claim");
                     if newer == Newer::Token {
                         calls.take_claim(RUN);
@@ -4527,9 +4556,15 @@ mod tests {
             let c2 = c2.unwrap_or_else(|| panic!("{what}: C2 took the row"));
             assert_eq!(
                 c2.row.claimer,
-                Some(suspensions.claimer.clone()),
-                "{what}: C2 is a claim of this process"
+                Some(claiming.claimer.clone()),
+                "{what}: C2 is a claim of the process that made it"
             );
+            if runner == Runner::LiveElsewhere {
+                assert_ne!(
+                    claiming.claimer, suspensions.claimer,
+                    "{what}: C2 is another process's"
+                );
+            }
             check(
                 !matches!(end, CallEnd::Answered(..) | CallEnd::Suspended { .. }),
                 format!("{what}: the runner's call was decided under C2's claim: {end:?}"),
@@ -4540,19 +4575,24 @@ mod tests {
             );
 
             // C2's records are its own, and stored.
-            if newer < Newer::Token {
+            if newer < Newer::Token && runner != Runner::LiveElsewhere {
                 calls.take_claim(RUN);
             }
-            journal.run_state(RUN, RunStateKind::Running).await;
-            let stored = journal.flush_run(RUN).await;
+            c2_journal.run_state(RUN, RunStateKind::Running).await;
+            let stored = c2_journal.flush_run(RUN).await;
             check(stored.is_ok(), format!("{what}: C2's record: {stored:?}"));
             check(
-                !journal.claim_lost(RUN),
+                !c2_journal.claim_lost(RUN),
                 format!("{what}: C2's claim was lost"),
             );
+            if runner == Runner::LiveElsewhere {
+                // Whatever the runner's process still holds for the run is
+                // flushed too: "later" includes it.
+                let _ = journal.flush_run(RUN).await;
+            }
 
             // Nothing of the runner's call is stored, then or later.
-            let entries = journal.entries(RUN).await.expect("entries");
+            let entries = c2_journal.entries(RUN).await.expect("entries");
             let of_the_call: Vec<_> = entries
                 .iter()
                 .filter(|entry| {
@@ -4583,6 +4623,16 @@ mod tests {
     #[tokio::test]
     async fn app_006_a_live_run_whose_row_a_retry_of_its_process_claimed_decides_nothing() {
         a_newer_claim_of_the_process_decides_for_the_run(Runner::Live).await;
+    }
+
+    /// #544, the cross-process form (the architect's ruling on the issue,
+    /// criterion 4 as amended): a run live in one `serve` whose row a
+    /// second `serve` claims. From the store's answer to that claim on, the
+    /// first's next decision is refused, `refund` is not called by it, and
+    /// nothing of its call is stored, while the second's records are.
+    #[tokio::test]
+    async fn app_006_a_live_run_whose_row_another_serve_claimed_decides_nothing() {
+        a_newer_claim_of_the_process_decides_for_the_run(Runner::LiveElsewhere).await;
     }
 
     /// Item 7 of the same read: a store that cannot be read is not a claim.
