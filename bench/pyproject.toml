@@ -39,6 +39,7 @@ build-backend = "uv_build"
 dev = [
     "jsonschema>=4.25",
     "pytest>=8.4",
+    "pytest-xdist>=3.9.0",
 ]
 
 [tool.pytest.ini_options]
