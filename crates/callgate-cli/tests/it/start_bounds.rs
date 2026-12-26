@@ -11,8 +11,13 @@
 //! short enough for a test. `serve` must exit non-zero with one line that
 //! names the step and the limit, and leave no process it started.
 //!
+//! The tests read `/proc`, so they run on Linux only, as `isolation.rs`'s
+//! do.
+//!
 //! A normal start logs each step with its duration at `debug`, and a start
 //! slower than 5 s says so at `info`, naming its slowest step.
+
+#![cfg(target_os = "linux")]
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -215,7 +220,7 @@ async fn held_in(setup: Setup, hold: &str, named: &str) {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     let held_at = Instant::now();
-    let started = descendants(pid);
+    let mut started = descendants(pid);
     // From the schema worker's start on, `serve` holds child processes: the
     // check below must see some, or it shows nothing.
     if matches!(step, "schema_worker" | "sweep") {
@@ -224,13 +229,26 @@ async fn held_in(setup: Setup, hold: &str, named: &str) {
             "{step}: serve held no process when held"
         );
     }
-    let status = tokio::time::timeout(
-        Duration::from_millis(LIMIT_MS) + Duration::from_secs(30),
-        child.wait(),
-    )
-    .await
-    .unwrap_or_else(|_| panic!("serve did not exit with {step} held past its limit"))
-    .expect("wait");
+    // By the sweep, the script workers are warmed beside the schema worker.
+    let sweep_checked = step == "sweep";
+    // What `serve` starts, read until it exits: workers start in spawned
+    // tasks, after the hold has begun (the architect's read of #562).
+    let exit_by = held_at + Duration::from_millis(LIMIT_MS) + Duration::from_secs(30);
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("try_wait") {
+            break status;
+        }
+        assert!(
+            Instant::now() < exit_by,
+            "serve did not exit with {step} held past its limit"
+        );
+        for pid in descendants(pid) {
+            if !started.contains(&pid) {
+                started.push(pid);
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
     let ended = held_at.elapsed();
     let said = stderr_of(&mut child).await;
     assert!(!status.success(), "{step}: {status}: {said}");
@@ -245,6 +263,12 @@ async fn held_in(setup: Setup, hold: &str, named: &str) {
     assert!(lines[0].contains("limit"), "{step}: {said}");
     if let Some((_, site)) = hold.split_once(':') {
         assert!(lines[0].contains(&format!("(at {site})")), "{hold}: {said}");
+    }
+    if sweep_checked {
+        assert!(
+            started.len() > 1,
+            "{step}: serve held only {started:?}, not the warmed workers beside the schema worker"
+        );
     }
     // Nothing `serve` had started outlives it.
     let gone_by = Instant::now() + Duration::from_secs(10);
