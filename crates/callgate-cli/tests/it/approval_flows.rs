@@ -58,6 +58,9 @@ const CALLBACK_SECRET: &str = "cb-secret-app-005-7f3e9a1c2b4d6e8f";
 /// an `env` that refers to it: a loaded secret that redaction replaces.
 pub(crate) const SVC_TOKEN: &str = "svc-token-app-005-c4d1e9b7";
 
+/// The argument of [`Setup::marker`]'s ping.
+const MARKER: &str = "#555";
+
 fn scenario() -> Scenario {
     Scenario::from_json(
         &json!({
@@ -182,6 +185,38 @@ impl Setup {
             .iter()
             .filter(|r| r.method == "tools/call" && r.tool.as_deref() == Some(tool))
             .count()
+    }
+
+    /// Where in `svc`'s log each `tools/call` of `tool` came, in order, so
+    /// a test can tell whether a call reached `svc` before another (#555).
+    pub(crate) fn positions(&self, tool: &str) -> Vec<usize> {
+        self.svc
+            .requests()
+            .iter()
+            .filter(|r| r.method == "tools/call" && r.tool.as_deref() == Some(tool))
+            .map(|r| r.index)
+            .collect()
+    }
+
+    /// A marker in `svc`'s log (#555, after #488's rule for a count that
+    /// must be 0): a direct `ping`, which is allowed and goes out at once,
+    /// with an argument of its own; it waits for the ping's answer, so the
+    /// ping is in the log, and returns where it came. A call that comes
+    /// after the marker in the log reached `svc` after this moment.
+    pub(crate) async fn marker(&self, client: &Client) -> usize {
+        let answer = call_in_background_with(client, "ping", json!({"marker": MARKER}))
+            .await
+            .expect("the marker's task");
+        assert!(!answer.failed(), "the marker: {}", text(&answer));
+        let marked: Vec<usize> = self
+            .svc
+            .requests()
+            .iter()
+            .filter(|r| r.arguments == Some(json!({"marker": MARKER})))
+            .map(|r| r.index)
+            .collect();
+        assert_eq!(marked.len(), 1, "the marker reached svc once: {marked:?}");
+        marked[0]
     }
 
     /// The pending approvals, as `callgate approvals list --json` gives
@@ -394,6 +429,11 @@ async fn app_005_the_terminal_approves_a_waiting_call_and_it_is_made_once() {
         0,
         "the call was made before its answer"
     );
+    // A refund sent before its answer could still be on its way here, so
+    // the count above may pass without proving it (#555). A marker in svc's
+    // log, before the answer: the refund must come after it, which is
+    // checked once the call answered and the log holds it.
+    let marked = setup.marker(&client).await;
 
     let id = id_of(&pending);
     let run = setup.callgate(&["approvals", "approve", &id]);
@@ -402,6 +442,11 @@ async fn app_005_the_terminal_approves_a_waiting_call_and_it_is_made_once() {
     assert!(!answer.failed(), "{}", text(&answer));
     assert_eq!(text(&answer), "refunded");
     assert_eq!(setup.received("refund"), 1, "made once");
+    assert!(
+        setup.positions("refund").iter().all(|&at| at > marked),
+        "the refund reached svc before its answer: {:?}, the marker at {marked}",
+        setup.positions("refund")
+    );
     assert!(setup.pending().is_empty(), "still pending after the answer");
 
     // The journal records the deciding channel and the response.
@@ -511,6 +556,10 @@ async fn app_001_a_script_waits_for_its_plans_approval_before_any_call() {
     let pending = setup.one_pending().await;
     assert_eq!(pending["kind"], "plan", "{pending}");
     assert_eq!(setup.received("ping"), 0, "a call before the plan's answer");
+    // As in the terminal's test above (#555): the script's calls must come
+    // after a marker made before the plan's answer, checked once the script
+    // ended.
+    let marked = setup.marker(&client).await;
     assert_eq!(
         setup
             .callgate(&["approvals", "approve", &id_of(&pending)])
@@ -529,6 +578,18 @@ async fn app_001_a_script_waits_for_its_plans_approval_before_any_call() {
     );
     assert_eq!(setup.received("refund"), 1);
     assert!(setup.pending().is_empty(), "a second request");
+    // The script's ping (the marker's has an argument of its own) and its
+    // refund came after the marker.
+    let pings: Vec<usize> = setup
+        .positions("ping")
+        .into_iter()
+        .filter(|&at| at != marked)
+        .collect();
+    let calls = [pings, setup.positions("refund")].concat();
+    assert!(
+        calls.len() == 2 && calls.iter().all(|&at| at > marked),
+        "a call reached svc before the plan's answer: {calls:?}, the marker at {marked}"
+    );
     stop(child, client).await;
 }
 
