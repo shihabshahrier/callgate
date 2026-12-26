@@ -838,9 +838,11 @@ async fn exe_003_output_log_messages_from_a_worker_are_capped() {
 
 /// The descriptors `pid` has open (Linux), counted by what each is open on
 /// (#558): a file in the test's directory `dir` by its name there, any
-/// other file as one outside it, and a pipe, a socket or an anonymous inode
-/// by its kind. A failure can say what was kept, and names no path outside
-/// the test's directory.
+/// other absolute path as one outside it, an anonymous inode by its name,
+/// a pipe or a socket by its kind, and anything else as "other". The
+/// checks run in that order, so a path is never read past being absolute:
+/// a failure can say what was kept, and names no path outside the test's
+/// directory, whatever the path holds.
 #[cfg(target_os = "linux")]
 fn descriptor_targets(pid: u32, dir: &Path) -> BTreeMap<String, usize> {
     let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_owned());
@@ -856,13 +858,15 @@ fn descriptor_targets(pid: u32, dir: &Path) -> BTreeMap<String, usize> {
         let text = target.to_string_lossy();
         let named = if let Ok(inside) = target.strip_prefix(&dir) {
             format!("<test dir>/{}", inside.display())
+        } else if target.is_absolute() {
+            "a file outside the test's directory".to_owned()
         } else if text.starts_with("anon_inode:") {
             text.into_owned()
         } else if let Some((kind, _)) = text.split_once(":[") {
             // `pipe:[<inode>]`, `socket:[<inode>]`: the kind, not the inode.
             kind.to_owned()
         } else {
-            "a file outside the test's directory".to_owned()
+            "other".to_owned()
         };
         *targets.entry(named).or_insert(0) += 1;
     }
