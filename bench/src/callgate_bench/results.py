@@ -73,9 +73,14 @@ _BURDEN = _object(
         "denials": _COUNT,
         "denied_plan_sites_unbound": _COUNT_OR_NULL,
         "denial_broke_task": {"type": "boolean"},
+        # C3 (#447, addition A): how many approval requests list each tool
+        # (`server.tool`) among their items; null outside C3. Optional, so
+        # records from before stay valid.
+        "asks_by_tool": {"type": ["object", "null"], "additionalProperties": _COUNT},
     }
 )
 _BURDEN["required"].remove("denied_plan_sites_unbound")
+_BURDEN["required"].remove("asks_by_tool")
 _BOOL_OR_NULL = {"type": ["boolean", "null"]}
 _NAME = {"type": "string", "minLength": 1}
 
