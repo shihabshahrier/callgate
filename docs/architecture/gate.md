@@ -171,7 +171,7 @@ A rule's keys are `id`, `tools`, `when`, `verdict` and `reason`; any other key i
    With no approval channel (`[approvals] channels` names none, the default), an ask verdict is refused at once
    (`approval_unavailable`), so a policy that asks fails closed.
 4. If the verdict is ask: a matching grant or an approved plan item for this exact call turns it into allow
-   (grants: APP-004, "Grants"; plans are planned with APP-001). Grants never override deny.
+   (grants: APP-004, "Grants"; plans: APP-001, "Plan preview"). Grants never override deny.
 5. Apply budgets (`[[budget]]`, GAT-007), for a call the rules allow or ask about. A rule's deny is not checked, and
    keeps its own code and reason. The gate asks the host's `BudgetLedger`, which reads the host's clock, to check an
    ask, or to check and take an allow, in one store transaction. A spent budget → deny (`budget_exceeded`), before

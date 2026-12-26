@@ -71,8 +71,8 @@ A test enumerates every public path to the dispatcher (GAT-001), and a compile-f
 ## Lifecycle of one `execute_code` call
 
 1. **Receive.** The front end receives `execute_code(code, language)` with the caller's identity and conversation id. The run manager creates a run in the journal.
-2. **Analyze** (planned: EXE-005, APP-001). The script is parsed and type-checked against the generated stubs. The plan extractor lists its call sites.
-3. **Plan decision** (planned: APP-001). The gate evaluates each call site. If any needs approval, the approvals engine raises one plan request. The run is suspended until a decision arrives (see step 6 for how suspension works).
+2. **Analyze** (EXE-005, APP-001). The script is parsed and type-checked against the generated stubs ([runtime.md](runtime.md#type-checking-exe-005)). The plan extractor lists its call sites.
+3. **Plan decision** (APP-001; [gate.md](gate.md#plan-preview)). The gate evaluates each call site. A site that is certainly denied rejects the script before it runs. If any needs approval, the approvals engine raises one plan request. The run is suspended until a decision arrives (see step 6 for how suspension works).
 4. **Execute.** The run manager takes a warm worker from the pool for the chosen tier and sends the script, stubs and limits.
 5. **Each tool call.** The worker sends a `call` message and blocks. The host validates the arguments against the tool's input schema, then asks the gate:
    - **allow:** the gate journals the decision and mints a permit; the dispatcher makes the downstream call with the user's credentials; the result is normalized, redacted, labeled (updating the run's taint), journaled, and sent back to the worker.
