@@ -26,6 +26,7 @@ pub const PUBLISHED_CRATES: &[&str] = &[
     "callgate-secrets",
     "callgate-worker",
     "callgate-schema",
+    "callgate-typecheck",
     "callgate",
     "callgate-cli",
 ];
@@ -34,11 +35,16 @@ pub const PUBLISHED_CRATES: &[&str] = &[
 /// files as each published crate does (answer 2 on #315).
 const NPM_ROOT: &str = "packaging/npm/callgate";
 
-/// The binaries every package holds, side by side (decision on #112; #347):
-/// `callgate-cli`'s `callgate` and `callgate-worker`, and `callgate-schema`'s
-/// `callgate-schema-worker`. `callgate serve` finds both workers next to
-/// itself.
-pub const BINARIES: &[&str] = &["callgate", "callgate-worker", "callgate-schema-worker"];
+/// The binaries every package holds, side by side (decision on #112; #347;
+/// the rulings on #228): `callgate-cli`'s `callgate`, `callgate-worker` and
+/// `callgate-typecheck`, and `callgate-schema`'s `callgate-schema-worker`.
+/// `callgate serve` finds both workers and the type checker next to itself.
+pub const BINARIES: &[&str] = &[
+    "callgate",
+    "callgate-worker",
+    "callgate-schema-worker",
+    "callgate-typecheck",
+];
 
 const REPOSITORY: &str = "https://github.com/shihabshahrier/callgate";
 
@@ -59,6 +65,8 @@ pub struct NpmPlatform {
     pub worker: &'static str,
     /// The schema worker binary's file name, beside `exe` (#347).
     pub schema_worker: &'static str,
+    /// The type checker binary's file name, beside `exe` (EXE-005).
+    pub typecheck: &'static str,
     pub label: &'static str,
 }
 
@@ -73,6 +81,7 @@ pub const NPM_PLATFORMS: &[NpmPlatform] = &[
         exe: "callgate",
         worker: "callgate-worker",
         schema_worker: "callgate-schema-worker",
+        typecheck: "callgate-typecheck",
         label: "macOS arm64",
     },
     NpmPlatform {
@@ -83,6 +92,7 @@ pub const NPM_PLATFORMS: &[NpmPlatform] = &[
         exe: "callgate",
         worker: "callgate-worker",
         schema_worker: "callgate-schema-worker",
+        typecheck: "callgate-typecheck",
         label: "macOS x64",
     },
     NpmPlatform {
@@ -93,6 +103,7 @@ pub const NPM_PLATFORMS: &[NpmPlatform] = &[
         exe: "callgate",
         worker: "callgate-worker",
         schema_worker: "callgate-schema-worker",
+        typecheck: "callgate-typecheck",
         label: "Linux arm64, static",
     },
     NpmPlatform {
@@ -103,6 +114,7 @@ pub const NPM_PLATFORMS: &[NpmPlatform] = &[
         exe: "callgate",
         worker: "callgate-worker",
         schema_worker: "callgate-schema-worker",
+        typecheck: "callgate-typecheck",
         label: "Linux x64, static",
     },
     NpmPlatform {
@@ -113,6 +125,7 @@ pub const NPM_PLATFORMS: &[NpmPlatform] = &[
         exe: "callgate.exe",
         worker: "callgate-worker.exe",
         schema_worker: "callgate-schema-worker.exe",
+        typecheck: "callgate-typecheck.exe",
         label: "Windows x64",
     },
 ];
@@ -128,8 +141,8 @@ impl NpmPlatform {
             "name": self.package(),
             "version": VERSION,
             "description": format!(
-                "The callgate binaries (callgate, callgate-worker and callgate-schema-worker) \
-                 for {}. Installed by the `callgate` package.",
+                "The callgate binaries (callgate, callgate-worker, callgate-schema-worker \
+                 and callgate-typecheck) for {}. Installed by the `callgate` package.",
                 self.label
             ),
             "license": "Apache-2.0",
@@ -228,7 +241,7 @@ pub fn npm_platform(root: &Path, name: &str, binary: &Path, out: &Path) -> ExitC
 /// Writes `platform`'s package into `out` with the license files of the
 /// repository at `root` (ADR-020): `binary` as its `callgate`, and
 /// the `callgate-worker` and `callgate-schema-worker` beside `binary` as its
-/// workers, all in `bin/`.
+/// workers, and the `callgate-typecheck` beside it, all in `bin/`.
 fn write_platform_package(
     root: &Path,
     platform: &NpmPlatform,
@@ -237,9 +250,11 @@ fn write_platform_package(
 ) -> std::io::Result<()> {
     let worker = binary.with_file_name(platform.worker);
     let schema_worker = binary.with_file_name(platform.schema_worker);
+    let typecheck = binary.with_file_name(platform.typecheck);
     for (path, name, build) in [
         (&worker, platform.worker, "callgate-cli"),
         (&schema_worker, platform.schema_worker, "callgate-schema"),
+        (&typecheck, platform.typecheck, "callgate-cli"),
     ] {
         if !path.is_file() {
             return Err(std::io::Error::new(
@@ -268,6 +283,7 @@ fn write_platform_package(
         (binary, platform.exe),
         (worker.as_path(), platform.worker),
         (schema_worker.as_path(), platform.schema_worker),
+        (typecheck.as_path(), platform.typecheck),
     ] {
         let target = bin.join(name);
         fs::copy(source, &target)?;
@@ -375,7 +391,7 @@ pub fn check(root: &Path) -> ExitCode {
         .arg(&wheels));
     step("maturin build (wheel)", wheel_built);
     step(
-        "the wheel holds callgate, callgate-worker and callgate-schema-worker",
+        "the wheel holds callgate, callgate-worker, callgate-schema-worker and callgate-typecheck",
         wheel_built && wheel_holds_binaries(&wheels),
     );
     step(
@@ -796,7 +812,12 @@ fn npm_steps(
     // Test hooks (`CALLGATE_TEST_KEYCHAIN` and the like, #32) exist only
     // in builds with the `test-hooks` feature, which a release never has.
     let mut clean = built;
-    for name in [platform.exe, platform.worker, platform.schema_worker] {
+    for name in [
+        platform.exe,
+        platform.worker,
+        platform.schema_worker,
+        platform.typecheck,
+    ] {
         let path = root.join("target/release").join(name);
         match fs::read(&path).map(|bytes| has_test_hooks(&bytes)) {
             Ok(true) => {
@@ -1009,9 +1030,9 @@ mod tests {
 
     #[test]
     fn exe_002_a_wheel_holds_both_binaries_as_scripts() {
-        let both = "callgate-0.0.1.dist-info/METADATA\ncallgate-0.0.1.data/scripts/callgate\ncallgate-0.0.1.data/scripts/callgate-worker\ncallgate-0.0.1.data/scripts/callgate-schema-worker\n";
+        let both = "callgate-0.0.1.dist-info/METADATA\ncallgate-0.0.1.data/scripts/callgate\ncallgate-0.0.1.data/scripts/callgate-worker\ncallgate-0.0.1.data/scripts/callgate-schema-worker\ncallgate-0.0.1.data/scripts/callgate-typecheck\n";
         assert!(BINARIES.iter().all(|b| scripts_hold(both, b)));
-        let windows = "callgate-0.0.1.data/scripts/callgate.exe\ncallgate-0.0.1.data/scripts/callgate-worker.exe\ncallgate-0.0.1.data/scripts/callgate-schema-worker.exe\n";
+        let windows = "callgate-0.0.1.data/scripts/callgate.exe\ncallgate-0.0.1.data/scripts/callgate-worker.exe\ncallgate-0.0.1.data/scripts/callgate-schema-worker.exe\ncallgate-0.0.1.data/scripts/callgate-typecheck.exe\n";
         assert!(BINARIES.iter().all(|b| scripts_hold(windows, b)));
         // #347: a wheel without the schema worker is missing a binary.
         let two =
@@ -1032,6 +1053,10 @@ mod tests {
                 platform.schema_worker,
                 platform.exe.replace("callgate", "callgate-schema-worker")
             );
+            assert_eq!(
+                platform.typecheck,
+                platform.exe.replace("callgate", "callgate-typecheck")
+            );
         }
     }
 
@@ -1045,11 +1070,14 @@ mod tests {
         let platform = &NPM_PLATFORMS[0];
         // The repository's own license files go into the package (ADR-020).
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-        // Without both workers beside it, there is no package (#347).
+        // Without both workers and the type checker beside it, there is no
+        // package (#347; the rulings on #228).
         assert!(write_platform_package(&root, platform, &binary, &dir.join("none")).is_err());
         fs::write(dir.join(platform.worker), b"worker").expect("write");
         assert!(write_platform_package(&root, platform, &binary, &dir.join("none")).is_err());
         fs::write(dir.join(platform.schema_worker), b"schema worker").expect("write");
+        assert!(write_platform_package(&root, platform, &binary, &dir.join("none")).is_err());
+        fs::write(dir.join(platform.typecheck), b"typecheck").expect("write");
 
         write_platform_package(&root, platform, &binary, &dir.join("out"))
             .expect("write the package");
@@ -1058,6 +1086,9 @@ mod tests {
         let schema_worker =
             fs::read(dir.join("out/bin").join(platform.schema_worker)).expect("the schema worker");
         assert_eq!(schema_worker, b"schema worker");
+        let typecheck =
+            fs::read(dir.join("out/bin").join(platform.typecheck)).expect("the type checker");
+        assert_eq!(typecheck, b"typecheck");
 
         let manifest: Value = serde_json::from_str(
             &fs::read_to_string(dir.join("out/package.json")).expect("read package.json"),
@@ -1667,7 +1698,7 @@ mod tests {
 
     /// Every directory that holds copies of the root's license files, for
     /// the copy tests: each published crate's and the root npm package's.
-    const COPIES_IN: [&str; 14] = [
+    const COPIES_IN: [&str; 15] = [
         "crates/callgate-proto",
         "crates/callgate-confine",
         "crates/callgate-policy",
@@ -1679,6 +1710,7 @@ mod tests {
         "crates/callgate-secrets",
         "crates/callgate-worker",
         "crates/callgate-schema",
+        "crates/callgate-typecheck",
         "crates/callgate",
         "crates/callgate-cli",
         "packaging/npm/callgate",
@@ -1761,7 +1793,12 @@ mod tests {
         let bin = tempfile::tempdir().expect("a binary directory");
         let platform = &NPM_PLATFORMS[0];
         let binary = bin.path().join(platform.exe);
-        for name in [platform.exe, platform.worker, platform.schema_worker] {
+        for name in [
+            platform.exe,
+            platform.worker,
+            platform.schema_worker,
+            platform.typecheck,
+        ] {
             fs::write(bin.path().join(name), name).expect("a binary");
         }
         let out = tempfile::tempdir().expect("an output directory");
@@ -1829,7 +1866,12 @@ mod tests {
         let scratch = tempfile::tempdir().expect("a scratch directory");
         let packed = RefCell::new(Vec::new());
         let build = || {
-            for name in [platform.exe, platform.worker, platform.schema_worker] {
+            for name in [
+                platform.exe,
+                platform.worker,
+                platform.schema_worker,
+                platform.typecheck,
+            ] {
                 fs::write(release.join(name), name).expect("a binary");
             }
             true

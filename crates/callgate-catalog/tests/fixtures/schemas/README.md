@@ -1,6 +1,6 @@
 # Real-world tool schemas (TYP-001, TYP-002)
 
-Tool definitions from published MCP servers and from BikroyBuddy, callgate's test product, for the stub generator's snapshot tests. Never from live products (LetX, offSchool, admax): CLAUDE.md and testing.md.
+Tool definitions from published MCP servers and from BikroyBuddy, callgate's test product, for the stub generator's snapshot tests. Never from a live product: CLAUDE.md and testing.md.
 
 | File | Source | Commit | Licence |
 |---|---|---|---|
@@ -8,7 +8,7 @@ Tool definitions from published MCP servers and from BikroyBuddy, callgate's tes
 | `slack.json` | [modelcontextprotocol/servers-archived](https://github.com/modelcontextprotocol/servers-archived), `src/slack/index.ts` | `9be4674d1ddf8c469e6461a27a337eeb65f76c2e` | MIT, Copyright (c) 2024 Anthropic, PBC |
 | `google-maps.json` | same repository, `src/google-maps/index.ts` | same | same |
 | `brave-search.json` | same repository, `src/brave-search/index.ts` | same | same |
-| `bikroybuddy.json` | [shihabshahrier/bikroybuddy-v2](https://github.com/shihabshahrier/bikroybuddy-v2) (private), `callgate/fixtures/schemas/bikroybuddy.json`, the output of `bbscenario export-schemas` (#13) | `98a31432b7f62037d56ef30f489d393673f636bd` | The owner's own test product, used with the owner's permission (testing.md) |
+| `bikroybuddy.json` | BikroyBuddy's own repository, which is not public: `callgate/fixtures/schemas/bikroybuddy.json`, the output of `bbscenario export-schemas` (#13) | `98a31432b7f62037d56ef30f489d393673f636bd` | The owner's own test product, used with the owner's permission (testing.md) |
 | `filesystem.json` | [modelcontextprotocol/servers](https://github.com/modelcontextprotocol/servers), `src/filesystem`, npm `@modelcontextprotocol/server-filesystem` 2.1.0 | `cabf72d388c0b9a82d4ac77aee1843c215a23e8b` | MIT or Apache-2.0 (the project's licence transition), Copyright (c) Anthropic, PBC and contributors |
 | `linear.json` | [jerhadf/linear-mcp-server](https://github.com/jerhadf/linear-mcp-server), `index.ts` | `5e2cb621c52762618eb015b4a8d6bf884021b29e` | MIT, Copyright (c) 2024 |
 

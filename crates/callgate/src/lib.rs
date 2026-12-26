@@ -83,6 +83,7 @@ mod telemetry;
 #[cfg(feature = "test-hooks")]
 mod test_store;
 mod tool_labels;
+mod typecheck;
 
 /// `callgate.lock`, the pins of the servers' tools (CON-004).
 pub mod lock {

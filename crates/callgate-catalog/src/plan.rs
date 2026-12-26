@@ -23,8 +23,10 @@
 //! - **Bounds, all deterministic** (ruling 8; the architect's change on
 //!   #288): bracket and block nesting over [`MAX_NESTING`], more than
 //!   [`MAX_SITES`] sites, more than [`MAX_NODES`] syntax nodes, or more
-//!   than [`MAX_CHAIN`] tokens in one statement that deepen an expression
-//!   without a bracket (`a + b + …`, `x.y.z…`, `--1`). Each is a
+//!   than [`MAX_CHAIN`] operators, or postfix operations, chained in one
+//!   expression (`a + b + …`, `x.y.z…`, `--1`), counted as the type check
+//!   counts them, by the one scanner both use (`callgate_proto::prescan`; D3
+//!   of the architect's review of #251), at this module's bounds. Each is a
 //!   `script_error`, and so is a script the parser refuses. The scan's
 //!   bounds are a cheap first refusal, not a guarantee: the parser builds
 //!   a whole tree for a script with syntax errors too, and its error
@@ -36,16 +38,18 @@
 //!   ([`callgate_proto::tree`]). Every tree this module walks is then
 //!   shallow enough for its own thread's stack ([`STACK_BYTES`]), and the
 //!   parser grows its own stack where it recurses deep (its `stacker`
-//!   feature, named on the workspace dependency).
+//!   feature, named on the workspace dependency). The walk carries its
+//!   depth too, and resolves a run of attributes (`a.b.c`) once, from its
+//!   base up, without recursion (D-1 of the delta read of #251 at
+//!   `23a1ae57`). A long flat list is not deep, and is extracted.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use ruff_python_ast::token::TokenKind;
+use callgate_proto::prescan::{Bounds, Exceeded};
 use ruff_python_ast::{
     self as ast, BoolOp, ElifElseClause, ExceptHandler, Expr, InterpolatedStringElement, Number,
     PySourceType, Stmt, UnaryOp,
 };
-use ruff_python_parser::{Mode, lexer};
 use ruff_text_size::{Ranged, TextRange};
 use serde_json::{Map, Value};
 
@@ -56,8 +60,8 @@ pub const MAX_SITES: usize = 10_000;
 /// Most syntax nodes a script may have: the corpus's largest script has a
 /// few thousand.
 pub const MAX_NODES: usize = 1_000_000;
-/// Most tokens in one statement that deepen an expression without a
-/// bracket.
+/// Most operators, and most postfix operations, an expression may chain,
+/// summed over the brackets open around them (`callgate_proto::prescan`).
 pub const MAX_CHAIN: usize = 10_000;
 /// The stack of the thread a script is parsed, walked and dropped on.
 pub const STACK_BYTES: usize = 64 * 1024 * 1024;
@@ -295,7 +299,13 @@ impl std::error::Error for PlanError {}
 /// The plan of `source`, a script that can call `tools`. Parsed, walked and
 /// dropped on a thread of its own with a [`STACK_BYTES`] stack.
 pub fn extract(source: &str, tools: &Tools) -> Result<Plan, PlanError> {
-    prescan(source)?;
+    extract_within(source, tools, &Bounds::PLAN)
+}
+
+/// [`extract`] with the scan at `bounds`: the plan's own in every caller
+/// but the tests, which raise them to reach the measured bound alone.
+fn extract_within(source: &str, tools: &Tools, bounds: &Bounds) -> Result<Plan, PlanError> {
+    prescan_at(source, bounds)?;
     on_plan_thread(source, tools)
 }
 
@@ -322,73 +332,35 @@ fn on_plan_thread(source: &str, tools: &Tools) -> Result<Plan, PlanError> {
     })
 }
 
-/// The bounds a token scan can check before anything is parsed: bracket
-/// and block nesting, and the operators that deepen one statement's
-/// expression without a bracket.
+/// [`prescan_at`] at the plan's own bounds, [`Bounds::PLAN`], as the tests
+/// of `plan/depth_tests.rs` scan.
+#[cfg(test)]
 fn prescan(source: &str) -> Result<(), PlanError> {
-    let mut lexer = lexer::lex(source, Mode::Module);
-    let (mut brackets, mut blocks, mut chain) = (0usize, 0usize, 0usize);
-    loop {
-        let kind = lexer.next_token();
-        match kind {
-            TokenKind::EndOfFile => return Ok(()),
-            TokenKind::Lpar | TokenKind::Lsqb => {
-                brackets += 1;
-                // A call or a subscript also deepens the tree in a chain
-                // (`f()()()`, `a[0][0]`), bracket nesting or not.
-                chain += 1;
-            }
-            TokenKind::Lbrace | TokenKind::FStringStart | TokenKind::TStringStart => brackets += 1,
-            TokenKind::Rpar
-            | TokenKind::Rsqb
-            | TokenKind::Rbrace
-            | TokenKind::FStringEnd
-            | TokenKind::TStringEnd => brackets = brackets.saturating_sub(1),
-            TokenKind::Indent => blocks += 1,
-            TokenKind::Dedent => blocks = blocks.saturating_sub(1),
-            TokenKind::Newline => chain = 0,
-            kind if deepens(kind) => chain += 1,
-            _ => {}
-        }
-        if brackets + blocks > MAX_NESTING {
-            return Err(PlanError::TooDeep);
-        }
-        if chain > MAX_CHAIN {
-            return Err(PlanError::TooLong);
-        }
+    prescan_at(source, &Bounds::PLAN)
+}
+
+/// The bounds a token scan can check before anything is parsed: the type
+/// check's scanner (`callgate_proto::prescan`, the one scanner of both; D3
+/// of the architect's review of #251) at `bounds`. Past them the plan is
+/// refused (fail closed). A cheap first refusal, not a guarantee: the
+/// tree's depth is measured after the parse (#486).
+fn prescan_at(source: &str, bounds: &Bounds) -> Result<(), PlanError> {
+    match callgate_proto::prescan::prescan(source, bounds) {
+        Ok(()) => Ok(()),
+        Err(Exceeded::Nesting | Exceeded::Depth) => Err(PlanError::TooDeep),
+        Err(Exceeded::Operators | Exceeded::Postfix) => Err(PlanError::TooLong),
+        // Never under the plan's bounds, which count no tokens.
+        Err(Exceeded::Tokens) => Err(PlanError::TooLong),
     }
 }
 
-/// Whether a token can make an expression one node deeper with no bracket:
-/// an operator, a unary keyword, an attribute's dot, a conditional
-/// expression, a lambda, an `await` or a `yield`.
-fn deepens(kind: TokenKind) -> bool {
-    use TokenKind as T;
-    matches!(
-        kind,
-        T::Plus
-            | T::Minus
-            | T::Star
-            | T::DoubleStar
-            | T::Slash
-            | T::DoubleSlash
-            | T::Percent
-            | T::At
-            | T::Vbar
-            | T::Amper
-            | T::CircumFlex
-            | T::Tilde
-            | T::LeftShift
-            | T::RightShift
-            | T::Dot
-            | T::Not
-            | T::If
-            | T::Lambda
-            | T::Await
-            | T::Yield
-            | T::ColonEqual
-    )
-}
+// The plan's bounds, as the scanner holds them, are this module's.
+const _: () = assert!(
+    Bounds::PLAN.nesting == MAX_NESTING
+        && Bounds::PLAN.operators == MAX_CHAIN
+        && Bounds::PLAN.postfix == MAX_CHAIN
+        && Bounds::PLAN.depth == MAX_DEPTH
+);
 
 /// [`extract`]'s work, on its own thread. The tree is measured before its
 /// errors are read, and taken apart without recursion whatever the answer
@@ -416,17 +388,7 @@ fn extract_here(source: &str, tools: &Tools) -> Result<Plan, PlanError> {
 
 /// The plan of `module`, the tree of `source`, within [`MAX_DEPTH`].
 fn walk(source: &str, tools: &Tools, module: &ast::ModModule) -> Result<Plan, PlanError> {
-    let mut walker = Walker {
-        source,
-        lines: Lines::new(source),
-        tools,
-        names: names(&module.body, tools),
-        plan: Plan {
-            sites: Vec::new(),
-            unresolved: 0,
-        },
-        nodes: 0,
-    };
+    let mut walker = Walker::new(source, tools, &module.body);
     walker.stmts(&module.body, Context::Once)?;
     Ok(walker.plan)
 }
@@ -557,16 +519,13 @@ struct Lines<'s> {
 }
 
 impl<'s> Lines<'s> {
+    /// Lines end at `\r\n`, a lone `\r` or `\n`, by the one rule the type
+    /// check counts lines with too (D-5 of the delta read of #251).
     fn new(source: &'s str) -> Self {
-        let mut starts = vec![0];
-        starts.extend(
-            source
-                .bytes()
-                .enumerate()
-                .filter(|(_, b)| *b == b'\n')
-                .map(|(at, _)| at + 1),
-        );
-        Self { source, starts }
+        Self {
+            source,
+            starts: callgate_proto::python::line_starts(source),
+        }
     }
 
     /// The line and column of byte `offset`.
@@ -589,14 +548,50 @@ struct Walker<'a> {
     names: HashMap<String, Vec<Ref>>,
     plan: Plan,
     nodes: usize,
+    /// How deep in the tree the walk is: the statements and expressions
+    /// around the one it walks.
+    depth: usize,
+    /// The steps the resolution of names took, for the tests: one a node
+    /// of a run of attributes, each time it was read.
+    #[cfg(test)]
+    resolve_steps: std::cell::Cell<usize>,
 }
 
-impl Walker<'_> {
+impl<'a> Walker<'a> {
+    /// A walk of `body`, a script's statements, that can call `tools`.
+    fn new(source: &'a str, tools: &'a Tools, body: &[Stmt]) -> Walker<'a> {
+        Walker {
+            source,
+            lines: Lines::new(source),
+            tools,
+            names: names(body, tools),
+            plan: Plan {
+                sites: Vec::new(),
+                unresolved: 0,
+            },
+            nodes: 0,
+            depth: 0,
+            #[cfg(test)]
+            resolve_steps: std::cell::Cell::new(0),
+        }
+    }
+
     /// Counts one syntax node against [`MAX_NODES`].
     fn node(&mut self) -> Result<(), PlanError> {
         self.nodes += 1;
         if self.nodes > MAX_NODES {
             return Err(PlanError::TooLarge);
+        }
+        Ok(())
+    }
+
+    /// One level deeper, `levels` deep, within [`MAX_DEPTH`]: a tree the
+    /// scan let through deeper than that is refused here, before the walk
+    /// goes down it (D-1 of the delta read of #251).
+    fn deeper(&mut self, levels: usize) -> Result<(), PlanError> {
+        self.depth += levels;
+        if self.depth > MAX_DEPTH {
+            return Err(PlanError::TooDeep);
         }
         Ok(())
     }
@@ -610,6 +605,13 @@ impl Walker<'_> {
 
     fn stmt(&mut self, stmt: &Stmt, context: Context) -> Result<(), PlanError> {
         self.node()?;
+        self.deeper(1)?;
+        let walked = self.stmt_here(stmt, context);
+        self.depth -= 1;
+        walked
+    }
+
+    fn stmt_here(&mut self, stmt: &Stmt, context: Context) -> Result<(), PlanError> {
         let loop_ = context.max(Context::InLoop);
         let maybe = context.max(Context::Conditional);
         match stmt {
@@ -770,47 +772,126 @@ impl Walker<'_> {
     /// What `expr` may refer to, of the `tools` module, a server's module
     /// and a tool: empty when it names none of them.
     fn resolve(&self, expr: &Expr) -> Vec<Ref> {
-        match expr {
-            Expr::Name(name) => self
-                .names
-                .get(name.id.as_str())
-                .cloned()
-                .unwrap_or_default(),
-            Expr::Attribute(attribute) => {
-                let attr = attribute.attr.as_str();
-                let mut found = Vec::new();
-                for base in self.resolve(&attribute.value) {
-                    let next = match base {
-                        Ref::Tools if self.tools.contains_key(attr) => Ref::Server(attr.to_owned()),
-                        Ref::Server(server)
-                            if self
-                                .tools
-                                .get(&server)
-                                .is_some_and(|tools| tools.contains(attr)) =>
-                        {
-                            Ref::Tool(server, attr.to_owned())
-                        }
-                        _ => continue,
-                    };
-                    if !found.contains(&next) {
-                        found.push(next);
-                    }
-                }
-                found
-            }
-            _ => Vec::new(),
+        let (names, base) = self.run_of(expr);
+        let (resolved, refs) = self.resolved(base, &names);
+        if resolved == names.len() + 1 {
+            refs
+        } else {
+            Vec::new()
         }
+    }
+
+    /// The run of attributes `expr` is (`a.b.c`): their names, from the
+    /// outermost in, and the expression under them, read without
+    /// recursion.
+    fn run_of<'e>(&self, expr: &'e Expr) -> (Vec<&'e str>, &'e Expr) {
+        let mut names = Vec::new();
+        let mut base = expr;
+        while let Expr::Attribute(attribute) = base {
+            #[cfg(test)]
+            self.resolve_steps.set(self.resolve_steps.get() + 1);
+            names.push(attribute.attr.as_str());
+            base = &attribute.value;
+        }
+        (names, base)
+    }
+
+    /// How many of a run's prefixes refer to something, counted from its
+    /// base up (`0` when its base is no name that does), and what the
+    /// outermost of them refers to. Each prefix is resolved once, from the
+    /// one under it, so a run is read once whatever its length.
+    fn resolved(&self, base: &Expr, names: &[&str]) -> (usize, Vec<Ref>) {
+        let Expr::Name(name) = base else {
+            return (0, Vec::new());
+        };
+        let mut refs = self
+            .names
+            .get(name.id.as_str())
+            .cloned()
+            .unwrap_or_default();
+        if refs.is_empty() {
+            return (0, refs);
+        }
+        let mut resolved = 1;
+        for attr in names.iter().rev() {
+            #[cfg(test)]
+            self.resolve_steps.set(self.resolve_steps.get() + 1);
+            let mut found = Vec::new();
+            for base in &refs {
+                let next = match base {
+                    Ref::Tools if self.tools.contains_key(*attr) => Ref::Server((*attr).to_owned()),
+                    Ref::Server(server)
+                        if self
+                            .tools
+                            .get(server)
+                            .is_some_and(|tools| tools.contains(*attr)) =>
+                    {
+                        Ref::Tool(server.clone(), (*attr).to_owned())
+                    }
+                    _ => continue,
+                };
+                if !found.contains(&next) {
+                    found.push(next);
+                }
+            }
+            if found.is_empty() {
+                break;
+            }
+            refs = found;
+            resolved += 1;
+        }
+        (resolved, refs)
+    }
+
+    /// A name or a run of attributes (`a.b.c`): the outermost of its
+    /// prefixes that refers to a tool or a tool module is a reference that
+    /// cannot be followed, counted once, and nothing under it is walked;
+    /// with none, its base is walked, its depth counted (`eval` and `exec`
+    /// by name).
+    fn run(&mut self, expr: &Expr, context: Context) -> Result<(), PlanError> {
+        let (names, base) = self.run_of(expr);
+        // The run is as deep as its names: past the bound it is refused, as
+        // any deeper tree is, though it is read without recursion.
+        if self.depth + names.len() > MAX_DEPTH {
+            return Err(PlanError::TooDeep);
+        }
+        let (resolved, _) = self.resolved(base, &names);
+        // The prefixes the walk passes before it stops, `expr` counted by
+        // the caller.
+        let passed = (names.len() + 1).saturating_sub(resolved.max(1));
+        for _ in 0..passed {
+            self.node()?;
+        }
+        if resolved > 0 {
+            self.plan.unresolved += 1;
+            return Ok(());
+        }
+        // Monty runs `eval` and `exec`, so a tool call in their text is
+        // one the analysis cannot name. Each use of either name, called or
+        // not, is one unresolved reference; where an alias of it goes is
+        // not followed (finding 5 of the review of #288, and the
+        // architect's answer of 13 Dec).
+        if let Expr::Name(name) = base {
+            if matches!(name.id.as_str(), "eval" | "exec") {
+                self.plan.unresolved += 1;
+            }
+            return Ok(());
+        }
+        self.deeper(names.len())?;
+        let walked = self.expr_here(base, context);
+        self.depth -= names.len();
+        walked
     }
 
     fn expr(&mut self, expr: &Expr, context: Context) -> Result<(), PlanError> {
         self.node()?;
-        // A reference to a tool or a tool module that is not a call's
-        // callee cannot be followed; it is not walked into, so each counts
-        // once.
-        if matches!(expr, Expr::Name(_) | Expr::Attribute(_)) && !self.resolve(expr).is_empty() {
-            self.plan.unresolved += 1;
-            return Ok(());
-        }
+        self.deeper(1)?;
+        let walked = self.expr_here(expr, context);
+        self.depth -= 1;
+        walked
+    }
+
+    fn expr_here(&mut self, expr: &Expr, context: Context) -> Result<(), PlanError> {
         let maybe = context.max(Context::Conditional);
         let loop_ = context.max(Context::InLoop);
         match expr {
@@ -828,15 +909,10 @@ impl Walker<'_> {
                 }
                 self.arguments(&call.arguments, context)
             }
-            // Monty runs `eval` and `exec`, so a tool call in their text is
-            // one the analysis cannot name. Each use of either name, called
-            // or not, is one unresolved reference; where an alias of it goes
-            // is not followed (finding 5 of the review of #288, and the
-            // architect's answer of 13 Dec).
-            Expr::Name(name) if matches!(name.id.as_str(), "eval" | "exec") => {
-                self.plan.unresolved += 1;
-                Ok(())
-            }
+            // A reference to a tool or a tool module that is not a call's
+            // callee cannot be followed; it is not walked into, so each
+            // counts once.
+            Expr::Name(_) | Expr::Attribute(_) => self.run(expr, context),
             Expr::BoolOp(bool_op) => {
                 let _: &BoolOp = &bool_op.op;
                 for (index, value) in bool_op.values.iter().enumerate() {
@@ -909,7 +985,6 @@ impl Walker<'_> {
                 }
                 Ok(())
             }
-            Expr::Attribute(attribute) => self.expr(&attribute.value, context),
             Expr::Subscript(subscript) => {
                 self.expr(&subscript.value, context)?;
                 self.expr(&subscript.slice, context)
@@ -920,8 +995,7 @@ impl Walker<'_> {
                 self.option(slice.upper.as_deref(), context)?;
                 self.option(slice.step.as_deref(), context)
             }
-            Expr::Name(_)
-            | Expr::StringLiteral(_)
+            Expr::StringLiteral(_)
             | Expr::BytesLiteral(_)
             | Expr::NumberLiteral(_)
             | Expr::BooleanLiteral(_)
@@ -995,9 +1069,10 @@ impl Walker<'_> {
         Ok(())
     }
 
-    /// An argument's value: a literal, or the expression's text.
+    /// An argument's value: a literal, or the expression's text. A literal
+    /// is read no deeper than the walk may go from here.
     fn argument(&self, expr: &Expr) -> Argument {
-        match literal(expr) {
+        match literal(expr, MAX_DEPTH.saturating_sub(self.depth)) {
             Some(value) => Argument::Literal(value),
             None => Argument::Dynamic(self.text(expr.range())),
         }
@@ -1036,8 +1111,11 @@ pub fn cut_text(text: &str) -> Option<&str> {
 /// `expr` as the JSON value the worker sends for it, when it is a literal:
 /// a string (an f-string with no placeholder too), an integer that fits 64
 /// bits, a finite float, `True`, `False`, `None`, or a list, tuple or dict
-/// of those with string keys. Anything else is known only when it runs.
-fn literal(expr: &Expr) -> Option<Value> {
+/// of those with string keys. Anything else is known only when it runs,
+/// and so is a literal nested deeper than `depth`.
+fn literal(expr: &Expr, depth: usize) -> Option<Value> {
+    let depth = depth.checked_sub(1)?;
+    let literal = |expr: &Expr| literal(expr, depth);
     match expr {
         Expr::StringLiteral(string) => Some(Value::String(string.value.to_str().to_owned())),
         Expr::FString(fstring) => {
@@ -1392,6 +1470,31 @@ mod tests {
         assert_eq!(extract(&dots, &tools), Err(PlanError::TooLong));
         let calls = format!("x = f{}\n", "()".repeat(MAX_CHAIN + 1));
         assert_eq!(extract(&calls, &tools), Err(PlanError::TooLong));
+        // The two shapes the shared scanner once let through (D3 of the
+        // architect's review of #251): commas inside a lambda's parameters,
+        // and a chain broken by line breaks or comments.
+        let lambdas = format!("x = {}1\n", "lambda a, b: ".repeat(MAX_CHAIN + 1));
+        assert_eq!(extract(&lambdas, &tools), Err(PlanError::TooLong));
+        for gap in ["\n", "  # c\n"] {
+            let broken = format!("x = (a{})\n", format!("{gap}.b").repeat(MAX_CHAIN + 1));
+            assert_eq!(extract(&broken, &tools), Err(PlanError::TooLong), "{gap:?}");
+        }
+        // Chains whose names are keywords, which the parser makes names of
+        // (D-1 of the delta read of #251 at `23a1ae57`): every `.`, call and
+        // subscript counts, so each is extracted at the bound and refused
+        // one over it. `.in` is no valid Python, but the parser builds the
+        // attribute before it reports the error: at the bound it is a
+        // syntax error, one over it is refused before anything is parsed.
+        for (unit, each) in [(".type", 1), (".type()", 2), (".match[0]", 2), (".in", 1)] {
+            let chain = unit.repeat(MAX_CHAIN / each);
+            let over = format!("x = a{chain}.b\n");
+            assert_eq!(extract(&over, &tools), Err(PlanError::TooLong), "{unit}");
+            match extract(&format!("x = a{chain}\n"), &tools) {
+                Ok(_) => assert_ne!(unit, ".in"),
+                Err(PlanError::Syntax { .. }) => assert_eq!(unit, ".in"),
+                Err(error) => panic!("{unit} at the bound: {error}"),
+            }
+        }
         // Just under the bound: walked and dropped on the extractor's stack.
         for code in [
             format!("x = {}1\n", "-".repeat(MAX_CHAIN)),
@@ -1399,6 +1502,9 @@ mod tests {
             format!("x = a{}\n", ".b".repeat(MAX_CHAIN)),
             format!("x = {}1\n", "lambda: ".repeat(MAX_CHAIN)),
             format!("x = 1{}\n", " if c else 1".repeat(MAX_CHAIN)),
+            format!("x = {}1\n", "lambda a, b: ".repeat(MAX_CHAIN)),
+            format!("x = (a{})\n", "\n.b".repeat(MAX_CHAIN)),
+            format!("x = (a{})\n", "  # c\n.b".repeat(MAX_CHAIN)),
         ] {
             assert!(extract(&code, &tools).is_ok(), "{}", &code[..40]);
         }
@@ -1435,5 +1541,121 @@ mod tests {
             let none = plan(code);
             assert_eq!(none.unresolved, 0, "{code}: {none:?}");
         }
+    }
+
+    /// D3 (condition 3 of the ruling): a flat list of 20,000 items is not
+    /// deep, so it is not `TooLong` any more: its plan is extracted, in
+    /// bounded time.
+    #[test]
+    fn app_001_a_flat_list_of_20000_items_is_extracted() {
+        let tools = shop();
+        let flat = format!(
+            "items = [{}]\nshop.refund(order='o-1', amount=len(items))\n",
+            "f(a.b) + 1, ".repeat(20_000)
+        );
+        let began = std::time::Instant::now();
+        let plan = extract(&flat, &tools).expect("extracted");
+        let took = began.elapsed();
+        assert_eq!(plan.sites.len(), 1, "{:?}", plan.sites);
+        assert!(took < std::time::Duration::from_secs(20), "{took:?}");
+        eprintln!("a flat list of 20,000 items: extracted in {took:?}");
+    }
+
+    /// No scan bound: the test hook that reaches the walk's own bound.
+    const RAISED: Bounds = Bounds {
+        nesting: usize::MAX,
+        operators: usize::MAX,
+        postfix: usize::MAX,
+        depth: usize::MAX,
+        tokens: usize::MAX,
+    };
+
+    /// D-1 of the delta read of #251 at `23a1ae57`, and #486: the walk
+    /// does not rely on the scan. With the scan's bounds raised, a tree
+    /// deeper than [`MAX_DEPTH`] is refused after the parse, not walked off
+    /// its stack, and one at it is extracted. The bound is the depth
+    /// [`callgate_proto::tree::measure`] counts, the module counted, so `n`
+    /// of a shape's steps make a tree `n + 3` deep (the module, the
+    /// assignment, the steps and the leaf). The walk's own count leaves the
+    /// module out, so it refuses one level deeper, behind the measure.
+    #[test]
+    fn app_001_the_walk_refuses_a_tree_deeper_than_its_bound() {
+        let tools = shop();
+        let at = MAX_DEPTH - 3;
+        for (shape, step) in [
+            ("unary", "-"),
+            ("calls", "()"),
+            ("attributes", ".b"),
+            ("subscripts", "[0]"),
+        ] {
+            let code = |n: usize| match shape {
+                "unary" => format!("x = {}1\n", step.repeat(n)),
+                _ => format!("x = f{}\n", step.repeat(n)),
+            };
+            assert!(
+                extract_within(&code(at), &tools, &RAISED).is_ok(),
+                "{shape} at the bound"
+            );
+            assert_eq!(
+                extract_within(&code(at + 1), &tools, &RAISED),
+                Err(PlanError::TooDeep),
+                "{shape} one over"
+            );
+        }
+    }
+
+    /// The steps the resolution of names took to walk `code`.
+    fn resolve_steps(code: &str) -> usize {
+        let parsed = ruff_python_parser::parse_module(code).expect("parses");
+        let tools = shop();
+        let mut walker = Walker::new(code, &tools, &parsed.syntax().body);
+        walker
+            .stmts(&parsed.syntax().body, Context::Once)
+            .expect("walked");
+        walker.resolve_steps.get()
+    }
+
+    /// D-1: a run of attributes is read once, whatever its length, from its
+    /// base up (no quadratic walk): the steps grow with the run, not with
+    /// its square. Calls in a chain read their own short runs once each.
+    #[test]
+    fn app_001_a_run_of_attributes_is_resolved_once() {
+        let steps = std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .stack_size(STACK_BYTES)
+                .spawn_scoped(scope, || {
+                    [1_000, 4_000].map(|n| {
+                        (
+                            n,
+                            resolve_steps(&format!("x = a{}\n", ".b".repeat(n))),
+                            resolve_steps(&format!("x = shop{}\n", ".b".repeat(n))),
+                            resolve_steps(&format!("x = a{}\n", ".b()".repeat(n))),
+                        )
+                    })
+                })
+                .expect("a thread")
+                .join()
+                .expect("walked")
+        });
+        for (n, names, from_a_server, calls) in steps {
+            assert!(names <= 3 * n, "{n} attributes: {names} steps");
+            assert!(
+                from_a_server <= 3 * n,
+                "{n} attributes of a server: {from_a_server} steps"
+            );
+            assert!(calls <= 6 * n, "{n} calls: {calls} steps");
+        }
+    }
+
+    /// D-5 of the delta read of #251 at `23a1ae57`: a site's line is counted
+    /// as Python, ty, Monty and the type check count lines, a line ending
+    /// at `\r\n`, a lone `\r` or `\n`, so a plan's site line and a
+    /// `type_error`'s line for the same call agree.
+    #[test]
+    fn app_001_a_sites_line_ends_as_pythons_lines_do() {
+        let lone = plan("s = '''a\rb'''\nshop.refund(order='o-1')\n");
+        assert_eq!(site(&lone, 3).column, 1);
+        let crlf = plan("x = 1\r\nshop.refund(order='o-1')\r\n");
+        assert_eq!(site(&crlf, 2).column, 1);
     }
 }
