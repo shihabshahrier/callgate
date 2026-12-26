@@ -560,7 +560,7 @@ jobs:
         if: needs.test.result == 'success'
         run: python3 -I .github/scripts/insta-unreferenced.py . insta-references/*/insta-references
       - name: Every job of the pass succeeded
-        run: jq -e 'all(.[]; .result == "success" or .result == "skipped") and .build.result == "success"' <<< "$NEEDS"
+        run: jq -e 'to_entries | all(.[]; .value.result == "success" or (.key == "dco" and .value.result == "skipped"))' <<< "$NEEDS"
         env:
           NEEDS: ${{ toJSON(needs) }}
 

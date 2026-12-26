@@ -879,7 +879,7 @@ mod tests {
         "touch \"$RUNNER_TEMP/insta-references\"",
         "mkdir -p target/debug && tar -xf callgate-binaries.tar -C target/debug",
         "python3 -I .github/scripts/insta-unreferenced.py . insta-references/*/insta-references",
-        "jq -e 'all(.[]; .result == \"success\" or .result == \"skipped\") and .build.result == \"success\"' <<< \"$NEEDS\"",
+        "jq -e 'to_entries | all(.[]; .value.result == \"success\" or (.key == \"dco\" and .value.result == \"skipped\"))' <<< \"$NEEDS\"",
     ];
 
     const RUNNER_SETUP: &[&str] = &[
