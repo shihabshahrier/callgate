@@ -68,10 +68,13 @@ pub const STACK_BYTES: usize = 64 * 1024 * 1024;
 /// Deepest syntax tree the extractor walks, as
 /// [`callgate_proto::tree::measure`] counts it (#486). The tests that
 /// carry the bound are in `plan/depth_tests.rs`, run in the debug and the
-/// release profile: `app_001_valid_python_is_refused_by_its_real_depth_past_max_depth`
-/// and the `app_001_every_…_is_walked_at_max_depth` tests walk every kind
-/// of node that holds others on the extractor's thread at one step under
-/// this depth, within [`STACK_BYTES`], and refuse it one step over.
+/// release profile: `app_001_valid_python_is_refused_by_its_real_depth_past_max_depth`,
+/// the `app_001_every_…_is_walked_at_max_depth` tests,
+/// `app_001_format_specs_and_t_strings_are_walked_at_max_depth` and
+/// `app_001_statements_nest_as_deep_as_a_script_can_indent_them_and_are_walked`.
+/// Together they walk every kind of node that holds others on the
+/// extractor's thread at one step under this depth, within
+/// [`STACK_BYTES`], and refuse it one step over.
 pub const MAX_DEPTH: usize = 22_000;
 /// Most characters of an expression a dynamic argument shows. The request
 /// cuts it there once the text is redacted, so a cut never leaves part of

@@ -653,6 +653,7 @@ pub(crate) async fn open(
     );
 
     let listing_ttl_max = loaded.listing_ttl_max;
+    let listing_ttl_min = loaded.listing_ttl_min.clone();
     // A run grant lasts at most a run's wall time and one wait for a
     // person (R6 of the re-check of #289).
     let run_grant_lasts =
@@ -721,8 +722,9 @@ pub(crate) async fn open(
     .labels(labels)
     .recording(recording)
     // CON-005: listings kept until they expire by `serve`'s clock, each at
-    // most `[limits] listing_ttl_max`.
-    .listing_cache(clock.clone(), listing_ttl_max)
+    // most `[limits] listing_ttl_max`, and a server's at least its
+    // `listing_ttl_min`.
+    .listing_cache(clock.clone(), listing_ttl_max, listing_ttl_min)
     .sizes(resolved.sizes)
     .excluding(excluded)
     .conversations(conversations, loaded.conversation_ttl, mac_key)

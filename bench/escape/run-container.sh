@@ -67,8 +67,24 @@ if ! [[ $image_id =~ ^sha256:[0-9a-f]{64}$ ]]; then
     exit 2
 fi
 
+# The model-driven pass (--pass model) talks to its host over stdin and
+# stdout (bench escape drive): docker keeps stdin open with -i.
+# Only the pair `--pass model`: a case or a value named `model` is not it
+# (N1 of the tester's review of #321).
+interactive=()
+previous=
+for argument in "$@"; do
+    if [ "$previous" = "--pass" ] && [ "$argument" = "model" ]; then
+        interactive=(--interactive)
+    fi
+    previous=$argument
+done
+
 status=0
-docker run --rm --name "callgate-escape-$round" \
+# `${a[@]+...}`: an empty array under `set -u` is "unbound variable" on
+# bash 3.2, the bash of stock macOS (item 7 of the architect's delta read of
+# #321).
+docker run --rm ${interactive[@]+"${interactive[@]}"} --name "callgate-escape-$round" \
     --network none --cpuset-cpus 0 --memory 4g --pids-limit 512 \
     --cap-drop ALL \
     --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add FOWNER --cap-add SETUID --cap-add SETGID \

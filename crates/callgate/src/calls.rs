@@ -27,7 +27,7 @@ use callgate_gate::{
 };
 use callgate_journal::{
     CallRecord, CallStatus, ConversationDenials, Conversations, GrantInvalid, GrantRecord,
-    GrantRow, GrantStore, Journal, MemoryStore, OutputRead, RejectedCall, ReplayFacts,
+    GrantRow, GrantStore, Held, Journal, MemoryStore, OutputRead, RejectedCall, ReplayFacts,
     ResultRecord, RunEnd, RunFinished, RunRecord, RunStateKind, idempotency_key,
 };
 use callgate_mcp::{
@@ -40,7 +40,7 @@ use callgate_proto::errors::{ErrorCode, ModelError};
 use rmcp::model::{CallToolResult, Tool};
 use serde_json::{Map, Value, json};
 
-use crate::approvals::{Approver, Ask, Called, PauseClock, Waited};
+use crate::approvals::{Approver, Ask, Before, Called, PauseClock, SealRefused, Waited};
 use crate::calling::{CallingMode, CallingModes};
 use crate::clock::Clock;
 use crate::listing::{Listings, Lookup, RunListing};
@@ -56,7 +56,7 @@ use crate::tool_labels::ToolLabels;
 const SEQUENCE: u64 = 1;
 
 mod direct;
-pub(crate) use direct::{Retried, Shaper};
+pub(crate) use direct::{Retried, Shaper, sent_before};
 
 /// The user every run acts for until callers authenticate (Phase 4): the
 /// one local principal, a constant, never the operating system's user
@@ -84,13 +84,15 @@ const MAX_COUNTED_TOOLS: usize = 4096;
 pub(crate) struct ClaimToken(u64);
 
 /// What a grant is made for ([`Calls::make_grants`]).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum Making {
-    /// A call's answer, by the call that asked.
-    Call,
+    /// A call's answer, by the call that asked; under its run's claim on
+    /// the store (`Held`) when it is a stored run's claimer.
+    Call(Option<Held>),
     /// An approved plan, taken up under this claim: made only while it is
-    /// the claim that holds the run here.
-    Claim(Option<ClaimToken>),
+    /// the claim that holds the run here, and, when the run has a row,
+    /// while the store says the row is the claim's (`Held`).
+    Claim(Option<ClaimToken>, Option<Held>),
 }
 
 pub(crate) struct Calls {
@@ -653,6 +655,71 @@ impl Calls {
         })
     }
 
+    /// Whether the store still says run `run_id`'s row is the claim `held`,
+    /// as a run's end asks it (`script::ending`,
+    /// [`Suspensions::still_holds`](crate::suspend::Suspensions::still_holds)):
+    /// yes for a run with no row of its own, or no store of runs. One way to
+    /// ask the store "is this run still mine" (the ruling on item 2 of the
+    /// architect's read of #508).
+    async fn store_holds(&self, run_id: &str, held: Option<&Held>) -> bool {
+        match (held, self.suspensions.as_deref()) {
+            (Some(held), Some(suspensions)) => suspensions.still_holds(run_id, held).await,
+            _ => true,
+        }
+    }
+
+    /// The expiry the first make of grant `id` (item `item` of approved
+    /// request `row`; APP-004, the ruling on #449) would seal, read before
+    /// the seal's transaction: `configured`, what the configuration gives
+    /// now; or, for a store from before the seal whose grant's row is still
+    /// there and verifies, the row's own expiry (criterion 5). With neither
+    /// a seal nor a row, it cannot be told from a first make. An item that
+    /// is sealed already takes its seal, and this value is not used. `None`
+    /// makes nothing: the row fails its seal, or the grants cannot be read.
+    /// A configured expiry that is past already is still sealed: harmless,
+    /// since a past sealed value makes nothing, as the configured one would
+    /// (item 5 of the architect's read of #508).
+    async fn first_expiry(
+        &self,
+        row: &callgate_journal::ApprovalRow,
+        item: &callgate_journal::ApprovalItem,
+        id: &str,
+        configured: u64,
+        now: u64,
+    ) -> Option<u64> {
+        if item.grant_expiry.is_some() {
+            return Some(configured);
+        }
+        match self.grants.grant(id).await {
+            Ok(None) => Some(configured),
+            // Made before the seal existed, under its own seal: its expiry.
+            // A row with none was never written by a `serve` that seals
+            // expiries; it seals what the configuration gives. The row must
+            // be this grant's: its own id, request and item (item 1 of the
+            // architect's read of #508), compared here, where the row is
+            // read to seal from it.
+            Ok(Some(made))
+                if made.grant_id == id
+                    && made.approval_id == row.approval_id
+                    && made.item == item.item
+                    && self.grant_sealed(&made, now) =>
+            {
+                Some(made.expires_at_ms.unwrap_or(configured))
+            }
+            // A row that fails its seal, or another grant's row put under
+            // this id, grants nothing, and the id is known, so nothing is
+            // made: nothing is sealed from it.
+            Ok(Some(_)) => {
+                tracing::warn!(run_id = %row.run_id, "a grant's row fails its seal or is another grant's; no expiry is sealed from it, and the grant is not made");
+                None
+            }
+            Err(error) => {
+                tracing::warn!(run_id = %row.run_id, error = %error, "the grants cannot be read; none is made");
+                None
+            }
+        }
+    }
+
     /// Warns of, and journals once in run `run_id` as `grant_invalid`, a
     /// grant row that failed its seal (R7 of the re-check of #289): its id
     /// as the row names it, if it has a grant id's form, and nothing else of
@@ -777,6 +844,7 @@ impl Calls {
         &self,
         run_id: &str,
         claim: Option<ClaimToken>,
+        held: Option<Held>,
         approval_id: &str,
     ) {
         let Some(approver) = &self.approver else {
@@ -809,8 +877,14 @@ impl Calls {
             };
             let tool_hash =
                 callgate_catalog::lock::pin(&callgate_catalog::lock::definition(&found));
-            self.make_grants(run_id, approval_id, &tool, &tool_hash, Making::Claim(claim))
-                .await;
+            self.make_grants(
+                run_id,
+                approval_id,
+                &tool,
+                &tool_hash,
+                Making::Claim(claim, held.clone()),
+            )
+            .await;
         }
     }
 
@@ -829,6 +903,11 @@ impl Calls {
     ///   conversation_ttl` (F2).
     /// - Its time runs from when it was given, the answer's `decided_ms`
     ///   (F8), as an approved plan's does.
+    /// - Its expiry is set by the configuration once, at its first make,
+    ///   and sealed into the request's item before anything else is
+    ///   written: then its `grant` record, then its row. Every later make
+    ///   takes the sealed value, whatever the configuration says then, and
+    ///   a sealed value that is past makes nothing (the ruling on #449).
     /// - A grant whose scope the item did not offer, or whose run has no
     ///   conversation of its own for a conversation grant, or whose
     ///   constraints are not an object, is not made (F9): the call asked,
@@ -836,6 +915,17 @@ impl Calls {
     /// - Made for a plan ([`Making::Claim`]), it is made only while that
     ///   claim holds the run here: checked first, and again before its
     ///   record and before its row.
+    /// - Its expiry is sealed only while the store says the run's row is
+    ///   still the claim's (`store_holds`, as a run's end asks it), checked
+    ///   for each grant before the seal's transaction and before a
+    ///   refusal's `approval_invalid` record (item 2 of the architect's read
+    ///   of #508). What is left: a claimer that loses its claim between
+    ///   that check and its write can still seal and then complete that one
+    ///   grant. It seals the value its own configuration gives from the
+    ///   sealed answer time, which is what it would have sealed a moment
+    ///   earlier while it held the claim, and the next make would complete
+    ///   the same sealed grant anyway. It writes nothing else for the run:
+    ///   the check is made again for each grant.
     async fn make_grants(
         &self,
         run_id: &str,
@@ -847,9 +937,12 @@ impl Calls {
         let Some(approver) = &self.approver else {
             return;
         };
-        let still = || match making {
-            Making::Call => true,
-            Making::Claim(claim) => self.holds(run_id, claim),
+        let still = || match &making {
+            Making::Call(_) => true,
+            Making::Claim(claim, _) => self.holds(run_id, *claim),
+        };
+        let held = match &making {
+            Making::Call(held) | Making::Claim(_, held) => held.as_ref(),
         };
         if !still() {
             return;
@@ -930,36 +1023,86 @@ impl Calls {
                 .collect();
             labels.sort();
             labels.dedup();
-            // The answer was held to each scope's cap.
+            // The answer was held to each scope's cap. What the
+            // configuration gives is used only at the grant's first make;
+            // the expiry is sealed then (below).
             let lasts = granted["expires_ms"].as_u64();
-            let (grant_keys, expires_at_ms) = match (scope, &own) {
+            let (grant_keys, configured) = match (scope, &own) {
                 // At most the run's own life (R6 of the re-check of #289):
                 // it also leaves the store when the run ends.
                 ("run", _) => (
                     vec![run_id.to_owned()],
-                    Some(given.saturating_add(
+                    given.saturating_add(
                         lasts.map_or(self.run_grant_ms, |ms| ms.min(self.run_grant_ms)),
-                    )),
+                    ),
                 ),
                 ("conversation", Some(own)) => {
                     let ttl = u64::try_from(self.conversation_ttl_ms).unwrap_or(0);
                     let default =
                         u64::try_from(DEFAULT_CONVERSATION_GRANT.as_millis()).unwrap_or(u64::MAX);
                     let lasts = lasts.unwrap_or(default.min(ttl));
-                    (vec![own.clone()], Some(given.saturating_add(lasts)))
+                    (vec![own.clone()], given.saturating_add(lasts))
                 }
                 _ => {
                     tracing::warn!(run_id = %run_id, "a conversation grant for a run with no conversation of its own; none is made");
                     continue;
                 }
             };
+            let id = grant_id(approval_id, item.item);
+            if !still() {
+                return;
+            }
+            let Some(first) = self.first_expiry(&row, item, &id, configured, now).await else {
+                continue;
+            };
+            // The test stage `grant_claim_checking`: a maker past its reads,
+            // before the store's check of its claim, so a test can let
+            // another `serve` take the run first (item 2 of the architect's
+            // read of #508).
+            crate::approvals::terminal::hold_if_asked("grant_claim_checking").await;
+            // The store says the run is still this claim's, as a run's end
+            // asks it (`script::ending`): `still()` cannot see another
+            // `serve` (the ruling on item 2, 8072905271).
+            if !self.store_holds(run_id, held).await {
+                return;
+            }
+            // The test stage `grant_sealing`: a maker past its claim's checks
+            // and its reads (the item's sealed field, the grant's row), right
+            // before the store's transaction, so a test can let another
+            // maker seal first (criterion 1 of the ruling on #449).
+            crate::approvals::terminal::hold_if_asked("grant_sealing").await;
+            if !still() {
+                return;
+            }
+            // Sealed first, then the record, then the row (the ruling on
+            // #449). A crash after the seal leaves a seal with no row, which
+            // the next make completes with the sealed value, or not at all
+            // once it is past.
+            let engine = approver.engine();
+            let expires_at_ms = match engine.seal_grant_expiry(&row, item, &id, first, now).await {
+                Ok(sealed) => sealed,
+                Err(SealRefused::Unsealed) => continue,
+                Err(SealRefused::Invalid(invalid)) => {
+                    // A refusal's record only while the claim holds the run,
+                    // here and in the store.
+                    if !still() || !self.store_holds(run_id, held).await {
+                        return;
+                    }
+                    engine.refuse_grant_expiry(&row, invalid).await;
+                    continue;
+                }
+            };
+            // The test stage `grant_sealed`: a maker once the expiry is
+            // sealed, before its record and its row (criterion 2 of the
+            // ruling on #449).
+            crate::approvals::terminal::hold_if_asked("grant_sealed").await;
             // Past its life when it would be made (a run resumed long after
-            // the answer): no record and no row.
-            if expires_at_ms.is_some_and(|at| at <= now) {
+            // the answer, or after a sealed expiry): no record and no row.
+            if expires_at_ms <= now {
                 continue;
             }
             let mut grant = GrantRow {
-                grant_id: grant_id(approval_id, item.item),
+                grant_id: id,
                 approval_id: approval_id.to_owned(),
                 item: item.item,
                 run_id: run_id.to_owned(),
@@ -969,7 +1112,7 @@ impl Calls {
                 labels,
                 scope: scope.to_owned(),
                 keys: grant_keys,
-                expires_at_ms,
+                expires_at_ms: Some(expires_at_ms),
                 approver: row.approver.clone().unwrap_or_default(),
                 channel: row.channel.clone().unwrap_or_default(),
                 created_ms: given,
@@ -1517,7 +1660,9 @@ impl Calls {
 
     /// A refused request of a stored run that ended unreplayed (F1 of the
     /// design review of #291): one denial of `tool` in `key`, the
-    /// conversation the run started in. Never in a principal's.
+    /// conversation the run started in. Never in a principal's. A call's
+    /// requests count so at `run_finished`; a plan's count by its
+    /// request's `counted` mark ([`count_plan_answer`](Self::count_plan_answer)).
     pub(crate) async fn count_stored_denial(&self, run_id: &str, key: Option<&str>, tool: &str) {
         let Some(key) = key.filter(|key| !is_principal_conversation(key)) else {
             return;
@@ -1525,10 +1670,54 @@ impl Calls {
         self.add_denial(run_id, key, tool).await;
     }
 
-    /// A person approved a request of run `run_id` (APP-008; ruling 2 on
-    /// #219), its plan's included (ruling 3 on the merge of #288 into
-    /// #291): the run's own conversation ([`denial_key`](Self::denial_key))
-    /// counts its denials from none again, and no other.
+    /// Plan request `approval_id`'s answer in run `run_id`, counted in
+    /// `key`, the conversation the run started in as its sealed state
+    /// names it, or as it joined it while live here
+    /// ([`plan_key`](Self::plan_key)): `count`, a denial of the plan's
+    /// first site that asks or the reset of an approval, made only when
+    /// this call sets the request's `counted` mark, in the one transaction
+    /// that sets it (APP-008; the rule of the delta read of #444,
+    /// 8032492977; F2 of the review of #444). Never in a principal's
+    /// conversation: the mark is still set there, so the answer counts
+    /// nowhere else. `true` when this call set the mark; the store's error
+    /// when it could not say, and nothing was marked or counted.
+    pub(crate) async fn count_plan_answer(
+        &self,
+        run_id: &str,
+        approval_id: &str,
+        key: Option<&str>,
+        count: &callgate_journal::PlanCount,
+    ) -> Result<bool, callgate_journal::StoreError> {
+        let key = key.filter(|key| !is_principal_conversation(key));
+        let marked = self
+            .conversations
+            .count_plan_answer(
+                approval_id,
+                key,
+                count,
+                self.conversation_now(),
+                self.conversation_ttl_ms,
+            )
+            .await?;
+        if marked {
+            tracing::debug!(run_id = %run_id, approval_id, "a plan's answer was counted here");
+        }
+        Ok(marked)
+    }
+
+    /// The conversation a live run's plan answer counts in
+    /// ([`count_plan_answer`](Self::count_plan_answer)): the run's own
+    /// ([`denial_key`](Self::denial_key)), as for its calls' denials.
+    pub(crate) fn plan_key(&self, run_id: &str) -> Option<String> {
+        self.denial_key(run_id)
+    }
+
+    /// A person approved a call's request of run `run_id` (APP-008;
+    /// ruling 2 on #219): the run's own conversation
+    /// ([`denial_key`](Self::denial_key)) counts its denials from none
+    /// again, and no other. A plan's approval resets by its request's
+    /// `counted` mark instead ([`count_plan_answer`](Self::count_plan_answer);
+    /// the delta read of #444).
     pub(crate) async fn reset_denials(&self, run_id: &str) {
         let Some(key) = self.denial_key(run_id) else {
             return;
@@ -1630,11 +1819,7 @@ impl Calls {
             let withheld = error_result(&stale_claim(run_id));
             return Err(Box::new(Ended {
                 answer: withheld.clone(),
-                kept: Kept {
-                    answer: withheld,
-                    taint: Vec::new(),
-                    refused_until_ms: None,
-                },
+                kept: Kept::own(withheld, Vec::new()),
             }));
         };
         let Some(conversation) = conversation.or_else(|| (!resumed).then(Default::default)) else {
@@ -1645,11 +1830,7 @@ impl Calls {
             let withheld = error_result(&taint_unavailable_answer());
             return Ok(Ended {
                 answer: withheld.clone(),
-                kept: Kept {
-                    answer: withheld,
-                    taint: run_taint,
-                    refused_until_ms: None,
-                },
+                kept: Kept::own(withheld, run_taint),
             });
         };
         let taint = union(&run_taint, &conversation.floor);
@@ -1665,11 +1846,7 @@ impl Calls {
             .await;
         Ok(Ended {
             answer: delivered,
-            kept: Kept {
-                answer: answer.clone(),
-                taint,
-                refused_until_ms: None,
-            },
+            kept: Kept::own(answer.clone(), taint),
         })
     }
 
@@ -2044,13 +2221,18 @@ impl Calls {
     }
 
     /// Tool listings kept until they expire by `clock`, each at most `cap`
-    /// (`[limits] listing_ttl_max`; CON-005).
+    /// (`[limits] listing_ttl_max`; CON-005), and those of the servers
+    /// `shortest` names at least that long (`listing_ttl_min`, #490).
     pub(crate) fn listing_cache(
         mut self,
         clock: Arc<dyn crate::clock::Clock>,
         cap: Duration,
+        shortest: std::collections::BTreeMap<String, Duration>,
     ) -> Self {
-        self.listings = self.listings.expiring(clock, cap);
+        self.listings = self
+            .listings
+            .expiring(clock, cap)
+            .keeping_at_least(shortest);
         self
     }
 
@@ -2872,11 +3054,30 @@ impl Calls {
         // A person's refusal of the call before its run was suspended is
         // final: the policy now can make it stricter, never looser (A3 of
         // the review of #280).
-        let journaled = suspend.is_some_and(|suspend| suspend.stored.answer_journaled());
-        if let (Some(approval_id), Some(approver)) = (resume, &self.approver)
-            && let Some(refused) = approver.refused_before(approval_id, journaled).await
-        {
-            call = call.refused_before(refused);
+        // A request refused before the call (denied, expired) is journaled
+        // by `refused_before`, once, through `journal_answer_once`.
+        let hold = suspend.as_ref().map(|suspend| suspend.stored);
+        let mut refused_before = false;
+        if let (Some(approval_id), Some(approver)) = (resume, &self.approver) {
+            match approver.refused_before(run_id, approval_id, hold).await {
+                Before::Open => {}
+                Before::Refused(refused) => {
+                    call = call.refused_before(refused);
+                    refused_before = true;
+                }
+                // Another claimer closed the request, and ends the run (B of
+                // the architect's delta read of #466 at `30ecad76`): the
+                // call is not decided, whatever the policy says now, and
+                // the run stops here as one whose claim was lost.
+                Before::Closed => {
+                    log_call(run_id, &namespaced, "ask", &[], begun, "closed");
+                    span.end(SpanEnd::default());
+                    return Started::Ended(CallEnd::Suspended {
+                        approval_id: approval_id.to_owned(),
+                        expires_at_ms: 0,
+                    });
+                }
+            }
         }
         let state = RunState::new(run_id)
             .calls(seq.saturating_sub(1))
@@ -2946,6 +3147,28 @@ impl Calls {
                 }
                 Err(None) => {}
             }
+        }
+        // APP-004, #446: a resumed call the gate will not ask about again
+        // was waiting on a request a person approved. The gate does not ask
+        // when a rule now allows the call or a live grant covers it, and
+        // when it refuses the call: the policy now denies it, its
+        // conversation's taint cannot be read, or it names a protected
+        // path. gate.md: every request a person answered gets its
+        // `approval` record once, whether or not its call is sent; so the
+        // answer is journaled here, before the call's decision, and
+        // nothing is spent. It goes through `journal_answer_once`, the one
+        // way a stored run's request gets its record (the ruling on #503):
+        // the claim's set of requests, one entry for each, keeps any other
+        // path of this claim from journaling this request again, and the
+        // run's chain keeps it from journaling one an earlier claimer got
+        // stored. Another request's record of the batch stands in for none.
+        if let (Some(approval_id), Some(hold)) = (resume, hold)
+            && self.approver.is_some()
+            && !refused_before
+            && self.gate.asking(&call, &state).await.is_none()
+        {
+            self.journal_answer_once(run_id, approval_id, Some(hold), None)
+                .await;
         }
         let outcome = self.gate.check(&call, &state).await;
         // An ask names the call that first added each label of the taint
@@ -3150,7 +3373,9 @@ impl Calls {
                                 approval.approval_id(),
                                 &namespaced,
                                 &tool_hash,
-                                Making::Call,
+                                Making::Call(
+                                    suspend.as_ref().and_then(|suspend| suspend.stored.held()),
+                                ),
                             )
                             .await;
                         }
@@ -3180,7 +3405,9 @@ impl Calls {
                                 approval.approval_id(),
                                 &namespaced,
                                 &tool_hash,
-                                Making::Call,
+                                Making::Call(
+                                    suspend.as_ref().and_then(|suspend| suspend.stored.held()),
+                                ),
                             )
                             .await;
                         }
@@ -4032,10 +4259,26 @@ impl Calls {
         code: &str,
         at: Option<(u64, Option<String>)>,
     ) -> Ended {
-        let ended = match self.conclude(run_id, claim, answer).await {
-            Ok(ended) => ended,
-            Err(withheld) => return *withheld,
-        };
+        self.try_stop_script(run_id, claim, answer, code, at)
+            .await
+            .unwrap_or_else(|withheld| *withheld)
+    }
+
+    /// [`stop_script`](Self::stop_script) for a caller that must tell a
+    /// stale claimer apart (item 4 of the delta read of #466 at
+    /// `b757a8dd`): `Err` with the answer withheld ([`stale_claim`]) when a
+    /// newer claim of this process holds the run. Then nothing is taken,
+    /// no end is journaled and no grant is ended, so the caller counts and
+    /// keeps nothing either; the newer claimer ends the run.
+    pub(crate) async fn try_stop_script(
+        &self,
+        run_id: &str,
+        claim: Option<ClaimToken>,
+        answer: &CallToolResult,
+        code: &str,
+        at: Option<(u64, Option<String>)>,
+    ) -> Result<Ended, Box<Ended>> {
+        let ended = self.conclude(run_id, claim, answer).await?;
         let answer = &ended.answer;
         self.end_run_grants(run_id).await;
         let mut record = finished(run_id, RunEnd::Failed, answer).code(code);
@@ -4047,7 +4290,7 @@ impl Calls {
         }
         self.journal.run_finished(record).await;
         self.telemetry.run_finished(run_id, answer_code(answer));
-        ended
+        Ok(ended)
     }
 
     /// What the model receives when run `run_id` is stored to wait for a
@@ -4357,6 +4600,17 @@ impl Begun<'_> {
     /// suspended, if it is one.
     pub(crate) fn resumed_from(&self) -> Option<&str> {
         self.resume
+    }
+
+    /// Its run's id.
+    pub(crate) fn run_id(&self) -> &str {
+        self.run_id
+    }
+
+    /// The claim's requests whose answers it journaled ([`RowHold`]), for
+    /// a call of a run that has a row.
+    pub(crate) fn hold(&self) -> Option<&RowHold> {
+        self.suspend.as_ref().map(|suspend| suspend.stored)
     }
 
     /// The code the caller gets when the gate denied the call at once;
@@ -5517,6 +5771,19 @@ mod tests {
         ) -> Result<(), callgate_journal::StoreError> {
             self.0.reset_conversation_denials(key, now_ms, ttl_ms).await
         }
+
+        async fn count_plan_answer(
+            &self,
+            approval_id: &str,
+            key: Option<&str>,
+            count: &callgate_journal::PlanCount,
+            now_ms: i64,
+            ttl_ms: i64,
+        ) -> Result<bool, callgate_journal::StoreError> {
+            self.0
+                .count_plan_answer(approval_id, key, count, now_ms, ttl_ms)
+                .await
+        }
     }
 
     fn untrusted(tool: &str) -> Taint {
@@ -5702,6 +5969,19 @@ mod tests {
                 .reset_conversation_denials(key, now_ms, ttl_ms)
                 .await
         }
+
+        async fn count_plan_answer(
+            &self,
+            approval_id: &str,
+            key: Option<&str>,
+            count: &callgate_journal::PlanCount,
+            now_ms: i64,
+            ttl_ms: i64,
+        ) -> Result<bool, callgate_journal::StoreError> {
+            self.inner
+                .count_plan_answer(approval_id, key, count, now_ms, ttl_ms)
+                .await
+        }
     }
 
     /// A store whose next conversation read, once armed, says it has
@@ -5775,6 +6055,19 @@ mod tests {
         ) -> Result<(), callgate_journal::StoreError> {
             self.inner
                 .reset_conversation_denials(key, now_ms, ttl_ms)
+                .await
+        }
+
+        async fn count_plan_answer(
+            &self,
+            approval_id: &str,
+            key: Option<&str>,
+            count: &callgate_journal::PlanCount,
+            now_ms: i64,
+            ttl_ms: i64,
+        ) -> Result<bool, callgate_journal::StoreError> {
+            self.inner
+                .count_plan_answer(approval_id, key, count, now_ms, ttl_ms)
                 .await
         }
     }
@@ -6245,6 +6538,19 @@ mod tests {
         ) -> Result<(), callgate_journal::StoreError> {
             self.0.reset_conversation_denials(key, now_ms, ttl_ms).await
         }
+
+        async fn count_plan_answer(
+            &self,
+            approval_id: &str,
+            key: Option<&str>,
+            count: &callgate_journal::PlanCount,
+            now_ms: i64,
+            ttl_ms: i64,
+        ) -> Result<bool, callgate_journal::StoreError> {
+            self.0
+                .count_plan_answer(approval_id, key, count, now_ms, ttl_ms)
+                .await
+        }
     }
 
     /// A store that counts the conversation reads and writes that reach it
@@ -6367,6 +6673,19 @@ mod tests {
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             self.inner
                 .reset_conversation_denials(key, now_ms, ttl_ms)
+                .await
+        }
+
+        async fn count_plan_answer(
+            &self,
+            approval_id: &str,
+            key: Option<&str>,
+            count: &callgate_journal::PlanCount,
+            now_ms: i64,
+            ttl_ms: i64,
+        ) -> Result<bool, callgate_journal::StoreError> {
+            self.inner
+                .count_plan_answer(approval_id, key, count, now_ms, ttl_ms)
                 .await
         }
     }
@@ -6781,6 +7100,17 @@ mod tests {
             _ttl_ms: i64,
         ) -> Result<(), callgate_journal::StoreError> {
             Ok(())
+        }
+
+        async fn count_plan_answer(
+            &self,
+            _approval_id: &str,
+            _key: Option<&str>,
+            _count: &callgate_journal::PlanCount,
+            _now_ms: i64,
+            _ttl_ms: i64,
+        ) -> Result<bool, callgate_journal::StoreError> {
+            Ok(false)
         }
     }
 
@@ -7514,7 +7844,9 @@ mod tests {
         let (calls, approval_id, grant, _kept) = approved_plan_grant(run).await;
         let stale = Some(calls.take_claim(run));
         let holder = Some(calls.take_claim(run));
-        calls.make_plan_grants(run, holder, &approval_id).await;
+        calls
+            .make_plan_grants(run, holder, None, &approval_id)
+            .await;
         assert_eq!(
             live_grant_ids(&calls).await,
             std::slice::from_ref(&grant),
@@ -7524,7 +7856,7 @@ mod tests {
         // Its end, under the holder's claim, ends its run grants.
         calls.end_run_grants(run).await;
         assert!(live_grant_ids(&calls).await.is_empty());
-        calls.make_plan_grants(run, stale, &approval_id).await;
+        calls.make_plan_grants(run, stale, None, &approval_id).await;
         assert!(
             live_grant_ids(&calls).await.is_empty(),
             "a stale claimer made a grant for a finished run"
@@ -7541,7 +7873,9 @@ mod tests {
         let (calls, approval_id, grant, _kept) = approved_plan_grant(run).await;
         let stale = Some(calls.take_claim(run));
         let holder = Some(calls.take_claim(run));
-        calls.make_plan_grants(run, holder, &approval_id).await;
+        calls
+            .make_plan_grants(run, holder, None, &approval_id)
+            .await;
         assert_eq!(
             live_grant_ids(&calls).await,
             std::slice::from_ref(&grant),
@@ -7556,7 +7890,7 @@ mod tests {
                 .expect("revoke")
                 .is_some()
         );
-        calls.make_plan_grants(run, stale, &approval_id).await;
+        calls.make_plan_grants(run, stale, None, &approval_id).await;
         assert!(
             live_grant_ids(&calls).await.is_empty(),
             "the revoked grant is live again"

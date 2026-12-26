@@ -79,11 +79,18 @@ jsonschema.workspace = true
 # The schema work in this process, for unit tests that build `Calls` (#347):
 # `callgate` itself never links `jsonschema` (`cargo xtask schema-deps`).
 callgate-schema.workspace = true
+# A plan request's body within its limit, whatever the policy holds
+# (approvals/tests/body_bound.rs, #407).
+proptest.workspace = true
 # A fake worker's directory, in a temporary directory (script.rs tests).
 tempfile.workspace = true
+# A call's end for its client, in the retry tests (approvals/mcp.rs).
+tokio-util.workspace = true
 # Captures the budget ledger's warning in a unit test (budgets.rs, GAT-007).
 tracing-subscriber.workspace = true
-tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "time"] }
+# `test-util`: a paused clock in mcp.rs's bound test (#429, item 2 of
+# the review of #469).
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "time", "test-util"] }
 
 # The counted bench (benches/counted.rs, #373): the process's CPU time and
 # context switches, and leave for a tracer after its warm-up.

@@ -421,6 +421,16 @@ impl Resume for CodeMode {
         self.scripts.stores(run_id).await
     }
 
+    async fn unknown_end(
+        &self,
+        run_id: &str,
+        approval_id: &str,
+        from: &CallContext,
+    ) -> Option<CallToolResult> {
+        let answer = crate::script::unknown_end(&self.calls, run_id, approval_id, from).await?;
+        Some(self.calls.secrets().result(answer))
+    }
+
     async fn claim(&self, run_id: &str, approval_id: &str) -> Option<Replay> {
         // A run task from before the claim to the replay's end; none starts
         // once `serve`'s stop has begun, and nothing is claimed then (#383,
@@ -439,6 +449,9 @@ impl Resume for CodeMode {
                 let _task = task;
                 let answer = match claimed {
                     Ok(claimed) => {
+                        if let Some(waits) = from.stored_waits() {
+                            waits.set_has_run(true);
+                        }
                         mode.scripts
                             .replay(&mode.calls, claimed, &from, &mode)
                             .await

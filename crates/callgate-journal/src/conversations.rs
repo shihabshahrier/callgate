@@ -251,6 +251,38 @@ pub trait Conversations: Send + Sync {
         now_ms: i64,
         ttl_ms: i64,
     ) -> Result<(), StoreError>;
+
+    /// Sets the `counted` mark of approval request `approval_id`, decided,
+    /// by compare-and-set, and only when this call set it, applies `count`
+    /// to conversation `key` at `now_ms` (none: no conversation counts),
+    /// as [`add_conversation_denial`](Self::add_conversation_denial) and
+    /// [`reset_conversation_denials`](Self::reset_conversation_denials) do,
+    /// all in one transaction (APP-008; the rule of the delta read of #444,
+    /// 8032492977). The mark is set once, ever, so a plan's answer counts
+    /// once, by whoever set it, and a stop between the mark and the count
+    /// cannot lose it. `true` when this call set the mark. A request that
+    /// is pending, or that this store does not hold, is not marked:
+    /// `false`. The request's row is in this store: `serve` keeps the
+    /// approvals and the conversations in the journal's one store.
+    async fn count_plan_answer(
+        &self,
+        approval_id: &str,
+        key: Option<&str>,
+        count: &PlanCount,
+        now_ms: i64,
+        ttl_ms: i64,
+    ) -> Result<bool, StoreError>;
+}
+
+/// What a plan's answer does to the conversation its run started in
+/// (APP-008; [`Conversations::count_plan_answer`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlanCount {
+    /// A denial, the person's or the request's expiry: one denial of this
+    /// tool, the plan's first site that asks.
+    Denial(String),
+    /// An approval: the count goes back to none.
+    Reset,
 }
 
 /// The latest stored activity at which a conversation is expired at
@@ -399,6 +431,40 @@ impl Conversations for MemoryStore {
         }
         Ok(())
     }
+
+    async fn count_plan_answer(
+        &self,
+        approval_id: &str,
+        key: Option<&str>,
+        count: &PlanCount,
+        now_ms: i64,
+        ttl_ms: i64,
+    ) -> Result<bool, StoreError> {
+        // The approvals' lock is held over the count: the mark and the
+        // count are one change, as SQLite's transaction makes them.
+        let mut approvals = self.approvals();
+        if !approvals.mark_counted(approval_id) {
+            return Ok(false);
+        }
+        if let Some(key) = key {
+            match count {
+                PlanCount::Denial(tool) => self.change_conversation(key, now_ms, ttl_ms, |row| {
+                    row.denials = std::mem::take(&mut row.denials).and(tool);
+                }),
+                PlanCount::Reset => {
+                    let mut rows = self.conversations();
+                    if let Some(row) = rows.get_mut(key)
+                        && row.active > alive_after(now_ms, ttl_ms)
+                    {
+                        row.active = row.active.max(now_ms);
+                        row.denials = ConversationDenials::default();
+                    }
+                }
+            }
+        }
+        drop(approvals);
+        Ok(true)
+    }
 }
 
 #[async_trait]
@@ -516,6 +582,52 @@ impl Conversations for SqliteStore {
         .map_err(sql)?;
         Ok(())
     }
+
+    async fn count_plan_answer(
+        &self,
+        approval_id: &str,
+        key: Option<&str>,
+        count: &PlanCount,
+        now_ms: i64,
+        ttl_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let _turn = self.write_turn().await?;
+        let mut tx = self
+            .pool()
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(sql)?;
+        if !crate::approvals::mark_counted_on(&mut tx, approval_id).await? {
+            // Nothing was written: the transaction is rolled back.
+            tx.rollback().await.map_err(sql)?;
+            return Ok(false);
+        }
+        if let Some(key) = key {
+            match count {
+                PlanCount::Denial(tool) => {
+                    change_conversation_in(&mut tx, key, now_ms, ttl_ms, |_, denials| {
+                        *denials = std::mem::take(denials).and(tool);
+                    })
+                    .await?;
+                }
+                PlanCount::Reset => {
+                    sqlx::query(
+                        "UPDATE conversations SET denials = 0, refused = '[]',
+                                                  active_ms = MAX(active_ms, ?)
+                         WHERE key = ? AND active_ms > ?",
+                    )
+                    .bind(now_ms)
+                    .bind(key)
+                    .bind(alive_after(now_ms, ttl_ms))
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(sql)?;
+                }
+            }
+        }
+        tx.commit().await.map_err(sql)?;
+        Ok(true)
+    }
 }
 
 impl SqliteStore {
@@ -530,7 +642,6 @@ impl SqliteStore {
         change: impl FnOnce(&mut Vec<String>, &mut ConversationDenials) + Send,
     ) -> Result<(), StoreError> {
         let _turn = self.write_turn().await?;
-        let after = alive_after(now_ms, ttl_ms);
         // `BEGIN IMMEDIATE` takes the write lock before the read, so two
         // writers (two replicas included) never both read the old row and
         // each store their own change over the other's.
@@ -539,57 +650,72 @@ impl SqliteStore {
             .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(sql)?;
-        let row = sqlx::query(
-            "SELECT taint, active_ms, denials, refused FROM conversations WHERE key = ?",
-        )
-        .bind(key)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(sql)?;
-        let (mut taint, mut denials, active) = match row {
-            Some(row) => {
-                let active: i64 = row.try_get("active_ms").map_err(sql)?;
-                if active > after {
-                    let taint: String = row.try_get("taint").map_err(sql)?;
-                    (labels_of(&taint)?, denials_of(&row)?, active.max(now_ms))
-                } else {
-                    (Vec::new(), ConversationDenials::default(), now_ms)
-                }
-            }
-            None => (Vec::new(), ConversationDenials::default(), now_ms),
-        };
-        change(&mut taint, &mut denials);
-        let taint =
-            serde_json::to_string(&taint).map_err(|error| StoreError::new(error.to_string()))?;
-        let refused = serde_json::to_string(&denials.refused)
-            .map_err(|error| StoreError::new(error.to_string()))?;
-        sqlx::query(
-            "INSERT INTO conversations (key, taint, active_ms, denials, refused)
-             VALUES (?, ?, ?, ?, ?)
-             ON CONFLICT (key) DO UPDATE
-             SET taint = excluded.taint, active_ms = excluded.active_ms,
-                 denials = excluded.denials, refused = excluded.refused",
-        )
-        .bind(key)
-        .bind(taint)
-        .bind(active)
-        .bind(i64::from(denials.count))
-        .bind(refused)
-        .execute(&mut *tx)
-        .await
-        .map_err(sql)?;
-        sqlx::query(
-            "DELETE FROM conversations WHERE key IN
-             (SELECT key FROM conversations WHERE active_ms <= ? LIMIT ?)",
-        )
-        .bind(after)
-        .bind(SWEEP)
-        .execute(&mut *tx)
-        .await
-        .map_err(sql)?;
+        change_conversation_in(&mut tx, key, now_ms, ttl_ms, change).await?;
         tx.commit().await.map_err(sql)?;
         Ok(())
     }
+}
+
+/// [`SqliteStore::change_conversation`]'s change, in transaction `tx`,
+/// which the caller began with `BEGIN IMMEDIATE` and commits: the plan
+/// count's ([`Conversations::count_plan_answer`]) is in the same one as its
+/// mark.
+async fn change_conversation_in(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    key: &str,
+    now_ms: i64,
+    ttl_ms: i64,
+    change: impl FnOnce(&mut Vec<String>, &mut ConversationDenials) + Send,
+) -> Result<(), StoreError> {
+    let after = alive_after(now_ms, ttl_ms);
+    let row =
+        sqlx::query("SELECT taint, active_ms, denials, refused FROM conversations WHERE key = ?")
+            .bind(key)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(sql)?;
+    let (mut taint, mut denials, active) = match row {
+        Some(row) => {
+            let active: i64 = row.try_get("active_ms").map_err(sql)?;
+            if active > after {
+                let taint: String = row.try_get("taint").map_err(sql)?;
+                (labels_of(&taint)?, denials_of(&row)?, active.max(now_ms))
+            } else {
+                (Vec::new(), ConversationDenials::default(), now_ms)
+            }
+        }
+        None => (Vec::new(), ConversationDenials::default(), now_ms),
+    };
+    change(&mut taint, &mut denials);
+    let taint =
+        serde_json::to_string(&taint).map_err(|error| StoreError::new(error.to_string()))?;
+    let refused = serde_json::to_string(&denials.refused)
+        .map_err(|error| StoreError::new(error.to_string()))?;
+    sqlx::query(
+        "INSERT INTO conversations (key, taint, active_ms, denials, refused)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT (key) DO UPDATE
+         SET taint = excluded.taint, active_ms = excluded.active_ms,
+             denials = excluded.denials, refused = excluded.refused",
+    )
+    .bind(key)
+    .bind(taint)
+    .bind(active)
+    .bind(i64::from(denials.count))
+    .bind(refused)
+    .execute(&mut **tx)
+    .await
+    .map_err(sql)?;
+    sqlx::query(
+        "DELETE FROM conversations WHERE key IN
+         (SELECT key FROM conversations WHERE active_ms <= ? LIMIT ?)",
+    )
+    .bind(after)
+    .bind(SWEEP)
+    .execute(&mut **tx)
+    .await
+    .map_err(sql)?;
+    Ok(())
 }
 
 /// A stored row's denials.

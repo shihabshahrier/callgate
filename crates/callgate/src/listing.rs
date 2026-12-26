@@ -19,7 +19,9 @@
 //! - it expires its `ttlMs` after it was taken, by `serve`'s clock, cut to
 //!   `[limits] listing_ttl_max`; without `ttlMs`, at that cap (OQ2 (a)). A
 //!   `ttlMs` of 0 is not kept past the request that listed (ruling 5), and
-//!   one that is no integer counts as absent, warned of once per server;
+//!   one that is no integer counts as absent, warned of once per server.
+//!   `[server.<name>] listing_ttl_min` keeps that server's listing at least
+//!   that long, whatever its `ttlMs` (#490);
 //! - a `notifications/tools/list_changed`, or a new connection, moves the
 //!   server's listing epoch on ([`Dispatcher::list_epoch`]), and a listing
 //!   taken at an older epoch is out of date;
@@ -150,13 +152,15 @@ pub(crate) struct ScriptTools {
 /// the server (OQ1 on #225).
 type Key = (String, String);
 
-/// When a listing taken now is to be kept: its `ttlMs`, cut to `cap`;
-/// without one, `cap`.
-fn keep_for(ttl: TtlHint, cap: Duration) -> Duration {
-    match ttl {
+/// How long a listing taken now is to be kept: its `ttlMs`, cut to `cap`,
+/// or `cap` without one; and at least `shortest`, the server's
+/// `listing_ttl_min` (#490).
+fn keep_for(ttl: TtlHint, cap: Duration, shortest: Option<Duration>) -> Duration {
+    let kept = match ttl {
         TtlHint::Ms(ms) => Duration::from_millis(ms).min(cap),
         TtlHint::Absent | TtlHint::Invalid => cap,
-    }
+    };
+    kept.max(shortest.unwrap_or_default())
 }
 
 /// The servers, and the tools each offers as last listed.
@@ -191,6 +195,12 @@ pub(crate) struct Listings {
     /// kept (`[limits] listing_ttl_max`).
     clock: Arc<dyn Clock>,
     cap: Duration,
+    /// The shortest each server's listing is kept, for a server that sets
+    /// it (`[server.<name>] listing_ttl_min`, #490).
+    shortest: BTreeMap<String, Duration>,
+    /// The servers noted, once, as listed on every request: `ttlMs: 0` and
+    /// no `listing_ttl_min` (#490).
+    noted: Mutex<HashSet<String>>,
     /// The servers whose `ttlMs` that is no integer was warned of, once.
     warned: Mutex<HashSet<String>>,
     /// The servers whose `cacheScope` that is neither `public` nor
@@ -230,6 +240,8 @@ impl Listings {
             modes: Mutex::new(Arc::new(CallingModes::default())),
             clock: Arc::new(SystemClock),
             cap: DEFAULT_LISTING_TTL_MAX,
+            shortest: BTreeMap::new(),
+            noted: Mutex::new(HashSet::new()),
             warned: Mutex::new(HashSet::new()),
             warned_scope: Mutex::new(HashSet::new()),
             keeps: std::sync::atomic::AtomicU64::new(0),
@@ -241,6 +253,13 @@ impl Listings {
     pub(crate) fn expiring(mut self, clock: Arc<dyn Clock>, cap: Duration) -> Self {
         self.clock = clock;
         self.cap = cap;
+        self
+    }
+
+    /// Listings of the servers `shortest` names, each kept at least that
+    /// long (`[server.<name>] listing_ttl_min`; CON-005, #490).
+    pub(crate) fn keeping_at_least(mut self, shortest: BTreeMap<String, Duration>) -> Self {
+        self.shortest = shortest;
         self
     }
 
@@ -546,7 +565,17 @@ impl Listings {
                 "the server's `cacheScope` is neither `public` nor `private`; its listing is kept as private",
             );
         }
-        let keep_ms = keep_for(listed.ttl, self.cap).as_millis();
+        let shortest = self.shortest.get(server).copied();
+        if listed.ttl == TtlHint::Ms(0)
+            && shortest.is_none()
+            && lock(&self.noted).insert(server.to_owned())
+        {
+            tracing::debug!(
+                server,
+                "the server says its listing is out of date at once (`ttlMs` 0), so it is listed again on every request; `listing_ttl_min` in its config keeps its listing",
+            );
+        }
+        let keep_ms = keep_for(listed.ttl, self.cap, shortest).as_millis();
         let expires_at_ms = started.saturating_add(u64::try_from(keep_ms).unwrap_or(u64::MAX));
         let tools = usable(server, listed.tools);
         let taken = Taken {
@@ -641,6 +670,12 @@ impl Listings {
                 (server, tools, u64::try_from(started).unwrap_or(0), held)
             });
         }
+        // Every warning here that leaves a server's tools out, its whole
+        // listing, carries an `error` field: a reader of `serve`'s JSON log
+        // (the bench's `listing_problem`, #395) knows by it that the model
+        // was not offered that server's tools, never by the sentence. A
+        // warning about one tool left out by its name, or a hint kept
+        // another way, carries none.
         // Each listing is kept as it joins, under its own server's guard,
         // which goes right after: a request never holds one server's guard
         // while it waits for another's, so two requests listing the same
@@ -670,8 +705,12 @@ impl Listings {
             match outcomes.remove(server) {
                 Some(kept) => out.push((server.clone(), kept)),
                 None => {
+                    // Its task ended with no outcome (it panicked, or was
+                    // cancelled). The `error` is fixed text, nothing from
+                    // the server (#395).
                     tracing::warn!(
                         server = %server,
+                        error = "the listing task ended with no outcome",
                         "listing the server's tools stopped; they are left out",
                     );
                     self.forget(principal, server);
@@ -1071,11 +1110,20 @@ pub(crate) fn usable(server: &str, tools: Vec<Tool>) -> Vec<Tool> {
                     .chars()
                     .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'));
             if !valid {
-                tracing::warn!(server, "a tool with an invalid name is left out");
+                tracing::warn!(
+                    server,
+                    error = "its name is not 1 to 128 letters, digits, `_`, `-` and `.`",
+                    "a tool with an invalid name is left out"
+                );
                 return false;
             }
             if !seen.insert(name.to_owned()) {
-                tracing::warn!(server, tool = name, "a duplicate tool is left out");
+                tracing::warn!(
+                    server,
+                    tool = name,
+                    error = "a tool of this name is listed already",
+                    "a duplicate tool is left out"
+                );
                 return false;
             }
             true
@@ -1088,6 +1136,68 @@ mod tests {
     use callgate_journal::PendingTools;
 
     use super::*;
+
+    #[derive(Clone, Default)]
+    struct Lines(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Lines {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            lock(&self.0).extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// BEN-003 (R-c of the architect's delta read of #395): a warning that
+    /// one tool is left out carries an `error`, as the ones that leave out a
+    /// server's tools do, so a reader of the log tells it by its fields from
+    /// the `ttlMs` and `cacheScope` hints. The text is fixed: an invalid name
+    /// is the server's own and is not logged.
+    #[test]
+    fn ben_003_a_tool_left_out_is_logged_with_an_error() {
+        let lines = Lines::default();
+        let writer = lines.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .finish();
+        let named = |name: &str| -> Tool {
+            serde_json::from_value(serde_json::json!({
+                "name": name,
+                "inputSchema": { "type": "object" },
+            }))
+            .expect("a tool")
+        };
+        let kept = tracing::subscriber::with_default(subscriber, || {
+            usable(
+                "bank",
+                vec![named("pay"), named("pay"), named("no spaces\nhere")],
+            )
+        });
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        let text = String::from_utf8(lock(&lines.0).clone()).expect("UTF-8");
+        let logged: Vec<&str> = text.lines().collect();
+        let [duplicate, invalid] = logged[..] else {
+            panic!("not two lines: {text}");
+        };
+        assert!(
+            duplicate.contains("error=\"a tool of this name is listed already\"")
+                && duplicate.contains("server=\"bank\"")
+                && duplicate.contains("tool=\"pay\""),
+            "{duplicate}"
+        );
+        assert!(
+            invalid
+                .contains("error=\"its name is not 1 to 128 letters, digits, `_`, `-` and `.`\"")
+                && invalid.contains("server=\"bank\"")
+                && !invalid.contains("spaces"),
+            "{invalid}"
+        );
+    }
 
     fn tool(description: &str) -> Tool {
         serde_json::from_value(serde_json::json!({
@@ -1636,5 +1746,117 @@ mod tests {
             );
             dispatcher.shutdown().await;
         }
+    }
+
+    /// One logged event: its level, target and fields (`message` among
+    /// them), as the fields were recorded.
+    type Logged = (tracing::Level, String, BTreeMap<String, String>);
+
+    /// The warnings logged while a closure runs.
+    #[derive(Clone, Default)]
+    struct Warnings(Arc<std::sync::Mutex<Vec<Logged>>>);
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Warnings {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            struct Fields(BTreeMap<String, String>);
+            impl tracing::field::Visit for Fields {
+                fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+                    self.0.insert(field.name().to_owned(), value.to_owned());
+                }
+                fn record_debug(
+                    &mut self,
+                    field: &tracing::field::Field,
+                    value: &dyn std::fmt::Debug,
+                ) {
+                    self.0.insert(field.name().to_owned(), format!("{value:?}"));
+                }
+            }
+            let mut fields = Fields(BTreeMap::new());
+            event.record(&mut fields);
+            let metadata = event.metadata();
+            self.0.lock().expect("warnings").push((
+                *metadata.level(),
+                metadata.target().to_owned(),
+                fields.0,
+            ));
+        }
+    }
+
+    /// A clock that cannot be read: a listing task that reads it panics,
+    /// and so ends with no outcome.
+    #[derive(Debug)]
+    struct Panics;
+
+    impl Clock for Panics {
+        fn now(&self) -> Result<std::time::SystemTime, String> {
+            panic!("the test's clock is read")
+        }
+    }
+
+    /// (a) of the architect's answer on #395 (23 Dec): a listing task that
+    /// ends with no outcome leaves its server's tools out, and says so at
+    /// `warn` with the server and a fixed `error`, as the warning for a
+    /// listing that failed does. The bench's `listing_problem` reads
+    /// exactly that: a `warn` of target `callgate::listing` with `server`
+    /// and `error`. Before, this warning had no `error`, so the bench
+    /// counted an attempt whose model was never offered the server's tools.
+    #[test]
+    fn ben_003_a_listing_task_that_ends_with_no_outcome_logs_its_server_and_an_error() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        let dir = tempfile::tempdir().expect("dir");
+        let pins = Pins::load(
+            dir.path().join("callgate.lock"),
+            1 << 20,
+            Arc::new(PendingTools::memory()),
+        )
+        .expect("pins");
+        let listings = Listings::new(
+            Arc::new(Dispatcher::new(Vec::new()).expect("dispatcher")),
+            vec!["svc".to_owned()],
+            Arc::new(LoadedSecrets::default()),
+            Arc::new(pins),
+        )
+        .expiring(Arc::new(Panics), DEFAULT_LISTING_TTL_MAX);
+        let warnings = Warnings::default();
+        let subscriber = tracing_subscriber::registry().with(warnings.clone());
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("a runtime");
+
+        let listed = tracing::subscriber::with_default(subscriber, || {
+            runtime.block_on(listings.listed(LOCAL_USER, &["svc".to_owned()]))
+        });
+
+        assert!(
+            listed.is_empty(),
+            "the server's tools were not left out: {:?}",
+            listed.iter().map(|(server, _)| server).collect::<Vec<_>>()
+        );
+        let warnings = warnings.0.lock().expect("warnings").clone();
+        let stopped: Vec<_> = warnings
+            .iter()
+            .filter(|(level, target, fields)| {
+                *level == tracing::Level::WARN
+                    && target == "callgate::listing"
+                    && fields.get("server").map(String::as_str) == Some("svc")
+            })
+            .collect();
+        assert_eq!(stopped.len(), 1, "{warnings:#?}");
+        let fields = &stopped[0].2;
+        assert_eq!(
+            fields.get("message").map(String::as_str),
+            Some("listing the server's tools stopped; they are left out"),
+            "{fields:#?}"
+        );
+        assert_eq!(
+            fields.get("error").map(String::as_str),
+            Some("the listing task ended with no outcome"),
+            "{fields:#?}"
+        );
     }
 }

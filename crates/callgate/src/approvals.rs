@@ -45,7 +45,7 @@ pub use answer::{
 };
 
 pub(crate) use answer::NoRepeatedKey;
-pub(crate) use ask::{Approver, Ask, EachWaited, PauseClock, PlanAnswer, PlanAsk, Waited};
+pub(crate) use ask::{Approver, Ask, Before, EachWaited, PauseClock, PlanAnswer, PlanAsk, Waited};
 pub(crate) use callback::Callback;
 pub(crate) use channels::{CHANNELS, callback_url, listen_address};
 pub(crate) use mcp::{Joins, Replay, Resume};
@@ -65,7 +65,8 @@ use callgate_gate::approvals::{
 };
 use callgate_journal::{
     ApprovalInvalid, ApprovalItem, ApprovalRecord, ApprovalRecordItem, ApprovalRow, ApprovalState,
-    ApprovalStore, DeliveryFailed, Journal, NoMacKey, PlanCounts, SiteRecord, StoreError,
+    ApprovalStore, DeliveryFailed, GrantExpiry, Journal, NoMacKey, PlanCounts, SiteRecord,
+    StoreError,
 };
 use serde_json::{Value, json};
 
@@ -102,12 +103,40 @@ impl Kind {
 /// What [`Approvals::request_plan`] signs a plan's script for.
 const PLAN_SCRIPT: &str = "plan_script";
 
+/// Why [`Approvals::seal_grant_expiry`] gives no expiry (#449).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SealRefused {
+    /// The store sealed nothing; logged.
+    Unsealed,
+    /// The sealed field does not verify, for this reason: the caller
+    /// journals it as `approval_invalid` while its claim holds the run.
+    Invalid(Invalid),
+}
+
+/// What [`Approvals::seal_grant_expiry`] signs a grant's sealed expiry for
+/// (APP-004, the ruling on #449): never a binding's token, an item's seal, a
+/// grant row's MAC (`grant`) or another purpose's token.
+const GRANT_EXPIRY: &str = "grant_expiry";
+
+/// What a grant's sealed expiry is signed over: its request, its item, the
+/// grant's id and the expiry, as canonical JSON, so no two of them read the
+/// same (the ruling on #449).
+fn grant_expiry_bytes(approval_id: &str, item: u32, grant_id: &str, expires_at_ms: u64) -> String {
+    callgate_gate::canonical_json(&json!({
+        "approval_id": approval_id,
+        "item": item,
+        "grant_id": grant_id,
+        "expires_at_ms": expires_at_ms,
+    }))
+}
+
 /// The item a plan's claim spends (APP-001): items are numbered from 1, so
 /// it is none of them. Whoever spends it first, the `serve` whose script
 /// waits or a retry on another, ends the plan's run or runs its script.
 const PLAN_CLAIM: u32 = 0;
 
 /// What a plan request keeps beside its items (APP-001).
+#[derive(Clone)]
 struct PlanParts {
     sites: Vec<PlanItemSite>,
     summary: PlanSummary,
@@ -355,6 +384,10 @@ pub(crate) enum RequestError {
     /// A call's request asked for with other than exactly one item, this
     /// many (#428, the architect on #434): a call's request is for one call.
     CallItems(usize),
+    /// A plan's first site alone, the one on this line of its script, does
+    /// not fit the callback's body limit (#407): no request can show it, so
+    /// nobody is asked.
+    SiteTooLarge(usize),
     /// The store failed.
     Store(StoreError),
 }
@@ -489,6 +522,7 @@ fn offer_cost(
 
 /// What a request is written from, before the size rule
 /// ([`Approvals::prepare_parts`]).
+#[derive(Clone)]
 struct Parts {
     approval_id: String,
     expires_at_ms: u64,
@@ -501,6 +535,208 @@ struct Parts {
     now_ms: u64,
     /// The items that offer a grant, in order, before the size rule.
     offering: Vec<usize>,
+}
+
+/// The bytes of the body that asks about `row`.
+fn body_bytes(row: &ApprovalRow) -> usize {
+    body::request_body(row).to_string().len()
+}
+
+/// Whether the body that asks about `row` is within the callback's limit.
+fn fits(row: &ApprovalRow) -> bool {
+    body_bytes(row) <= callback::MAX_REQUEST_BYTES
+}
+
+impl Parts {
+    /// Only the first `keep` of the items that offer a grant offer it; the
+    /// others have `offer_left_out` in their detail.
+    fn offer_first(&mut self, keep: usize) {
+        for (rank, index) in self.offering.iter().enumerate() {
+            if let Value::Object(fields) = &mut self.details[*index] {
+                if rank < keep {
+                    fields.remove("offer_left_out");
+                } else {
+                    fields.insert("offer_left_out".into(), json!(true));
+                }
+            }
+        }
+    }
+
+    /// These parts with the plan's first `shown` sites alone. Each detail
+    /// says how many there are, and how many the size rule cut
+    /// (`sites_cut`), which a retry's comparison reads
+    /// ([`Approvals::plan_matches`]).
+    fn first(&self, shown: usize) -> Parts {
+        let mut first = self.clone();
+        first.request.items.truncate(shown);
+        first.items.truncate(shown);
+        first.details.truncate(shown);
+        first.args.truncate(shown);
+        first.offering.retain(|index| *index < shown);
+        if let Some(plan) = &mut first.plan {
+            plan.sites.truncate(shown);
+            plan.summary.sites_shown = shown;
+        }
+        for detail in &mut first.details {
+            detail["plan"]["sites_shown"] = json!(shown);
+            detail["plan"]["sites_cut"] = json!(self.items.len() - shown);
+        }
+        first
+    }
+}
+
+/// The most of a plan's sites, from the first, that the body holds, for a
+/// plan whose `parts` do not fit with no offer made, in `bytes` (#407): the
+/// parts of those sites, and their request as written. Each number tried is
+/// written and measured. What the numbers measured so far take only picks
+/// the next one to try, with a halving step after a poor guess to bound the
+/// tries, since a write is most of a request's cost and most plans' sites are
+/// alike. One site more always adds more bytes than the
+/// counts around it give back, so the numbers that fit are all those up to
+/// the one found, and the first site that does not fit ends the list: no
+/// later, smaller one is shown past it.
+fn first_sites(
+    parts: &Parts,
+    bytes: usize,
+    resume: ResumeLine,
+) -> Result<(Parts, (String, ApprovalRow)), RequestError> {
+    let mut found = None;
+    let limit = callback::MAX_REQUEST_BYTES;
+    // The most sites that fit and the fewest that do not, with their bytes.
+    let (mut shown, mut shown_bytes) = (0, 0);
+    let (mut past, mut past_bytes) = (parts.items.len(), bytes);
+    let mut halve = false;
+    while past - shown > 1 {
+        let tried = if halve {
+            shown.midpoint(past)
+        } else {
+            let each = ((past_bytes - shown_bytes) / (past - shown)).max(1);
+            (shown + (limit - shown_bytes) / each).clamp(shown + 1, past - 1)
+        };
+        let first = parts.first(tried);
+        let written = write_request(&first, resume);
+        let bytes = body_bytes(&written.1);
+        let before = past - shown;
+        if bytes <= limit {
+            (shown, shown_bytes) = (tried, bytes);
+            found = Some((first, written));
+        } else {
+            (past, past_bytes) = (tried, bytes);
+        }
+        // A guess that did not halve what is left is followed by one that
+        // does.
+        halve = (past - shown) * 2 > before;
+    }
+    found.ok_or_else(|| {
+        let line = parts
+            .plan
+            .as_ref()
+            .and_then(|plan| plan.sites.first())
+            .map_or(0, |first| first.site.line);
+        RequestError::SiteTooLarge(line)
+    })
+}
+
+/// The request's text and its row, from `parts`' details, each item's
+/// sealed detail: the offers the text shows are those `answer::offer` reads
+/// from the same details, so the text, the body and the engine agree (items
+/// 3 and 9 of the review of `2d47678b` on #289). Its items are not sealed
+/// yet ([`Approvals::seal_row`]): the body reads no seal.
+fn write_request(parts: &Parts, resume: ResumeLine) -> (String, ApprovalRow) {
+    let Parts {
+        request,
+        plan,
+        items,
+        details,
+        args,
+        kind,
+        now_ms,
+        ..
+    } = parts;
+    let (plan, now_ms) = (plan.as_ref(), *now_ms);
+    let offers: Vec<Option<callgate_gate::approvals::Offer>> = items
+        .iter()
+        .zip(details)
+        .map(|(asked, detail)| {
+            if asked.verdict != "ask" {
+                return None;
+            }
+            answer::offer(detail).map(|constraints| callgate_gate::approvals::Offer {
+                constraints,
+                rules: asked.asking.clone(),
+                scopes: asked.scopes.clone(),
+            })
+        })
+        .collect();
+    let mut text = match plan {
+        Some(plan) => render_plan_with_offers(
+            request,
+            &PlanView {
+                summary: plan.summary,
+                sites: plan.sites.iter().map(|shown| shown.site.clone()).collect(),
+            },
+            &offers,
+            now_ms,
+        ),
+        None => render_with_offers(request, &offers, now_ms),
+    };
+    // A run stored while it waits says what to give the assistant (#341,
+    // criterion 9), on the line before its choices, before any notice
+    // is appended: it is part of the text the seals cover.
+    text = with_resume_line(text, &request.run_id, resume);
+    // Said once when the size rule left offers out (the architect's
+    // addition on #289, 15:30), so an approver who sees offers stop
+    // knows it was the request's size, not the sites.
+    let left_out = details
+        .iter()
+        .filter(|detail| detail["offer_left_out"] == Value::Bool(true))
+        .count();
+    if left_out > 0 {
+        let last = offers
+            .iter()
+            .rposition(Option::is_some)
+            .map_or(0, |index| index + 1);
+        let notice = if last == 0 {
+            format!(
+                "  No site offers a grant: the request is at its size limit \
+                 ({left_out} left out)\n"
+            )
+        } else {
+            format!(
+                "  Sites after {last} offer no grant: the request is at its size limit \
+                 ({left_out} left out)\n"
+            )
+        };
+        text.push_str(&notice);
+    }
+    let mut row = ApprovalRow {
+        approval_id: request.approval_id.clone(),
+        run_id: request.run_id.clone(),
+        user: LOCAL_USER.to_owned(),
+        kind: kind.as_str().to_owned(),
+        text: text.clone(),
+        created_ms: now_ms,
+        expires_at_ms: request.expires_at_ms,
+        items: Vec::with_capacity(items.len()),
+        state: ApprovalState::Pending,
+        tokens: BTreeMap::new(),
+        approver: None,
+        channel: None,
+        decided_ms: None,
+    };
+    for (index, ((asked, detail), args)) in items.iter().zip(details).zip(args).enumerate() {
+        let item = u32::try_from(index + 1).unwrap_or(u32::MAX);
+        let stored = ApprovalItem {
+            item,
+            tool: asked.tool.clone(),
+            args: args.to_string(),
+            seal: String::new(),
+            detail: detail.clone(),
+            grant_expiry: None,
+        };
+        row.items.push(stored);
+    }
+    (text, row)
 }
 
 /// Whether approving `row` mints a token for `item`: every item of a
@@ -711,16 +947,29 @@ impl Approvals {
     /// Journals the `approval` record of `row`, decided: the wait of the
     /// call that asked does, once, in its own process, whichever channel or
     /// process answered (finding 4 of the review of #273). A request whose
-    /// seals do not verify is journaled as `approval_invalid` instead.
-    pub(crate) async fn journal_decided(&self, row: &ApprovalRow, now_ms: u64) {
+    /// seals do not verify is journaled as `approval_invalid` instead. A
+    /// [closed](ApprovalState::Closed) request is journaled by no path: no
+    /// decision was made on it (item 1 of the architect's delta read of
+    /// #466 at `b757a8dd`).
+    /// Whether the `approval` record was written: not for a broken seal,
+    /// which is no person's answer, nor for a closed request, nor without a
+    /// journal. (A plan's answer counts by its request's `counted` mark once
+    /// the record is in the run's chain, whoever wrote it: APP-008, the
+    /// delta read of #444.)
+    pub(crate) async fn journal_decided(&self, row: &ApprovalRow, now_ms: u64) -> bool {
         let Some(journal) = &self.journal else {
-            return;
+            return false;
         };
-        if let Ok(bindings) = self.sealed(row, now_ms).await {
-            let at = row.decided_ms.unwrap_or(now_ms);
-            let failures = self.failures(&row.approval_id).await;
-            journal.approval(record(row, &bindings, at, failures)).await;
+        if row.state == ApprovalState::Closed {
+            return false;
         }
+        let Ok(bindings) = self.sealed(row, now_ms).await else {
+            return false;
+        };
+        let at = row.decided_ms.unwrap_or(now_ms);
+        let failures = self.failures(&row.approval_id).await;
+        journal.approval(record(row, &bindings, at, failures)).await;
+        true
     }
 
     /// Makes a request in run `run_id` for `items`, at `now_ms`, and stores
@@ -799,13 +1048,30 @@ impl Approvals {
         script: &str,
         now_ms: u64,
     ) -> Result<Pending, RequestError> {
-        // Building the largest plan's request is a few renders of a 1 MiB
-        // body (item 3 of the review of `2d47678b` on #289): CPU work, off
-        // the async threads, as the plan's extraction is.
+        let pending = self
+            .plan_request(run_id, items, summary, script, now_ms, false)
+            .await?;
+        self.insert(&pending).await?;
+        Ok(pending)
+    }
+
+    /// [`prepare_plan`](Self::prepare_plan) off the async threads, as the
+    /// plan's extraction is: building the largest plan's request is a few
+    /// renders of a 1 MiB body, CPU work (item 3 of the review of `2d47678b`
+    /// on #289), and more where its sites are cut to fit (#407).
+    pub(crate) async fn plan_request(
+        &self,
+        run_id: &str,
+        items: Vec<PlanItem>,
+        summary: PlanSummary,
+        script: &str,
+        now_ms: u64,
+        resumable: bool,
+    ) -> Result<Pending, RequestError> {
         let engine = self.clone();
         let (run_id, script) = (run_id.to_owned(), script.to_owned());
-        let pending = tokio::task::spawn_blocking(move || {
-            engine.prepare_plan(&run_id, items, summary, &script, now_ms, false)
+        tokio::task::spawn_blocking(move || {
+            engine.prepare_plan(&run_id, items, summary, &script, now_ms, resumable)
         })
         .await
         .map_err(|error| {
@@ -813,9 +1079,7 @@ impl Approvals {
             RequestError::Store(StoreError::new(
                 "the plan's approval request could not be built",
             ))
-        })??;
-        self.insert(&pending).await?;
-        Ok(pending)
+        })?
     }
 
     /// [`request_plan`](Self::request_plan)'s request, made and sealed but
@@ -1026,6 +1290,12 @@ impl Approvals {
         })
     }
 
+    /// The request, written within the callback's body limit
+    /// ([`callback::MAX_REQUEST_BYTES`]), measured on the body as it is
+    /// written. What does not fit gives way in this order: offers, from the
+    /// last (#289), then a plan's sites, from the last (#407). What is
+    /// sealed is what is left, so every channel shows the same sites and
+    /// approving binds no other.
     fn prepare_with(
         &self,
         run_id: &str,
@@ -1035,72 +1305,32 @@ impl Approvals {
         now_ms: u64,
         resume: ResumeLine,
     ) -> Result<Pending, RequestError> {
-        let Parts {
-            approval_id,
-            expires_at_ms,
-            request,
-            plan,
-            items,
-            mut details,
-            args,
-            kind,
-            now_ms,
-            offering,
-        } = self.prepare_parts(run_id, kind, items, plan, now_ms)?;
-        let (mut text, mut row) = self.request_row(
-            &request,
-            plan.as_ref(),
-            &items,
-            &details,
-            &args,
-            kind,
-            now_ms,
-            resume,
-        );
-        if body::request_body(&row).to_string().len() > callback::MAX_REQUEST_BYTES {
+        let mut parts = self.prepare_parts(run_id, kind, items, plan, now_ms)?;
+        let mut written = write_request(&parts, resume);
+        if !fits(&written.1) {
             // The most items, in order, whose offers the body holds. Each
             // offer adds its own bytes, so they are priced from the pieces
             // the text and the body write (its line, escaped as JSON, its
             // `offer` and its `scopes`) on top of the body with none, and the
             // request is written again only to check the price: three
             // writes, not a search's ten.
-            let set_left_out = |details: &mut [Value], keep: usize| {
-                for (rank, index) in offering.iter().enumerate() {
-                    if let Value::Object(fields) = &mut details[*index] {
-                        if rank < keep {
-                            fields.remove("offer_left_out");
-                        } else {
-                            fields.insert("offer_left_out".into(), json!(true));
-                        }
-                    }
-                }
-            };
-            let costs: Vec<usize> = offering
+            let costs: Vec<usize> = parts
+                .offering
                 .iter()
                 .map(|index| {
                     offer_cost(
-                        &request,
-                        plan.as_ref(),
-                        &items[*index],
-                        &details[*index],
+                        &parts.request,
+                        parts.plan.as_ref(),
+                        &parts.items[*index],
+                        &parts.details[*index],
                         *index,
                     )
                 })
                 .collect();
-            set_left_out(&mut details, 0);
-            let (_, none) = self.request_row(
-                &request,
-                plan.as_ref(),
-                &items,
-                &details,
-                &args,
-                kind,
-                now_ms,
-                resume,
-            );
-            let base = body::request_body(&none).to_string().len();
+            parts.offer_first(0);
+            written = write_request(&parts, resume);
+            let mut used = body_bytes(&written.1) + LEFT_OUT_LINE_BYTES;
             let mut keep = 0;
-            let mut used = base + LEFT_OUT_LINE_BYTES;
             for cost in &costs {
                 if used + cost > callback::MAX_REQUEST_BYTES {
                     break;
@@ -1108,21 +1338,10 @@ impl Approvals {
                 used += cost;
                 keep += 1;
             }
-            loop {
-                set_left_out(&mut details, keep);
-                (text, row) = self.request_row(
-                    &request,
-                    plan.as_ref(),
-                    &items,
-                    &details,
-                    &args,
-                    kind,
-                    now_ms,
-                    resume,
-                );
-                if keep == 0
-                    || body::request_body(&row).to_string().len() <= callback::MAX_REQUEST_BYTES
-                {
+            while keep > 0 {
+                parts.offer_first(keep);
+                written = write_request(&parts, resume);
+                if fits(&written.1) {
                     break;
                 }
                 // The price was short: one offer fewer. A guard that no test
@@ -1133,121 +1352,46 @@ impl Approvals {
                 // #289). If that test goes red, this step is what still keeps
                 // the request under the bound.
                 keep -= 1;
+                if keep == 0 {
+                    parts.offer_first(0);
+                    written = write_request(&parts, resume);
+                }
+            }
+            // Past the limit with no offer: a plan shows its first sites.
+            let bytes = body_bytes(&written.1);
+            if bytes > callback::MAX_REQUEST_BYTES && parts.plan.is_some() {
+                (parts, written) = first_sites(&parts, bytes, resume)?;
             }
         }
+        let (text, mut row) = written;
+        self.seal_row(&mut row, &parts.args);
         Ok(Pending {
-            approval_id,
+            approval_id: parts.approval_id,
             text,
-            expires_at_ms,
+            expires_at_ms: parts.expires_at_ms,
             row,
         })
     }
 
-    /// Request `request`'s text and its stored row, every item sealed, from
-    /// `details`, each item's sealed detail: the offers the text shows are
-    /// those `answer::offer` reads from the same details, so the text, the
-    /// body and the engine agree (items 3 and 9 of the review of `2d47678b`
-    /// on #289).
-    #[allow(clippy::too_many_arguments)]
-    fn request_row(
-        &self,
-        request: &Request,
-        plan: Option<&PlanParts>,
-        items: &[Asked],
-        details: &[Value],
-        args: &[BoundArgs],
-        kind: Kind,
-        now_ms: u64,
-        resume: ResumeLine,
-    ) -> (String, ApprovalRow) {
-        let offers: Vec<Option<callgate_gate::approvals::Offer>> = items
+    /// Seals every item of `row`, whose bindings are `args`, over the row's
+    /// text and the item's own detail.
+    fn seal_row(&self, row: &mut ApprovalRow, args: &[BoundArgs]) {
+        let seals: Vec<String> = row
+            .items
             .iter()
-            .zip(details)
-            .map(|(asked, detail)| {
-                if asked.verdict != "ask" {
-                    return None;
-                }
-                answer::offer(detail).map(|constraints| callgate_gate::approvals::Offer {
-                    constraints,
-                    rules: asked.asking.clone(),
-                    scopes: asked.scopes.clone(),
-                })
+            .zip(args)
+            .map(|(item, args)| {
+                seal(
+                    &self.keys,
+                    &binding(row, item, *args),
+                    &row.text,
+                    &item.detail,
+                )
             })
             .collect();
-        let mut text = match plan {
-            Some(plan) => render_plan_with_offers(
-                request,
-                &PlanView {
-                    summary: plan.summary,
-                    sites: plan.sites.iter().map(|shown| shown.site.clone()).collect(),
-                },
-                &offers,
-                now_ms,
-            ),
-            None => render_with_offers(request, &offers, now_ms),
-        };
-        // A run stored while it waits says what to give the assistant (#341,
-        // criterion 9), on the line before its choices, before any notice
-        // is appended: it is part of the text the seals cover.
-        text = with_resume_line(text, &request.run_id, resume);
-        // Said once when the size rule left offers out (the architect's
-        // addition on #289, 15:30), so an approver who sees offers stop
-        // knows it was the request's size, not the sites.
-        let left_out = details
-            .iter()
-            .filter(|detail| detail["offer_left_out"] == Value::Bool(true))
-            .count();
-        if left_out > 0 {
-            let last = offers
-                .iter()
-                .rposition(Option::is_some)
-                .map_or(0, |index| index + 1);
-            let notice = if last == 0 {
-                format!(
-                    "  No site offers a grant: the request is at its size limit \
-                     ({left_out} left out)\n"
-                )
-            } else {
-                format!(
-                    "  Sites after {last} offer no grant: the request is at its size limit \
-                     ({left_out} left out)\n"
-                )
-            };
-            text.push_str(&notice);
+        for (item, seal) in row.items.iter_mut().zip(seals) {
+            item.seal = seal;
         }
-        let mut row = ApprovalRow {
-            approval_id: request.approval_id.clone(),
-            run_id: request.run_id.clone(),
-            user: LOCAL_USER.to_owned(),
-            kind: kind.as_str().to_owned(),
-            text: text.clone(),
-            created_ms: now_ms,
-            expires_at_ms: request.expires_at_ms,
-            items: Vec::with_capacity(items.len()),
-            state: ApprovalState::Pending,
-            tokens: BTreeMap::new(),
-            approver: None,
-            channel: None,
-            decided_ms: None,
-        };
-        for (index, ((asked, detail), args)) in items.iter().zip(details).zip(args).enumerate() {
-            let item = u32::try_from(index + 1).unwrap_or(u32::MAX);
-            let mut stored = ApprovalItem {
-                item,
-                tool: asked.tool.clone(),
-                args: args.to_string(),
-                seal: String::new(),
-                detail: detail.clone(),
-            };
-            stored.seal = seal(
-                &self.keys,
-                &binding(&row, &stored, *args),
-                &row.text,
-                &stored.detail,
-            );
-            row.items.push(stored);
-        }
-        (text, row)
     }
 
     /// The text of request `approval_id`, for a channel to show at
@@ -1624,7 +1768,8 @@ impl Approvals {
     /// verdict and binding, in order. A retry on another `serve` runs the
     /// script only if they match: a changed catalog or policy that changes
     /// the plan refuses it. The plan derived again is bounded as the request
-    /// was, so a plan over its bounds matches the plan it was stored as.
+    /// was, so a plan over its bounds matches the plan it was stored as; one
+    /// whose last sites the size rule cut is compared by the sites it shows.
     pub(crate) fn plan_matches(
         &self,
         row: &ApprovalRow,
@@ -1661,10 +1806,13 @@ impl Approvals {
             .filter_map(|((item, (_, args, _)), keep)| keep.map(|binds| (item, binds, args)))
             .collect();
         let counts = &first.detail["plan"];
+        // The sites the size rule cut from the request's end (#407): counted
+        // in it, as those past the bounds are, so only how many is compared.
+        let cut = counts["sites_cut"].as_u64().unwrap_or(0);
         if row.kind != Kind::Plan.as_str()
-            || row.items.len() != kept.len()
+            || (row.items.len() as u64).checked_add(cut) != Some(kept.len() as u64)
             || counts["sites_total"] != json!(summary.sites_total)
-            || counts["sites_shown"] != json!(kept.len())
+            || counts["sites_shown"] != json!(row.items.len())
             || counts["unresolved"] != json!(summary.unresolved)
         {
             return false;
@@ -1786,6 +1934,14 @@ impl Approvals {
     /// `expired`: the wait of the call that asked does, in its own process
     /// (finding 4 of the review of #273). `true` when it expired it.
     pub(crate) async fn expire(&self, approval_id: &str, now_ms: u64) -> Result<bool, StoreError> {
+        // `CALLGATE_TEST_STORE=fail:expire_approval` (test-hooks builds
+        // only; item 4 of the delta read of #444 at `4d07f52c`).
+        #[cfg(feature = "test-hooks")]
+        if crate::test_store::fails("expire_approval") {
+            return Err(StoreError::new(
+                "expire_approval failed: CALLGATE_TEST_STORE says so",
+            ));
+        }
         let journal = self.journal()?;
         let Some(row) = self.store.expire_approval(approval_id, now_ms).await? else {
             return Ok(false);
@@ -1799,6 +1955,21 @@ impl Approvals {
                 .await;
         }
         Ok(true)
+    }
+
+    /// Request `approval_id`, if it is still pending, closed: stored
+    /// [`Closed`](ApprovalState::Closed) at `now_ms`, whatever its expiry,
+    /// with no `approval` record (item 5 of the review of #466; item 1 of the delta read at
+    /// `b757a8dd`). Only for a request of a run that
+    /// ended under its claimer's claim with no decision on this request,
+    /// such as a run whose other request has no approval row: nobody is
+    /// shown a request that can do nothing. `true` when it was closed.
+    pub(crate) async fn close(&self, approval_id: &str, now_ms: u64) -> Result<bool, StoreError> {
+        Ok(self
+            .store
+            .close_approval(approval_id, now_ms)
+            .await?
+            .is_some())
     }
 
     /// Whether every item of `row` is sealed as callgate made it, checked
@@ -1825,6 +1996,88 @@ impl Approvals {
             return Ok(None);
         }
         Ok(self.bindings(&row, now_ms).is_ok().then_some(row))
+    }
+
+    /// The expiry of grant `grant_id`, made from item `item` of approved
+    /// request `row` (APP-004, the ruling on #449): sealed once, at the
+    /// grant's first make, and taken by every later make, whatever the
+    /// configuration says then.
+    ///
+    /// - The item's own sealed field when it has one, as `row` was read.
+    /// - Else `first` is sealed, by compare-and-set in the store: the
+    ///   value sealed now, or the one another maker sealed first.
+    /// - Either way its MAC is checked at `now_ms`. One that does not
+    ///   verify is [`SealRefused::Invalid`], for the caller to journal as
+    ///   `approval_invalid` under its claim
+    ///   ([`refuse_grant_expiry`](Self::refuse_grant_expiry)): a wrong
+    ///   binding or a malformed MAC as `tampered`, an edit of the store as
+    ///   an item seal's is read (item 3 of the architect's read of #508);
+    ///   a key's reason (`unknown_key`, `expired_key`) as it is.
+    ///
+    /// [`SealRefused::Unsealed`] when the store seals nothing: the request
+    /// is no longer approved, has no such item, or the store fails; each is
+    /// logged. The caller makes nothing then.
+    pub(crate) async fn seal_grant_expiry(
+        &self,
+        row: &ApprovalRow,
+        item: &ApprovalItem,
+        grant_id: &str,
+        first: u64,
+        now_ms: u64,
+    ) -> Result<u64, SealRefused> {
+        let sealed = match &item.grant_expiry {
+            Some(sealed) => sealed.clone(),
+            None => {
+                let ours = GrantExpiry {
+                    expires_at_ms: first,
+                    mac: callgate_gate::approvals::sign_for(
+                        &self.keys,
+                        GRANT_EXPIRY,
+                        &grant_expiry_bytes(&row.approval_id, item.item, grant_id, first),
+                    ),
+                };
+                match self
+                    .store
+                    .seal_grant_expiry(&row.approval_id, item.item, &ours)
+                    .await
+                {
+                    Ok(Some(sealed)) => sealed,
+                    Ok(None) => {
+                        tracing::warn!(approval_id = %row.approval_id, item = item.item, "the request is not approved or has no such item; no grant expiry is sealed, and the grant is not made");
+                        return Err(SealRefused::Unsealed);
+                    }
+                    Err(error) => {
+                        tracing::warn!(approval_id = %row.approval_id, error = %error, "a grant's expiry cannot be sealed; the grant is not made");
+                        return Err(SealRefused::Unsealed);
+                    }
+                }
+            }
+        };
+        let bytes = grant_expiry_bytes(&row.approval_id, item.item, grant_id, sealed.expires_at_ms);
+        match callgate_gate::approvals::check_for(
+            &self.keys,
+            GRANT_EXPIRY,
+            &sealed.mac,
+            &bytes,
+            now_ms,
+        ) {
+            Ok(()) => Ok(sealed.expires_at_ms),
+            Err(invalid) => {
+                tracing::warn!(approval_id = %row.approval_id, "a grant's sealed expiry does not verify; the grant is not made");
+                Err(SealRefused::Invalid(match invalid {
+                    Invalid::WrongBinding | Invalid::Malformed => Invalid::Tampered,
+                    other => other,
+                }))
+            }
+        }
+    }
+
+    /// Journals `invalid`, a grant's sealed expiry of request `row` that does
+    /// not verify ([`seal_grant_expiry`](Self::seal_grant_expiry)), as
+    /// `approval_invalid` in the run that asked: the grant is not made, and
+    /// the request still answers its bound call.
+    pub(crate) async fn refuse_grant_expiry(&self, row: &ApprovalRow, invalid: Invalid) {
+        self.invalid(row, invalid).await;
     }
 
     /// The binding of each of `row`'s items, in order, once its seal is
@@ -1891,6 +2144,7 @@ pub(crate) fn why_of(detail: &Value) -> Vec<Taint> {
 pub(crate) fn decided_how(row: &ApprovalRow, now_ms: u64) -> String {
     match (row.state, row.channel.as_deref()) {
         (ApprovalState::Expired, _) => "it expired".to_owned(),
+        (ApprovalState::Closed, _) => "it was closed, as its run ended".to_owned(),
         (ApprovalState::Pending, _) if row.expires_at_ms <= now_ms => "it expired".to_owned(),
         (ApprovalState::Pending, _) => "it is still pending".to_owned(),
         (state, Some(channel)) => {
@@ -2105,6 +2359,9 @@ mod tests {
     use std::collections::HashSet;
     use std::fmt::Write as _;
 
+    /// #407: a plan request's body within the callback's limit.
+    mod body_bound;
+
     const NOW_MS: u64 = 1_793_982_600_000;
     const TIMEOUT: Duration = Duration::from_secs(600);
     const TIMEOUT_MS: u64 = 600_000;
@@ -2211,12 +2468,31 @@ mod tests {
         async fn claim_approval(&self, id: &str, claim: u32) -> Result<bool, StoreError> {
             self.inner.claim_approval(id, claim).await
         }
+        async fn seal_grant_expiry(
+            &self,
+            id: &str,
+            item: u32,
+            sealed: &callgate_journal::GrantExpiry,
+        ) -> Result<Option<callgate_journal::GrantExpiry>, StoreError> {
+            self.inner.seal_grant_expiry(id, item, sealed).await
+        }
         async fn expire_approval(
             &self,
             id: &str,
             now: u64,
         ) -> Result<Option<ApprovalRow>, StoreError> {
             let mut row = self.inner.expire_approval(id, now).await?;
+            if let Some(row) = &mut row {
+                self.show_harmless(row);
+            }
+            Ok(row)
+        }
+        async fn close_approval(
+            &self,
+            id: &str,
+            now: u64,
+        ) -> Result<Option<ApprovalRow>, StoreError> {
+            let mut row = self.inner.close_approval(id, now).await?;
             if let Some(row) = &mut row {
                 self.show_harmless(row);
             }
@@ -3406,8 +3682,9 @@ mod tests {
     /// Item 3 of the architect's review of `2d47678b` on #289: the
     /// callback's 1 MiB holds for the caps, not for a fixture. The worst case
     /// is built from the constants: every tool name, and every tool in
-    /// `why`, at the listing's 128 characters; rule ids at
-    /// `MAX_RULE_ID_CHARS`; on every site the largest arguments (a list
+    /// `why`, at the listing's 128 characters, on a server whose name is at
+    /// its 64; rule ids at `MAX_RULE_ID_BYTES`; reasons at `MAX_REASON_BYTES`
+    /// of `"` (#407); on every site the largest arguments (a list
     /// literal, never offered) beside an offer near `MAX_OFFER_BYTES` of
     /// `"`, the costliest character. The body stays under the limit by
     /// construction: offers are made in site order while it fits, and a
@@ -3416,9 +3693,10 @@ mod tests {
     #[tokio::test]
     async fn app_004_offers_stop_where_the_body_would_pass_its_limit() {
         use callgate_gate::approvals::{MAX_SHOWN_ARGUMENTS, MAX_VALUE_CHARS};
-        use callgate_policy::MAX_RULE_ID_CHARS;
-        let tool = format!("shop.{}", "t".repeat(128));
-        let rule = |n: usize| format!("{n}{}", "r".repeat(MAX_RULE_ID_CHARS - 1));
+        use callgate_policy::{MAX_REASON_BYTES, MAX_RULE_ID_BYTES};
+        let server = "s".repeat(64);
+        let tool = format!("{server}.{}", "t".repeat(128));
+        let rule = |n: usize| format!("{n}{}", "r".repeat(MAX_RULE_ID_BYTES - 1));
         // Offered: strings of `"`, as many as fit the offer line's bound.
         let mut offered = serde_json::Map::new();
         for key in 0.. {
@@ -3457,7 +3735,7 @@ mod tests {
         };
         let why: Vec<Taint> = ["untrusted", "private", "egress"]
             .iter()
-            .map(|label| Taint::call(*label, format!("shop.{}", "w".repeat(128)), None))
+            .map(|label| Taint::call(*label, format!("{server}.{}", "w".repeat(128)), None))
             .collect();
         let site = |line: usize, bound: bool| {
             let mut item = plan_item(line, arguments(bound), "conditional", bound, &[]);
@@ -3468,11 +3746,10 @@ mod tests {
             item.asked.rule = Some(rule(3));
             item.asked.scopes = vec!["run".to_owned(), "conversation".to_owned()];
             item.asked.why = why.clone();
-            // A rule's reason has no cap until #407. With today's caps and
-            // every site offering, the body is about 988 KB; 400 characters
-            // of reason take it past 1 MiB with every offer, and leave it
-            // under without them, so the size rule decides.
-            item.asked.reason = Some("r".repeat(400));
+            // At its cap, the costliest reason: with every offer the body
+            // passes 1 MiB, and without them it does not, so the size rule
+            // decides, and no site is cut.
+            item.asked.reason = Some("\"".repeat(MAX_REASON_BYTES));
             item
         };
         let mut items: Vec<PlanItem> = (1..=MAX_BOUND_SITES).map(|line| site(line, true)).collect();
@@ -3893,10 +4170,10 @@ mod tests {
     }
 
     /// The body's length when only the items in `keep` keep their offers.
-    fn body_with(engine: &Approvals, parts: &Parts, keep: &[usize]) -> (String, usize) {
-        let mut details = parts.details.clone();
+    fn body_with(_: &Approvals, parts: &Parts, keep: &[usize]) -> (String, usize) {
+        let mut parts = parts.clone();
         for index in &parts.offering {
-            if let Value::Object(fields) = &mut details[*index] {
+            if let Value::Object(fields) = &mut parts.details[*index] {
                 if keep.contains(index) {
                     fields.remove("offer_left_out");
                 } else {
@@ -3904,16 +4181,7 @@ mod tests {
                 }
             }
         }
-        let (text, row) = engine.request_row(
-            &parts.request,
-            parts.plan.as_ref(),
-            &parts.items,
-            &details,
-            &parts.args,
-            parts.kind,
-            parts.now_ms,
-            ResumeLine::None,
-        );
+        let (text, row) = write_request(&parts, ResumeLine::None);
         (text, body::request_body(&row).to_string().len())
     }
 

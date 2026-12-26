@@ -39,7 +39,7 @@ A config is at most 1 MiB of UTF-8.
 
 ## `[server.<name>]`
 
-One downstream MCP server. `<name>` is letters, digits, `_` and `-`, with no `__` (passthrough mode puts `__` between a server and its tool). Scripts name each server by its Python identifier (`my-server` is `my_server`), so two servers with the same identifier are refused, as are `callgate` and `tools`, which scripts use for callgate's own modules. Each server has exactly one of `command` (stdio) and `url` (Streamable HTTP).
+One downstream MCP server. `<name>` is at most 64 letters, digits, `_` and `-`, with no `__` (passthrough mode puts `__` between a server and its tool). Scripts name each server by its Python identifier (`my-server` is `my_server`), so two servers with the same identifier are refused, as are `callgate` and `tools`, which scripts use for callgate's own modules. Each server has exactly one of `command` (stdio) and `url` (Streamable HTTP).
 
 | Key | Type | Default | Values | Notes |
 |---|---|---|---|---|
@@ -53,6 +53,7 @@ One downstream MCP server. `<name>` is letters, digits, `_` and `-`, with no `__
 | `trust_annotations` | boolean | `false` | | Whether the server's MCP annotations give its tools' labels when no `[[label]]` entry does (gate.md, "Where labels come from"). An open-world tool (`openWorldHint` true or missing) gets `untrusted` and `egress`, read-only or not, so the presets treat a trusted server's fetch or search as a sink. |
 | `timeout` | duration | `"60s"` | `1s` to `30m` | Each request to the server: its start, a call, one page of its tool listing, a health check. A stdio server's start first waits up to half of it for the server to answer its first `server/discover`, less where rmcp's 10 s probe and 2 s for `initialize` would not fit after it, and not at all for 12 s or less. A server that ignores `server/discover` therefore starts after that wait plus 10 s: up to 40 s at the default (data.md, "Downstream connections", #295). |
 | `concurrency` | integer | `8` | 1 to 256 | Requests in flight at once; more wait for a slot. |
+| `listing_ttl_min` | duration | none | `1s` to `7d`, no `ms`; at most `[limits] listing_ttl_max` | The shortest this server's listing is kept, whatever its `ttlMs` says (CON-005). Unset, a server that sends `ttlMs: 0` is listed again on every request; the Python MCP SDK sends 0 unless the server sets a hint, and `callgate doctor` names such servers. A change the server does not announce is then seen later by up to this time. `notifications/tools/list_changed`, a new connection and a request for a tool the listing lacks still list it again, through the pin check. |
 
 ## `[servers]`
 
@@ -152,11 +153,11 @@ One policy rule (gate.md, "How a decision is made"). Order does not matter: ever
 
 | Key | Type | Default | Values | Notes |
 |---|---|---|---|---|
-| `id` | string | required | non-empty, at most 64 characters, unique across files, no `/` | Names the rule in decisions, the journal and errors. `/` is reserved for preset rule ids (`<preset>/<rule>`), whether or not a preset is loaded. |
+| `id` | string | required | non-empty, at most 64 bytes of UTF-8, no control character, unique across files, no `/` | Names the rule in decisions, the journal and errors. `/` is reserved for preset rule ids (`<preset>/<rule>`), whether or not a preset is loaded. |
 | `tools` | array of tool patterns | every tool | non-empty | |
 | `when` | string | none | a CEL condition | Over `tool`, `args`, `caller` and `run` (gate.md, "Expression context"). `run.seen` is the run's taint (GAT-004) and `conv.seen` the conversation's (GAT-005). A condition that calls `seen()` on anything else is evaluated fail-closed, and `check` warns for it. |
 | `verdict` | string | required | `allow`, `ask`, `deny` | `ask` waits for a person's answer on a channel `[approvals] channels` names (APP-005); with no channel, the call is refused at once with `approval_unavailable`. |
-| `reason` | string | none | non-empty | Shown to the model with a denial. |
+| `reason` | string | none | non-empty, at most 256 bytes of UTF-8, no control character (so no line break) | Shown to the model with a denial, and to the person who is asked. |
 
 ## `[[budget]]`
 
@@ -205,7 +206,7 @@ per = "20/h"
 | `listing_tools` | integer | `2000` | 1 to 10,000 | Tools in one server's listing. |
 | `tool_description_kb` | integer | `64` | 1 to 1024 | KiB of one tool's description and title together. |
 | `tool_schema_kb` | integer | `64` | 1 to 1024 | KiB of one tool's `inputSchema` and `outputSchema` together, as compact JSON. |
-| `listing_ttl_max` | duration | `"24h"` | `1m` to `7d`, no `ms` | The longest a server's listing is kept (CON-005). A server's `ttlMs` is cut to it, and a listing without `ttlMs` is listed again when it passes, or sooner on the server's `notifications/tools/list_changed` or a request for a tool the listing lacks. |
+| `listing_ttl_max` | duration | `"24h"` | `1m` to `7d`, no `ms` | The longest a server's listing is kept (CON-005). A server's `ttlMs` is cut to it, and a listing without `ttlMs` is listed again when it passes, or sooner on the server's `notifications/tools/list_changed` or a request for a tool the listing lacks. `[server.<name>] listing_ttl_min` keeps one server's listing longer than its `ttlMs`. |
 | `result_kb` | integer | `64` | 1 to 16,384 | KiB of one direct or passthrough result the client gets (DAT-002). A `call_tool` answer past it is cut at a character boundary, with EXE-004's notice line and `_meta["io.callgate/truncated"]`, and the whole kept behind a handle for `callgate.read_output`. A passthrough result is cut block by block and nothing is kept; in `hybrid`, the whole result is kept, as JSON (interface.md, "Result size"). A script's results are not cut. |
 | `run_results_mb` | integer | `64` | 1 to 1,024 | MiB all of one script's tool results may add up to, each counted as its JSON as the server sent it, in canonical form, the `size` its result record holds (DAT-002). A resumed run's replayed results count again (#311). The result that passes it never reaches the script, no later call is made, and the run ends with `limit_exceeded`, journaled as `limit: "results"`. |
 

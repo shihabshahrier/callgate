@@ -596,6 +596,7 @@ mod tests {
                 seal: String::new(),
                 detail: json!({"verdict": "ask", "scopes": ["run", "conversation"], "redacted": ["token"], "arguments": {
                     "order": "o-1", "n": 2, "token": "[REDACTED:tok]", "nested": {"a": 1}}}),
+                grant_expiry: None,
             }],
             state: ApprovalState::Pending,
             tokens: Default::default(),

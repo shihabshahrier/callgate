@@ -28,9 +28,10 @@ callgate serve writes it. A run's status is ok, error, denied, waiting (for an
 approval), running (not ended yet), abandoned (not ended, though its wall-time
 limit and a minute have passed: callgate stopped before it could end it),
 interrupted (a run that waited for an approval and went on, past its wall-time
-limit and 30 seconds with no end: resume_run continues it) or expired (its
-approval request expired with nobody answering). A run whose request a person
-denied is denied.
+limit and 30 seconds with no end: resume_run continues it), expired (its
+approval request expired with nobody answering) or closed (one of its approval
+requests is missing from the store, and callgate stopped while it ended the
+run). A run whose request a person denied is denied.
 
 Exit status:
   0  done
@@ -87,6 +88,7 @@ pub(crate) fn command() -> Command {
                             "abandoned",
                             "interrupted",
                             "expired",
+                            "closed",
                         ])
                         .help("Only runs with this status"),
                 )
