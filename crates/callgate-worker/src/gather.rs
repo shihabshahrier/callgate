@@ -42,13 +42,18 @@ pub(crate) struct FutureCalls {
 }
 
 impl FutureCalls {
-    /// The future calls of `code`. Its tree is measured before anything
-    /// walks it (#495, with `callgate_proto::tree`): a tree deeper than
-    /// [`crate::MAX_DEPTH`] is not walked, and keeps its depth for the
+    /// The future calls of `code`: what [`FutureCalls::read`] finds.
+    pub(crate) fn of(code: &str) -> Self {
+        Self::read(code)
+    }
+
+    /// The future calls of `code`, parsed. Its tree is measured before
+    /// anything walks it (#495, with `callgate_proto::tree`): a tree deeper
+    /// than [`crate::MAX_DEPTH`] is not walked, and keeps its depth for the
     /// worker's answer. A script that does not parse has no futures: Monty
     /// refuses it before any call. Every tree is then taken apart without
     /// recursion, whatever its depth.
-    pub(crate) fn of(code: &str) -> Self {
+    fn read(code: &str) -> Self {
         let parsed = ruff_python_parser::parse_unchecked_source(code, PySourceType::Python);
         let depth = callgate_proto::tree::measure(parsed.syntax()).depth;
         let read = if depth > crate::MAX_DEPTH {
