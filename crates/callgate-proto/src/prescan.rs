@@ -1505,12 +1505,18 @@ mod tests {
         assert_eq!(scan(&statements(B.tokens + 1)), Err(Exceeded::Tokens));
     }
 
-    /// The plan's bounds count no tokens: a 1 MiB script of short
-    /// statements, past the type check's token bound, passes them.
+    /// The plan's token bound is the type check's (#567): a script at it
+    /// passes both, one token past it is refused by both, and so is a 1 MiB
+    /// script of short statements.
     #[test]
-    fn exe_005_the_plan_counts_no_tokens() {
+    fn exe_005_the_plan_counts_tokens_as_the_type_check_does() {
         let mib = "a\n".repeat(crate::MAX_SCRIPT_BYTES / 2);
         assert_eq!(scan(&mib), Err(Exceeded::Tokens));
-        assert_eq!(prescan(&mib, &Bounds::PLAN), Ok(()));
+        assert_eq!(prescan(&mib, &Bounds::PLAN), Err(Exceeded::Tokens));
+        assert_eq!(prescan(&statements(B.tokens), &Bounds::PLAN), Ok(()));
+        assert_eq!(
+            prescan(&statements(B.tokens + 1), &Bounds::PLAN),
+            Err(Exceeded::Tokens)
+        );
     }
 }
