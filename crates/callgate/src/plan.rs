@@ -24,8 +24,13 @@
 //!    counted. Otherwise the script runs with no request.
 //!
 //! Nothing here runs the script, records a decision or allows a call.
+//!
+//! A read takes one of [`PlanReads`]' few slots, and gives up at the type
+//! check's bound (#567).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::Arc;
+use std::time::Duration;
 
 use callgate_catalog::plan::{Context, Kind, Plan, PlanError, Site, Tools, extract};
 use callgate_gate::approvals::{PlanSite, PlanSummary, Source, Taint, Unnamed};
@@ -34,10 +39,180 @@ use callgate_policy::labels::{LabelUse, split};
 use callgate_policy::{Caller, Unknowns, Verdict};
 use callgate_proto::errors::{ErrorCode, ModelError};
 use serde_json::{Value, json};
+use tokio::sync::{Semaphore, watch};
 
 use crate::approvals::{Asked, PlanItem};
 use crate::calls::Calls;
 use crate::listing::Lookup;
+
+/// The most plan reads at once in one `serve` (#567, the architect's ruling
+/// on its reserve): each parses on a thread of its own with a
+/// [`STACK_BYTES`](callgate_catalog::plan::STACK_BYTES) stack, which the
+/// deepest script a read takes touches 180 MiB of in a release build
+/// (runtime.md, "Parsing stacks").
+pub(crate) const MOST_PLAN_READS: usize = 8;
+
+/// The slots plan reads take (#567, the architect's ruling on its reserve):
+/// as many as the type checker has (`[execute] pool_size`), at most one per
+/// CPU and at most [`MOST_PLAN_READS`], fixed when `serve` starts. A read
+/// holds its slot until its thread ends, even once its script was refused
+/// at its bound, so no more threads than slots ever parse a script.
+#[derive(Debug)]
+pub(crate) struct PlanReads {
+    slots: Arc<Semaphore>,
+    /// Set when `serve`'s stop begins.
+    stopping: watch::Sender<bool>,
+}
+
+impl PlanReads {
+    /// The slots of a `serve` whose type checker has `checkers` slots.
+    pub(crate) fn new(checkers: usize) -> Self {
+        let cpus = std::thread::available_parallelism().map_or(1, usize::from);
+        Self::with_slots(checkers.min(cpus).min(MOST_PLAN_READS))
+    }
+
+    /// `slots` slots, at least one.
+    fn with_slots(slots: usize) -> Self {
+        Self {
+            slots: Arc::new(Semaphore::new(slots.max(1))),
+            stopping: watch::channel(false).0,
+        }
+    }
+
+    /// `serve`'s stop has begun: a read that waits for a slot, or whose
+    /// thread has not ended, gives up now, [`Unread::Stopping`]. A thread
+    /// that has not ended keeps its slot until it ends.
+    pub(crate) fn stop(&self) {
+        self.stopping.send_replace(true);
+    }
+
+    /// Returns once [`stop`](Self::stop) was called, at once if it was.
+    async fn stopped(&self) {
+        let mut stopping = self.stopping.subscribe();
+        let _ = stopping.wait_for(|stopping| *stopping).await;
+    }
+
+    /// The slots free now.
+    #[cfg(test)]
+    fn free(&self) -> usize {
+        self.slots.available_permits()
+    }
+
+    /// `read` on a thread of its own, in a slot, within `bound`: the wait
+    /// for a slot and the read together. `Err` once `bound` has passed or
+    /// `serve`'s stop has begun, whichever comes first: nothing of the
+    /// script runs. The thread keeps its slot until it ends, past either; a
+    /// caller that stops waiting (its client gone) gives back a slot it
+    /// waits for, and its thread, once it has one, keeps it only until it
+    /// ends.
+    async fn read<T: Send + 'static>(
+        &self,
+        bound: Duration,
+        read: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<Result<T, tokio::task::JoinError>, Unread> {
+        let deadline = tokio::time::Instant::now() + bound;
+        let waited = tokio::select! {
+            biased;
+            () = self.stopped() => return Err(Unread::Stopping),
+            slot = tokio::time::timeout_at(deadline, self.slots.clone().acquire_owned()) => slot,
+        };
+        let slot = match waited {
+            Ok(Ok(slot)) => slot,
+            // The slots are never closed.
+            Ok(Err(_)) => return Err(Unread::Stopping),
+            Err(_) => return Err(Unread::Busy),
+        };
+        let runtime = tokio::runtime::Handle::current();
+        let thread = tokio::task::spawn_blocking(move || {
+            let _slot = slot;
+            // Where a test holds a read in its slot (test-hooks builds).
+            runtime.block_on(crate::script::hold_if_asked("plan_read"));
+            read()
+        });
+        tokio::select! {
+            biased;
+            () = self.stopped() => Err(Unread::Stopping),
+            read = tokio::time::timeout_at(deadline, thread) => read.map_err(|_| Unread::Late),
+        }
+    }
+}
+
+/// Why a script's plan was not read, for a reason of `serve`'s and not of
+/// the script's (#567): nothing of it ran, and the same call may be made
+/// again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Unread {
+    /// No slot was free within the bound.
+    Busy,
+    /// Its read did not end within the bound.
+    Late,
+    /// `serve`'s stop has begun.
+    Stopping,
+}
+
+/// Why a script has no plan.
+#[derive(Debug)]
+pub(crate) enum NoPlan {
+    /// The parser refused it, or it passed a bound: a `script_error`.
+    Script(PlanError),
+    /// It was not read ([`Unread`]).
+    Unread(Unread),
+}
+
+impl From<PlanError> for NoPlan {
+    fn from(error: PlanError) -> Self {
+        NoPlan::Script(error)
+    }
+}
+
+/// The answer to a new script whose plan was not read (the architect's
+/// ruling 8102432248 on #567): `executor_unavailable`, as for a script
+/// that cannot start, since nothing ran and the same script may be run
+/// again. Once `serve` stops, #383's text.
+pub(crate) fn unread_script(run_id: &str, unread: Unread) -> ModelError {
+    let error = match unread {
+        Unread::Stopping => crate::script::stopping(crate::script::Stopped::Script),
+        Unread::Busy | Unread::Late => ModelError::new(
+            ErrorCode::ExecutorUnavailable,
+            "callgate is reading as many scripts as it reads at once, so the script did not start.",
+            "Nothing ran and nothing was sent.",
+            "Run the script again.",
+        ),
+    };
+    error.details(json!({"run_id": run_id}))
+}
+
+/// The answer to a plan taken up again (a `requestState` retry, or a stored
+/// run continued) whose plan was not read again (the architect's ruling
+/// 8102432248 on #567): `run_resuming`, as for a resume with no worker
+/// free in time, with `retry_after_ms` and what to do `again`. Once
+/// `serve` stops, #383's text for a resume.
+pub(crate) fn unread_again(
+    run_id: &str,
+    unread: Unread,
+    retry_after_ms: u64,
+    again: &str,
+) -> ModelError {
+    match unread {
+        Unread::Stopping => crate::script::stopping(crate::script::Stopped::Resume)
+            .details(json!({"run_id": run_id})),
+        Unread::Busy | Unread::Late => ModelError::new(
+            ErrorCode::RunResuming,
+            format!("Run {run_id} was not resumed: its script could not be read again in time."),
+            "A run's plan is read again before it goes on, and callgate reads only a few \
+             scripts at once; nothing was run or sent from here.",
+            crate::suspend::again_in(again, retry_after_ms),
+        )
+        .details(json!({"run_id": run_id, "retry_after_ms": retry_after_ms})),
+    }
+}
+
+/// The bound of a plan read in a run whose `wall_ms` is `wall_ms`: the type
+/// check's ([`CHECK_WALL`](crate::typecheck::CHECK_WALL), or `wall_ms` if
+/// that is smaller).
+fn bound(wall_ms: u64) -> Duration {
+    Duration::from_millis(wall_ms).min(crate::typecheck::CHECK_WALL)
+}
 
 /// What the preview decided for a script.
 #[derive(Debug)]
@@ -77,8 +252,17 @@ struct Decision {
 }
 
 /// The plan of script `code`, run `run_id`, decided: what happens before it
-/// runs. `Err` for a script with no plan, which is a `script_error`.
-pub(crate) async fn analyze(calls: &Calls, run_id: &str, code: &str) -> Result<Decided, PlanError> {
+/// runs. `Err` for a script with no plan: [`NoPlan::Script`], which is a
+/// `script_error`, or, as its read takes a slot of `reads` and the wait
+/// for it and the read together stay within the type check's bound in a
+/// run whose `wall_ms` is `wall_ms` (#567), [`NoPlan::Unread`] past it.
+pub(crate) async fn analyze(
+    calls: &Calls,
+    run_id: &str,
+    code: &str,
+    reads: &PlanReads,
+    wall_ms: u64,
+) -> Result<Decided, NoPlan> {
     let named = calls.script_tools_named().await;
     let (names, parameters) = (named.names, named.parameters);
     // The worker's names, `module.function`, and the tool each is.
@@ -94,9 +278,10 @@ pub(crate) async fn analyze(calls: &Calls, run_id: &str, code: &str) -> Result<D
         real.insert(stub, tool);
     }
     let source = code.to_owned();
-    // Parsing is CPU work, off the async threads; it runs on a thread of
-    // its own with a large stack, inside `extract`.
-    let plan: Plan = match tokio::task::spawn_blocking(move || extract(&source, &tools)).await {
+    // Parsing is CPU work, off the async threads, in a slot; it runs on a
+    // thread of its own with a large stack, inside `extract`.
+    let read = reads.read(bound(wall_ms), move || extract(&source, &tools));
+    let plan: Plan = match read.await.map_err(NoPlan::Unread)? {
         Ok(plan) => plan?,
         Err(error) => {
             // A panic in the extractor is a bug; the script does not run
@@ -754,5 +939,228 @@ verdict = "ask"
             ["Allow", "Ask", "Deny"]
         );
         assert!(compared >= 40, "{compared} comparisons");
+    }
+}
+
+/// [`PlanReads`]' ways out (#567, the architect's ruling on its reserve): a
+/// slot got at once or after a wait, the bound passed waiting or reading,
+/// the caller gone, and `serve` stopping. Real time, with bounds of a few
+/// hundred milliseconds and reads held by the test.
+#[cfg(test)]
+mod read_tests {
+    use std::time::Duration;
+
+    use tokio::sync::oneshot;
+
+    use super::{MOST_PLAN_READS, PlanReads, Unread, bound};
+
+    /// Longer than any wait here should take.
+    const LONG: Duration = Duration::from_secs(30);
+
+    /// A read of `value` that says when its thread starts, and ends once
+    /// its sender is used or dropped.
+    #[allow(clippy::type_complexity)]
+    fn held(
+        value: u32,
+    ) -> (
+        impl FnOnce() -> u32 + Send + 'static,
+        oneshot::Receiver<()>,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        let (started, starts) = oneshot::channel();
+        let (end, ends) = std::sync::mpsc::channel::<()>();
+        let read = move || {
+            let _ = started.send(());
+            let _ = ends.recv();
+            value
+        };
+        (read, starts, end)
+    }
+
+    /// Waits until `reads` has `free` slots free, at most [`LONG`].
+    async fn until_free(reads: &PlanReads, free: usize) {
+        let deadline = tokio::time::Instant::now() + LONG;
+        while reads.free() != free {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{} slots free, not {free}",
+                reads.free()
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    #[test]
+    fn app_001_plan_reads_take_the_type_checkers_slots_at_most_one_per_cpu_and_eight() {
+        let cpus = std::thread::available_parallelism().map_or(1, usize::from);
+        assert_eq!(PlanReads::new(1).free(), 1);
+        assert_eq!(PlanReads::new(0).free(), 1);
+        assert_eq!(PlanReads::new(2).free(), 2.min(cpus));
+        assert_eq!(PlanReads::new(256).free(), cpus.min(MOST_PLAN_READS));
+        assert_eq!(MOST_PLAN_READS, 8);
+        // The type check's bound: the smaller of 10 s and `wall_ms`.
+        assert_eq!(bound(1_500), Duration::from_millis(1_500));
+        assert_eq!(bound(10_000), Duration::from_secs(10));
+        assert_eq!(bound(30_000), Duration::from_secs(10));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn app_001_a_plan_read_with_a_free_slot_reads_at_once_and_gives_it_back() {
+        let reads = PlanReads::with_slots(2);
+        let read = reads.read(LONG, || 7_u32).await;
+        assert_eq!(read.expect("read").expect("no panic"), 7);
+        until_free(&reads, 2).await;
+        // A read that panics gives its slot back too, and says so.
+        let read = reads.read(LONG, || -> u32 { panic!("a bug") }).await;
+        assert!(read.expect("not refused").is_err(), "the panic is told");
+        until_free(&reads, 2).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn app_001_a_plan_read_waits_for_a_slot_and_reads_once_one_frees() {
+        let reads = std::sync::Arc::new(PlanReads::with_slots(1));
+        let (read, starts, end) = held(1);
+        let first = tokio::spawn({
+            let reads = reads.clone();
+            async move { reads.read(LONG, read).await }
+        });
+        starts.await.expect("the first read starts");
+        assert_eq!(reads.free(), 0);
+        let second = tokio::spawn({
+            let reads = reads.clone();
+            async move { reads.read(LONG, || 2_u32).await }
+        });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!second.is_finished(), "the second read waits for the slot");
+        end.send(()).expect("end the first read");
+        let first = first.await.expect("first");
+        assert_eq!(first.expect("read").expect("no panic"), 1);
+        let second = second.await.expect("second");
+        assert_eq!(second.expect("read").expect("no panic"), 2);
+        until_free(&reads, 1).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn app_001_a_plan_read_with_no_slot_within_its_bound_is_refused() {
+        let reads = std::sync::Arc::new(PlanReads::with_slots(1));
+        let (read, starts, end) = held(1);
+        let first = tokio::spawn({
+            let reads = reads.clone();
+            async move { reads.read(LONG, read).await }
+        });
+        starts.await.expect("the first read starts");
+        let ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let started = tokio::time::Instant::now();
+        let second = reads
+            .read(Duration::from_millis(300), {
+                let ran = ran.clone();
+                move || ran.store(true, std::sync::atomic::Ordering::SeqCst)
+            })
+            .await;
+        let waited = started.elapsed();
+        assert_eq!(second.expect_err("refused"), Unread::Busy);
+        assert!(waited >= Duration::from_millis(300), "{waited:?}");
+        assert!(waited < LONG, "{waited:?}");
+        assert!(
+            !ran.load(std::sync::atomic::Ordering::SeqCst),
+            "nothing read"
+        );
+        end.send(()).expect("end the first read");
+        assert_eq!(first.await.expect("first").expect("read").expect("ok"), 1);
+        until_free(&reads, 1).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn app_001_a_plan_read_past_its_bound_is_refused_and_its_thread_keeps_its_slot_until_it_ends()
+     {
+        let reads = PlanReads::with_slots(1);
+        let (read, _starts, end) = held(1);
+        let started = tokio::time::Instant::now();
+        let refused = reads.read(Duration::from_millis(300), read).await;
+        let waited = started.elapsed();
+        assert_eq!(refused.expect_err("refused"), Unread::Late);
+        assert!(waited >= Duration::from_millis(300), "{waited:?}");
+        // Its thread has not ended: it keeps its slot, so the next read
+        // waits, and is refused at its own bound.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(reads.free(), 0);
+        let next = reads.read(Duration::from_millis(200), || 2_u32).await;
+        assert_eq!(next.expect_err("refused"), Unread::Busy);
+        end.send(()).expect("end the held read");
+        until_free(&reads, 1).await;
+        let next = reads.read(LONG, || 3_u32).await;
+        assert_eq!(next.expect("read").expect("no panic"), 3);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn app_001_a_plan_read_whose_caller_stops_waiting_leaks_no_slot() {
+        let reads = std::sync::Arc::new(PlanReads::with_slots(1));
+        let (read, starts, end) = held(1);
+        let first = tokio::spawn({
+            let reads = reads.clone();
+            async move { reads.read(LONG, read).await }
+        });
+        starts.await.expect("the first read starts");
+        // Gone while it waits for a slot: it never takes one.
+        let waiting = tokio::spawn({
+            let reads = reads.clone();
+            async move { reads.read(LONG, || 2_u32).await }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        waiting.abort();
+        assert!(waiting.await.expect_err("aborted").is_cancelled());
+        // Gone while its thread reads: the thread keeps the slot until it
+        // ends, then gives it back.
+        first.abort();
+        assert!(first.await.expect_err("aborted").is_cancelled());
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(reads.free(), 0, "the thread still reads");
+        end.send(()).expect("end the read");
+        until_free(&reads, 1).await;
+        let next = reads.read(LONG, || 3_u32).await;
+        assert_eq!(next.expect("read").expect("no panic"), 3);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn app_001_a_plan_read_waiting_or_reading_when_serve_stops_is_refused_at_once() {
+        let reads = std::sync::Arc::new(PlanReads::with_slots(1));
+        let (read, starts, end) = held(1);
+        let reading = tokio::spawn({
+            let reads = reads.clone();
+            async move { reads.read(LONG, read).await }
+        });
+        starts.await.expect("the first read starts");
+        let waiting = tokio::spawn({
+            let reads = reads.clone();
+            async move { reads.read(LONG, || 2_u32).await }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let started = tokio::time::Instant::now();
+        reads.stop();
+        for (which, handle) in [("reading", reading), ("waiting", waiting)] {
+            let refused = tokio::time::timeout(Duration::from_secs(5), handle)
+                .await
+                .unwrap_or_else(|_| panic!("{which}: not refused at once"))
+                .expect(which);
+            assert_eq!(refused.expect_err(which), Unread::Stopping, "{which}");
+        }
+        assert!(started.elapsed() < Duration::from_secs(5));
+        // The reading thread keeps its slot until it ends.
+        assert_eq!(reads.free(), 0);
+        // Once stopped, a read is refused before it takes a slot.
+        let ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let after = reads
+            .read(LONG, {
+                let ran = ran.clone();
+                move || ran.store(true, std::sync::atomic::Ordering::SeqCst)
+            })
+            .await;
+        assert_eq!(after.expect_err("refused"), Unread::Stopping);
+        end.send(()).expect("end the read");
+        until_free(&reads, 1).await;
+        assert!(
+            !ran.load(std::sync::atomic::Ordering::SeqCst),
+            "nothing read"
+        );
     }
 }

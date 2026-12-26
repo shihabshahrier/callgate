@@ -212,6 +212,9 @@ pub(crate) struct Parts {
     pub(crate) sweeper: Option<crate::script::Sweeper>,
     /// The run tasks `stop` waits for, in code mode (#383, criterion 7).
     pub(crate) run_tasks: Option<Arc<crate::script::RunTasks>>,
+    /// The slots scripts' plans are read in, in code mode (#567): a read
+    /// that waits when the stop begins gives up.
+    pub(crate) plan_reads: Option<Arc<crate::plan::PlanReads>>,
     /// Set when `serve` begins its own shutdown (#350).
     pub(crate) stopping: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -311,6 +314,7 @@ impl Service {
                     scripts = scripts.suspending(suspensions.clone());
                 }
                 let scripts = Arc::new(scripts);
+                parts.plan_reads = Some(scripts.plan_reads());
                 scripts.warm();
                 // Stored runs whose request was refused meanwhile (denied,
                 // or expired) end before `serve` answers anything, so no
@@ -362,6 +366,11 @@ impl Service {
                 .swap(true, std::sync::atomic::Ordering::SeqCst);
             if let Some(tasks) = &parts.run_tasks {
                 tasks.close();
+            }
+            // A script whose plan is not read yet is refused: its run ends
+            // before the stop's wait for run tasks ends (#567).
+            if let Some(reads) = &parts.plan_reads {
+                reads.stop();
             }
             // Once, when the stop begins: the tests of #383's criterion 7
             // wait for this line before a call goes on.
@@ -758,6 +767,7 @@ pub(crate) async fn open(
             suspensions,
             sweeper: None,
             run_tasks,
+            plan_reads: None,
             stopping,
         },
     ))

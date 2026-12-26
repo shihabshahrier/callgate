@@ -62,7 +62,7 @@ use crate::config::ExecuteLimits;
 use crate::given_once::{Rebuilt, WaitedFor};
 use crate::listing::{Lookup, RunListing, ScriptTools};
 use crate::outputs::{Outputs, Scope, floor_boundary};
-use crate::plan::Decided;
+use crate::plan::{Decided, NoPlan, PlanReads};
 use crate::recorded::{Chain, ChainRead, EndRead, Recorded, Served, read_chain, read_end};
 use crate::redaction::LoadedSecrets;
 use crate::sizes::json_len;
@@ -125,6 +125,9 @@ pub(crate) struct Scripts {
     /// This process's run tasks, which `serve`'s stop waits for (#383,
     /// criterion 7).
     tasks: Arc<RunTasks>,
+    /// The slots a script's plan is read in, one per type checker's slot at
+    /// most (#567).
+    plan_reads: Arc<PlanReads>,
 }
 
 /// The run tasks of this process (#383, criterion 7): each script's call
@@ -306,7 +309,14 @@ impl Scripts {
             type_checks: None,
             suspensions: None,
             tasks: Arc::default(),
+            plan_reads: Arc::new(PlanReads::new(size.max(1))),
         }
+    }
+
+    /// The slots its scripts' plans are read in (#567), which `serve`'s
+    /// stop tells it stops.
+    pub(crate) fn plan_reads(&self) -> Arc<PlanReads> {
+        self.plan_reads.clone()
     }
 
     /// Checks each script with `checks` before a worker runs it (EXE-005).
@@ -1002,8 +1012,17 @@ impl Scripts {
         let claim = Some(token);
         // The same script, analyzed again with the catalog and policy now,
         // must give the plan the person answered.
-        let same = match crate::plan::analyze(calls, run_id, code).await {
+        let same = match self.analyze(calls, run_id, code).await {
             Ok(Decided::Ask { items, summary }) => engine.plan_matches(&row, &items, &summary),
+            // Not read now (#567): nothing changes, and the same retry can
+            // run the script under its plan at once (the architect's ruling
+            // 8102432248). No row of the run is stored.
+            Err(NoPlan::Unread(unread)) => {
+                calls.release(run_id, claim);
+                let answer =
+                    crate::plan::unread_again(run_id, unread, 0, "Make the same call again");
+                return error_result(&answer);
+            }
             _ => false,
         };
         if !same {
@@ -1142,6 +1161,12 @@ impl Scripts {
         }
     }
 
+    /// The plan of script `code`, run `run_id`, read in one of its slots
+    /// within the type check's bound (#567).
+    async fn analyze(&self, calls: &Calls, run_id: &str, code: &str) -> Result<Decided, NoPlan> {
+        crate::plan::analyze(calls, run_id, code, &self.plan_reads, self.limits.wall_ms).await
+    }
+
     /// `run_id` `analyzing`, before any worker: the run is rejected for a
     /// certain deny or a script with no plan, asks once for its plan, or
     /// goes on `running`. `Ok` with the approved plan's request, when there
@@ -1195,9 +1220,14 @@ impl Scripts {
             Err::<Option<String>, CallToolResult>(ended.answer)
         };
         let mut approved = None;
-        match crate::plan::analyze(calls, run_id, code).await {
-            Err(error) => {
+        match self.analyze(calls, run_id, code).await {
+            Err(NoPlan::Script(error)) => {
                 return refuse(crate::plan::script_error(run_id, &error), RunEnd::Failed).await;
+            }
+            // Not read (#567): nothing ran, and the same script may be run
+            // again (the architect's ruling 8102432248).
+            Err(NoPlan::Unread(unread)) => {
+                return refuse(crate::plan::unread_script(run_id, unread), RunEnd::Failed).await;
             }
             // A certain deny counts once in the run's conversation, before
             // the run ends (APP-008; ruling 2 on the merge of #288).
@@ -2118,8 +2148,13 @@ impl Scripts {
         }
         // The same script, analyzed again with the catalog, policy and
         // taint now, must give the plan the person answered.
-        let same = match crate::plan::analyze(calls, run_id, &snapshot.code).await {
+        let same = match self.analyze(calls, run_id, &snapshot.code).await {
             Ok(Decided::Ask { items, summary }) => engine.plan_matches(&request, &items, &summary),
+            // Not read now (#567): nothing ends, and the next continuation
+            // may claim the run at once (the architect's ruling 8102432248).
+            Err(NoPlan::Unread(unread)) => {
+                return unread_here(calls, suspensions, run_id, &row.held(), claim, unread).await;
+            }
             _ => false,
         };
         if !same {
@@ -2890,6 +2925,8 @@ fn panic_once_if_asked() {}
 /// - `expiry_read`: [`end_refused`], a request read pending past its
 ///   expiry, before it expires it, so a test can decide the request in
 ///   between (item 4 of the delta read of #444 at `4d07f52c`).
+/// - `plan_read`: a script's plan read, on its thread, in its slot, before
+///   it parses ([`PlanReads`]; #567), so a test can hold every slot.
 #[cfg(feature = "test-hooks")]
 pub(crate) async fn hold_if_asked(stage: &str) {
     let Ok(named) = std::env::var("CALLGATE_TEST_STORE") else {
@@ -5703,6 +5740,48 @@ async fn not_started_here(
         lease_until_ms.saturating_sub(suspensions.now_ms())
     };
     error_result(&crate::suspend::not_started(run_id, left))
+}
+
+/// What the claimer of stored run `run_id`, which holds its row as `held`
+/// under `claim`, does when the plan it took up was not read again
+/// (`continue_plan`; #567, the architect's ruling 8102432248), as a
+/// claimer with no worker does ([`not_started_here`]): it has journaled
+/// the plan's answer and counted it, so its records of the run are stored
+/// first, and the next claimer reads them and journals neither again; then
+/// it ends its claim at once, the row still taken
+/// ([`Suspensions::end_lease`]), lets go of what this process keeps for
+/// the run, and answers `run_resuming` with no wait (or, once `serve`
+/// stops, `executor_unavailable`). Records not all stored, or a claim it
+/// no longer holds, leave the row to its lease, and the answer names the
+/// time left on it.
+async fn unread_here(
+    calls: &Calls,
+    suspensions: &Suspensions,
+    run_id: &str,
+    held: &callgate_journal::Held,
+    claim: Option<ClaimToken>,
+    unread: crate::plan::Unread,
+) -> CallToolResult {
+    let stored = match calls.journal().flush_run(run_id).await {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::warn!(
+                run_id,
+                error = %error,
+                "a run whose plan was not read again was not given back, as its records were not all stored: it is free once its claim's lease passed",
+            );
+            false
+        }
+    };
+    let given = stored && suspensions.end_lease(run_id, held).await;
+    let_go(calls, run_id, claim);
+    let left = if given {
+        0
+    } else {
+        held.lease_until_ms.saturating_sub(suspensions.now_ms())
+    };
+    let again = format!("Call `resume_run` with run_id \"{run_id}\" again");
+    error_result(&crate::plan::unread_again(run_id, unread, left, &again))
 }
 
 /// Ends once `serve`'s clock is past `at_ms`. The clock is read again at
