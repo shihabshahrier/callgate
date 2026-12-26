@@ -15,6 +15,7 @@ import yaml
 
 REPO = Path(__file__).resolve().parents[2]
 CI = REPO / ".github/workflows/ci.yml"
+CLOSED = REPO / ".github/workflows/ci-closed.yml"
 LIMIT = 14
 
 
@@ -148,3 +149,108 @@ def test_ci_534_every_action_is_pinned_by_commit_and_nothing_is_granted_by_defau
             uses = step.get("uses")
             if uses:
                 assert re.fullmatch(r"[\w.-]+/[\w./-]+@[0-9a-f]{40}", uses), (name, uses)
+
+
+def evaluate(template: str, context: dict[str, Any]) -> str:
+    """``template`` with each ``${{ … }}`` replaced by its value in
+    ``context``, as GitHub evaluates the few forms ``ci.yml``'s concurrency
+    group uses: context names, string literals, ``==``, and ``&&`` and ``||``,
+    which give one of their operands."""
+
+    def value(expression: str) -> Any:
+        expression = expression.strip()
+        assert "(" not in expression and "!" not in expression, expression
+        if "||" in expression:
+            result: Any = None
+            for part in expression.split("||"):
+                result = value(part)
+                if result:
+                    return result
+            return result
+        if "&&" in expression:
+            result = None
+            for part in expression.split("&&"):
+                result = value(part)
+                if not result:
+                    return result
+            return result
+        if "==" in expression:
+            left, right = expression.split("==", 1)
+            return value(left) == value(right)
+        if expression.startswith("'") and expression.endswith("'"):
+            return expression[1:-1]
+        assert expression in context, f"no {expression} in {context}"
+        return context[expression]
+
+    return re.sub(r"\$\{\{(.*?)\}\}", lambda match: str(value(match.group(1))), template)
+
+
+def test_ci_534_pass_runs_always() -> None:
+    # The reviewer's second read of `b73265bc`, finding 1, and the
+    # architect's ruling 8105054694: a job its `if:` skips reports success to
+    # a required check, so `pass` runs whatever came before it. Its last step
+    # runs too, and fails unless every need succeeded or was skipped, so a
+    # run cancelled by hand leaves a red `pass`.
+    job = workflow()["jobs"]["pass"]
+    assert job["if"] in ("always()", "${{ always() }}"), job["if"]
+    last = job["steps"][-1]
+    assert "if" not in last, last
+    assert last["run"].startswith(
+        """jq -e 'all(.[]; .result == "success" or .result == "skipped")"""
+    ), last["run"]
+
+
+def test_ci_534_no_job_named_pass_can_be_skipped_by_an_event() -> None:
+    for name, job in workflow()["jobs"].items():
+        if name == "pass" or job.get("name") == "pass":
+            condition = str(job.get("if", ""))
+            assert "github.event" not in condition, (name, condition)
+            assert condition in ("always()", "${{ always() }}"), (name, condition)
+
+
+def test_ci_534_ci_yml_has_no_closed_event() -> None:
+    # `closed` moved to ci-closed.yml, with every condition that existed only
+    # for it.
+    flow = workflow()
+    # PyYAML reads the key `on` as True.
+    assert "closed" not in flow[True]["pull_request"]["types"]
+    text = CI.read_text()
+    assert "github.event.action" not in text
+    for name, job in flow["jobs"].items():
+        assert "closed" not in str(job.get("if", "")), name
+
+
+def test_ci_534_a_closed_pull_request_cancels_its_run_from_a_workflow_of_its_own() -> None:
+    # ci-closed.yml: run on a pull request's `closed`, with nothing granted,
+    # no checkout, no action and no secret, one job that does nothing and is
+    # not named `pass`. Its group is written out, since ci.yml's starts with
+    # the workflow's name, and must be the string ci.yml's expression gives
+    # for a pull request, so it cancels that pull request's run in progress.
+    text = CLOSED.read_text()
+    closed = yaml.safe_load(text)
+    # PyYAML reads the key `on` as True.
+    assert closed[True] == {"pull_request": {"types": ["closed"]}}
+    assert closed["permissions"] == {}
+    assert "secrets." not in text
+    assert closed["concurrency"]["cancel-in-progress"] is True
+    flow = workflow()
+    for number in (1, 534, 99999):
+        pull_request = {
+            "github.workflow": flow["name"],
+            "github.event_name": "pull_request",
+            "github.event.pull_request.number": number,
+            "github.ref": f"refs/pull/{number}/merge",
+            "github.sha": "0" * 40,
+        }
+        expected = evaluate(flow["concurrency"]["group"], pull_request)
+        assert expected == f"ci-pull_request-{number}"
+        assert evaluate(closed["concurrency"]["group"], pull_request) == expected
+    jobs = closed["jobs"]
+    assert len(jobs) == 1, jobs
+    for name, job in jobs.items():
+        assert name != "pass" and job.get("name") != "pass", (name, job)
+        assert job.get("permissions") == {}, name
+        assert re.fullmatch(r"ubuntu-[0-9.]+", job["runs-on"]), job["runs-on"]
+        for step in job["steps"]:
+            assert "uses" not in step, step
+            assert "${{" not in str(step), step

@@ -1062,6 +1062,53 @@ jobs:
                 .map(str::to_owned)
                 .collect()
         };
+        // The reviewer's second read of `b73265bc`, finding 2 (the
+        // architect's ruling 8105054694): the tar packs the build without
+        // test hooks, the feature set that ships. The test archive's build
+        // turns `callgate/test-hooks` on (`callgate-cli`'s dev-dependency)
+        // and writes the same paths, so the pack comes directly after
+        // `cargo build` and before the archive.
+        let at = |prefix: &str| {
+            commands
+                .iter()
+                .position(|c| c.starts_with(prefix))
+                .unwrap_or_else(|| panic!("the build job runs no `{prefix}…`: {commands:?}"))
+        };
+        let build = at("cargo build ");
+        assert_eq!(
+            (
+                at("tar -cf callgate-binaries.tar "),
+                at("cargo nextest archive ")
+            ),
+            (build + 1, build + 2),
+            "build, pack, archive, in that order: {commands:?}"
+        );
+        // `cargo xtask ci` keeps that order: its build of the binaries comes
+        // after the tests, which build with the hooks, and directly before
+        // the two parts of the harness tests.
+        let names: Vec<&str> = steps("<base>", "<head>", "xtask", true, true)
+            .iter()
+            .map(|step| step.name)
+            .collect();
+        let position = |name: &str| {
+            names
+                .iter()
+                .position(|n| *n == name)
+                .unwrap_or_else(|| panic!("no step {name}: {names:?}"))
+        };
+        let mirrored = position("build: the binaries the tests start");
+        assert!(
+            position("test: tests, doctests and snapshots") < mirrored,
+            "{names:?}"
+        );
+        assert_eq!(
+            names[mirrored + 1..mirrored + 3],
+            [
+                "bench: harness tests on workers",
+                "bench serial: the serial harness tests"
+            ],
+            "{names:?}"
+        );
         let built = words("cargo build ");
         let packed = words("tar -cf callgate-binaries.tar ");
         for name in std::iter::once("callgate").chain(beside.iter().copied()) {
