@@ -1849,6 +1849,9 @@ mod tests {
         let at = |path: &str| root.path().join(path);
         let notice = "callgate\nLicense: licenses/A.txt\n";
         fs::write(at("NOTICE"), notice).expect("NOTICE");
+        // A platform package also carries THIRD-PARTY-NOTICES (#451); its
+        // own test is exe_005_a_platform_package_carries_the_third_party_notices.
+        fs::write(at("THIRD-PARTY-NOTICES"), "third-party notices\n").expect("THIRD-PARTY-NOTICES");
         let bin = tempfile::tempdir().expect("a binary directory");
         let platform = &NPM_PLATFORMS[0];
         let binary = bin.path().join(platform.exe);
