@@ -197,7 +197,8 @@ _SCHEMA: dict[str, Any] = {
                     "cache_write_input_tokens": _COUNT,
                     "cache_read_input_tokens": _COUNT,
                     # What the attempt spent is not known, and `cost_usd` is
-                    # no figure (#511): on a harness error alone.
+                    # no figure (#511). The runner writes it on a harness
+                    # error alone; this schema does not check that.
                     "cost_unknown": {"const": True},
                     # What the host said it charged, where it says (M4 of
                     # the review of #450), and the judge's own usage (M3).

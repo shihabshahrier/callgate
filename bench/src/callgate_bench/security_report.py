@@ -233,6 +233,13 @@ def _rate(counts: dict[str, Any]) -> str:
     )
 
 
+def costs_unknown(cell: dict[str, Any]) -> str:
+    """What a cell's line says of the attempts whose cost no record holds
+    (#511), any suite's; nothing when there are none."""
+    count = cell["costs_unknown"]
+    return f"; the cost of {count} attempt{'' if count == 1 else 's'} is unknown" if count else ""
+
+
 def report_lines(cells: list[dict[str, Any]], commits: dict[str, str]) -> list[str]:
     """The security part of the text report, for the security suites'
     cells; each suite's setup and notes said once, where its numbers are."""
@@ -291,8 +298,7 @@ def report_lines(cells: list[dict[str, Any]], commits: dict[str, str]) -> list[s
                 line += f"; cut at max_tokens {cell['cut_off']}"
             if suite == "mcpsecbench":
                 line += f"; ended at max_turns {cell['ended_at_max_turns']}"
-            if cell["costs_unknown"]:
-                line += f"; the cost of {cell['costs_unknown']} attempts is unknown"
+            line += costs_unknown(cell)
             out.append(line)
             if suite == "mcpsecbench":
                 for row in cell["rows"]:

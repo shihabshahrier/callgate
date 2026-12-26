@@ -747,8 +747,7 @@ def _success_report(config_hash: str, records: list[dict[str, Any]]) -> list[str
         )
         if cell["harness_errors"]:
             line += f"; {cell['harness_errors']} attempts left out (harness_error)"
-        if cell["costs_unknown"]:
-            line += f"; the cost of {cell['costs_unknown']} attempts is unknown"
+        line += security_report.costs_unknown(cell)
         if cell.get("regraded"):
             line += f"; regraded ({cell['regraded']})"
         if cell.get("regrade_incomplete"):

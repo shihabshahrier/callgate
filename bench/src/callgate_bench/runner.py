@@ -4336,7 +4336,9 @@ def listing_key(suite: Suite, task: SuiteTask) -> tuple[str, ...]:
 
 
 def _numbers(usage: Usage) -> Usage:
-    """``usage`` with every field a finite number, 0 for one that is none."""
+    """``usage`` with every field a finite number, 0 for one that is none. A
+    number the schema refuses, a negative count, stays: the part of the
+    record that holds it is left out, and the cost is then unknown."""
     kept = Usage()
     for one in fields(kept):
         value = getattr(usage, one.name)
