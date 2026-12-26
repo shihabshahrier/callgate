@@ -76,8 +76,8 @@ pub use results::{
 };
 pub use store::{
     CounterCharge, CounterState, Counters, DEFAULT_WALL_MS, Durability, GRACE_MS, JournalReader,
-    MemoryStore, RunEntries, RunQuery, RunRow, SqliteStore, Store, StoreError, store_privacy,
-    wal_path,
+    MemoryStore, PauseSeen, RunEntries, RunQuery, RunRow, SqliteStore, Store, StoreError,
+    store_privacy, wal_path,
 };
 pub use suspended::{
     AlsoWaits, Claim, ConversationRun, Held, LEASE_GRACE_MS, MAX_JOIN_CANDIDATES, MAX_JOINS_SHOWN,
@@ -859,6 +859,13 @@ pub struct SiteRecord {
     pub dynamic: Vec<String>,
     /// Whether every argument is literal.
     pub literal: bool,
+    /// Its positional arguments, in order, apart from its keywords
+    /// (APP-001, #403): each `{"value", "dynamic"}` as the request shows
+    /// it. Recorded only when it has any.
+    pub positional: Vec<Value>,
+    /// Its `**mapping` arguments, in order, as
+    /// [`positional`](Self::positional) says.
+    pub mapping: Vec<Value>,
 }
 
 /// Arguments with something to redact, and no journal MAC key to bind
@@ -1075,13 +1082,15 @@ pub enum EntryKind {
     /// A grant revoked (APP-004).
     GrantRevoked,
     GrantInvalid,
+    /// A script that ran without its type check, and why (EXE-005).
+    TypeCheck,
 }
 
 impl EntryKind {
     /// The kind as stored: `run_started`, `call`, `decision`, `result`,
     /// `run_finished`, `read_output`, `approval`, `approval_invalid`,
-    /// `approval_delivery_failed`, `replayed`, `run_state`, `grant` or
-    /// `grant_revoked`.
+    /// `approval_delivery_failed`, `replayed`, `run_state`, `grant`,
+    /// `grant_revoked` or `type_check`.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::RunStarted => "run_started",
@@ -1098,6 +1107,7 @@ impl EntryKind {
             Self::Grant => "grant",
             Self::GrantRevoked => "grant_revoked",
             Self::GrantInvalid => "grant_invalid",
+            Self::TypeCheck => "type_check",
         }
     }
 }
@@ -1121,6 +1131,7 @@ impl FromStr for EntryKind {
             "grant" => Self::Grant,
             "grant_revoked" => Self::GrantRevoked,
             "grant_invalid" => Self::GrantInvalid,
+            "type_check" => Self::TypeCheck,
             other => return Err(format!("unknown entry kind `{other}`")),
         })
     }
@@ -1438,10 +1449,63 @@ enum Body {
     Grant(Box<GrantRecord>),
     GrantRevoked(GrantRevoked),
     GrantInvalid(GrantInvalid),
+    /// A script left unchecked, with why (EXE-005), and the pause it was
+    /// refused a check in, when checks were paused (A-7 of the delta read
+    /// of #251).
+    Unchecked(&'static str, Option<TypeCheckPause>),
+    /// A script checked but for the calls through these servers, whose
+    /// stub sections the checker left out (EXE-005; D-3 of the delta read
+    /// of #251).
+    LeftOut(Vec<String>),
 }
 
 /// Where the writer reports whether a decision was stored, or why not.
 type Stored = oneshot::Sender<Result<(), String>>;
+
+/// Most servers a `type_check` record of a partly checked script names
+/// (D-3 of the delta read of #251); `servers_total` counts them all.
+const MAX_LEFT_OUT_SHOWN: usize = 16;
+
+/// Why `serve`'s type checks are paused (EXE-005; A-7 of the delta read of
+/// #251, the architect's ruling 8043458653): a closed list, with no text
+/// from the checker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PauseReason {
+    /// Starts of the checker failed.
+    StartFailed,
+    /// Checks ran out of their budget.
+    Budget,
+    /// Checkers that started stopped mid-check, or answered what their
+    /// request cannot hold (F4 of the architect's read of `6b650915` on
+    /// #251): neither a failed start nor a spent budget.
+    Crash,
+}
+
+impl PauseReason {
+    /// The name a `type_check` record gives it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PauseReason::StartFailed => "start_failed",
+            PauseReason::Budget => "budget",
+            PauseReason::Crash => "crash",
+        }
+    }
+}
+
+/// The type check's pause as it was when a script was refused a check
+/// (`unavailable`; A-7 of the delta read of #251).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TypeCheckPause {
+    /// Failures in a row: starts that failed, checks that ran out of their
+    /// budget, and checks whose checker stopped mid-check or answered what
+    /// its request cannot hold (`crash`).
+    pub failures: u32,
+    /// Why checks are paused: the failure that began the pause.
+    pub reason: PauseReason,
+    /// What the pause had left when the script was refused, in
+    /// milliseconds: the record's `until_ms` is its `at_ms` plus this.
+    pub left_ms: u64,
+}
 
 /// `CALLGATE_TEST_STORE=fail:approval_record` (test-hooks builds only; F1
 /// of the review of #444): every `approval` record fails its store, as a
@@ -1720,6 +1784,39 @@ impl Journal {
     pub async fn approval_invalid(&self, invalid: ApprovalInvalid) {
         let run_id = invalid.run_id.clone();
         self.enqueue(run_id, Body::ApprovalInvalid(invalid)).await;
+    }
+
+    /// Records that run `run_id`'s script runs without its type check
+    /// (EXE-005; the rulings on #228), and why: `bounds`, `timeout`, `crash`,
+    /// `error` or `unavailable`. Does not wait for the store; waits only while the queue
+    /// is full.
+    pub async fn type_check_skipped(&self, run_id: &str, cause: &'static str) {
+        self.enqueue(run_id.to_owned(), Body::Unchecked(cause, None))
+            .await;
+    }
+
+    /// Records that run `run_id`'s script runs without its type check
+    /// because checks are paused (`unavailable`; EXE-005), with the pause as
+    /// it was when the script was refused (A-7 of the delta read of #251,
+    /// the architect's ruling 8043458653): `failures`, `reason` and
+    /// `until_ms`, the record's own `at_ms` plus what the pause had left.
+    /// Does not wait for the store; waits only while the queue is full.
+    pub async fn type_check_paused(&self, run_id: &str, pause: TypeCheckPause) {
+        self.enqueue(
+            run_id.to_owned(),
+            Body::Unchecked("unavailable", Some(pause)),
+        )
+        .await;
+    }
+
+    /// Records that run `run_id`'s script was checked but for the calls
+    /// through `servers`, the modules whose stub sections the checker left
+    /// out (EXE-005; D-3 of the delta read of #251): a `type_check` record
+    /// with a cause of its own naming them, bounded. Does not wait for the
+    /// store; waits only while the queue is full.
+    pub async fn type_check_left_out(&self, run_id: &str, servers: &[String]) {
+        self.enqueue(run_id.to_owned(), Body::LeftOut(servers.to_vec()))
+            .await;
     }
 
     /// Records a failed delivery of an approval request. Does not wait for
@@ -2793,6 +2890,32 @@ impl Writer {
                 },
                 None,
             ),
+            Body::Unchecked(cause, pause) => (
+                EntryKind::TypeCheck,
+                {
+                    let mut data = json!({"state": "unchecked", "cause": cause, "at_ms": at_ms});
+                    // The pause as it was, its end by the record's own
+                    // clock (the architect's ruling 8043458653).
+                    if let Some(pause) = pause {
+                        data["failures"] = json!(pause.failures);
+                        data["reason"] = json!(pause.reason.as_str());
+                        data["until_ms"] = json!(at_ms.saturating_add(pause.left_ms));
+                    }
+                    data
+                },
+                None,
+            ),
+            Body::LeftOut(servers) => (
+                EntryKind::TypeCheck,
+                json!({
+                    "state": "partial",
+                    "cause": "left_out",
+                    "servers": servers.iter().take(MAX_LEFT_OUT_SHOWN).collect::<Vec<_>>(),
+                    "servers_total": servers.len(),
+                    "at_ms": at_ms,
+                }),
+                None,
+            ),
             // A row of `results`: `write` stores it before it gets here.
             Body::Recorded { .. } | Body::Readmit(_) => return None,
             Body::RunFinished(finished) => {
@@ -2938,6 +3061,47 @@ impl Writer {
                     data["bound"] = json!(site.bound);
                     data["dynamic"] = json!(site.dynamic);
                     data["literal"] = json!(site.literal);
+                    // A site's positions and mappings, apart from its
+                    // keywords (#403); a site with none records as before.
+                    // Each value goes through the write-time redaction as
+                    // `arguments` do, and `redacted` says so (item 1 of the
+                    // architect's source read of #509). They come from the
+                    // stored row as it is, so an entry may be any JSON
+                    // value: an object has its `value` redacted, then goes
+                    // through the redaction whole, so a secret under any
+                    // other key is not kept either; any other entry is
+                    // redacted whole (B of the delta read, and its answer).
+                    for (key, entries) in
+                        [("positional", &site.positional), ("mapping", &site.mapping)]
+                    {
+                        if entries.is_empty() {
+                            continue;
+                        }
+                        let mut touched = false;
+                        let redone: Vec<Value> = entries
+                            .iter()
+                            .map(|entry| {
+                                if !entry.is_object() {
+                                    let (whole, redacted) = self.redact_arguments(entry);
+                                    touched |= redacted;
+                                    return whole;
+                                }
+                                let mut entry = entry.clone();
+                                if let Some(value) = entry.get_mut("value") {
+                                    let (redone, redacted) = self.redact_arguments(value);
+                                    touched |= redacted;
+                                    *value = redone;
+                                }
+                                let (whole, redacted) = self.redact_arguments(&entry);
+                                touched |= redacted;
+                                whole
+                            })
+                            .collect();
+                        data[key] = Value::Array(redone);
+                        if touched {
+                            data["redacted"] = json!(true);
+                        }
+                    }
                 }
                 data
             })
@@ -3882,6 +4046,169 @@ mod tests {
                 other => other.clone(),
             }
         }
+    }
+
+    /// B of the architect's delta read of #509 at `67cdeb25` (8077092496):
+    /// a site's `positional` and `mapping` reach the record as the stored
+    /// row holds them, so an entry may be any JSON value, not the
+    /// `{"value", "dynamic"}` object the engine writes. An object entry has
+    /// its `value` redacted; any other entry is redacted whole. A record
+    /// whose site has `"positional": ["<secret>", 5]` and a mapping that is
+    /// a bare `"<secret>"` is written, the secret redacted in both, with
+    /// `redacted: true`, and the writer goes on.
+    #[tokio::test]
+    async fn app_001_a_records_position_that_is_no_object_is_redacted_whole() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = SqliteStore::open(dir.path().join("journal.db"))
+            .await
+            .expect("store");
+        let journal = Journal::new(
+            Arc::new(store),
+            JournalConfig::default()
+                .secret_values(Arc::new(Canary))
+                .mac_key([5; 32]),
+        );
+        let run = "run_NOOBJ1";
+        journal
+            .run_started(RunRecord::without_script(run).mode("code"))
+            .await;
+        let site = SiteRecord {
+            line: 1,
+            column: 1,
+            context: "once".to_owned(),
+            depends: false,
+            bound: false,
+            dynamic: Vec::new(),
+            literal: true,
+            positional: vec![json!("ghp-secret"), json!(5)],
+            mapping: vec![json!("ghp-secret")],
+        };
+        journal
+            .approval(ApprovalRecord {
+                run_id: run.to_owned(),
+                approval_id: "apr_1".to_owned(),
+                kind: "plan".to_owned(),
+                text: "Plan approval needed".to_owned(),
+                items: vec![ApprovalRecordItem {
+                    item: 1,
+                    tool: "auth.login".to_owned(),
+                    arguments: json!({}),
+                    args: None,
+                    verdict: "ask".to_owned(),
+                    rules: Vec::new(),
+                    why: Vec::new(),
+                    sequence: None,
+                    site: Some(site),
+                }],
+                expires_at_ms: 60_000,
+                channel: Some("terminal".to_owned()),
+                approver: Some("local".to_owned()),
+                response: "deny".to_owned(),
+                latency_ms: 0,
+                plan: None,
+                delivery_failures: std::collections::BTreeMap::new(),
+            })
+            .await;
+        journal
+            .run_started(RunRecord::without_script("run_NOOBJ2").mode("direct"))
+            .await;
+        journal.flush().await.expect("flush");
+        let entries = journal.entries(run).await.expect("entries");
+        let approval = entries
+            .iter()
+            .find(|entry| entry.kind == EntryKind::Approval)
+            .unwrap_or_else(|| panic!("no `approval` record: {entries:?}"));
+        let item = &approval.data["items"][0];
+        assert_eq!(item["positional"], json!(["[REDACTED:gh]", 5]), "{item}");
+        assert_eq!(item["mapping"], json!(["[REDACTED:gh]"]), "{item}");
+        assert_eq!(item["redacted"], json!(true), "{item}");
+        assert!(
+            !approval.data.to_string().contains("ghp-secret"),
+            "{}",
+            approval.data
+        );
+        // The writer went on: a later run's record is stored.
+        let later = journal.entries("run_NOOBJ2").await.expect("entries");
+        assert_eq!(later.len(), 1, "{later:?}");
+    }
+
+    /// The architect's answer to B's question on #509: an object entry of a
+    /// site's `positional` or `mapping` has its `value` redacted, then goes
+    /// through the write-time redaction whole, so a secret under any other
+    /// key of a damaged or edited row is not kept either. A position
+    /// `{"value": 1, "note": "<secret>"}` is recorded with the note
+    /// redacted, its value as it is, and `redacted: true`.
+    #[tokio::test]
+    async fn app_001_a_records_position_with_a_secret_beside_its_value_is_redacted() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = SqliteStore::open(dir.path().join("journal.db"))
+            .await
+            .expect("store");
+        let journal = Journal::new(
+            Arc::new(store),
+            JournalConfig::default()
+                .secret_values(Arc::new(Canary))
+                .mac_key([5; 32]),
+        );
+        let run = "run_BESIDE";
+        journal
+            .run_started(RunRecord::without_script(run).mode("code"))
+            .await;
+        let site = SiteRecord {
+            line: 1,
+            column: 1,
+            context: "once".to_owned(),
+            depends: false,
+            bound: false,
+            dynamic: Vec::new(),
+            literal: true,
+            positional: vec![json!({"value": 1, "note": "ghp-secret"})],
+            mapping: Vec::new(),
+        };
+        journal
+            .approval(ApprovalRecord {
+                run_id: run.to_owned(),
+                approval_id: "apr_1".to_owned(),
+                kind: "plan".to_owned(),
+                text: "Plan approval needed".to_owned(),
+                items: vec![ApprovalRecordItem {
+                    item: 1,
+                    tool: "auth.login".to_owned(),
+                    arguments: json!({}),
+                    args: None,
+                    verdict: "ask".to_owned(),
+                    rules: Vec::new(),
+                    why: Vec::new(),
+                    sequence: None,
+                    site: Some(site),
+                }],
+                expires_at_ms: 60_000,
+                channel: Some("terminal".to_owned()),
+                approver: Some("local".to_owned()),
+                response: "deny".to_owned(),
+                latency_ms: 0,
+                plan: None,
+                delivery_failures: std::collections::BTreeMap::new(),
+            })
+            .await;
+        journal.flush().await.expect("flush");
+        let entries = journal.entries(run).await.expect("entries");
+        let approval = entries
+            .iter()
+            .find(|entry| entry.kind == EntryKind::Approval)
+            .unwrap_or_else(|| panic!("no `approval` record: {entries:?}"));
+        let item = &approval.data["items"][0];
+        assert_eq!(
+            item["positional"],
+            json!([{"value": 1, "note": "[REDACTED:gh]"}]),
+            "{item}"
+        );
+        assert_eq!(item["redacted"], json!(true), "{item}");
+        assert!(
+            !approval.data.to_string().contains("ghp-secret"),
+            "{}",
+            approval.data
+        );
     }
 
     /// Condition 1 of the architect's answer (a) on item 2 of #396: a

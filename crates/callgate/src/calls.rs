@@ -2293,6 +2293,87 @@ impl Calls {
         self.listings.lookup(server, tool).await
     }
 
+    /// The servers whose tool named `bare` can be called on this surface,
+    /// each with how ([`Ways`]), in config order, at most
+    /// [`MAX_HINTED_SERVERS`]: what a call by a bare tool name meant (the
+    /// comments on #228). Only a callable match counts (ruling 2 of
+    /// 2026-11-09 on #228; B2 of the architect's review of #251): not a
+    /// server `[servers]` excludes (CON-006), not a quarantined tool or one
+    /// a listing limit left out (CON-004), and not one its calling mode
+    /// (EXP-004) leaves no way to call here (a code-only tool where scripts
+    /// are not offered). A name the model's text cannot be quoted for has
+    /// none. Each server's kept listing is read, and nothing is sent to any
+    /// server for a hint: one with no listing kept is not hinted (B1 of the
+    /// architect's review of #251, A-3 of the delta read of it).
+    pub(crate) async fn offering(&self, bare: &str) -> Vec<(String, Ways)> {
+        if bare.is_empty() || !quotable(bare) {
+            return Vec::new();
+        }
+        let mut offering = Vec::new();
+        for server in self.servers() {
+            if offering.len() == MAX_HINTED_SERVERS {
+                break;
+            }
+            if self.excluded(server).is_some() {
+                continue;
+            }
+            if !matches!(
+                self.listings.lookup_kept(server, bare).await,
+                Lookup::Offered(..)
+            ) {
+                continue;
+            }
+            let ways = match self.mode(&format!("{server}.{bare}")) {
+                CallingMode::Both => Ways {
+                    direct: true,
+                    script: self.scripts,
+                },
+                CallingMode::CodeOnly => Ways {
+                    direct: false,
+                    script: self.scripts,
+                },
+                CallingMode::DirectOnly => Ways {
+                    direct: true,
+                    script: false,
+                },
+            };
+            if ways.direct || ways.script {
+                offering.push((server.clone(), ways));
+            }
+        }
+        offering
+    }
+
+    /// Of the functions a run's stubs name (`tools.names`: each
+    /// `module.function` with its `server.tool`), those a script can call,
+    /// in order: offered, and not direct only (EXP-004). What the type
+    /// check's bare-name hint may suggest (EXE-005), as the comments on #228
+    /// rule for hints. Each tool is looked up in the listing the run's
+    /// stubs were written from, as the script's calls are (Q2 on #275), so
+    /// a server with `ttlMs: 0` is not listed again for each of its tools.
+    pub(crate) async fn callable_from_code(
+        &self,
+        tools: &crate::listing::ScriptTools,
+    ) -> Vec<String> {
+        let mut callable = Vec::new();
+        for (function, tool) in &tools.names {
+            let Some((server, name)) = tool.split_once('.') else {
+                continue;
+            };
+            if self.excluded(server).is_some()
+                || self.mode(tool) == CallingMode::DirectOnly
+                || !matches!(
+                    self.lookup_in(&tools.listing, server, name).await,
+                    Ok(Lookup::Offered(..))
+                )
+            {
+                continue;
+            }
+            callable.push(function.clone());
+        }
+        callable
+    }
+
     /// The hash of the `callgate.lock` in force, for stub headers (CON-004).
     pub(crate) fn lock_hash(&self) -> Option<String> {
         self.listings.pins().hash()
@@ -2690,10 +2771,11 @@ impl Calls {
         lock(&self.plans).get(run_id).cloned()
     }
 
-    /// The labels of a plan's call site to `server`'s `tool` with
-    /// `arguments`, whose `dynamic` ones are known only when it runs
-    /// (APP-001): as a script's call to it would have them, where a `when`
-    /// on a dynamic argument counts as holding, and those labels on their
+    /// The labels of a plan's call site to `server`'s `tool` with keyword
+    /// `arguments`, whose `dynamic` ones are known only when it runs, and
+    /// every one of them when `opaque` (a position or a `**mapping`;
+    /// APP-001): as a script's call to it would have them, where a `when`
+    /// on an unknown argument counts as holding, and those labels on their
     /// own (`callgate_policy::labels::Resolved::preview_uses`).
     pub(crate) fn preview_labels(
         &self,
@@ -2701,10 +2783,11 @@ impl Calls {
         tool: &Tool,
         arguments: &Value,
         dynamic: &[String],
+        opaque: bool,
     ) -> (Vec<LabelUse>, Vec<String>) {
         self.labels
             .resolve(server, tool)
-            .preview_uses(arguments, Caller::Code, dynamic)
+            .preview_uses(arguments, Caller::Code, dynamic, opaque)
     }
 
     /// The gate's preview of `call` in `run`, with `unknowns` not known
@@ -4252,6 +4335,30 @@ impl Calls {
         }
     }
 
+    /// Records that run `run_id`'s script runs without its type check, and
+    /// why (EXE-005).
+    pub(crate) async fn type_check_skipped(&self, run_id: &str, cause: &'static str) {
+        self.journal.type_check_skipped(run_id, cause).await;
+    }
+
+    /// Records that run `run_id`'s script was checked but for the calls
+    /// through `servers`, whose stub sections the checker left out (D-3 of
+    /// the delta read of #251).
+    pub(crate) async fn type_check_left_out(&self, run_id: &str, servers: &[String]) {
+        self.journal.type_check_left_out(run_id, servers).await;
+    }
+
+    /// Records that run `run_id`'s script runs without its type check
+    /// because checks are paused, with the pause as it was (A-7 of the
+    /// delta read of #251).
+    pub(crate) async fn type_check_paused(
+        &self,
+        run_id: &str,
+        pause: callgate_journal::TypeCheckPause,
+    ) {
+        self.journal.type_check_paused(run_id, pause).await;
+    }
+
     /// Ends a script's run: its answer, what the script printed as the
     /// client was shown it (`None` when the worker failed), how the
     /// script failed in its worker, with the limit that stopped it
@@ -4736,6 +4843,60 @@ pub(crate) fn unknown_tool(name: &str, reason: &str, next: &str) -> ModelError {
         )
     };
     ModelError::new(ErrorCode::UnknownTool, what, reason, next)
+}
+
+/// The most servers a bare-name hint names (the comments on #228).
+pub(crate) const MAX_HINTED_SERVERS: usize = 5;
+
+/// The `next` of `unknown_tool` for a bare tool name that `servers` offer
+/// (the comments on #228): the names to call it by, as `form` writes a
+/// server's tool for how it is hinted (`K`, the surface's own), and `how`,
+/// where to call it; `None` when no server offers it.
+pub(crate) fn bare_name_next<K: Copy + PartialEq>(
+    bare: &str,
+    servers: &[(String, K)],
+    form: impl Fn(&str, &str, K) -> String,
+    how: impl Fn(K) -> &'static str,
+) -> Option<String> {
+    // The servers by how their tool is hinted, each group in the order its
+    // first server comes (B2 of the architect's review of #251).
+    let mut groups: Vec<(K, Vec<String>)> = Vec::new();
+    for (server, hint) in servers {
+        let name = format!("`{}`", form(server, bare, *hint));
+        match groups.iter_mut().find(|(group, _)| group == hint) {
+            Some((_, names)) => names.push(name),
+            None => groups.push((*hint, vec![name])),
+        }
+    }
+    let said: Vec<String> = groups
+        .iter()
+        .map(|(ways, names)| match names.as_slice() {
+            [one] => format!("{one}{}", how(*ways)),
+            several => format!("one of {}{}", several.join(", "), how(*ways)),
+        })
+        .collect();
+    (!said.is_empty()).then(|| format!("Call {}.", said.join("; or ")))
+}
+
+/// How a tool can be called on a surface (B2 of the architect's review of
+/// #251): directly (`call_tool`, or by its name in passthrough), from a
+/// script, or both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Ways {
+    pub(crate) direct: bool,
+    pub(crate) script: bool,
+}
+
+/// Where code mode's hint says to call a tool of `ways`, named
+/// `server.tool`: with `call_tool`, from a script, or either. `hybrid`'s
+/// direct tools say the same of a tool they cannot call by a direct name
+/// (A-1 of the delta read of #251).
+pub(crate) fn code_mode_how(ways: Ways) -> &'static str {
+    match (ways.direct, ways.script) {
+        (true, true) => " with `call_tool`, or from a script",
+        (true, false) => " with `call_tool`",
+        _ => " from a script",
+    }
 }
 
 /// A direct call to `tool` (`server.tool`), which is code only (EXP-004).
@@ -7613,6 +7774,8 @@ mod tests {
                 depends: false,
                 bound: true,
                 dynamic: Vec::new(),
+                positional: Vec::new(),
+                mapping: Vec::new(),
             },
             literal: true,
             dynamic: Vec::new(),

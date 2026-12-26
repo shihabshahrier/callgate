@@ -669,14 +669,14 @@ impl Compiled {
             return false;
         }
         let reads = &self.reads;
-        // An opaque key (`**`, `#1`) leaves every argument unknown.
-        let arguments = !unknowns.arguments.is_empty()
-            && (reads.all_args
-                || (unknowns.every_argument() && !reads.args.is_empty())
-                || reads
-                    .args
-                    .iter()
-                    .any(|key| unknowns.arguments.contains(key)));
+        // An argument known under no name leaves every argument unknown.
+        let arguments = (unknowns.opaque && (reads.all_args || !reads.args.is_empty()))
+            || (!unknowns.arguments.is_empty()
+                && (reads.all_args
+                    || reads
+                        .args
+                        .iter()
+                        .any(|key| unknowns.arguments.contains(key))));
         let run_taint = !unknowns.run_taint.is_empty()
             && (reads.run_taint_whole
                 || reads
@@ -964,11 +964,14 @@ fn condition_needs(root: &cel::IdedExpr) -> Needs {
 /// script runs.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Unknowns {
-    /// The arguments whose values are dynamic, by key. A key that stands
-    /// for arguments known under no key, `**` (a `**mapping`) or a
-    /// position (`#1`), makes every argument unknown ([`opaque_key`];
-    /// finding 2 of the review of #288).
+    /// The keyword arguments whose values are dynamic, by name.
     pub arguments: Vec<String>,
+    /// Whether some argument is known under no name: a position, a
+    /// `**mapping`, or a keyword given twice. Then every argument is
+    /// unknown (finding 2 of the review of #288). It is the site's own
+    /// fact, never read from a key's text, so no property name can stand
+    /// for it (APP-001, #403).
+    pub opaque: bool,
     /// The labels a `when` entry adds only on a dynamic argument: counted
     /// as added, but not known to be.
     pub labels: Vec<String>,
@@ -984,26 +987,11 @@ pub struct Unknowns {
 }
 
 impl Unknowns {
-    /// Whether no argument is known under its key: one of
-    /// [`arguments`](Self::arguments) is an [`opaque_key`].
+    /// Whether no argument is known under its name
+    /// ([`opaque`](Self::opaque)).
     pub fn every_argument(&self) -> bool {
-        every_argument_unknown(&self.arguments)
+        self.opaque
     }
-}
-
-/// Whether `key`, a plan site's argument key, stands for arguments known
-/// under no key: `**` for a `**mapping`, or a position such as `#1`.
-pub fn opaque_key(key: &str) -> bool {
-    key == "**"
-        || key.strip_prefix('#').is_some_and(|position| {
-            !position.is_empty() && position.bytes().all(|b| b.is_ascii_digit())
-        })
-}
-
-/// Whether `dynamic`, a preview's unknown argument keys, holds an
-/// [`opaque_key`]: then every argument is unknown.
-pub(crate) fn every_argument_unknown(dynamic: &[String]) -> bool {
-    dynamic.iter().any(|key| opaque_key(key))
 }
 
 /// A plan preview's evaluation of a call (APP-001).
@@ -3739,7 +3727,9 @@ mod tests {
     /// positional arguments has arguments the preview does not know under
     /// any key. A rule that reads `args.amount` then depends on a runtime
     /// value; it is never a certain deny because the preview's arguments
-    /// lack the key.
+    /// lack the key. The site says so by its kind, `opaque` (#403): its
+    /// preview's arguments are its keywords only, and no key's text stands
+    /// for it.
     #[test]
     fn app_001_a_spread_or_positional_argument_makes_every_key_unknown() {
         let policy = Policy::new(vec![
@@ -3749,19 +3739,19 @@ mod tests {
                 .when("args.amount > 1000"),
         ])
         .expect("valid");
+        // `shop.refund(**params)`, `shop.refund('o-1', 5)` and
+        // `shop.refund(order, note='n')`: the keywords, and the dynamic ones.
         for (args, unknown) in [
-            (serde_json::json!({"**": "dynamic(params)"}), "**"),
-            (serde_json::json!({"#1": "o-1", "#2": 5}), "#1"),
-            (
-                serde_json::json!({"#1": "dynamic(order)", "#2": "dynamic(amount)"}),
-                "#2",
-            ),
+            (serde_json::json!({}), Vec::new()),
+            (serde_json::json!({}), Vec::new()),
+            (serde_json::json!({"note": "n"}), vec!["note".to_owned()]),
         ] {
             let call = CallFacts::new("shop.refund", args.clone())
                 .sources(Vec::<String>::new())
                 .sinks(Vec::<String>::new());
             let unknowns = Unknowns {
-                arguments: vec![unknown.to_owned()],
+                arguments: unknown,
+                opaque: true,
                 labels: Vec::new(),
                 run_calls: true,
                 ..Unknowns::default()
@@ -3772,6 +3762,27 @@ mod tests {
                 "{args}: a certain deny by {:?}",
                 preview.evaluation.rule
             );
+        }
+        // A property named `#1` or `**` is a keyword like any other: a site
+        // that passes it, and nothing known under no name, is decided.
+        for key in ["#1", "**"] {
+            let policy = Policy::new(vec![
+                Rule::new("refunds", Verdict::Ask).tools(["shop.refund"]),
+                Rule::new("odd", Verdict::Deny)
+                    .tools(["shop.refund"])
+                    .when(format!(r#"args["{key}"] == "x""#)),
+            ])
+            .expect("valid");
+            let call = CallFacts::new("shop.refund", serde_json::json!({ key: "x" }))
+                .sources(Vec::<String>::new())
+                .sinks(Vec::<String>::new());
+            let unknowns = Unknowns {
+                run_calls: true,
+                ..Unknowns::default()
+            };
+            let preview = policy.preview(&call, &unknowns);
+            assert_eq!(preview.evaluation.verdict, Verdict::Deny, "{key}");
+            assert!(!preview.depends, "{key}: depends");
         }
     }
 }

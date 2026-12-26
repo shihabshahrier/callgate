@@ -2048,23 +2048,55 @@ mod tests {
         }
     }
 
-    /// APP-004, F6 of the review of #289: two keys that show as the same
-    /// text offer no grant, so the flat form has no `grant`, `scope`,
-    /// `expires` or `keep.`.
+    /// APP-004, F6 of the review of #289, and A of the architect's delta
+    /// read of #509 at `67cdeb25` (8077092496): a key's shown name is
+    /// one-to-one, so each pair of keys that showed as one text, or could be
+    /// made to, is shown apart. The body has both arguments, and the flat
+    /// form offers a grant with both keys left free: neither is shown as it
+    /// is, so neither has a `keep.` box. The pairs: `k<ESC>` and the text
+    /// `k\u{1b}`; two keys alike in their first 200 characters; a key cut at
+    /// its 192nd unit (U+10FFFF shows as 10 characters) and the 200
+    /// characters an 8-digit cut showed for it.
     #[test]
-    fn app_004_the_flat_form_offers_no_grant_when_two_keys_show_the_same() {
-        let mut row = row();
-        row.items[0].detail = json!({"verdict": "ask", "scopes": ["run", "conversation"],
-            "arguments": {"k\u{1b}": "a", "k\\u{1b}": "b"}});
-        let schema = requested_schema(&row);
-        let properties = schema["properties"].as_object().expect("properties");
-        let names: Vec<&str> = properties.keys().map(String::as_str).collect();
-        assert_eq!(names, ["answer"], "{schema}");
-        assert_eq!(
-            properties["answer"]["enum"],
-            json!(["approve", "deny"]),
-            "{schema}"
-        );
+    fn app_004_the_flat_form_offers_keys_once_shown_alike_left_free() {
+        use sha2::Digest as _;
+        let base = "k".repeat(200);
+        let cut = format!("{}\u{10ffff}tail", "k".repeat(191));
+        let digest8: String = sha2::Sha256::digest(cut.as_bytes())
+            .iter()
+            .take(4)
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let pairs = [
+            ("k\u{1b}".to_owned(), "k\\u{1b}".to_owned()),
+            (format!("{base}1"), format!("{base}2")),
+            (cut.clone(), format!("{}…{digest8}", "k".repeat(191))),
+        ];
+        for (one, two) in &pairs {
+            let case = format!("{one:?} and {two:?}");
+            let mut row = row();
+            row.items[0].detail = json!({"verdict": "ask", "scopes": ["run", "conversation"],
+                "arguments": {one.as_str(): "a", two.as_str(): "b"}});
+            let body = crate::approvals::body::request_body(&row);
+            assert_eq!(
+                body["items"][0]["arguments"]
+                    .as_object()
+                    .map(serde_json::Map::len),
+                Some(2),
+                "{case}: one argument shown for two: {body}"
+            );
+            let schema = requested_schema(&row);
+            let properties = schema["properties"].as_object().expect("properties");
+            assert_eq!(
+                properties["answer"]["enum"],
+                json!(["approve", "deny", "grant"]),
+                "{case}: {schema}"
+            );
+            assert!(
+                properties.keys().all(|name| !name.starts_with("keep.")),
+                "{case}: a key shown other than it is has a box: {schema}"
+            );
+        }
     }
 
     /// The tester's nit at `98d76660` on #289: the flat form refuses, where
@@ -2072,9 +2104,11 @@ mod tests {
     /// the engine is not the first to refuse them.
     #[test]
     fn app_004_the_flat_form_refuses_a_grant_it_did_not_offer() {
+        // An item whose offer the request left out (to stay under the
+        // callback's limit) lists its scopes and offers no grant.
         let mut none = row();
         none.items[0].detail = json!({"verdict": "ask", "scopes": ["run", "conversation"],
-            "arguments": {"k\u{1b}": "a", "k\\u{1b}": "b"}});
+            "arguments": {"order": "o-1"}, "offer_left_out": true});
         for answer in [
             json!({"answer": "grant"}),
             json!({"answer": "grant", "scope": "conversation", "expires": "1h"}),
@@ -2895,6 +2929,8 @@ mod tests {
                 depends: false,
                 bound: true,
                 dynamic: Vec::new(),
+                positional: Vec::new(),
+                mapping: Vec::new(),
             },
             literal: true,
             dynamic: Vec::new(),
