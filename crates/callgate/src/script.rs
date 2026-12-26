@@ -7942,6 +7942,7 @@ pub(crate) fn failure_kind(kind: FailureKind) -> Option<&'static str> {
         FailureKind::Limit => "limit",
         FailureKind::Internal => "internal",
         FailureKind::TooDeep => return None,
+        FailureKind::PastBound => todo!("#518"),
     })
 }
 
@@ -8030,6 +8031,7 @@ fn failed(
             "Do less in one script: fewer calls, smaller values, or print only what you need.",
         ),
         FailureKind::TooDeep => return error_result(&too_deep(run_id, message)),
+        FailureKind::PastBound => todo!("#518"),
         FailureKind::Syntax => (
             ErrorCode::ScriptError,
             format!("The script does not parse{place}: {}", stop(message)),

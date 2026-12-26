@@ -221,6 +221,16 @@ pub enum PlanError {
     TooLarge,
 }
 
+impl PlanError {
+    /// The plan's refusal of a script past the pre-scan's bound `exceeded`:
+    /// what the extractor answers, and what the host answers when a worker
+    /// refused the script for it (#518).
+    pub fn past(exceeded: Exceeded) -> PlanError {
+        let _ = exceeded;
+        todo!("#518")
+    }
+}
+
 impl std::fmt::Display for PlanError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {

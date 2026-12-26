@@ -36,6 +36,9 @@ pub(crate) struct FutureCalls {
     /// The script's tree depth, when it is deeper than [`crate::MAX_DEPTH`]
     /// (#495): such a tree is not walked, and the worker refuses the script.
     too_deep: Option<usize>,
+    /// The pre-scan's bound the script is past (#518): such a script is
+    /// never parsed, and the worker refuses it.
+    past: Option<callgate_proto::prescan::Exceeded>,
 }
 
 impl FutureCalls {
@@ -80,6 +83,7 @@ impl FutureCalls {
         Self {
             ranges: found.ranges,
             too_deep: None,
+            past: None,
         }
     }
 
@@ -87,6 +91,11 @@ impl FutureCalls {
     /// then it has no futures, and the worker answers it with its depth.
     pub(crate) fn too_deep(&self) -> Option<usize> {
         self.too_deep
+    }
+
+    /// The pre-scan's bound the script is past, when it is (#518).
+    pub(crate) fn past_bound(&self) -> Option<callgate_proto::prescan::Exceeded> {
+        todo!("#518")
     }
 
     /// Whether the call at bytes `start..end` is a future.

@@ -159,6 +159,46 @@ impl std::fmt::Display for Exceeded {
     }
 }
 
+impl Exceeded {
+    /// The bound's name, as a worker's refusal names it (#518): `nesting`,
+    /// `operators`, `postfix`, `depth` or `tokens`.
+    pub fn name(self) -> &'static str {
+        todo!("#518")
+    }
+
+    /// The bound [`Exceeded::name`] names `name`, if any.
+    pub fn named(name: &str) -> Option<Exceeded> {
+        let _ = name;
+        todo!("#518")
+    }
+}
+
+impl Bounds {
+    /// The bound of these that `exceeded` names.
+    pub fn of(&self, exceeded: Exceeded) -> usize {
+        let _ = exceeded;
+        todo!("#518")
+    }
+}
+
+/// What a worker says of a script [`prescan`] refused at `bounds` (#518):
+/// the bound's name and the count it reached, `<bound> <count>`. The scan
+/// stops at the first token past a bound, so the count is the bound plus
+/// one.
+pub fn refusal_text(exceeded: Exceeded, bounds: &Bounds) -> String {
+    let _ = (exceeded, bounds);
+    todo!("#518")
+}
+
+/// The bound a worker's refusal names, read strictly (#518): `Some` only
+/// for `<bound> <count>`, a name [`Exceeded::name`] gives, one space and a
+/// count in canonical decimal, past that bound of `bounds` and at most
+/// `most`, the highest count a script of the size limit can reach.
+pub fn read_refusal(text: &str, bounds: &Bounds, most: usize) -> Option<Exceeded> {
+    let _ = (text, bounds, most);
+    todo!("#518")
+}
+
 /// What one bracket level has counted.
 #[derive(Debug, Default, Clone, Copy)]
 struct Level {

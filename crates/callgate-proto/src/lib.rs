@@ -366,6 +366,11 @@ pub enum FailureKind {
     /// The script's syntax tree is deeper than callgate reads, so it was not
     /// run (#495): `message` is the depth, in decimal.
     TooDeep,
+    /// The script is past one of the pre-scan's bounds, the plan's
+    /// ([`prescan::Bounds::PLAN`]), so it was neither parsed nor run (#518):
+    /// `message` is the bound's name and the count it reached,
+    /// `<bound> <count>` ([`prescan::refusal_text`]).
+    PastBound,
 }
 
 /// The outcome of one tool call: `{"value": ...}` or
