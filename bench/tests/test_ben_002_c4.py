@@ -215,7 +215,9 @@ def test_ben_002_c4_manifest_names_the_reference_runtime_and_its_version(tmp_pat
     assert runtime["name"] == "anthropic programmatic tool calling", runtime
     assert runtime["tool"] == CODE_EXECUTION, runtime
     (request,) = requests
-    assert runtime["anthropic_version"] == request.headers["anthropic-version"], runtime
+    # The version C4 sent is recorded with every condition's (#442's ruling).
+    versions = manifest["api_versions"]
+    assert versions["C4"][MODEL_IDS[ANTHROPIC]] == request.headers["anthropic-version"], versions
 
 
 # ---- criterion 4: the budget and the dry run --------------------------------------------------
