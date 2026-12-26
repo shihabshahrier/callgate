@@ -6,7 +6,7 @@ Status: pre-alpha, Phase 2 (see `docs/roadmap.md`).
 
 ## Read before working
 
-1. `docs/engineering/workflow.md`: roles (owner, architect, builder, tester), the feature flow, rules for agents.
+1. `docs/engineering/workflow.md`: roles (owner, architect, builder, tester, reviewer), the feature flow, review depth, rules for agents.
 2. `docs/engineering/testing.md`: test-first rules, test layers, commands, build hygiene.
 3. `docs/product/requirements.md`: every feature has an ID (for example `GAT-004`) and acceptance criteria.
 4. The architecture doc for the area you touch: `docs/architecture/{overview,gate,runtime,data,interface,decisions}.md`.

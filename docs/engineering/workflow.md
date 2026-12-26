@@ -12,8 +12,9 @@ callgate is built by one human owner and several Claude Code sessions. This file
 | **Architect** | A Claude Code session | Writes and updates specs, breaks work into issues, answers spec questions, reviews design, **squash-merges** pull requests after green CI and tester review, keeps the other sessions' queues full across phases | Long builds |
 | **Builder** | One or more Claude Code sessions, each in its own worktree | Implements features until the tester's failing tests pass | Edits tests written by the tester without a flagged commit; merges; publishes |
 | **Tester** | A Claude Code session in its own worktree | Writes failing tests from requirement IDs before implementation; reviews builder pull requests; runs red-team, fuzzing and benchmark jobs | Writes implementation code for a feature it is testing |
+| **Reviewer** | A Claude Code session in its own worktree (since 2026-12-27) | Gives every pull request its second read of the source: every way out of each state the change touches, the rules in `CLAUDE.md`, wrong results, and whether each criterion has a test that fails without the source | Writes source or tests on anyone's branch; commits, pushes or merges |
 
-The tester and the builders are separate sessions with separate contexts: the agent that writes a test has not seen the implementation, so the test checks the requirement rather than the code. When a builder has to write a test (a fix found in review, say), another session reads it before it counts.
+The tester and the builders are separate sessions with separate contexts: the agent that writes a test has not seen the implementation, so the test checks the requirement rather than the code. When a builder has to write a test (a fix found in review, or a defect with a known failing case), the tester reads it before it counts. The reviewer is a third context: it has written neither the test nor the source it reads.
 
 ## The dev box
 
@@ -38,6 +39,7 @@ The builder and tester sessions run on one Linux development machine, "the dev b
  3 green      builder     same branch, implements until tests pass
  4 refactor   builder     cleans up with tests green
  5 review     tester      reviews implementation against the requirement
+              reviewer    second read of the source
               architect   reviews design and docs
  6 merge      architect   squash-merges to main
 ```
@@ -45,13 +47,24 @@ The builder and tester sessions run on one Linux development machine, "the dev b
 Rules for each step:
 
 1. **Spec.** The issue states the requirement ID, acceptance criteria, the spec section, and anything out of scope. If the tester or builder finds the spec ambiguous, they ask on the issue instead of guessing.
-2. **Red.** The tester's first commits on the branch touch only test code, fixtures and snapshots. Each test name carries the requirement ID (`gat_004_trifecta_needs_approval`). The tester pushes and confirms the tests fail for the right reason (not a compile error in unrelated code).
+2. **Red.** For requirement work, the tester's first commits on the branch touch only test code, fixtures and snapshots. For a defect with a known failing case, the builder writes the failing test as its own first commit, named after the requirement, and the tester reads it in the pull request. Each test name carries the requirement ID (`gat_004_trifecta_needs_approval`). The tester pushes and confirms the tests fail for the right reason (not a compile error in unrelated code).
 3. **Green.** The builder makes the tests pass with the simplest correct implementation. If a test looks wrong, the builder does not edit it silently: it either asks on the issue or makes a separate commit whose message starts with `test-change:` and explains why; the tester must approve that commit in review.
 4. **Refactor.** Allowed only with every test green.
-5. **Review.** The tester checks that the implementation meets the requirement, not just the tests, and adds tests for gaps found. The architect checks the design, the docs and the threat model.
-6. **Merge.** Only the architect merges to `main` (owner decision, 2026-11-01), and only with CI green, the tester's review and the architect's design review done. Squash merge, subject `GAT-004: run taint (#123)`, keeping GitHub's default body so the commits' `Signed-off-by` lines stay in the squash commit (the DCO job checks the pull-request commits). The owner can review any merged pull request and revert it.
+5. **Review.** The tester checks that the implementation meets the requirement, not just the tests, and adds tests for gaps found. The reviewer reads the source at the pull request's head and posts one comment, `[reviewer, second read] <commit>: nothing fails` or its findings, each with the case that fails. The architect checks the design, the docs and the threat model. How deep each read goes is in [Review depth](#review-depth-and-what-holds-a-pull-request).
+6. **Merge.** Only the architect merges to `main` (owner decision, 2026-11-01), and only with CI green, the tester's review, the reviewer's second read and the architect's design review done. Pull requests that have all three go into CI together, as one combined run, and are merged on it one after another. Squash merge, subject `GAT-004: run taint (#123)`, keeping GitHub's default body so the commits' `Signed-off-by` lines stay in the squash commit (the DCO job checks the pull-request commits). The owner can review any merged pull request and revert it.
 
 The sessions run as a pipeline: while a builder implements feature N, the tester writes tests for feature N+1. When a phase's work is merged, the tester runs the phase's end-to-end test (the roadmap gate); once it passes, the architect loads the next phase's queue without waiting.
+
+## Review depth and what holds a pull request
+
+These rules date from 2026-12-27. Before them every finding held its pull request and every area was read at full depth, and the list of open work stopped shrinking.
+
+- **Five critical areas get full depth:** the gate and policy, approvals, the journal, the executor and worker, and secrets. There the builder posts a design note on the issue before writing source (15 lines at most: the states, every way out of each one, including suspend, resume, replay, kill, a second `serve` and stopping, and what the client is told), and the architect answers it before the build. Elsewhere (bench, conformance, CLI text, docs, CI, packaging) one read for wrong results and broken rules is enough.
+- **Lanes.** Each builder owns areas of the tree, listed on the phase's tracking issue, so two builders do not change the same files in the same week.
+- **Size.** A pull request changes about 400 lines of source at most. A larger change is split along its steps.
+- **Ready for batch.** The author says it when the branch is merged with `main`, built and tested, and the pull request lists each way out with its test and at least two mutants a criterion, and when the tester's read, the reviewer's second read and the architect's yes are all on its head.
+- **What a finding may hold.** A finding holds a pull request only when it is about that pull request's own issue. A defect found outside it becomes an issue of its own only if it is a crash, a security hole, a wrong result or a flaky gate test; anything else is one line under "notes, no change asked".
+- **What holds a release.** v0.1 is held only by a crash, a security hole, a wrong result or record, a way round the gate, or something the launch needs in order to exist: packages, licenses, docs that are true, CI (roadmap D10). Everything else goes to the "After v0.1" milestone and ships as a known issue, listed in the release notes.
 
 ## Definition of done
 
@@ -79,4 +92,4 @@ A pull request is done when:
 
 - The architect hands work to the sessions by pointing them at an issue: "Pick up #12 (GAT-004). You are the tester." Each session reads `CLAUDE.md`, the issue, and the linked spec.
 - Status lives on the issue and pull request, not in chat, so any session (or the owner) can pick up where another left off.
-- The sessions post through one GitHub login, so every comment of theirs starts with the role: `[builder]`, `[tester]`, `[architect]`. Comments and commits never name hosts, accounts, addresses or anything else about the private setup.
+- The sessions post through one GitHub login, so every comment of theirs starts with the role: `[builder]`, `[tester]`, `[reviewer]`, `[architect]`. Comments and commits never name hosts, accounts, addresses or anything else about the private setup.
