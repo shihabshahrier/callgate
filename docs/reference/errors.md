@@ -431,6 +431,16 @@ A script that reaches the worker without a plan (no approval channel, or a store
 script_error: The script was not run: it nests too deep: its syntax tree is 22001 levels deep, more than 22000. Every script's tool calls are read before it runs, and this one cannot be read. Split the work into smaller, simpler scripts.
 ```
 
+Before it parses a script, the worker runs the plan's own token pre-scan, at the plan's bounds (#518). So a script with no plan is refused for what the plan refuses: more than 200 levels of brackets and blocks, a statement that chains more than 10,000 operators or 10,000 attributes, calls and subscripts, or a tree the scan finds deeper than 22,000 levels. The answer is the plan's own, word for word, as for the depth above:
+
+```text
+script_error: The script was not run: it nests too deep: more than 200 levels of brackets and blocks, or a syntax tree more than 22000 levels deep. Every script's tool calls are read before it runs, and this one cannot be read. Split the work into smaller, simpler scripts.
+```
+
+```text
+script_error: The script was not run: one of its statements chains more than 10000 operators. Every script's tool calls are read before it runs, and this one cannot be read. Split the work into smaller, simpler scripts.
+```
+
 ### limit_exceeded
 
 The script hit one of its run's limits (EXE-003) and callgate stopped it. The message names the limit and the configured value it passed (`wall_ms`, `cpu_ms`, `memory_mb`, `calls_per_run`, `recursion`, `run_results_mb`, the 16 MiB output cap, the 8 MiB message size, or for suspensions `calls_per_run` + 1000). For `run_results_mb` (DAT-002), it also names the call whose result passed the limit: that result never reached the script, and no later call was made. In an `asyncio.gather`, the calls gathered with it go out together, so some may have been made already and may have run: the message then says so instead (K5 of the review of #285). `details` and the second text block are as for `script_error`; the second block holds what the script printed, cut at `output_kb`. Every limit but `recursion` is final: catching its error in the script does not save the run. A script may catch `RecursionError`, as in CPython (#126), so a `recursion` answer says the error was not caught.
