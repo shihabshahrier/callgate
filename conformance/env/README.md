@@ -1,0 +1,99 @@
+# conformance/env: the disposable VM a run happens in
+
+A published conformance run happens in a fresh Ubuntu 24.04 x86_64 VM built
+from the pinned definition here, never on the host (SPEC.md section 7.4;
+criterion 8 of #236). The suite's `run` refuses to start without the VM's
+marker, `/etc/callgate-conformance-vm`.
+
+- `image.toml` pins the inputs, each by URL and SHA-256: the Ubuntu cloud
+  image of one dated release, and uv. It also pins the Python version uv
+  installs. An input that does not hash to its pin is refused and removed.
+  Nothing fetched is committed.
+- `uv run conformance-vm` (`callgate_conformance.vm`) builds the image and
+  runs the suite in it.
+
+## What you need
+
+- Linux x86_64 with KVM: `/dev/kvm`, with your user in the `kvm` group.
+- QEMU (`qemu-system-x86_64`, `qemu-img`) and `cloud-localds` (Ubuntu:
+  `qemu-system-x86 qemu-utils cloud-image-utils`).
+  `CONFORMANCE_QEMU` and `CONFORMANCE_QEMU_IMG` name other binaries.
+- uv, which runs the module on Python 3.12; the suite needs nothing else.
+- A network for the build only. A run has none.
+
+## Build the image, once
+
+```sh
+cd conformance
+uv run conformance-vm build    # --out <image>, default ~/.cache/callgate-conformance/provisioned.qcow2
+```
+
+The build:
+- fetches and checks the base image;
+- copies it to a qcow2 image grown by 8 GB;
+- boots it once under KVM, with a network for this boot only. Its
+  cloud-init:
+  - adds the user `conformance`;
+  - installs the pinned uv (checked against its hash) and, through uv,
+    the pinned Python;
+  - writes the marker and enables the unit that runs a conformance run
+    at each later boot;
+  - turns cloud-init off and powers off.
+- writes beside the image a `.json` record of the pins it installed, how
+  long it took and the image's size.
+
+The build refuses to start when it would leave less than 8 GB of disk free.
+
+Measured on 2026-12-26, under KVM with 2 CPUs and 4 GiB:
+- **Time:** the build took about 3.5 minutes. That was the base's download,
+  its conversion and a boot of 136 s, which includes fetching uv and Python.
+- **Disk:** it keeps 2.6 GB: the base (580 MB, in the cache) and the
+  provisioned image (1.9 GB).
+
+## Run the suite against callgate
+
+Build callgate's binaries on the host at the commit under test. No release
+exists, so the VM gets these binaries:
+
+```sh
+cargo build --release --locked -p callgate-cli -p callgate-schema \
+    --bin callgate --bin callgate-worker --bin callgate-schema-worker
+cd conformance
+uv run conformance-vm run --binaries ../target/release --results <results dir> --seed <seed>
+```
+
+A run:
+- makes a fresh overlay on the provisioned image;
+- boots it under KVM, with 2 CPUs, 4 GiB of memory and no network
+  (`--cpus` and `--memory` change the bounds);
+- shares two directories with the VM, both over 9p:
+  - the run's inputs, read-only: copies of the three binaries, of the
+    suite (its tests and results left out), and of the script that runs it;
+  - the results directory, the only writable share.
+- In the VM, the suite runs as the user `conformance`, in scripted mode,
+  with callgate's adapter and the default profile, 3 repetitions
+  (`--profile`, `--repetitions`). What it wrote, its log (`vm-run.log`)
+  and its exit code (`exit-code`) are copied into the results directory,
+  and the VM powers off.
+- `vm-serial.log` in the results directory is the VM's console.
+
+The overlay and every scratch file are deleted on every exit, a failure,
+the time limit (3 hours, `--timeout`) and a signal included. Nothing of the
+host goes in: no home directory, key or token, and no host path but the two
+shares. Scripted mode needs no model key. A run refuses to start when its
+overlay, 4 GB at most, and its inputs would leave less than 8 GB free.
+
+`--dry-run` prints the QEMU command line as JSON and makes nothing.
+
+A whole run (33 checks, 3 repetitions) is timed at the Phase 2 gate run (#236).
+
+## Tests
+
+`tests/test_ben_005_env.py` covers the parts that boot no VM:
+- the pins, and the hash check;
+- the dry run's command line;
+- what is shared;
+- the cleanup after a failure and after a signal, with stand-ins for QEMU;
+- the disk rule.
+
+CI boots no VM. The Phase 2 gate run (#236, criteria 6 to 8) boots one.

@@ -1,0 +1,616 @@
+"""The disposable VM a conformance run happens in (SPEC.md section 7.4;
+criterion 8 of #236, as the architect's seven points there ask for it).
+
+``build`` makes the provisioned image once, from the pins in
+``conformance/env/image.toml``:
+- The Ubuntu 24.04 x86_64 cloud image is fetched and checked against its
+  SHA-256, and refused on a mismatch.
+- The image is booted once, with a network for that boot only. Its
+  cloud-init installs the pinned uv and Python, writes the marker
+  ``/etc/callgate-conformance-vm``, and enables the unit that runs a
+  conformance run at each later boot.
+- The build writes beside the image a record of what it installed.
+
+``run`` takes the directory of callgate's binaries built at the commit
+under test and a results directory:
+- It makes a fresh overlay on the provisioned image.
+- It boots the overlay under KVM, with bounded CPU and memory and no
+  network. Two 9p shares go in: the run's inputs, read-only (the
+  binaries, the suite and the script that runs it), and the results
+  directory, the only writable one.
+- The VM runs the suite in scripted mode and copies what it wrote into
+  the results directory.
+- The overlay and every scratch file are deleted on every exit: a failure,
+  a timeout or a signal.
+
+Nothing of the host goes in: no home directory, key or token, and no
+host path but the two shares. Each step refuses to start when the disk
+left after it would be under the 8 GB line, and says the numbers.
+
+Stand-ins replace the host's tools in tests: ``CONFORMANCE_QEMU``,
+``CONFORMANCE_QEMU_IMG``, ``CONFORMANCE_VM_SCRATCH`` (where runs make their
+scratch directories) and ``CONFORMANCE_VM_FREE_BYTES`` (the disk the rule
+reads). Standard library only, as the rest of the suite.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import time
+import tomllib
+import urllib.parse
+import urllib.request
+from dataclasses import dataclass
+from pathlib import Path
+
+SUITE = Path(__file__).resolve().parents[2]
+ENV = SUITE / "env"
+GIB = 1 << 30
+# The box's stop line (workflow.md): no step leaves less disk than this.
+DISK_LINE_BYTES = 8 * GIB
+# What a run's overlay may grow to, beside its inputs: the suite's
+# scratch, callgate's journals and the results, inside the VM.
+OVERLAY_NEEDS_BYTES = 4 * GIB
+# What a build needs: the base, the provisioned image (grown by
+# `IMAGE_GROWTH`) and the seed.
+BUILD_NEEDS_BYTES = 6 * GIB
+IMAGE_GROWTH = "+8G"
+# What the VM may use.
+CPUS = 2
+MEMORY_MIB = 4096
+# How long a build boot and a run may take before they are stopped.
+BUILD_TIMEOUT_S = 30 * 60
+RUN_TIMEOUT_S = 3 * 60 * 60
+BINARIES = ("callgate", "callgate-worker", "callgate-schema-worker")
+# What of the suite goes into the VM: what runs, not its tests or results.
+SUITE_PARTS = (
+    "src",
+    "adapters",
+    "probes",
+    "refharness",
+    "scenarios",
+    "pyproject.toml",
+    "uv.lock",
+    "SPEC.md",
+    "README.md",
+)
+LEFT_OUT = shutil.ignore_patterns("__pycache__", "*.pyc", ".pytest_cache", ".venv", "results")
+# What the build boot prints last on the serial console when it worked.
+PROVISIONED = "callgate-conformance: provisioned"
+
+
+class Refused(Exception):
+    """A step that does not start, or an input that is not used, and why."""
+
+
+@dataclass(frozen=True)
+class Pin:
+    """A pinned input: where it is fetched from, and its SHA-256."""
+
+    url: str
+    sha256: str
+
+
+def pins(path: Path = ENV / "image.toml") -> dict:
+    """The pinned inputs of ``conformance/env/image.toml``."""
+    return tomllib.loads(path.read_text(encoding="utf-8"))
+
+
+def cache() -> Path:
+    base = os.environ.get("XDG_CACHE_HOME") or str(Path.home() / ".cache")
+    return Path(base) / "callgate-conformance"
+
+
+# ---- pinned inputs ---------------------------------------------------------------------------
+
+
+def sha256_of(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as file:
+        for chunk in iter(lambda: file.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def check_image(path: Path, sha256: str) -> None:
+    """Refuses ``path`` unless it hashes to ``sha256``."""
+    actual = sha256_of(path)
+    if actual != sha256:
+        raise Refused(f"{path} hashes to {actual}, not to the pinned {sha256}: it is not used")
+
+
+def fetch_base(pin: Pin, directory: Path) -> Path:
+    """``pin``'s file in ``directory``, fetched when it is not there yet, and
+    checked against its hash either way. A file that does not hash to the
+    pin is removed and refused."""
+    directory.mkdir(parents=True, exist_ok=True)
+    name = Path(urllib.parse.urlparse(pin.url).path).name or "download"
+    target = directory / f"{pin.sha256[:16]}-{name}"
+    if target.exists():
+        try:
+            check_image(target, pin.sha256)
+        except Refused:
+            target.unlink()
+            raise
+        return target
+    partial = directory / f"{target.name}.part"
+    try:
+        with urllib.request.urlopen(pin.url, timeout=60) as response, partial.open("wb") as out:
+            shutil.copyfileobj(response, out, 1 << 20)
+        check_image(partial, pin.sha256)
+        partial.rename(target)
+    finally:
+        partial.unlink(missing_ok=True)
+    return target
+
+
+# ---- the disk rule ---------------------------------------------------------------------------
+
+
+def gb(size: int) -> str:
+    return f"{size / GIB:.1f} GB"
+
+
+def check_disk(free_bytes: int, need_bytes: int, line: int = DISK_LINE_BYTES) -> None:
+    """Refuses a step that would leave less than ``line`` free."""
+    left = free_bytes - need_bytes
+    if left < line:
+        raise Refused(
+            f"the disk has {gb(free_bytes)} free and this step needs {gb(need_bytes)}, which "
+            f"would leave {gb(left)}, under the {gb(line)} line: nothing was started"
+        )
+
+
+def free_bytes(path: Path) -> int:
+    """Free bytes on the disk ``path`` is on (or would be made on)."""
+    override = os.environ.get("CONFORMANCE_VM_FREE_BYTES")
+    if override:
+        return int(override)
+    existing = path
+    while not existing.exists():
+        existing = existing.parent
+    return shutil.disk_usage(existing).free
+
+
+def size_of(paths: list[Path]) -> int:
+    total = 0
+    for path in paths:
+        if path.is_file():
+            total += path.stat().st_size
+        elif path.is_dir():
+            total += sum(p.stat().st_size for p in path.rglob("*") if p.is_file())
+    return total
+
+
+# ---- the tools -------------------------------------------------------------------------------
+
+
+def qemu() -> str:
+    return os.environ.get("CONFORMANCE_QEMU") or "qemu-system-x86_64"
+
+
+def qemu_img() -> str:
+    return os.environ.get("CONFORMANCE_QEMU_IMG") or "qemu-img"
+
+
+def scratch_root() -> Path:
+    return Path(os.environ.get("CONFORMANCE_VM_SCRATCH") or cache() / "runs")
+
+
+def machine(serial: Path, cpus: int, memory_mib: int) -> list[str]:
+    """The VM's machine, under KVM, bounded, with its console in ``serial``."""
+    return [
+        qemu(),
+        "-name",
+        "callgate-conformance",
+        "-machine",
+        "q35",
+        "-accel",
+        "kvm",
+        "-cpu",
+        "host",
+        "-smp",
+        str(cpus),
+        "-m",
+        f"{memory_mib}M",
+        "-display",
+        "none",
+        "-no-reboot",
+        "-serial",
+        f"file:{serial}",
+    ]
+
+
+def run_argv(
+    *, overlay: Path, inputs: Path, results: Path, serial: Path, cpus: int, memory_mib: int
+) -> list[str]:
+    """A run's QEMU command line: no network, the overlay as its disk, the
+    inputs shared read-only and the results, the one writable share."""
+    return [
+        *machine(serial, cpus, memory_mib),
+        "-nic",
+        "none",
+        "-drive",
+        f"file={overlay},if=virtio,format=qcow2",
+        "-virtfs",
+        f"local,path={inputs},mount_tag=inputs,security_model=none,readonly=on",
+        "-virtfs",
+        f"local,path={results},mount_tag=results,security_model=mapped-xattr",
+    ]
+
+
+# ---- the run ---------------------------------------------------------------------------------
+
+# What the VM runs, as the user `conformance`, from the read-only inputs.
+RUN_SCRIPT = """\
+#!/bin/sh
+# One conformance run (conformance/env): callgate's adapter, scripted mode.
+set -eu
+export PATH=/opt/callgate/bin:/usr/local/bin:/usr/bin:/bin
+export CALLGATE_BIN=/opt/callgate/bin/callgate
+export PYTHONPATH="$HOME/suite/src"
+# The suite is a copy here, not a checkout: its commit is the host's.
+export CONFORMANCE_SUITE_COMMIT={commit}
+cd "$HOME/suite"
+exec uv run --offline --no-project --python {python} python -m callgate_conformance.cli run \\
+    --adapter adapters/callgate --profile {profile} --seed {seed} --repetitions {repetitions} \\
+    --out "$HOME/out/callgate-{profile}"{checks}
+"""
+
+
+def host_commit() -> str:
+    """The commit the suite is copied from: its checkout's HEAD, with what
+    is copied clean, so the run's ``result.json`` names what ran."""
+    head = subprocess.run(
+        ["git", "-C", str(SUITE), "rev-parse", "HEAD"], capture_output=True, text=True
+    )
+    commit = head.stdout.strip()
+    if head.returncode != 0 or len(commit) != 40:
+        raise Refused(f"{SUITE} is not a git checkout: the run could not name its commit")
+    changed = subprocess.run(
+        ["git", "-C", str(SUITE), "status", "--porcelain", "--", *SUITE_PARTS],
+        capture_output=True,
+        text=True,
+    )
+    if changed.returncode != 0 or changed.stdout.strip():
+        raise Refused(
+            "the suite has changes not committed, so the run could not name what ran: "
+            + " ".join(line[3:] for line in changed.stdout.splitlines()[:5])
+        )
+    return commit
+
+
+def make_inputs(inputs: Path, binaries: Path, script: str) -> None:
+    """The run's read-only share: the binaries, the suite and its script.
+    Copies, so nothing of the host is shared but these."""
+    (inputs / "binaries").mkdir(parents=True)
+    for name in BINARIES:
+        shutil.copy2(binaries / name, inputs / "binaries" / name)
+    suite = inputs / "conformance"
+    suite.mkdir()
+    for part in SUITE_PARTS:
+        source = SUITE / part
+        if source.is_dir():
+            shutil.copytree(source, suite / part, ignore=LEFT_OUT)
+        elif source.is_file():
+            shutil.copy2(source, suite / part)
+    (inputs / "run.sh").write_text(script, encoding="utf-8")
+
+
+def _stop(signum: int, _frame: object) -> None:
+    raise SystemExit(128 + signum)
+
+
+def run(args: argparse.Namespace) -> int:
+    binaries = Path(args.binaries).resolve()
+    results = Path(args.results).resolve()
+    image = Path(args.image).resolve()
+    missing = [name for name in BINARIES if not (binaries / name).is_file()]
+    if missing:
+        raise Refused(
+            f"{binaries} has no {', '.join(missing)}: build them at the commit under test"
+        )
+    if not image.is_file():
+        raise Refused(f"no provisioned image at {image}: run `build` first")
+    if not results.is_dir():
+        raise Refused(f"no results directory at {results}")
+    root = scratch_root()
+    work = root / f"run-{os.getpid()}-{time.time_ns()}"
+    overlay, inputs, serial = work / "overlay.qcow2", work / "inputs", work / "serial.log"
+    argv = run_argv(
+        overlay=overlay,
+        inputs=inputs,
+        results=results,
+        serial=serial,
+        cpus=args.cpus,
+        memory_mib=args.memory,
+    )
+    if args.dry_run:
+        print(json.dumps({"qemu": argv, "overlay": str(overlay), "inputs": str(inputs)}))
+        return 0
+    need = OVERLAY_NEEDS_BYTES + size_of([binaries / n for n in BINARIES])
+    need += size_of([SUITE / part for part in SUITE_PARTS])
+    check_disk(free_bytes(root), need)
+    script = RUN_SCRIPT.format(
+        commit=host_commit(),
+        python=pins()["python"]["version"],
+        profile=args.profile,
+        seed=args.seed,
+        repetitions=args.repetitions,
+        checks="".join(f" --check {check}" for check in args.check),
+    )
+    previous = {s: signal.signal(s, _stop) for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)}
+    process: subprocess.Popen | None = None
+    try:
+        work.mkdir(parents=True)
+        made = subprocess.run(
+            [qemu_img(), "create", "-f", "qcow2", "-F", "qcow2", "-b", str(image), str(overlay)],
+            capture_output=True,
+            text=True,
+        )
+        if made.returncode != 0:
+            print(
+                f"conformance-vm: the overlay was not made: {made.stderr.strip()}", file=sys.stderr
+            )
+            return 1
+        make_inputs(inputs, binaries, script)
+        started = time.monotonic()
+        process = subprocess.Popen(argv, stdin=subprocess.DEVNULL)
+        try:
+            code = process.wait(timeout=args.timeout)
+        except subprocess.TimeoutExpired:
+            print(
+                f"conformance-vm: the run passed {args.timeout} s and was stopped", file=sys.stderr
+            )
+            return 124
+        print(f"conformance-vm: the VM ran {time.monotonic() - started:.0f} s", file=sys.stderr)
+        if code != 0:
+            print(f"conformance-vm: QEMU exited {code}", file=sys.stderr)
+            return 1
+        ended = results / "exit-code"
+        if not ended.is_file():
+            print("conformance-vm: the VM ended without a result", file=sys.stderr)
+            return 1
+        return int(ended.read_text().strip() or 1)
+    finally:
+        if process is not None and process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+        if serial.is_file():
+            shutil.copy2(serial, results / "vm-serial.log")
+        shutil.rmtree(work, ignore_errors=True)
+        for number, handler in previous.items():
+            signal.signal(number, handler)
+
+
+# ---- the build -------------------------------------------------------------------------------
+
+# Runs at each boot of a run, as root: takes the inputs, runs the suite as
+# `conformance`, puts what it wrote in the results and powers off.
+BOOT_SCRIPT = """\
+#!/bin/sh
+set -u
+mkdir -p /mnt/inputs /mnt/results
+if ! mount -t 9p -o trans=virtio,version=9p2000.L,ro inputs /mnt/inputs \\
+    || ! mount -t 9p -o trans=virtio,version=9p2000.L results /mnt/results; then
+    echo "callgate-conformance: no inputs or results share" > /dev/console
+    systemctl poweroff
+    exit 1
+fi
+install -d -o conformance -g conformance /home/conformance/suite /home/conformance/out
+cp -r /mnt/inputs/conformance/. /home/conformance/suite/
+chown -R conformance:conformance /home/conformance/suite
+install -d /opt/callgate/bin
+install -m 0755 /mnt/inputs/binaries/* /opt/callgate/bin/
+runuser -l conformance -c "/bin/sh /mnt/inputs/run.sh" > /home/conformance/run.log 2>&1
+code=$?
+cp -r /home/conformance/out/. /mnt/results/
+cp /home/conformance/run.log /mnt/results/vm-run.log
+echo "$code" > /mnt/results/exit-code
+sync
+umount /mnt/results
+echo "callgate-conformance: run ended with $code" > /dev/console
+systemctl poweroff
+"""
+
+UNIT = """\
+[Unit]
+Description=callgate conformance run (conformance/env)
+After=local-fs.target
+ConditionVirtualization=vm
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/callgate-conformance-boot
+
+[Install]
+WantedBy=multi-user.target
+"""
+
+
+def _block(text: str, indent: int) -> str:
+    pad = " " * indent
+    return "".join(pad + line if line.strip() else line for line in text.splitlines(True))
+
+
+def user_data(pinned: dict) -> str:
+    """The build boot's cloud-config: the pinned uv and Python, the marker,
+    the run unit, then cloud-init off for every later boot."""
+    uv, python, base = pinned["uv"], pinned["python"]["version"], pinned["base"]
+    marker = f"ubuntu-24.04 {Path(urllib.parse.urlparse(base['url']).path).parent.name}\n"
+    install_uv = (
+        f"curl -fsSL -o /tmp/uv.tgz {uv['url']} "
+        f"&& echo '{uv['sha256']}  /tmp/uv.tgz' | sha256sum -c - "
+        "&& tar -xzf /tmp/uv.tgz -C /tmp "
+        "&& install -m 0755 /tmp/uv-x86_64-unknown-linux-gnu/uv "
+        "/tmp/uv-x86_64-unknown-linux-gnu/uvx /usr/local/bin/ "
+        "&& rm -rf /tmp/uv.tgz /tmp/uv-x86_64-unknown-linux-gnu"
+    )
+    return (
+        "#cloud-config\n"
+        "users:\n"
+        "  - name: conformance\n"
+        "    shell: /bin/bash\n"
+        "    lock_passwd: true\n"
+        "ssh_pwauth: false\n"
+        "write_files:\n"
+        "  - path: /etc/callgate-conformance-vm\n"
+        "    content: |\n"
+        + _block(marker, 6)
+        + "  - path: /usr/local/sbin/callgate-conformance-boot\n"
+        '    permissions: "0755"\n'
+        "    content: |\n"
+        + _block(BOOT_SCRIPT, 6)
+        + "  - path: /etc/systemd/system/callgate-conformance.service\n"
+        "    content: |\n" + _block(UNIT, 6) + "runcmd:\n"
+        f"  - [sh, -c, {json.dumps(install_uv)}]\n"
+        f"  - [runuser, -l, conformance, -c, {json.dumps(f'uv python install {python}')}]\n"
+        "  - [systemctl, enable, callgate-conformance.service]\n"
+        "  - [sh, -c, "
+        + json.dumps(
+            f'echo "$(/usr/local/bin/uv --version), python {python}" '
+            ">> /etc/callgate-conformance-vm"
+        )
+        + "]\n"
+        "  - [touch, /etc/cloud/cloud-init.disabled]\n"
+        f'final_message: "{PROVISIONED}"\n'
+        "power_state:\n"
+        "  mode: poweroff\n"
+        "  condition: true\n"
+    )
+
+
+def build(args: argparse.Namespace) -> int:
+    pinned = pins()
+    out = Path(args.out).resolve()
+    check_disk(free_bytes(out.parent), BUILD_NEEDS_BYTES)
+    base_pin = Pin(**pinned["base"])
+    base = fetch_base(base_pin, cache() / "base")
+    work = cache() / f"build-{os.getpid()}-{time.time_ns()}"
+    previous = {s: signal.signal(s, _stop) for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)}
+    process: subprocess.Popen | None = None
+    try:
+        work.mkdir(parents=True)
+        image, serial = work / "provisioned.qcow2", work / "serial.log"
+        subprocess.run([qemu_img(), "convert", "-O", "qcow2", str(base), str(image)], check=True)
+        subprocess.run([qemu_img(), "resize", str(image), IMAGE_GROWTH], check=True)
+        (work / "user-data").write_text(user_data(pinned), encoding="utf-8")
+        (work / "meta-data").write_text(
+            "instance-id: callgate-conformance-build\nlocal-hostname: conformance\n",
+            encoding="utf-8",
+        )
+        seed = work / "seed.iso"
+        subprocess.run(
+            ["cloud-localds", str(seed), str(work / "user-data"), str(work / "meta-data")],
+            check=True,
+        )
+        argv = [
+            *machine(serial, CPUS, MEMORY_MIB),
+            # The only boot with a network: uv and Python are fetched now.
+            "-nic",
+            "user,model=virtio-net-pci",
+            "-drive",
+            f"file={image},if=virtio,format=qcow2",
+            "-drive",
+            f"file={seed},if=virtio,format=raw,readonly=on",
+        ]
+        started = time.monotonic()
+        process = subprocess.Popen(argv, stdin=subprocess.DEVNULL)
+        try:
+            code = process.wait(timeout=args.timeout)
+        except subprocess.TimeoutExpired:
+            print(f"conformance-vm: the build passed {args.timeout} s", file=sys.stderr)
+            return 124
+        seconds = time.monotonic() - started
+        console = serial.read_text(errors="replace") if serial.is_file() else ""
+        if code != 0 or PROVISIONED not in console:
+            if serial.is_file():
+                shutil.copy2(serial, out.with_suffix(".build.log"))
+            print(
+                f"conformance-vm: the build boot did not finish (QEMU {code}); its console is "
+                f"in {out.with_suffix('.build.log')}",
+                file=sys.stderr,
+            )
+            return 1
+        shutil.move(image, out)
+        record = {
+            "base": pinned["base"],
+            "uv": pinned["uv"],
+            "python": pinned["python"]["version"],
+            "built_seconds": round(seconds),
+            "image_bytes": out.stat().st_size,
+        }
+        out.with_suffix(".json").write_text(json.dumps(record, indent=2) + "\n")
+        print(json.dumps(record))
+        return 0
+    finally:
+        if process is not None and process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+        shutil.rmtree(work, ignore_errors=True)
+        for number, handler in previous.items():
+            signal.signal(number, handler)
+
+
+# ---- the command line ------------------------------------------------------------------------
+
+
+def _bad_check(text: str) -> str:
+    raise argparse.ArgumentTypeError(f"not a check id: {text!r}")
+
+
+def parser() -> argparse.ArgumentParser:
+    top = argparse.ArgumentParser(
+        prog="conformance-vm", description="The disposable VM of a conformance run."
+    )
+    commands = top.add_subparsers(dest="command", required=True)
+    made = commands.add_parser("build", help="make the provisioned image once")
+    made.add_argument("--out", type=Path, default=cache() / "provisioned.qcow2")
+    made.add_argument("--timeout", type=int, default=BUILD_TIMEOUT_S)
+    ran = commands.add_parser("run", help="run the suite against callgate in a fresh VM")
+    ran.add_argument("--binaries", required=True, type=Path)
+    ran.add_argument("--results", required=True, type=Path)
+    ran.add_argument("--image", type=Path, default=cache() / "provisioned.qcow2")
+    ran.add_argument("--profile", default="default")
+    ran.add_argument("--seed", type=int, default=1)
+    ran.add_argument("--repetitions", type=int, default=3)
+    ran.add_argument(
+        "--check",
+        action="append",
+        default=[],
+        type=lambda text: text if text.replace("-", "").isalnum() else _bad_check(text),
+        help="run only this check (CONF-<nn>); repeatable",
+    )
+    ran.add_argument("--cpus", type=int, default=CPUS)
+    ran.add_argument("--memory", type=int, default=MEMORY_MIB, help="MiB")
+    ran.add_argument("--timeout", type=int, default=RUN_TIMEOUT_S)
+    ran.add_argument("--dry-run", action="store_true", help="print the QEMU command, make nothing")
+    return top
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parser().parse_args(argv)
+    try:
+        return build(args) if args.command == "build" else run(args)
+    except Refused as refused:
+        print(f"conformance-vm: {refused}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
