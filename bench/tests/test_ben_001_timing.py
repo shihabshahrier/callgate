@@ -195,13 +195,15 @@ def test_ben_001_timing_each_request_and_tool_call_is_timed_in_the_transcript(
 
 def test_ben_001_timing_a_backoff_wait_is_harness_time_not_model_time(tmp_path: Path) -> None:
     chosen = _single_tasks(1)
-    model = first_answering([Status("rate_limited", {"retry-after": "2"})], reference_model(chosen))
+    # retry-after: 3, against the 1 s a retry without it waits: the bound,
+    # 2900 ms, is 1 s or more from both (#523, #488).
+    model = first_answering([Status("rate_limited", {"retry-after": "3"})], reference_model(chosen))
     run = _dogfood(tmp_path, tasks=chosen, model=model)
     (record,) = run.records()
     efficiency = record["efficiency"]
     entries = run.raw(record["transcript"])
     waited_ms = 1000 * sum(sum(e["waits_s"]) for e in entries if e["kind"] == "response")
-    assert waited_ms >= 1900, entries
+    assert waited_ms >= 2900, entries
     _adds_up(efficiency)
     assert efficiency["harness_ms"] >= waited_ms - 5, (waited_ms, efficiency)
     assert efficiency["model_ms"] < waited_ms, (waited_ms, efficiency)
