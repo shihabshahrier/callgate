@@ -2919,7 +2919,7 @@ mod tests {
             } else {
                 suspend.store("apr_1", 2, &asked).await.expect("stored");
             }
-            let row = suspensions
+            let (row, _claimer) = suspensions
                 .take("run_01", "apr_1")
                 .await
                 .expect("take")
@@ -2955,7 +2955,7 @@ mod tests {
             .store("apr_1", 1, &request("apr_1", "run_01"))
             .await
             .expect("stored");
-        let row = suspensions
+        let (row, _claimer) = suspensions
             .take("run_01", "apr_1")
             .await
             .expect("take")
@@ -3526,7 +3526,7 @@ mod tests {
         assert_eq!(suspend.claim("apr_1").await, Ok(true));
         assert!(matches!(suspensions.at_stop(run).await, AtStop::Claimed(_)));
         let held = stored.held().expect("the claim");
-        assert!(suspensions.remove(run, &held).await, "the row stayed");
+        assert_eq!(suspensions.remove(run, &held).await, Ok(true));
         journal
             .run_finished(RunFinished::new(run, RunEnd::Denied))
             .await;
@@ -3586,6 +3586,7 @@ mod tests {
             .await
             .expect("claim to end")
             .unwrap_or_else(|| panic!("{run_id} is not claimed"))
+            .0
     }
 
     fn done() -> Kept {
@@ -3822,7 +3823,11 @@ mod tests {
             .expect("the run's row");
         assert!(row.answer.is_some(), "the run's end is not kept: {row:?}");
         assert_eq!(
-            suspensions.take(run, "apr_2").await.expect("take"),
+            suspensions
+                .take(run, "apr_2")
+                .await
+                .expect("take")
+                .map(|(row, _)| row),
             None,
             "a run that ended is claimed again, to be replayed"
         );
@@ -3879,6 +3884,7 @@ mod tests {
         }
 
         async fn delete_suspended(&self, run_id: &str, held: &Held) -> Result<bool, StoreError> {
+            self.pause().await;
             self.rows.delete_suspended(run_id, held).await
         }
 
@@ -3886,11 +3892,9 @@ mod tests {
             &self,
             run_id: &str,
             approval_id: &str,
-            live_until_ms: u64,
+            mark: &[u8],
         ) -> Result<(), StoreError> {
-            self.rows
-                .not_running(run_id, approval_id, live_until_ms)
-                .await
+            self.rows.not_running(run_id, approval_id, mark).await
         }
 
         async fn claim_suspended(
@@ -4029,7 +4033,7 @@ mod tests {
     /// Item 1 of the architect's read of #519 (8083933200): from the moment
     /// a claimer starts to let go of its run until the store answers, the
     /// run's new records are held. It stores the run again, gives its row
-    /// back or ends its lease; a call it sent beside the ask answers
+    /// back, ends its lease or removes the row; a call it sent beside the ask answers
     /// meanwhile, and is journaled. The store lets go: the record is stored,
     /// under no claim. Another claim had the row: the record is dropped, and
     /// the claim is marked lost, so nothing of a stale claimer is stored
@@ -4041,8 +4045,14 @@ mod tests {
             StoresAgain,
             GivesBack,
             EndsLease,
+            Removes,
         }
-        for how in [LetsGo::StoresAgain, LetsGo::GivesBack, LetsGo::EndsLease] {
+        for how in [
+            LetsGo::StoresAgain,
+            LetsGo::GivesBack,
+            LetsGo::EndsLease,
+            LetsGo::Removes,
+        ] {
             for lost in [false, true] {
                 let what = format!("{how:?}, lost: {lost}");
                 let clock = Arc::new(SetClock::default());
@@ -4082,6 +4092,7 @@ mod tests {
                         }
                         LetsGo::GivesBack => suspensions.give_back(run, &held).await,
                         LetsGo::EndsLease => suspensions.end_lease(run, &held).await,
+                        LetsGo::Removes => suspensions.remove(run, &held).await.expect("a store"),
                     }
                 };
                 let meanwhile = async {
@@ -4119,6 +4130,62 @@ mod tests {
                 );
                 assert_eq!(journal.claim_lost(run), lost, "{what}: the claim's mark");
             }
+        }
+    }
+
+    /// K of the architect's 8085417356: a claimer whose store call is
+    /// dropped before it answered is still under its claim. What it journals
+    /// then is stored while the claim holds the row, and dropped once
+    /// another claim has it.
+    #[tokio::test]
+    async fn app_006_a_claimer_whose_store_call_was_dropped_is_still_under_its_claim() {
+        let clock = Arc::new(SetClock::default());
+        clock.at(1_000_000);
+        let store = Arc::new(Pauses::default());
+        let journal = Arc::new(Journal::new(store.rows.clone(), JournalConfig::default()));
+        let suspensions = Suspensions::new(
+            store.clone(),
+            Arc::new(ResultKey::new([3; 32])),
+            journal.clone(),
+            Duration::ZERO,
+        )
+        .clocked(clock);
+        let snapshot = snapshot();
+        let run = snapshot.run_id.as_str();
+        let stored = RowHold::new();
+        let suspend = Suspend {
+            suspensions: &suspensions,
+            snapshot: &snapshot,
+            stored: &stored,
+            waited: &[],
+            floor: &[],
+            resume_run: true,
+        };
+        suspend
+            .store("apr_1", 1, &request("apr_1", run))
+            .await
+            .expect("stored");
+        assert_eq!(suspend.claim("apr_1").await, Ok(true));
+        let held = stored.held().expect("the claim");
+        store.armed.store(true, std::sync::atomic::Ordering::SeqCst);
+        tokio::select! {
+            _ = suspensions.give_back(run, &held) => panic!("the store answered"),
+            () = store.entered.notified() => {}
+        }
+        for (stored, newer) in [(1, false), (1, true)] {
+            if newer {
+                let later = Claim {
+                    claimer: "srv_newer".to_owned(),
+                    now_ms: held.lease_until_ms,
+                };
+                let taken = store.rows.take_suspended(run, "apr_1", &later).await;
+                taken.expect("claim").expect("the lease passed");
+            }
+            journal.run_state(run, RunStateKind::Running).await;
+            let _ = journal.flush_run(run).await;
+            assert_eq!(journal.claim_lost(run), newer);
+            let entries = journal.entries(run).await.expect("entries");
+            assert_eq!(entries.len(), stored, "another claim has it: {newer}");
         }
     }
 

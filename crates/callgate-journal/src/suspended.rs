@@ -3483,7 +3483,10 @@ mod tests {
             let _held = store.write_turn().await.expect("the turn");
             let begun = std::time::Instant::now();
             assert!(
-                store.not_running("run_1", "apr_1", 5_000).await.is_err(),
+                store
+                    .not_running("run_1", "apr_1", live.mark())
+                    .await
+                    .is_err(),
                 "the row was marked while the store's writer held the turn"
             );
             let took = begun.elapsed();
@@ -3496,7 +3499,7 @@ mod tests {
         let row = store.suspended("run_1").await.expect("peek");
         assert_eq!(row, Some(live.clone()), "the refused mark wrote");
         store
-            .not_running("run_1", "apr_1", 5_000)
+            .not_running("run_1", "apr_1", live.mark())
             .await
             .expect("the turn is free");
         let row = store.suspended("run_1").await.expect("peek");
@@ -3682,7 +3685,7 @@ mod tests {
             "not stored"
         );
         store
-            .not_running("run_1", "apr_1", 5_000)
+            .not_running("run_1", "apr_1", newer.mark())
             .await
             .expect("the stale mark");
         assert_eq!(
@@ -3690,10 +3693,10 @@ mod tests {
             Some(newer.clone()),
             "a mark under another request freed the newer claimer's row"
         );
-        // Stored again on the same request, it is live until another time
-        // (item 2 of the architect's 8083933200 on #519).
+        // Stored again on the same request, its state is sealed anew (item 2
+        // of the architect's 8083933200 on #519, F of 8085417356).
         store
-            .not_running("run_1", "apr_2", 4_999)
+            .not_running("run_1", "apr_2", b"an earlier store")
             .await
             .expect("a mark of an earlier store");
         assert_eq!(
@@ -3702,7 +3705,7 @@ mod tests {
             "a mark of an earlier store freed the newer claimer's row"
         );
         store
-            .not_running("run_1", "apr_2", 5_000)
+            .not_running("run_1", "apr_2", newer.mark())
             .await
             .expect("the row's own mark");
         assert_eq!(

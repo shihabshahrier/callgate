@@ -8649,7 +8649,7 @@ mod tests {
             &[answer("plan"), state("running"), diverged()]
         ));
         let refused = json!({"state": "denied", "code": "approval_denied", "approval_id": "apr_1"});
-        assert!(went_on("apr_1", &[answer("call"), ended(refused)]));
+        assert!(!went_on("apr_1", &[answer("call"), ended(refused)]));
     }
 
     /// C of the architect's 8085417356: one order, `went_on` first. A run
@@ -9016,9 +9016,9 @@ mod tests {
             &self,
             run_id: &str,
             approval_id: &str,
-            live_until_ms: u64,
+            mark: &[u8],
         ) -> Result<(), callgate_journal::StoreError> {
-            self.0.not_running(run_id, approval_id, live_until_ms).await
+            self.0.not_running(run_id, approval_id, mark).await
         }
 
         async fn claim_suspended(
@@ -10957,7 +10957,11 @@ mod tests {
             },
         ];
         let missing = waits[0].clone();
-        let (row, _) = suspensions
+        let Taken {
+            row,
+            claimer: _claimer,
+            ..
+        } = suspensions
             .take_seen(run_id, &gone.approval_id)
             .await
             .expect("claim")
@@ -11360,10 +11364,10 @@ mod tests {
             let row = suspensions.peek(&self.run_id).await.expect("peek");
             let first = row.expect("the row").approval_id;
             let taken = suspensions.take(&self.run_id, &first).await;
-            let held = taken.expect("claim").expect("the row is free").held();
-            assert!(
-                suspensions.remove(&self.run_id, &held).await,
-                "the row stayed"
+            let (row, _claimer) = taken.expect("claim").expect("the row is free");
+            assert_eq!(
+                suspensions.remove(&self.run_id, &row.held()).await,
+                Ok(true)
             );
         }
 
@@ -12018,9 +12022,9 @@ mod tests {
                     row.expect("claim").expect("the row is free")
                 }
             };
-            let a_row = take(&a).await;
+            let (a_row, _a) = take(&a).await;
             run.passes(Duration::from_secs(24 * 3_600));
-            let b_row = take(&b).await;
+            let (b_row, _b) = take(&b).await;
             if kept {
                 let answer = Kept::own(error_result(&store_unavailable(&run.run_id)), Vec::new());
                 assert!(
@@ -12059,7 +12063,7 @@ mod tests {
     /// `unknown_run`; so does the next.
     #[tokio::test]
     async fn app_006_a_retry_on_an_ended_run_with_no_row_is_told_its_end() {
-        for went in [false, true] {
+        for names in [false, true] {
             let run = refusable(Why::Unused).await;
             let serve = run.serve();
             let calls = serve.calls.storing(serve.suspensions.clone());
@@ -12067,8 +12071,8 @@ mod tests {
             let request = engine.row(&run.request).await.expect("read").expect("row");
             engine.journal_decided(&request, engine.now_ms()).await;
             let end = RunFinished::new(&run.run_id, RunEnd::Failed).code("replay_diverged");
-            // An end that names the request ended on its decision.
-            let end = if went {
+            // An end that names the request is that request's answer too.
+            let end = if names {
                 end.approval_id(&run.request)
             } else {
                 end
@@ -12091,8 +12095,11 @@ mod tests {
             }
             let told = own_end(&calls, &run.run_id, &run.request, &CallContext::new()).await;
             let code = told.as_ref().map(code_in);
-            let want = (!went).then(|| "unknown_run".to_owned());
-            assert_eq!(code, want, "went on: {went}: {told:?}");
+            assert_eq!(
+                code.as_deref(),
+                Some("unknown_run"),
+                "the end names the request: {names}: {told:?}"
+            );
         }
     }
 
@@ -12271,25 +12278,25 @@ mod tests {
                 run.rows.insert_grant(&run_grant(&run.run_id)).await,
                 Ok(true)
             );
-            let row = serve
+            let taken = serve
                 .suspensions
-                .take(&run.run_id, &run.request)
+                .take_seen(&run.run_id, &run.request)
                 .await
                 .expect("claim")
                 .expect("the row");
+            let lease_until_ms = taken.row.lease_until_ms;
             let pause = run.chain.pauses();
             let claimed = Claimed::Script {
-                row: row.clone(),
+                taken,
                 // Its end needs no worker.
                 pool: Err(store_unavailable(&run.run_id)),
-                again: false,
             };
             let scripts = serve.scripts.suspending(serve.suspensions.clone());
             let from = CallContext::new();
             let ends = scripts.replay(&serve.calls, claimed, &from, &Unshaped);
             let newer = callgate_journal::Claim {
                 claimer: "srv_newer".to_owned(),
-                now_ms: row.lease_until_ms,
+                now_ms: lease_until_ms,
             };
             let takes = async {
                 pause.there.notified().await;
@@ -12397,6 +12404,84 @@ mod tests {
             assert!(peek().await.answer.is_some(), "the end was not kept");
             let ends = run.of(EntryKind::RunFinished).await;
             assert_eq!(ends.len(), 1, "by_resume {by_resume}: {ends:?}");
+        }
+    }
+
+    /// I of the architect's 8085417356: a refusal's own end that the store
+    /// did not take, for a caller that was answered, ends the lease as every
+    /// such end does. The caller gets the refusal, nothing is journaled,
+    /// kept or counted, and the next claimer ends the run at once, once.
+    #[tokio::test]
+    async fn app_006_a_refusals_end_that_is_not_stored_ends_its_lease() {
+        let run = refusable(Why::Denied).await;
+        let fails = |fails| {
+            run.chain
+                .appends_fail
+                .store(fails, std::sync::atomic::Ordering::SeqCst);
+        };
+        fails(true);
+        let serve = run.serve();
+        let first = claims_it(&serve, &run.run_id, true).await.expect("first");
+        fails(false);
+        assert_eq!(code_in(&first), "approval_denied", "{first:?}");
+        let row = serve.suspensions.peek(&run.run_id).await.expect("peek");
+        let row = row.expect("the row");
+        assert_eq!((row.taken, row.lease_until_ms), (true, 0), "{row:?}");
+        assert_eq!(row.answer, None);
+        assert_eq!(run.denials(&serve).await, 0, "a denial of an unstored end");
+
+        let next = run.serve();
+        let second = claims_it(&next, &run.run_id, true).await.expect("second");
+        assert_eq!(first.structured_content, second.structured_content);
+        let ends = run.of(callgate_journal::EntryKind::RunFinished).await;
+        assert_eq!(ends.len(), 1, "{ends:?}");
+        assert_eq!(run.denials(&next).await, 1);
+    }
+
+    /// G of the same comment: a run found ended with nothing sent, whose row
+    /// could not be removed, is not "no run": the row is still there. The
+    /// asker is told that the store failed, and the next one finds the same
+    /// end and removes the row.
+    #[tokio::test]
+    async fn app_006_an_ended_run_whose_row_could_not_be_removed_is_not_no_run() {
+        let run = refusable(Why::Denied).await;
+        run.ended().await;
+        let mut serve = run.serve();
+        serve.suspensions = std::sync::Arc::new(
+            Suspensions::new(
+                std::sync::Arc::new(FailsOnce(
+                    run.rows.clone(),
+                    FailOnce::Removal,
+                    AtomicBool::new(false),
+                )),
+                std::sync::Arc::new(callgate_journal::ResultKey::new([3; 32])),
+                serve.calls.journal().clone(),
+                Duration::ZERO,
+            )
+            .clocked(run.clock.clone()),
+        );
+        for (says, stays) in [("journal_error", true), ("unknown_run", false)] {
+            let taken = serve
+                .suspensions
+                .take_seen(&run.run_id, &run.request)
+                .await
+                .expect("claim")
+                .expect("the row");
+            let read = claimed_chain(
+                &serve.calls,
+                &serve.suspensions,
+                HeldRun::of(&taken.row),
+                None,
+                KeptFor::Every,
+            )
+            .await;
+            let Err(Some(answer)) = read else {
+                panic!("the run goes on");
+            };
+            assert_eq!(code_in(&answer), says, "{answer:?}");
+            let row = serve.suspensions.peek(&run.run_id).await.expect("peek");
+            assert_eq!(row.is_some(), stays, "{says}");
+            run.passes(Duration::from_secs(24 * 3_600));
         }
     }
 
