@@ -1,6 +1,6 @@
 # Real-world tool schemas (TYP-001, TYP-002)
 
-Tool definitions from published MCP servers and from BikroyBuddy, callgate's test product, for the stub generator's snapshot tests. Never from live products (LetX, offSchool, admax): CLAUDE.md and testing.md.
+Tool definitions from published MCP servers and from BikroyBuddy, callgate's test product, for the stub generator's snapshot tests. Never from a live product: CLAUDE.md and testing.md.
 
 | File | Source | Commit | Licence |
 |---|---|---|---|

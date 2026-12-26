@@ -1,0 +1,41 @@
+# Security policy
+
+callgate sits between AI agents and the tools they call, and it holds the credentials for those tools. A way around the gate, out of the sandbox or to a secret is the most serious kind of bug it can have.
+
+## Reporting a vulnerability
+
+Do not open a public issue, pull request or discussion for it. Report it privately, one of two ways:
+
+- **GitHub private vulnerability reporting** (preferred): the repository's **Security** tab, then **Report a vulnerability**.
+- **Email:** hey@shahriarlabs.com, with "callgate security" in the subject.
+
+Please include the commit or version, your operating system, the config with secrets removed, the steps or a proof of concept, and what an attacker gains.
+
+## What to expect
+
+- We acknowledge a report within 3 days.
+- A critical issue is fixed within 14 days of the acknowledgement.
+- Every vulnerability that affects a released version gets a GitHub security advisory and a CVE. You are credited unless you ask not to be.
+- We ask for the time to fix it before it is made public, and we tell you when that is.
+
+## Supported versions
+
+callgate is pre-alpha and has no release yet: fixes land on `main`. From v0.1, the latest minor release is supported until 1.0, and the latest two minor releases after that.
+
+## Scope
+
+The [threat model](docs/security/threat-model.md) says what callgate protects and against whom. In scope, for example:
+
+- a downstream call that the gate did not permit, or a way to evade a policy rule, a label or taint;
+- an escape from the worker's sandbox, or the worker reaching the network, files or a credential;
+- a secret that reaches the worker, the model, a log or the journal;
+- an approval that is forged, replayed or applied to other arguments than the ones shown;
+- a change to a journaled run that its hash chain does not reveal;
+- untrusted input (model output, a script, a tool result, a tool description, a protocol message) that crashes callgate or takes unbounded time or memory;
+- anything that lets a release artifact differ from what the source builds.
+
+Out of scope:
+
+- what the threat model lists under [What callgate does not protect against](docs/security/threat-model.md#what-callgate-does-not-protect-against);
+- a vulnerability in a downstream MCP server itself;
+- the benchmark suites under `bench/suites/` and `bench/containers/`, which hold other projects' test servers, some of them malicious on purpose. They run only inside the harness's containers.
