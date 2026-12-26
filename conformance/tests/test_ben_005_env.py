@@ -702,25 +702,47 @@ def test_ben_005_env_a_second_signal_during_a_builds_cleanup_still_removes_its_s
 # ---- E of the architect's read at 05fa4967: what the results hold, not just its bytes ------
 
 
+MAKES_DIRECTORIES = "for n in range(2000):\n    os.mkdir(os.path.join(results, f'd{n}'))\n"
+
+
+def directories_take_blocks(directory: Path) -> bool:
+    """Whether an empty directory takes a block where ``directory`` is: on
+    ext4 it does; on tmpfs, XFS and APFS it takes none (F of the
+    architect's read of PR #543)."""
+    probe = directory / "probe-a-block"
+    probe.mkdir()
+    try:
+        return probe.lstat().st_blocks > 0
+    finally:
+        probe.rmdir()
+
+
 @pytest.mark.parametrize(
     ("makes", "limits"),
     [
-        # Empty directories: a block each, which the reserve must count.
-        (
-            "for n in range(2000):\n    os.mkdir(os.path.join(results, f'd{n}'))\n",
-            {"CONFORMANCE_VM_RESERVE_BYTES": str(1 << 20)},
-        ),
+        # Empty directories: a block each where the filesystem gives one,
+        # which the reserve must count.
+        (MAKES_DIRECTORIES, {"CONFORMANCE_VM_RESERVE_BYTES": str(1 << 20)}),
+        # Empty directories: an entry each on any filesystem, which the
+        # results are held to.
+        (MAKES_DIRECTORIES, {"CONFORMANCE_VM_RESERVE_ENTRIES": "500"}),
         # Empty files: no block, an entry each, which the results are held to.
         (
             "for n in range(2000):\n    open(os.path.join(results, f'f{n}'), 'w').close()\n",
             {"CONFORMANCE_VM_RESERVE_ENTRIES": "500"},
         ),
     ],
-    ids=["directories", "empty_files"],
+    ids=["directories_by_blocks", "directories_by_entries", "empty_files"],
 )
 def test_ben_005_env_a_vm_that_fills_its_results_with_entries_is_stopped(
     tmp_path: Path, makes: str, limits: dict[str, str]
 ) -> None:
+    if "CONFORMANCE_VM_RESERVE_BYTES" in limits and not directories_take_blocks(tmp_path):
+        pytest.skip(
+            f"an empty directory takes no block on the filesystem of {tmp_path} (tmpfs, XFS, "
+            "APFS), so only the entries limit holds directories there: the case "
+            "directories_by_entries"
+        )
     qemu = stand_in(tmp_path / "bin", "qemu", RESULTS_OF + makes + "time.sleep(60)")
     qemu_img = stand_in(tmp_path / "bin", "qemu-img", QEMU_IMG)
     env = {**environment(tmp_path, qemu, qemu_img), **limits}
@@ -734,6 +756,9 @@ def test_ben_005_env_a_vm_that_fills_its_results_with_entries_is_stopped(
     )
     assert done.returncode == vm().RESERVE_EXIT, done.stderr
     assert "was stopped" in done.stderr, done.stderr
-    for name in limits:
+    for name, value in limits.items():
         assert name in done.stderr, done.stderr
+        # The entries setting is said in entries, not bytes.
+        unit = "entries" if name.endswith("_ENTRIES") else "bytes"
+        assert f"{name} is set: {value} {unit}" in done.stderr, done.stderr
     assert not scratch_left(tmp_path), scratch_left(tmp_path)
