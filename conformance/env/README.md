@@ -44,9 +44,10 @@ The build:
 
 The build refuses to start when it would leave less than 8 GB of disk free.
 
-Measured on 2026-12-26, under KVM with 2 CPUs and 4 GiB:
-- **Time:** the build took about 3.5 minutes. That was the base's download,
-  its conversion and a boot of 136 s, which includes fetching uv and Python.
+Measured on 2026-12-26, under KVM with 2 CPUs and 4 GiB, twice:
+- **Time:** a build took 1.3 to 3.5 minutes: the base's download, its
+  conversion, and a boot of 34 to 136 s, which includes fetching uv and
+  Python. Most of the spread is the network.
 - **Disk:** it keeps 2.6 GB: the base (580 MB, in the cache) and the
   provisioned image (1.9 GB).
 
@@ -98,9 +99,10 @@ neither.
 
 `--dry-run` prints the QEMU command line as JSON and makes nothing.
 
-One check with one repetition (`--check CONF-01 --repetitions 1`) took 61 s, from
-boot to power-off, most of it the boot; it passed. A whole run (33 checks, 3
-repetitions) is timed at the Phase 2 gate run (#236).
+One check with one repetition (`--check CONF-01 --repetitions 1`) took 43 to 61 s,
+from boot to power-off, most of it the boot, and passed. Its overlay ended at
+224 MB, and its results at 564 KB. A whole run (33 checks, 3 repetitions) is
+timed at the Phase 2 gate run (#236).
 
 ## Tests
 
