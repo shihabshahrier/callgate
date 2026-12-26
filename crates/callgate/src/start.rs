@@ -230,6 +230,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ops_441_each_step_has_its_own_limit_and_runtime_md_says_the_same() {
+        // Without the test hook's limit.
+        assert_eq!(SECRETS_LIMIT, Duration::from_secs(30));
+        assert_eq!(JOURNAL_LIMIT, Duration::from_secs(30));
+        assert_eq!(SCHEMA_WORKER_LIMIT, Duration::from_secs(20));
+        assert_eq!(SWEEP_LIMIT, Duration::from_secs(60));
+        assert_eq!(SLOW_START, Duration::from_secs(5));
+        let mapped = [
+            (Step::Secrets, SECRETS_LIMIT),
+            (Step::Journal, JOURNAL_LIMIT),
+            (Step::SchemaWorker, SCHEMA_WORKER_LIMIT),
+            (Step::Sweep, SWEEP_LIMIT),
+        ];
+        for (step, limit) in mapped {
+            // No test hook's limit is set in this test.
+            assert_eq!(step.limit(), limit, "{step:?}");
+        }
+        let runtime = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../docs/architecture/runtime.md"),
+        )
+        .expect("runtime.md");
+        for said in [
+            "30 s (`SECRETS_LIMIT`)",
+            "30 s (`JOURNAL_LIMIT`)",
+            "20 s (`SCHEMA_WORKER_LIMIT`)",
+            "60 s (`SWEEP_LIMIT`)",
+            "5 s (`SLOW_START`)",
+            "140 s",
+        ] {
+            assert!(runtime.contains(said), "runtime.md does not say {said}");
+        }
+    }
+
+    #[test]
     fn ops_441_a_limit_is_said_in_seconds() {
         assert_eq!(seconds(Duration::from_secs(30)), "30 s");
         assert_eq!(seconds(Duration::from_millis(3_000)), "3 s");

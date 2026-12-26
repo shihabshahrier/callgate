@@ -412,6 +412,113 @@ async fn ops_441_a_journal_lock_another_process_holds_ends_the_start_at_the_jour
     assert!(data.join("journal.db").exists(), "the old journal moved");
 }
 
+// The architect's read of #562: R1, a step's limit is the whole step's;
+// and a step whose real work blocks, with no hook holding it.
+
+/// `serve` in `dir` with `env` and every limit at [`LIMIT_MS`]: its exit
+/// status and stderr, within the limit and 30 s.
+async fn ended_with(dir: &Path, env: &[(&str, &str)]) -> (std::process::ExitStatus, String) {
+    let mut command = serve(dir);
+    command.env("CALLGATE_TEST_START_LIMIT_MS", LIMIT_MS.to_string());
+    for (name, value) in env {
+        command.env(name, value);
+    }
+    let mut child = command.spawn().expect("start serve");
+    let status = tokio::time::timeout(
+        Duration::from_millis(LIMIT_MS) + Duration::from_secs(30),
+        child.wait(),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("serve did not end within its limit"))
+    .expect("wait");
+    let said = stderr_of(&mut child).await;
+    (status, said)
+}
+
+/// The one line of `said` that names `named`, which must say the limit.
+fn the_line<'a>(said: &'a str, named: &str) -> &'a str {
+    let lines: Vec<&str> = said.lines().filter(|line| line.contains(named)).collect();
+    assert_eq!(lines.len(), 1, "{said}");
+    assert!(
+        lines[0].contains(LIMIT_SAID) && lines[0].contains("limit"),
+        "{said}"
+    );
+    lines[0]
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ops_441_two_parts_of_one_step_that_together_pass_its_limit_end_the_start() {
+    // R1: the journal's store and its pins, each held 2 s, under a limit of
+    // 3 s for the step: neither passes it alone, together they do.
+    let dir = tempfile::tempdir().expect("dir");
+    config(dir.path());
+    let (status, said) = ended_with(
+        dir.path(),
+        &[
+            ("CALLGATE_TEST_START_HOLD", "journal:store,journal:pins"),
+            ("CALLGATE_TEST_START_HOLD_MS", "2000"),
+        ],
+    )
+    .await;
+    assert!(!status.success(), "{status}: {said}");
+    let line = the_line(&said, STEPS[1].1);
+    assert!(line.contains("(at pins)"), "{said}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ops_441_a_schema_worker_that_never_says_ready_ends_the_start_at_its_limit() {
+    // A worker that never says ready, under a step limit of 3 s, below the
+    // worker's own 10 s ready limit: the step's limit ends it, with no hook.
+    let dir = tempfile::tempdir().expect("dir");
+    config(dir.path());
+    let silent = dir.path().join("silent-schema-worker");
+    std::fs::write(&silent, "#!/bin/sh\nexec sleep 600\n").expect("write");
+    std::fs::set_permissions(
+        &silent,
+        <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o755),
+    )
+    .expect("chmod");
+    let (status, said) = ended_with(
+        dir.path(),
+        &[("CALLGATE_SCHEMA_WORKER", silent.to_str().expect("utf-8"))],
+    )
+    .await;
+    assert!(!status.success(), "{status}: {said}");
+    the_line(&said, STEPS[2].1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ops_441_a_keychain_that_never_answers_ends_the_start_at_its_limit() {
+    // The keychain's own open blocks (`CALLGATE_TEST_KEYCHAIN=hang`): it
+    // runs on a blocking thread, so the secrets step's limit ends the
+    // start, and the line says what a person can do.
+    let dir = tempfile::tempdir().expect("dir");
+    keyed_config(dir.path(), "code", "[\"mcp\"]");
+    let text = std::fs::read_to_string(dir.path().join("callgate.toml")).expect("config");
+    std::fs::write(
+        dir.path().join("callgate.toml"),
+        text.replace("backend = \"env\"", "backend = \"keychain\""),
+    )
+    .expect("config");
+    let (status, said) = ended_with(dir.path(), &[("CALLGATE_TEST_KEYCHAIN", "hang")]).await;
+    assert!(!status.success(), "{status}: {said}");
+    let line = the_line(&said, STEPS[0].1);
+    assert!(line.contains("(at open)"), "{said}");
+    assert!(line.contains("unlock it and start again"), "{said}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ops_441_a_fast_start_says_nothing_at_info_of_its_steps() {
+    let said = started(&[]).await;
+    assert!(!said.contains("serve's start was slow"), "{said}");
+    assert!(
+        !said
+            .lines()
+            .any(|line| line.contains("INFO") && line.contains("slowest=")),
+        "{said}"
+    );
+}
+
 /// `serve` started with `CALLGATE_LOG` at `debug` for callgate, and the
 /// hook's `extra`; its stderr once it has started, then it is ended by
 /// closing its stdin.
