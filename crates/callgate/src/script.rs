@@ -47,6 +47,7 @@ use callgate_mcp::{CallContext, error_result};
 use callgate_policy::Caller;
 use callgate_proto::errors::{ErrorCode, ModelError};
 use callgate_proto::text::{redact_and_cut_bytes, redact_and_cut_chars};
+use callgate_proto::typecheck::CheckRequest;
 use callgate_proto::{FailureKind, Language, Limits, MAX_SCRIPT_BYTES, Position, Stream};
 use rmcp::model::{CallToolResult, ContentBlock, Tool};
 use serde_json::{Map, Value, json};
@@ -71,6 +72,7 @@ use crate::suspend::{
     request_missing, resuming, resuming_call, state_unreadable, store_unavailable, unknown_run,
     waiting_all,
 };
+use crate::typecheck::{Cause, Checked, TypeCheck, TypeChecks, type_error};
 
 /// The seed every script run's randomness starts from: `run_started`
 /// records it (JRN-005), so a replay gives the script the same.
@@ -115,6 +117,9 @@ pub(crate) struct Scripts {
     outputs: Arc<Outputs>,
     /// What workers' stderr is redacted with before an error quotes it.
     redact: Option<Arc<dyn callgate_proto::text::Redact>>,
+    /// The type checker each script is checked with before a worker runs it
+    /// (EXE-005), when `serve` has one.
+    type_checks: Option<Arc<TypeChecks>>,
     /// Where runs that wait for a person are stored, when approvals are in
     /// use (APP-006).
     suspensions: Option<Arc<Suspensions>>,
@@ -299,9 +304,17 @@ impl Scripts {
             state: tokio::sync::Mutex::new(PoolState::Idle),
             outputs: Arc::new(outputs),
             redact: None,
+            type_checks: None,
             suspensions: None,
             tasks: Arc::default(),
         }
+    }
+
+    /// Checks each script with `checks` before a worker runs it (EXE-005).
+    #[must_use]
+    pub(crate) fn type_checking(mut self, checks: Arc<TypeChecks>) -> Self {
+        self.type_checks = Some(checks);
+        self
     }
 
     /// This process's run tasks, for `serve`'s stop (#383, criterion 7).
@@ -513,6 +526,8 @@ impl Scripts {
         calls
             .record_stubs(&run_id, &tools.stubs, &tools.names, &tools.parameters)
             .await;
+        // EXE-005: the script is checked against the stubs it runs with.
+        let check = self.check_request(calls, code, &tools).await;
         let (request, listing) = self.request(&run_id, code, tools, facts);
         let mut snapshot = self.snapshot(calls, &request, code, from);
         // A run stored while it waited for its plan (#397) keeps its row,
@@ -525,13 +540,33 @@ impl Scripts {
         }
         let plan = if previewing {
             match self
-                .preview(calls, &run_id, code, from, snapshot.as_ref(), &stored)
+                .preview(
+                    calls,
+                    &run_id,
+                    code,
+                    check.as_ref(),
+                    from,
+                    snapshot.as_ref(),
+                    &stored,
+                )
                 .await
             {
                 Ok(plan) => plan,
                 Err(answer) => return answer,
             }
         } else {
+            // With no plan preview, checked before any worker runs it, in
+            // `analyzing` as with a preview (criterion 8 of EXE-005; E2 of
+            // the architect's review of #251).
+            let journal = calls.journal();
+            journal.run_state(&run_id, RunStateKind::Analyzing).await;
+            if let Err(error) = self.type_check(calls, &run_id, check.as_ref(), from).await {
+                let answer = error_result(&error);
+                return calls
+                    .refuse_script(&run_id, stored.claim(), RunEnd::Failed, &answer)
+                    .await;
+            }
+            journal.run_state(&run_id, RunStateKind::Running).await;
             None
         };
         if let Some(snapshot) = &mut snapshot {
@@ -563,6 +598,7 @@ impl Scripts {
             names,
             parameters,
             listing,
+            ..
         } = tools;
         let request = self.limits.apply(
             RunRequest::new(run_id, Language::Python, code)
@@ -1069,7 +1105,68 @@ impl Scripts {
         .await
     }
 
-    /// Script `code`'s plan preview (APP-001; [`crate::plan`]), run
+    /// What script `code` is type-checked with (EXE-005): the stubs of
+    /// `tools`, the ones its run gets, and the functions it may call, with
+    /// each function's parameters to read the answer against (C2 of the
+    /// review of #251). `None` when `serve` has no type checker.
+    async fn check_request(
+        &self,
+        calls: &Calls,
+        code: &str,
+        tools: &ScriptTools,
+    ) -> Option<TypeCheck> {
+        self.type_checks.as_ref()?;
+        Some(TypeCheck {
+            request: CheckRequest {
+                script: code.to_owned(),
+                stubs: tools.stubs.clone(),
+                callable: calls.callable_from_code(tools).await,
+            },
+            functions: tools.functions.clone(),
+        })
+    }
+
+    /// Type-checks run `run_id`'s script with `request` (EXE-005), before
+    /// any worker runs it. `Err` with the `type_error` that refuses it. A
+    /// script the checker could not check runs (fail open, the rulings on
+    /// #228), and its run's journal says why.
+    async fn type_check(
+        &self,
+        calls: &Calls,
+        run_id: &str,
+        request: Option<&TypeCheck>,
+        from: &CallContext,
+    ) -> Result<(), ModelError> {
+        let (Some(checks), Some(request)) = (&self.type_checks, request) else {
+            return Ok(());
+        };
+        let budget = Duration::from_millis(self.limits.wall_ms);
+        match checks.check(request, budget).await {
+            Checked::Clean => Ok(()),
+            Checked::Partly(servers) => {
+                calls.type_check_left_out(run_id, &servers).await;
+                Ok(())
+            }
+            Checked::Refused { findings, total } => Err(type_error(
+                run_id,
+                &findings,
+                total,
+                &request.functions,
+                calls.secrets(),
+            )),
+            Checked::Unchecked(cause) => {
+                calls.type_check_skipped(run_id, cause.as_str()).await;
+                checks.note_unchecked(&Scope::of(from), cause);
+                Ok(())
+            }
+            Checked::Paused(pause) => {
+                calls.type_check_paused(run_id, pause).await;
+                checks.note_unchecked(&Scope::of(from), Cause::Unavailable);
+                Ok(())
+            }
+        }
+    }
+
     /// `run_id` `analyzing`, before any worker: the run is rejected for a
     /// certain deny or a script with no plan, asks once for its plan, or
     /// goes on `running`. `Ok` with the approved plan's request, when there
@@ -1082,11 +1179,17 @@ impl Scripts {
     /// waiting, and the call answers `approval_pending`; an answer within
     /// it goes on here once this call claims the run, whose end is then
     /// kept on its row, as a stored run's is.
+    ///
+    /// A script the plan allows is type-checked with `check` (EXE-005)
+    /// before it goes on or anyone is asked about it: a `type_error`
+    /// refuses it here.
+    #[allow(clippy::too_many_arguments)]
     async fn preview(
         &self,
         calls: &Calls,
         run_id: &str,
         code: &str,
+        check: Option<&TypeCheck>,
         from: &CallContext,
         snapshot: Option<&Snapshot>,
         stored: &RowHold,
@@ -1131,8 +1234,16 @@ impl Scripts {
                 calls.count_rejected_script(run_id, &error).await;
                 return refuse(error, RunEnd::Denied).await;
             }
-            Ok(Decided::Run) => {}
+            Ok(Decided::Run) => {
+                if let Err(error) = self.type_check(calls, run_id, check, from).await {
+                    return refuse(error, RunEnd::Failed).await;
+                }
+            }
             Ok(Decided::Ask { items, summary }) => {
+                // EXE-005: nobody is asked about a script its check refuses.
+                if let Err(error) = self.type_check(calls, run_id, check, from).await {
+                    return refuse(error, RunEnd::Failed).await;
+                }
                 // A refused plan counts once in the run's conversation, and
                 // an approved one resets it (APP-008; ruling 3 on the merge
                 // of #288).

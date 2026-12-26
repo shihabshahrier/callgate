@@ -111,6 +111,27 @@ impl Sandbox {
         report(probe, &output)
     }
 
+    /// Starts the program this sandbox runs as it starts a worker: under the
+    /// worker's Seatbelt profile on macOS (on Linux the program confines
+    /// itself), with an empty environment, in a fresh scratch directory, its
+    /// stdin, stdout and stderr piped. `serve` starts its type checker
+    /// (`callgate-typecheck`, EXE-005) so, and speaks its protocol itself.
+    /// The directory lives as long as the returned guard, in this process's
+    /// home under the scratch root, as a worker's does (EXE-003, #422).
+    ///
+    /// # Errors
+    ///
+    /// The scratch directory could not be made, or the program not started.
+    pub fn start_program(&self) -> Result<(Child, ProgramDir), ExecError> {
+        let scratch = self.scratch()?;
+        let mut command = self.command(scratch.path())?;
+        command.stdin(Stdio::piped());
+        let child = command
+            .spawn()
+            .map_err(|e| start_error(&format!("spawn: {e}")))?;
+        Ok((child, ProgramDir { _dir: scratch }))
+    }
+
     /// A worker, started, confined and ready.
     pub(crate) async fn spawn(&self) -> Result<Worker, ExecError> {
         let Started {
@@ -498,6 +519,19 @@ fn tail_text(tail: &Mutex<Tail>, redact: Option<&dyn Redact>) -> String {
 }
 
 /// A worker binary started, before its handshake.
+/// The scratch directory of a program [`Sandbox::start_program`] started:
+/// dropping it removes the directory, as a worker's is removed when it
+/// stops (EXE-003, #422).
+pub struct ProgramDir {
+    _dir: WorkerDir,
+}
+
+impl fmt::Debug for ProgramDir {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProgramDir").finish_non_exhaustive()
+    }
+}
+
 struct Started {
     child: Child,
     stdout: ChildStdout,

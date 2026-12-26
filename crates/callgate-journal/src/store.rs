@@ -172,6 +172,23 @@ fn charge_rows(
     (states, Some(rows))
 }
 
+/// A pause of `serve`'s type checks, as the newest `unavailable` record
+/// shows it ([`JournalReader::latest_type_check_pause`]). A record from
+/// before the pause was recorded has none of its fields.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PauseSeen {
+    /// The run whose script was refused a check.
+    pub run_id: String,
+    /// Failures in a row when it was refused.
+    pub failures: Option<u64>,
+    /// Why checks were paused: `start_failed`, `budget` or `crash`.
+    pub reason: Option<String>,
+    /// When the pause was to end, by the host's clock.
+    pub until_ms: Option<u64>,
+    /// Whether a script run started after the record was checked.
+    pub checked_since: bool,
+}
+
 /// A store failed to read or write.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoreError {
@@ -1684,6 +1701,55 @@ impl JournalReader {
     /// not one. A journal from before the store of suspended runs has none.
     pub async fn suspended_runs(&self, now_ms: u64) -> Result<u64, StoreError> {
         self.count_suspended(now_ms, false).await
+    }
+
+    /// The newest `type_check` record of a script refused while `serve`'s
+    /// checks were paused (`unavailable`), with the pause it carries, and
+    /// whether a script run started after it was checked: one whose run
+    /// has no `type_check` record of an unchecked script, so a partly
+    /// checked one counts (D-3) (A-7 of the delta read of #251, the
+    /// architect's ruling 8043458653), which a script refused before its
+    /// check (by its plan) is too, so the report errs towards ending. A
+    /// one-call run is no script run.
+    /// `None` when the journal holds no such record.
+    pub async fn latest_type_check_pause(&self) -> Result<Option<PauseSeen>, StoreError> {
+        // The record's run, its failures, reason and end of the pause, and
+        // whether a script run after it was checked.
+        type PauseRow = (String, Option<i64>, Option<String>, Option<i64>, i64);
+        let row: Option<PauseRow> = sqlx::query_as(
+            "SELECT t.run_id,
+                        json_extract(t.data, '$.failures'),
+                        json_extract(t.data, '$.reason'),
+                        json_extract(t.data, '$.until_ms'),
+                        EXISTS (SELECT 1 FROM journal_entries AS r
+                                WHERE r.kind = 'run_started' AND r.rowid > t.rowid
+                                  AND COALESCE(json_extract(r.data, '$.mode'), '')
+                                      NOT IN ('direct', 'passthrough')
+                                  AND NOT EXISTS (SELECT 1 FROM journal_entries AS u
+                                                  WHERE u.run_id = r.run_id
+                                                    AND u.kind = 'type_check'
+                                                    AND json_extract(u.data, '$.state')
+                                                        = 'unchecked'))
+                 FROM journal_entries AS t
+                 WHERE t.kind = 'type_check'
+                   AND json_extract(t.data, '$.cause') = 'unavailable'
+                 ORDER BY t.rowid DESC LIMIT 1",
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(sql)?;
+        Ok(
+            row.map(|(run_id, failures, reason, until_ms, checked)| PauseSeen {
+                run_id,
+                failures: failures.and_then(|n| u64::try_from(n).ok()),
+                // A closed list: anything else is not shown.
+                reason: reason.filter(|reason| {
+                    matches!(reason.as_str(), "start_failed" | "budget" | "crash")
+                }),
+                until_ms: until_ms.and_then(|n| u64::try_from(n).ok()),
+                checked_since: checked != 0,
+            }),
+        )
     }
 
     /// [`suspended_runs`](Self::suspended_runs), counting only script runs

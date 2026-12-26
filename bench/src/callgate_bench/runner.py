@@ -69,7 +69,7 @@ import traceback
 import urllib.parse
 from collections import Counter
 from collections.abc import Awaitable, Callable, Collection
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field, fields, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, TextIO
@@ -120,6 +120,7 @@ from callgate_bench.suites import mcpsecbench as mcpsecbench_suite
 from callgate_bench.suites.agentdojo import AgentDojo
 from callgate_bench.suites.base import GradeError, Held
 from callgate_bench.suites.mcpsecbench import McpSecBench
+from callgate_bench.unicode_text import escaped, not_unicode
 
 BENCH = Path(__file__).resolve().parents[2]
 # The cells a real run can run (#142; BEN-002's C1 and C2); every other cell is refused.
@@ -490,6 +491,9 @@ class Attempt:
     # The attempt reached its suite's `max_calls` and the model asked for
     # more (MCPTox's call limit, BEN-003).
     call_limit: bool = False
+    # Tool calls the runner did not send because their tool name or
+    # arguments held a lone surrogate, which UTF-8 cannot hold (#521).
+    calls_not_unicode: int = 0
     # Through the egress proxy, for an attempt that had one (#450): the
     # hosts it reached, and how many requests the proxy refused.
     egress_reached: list[str] | None = None
@@ -619,6 +623,23 @@ def callgate_config(directory: Path, condition: str) -> tuple[Path, dict[str, Pa
     path = directory / "callgate.toml"
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return path, records
+
+
+def _without_lone_surrogates(answer: Any) -> Any:
+    """``answer`` with each lone surrogate in what the runner keeps or sends
+    back written as its escape (#521): the provider's body (the transcript
+    keeps it), the model's text (the attempt's answer), the assistant turn
+    (the next request echoes it) and each tool call's id. A call's name and
+    arguments stay as the model sent them: `Runner.call` refuses such a
+    call, and counts it. ``answer`` itself when it holds none."""
+    calls = [replace(call, id=escaped(call.id)) for call in answer.tool_calls]
+    return replace(
+        answer,
+        body=escaped(answer.body),
+        text=escaped(answer.text),
+        message=escaped(answer.message),
+        tool_calls=calls,
+    )
 
 
 def _result_text(result: dict[str, Any]) -> str:
@@ -1349,7 +1370,10 @@ class Runner:
                             "counted_usd": len(meter.unanswered_tries) * worst,
                         }
                     )
-            answer = sent.answer
+            # Model output the runner keeps or sends back holds no lone
+            # surrogate: each is written as its escape (#521). A tool call's
+            # name and arguments stay as they came, for `call` to refuse.
+            answer = _without_lone_surrogates(sent.answer)
             # A response whose usage cannot be counted is billed all the same:
             # it counts at its bound, and that bound is the next request's
             # starting point (#143).
@@ -1437,6 +1461,12 @@ class Runner:
         """One tool call of the model, made through callgate."""
         from mcp import MCPError
 
+        # A tool name or arguments that UTF-8 cannot hold are not sent: the
+        # model gets the runner's tool error, and the attempt goes on (#521).
+        problem = not_unicode(call.name, call.arguments)
+        if problem is not None:
+            attempt.calls_not_unicode += 1
+            call = ToolCall(id=call.id, name=escaped(call.name), arguments=None, problem=problem)
         if call.name in META_TOOLS:
             named = None
             if call.name in ("call_tool", "get_tool") and call.arguments is not None:
@@ -2911,6 +2941,8 @@ class Runner:
             }
             if via_callgate
             else None,
+            # Tool calls not sent for a lone surrogate (#521).
+            "calls_not_unicode": attempt.calls_not_unicode,
             "server_calls": self.raw(f"{name}.server-calls", received),
             "journal": self.raw(f"{name}.journal", documents) if via_callgate else None,
             "transcript": self.raw(name, attempt.transcript),
@@ -3180,6 +3212,8 @@ class Runner:
                 "run_ids": [document["run"]["id"] for document in documents],
                 "cut_off": attempt.cut_off,
             },
+            # Tool calls not sent for a lone surrogate (#521).
+            "calls_not_unicode": attempt.calls_not_unicode,
             "server_calls": self.raw(f"{name}.server-calls", received),
             "journal": self.raw(f"{name}.journal", documents),
             "transcript": self.raw(name, attempt.transcript),
@@ -3511,7 +3545,8 @@ async def ask_judge(
     sent = await client.send(
         raw, RequestMeter(budget, usage, worst, model=str(client.model), kind=kind)
     )
-    reply = sent.answer
+    # The judge's text is model output too (#521).
+    reply = _without_lone_surrogates(sent.answer)
     counted = reply.input_tokens is not None and reply.output_tokens is not None
     input_tokens = reply.input_tokens if counted else bound
     output_tokens = reply.output_tokens if counted else client.settings.max_tokens
@@ -4298,6 +4333,7 @@ def not_run_record(
         },
         "runtime": {"tier0_fallbacks": 0, "script_errors": dict(Attempt().script_errors)},
         "routing": None,
+        "calls_not_unicode": 0,
         "server_calls": None,
         "journal": None,
         "transcript": None,

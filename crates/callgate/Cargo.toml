@@ -59,7 +59,9 @@ serde.workspace = true
 serde_json.workspace = true
 # Listing every downstream server at once, one listing of a server at a
 # time (CON-004).
-tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+tokio = { workspace = true, features = ["io-util", "macros", "process", "rt", "sync", "time"] }
+# The type checker's working directory, as the worker's (EXE-005).
+tempfile.workspace = true
 tracing.workspace = true
 toml.workspace = true
 

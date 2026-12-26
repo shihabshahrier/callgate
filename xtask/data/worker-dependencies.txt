@@ -1,8 +1,9 @@
 # callgate-worker's normal dependencies, on every target (ADR-006; decision on #112).
 # `cargo xtask worker-deps` fails on a crate that is not listed here, and on one listed
 # here that the worker no longer uses. Add a crate only with the architect's approval.
-# The categories allowed: Monty and its dependencies, callgate-proto, nix, libc,
-# landlock, seccompiler, serde, and their dependencies.
+# The categories allowed: Monty and its dependencies, callgate-proto, callgate-confine (the
+# worker's confinement, shared with the type checker), nix, libc, landlock, seccompiler,
+# serde, and their dependencies.
 ahash
 aho-corasick
 allocator-api2

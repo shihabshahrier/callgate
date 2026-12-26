@@ -31,3 +31,19 @@ https://github.com/pydantic/monty). The rest of `monty` is MIT.
 License: licenses/Python-2.0.1.txt, CPython's LICENSE file as Monty ships
 it, which holds the PSF License Agreement and the history of the
 software's licenses.
+
+------------------------------------------------------------------------
+MPL-2.0 (Mozilla Public License 2.0), the `colored` crate 3.1.1
+------------------------------------------------------------------------
+
+Linked into: callgate-typecheck (EXE-005's type checker), through
+`ty_site_packages` 0.0.21, which `monty-type-checking` 1.7.0 depends on.
+
+What: terminal colour helpers; `ty_site_packages` asks it whether to
+colour a message. callgate does not modify it.
+
+Source: https://crates.io/crates/colored/3.1.1,
+https://github.com/mackwic/colored. The Source Code Form is governed by
+the MPL-2.0 and is available there.
+
+License: licenses/MPL-2.0.txt, as the crate ships it.
