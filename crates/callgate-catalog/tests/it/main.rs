@@ -12,3 +12,4 @@ mod schema_counts;
 mod search;
 mod stub_budget;
 mod stubs;
+mod undeclared_arguments;

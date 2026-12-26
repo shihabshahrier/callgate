@@ -18,6 +18,8 @@
 //!   args_hash | args_mac, decision: {verdict, code, rules, labels,
 //!   policy_hash}, result: {status, size, result_hash | result_mac,
 //!   duration_ms, error_code} | null}], "output": string | null}`.
+//!   Phase 2 adds the decision's taints and, on an allow, `allowed_by`
+//!   (cli.md, "Phase 2 adds"; #528).
 //!
 //! No other field may appear, times are UTC and ids are whole.
 
@@ -574,6 +576,10 @@ async fn jrn_002_runs_show_json_is_the_full_record() {
         // (APP-001, ruling on #213).
         "state",
         "plan",
+        // Criterion 8 of EXE-005 (E2 of the architect's review of #251): a
+        // script is `analyzing` while it is type-checked, then `running`,
+        // with no channel too, so its run has `states`.
+        "states",
     ]));
     assert_eq!(keys(run), run_fields, "exactly the run's fields: {run}");
     // Design review on #131, item 5: the JSON is the full record, so it
@@ -667,19 +673,23 @@ fn assert_call_fields(call: &Value) {
     };
     expected.insert(hash.to_owned());
     assert_eq!(found, expected, "exactly the call's fields: {call}");
-    assert_eq!(
-        keys(&call["decision"]),
-        set(&[
-            "verdict",
-            "code",
-            "rules",
-            "labels",
-            "run_taint",
-            "conversation_taint",
-            "policy_hash"
-        ]),
-        "{call}"
-    );
+    let mut decision = set(&[
+        "verdict",
+        "code",
+        "rules",
+        "labels",
+        "run_taint",
+        "conversation_taint",
+        "policy_hash",
+    ]);
+    // What allowed an allow (cli.md's Phase 2 example; data.md, "Phase 2
+    // records"; #528): no request is answered in this fixture, so the rules
+    // allowed each allowed call.
+    if call["decision"]["verdict"] == "allow" {
+        decision.insert("allowed_by".to_owned());
+        assert_eq!(call["decision"]["allowed_by"], "rule", "{call}");
+    }
+    assert_eq!(keys(&call["decision"]), decision, "{call}");
     if !call["result"].is_null() {
         let result = keys(&call["result"]);
         let hash = if result.contains("result_mac") {

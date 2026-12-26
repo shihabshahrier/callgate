@@ -140,7 +140,10 @@ fn typ_001_a_fan_over_the_budget_is_any_with_the_reason_and_the_next_stub_is_rig
         move || python_stub("svc", &tools)
     });
     let fanned = function(&stub, "fanned");
-    assert!(fanned.contains("def fanned() -> Any:"), "{fanned}");
+    assert!(
+        fanned.contains("def fanned(**kwargs: Any) -> Any:"),
+        "{fanned}"
+    );
     assert!(fanned.contains(REASON), "{fanned}");
     assert!(fanned.contains("`get_tool`"), "{fanned}");
     // No partial types: nothing the stopped walk reached is in the stub.
@@ -171,7 +174,7 @@ fn typ_001_a_fan_over_the_budget_is_any_with_the_reason_and_the_next_stub_is_rig
         let alone = tool("fanned", fan(5));
         move || python_tool_stub("svc", &alone)
     });
-    assert!(stub.contains("def fanned() -> Any:"), "{stub}");
+    assert!(stub.contains("def fanned(**kwargs: Any) -> Any:"), "{stub}");
     assert!(stub.contains(REASON), "{stub}");
 }
 
@@ -210,7 +213,7 @@ fn typ_001_a_walk_of_exactly_the_budget_completes_and_one_visit_more_is_any() {
     );
     assert!(!stubs.0.contains(REASON));
     assert!(
-        stubs.1.contains("def over() -> Any:"),
+        stubs.1.contains("def over(**kwargs: Any) -> Any:"),
         "{}",
         &stubs.1[..stubs.1.len().min(600)]
     );
@@ -235,7 +238,7 @@ fn typ_001_the_budget_counts_input_and_output_together() {
     })
     .expect("the stub within 60 s");
     assert!(
-        stub.contains("def both() -> Any:"),
+        stub.contains("def both(**kwargs: Any) -> Any:"),
         "{}",
         &stub[..stub.len().min(600)]
     );

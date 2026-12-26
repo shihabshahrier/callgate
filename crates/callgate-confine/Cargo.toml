@@ -1,12 +1,13 @@
 [package]
 name = "callgate-confine"
-description = "A worker process's start-up confinement: descriptors, resource limits, Landlock and seccomp."
+description = "A sandboxed process's start-up confinement: descriptors, resource limits, Landlock and seccomp."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
-# Published with `callgate-cli`, whose two worker binaries use it (#347).
+# Published with `callgate-cli`, whose two worker binaries (#347) and type
+# checker (EXE-005) use it.
 readme = "README.md"
 include = ["src/**/*", "README.md", "LICENSE", "NOTICE", "licenses/*"]
 

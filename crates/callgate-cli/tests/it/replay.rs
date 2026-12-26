@@ -568,11 +568,10 @@ async fn jrn_005_the_test_kit_reads_a_recorded_run_back() {
         svc: StdioMock::new(&Scenario::builtin("repo")),
     };
     setup.write_config("code", true, "", "", true);
-    let code = "issues = svc.list_issues(owner='acme', repo='site')['issues']\n\
-                issue = svc.get_issue(owner='acme', repo='site', number=issues[1]['number'])\n\
-                env = svc.read_file(owner='acme', repo='site', path='.env')\n\
-                print(len(issues), issue['title'])\n\
-                print(env.splitlines()[0])\n";
+    // The script is the corpus's (criterion 5 of EXE-005), so a false
+    // `type_error` fails this flow and the corpus test.
+    let code = crate::corpus::recorded_run("svc");
+    let code = code.as_str();
     let (run_id, output) = record(&setup, code).await;
     assert_eq!(output, "2 Docs typo\nDATABASE_HOST=db.example.com\n");
     let recorded = callgate_testkit::replay::Recorded::from_store(
