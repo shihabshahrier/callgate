@@ -195,7 +195,7 @@ def test_ben_003_a_cost_that_is_no_number_is_said_to_be_unknown(
     shown = run_cli("report", out)
     assert shown.code == 0, shown.err
     (line,) = [one for one in shown.out.splitlines() if one.startswith("    C2  anthropic/")]
-    assert "; the cost of 1 attempts is unknown" in line, shown.out
+    assert "; the cost of 1 attempt is unknown" in line, shown.out
 
 
 def _spoilt(monkeypatch: pytest.MonkeyPatch, spoil: Any, times: int) -> None:
@@ -283,6 +283,32 @@ def test_ben_003_one_bad_cost_does_not_drop_the_other(
         bad == "the-judges",
         bad == "the-attempts",
     ), record
+
+
+@pytest.mark.parametrize("bad", ["the-judges", "the-attempts"])
+@pytest.mark.usefixtures("no_listing_before")
+def test_ben_003_a_good_cost_whose_part_is_refused_stays_unknown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli, bad: str
+) -> None:
+    # The cost is a number, but a count beside it is one no record holds, so
+    # the whole part is left out: its cost of 0 must not read as known.
+    spoilt: list[Any] = []
+
+    def spoil(runner: Any, attempt: Any) -> None:
+        spoilt.append(attempt.judge_usage if bad == "the-judges" else attempt.usage)
+        spoilt[0].input_tokens, spoilt[0].cost_usd = -1, 0.01
+
+    _spoilt(monkeypatch, spoil, times=2)
+    done, out = _mcptox(tmp_path, monkeypatch, run_cli)
+    assert done.code == 0, done.err
+    assert spoilt, "the attempt was not spoilt"
+    (record,) = results(out)
+    assert "could not be built" in record["harness_error"], record
+    assert record["efficiency"]["cost_unknown"] is True, record["efficiency"]
+    if bad == "the-judges":
+        assert "judge_usage" not in record and record["efficiency"]["cost_usd"] > 0, record
+    else:
+        assert record["efficiency"]["cost_usd"] == 0, record["efficiency"]
 
 
 # ---- 3: whatever the listing meets ------------------------------------------------------------
@@ -598,6 +624,26 @@ def test_ben_003_only_what_callgate_did_not_say_is_listed_again(
         assert "tried again: " in done.err, done.err
 
 
+def test_ben_003_a_directory_that_could_not_be_made_once_is_tried_once_more(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from callgate_bench import runner
+
+    make, failed = runner.tempfile.mkdtemp, []
+
+    def mkdtemp(*args: Any, **more: Any) -> str:
+        if more.get("prefix") == "callgate-bench-" and not failed:
+            failed.append(True)
+            return _full()
+        return make(*args, **more)
+
+    monkeypatch.setattr(runner.tempfile, "mkdtemp", mkdtemp)
+    problem, asked, said = _listing(monkeypatch, tmp_path, 1, [(None, False)])
+    assert failed and problem is None and asked == ["t0"], (problem, asked)
+    (again,) = [line for line in said.splitlines() if "tried again: " in line]
+    assert "No space left on device" in again, said
+
+
 def test_ben_003_an_earlier_listings_logs_go_only_when_there_is_one_to_make(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -623,6 +669,19 @@ def test_ben_003_the_listing_starts_no_binary_that_changed(
     assert done.code == 4, (done.code, done.err)
     assert "callgate changed after it was held" in _error_line(done)
     assert not [argv for argv in argvs if argv[:1] in (["run"], ["create"])], "a container ran"
+
+
+def test_ben_003_a_binary_that_changes_between_two_sets_stops_the_listing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from callgate_bench.runner import Runner
+
+    says = iter([None])
+    monkeypatch.setattr(
+        Runner, "held_problem", lambda self: next(says, "callgate changed after it was held")
+    )
+    problem, asked, _ = _listing(monkeypatch, tmp_path, 3, [(None, False)])
+    assert problem == "callgate changed after it was held" and asked == ["t0"]
 
 
 # ---- 8: the locks ------------------------------------------------------------------------------
