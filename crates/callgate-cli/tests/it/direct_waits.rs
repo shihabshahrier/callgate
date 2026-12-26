@@ -9580,10 +9580,14 @@ async fn run_that_fails(client: &Client) -> Value {
         json!({"code": format!("svc.ping(note='{FAILS_ITS_RUN}')\nprint('pinged')\n")}),
     )
     .await;
+    // Which of A's records the refusal is first seen at is a race: the
+    // call's (`journal_error`) or its decision's.
+    let text = answer.to_string();
     assert!(
-        answer
-            .to_string()
-            .contains("journal_error: callgate could not record the call to `svc.ping`"),
+        text.contains("journal_error: callgate could not record the call to `svc.ping`")
+            || text.contains(
+                "decision_log_unavailable: callgate could not record its decision about `svc.ping`"
+            ),
         "run A was not told of its own failure: {answer}"
     );
     assert_eq!(code_of(&answer), "script_error", "run A: {answer}");
