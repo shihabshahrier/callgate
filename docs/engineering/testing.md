@@ -168,8 +168,9 @@ While the repository is private, the dev box runs the scheduled checks instead o
    4. Installs whatever is missing of the toolchains the checkout names: the workspace toolchain (`rust-toolchain.toml`), the nightly and cargo-fuzz (`.github/workflows/nightly.yml`), and cargo-nextest (`.github/workflows/ci.yml`). So the box runs what CI would, and a wiped `~/.cargo` heals by itself.
    5. Runs `cargo nextest run --profile redteam`.
    6. Runs `cargo xtask bench-check` (G7, #119): the criterion benches in release mode against overview.md's budgets. Its `phase1.json` goes into the run directory. A miss fails the night.
-   7. Builds every `cargo fuzz list` target and runs each for 30 minutes with CI's flags (`-max_total_time=1800 -rss_limit_mb=2048`), up to 4 at once. Each target's corpus persists in `/home/ghrunner/nightly/corpus/<target>`.
-   8. Writes `summary.json` (schema 1, described at the top of the script), the crash inputs and the logs into `/var/lib/callgate-nightly/<time>-<commit>/`. That directory is `ghrunner`'s, with group `ubuntu`.
+   7. Runs `cargo nextest run --release --profile release-depth` (#567, criterion 5): the plan's and the worker's depth and token tests in release mode, since the stack a parse needs differs by profile and the test job builds debug only. A failure fails the night.
+   8. Builds every `cargo fuzz list` target and runs each for 30 minutes with CI's flags (`-max_total_time=1800 -rss_limit_mb=2048`), up to 4 at once. Each target's corpus persists in `/home/ghrunner/nightly/corpus/<target>`.
+   9. Writes `summary.json` (schema 1, described at the top of the script), the crash inputs and the logs into `/var/lib/callgate-nightly/<time>-<commit>/`. That directory is `ghrunner`'s, with group `ubuntu`.
 3. `callgate-nightly-report.service` (as `ubuntu`, started when the run unit ends, whether it passed or failed) runs `scripts/box-nightly-report.py`. It treats the run directory as untrusted data:
    - it executes nothing from it;
    - it opens every path component without following symlinks;
