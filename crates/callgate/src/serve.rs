@@ -10,6 +10,8 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::start::{Step, Steps};
+
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
 use callgate_gate::Gate;
@@ -229,6 +231,13 @@ impl fmt::Display for ServeError {
 
 impl std::error::Error for ServeError {}
 
+impl ServeError {
+    /// An error with `message`, for the operator.
+    pub(crate) fn new(message: String) -> ServeError {
+        ServeError(message)
+    }
+}
+
 /// The secret values `serve` loads, shared with what writes its logs, so
 /// every log line can be redacted (CRD-003, #103), and with the panic hook
 /// (#43). Clones share one set, which grows as servers start and their
@@ -280,14 +289,22 @@ impl Service {
         let schema_worker = schema_worker_path().map_err(ServeError)?;
         let worker = worker_path().map_err(ServeError)?;
         let typecheck = typecheck_path().map_err(ServeError)?;
-        let (calls, mut parts) = open(loaded, redaction, schema_worker).await?;
+        // Each step that waits on something outside the process is held
+        // to its limit (#441; runtime.md, "Serve's start").
+        let steps = crate::start::Steps::new();
+        let (calls, mut parts) = open(loaded, redaction, schema_worker, &steps).await?;
         let surface: Arc<dyn callgate_mcp::Surface> = match expose {
             ExposeMode::Passthrough => {
                 // Stored one-call runs whose request was refused meanwhile
                 // end before `serve` answers anything (#390), as a script's
                 // run does below.
                 if let Some(suspensions) = &parts.suspensions {
-                    crate::script::end_refused_runs(&calls, suspensions).await;
+                    steps
+                        .run(Step::Sweep, async {
+                            crate::script::end_refused_runs(&calls, suspensions).await;
+                            Ok(())
+                        })
+                        .await?;
                     // And while it runs, as in the other modes (R6 of the
                     // re-check of #291).
                     parts.sweeper =
@@ -316,7 +333,12 @@ impl Service {
                 // or expired) end before `serve` answers anything, so no
                 // request finds one half-ended (A3 and A8 of the review of
                 // #280).
-                scripts.end_refused_runs(&calls).await;
+                steps
+                    .run(Step::Sweep, async {
+                        scripts.end_refused_runs(&calls).await;
+                        Ok(())
+                    })
+                    .await?;
                 // And while it runs, without a resume: when a request is
                 // denied, and soon after one expires (R6 of the re-check of
                 // #291).
@@ -336,6 +358,7 @@ impl Service {
                 }
             }
         };
+        steps.done();
         Ok(Service {
             front: FrontEnd::with_surface(surface),
             parts: Some(parts),
@@ -474,6 +497,7 @@ pub(crate) async fn open(
     loaded: Loaded,
     seen: Redaction,
     schema_worker: PathBuf,
+    steps: &Steps,
 ) -> Result<(Arc<Calls>, Parts), ServeError> {
     // data.md: the MAC key is needed only when redaction can apply, the
     // approval key only when approvals are in use, and the result key only
@@ -492,22 +516,35 @@ pub(crate) async fn open(
     // journal, the worker's clock, approvals and spans.
     let clock = crate::clock::from_env();
     let secrets_loaded = seen.0;
-    let secrets = open_secrets(&loaded, &secrets_loaded, redaction || approvals || sealing).await?;
+    let secrets = steps
+        .run(
+            Step::Secrets,
+            open_secrets(&loaded, &secrets_loaded, redaction || approvals || sealing),
+        )
+        .await?;
     // The ring is read and checked now, so a missing, malformed or expired
     // key stops `serve` before it answers anything.
     let ring = match (&secrets, approvals) {
         (Some(store), true) => Some(Arc::new(
-            key_ring(
-                store.as_ref(),
-                APPROVAL_KEY,
-                crate::clock::now_ms(clock.as_ref()),
-            )
-            .await?,
+            steps
+                .run(
+                    Step::Secrets,
+                    key_ring(
+                        store.as_ref(),
+                        APPROVAL_KEY,
+                        crate::clock::now_ms(clock.as_ref()),
+                    ),
+                )
+                .await?,
         )),
         _ => None,
     };
-    let telemetry =
-        start_telemetry(&loaded, secrets.as_deref(), &secrets_loaded, clock.clone()).await?;
+    let telemetry = steps
+        .run(
+            Step::Secrets,
+            start_telemetry(&loaded, secrets.as_deref(), &secrets_loaded, clock.clone()),
+        )
+        .await?;
 
     let resolved = crate::config::resolve(&loaded);
     let mut config = JournalConfig::default()
@@ -516,7 +553,11 @@ pub(crate) async fn open(
         .write_timeout(resolved.write_timeout)
         .clock(clock.clone());
     let mac_key = match (&secrets, redaction) {
-        (Some(store), true) => Some(journal_mac_key(store.as_ref()).await?),
+        (Some(store), true) => Some(
+            steps
+                .run(Step::Secrets, journal_mac_key(store.as_ref()))
+                .await?,
+        ),
         _ => None,
     };
     if let Some(key) = mac_key {
@@ -529,7 +570,9 @@ pub(crate) async fn open(
     // the result key, which every config that stores runs has.
     let mut script_key = None;
     if let (Some(store), true) = (&secrets, sealing) {
-        let key = host_key_value(store.as_ref(), RESULT_KEY).await?;
+        let key = steps
+            .run(Step::Secrets, host_key_value(store.as_ref(), RESULT_KEY))
+            .await?;
         let bytes = decode_key(RESULT_KEY, key.expose_secret())?;
         config = config.result_key(ResultKey::new(bytes));
         result_key = Some(Arc::new(ResultKey::new(bytes)));
@@ -539,12 +582,16 @@ pub(crate) async fn open(
     // (Q3 on #280), needed by the approval key's rule (OQ3 on #218).
     let resume_ring = match (&secrets, loaded.needs_resume_key()) {
         (Some(store), true) => Some(Arc::new(
-            key_ring(
-                store.as_ref(),
-                RESUME_KEY,
-                crate::clock::now_ms(clock.as_ref()),
-            )
-            .await?,
+            steps
+                .run(
+                    Step::Secrets,
+                    key_ring(
+                        store.as_ref(),
+                        RESUME_KEY,
+                        crate::clock::now_ms(clock.as_ref()),
+                    ),
+                )
+                .await?,
         )),
         _ => None,
     };
@@ -555,7 +602,14 @@ pub(crate) async fn open(
                 .into(),
         )
     })?;
-    let store = Arc::new(open_store(path, &loaded.path, loaded.journal.durability).await?);
+    let store = Arc::new(
+        steps
+            .run(
+                Step::Journal,
+                open_store(path, &loaded.path, loaded.journal.durability),
+            )
+            .await?,
+    );
     // The WAL's Case 2 and Case 1 events are dated on the same clock (#378).
     store.date_wal_events(clock.clone());
     let observations = Observations::start(store.clone(), secrets_loaded.clone());
@@ -566,16 +620,20 @@ pub(crate) async fn open(
         (Some(secret_store), Some(settings), true)
             if loaded.approvals.channels.iter().any(|c| c == "callback") =>
         {
-            let key = secret_store
-                .get(&settings.secret, None)
-                .await
-                .map_err(|error| {
-                    ServeError(format!(
-                        "cannot read the callback's secret, `secret:{}` ([approvals.callback] \
-                         secret): {error}",
-                        settings.secret
-                    ))
-                })?;
+            let key = steps
+                .run(Step::Secrets, async {
+                    secret_store
+                        .get(&settings.secret, None)
+                        .await
+                        .map_err(|error| {
+                            ServeError(format!(
+                                "cannot read the callback's secret, `secret:{}` \
+                                 ([approvals.callback] secret): {error}",
+                                settings.secret
+                            ))
+                        })
+                })
+                .await?;
             Some(Arc::new(
                 Callback::new(&settings.url, settings.listen, key, clock.clone())
                     .map_err(ServeError)?,
@@ -634,14 +692,18 @@ pub(crate) async fn open(
     };
     // The pins of the servers' tools (CON-004): a lock that does not parse
     // stops `serve`, naming the file and the place.
-    let pending = PendingTools::open_serving(path, &store)
-        .await
-        .map_err(|error| {
-            ServeError(format!(
-                "cannot open the journal at {}: {error}",
-                path.display()
-            ))
-        })?;
+    let pending = steps
+        .run(Step::Journal, async {
+            PendingTools::open_serving(path, &store)
+                .await
+                .map_err(|error| {
+                    ServeError(format!(
+                        "cannot open the journal at {}: {error}",
+                        path.display()
+                    ))
+                })
+        })
+        .await?;
     let pending = Arc::new(pending);
     let pins = Arc::new(
         Pins::load(
@@ -676,14 +738,21 @@ pub(crate) async fn open(
     // row stays, granting nothing, until its own expiry, so its id is never
     // made again (F1 of the review at `ad454994`). JRN-007's retention will
     // sweep them too.
-    match grants
-        .sweep_grants(callgate_proto::clock::now_ms(clock.as_ref()))
-        .await
-    {
-        Ok(0) => {}
-        Ok(swept) => tracing::info!(swept, "removed grants that had ended"),
-        Err(error) => tracing::warn!(error = %error, "ended grants could not be removed"),
-    }
+    // A sweep that fails is said and the start goes on, as before; one
+    // that does not end ends the start, as the journal's other steps do.
+    steps
+        .run(Step::Journal, async {
+            match grants
+                .sweep_grants(callgate_proto::clock::now_ms(clock.as_ref()))
+                .await
+            {
+                Ok(0) => {}
+                Ok(swept) => tracing::info!(swept, "removed grants that had ended"),
+                Err(error) => tracing::warn!(error = %error, "ended grants could not be removed"),
+            }
+            Ok(())
+        })
+        .await?;
     // Conversation taint (GAT-005) is kept in the same store, so it outlives
     // a restart and every replica on the store shares it.
     let conversations: Arc<dyn Conversations> = store;
@@ -704,7 +773,12 @@ pub(crate) async fn open(
             "no operating-system randomness for run ids: {error}"
         ))
     })?;
-    let schemas = start_schema_workers(schema_worker, secrets_loaded.clone()).await?;
+    let schemas = steps
+        .run(
+            Step::SchemaWorker,
+            start_schema_workers(schema_worker, secrets_loaded.clone()),
+        )
+        .await?;
     let calls = Calls::new(
         dispatcher.clone(),
         gate,
@@ -842,7 +916,14 @@ async fn open_secrets(
     if !needed {
         return Ok(None);
     }
-    let store = secrets_store(loaded, seen).map_err(|error| {
+    // The backend's open can block (a keychain on a locked keyring), so it
+    // runs on a blocking thread, and the start's limit holds it (#441).
+    let settings = loaded.secrets.clone();
+    let recorded = seen.clone();
+    let opened = tokio::task::spawn_blocking(move || store_of(&settings, &recorded))
+        .await
+        .map_err(|error| ServeError(format!("the secrets backend's open failed: {error}")))?;
+    let store = opened.map_err(|error| {
         ServeError(format!(
             "cannot open the `{}` secrets backend: {error}",
             loaded.secrets.backend
@@ -860,7 +941,15 @@ pub(crate) fn secrets_store(
     loaded: &Loaded,
     seen: &Arc<LoadedSecrets>,
 ) -> Result<Arc<dyn SecretStore>, callgate_secrets::SecretError> {
-    let backend = crate::secrets::open(&loaded.secrets)?;
+    store_of(&loaded.secrets, seen)
+}
+
+/// [`secrets_store`], from the `[secrets]` settings alone.
+fn store_of(
+    settings: &crate::config::SecretsSettings,
+    seen: &Arc<LoadedSecrets>,
+) -> Result<Arc<dyn SecretStore>, callgate_secrets::SecretError> {
+    let backend = crate::secrets::open(settings)?;
     Ok(Arc::new(Recording::new(
         backend.into_shared(),
         seen.clone(),

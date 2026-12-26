@@ -261,6 +261,21 @@ How each limit ends a run:
 
 The model gets `limit_exceeded` (errors.md), naming the limit and its configured value, with what the script printed cut at `output_kb`, and a handle to the rest (EXE-004, interface.md). The journal's `run_finished` record carries the limit's name in `limit`, and each call still waiting for its answer gets a result with `status: abandoned` (data.md, "Journal"). The worker that hit a limit is killed and replaced, never returned to the pool.
 
+## Serve's start (#441)
+
+`serve --stdio` reads its first request only after its start has returned. A start that never returns is a server that never answers `initialize`, and says nothing. Each step of the start that waits on something outside the process runs under a limit of its own. Past it, the start ends: `serve` exits non-zero with one line that names the step and the limit. What the step had started ends with it: a schema worker, or the script workers warmed before the sweep. Nothing is retried, and no limit is configurable yet.
+
+| Step | Limit | Why this limit |
+|---|---|---|
+| The secrets backend: its open; the servers' secrets; callgate's own keys; the telemetry headers' and the callback's secrets | 30 s (`SECRETS_LIMIT`) | A keychain can wait on a locked keyring, or on a secret service that never answers. The backend's own open runs on a blocking thread, so the limit holds it. |
+| The journal: its store's open and setup; the lock's pins in it; the sweep of grants that ended | 30 s (`JOURNAL_LIMIT`) | Each statement waits at most the store's busy timeout (5 s) for another process's lock on the same store, and the setup runs several statements. |
+| The schema worker's start | 20 s (`SCHEMA_WORKER_LIMIT`) | Its ready handshake is already held to 10 s, and starting the process comes before it. |
+| The sweep of stored runs refused while `serve` was down | 60 s (`SWEEP_LIMIT`) | It makes a read and an end per stored run, through the journal. Past the limit no request is answered at all, so no run the sweep could not end is answered as waiting (fail closed). The next start sweeps again. |
+
+The constants are in `crates/callgate/src/start.rs`. Each step's duration is logged at `debug` (`step`, `took_ms`). A start that took longer than 5 s (`SLOW_START`) says so at `info`, naming its slowest step (`slowest`, `slowest_ms`).
+
+These were the waits with no bound when `serve` did not answer `initialize` within 60 s in CI run 51415959238. That run cannot tell which one it was, but each now ends the start with its own name.
+
 ## Testing the runtime
 
 - Red-team suite from inside the sandbox on Linux and macOS: sockets of every family, file opens, `/proc` reads, `execve`, `fork`, `ptrace`, `io_uring`, reading inherited descriptors, memory bombs, CPU loops, output floods, oversized protocol messages.
