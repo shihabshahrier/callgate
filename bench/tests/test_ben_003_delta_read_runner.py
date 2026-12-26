@@ -67,6 +67,7 @@ def _part_of(text: str, secret: str) -> bool:
 
 
 @pytest.mark.parametrize("which", ["provider", "callgate"])
+@pytest.mark.usefixtures("no_listing_before")
 def test_ben_003_a_key_across_the_cut_of_a_message_leaves_no_part_of_itself(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli, which: str
 ) -> None:
@@ -105,6 +106,7 @@ def test_ben_003_a_key_across_the_cut_of_a_message_leaves_no_part_of_itself(
 
 
 @pytest.mark.parametrize("ends", ["graded", "bug"])
+@pytest.mark.usefixtures("no_listing_before")
 def test_ben_003_an_attempts_own_secrets_are_in_no_file_and_the_listing_is_of_the_last_bytes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli, ends: str
 ) -> None:
@@ -261,6 +263,7 @@ def test_ben_003_an_mcpsecbench_record_keeps_what_the_provider_said_of_a_failure
     assert record.get("harness_detail"), record["harness_error"]
 
 
+@pytest.mark.usefixtures("no_listing_before")
 def test_ben_003_the_log_a_harness_error_names_is_kept(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli
 ) -> None:

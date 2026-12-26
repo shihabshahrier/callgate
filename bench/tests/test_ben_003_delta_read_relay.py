@@ -36,6 +36,7 @@ CHUNKED = (
 )
 
 
+@pytest.mark.serial  # #532: holds a time bound
 @pytest.mark.parametrize("size", ["-1", "+5", "0x5", "5_0", "", "0" * 17])
 def test_ben_003_an_http_chunk_size_is_hex_digits_only(tmp_path: Path, size: str) -> None:
     upstream, bodies = _http_upstream()
@@ -82,6 +83,7 @@ def _answers_once(after: float) -> int:
     return listener.getsockname()[1]
 
 
+@pytest.mark.serial  # #532: holds a time bound
 def test_ben_003_a_connection_idle_after_a_slow_answer_is_not_callgates_silence(
     tmp_path: Path,
 ) -> None:
