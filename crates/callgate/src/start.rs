@@ -295,7 +295,7 @@ mod tests {
         // Without the test hook's limit.
         assert_eq!(SECRETS_LIMIT, Duration::from_secs(30));
         assert_eq!(JOURNAL_LIMIT, Duration::from_secs(30));
-        assert_eq!(SCHEMA_WORKER_LIMIT, Duration::from_secs(20));
+        assert_eq!(SCHEMA_WORKER_LIMIT, Duration::from_secs(60));
         assert_eq!(SWEEP_LIMIT, Duration::from_secs(60));
         assert_eq!(SLOW_START, Duration::from_secs(5));
         let mapped = [
@@ -316,10 +316,10 @@ mod tests {
         for said in [
             "30 s (`SECRETS_LIMIT`)",
             "30 s (`JOURNAL_LIMIT`)",
-            "20 s (`SCHEMA_WORKER_LIMIT`)",
+            "60 s (`SCHEMA_WORKER_LIMIT`)",
             "60 s (`SWEEP_LIMIT`)",
             "5 s (`SLOW_START`)",
-            "140 s",
+            "180 s",
         ] {
             assert!(runtime.contains(said), "runtime.md does not say {said}");
         }
