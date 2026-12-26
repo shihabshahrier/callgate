@@ -190,12 +190,32 @@ pub struct Service {
     parts: Option<Parts>,
 }
 
+/// A task that is stopped when this is dropped, or when [`abort`](Self::abort)
+/// is called.
+#[derive(Debug)]
+pub(crate) struct Aborting(tokio::task::JoinHandle<()>);
+
+impl Aborting {
+    /// Stops the task now.
+    pub(crate) fn abort(&self) {
+        self.0.abort();
+    }
+}
+
+impl Drop for Aborting {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct Parts {
     pub(crate) dispatcher: Arc<Dispatcher>,
     pub(crate) journal: Arc<Journal>,
-    /// The local callback's answer listener, when it runs (APP-005).
-    pub(crate) listener: Option<tokio::task::JoinHandle<()>>,
+    /// The local callback's answer listener, when it runs (APP-005),
+    /// stopped when these parts are dropped (R3 of the architect's read of
+    /// #562): a start that fails after it listens leaves nothing listening.
+    pub(crate) listener: Option<Aborting>,
     /// The span exporter, stopped after the servers (JRN-006).
     pub(crate) telemetry: Telemetry,
     /// Observed types (TYP-004): every sample queued is stored before the
@@ -682,12 +702,15 @@ pub(crate) async fn open(
         }
         Arc::new(approver)
     });
+    // Held in a guard from here on, so any error after this point stops it
+    // before the error returns (R3 of the architect's read of #562).
     let listener = match (&callback, &approver) {
         (Some(callback), Some(approver)) => callback
             .clone()
             .listen(approver.clone())
             .await
-            .map_err(ServeError)?,
+            .map_err(ServeError)?
+            .map(Aborting),
         _ => None,
     };
     // The pins of the servers' tools (CON-004): a lock that does not parse
@@ -1059,7 +1082,12 @@ async fn open_store(
     config: &Path,
     durability: callgate_journal::Durability,
 ) -> Result<SqliteStore, ServeError> {
-    crate::journal_store::migrate(path).map_err(ServeError)?;
+    // The old journal's move waits for its lock on the runtime, so the
+    // journal step's limit holds that wait too (R2 of the architect's read
+    // of #562).
+    crate::journal_store::migrate_waiting(path)
+        .await
+        .map_err(ServeError)?;
     journal_dir(path, config).map_err(ServeError)?;
     // As `serve` opens it: no commit runs a checkpoint; the WAL's
     // checkpoint task does (#378).
