@@ -166,6 +166,20 @@ def manifest(
     out.update(setup or {})
     if "C3" in config.conditions:
         out["approver"] = config.approver
+    if "C4" in config.conditions:
+        # The reference runtime C4 ran and its version (#442, criterion 3).
+        from callgate_bench.providers import (
+            CODE_ANTHROPIC_VERSION,
+            CODE_EXECUTION_TOOL,
+            CODE_RUNTIME,
+        )
+
+        out["reference_runtime"] = {
+            "condition": "C4",
+            "name": CODE_RUNTIME,
+            "tool": CODE_EXECUTION_TOOL,
+            "anthropic_version": CODE_ANTHROPIC_VERSION,
+        }
     from callgate_bench.plan import not_applicable
 
     ruled_out = not_applicable(config)

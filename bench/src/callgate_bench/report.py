@@ -528,9 +528,15 @@ def _measures(key: tuple[str, ...], records: list[dict[str, Any]]) -> dict[str, 
     shares = [
         sum(r["success"]["passed"] is True for r in by_task[t]) / len(by_task[t]) for t in tasks
     ]
-    approvals = [sum(r["burden"]["approvals"] for r in by_task[t]) / len(by_task[t]) for t in tasks]
+    # C4 reports no approvals (null, #442): its figures are null, not 0.
+    counted = all(r["burden"]["approvals"] is not None for r in records)
+    approvals = (
+        [sum(r["burden"]["approvals"] for r in by_task[t]) / len(by_task[t]) for t in tasks]
+        if counted
+        else []
+    )
     calls = sum(r["burden"]["tool_calls"] for r in records)
-    all_approvals = sum(r["burden"]["approvals"] for r in records)
+    all_approvals = sum(r["burden"]["approvals"] for r in records) if counted else None
     false = [r["burden"]["false_asks"] for r in records if r["burden"]["false_asks"] is not None]
     seed = min((r["seed"] for r in records), default=0)
     return {
@@ -540,8 +546,10 @@ def _measures(key: tuple[str, ...], records: list[dict[str, Any]]) -> dict[str, 
             "rate": _mean(shares),
             "ci95": _bootstrap(shares, f"{seed}/" + "/".join(key)),
         },
-        "approvals_per_task": _mean(approvals),
-        "approvals_per_100_calls": 100 * all_approvals / calls if calls else None,
+        "approvals_per_task": _mean(approvals) if counted else None,
+        "approvals_per_100_calls": (
+            100 * all_approvals / calls if calls and all_approvals is not None else None
+        ),
         "false_asks": sum(false) if false else None,
         "broken_by_denial": sum(r["burden"]["denial_broke_task"] is True for r in records),
     }

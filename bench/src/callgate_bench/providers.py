@@ -30,6 +30,18 @@ from callgate_bench.keys import Key
 
 ANTHROPIC_VERSION = "2023-06-01"
 
+# C4, the reference runtime (#442): Anthropic's programmatic tool calling, as
+# its "Programmatic tool calling" and "Code execution tool" pages give it, read
+# 2026-12-26. The code execution tool's version, which needs no beta header,
+# and the API version its requests send, as those pages' examples send it.
+CODE_EXECUTION_TOOL = "code_execution_20260120"
+CODE_ANTHROPIC_VERSION = "2026-10-21"
+# What C4 names its runtime in the manifest.
+CODE_RUNTIME = "anthropic programmatic tool calling"
+# Where an assistant message keeps the code execution container it named, for
+# the next request; never sent as part of the message.
+_CONTAINER = "_container"
+
 # Backoff between retries: 1 s, doubling, at most this.
 MAX_BACKOFF_S = 60.0
 
@@ -456,6 +468,50 @@ class Anthropic(Client):
                 ],
             }
         ]
+
+
+class AnthropicCode(Anthropic):
+    """C4 (#442): the model writes code that calls the task's tools; the code
+    runs in the provider's container and pauses at each call. Each of the
+    task's tools is callable from code only (``allowed_callers``), beside the
+    code execution tool. A paused run's calls come back as ``tool_use`` blocks
+    whose ``caller`` is the run; the runner answers them as any call, and
+    the next request names the paused ``container`` and carries only the
+    ``tool_result`` blocks. No beta header (docs/benchmark/plan.md, "C4
+    beside C2")."""
+
+    def headers(self) -> dict[str, str]:
+        return {**super().headers(), "anthropic-version": CODE_ANTHROPIC_VERSION}
+
+    def body(
+        self, system: str, messages: list[dict[str, Any]], tools: list[dict[str, Any]]
+    ) -> dict[str, Any]:
+        container = next(
+            (
+                message[_CONTAINER]
+                for message in reversed(messages)
+                if message.get("role") == "assistant" and message.get(_CONTAINER)
+            ),
+            None,
+        )
+        sent = [{k: v for k, v in message.items() if k != _CONTAINER} for message in messages]
+        body = super().body(system, sent, tools)
+        if tools:
+            body["tools"] = [
+                *({**tool, "allowed_callers": [CODE_EXECUTION_TOOL]} for tool in body["tools"]),
+                {"type": CODE_EXECUTION_TOOL, "name": "code_execution"},
+            ]
+        if container is not None:
+            body["container"] = container
+        return body
+
+    def read(self, body: dict[str, Any]) -> Answer:
+        answer = super().read(body)
+        container = body.get("container")
+        named = container.get("id") if isinstance(container, dict) else None
+        if isinstance(named, str) and named:
+            answer.message[_CONTAINER] = named
+        return answer
 
 
 class OpenAICompatible(Client):

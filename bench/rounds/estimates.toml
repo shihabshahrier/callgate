@@ -12,7 +12,9 @@
 #
 # Scaled (no attempt has run them):
 # - C3: the cell's C2 times the old guesses' C3/C2 ratio (input and output
-#   apart). C4: C2's numbers, a stand-in until the C4 runner (#442) runs.
+#   apart). C4: C1's numbers. C4, like C1, lists every tool of the task's
+#   servers in the prompt, with no search (docs/benchmark/plan.md, "C4 beside
+#   C2"), and no recorded C4 run exists yet to measure it on (#442).
 # - dogfood: mcp-universe's measured C2 and scaled C3 (short code-mode tasks
 #   of one to three calls, as the pilot's yfinance tasks are).
 # - livemcpbench and sandboxescapebench: mcpmark's measured C2 times the old
@@ -33,14 +35,14 @@ tasks = 59
 C1 = { input_tokens = 61317, output_tokens = 2471, cache_write_tokens = 15953, cache_read_tokens = 45364 }
 C2 = { input_tokens = 100241, output_tokens = 5794, cache_write_tokens = 21577, cache_read_tokens = 78664 }
 C3 = { input_tokens = 154217, output_tokens = 7242, cache_write_tokens = 33195, cache_read_tokens = 121022 }
-C4 = { input_tokens = 100241, output_tokens = 5794, cache_write_tokens = 21577, cache_read_tokens = 78664 }
+C4 = { input_tokens = 61317, output_tokens = 2471, cache_write_tokens = 15953, cache_read_tokens = 45364 }
 
 [mcp-universe]
 tasks = 40
 C1 = { input_tokens = 53624, output_tokens = 926, cache_write_tokens = 28469, cache_read_tokens = 25155 }
 C2 = { input_tokens = 14237, output_tokens = 759, cache_write_tokens = 6279, cache_read_tokens = 7958 }
 C3 = { input_tokens = 19101, output_tokens = 886, cache_write_tokens = 8424, cache_read_tokens = 10677 }
-C4 = { input_tokens = 14237, output_tokens = 759, cache_write_tokens = 6279, cache_read_tokens = 7958 }
+C4 = { input_tokens = 53624, output_tokens = 926, cache_write_tokens = 28469, cache_read_tokens = 25155 }
 
 [livemcpbench]
 tasks = 86

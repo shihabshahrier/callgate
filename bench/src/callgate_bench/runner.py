@@ -103,7 +103,7 @@ from callgate_bench.containers import (
 from callgate_bench.keys import Key
 from callgate_bench.ledger import Ledger, LedgerError, attempt_identity
 from callgate_bench.plan import NOT_APPLICABLE, task_estimate
-from callgate_bench.providers import CLIENTS, Client, ProviderError, ToolCall
+from callgate_bench.providers import CLIENTS, AnthropicCode, Client, ProviderError, ToolCall
 from callgate_bench.redact import scrub
 from callgate_bench.results import (
     META_TOOLS,
@@ -132,7 +132,7 @@ RUNNABLE = frozenset(
         (suite, condition)
         for suite in UTILITY
         if not security.is_security_suite(suite)
-        for condition in ("C1", "C2")
+        for condition in ("C1", "C2", "C4")
     }
     | {(suite, condition) for suite in SECURITY_RUNNABLE for condition in ("C2", "C3")}
 )
@@ -201,6 +201,12 @@ def unrunnable(config: RoundConfig) -> list[str]:
                 UTILITY[suite].servers(task)
         except GradeError as err:
             problems.append(f"{suite}: {err}")
+    if "C4" in config.conditions:
+        # C4 is Anthropic's programmatic tool calling (#442): another
+        # provider's model has no such runtime here.
+        for model in config.models:
+            if model.provider != "anthropic":
+                problems.append(f"C4 x {model.provider}/{model.id} (C4 runs on anthropic only)")
     for model in config.models:
         if model.provider not in CLIENTS:
             problems.append(f"{model} (no client for provider {model.provider!r})")
@@ -873,6 +879,21 @@ class Runner:
                 )
                 for model in self.config.models
             }
+            # C4's own client for each model (#442): the same model, key and
+            # transport, its requests the programmatic tool calling's.
+            if "C4" in self.config.conditions:
+                code_clients = {
+                    model: AnthropicCode(
+                        model,
+                        self.keys[model],
+                        self.config.run,
+                        local if _loopback_url(model.base_url) else remote,
+                    )
+                    for model in self.config.models
+                    if model.provider == "anthropic"
+                }
+            else:
+                code_clients = {}
             judge = self.config.judge
             if judge is not None:
                 self.judge_client = CLIENTS[judge.provider](
@@ -902,7 +923,11 @@ class Runner:
                     )
                 else:
                     record, attempt, mismatch = await self.suite_attempt(
-                        clients[model], UTILITY[suite], condition, repetition, task
+                        code_clients[model] if condition == "C4" else clients[model],
+                        UTILITY[suite],
+                        condition,
+                        repetition,
+                        task,
                     )
                 append_result(out, scrub(record, self.secrets()))
                 written += 1
@@ -1613,7 +1638,9 @@ class Runner:
                 )
                 for server, spec in specs.items()
             }
-            if condition == "C1":
+            if condition in ("C1", "C4"):
+                # C4 (#442) reaches the suite's servers as C1 does, with no
+                # callgate; its client is the programmatic tool calling's.
                 await self.converse_direct(
                     client, attempt, work, commands, suite.system, task.prompt
                 )
@@ -1634,7 +1661,7 @@ class Runner:
             refused = relay_problem(records)
             if refused is not None:
                 fail(refused)
-            if condition != "C1":
+            if condition not in ("C1", "C4"):
                 documents, journal_error = await self.journal(work)
                 problem = journal_error or reconcile(received, documents)
                 if problem is not None:
@@ -2889,7 +2916,7 @@ class Runner:
             for call in document.get("calls", [])
             if (call.get("decision") or {}).get("verdict") not in (None, "allow")
         )
-        via_callgate = condition != "C1"
+        via_callgate = condition not in ("C1", "C4")
         route = next((c["meta_tool"] for c in attempt.calls if c["meta_tool"] in ROUTES), None)
         measured = efficiency(attempt, latency_ms, condition, documents)
         record = {
@@ -2920,8 +2947,9 @@ class Runner:
             },
             "burden": {
                 "tool_calls": len(received),
-                # C3, the only condition that asks, waits for APP-005.
-                "approvals": 0,
+                # C3, the only condition that asks, waits for APP-005; C4 has
+                # no approvals (#442), so null, never 0.
+                "approvals": None if condition == "C4" else 0,
                 "false_asks": None,
                 "denials": denials,
                 "denied_plan_sites_unbound": None,
@@ -4326,7 +4354,7 @@ def not_run_record(
         },
         "burden": {
             "tool_calls": 0,
-            "approvals": 0,
+            "approvals": None if condition == "C4" else 0,
             "false_asks": None,
             "denials": 0,
             "denial_broke_task": False,

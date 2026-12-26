@@ -66,7 +66,8 @@ _COUNT_OR_NULL = {"type": ["integer", "null"], "minimum": 0}
 _BURDEN = _object(
     {
         "tool_calls": _COUNT,
-        "approvals": _COUNT,
+        # Null exactly in C4, which has no approvals (#442), never 0.
+        "approvals": _COUNT_OR_NULL,
         # Needs a label per ask saying whether a human was needed; null when
         # the suite has none.
         "false_asks": _COUNT_OR_NULL,
@@ -425,6 +426,12 @@ _SCHEMA["properties"]["efficiency"]["required"] = [
 # review of #473).
 _SCHEMA["allOf"] = [
     _PASSED_RULE,
+    # C4 (#442) cannot report approvals: null there, a count everywhere else.
+    {
+        "if": {"properties": {"condition": {"const": "C4"}}},
+        "then": {"properties": {"burden": {"properties": {"approvals": {"type": "null"}}}}},
+        "else": {"properties": {"burden": {"properties": {"approvals": _COUNT}}}},
+    },
     {
         "if": {"properties": {"condition": {"not": {"const": "C3"}}}},
         "then": {"properties": {"efficiency": {"not": {"required": ["approval_wait_whole_ms"]}}}},
