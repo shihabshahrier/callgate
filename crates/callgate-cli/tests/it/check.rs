@@ -115,9 +115,9 @@ fn dx_001_check_does_not_resolve_secrets() {
 command = "github-mcp-server"
 env     = { GITHUB_TOKEN = "secret:github-readonly", OTHER = "secret:not-set-anywhere" }
 
-[server.admax]
-url  = "https://admax.example/mcp"
-auth = "secret:admax-ops"
+[server.ads]
+url  = "https://ads.example/mcp"
+auth = "secret:ads-ops"
 "#,
     );
 
