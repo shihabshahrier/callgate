@@ -338,7 +338,8 @@ def test_ben_001_run_a_key_never_leaves_the_request_header(
             return echoing(provider, 400, key)
         return (multi if task.kind == "multi" else single)(talk)
 
-    steps = [echoing(provider, 429, key), echoing(provider, 500, key), Delay(2.0, Answer("late"))]
+    # The late answer comes 2 s past the 1 s request timeout (#523, #488).
+    steps = [echoing(provider, 429, key), echoing(provider, 500, key), Delay(3.0, Answer("late"))]
     wrapper, log = callgate_wrapper(tmp_path / "bin", real_callgate())
     attempts = tmp_path / "attempts"
     attempts.mkdir()

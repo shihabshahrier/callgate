@@ -29,12 +29,14 @@ from fakes import (
 
 TESTS = Path(__file__).resolve().parent
 TIMEOUT_S = 2.0
-# The tool outlasts the runner's timeout by a second, well within the time
-# the runner gives serve to end once its input closes
+# The tool outlasts the runner's timeout by two seconds, well within the
+# time the runner gives serve to end once its input closes
 # (`runner.SERVE_STOP_GRACE_S`), so serve finishes the call and the run
 # ends: its figure is measured (fix 1 of the read of 449a10ae, point 5 of
-# the delta read of 5a10fe8a).
-WAIT_S = TIMEOUT_S + 1.0
+# the delta read of 5a10fe8a). Two, so the check that callgate's result
+# came after the cut has 1 s of room on both sides at the box's load
+# (#523, #488).
+WAIT_S = TIMEOUT_S + 2.0
 
 
 def test_ben_001_timing_a_tool_call_the_runner_cut_is_no_disagreement(
@@ -88,7 +90,7 @@ def test_ben_001_timing_a_tool_call_the_runner_cut_is_no_disagreement(
     assert document["run"]["state"] == "done", document["run"]
     (made,) = document["calls"]
     ended = _wall_ms(made["result"]["at"])
-    assert ended > end + 500, (made["result"], tool["window"])
+    assert ended > end + 1000, (made["result"], tool["window"])
     # Callgate's time is measured, the call counted only inside the window.
     own = efficiency["callgate_ms"]
     assert isinstance(own, int) and 0 <= own <= efficiency["tool_ms"], efficiency

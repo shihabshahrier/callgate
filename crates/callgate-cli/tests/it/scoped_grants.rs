@@ -412,6 +412,60 @@ async fn app_004_a_run_grant_allows_matching_calls_later_in_the_run() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_002_runs_show_names_the_grant_that_allowed_a_call() {
+    // #528: in `runs show --json`, the call whose request made the grant
+    // shows the approval, and the later call the grant allowed shows
+    // `allowed_by: "grant"` and the grant's id (cli.md, "`runs show`").
+    let setup = Setup::new("code", "");
+    let (child, client) = setup.serve(&[]).await;
+    let mut watch = setup.watch();
+    let script = script_in_background(
+        &client,
+        "pr = gh.create_pull_request\n\
+         pr(owner='acme', title='a')\n\
+         pr(owner='acme', title='b')\n",
+    );
+    let first = watch.next().await;
+    watch.grant(&first, "run", &["owner"], None).await;
+    let answer = script.await.expect("the script's task");
+    stop(child, client).await;
+    let titles: Vec<Value> = setup
+        .received("create_pull_request")
+        .iter()
+        .map(|a| a["title"].clone())
+        .collect();
+    assert_eq!(titles, [json!("a"), json!("b")], "{}", text(&answer));
+    let grants = grant_records(&journal_entries(setup.path()).await);
+    assert_eq!(grants.len(), 1, "{grants:?}");
+
+    let calls = crate::runs_show_deciders::shown_calls(|args| setup.callgate(args));
+    let decision_titled = |title: &str| -> Value {
+        let found: Vec<&Value> = calls
+            .iter()
+            .filter(|(_, c)| {
+                c["tool"] == "gh.create_pull_request" && c["arguments"]["title"] == title
+            })
+            .map(|(_, c)| &c["decision"])
+            .collect();
+        assert_eq!(found.len(), 1, "one call titled {title}: {calls:?}");
+        found[0].clone()
+    };
+    let a = decision_titled("a");
+    assert_eq!(a["verdict"], "allow", "{a}");
+    assert_eq!(a["allowed_by"], "approval", "{a}");
+    assert!(
+        a["approval_id"].as_str().is_some_and(|id| !id.is_empty()),
+        "{a}"
+    );
+    assert_eq!(a["asked"]["rules"], json!(["prs"]), "{a}");
+    let b = decision_titled("b");
+    assert_eq!(b["verdict"], "allow", "{b}");
+    assert_eq!(b["allowed_by"], "grant", "{b}");
+    assert_eq!(b["grant_id"], grants[0]["grant_id"], "{b}");
+    crate::runs_show_deciders::assert_decisions_as_journaled(setup.path(), &calls).await;
+}
+
 // --- criteria 2, 5 and 6: a conversation grant --------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

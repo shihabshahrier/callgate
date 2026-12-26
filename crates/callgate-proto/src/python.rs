@@ -26,6 +26,19 @@ pub const READ_OUTPUT_LIMIT: u64 = 64 * 1024;
 /// the race fixes on #291).
 pub const READ_OUTPUT_HANDLE_BYTES: usize = 128;
 
+/// The line of a run's stubs directly above the `def` of a tool a script
+/// cannot call, since the operator made it direct only (EXP-004). The stub
+/// writer writes it, and the worker's hint for a bare name leaves such a
+/// function out; nothing else reads it (B2 of the architect's review of
+/// #251, and the ruling on it). It counts only as the whole line, at column
+/// 0, directly above a column-0 `def`.
+pub const DIRECT_ONLY_MARK: &str = "# Direct only: call it with `call_tool`, not from a script.";
+
+/// The line of a run's stubs directly above the bare `def` of a changed
+/// tool (CON-004), read as [`DIRECT_ONLY_MARK`] is.
+pub const QUARANTINE_MARK: &str =
+    "# Quarantined until an operator accepts it: every call is refused.";
+
 /// Python's keywords (soft keywords such as `type` and `match` are valid
 /// names), and `__debug__`, which is no keyword but can be neither assigned
 /// nor a parameter or a class field ("cannot assign to __debug__"; H3 in
@@ -68,6 +81,62 @@ pub const KEYWORDS: &[&str] = &[
     "yield",
     "__debug__",
 ];
+
+/// The byte offset where each line of `text` starts, the first at 0. A
+/// line ends at `\r\n`, a lone `\r` or `\n`, as Python's tokenizer, ty and
+/// Monty count lines (D4 of the architect's review of #251). The one rule
+/// for the plan's sites, the checker's findings and the host's reading of
+/// them (D-5 of the delta read of #251).
+pub fn line_starts(text: &str) -> Vec<usize> {
+    let bytes = text.as_bytes();
+    let mut starts = vec![0];
+    for (at, byte) in bytes.iter().enumerate() {
+        match byte {
+            b'\n' => starts.push(at + 1),
+            b'\r' if bytes.get(at + 1) != Some(&b'\n') => starts.push(at + 1),
+            _ => {}
+        }
+    }
+    starts
+}
+
+/// One server's section of a run's stubs: its module name in scripts, and
+/// its stub source, a Python module of its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StubSection {
+    /// The server's identifier ([`identifier`]).
+    pub module: String,
+    /// The section's text, from its `# server:` line to the next one.
+    pub source: String,
+}
+
+/// The server sections of `stubs`, a run's stubs as the worker gets them, in
+/// order: each starts at a `# server: <name> · …` line, the rule the worker
+/// binds its modules by. A section for [`HOST_MODULE`] is dropped, as the
+/// worker drops it, and so is a server named a second time.
+pub fn stub_sections(stubs: &str) -> Vec<StubSection> {
+    let mut sections: Vec<StubSection> = Vec::new();
+    let mut current: Option<usize> = None;
+    for line in stubs.split_inclusive('\n') {
+        if let Some(header) = line.strip_prefix("# server: ") {
+            let server = header.split(" · ").next().unwrap_or(header).trim();
+            let module = identifier(server);
+            current = if module == HOST_MODULE || sections.iter().any(|s| s.module == module) {
+                None
+            } else {
+                sections.push(StubSection {
+                    module,
+                    source: String::new(),
+                });
+                Some(sections.len() - 1)
+            };
+        }
+        if let Some(index) = current {
+            sections[index].source.push_str(line);
+        }
+    }
+    sections
+}
 
 /// A Python identifier for `name`: ASCII letters, digits and `_` (anything
 /// else becomes `_`), not starting with a digit, at most 64 characters, and
@@ -140,6 +209,22 @@ pub fn map_keywords(
 mod tests {
     use super::*;
 
+    /// EXE-005 criterion 3: the type checker splits a run's stubs into
+    /// modules by the rule the worker binds them by.
+    #[test]
+    fn exe_005_stubs_split_into_their_server_sections() {
+        let stubs = "# server: repo · 2 tools\ndef a(*, x: str) -> Any: ...\n\
+                     # server: my-crm · 1 tool\ndef b() -> Any: ...\n\
+                     # server: callgate · 1 tool\ndef c() -> Any: ...\n";
+        let sections = stub_sections(stubs);
+        let modules: Vec<&str> = sections.iter().map(|s| s.module.as_str()).collect();
+        assert_eq!(modules, ["repo", "my_crm"]);
+        assert_eq!(
+            sections[1].source,
+            "# server: my-crm · 1 tool\ndef b() -> Any: ...\n"
+        );
+    }
+
     /// H3 in the review of #278: `__debug__` passes the character rule but
     /// is no Python name, so it gets a `_` like a keyword; soft keywords
     /// stay as they are.
@@ -149,5 +234,13 @@ mod tests {
         assert_eq!(identifier("from"), "from_");
         assert_eq!(identifier("type"), "type");
         assert_eq!(identifier("__debug"), "__debug");
+    }
+
+    /// D-5 of the delta read of #251: the one line rule.
+    #[test]
+    fn exe_005_lines_end_at_crlf_a_lone_cr_or_lf() {
+        assert_eq!(line_starts(""), [0]);
+        assert_eq!(line_starts("a\r\nb\rc\nd"), [0, 3, 5, 7]);
+        assert_eq!(line_starts("a\n\r\n"), [0, 2, 4]);
     }
 }
