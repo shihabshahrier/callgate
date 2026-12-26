@@ -166,19 +166,31 @@ def manifest(
     out.update(setup or {})
     if "C3" in config.conditions:
         out["approver"] = config.approver
-    if "C4" in config.conditions:
-        # The reference runtime C4 ran and its version (#442, criterion 3).
-        from callgate_bench.providers import (
-            CODE_ANTHROPIC_VERSION,
-            CODE_EXECUTION_TOOL,
-            CODE_RUNTIME,
-        )
+    from callgate_bench.providers import (
+        CODE_CONTAINER_TIME,
+        CODE_EXECUTION_TOOL,
+        CODE_RUNTIME,
+        client_class,
+    )
 
+    # The API version each condition's requests send, by model, where the
+    # provider takes one: one for all four conditions (#442's ruling).
+    out["api_versions"] = {
+        condition: {
+            model.id: version
+            for model in config.models
+            if (version := client_class(model.provider, condition).api_version) is not None
+        }
+        for condition in config.conditions
+    }
+    if "C4" in config.conditions:
+        # The reference runtime C4 ran, its code execution tool's version,
+        # and what of its cost the round does not count (#442, criterion 3).
         out["reference_runtime"] = {
             "condition": "C4",
             "name": CODE_RUNTIME,
             "tool": CODE_EXECUTION_TOOL,
-            "anthropic_version": CODE_ANTHROPIC_VERSION,
+            "container_time": CODE_CONTAINER_TIME,
         }
     from callgate_bench.plan import not_applicable
 

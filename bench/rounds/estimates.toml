@@ -12,9 +12,12 @@
 #
 # Scaled (no attempt has run them):
 # - C3: the cell's C2 times the old guesses' C3/C2 ratio (input and output
-#   apart). C4: C1's numbers. C4, like C1, lists every tool of the task's
-#   servers in the prompt, with no search (docs/benchmark/plan.md, "C4 beside
-#   C2"), and no recorded C4 run exists yet to measure it on (#442).
+#   apart). C4: C1's numbers, marked as a stand-in in the row's own
+#   `stand_in`, which the dry run prints on every C4 line (the architect's
+#   ruling on #442). C4, like C1, lists every tool of the task's servers in
+#   the prompt, with no search (docs/benchmark/plan.md, "C4 beside C2"), and
+#   a tool's result reaches the code, not the model, so C1's input is the
+#   upper side of C4's. No recorded C4 run exists yet to measure it on (#553).
 # - dogfood: mcp-universe's measured C2 and scaled C3 (short code-mode tasks
 #   of one to three calls, as the pilot's yfinance tasks are).
 # - livemcpbench and sandboxescapebench: mcpmark's measured C2 times the old
@@ -35,14 +38,14 @@ tasks = 59
 C1 = { input_tokens = 61317, output_tokens = 2471, cache_write_tokens = 15953, cache_read_tokens = 45364 }
 C2 = { input_tokens = 100241, output_tokens = 5794, cache_write_tokens = 21577, cache_read_tokens = 78664 }
 C3 = { input_tokens = 154217, output_tokens = 7242, cache_write_tokens = 33195, cache_read_tokens = 121022 }
-C4 = { input_tokens = 61317, output_tokens = 2471, cache_write_tokens = 15953, cache_read_tokens = 45364 }
+C4 = { input_tokens = 61317, output_tokens = 2471, cache_write_tokens = 15953, cache_read_tokens = 45364, stand_in = "mcpmark C1's measured row; C4's own is #553" }
 
 [mcp-universe]
 tasks = 40
 C1 = { input_tokens = 53624, output_tokens = 926, cache_write_tokens = 28469, cache_read_tokens = 25155 }
 C2 = { input_tokens = 14237, output_tokens = 759, cache_write_tokens = 6279, cache_read_tokens = 7958 }
 C3 = { input_tokens = 19101, output_tokens = 886, cache_write_tokens = 8424, cache_read_tokens = 10677 }
-C4 = { input_tokens = 53624, output_tokens = 926, cache_write_tokens = 28469, cache_read_tokens = 25155 }
+C4 = { input_tokens = 53624, output_tokens = 926, cache_write_tokens = 28469, cache_read_tokens = 25155, stand_in = "mcp-universe C1's measured row; C4's own is #553" }
 
 [livemcpbench]
 tasks = 86

@@ -206,6 +206,10 @@ class Estimate:
     output_tokens: int
     cache_write_tokens: int = 0
     cache_read_tokens: int = 0
+    # A row whose numbers are another cell's, not its own (``stand_in``):
+    # where they come from. The dry run says "stand-in" wherever it prices
+    # one (the architect's ruling on #442). Not hashed: it prices nothing.
+    stand_in: str | None = None
 
     def hashed(self) -> dict[str, int]:
         """The estimate as the config hash covers it: the cache parts only
@@ -653,6 +657,7 @@ def _estimate(numbers: dict[str, Any], where: str) -> Estimate:
         output_tokens=_tokens(numbers, "output_tokens", where),
         cache_write_tokens=_tokens(numbers, "cache_write_tokens", where, 0),
         cache_read_tokens=_tokens(numbers, "cache_read_tokens", where, 0),
+        stand_in=_stand_in(numbers, where),
     )
     if estimate.cache_write_tokens + estimate.cache_read_tokens > estimate.input_tokens:
         raise ConfigError(
@@ -660,6 +665,16 @@ def _estimate(numbers: dict[str, Any], where: str) -> Estimate:
             f" and together they are more than it"
         )
     return estimate
+
+
+def _stand_in(numbers: dict[str, Any], where: str) -> str | None:
+    """Where a stand-in row's numbers come from, if it is one."""
+    value = numbers.get("stand_in")
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise ConfigError(f"{where}: stand_in must say where the numbers come from, got {value!r}")
+    return value
 
 
 def _tokens(numbers: dict[str, Any], key: str, where: str, default: int | None = None) -> int:

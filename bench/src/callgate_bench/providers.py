@@ -32,12 +32,24 @@ ANTHROPIC_VERSION = "2023-06-01"
 
 # C4, the reference runtime (#442): Anthropic's programmatic tool calling, as
 # its "Programmatic tool calling" and "Code execution tool" pages give it, read
-# 2026-12-26. The code execution tool's version, which needs no beta header,
-# and the API version its requests send, as those pages' examples send it.
+# 2026-12-26. The code execution tool's version, the first with programmatic
+# tool calling, which needs no beta header. C4's requests send
+# ANTHROPIC_VERSION, as C1 to C3's do: one version for all four conditions
+# (the architect's ruling on #442). The pages' examples send 2026-10-21, and
+# none of them says the feature needs it.
 CODE_EXECUTION_TOOL = "code_execution_20260120"
-CODE_ANTHROPIC_VERSION = "2026-10-21"
 # What C4 names its runtime in the manifest.
 CODE_RUNTIME = "anthropic programmatic tool calling"
+# The code execution container's time, which the provider bills apart from
+# tokens (the "Pricing" page, read 2026-12-26): at least 5 minutes a
+# container, free for an organization's first 1,550 hours a month, then
+# $0.05 an hour a container. No response reports it, so neither the budget
+# nor the ledger counts it, and the manifest says so.
+CODE_CONTAINER_TIME = (
+    "not counted: the provider bills the code execution container's time apart from"
+    " tokens (at least 5 minutes a container; 1,550 free hours a month an organization,"
+    " then $0.05 an hour a container), and no response reports it"
+)
 # Where an assistant message keeps the code execution container it named, for
 # the next request; never sent as part of the message.
 _CONTAINER = "_container"
@@ -148,6 +160,9 @@ class Client:
     """The common part of both providers: sending, retrying, reading errors."""
 
     provider = ""
+    # The API version this client's requests send, when the provider's API
+    # takes one in a header (recorded in the manifest, #442).
+    api_version: str | None = None
 
     def __init__(self, model: Model, key: Key, settings: RunSettings, http: httpx2.AsyncClient):
         self.model = model
@@ -357,6 +372,7 @@ def _input(count: int | None) -> int | None:
 
 class Anthropic(Client):
     provider = "anthropic"
+    api_version = ANTHROPIC_VERSION
 
     def url(self) -> str:
         return f"{self.model.base_url}/v1/messages"
@@ -364,7 +380,7 @@ class Anthropic(Client):
     def headers(self) -> dict[str, str]:
         return {
             "x-api-key": self._key.reveal(),
-            "anthropic-version": ANTHROPIC_VERSION,
+            "anthropic-version": self.api_version,
             "content-type": "application/json",
         }
 
@@ -477,11 +493,8 @@ class AnthropicCode(Anthropic):
     code execution tool. A paused run's calls come back as ``tool_use`` blocks
     whose ``caller`` is the run; the runner answers them as any call, and
     the next request names the paused ``container`` and carries only the
-    ``tool_result`` blocks. No beta header (docs/benchmark/plan.md, "C4
-    beside C2")."""
-
-    def headers(self) -> dict[str, str]:
-        return {**super().headers(), "anthropic-version": CODE_ANTHROPIC_VERSION}
+    ``tool_result`` blocks. No beta header, and the API version C1 to C3
+    send (docs/benchmark/plan.md, "C4 beside C2")."""
 
     def body(
         self, system: str, messages: list[dict[str, Any]], tools: list[dict[str, Any]]
@@ -653,3 +666,11 @@ class OpenAICompatible(Client):
 
 
 CLIENTS: dict[str, type[Client]] = {"anthropic": Anthropic, "openai-compatible": OpenAICompatible}
+
+
+def client_class(provider: str, condition: str) -> type[Client]:
+    """The client a condition's requests to ``provider`` go through: C4's
+    own on Anthropic (#442), else the provider's."""
+    if condition == "C4" and provider == "anthropic":
+        return AnthropicCode
+    return CLIENTS[provider]

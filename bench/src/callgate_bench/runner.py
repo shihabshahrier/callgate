@@ -103,7 +103,7 @@ from callgate_bench.containers import (
 from callgate_bench.keys import Key
 from callgate_bench.ledger import Ledger, LedgerError, attempt_identity
 from callgate_bench.plan import NOT_APPLICABLE, task_estimate
-from callgate_bench.providers import CLIENTS, AnthropicCode, Client, ProviderError, ToolCall
+from callgate_bench.providers import CLIENTS, Client, ProviderError, ToolCall, client_class
 from callgate_bench.redact import scrub
 from callgate_bench.results import (
     META_TOOLS,
@@ -883,7 +883,7 @@ class Runner:
             # transport, its requests the programmatic tool calling's.
             if "C4" in self.config.conditions:
                 code_clients = {
-                    model: AnthropicCode(
+                    model: client_class(model.provider, "C4")(
                         model,
                         self.keys[model],
                         self.config.run,
