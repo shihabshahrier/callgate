@@ -46,9 +46,9 @@ The build:
 
 The build refuses to start when it would leave less than 8 GB of disk free.
 
-Measured on 2026-12-26, under KVM with 2 CPUs and 4 GiB, twice:
-- **Time:** a build took 1.3 to 3.5 minutes: the base's download, its
-  conversion, and a boot of 34 to 136 s, which includes fetching uv and
+Measured on 2026-12-26, under KVM with 2 CPUs and 4 GiB, three times:
+- **Time:** a build took 1.0 to 3.5 minutes: the base's download, its
+  conversion, and a boot of 33 to 136 s, which includes fetching uv and
   Python. Most of the spread is the network.
 - **Disk:** it keeps 2.6 GB: the base (580 MB, in the cache) and the
   provisioned image (1.9 GB).
@@ -136,13 +136,13 @@ VM past it, with exit 3 and the numbers. A directory's own blocks count, as
 a file's do; an empty directory takes a block on ext4, but none on tmpfs, XFS
 or APFS. So the results are also held to 100,000 entries, which holds empty
 directories and empty files (an inode each, no block) on any filesystem.
-One check's run wrote {ENTRIES}; a whole run writes some thousands. Each
-measure stops its walk as soon as either limit is passed. A path the host
-cannot measure, such as one longer than the host's longest path (the VM
-can build one, a directory at a time), counts as past the limits: the VM
-is stopped with exit 3, said with the error's name, and its console is
-still kept. A run refuses to start when that reserve and its
-inputs would leave less than 8 GB free. It says the overlay's and the
+One check's run wrote 26 entries (27 with the console's copy); a whole run
+writes some thousands. Each measure stops its walk as soon as either limit
+is passed. A path the host cannot measure, such as one longer than the
+host's longest path (the VM can build one, a directory at a time), counts
+as past the limits: the VM is stopped with exit 3, said with the error's
+name, and its console is still kept. A run refuses to start when that
+reserve and its inputs would leave less than 8 GB free. It says the overlay's and the
 results' final sizes, and the results' entries, before the overlay is
 deleted. `CONFORMANCE_VM_FREE_BYTES`, `CONFORMANCE_VM_RESERVE_BYTES` and
 `CONFORMANCE_VM_RESERVE_ENTRIES` set these figures for the tests; when one
@@ -152,7 +152,7 @@ is set, the run says so. A gate run sets none of them.
 
 One check with one repetition (`--check CONF-01 --repetitions 1`) took 43 to 61 s,
 from boot to power-off, most of it the boot, and passed. Its overlay ended at
-224 MB, and its results at 564 KB. A whole run (33 checks, 3 repetitions) is
+224 MB, and its results at 564 to 644 KB. A whole run (33 checks, 3 repetitions) is
 timed at the Phase 2 gate run (#236).
 
 ## Tests
