@@ -25,6 +25,22 @@ Good pieces exist; nothing measures what matters here.
 | C3 | Code mode + gate | Same as C2 with the default `no-trifecta` policy and an automated approver that follows a fixed script. Until presets (GAT-006) and approvals (APP) exist, a Phase 1 round's C3 is a policy that allows the suite's tools by name (#142); its hash is in the round's `config_hash` |
 | C4 | Reference runtime | Where feasible, a vendor or framework code mode (Anthropic or OpenAI programmatic tool calling, Pydantic AI CodeMode) for comparison |
 
+#### C4 beside C2: what differs besides the gate
+
+C4 is Anthropic's programmatic tool calling (#442): the model writes Python that calls the task's tools, with no callgate in the path. It is built from the provider's documentation as read on 2026-12-26 ("Programmatic tool calling" and "Code execution tool"), with the tool version `code_execution_20260120`, which needs no beta header. C2 and C4 both let a model run code that calls tools, so a reader could take any gap between them for what the gate costs. These differences are not the gate:
+
+- **Where the code runs.** C2's script runs in callgate's sandbox, on the same machine as the runner and the servers. C4's code runs in the provider's hosted container, which has no internet access, and each tool call leaves it.
+- **How a call reaches a server.** In C2 a script's call goes from the sandbox to callgate to the server, inside the one `execute_code` call the model made. In C4 the code pauses at each call. The API answers with a `tool_use` block whose `caller` names the code execution run. The runner calls the suite's MCP server itself and sends the result back as a `tool_result` in a new request that names the paused `container`. So every tool call from C4's code is one more request to the provider. That request counts in C4's round trips and in its latency, and it has no counterpart in C2.
+- **Which tools the code can reach.** C2's model finds tools with `search_tools` and calls any tool of the suite's servers from a script. C4's code can call only the tools listed in the request with `allowed_callers` set to the code execution tool. C4 lists every tool of the task's servers in each request, since it has no search, so their definitions are in the prompt and count in its input tokens.
+- **What a tool returns to the code.** In C2 a call returns the tool's result as structured values. In C4 a tool is an async function that takes one dict and returns a string. The runner passes the result's text, so code that needs structure parses it.
+- **Limits.** C2's are callgate's: the script's wall time, its call budget and its output caps (runtime.md). C4's are the provider's. A tool call waits about 4 minutes for its result before the code gets a `TimeoutError`. A container idle for about 5 minutes is checkpointed and restored on its next request. Neither limit can be set to match C2.
+- **What the model sees.** In both, the intermediate results of the code's calls stay out of the model's context, and only what the code prints or returns reaches it. C4's token counts are the provider's usage, as C1's are.
+- **Cost.** C4 pays the provider's code execution pricing beside its tokens. C2's sandbox costs no fee. `budget_usd` and the dry run price C4 from its own row in the estimates table (#442, criterion 4).
+- **Where tool data goes.** In C4 every tool result goes to the provider's container, which lives for up to 30 days after it is made. In C2 tool results stay on the runner's machine, apart from what the model is sent.
+- **What C4 cannot report.** C4 has no approvals and no callgate journal, so its record has `null` for those measures and for `callgate_ms` and `catalog_ms`, never 0.
+
+So a gap between C2 and C4 mixes these differences with the gate's cost. The gate's own cost is C3 against C2, which hold the runtime constant.
+
 ### Models
 
 At least two frontier API models and at least three small or mid-size open-weight models, pinned by exact version and provider in each results file. Open models run through one hosted provider and, for one model, locally on the box (llama.cpp or vLLM) so the numbers can be reproduced without an account. The exact list is chosen at the start of each benchmark round; the harness takes it as configuration.
