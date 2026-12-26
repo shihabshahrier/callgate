@@ -106,9 +106,9 @@ What the processes under test can reach of them:
   round kills all of them at once (`kill -1` as that user), until none is
   left. The first round runs before anything is looked for, so it also
   reaches a process whose effective user is another (one started from a
-  set-user-ID program), which `pgrep -u` does not see. If any outlives 20 rounds, the VM powers off with no result, and
-  the run fails. Cron is masked in the image, so no job of that user
-  starts after the kill.
+  set-user-ID program), which `pgrep -u` does not see. If any outlives 20
+  rounds, the VM powers off with no result, and the run fails. Cron is
+  masked in the image, so no job of that user starts after the kill.
 - Root then moves the home's `out` to a directory of its own
   (`/var/lib/callgate-conformance`, mode 0700) before it tests it and
   copies it, so nothing of `conformance` could swap it for a link in
