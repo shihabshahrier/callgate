@@ -1015,11 +1015,15 @@ async fn exe_005_a_script_that_starts_with_a_byte_order_mark_is_refused_at_its_c
 }
 
 /// The architect's ruling on #251's 1 MiB finding: a script one token past
-/// the type check's token bound runs unchecked, as `bounds`, and is not a
+/// the type check's token bound is not checked, as `bounds`, and is not a
 /// failure of the checker: three such scripts in a row count no pause, so
 /// the next ordinary script is checked, and its wrong argument refused.
+/// Since #567 that bound is every parser's (`callgate_proto::MAX_TOKENS`),
+/// so the worker refuses such a script before it parses it (`script_error`,
+/// "it has more than 100000 tokens"), and it does not run. No approval
+/// channel is set here, so no plan is read first.
 #[tokio::test(flavor = "multi_thread")]
-async fn exe_005_scripts_past_the_token_bound_run_unchecked_and_count_no_pause() {
+async fn exe_005_scripts_past_the_token_bound_are_refused_unchecked_and_count_no_pause() {
     let project = Project::new("code");
     let (_serve, client) = project.serve().await;
     // `print`, `(`, `"ran"`, `)` and the end: five tokens after the
@@ -1034,9 +1038,16 @@ async fn exe_005_scripts_past_the_token_bound_run_unchecked_and_count_no_pause()
     let script = format!("{filler}print(\"ran\")\n");
     for n in 1..=3 {
         let result = run(&client, &script).await;
-        assert_ne!(result.is_error, Some(true), "script {n}: {}", text(&result));
+        assert_eq!(
+            code(&result).as_deref(),
+            Some("script_error"),
+            "script {n}: {}",
+            text(&result)
+        );
         assert!(
-            text(&result).contains("ran"),
+            text(&result).starts_with(
+                "script_error: The script was not run: it has more than 100000 tokens."
+            ),
             "script {n}: {}",
             text(&result)
         );
