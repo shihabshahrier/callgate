@@ -711,6 +711,8 @@ def run(args: argparse.Namespace) -> int:
 # architect's read of PR #543): each round kills every process of the user
 # at once (kill -1 as that user), until none is left. Past 20 rounds the VM
 # powers off with no result. Its variable: `console`, where it says so.
+# procps' `kill` takes pid -1 only as `-KILL -- -1`: it refuses
+# `-s KILL -- -1` with its usage, and kills nothing.
 KILLS = """\
 tries=0
 while pgrep -u conformance > /dev/null; do
@@ -719,10 +721,11 @@ while pgrep -u conformance > /dev/null; do
         systemctl poweroff
         exit 1
     fi
-    runuser -u conformance -- kill -s KILL -- -1
+    runuser -u conformance -- kill -KILL -- -1
     tries=$((tries + 1))
     sleep 0.5
 done
+echo "callgate-conformance: nothing of conformance runs, after $tries kill rounds" > "$console"
 """
 
 # The boot script's last lines, run as root once nothing of `conformance`
