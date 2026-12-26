@@ -368,3 +368,251 @@ def test_ben_005_env_a_copy_of_the_suite_takes_its_commit_from_the_host(
     # In a checkout, the checkout's HEAD, whatever the variable says.
     monkeypatch.setenv("CONFORMANCE_SUITE_COMMIT", given)
     assert suite_commit(ROOT) == git_commit(ROOT) != given
+
+
+# ---- the architect's read of 35eaef99 (PR #543) ------------------------------------------
+
+# A stand-in for QEMU that finds its results share on its command line.
+RESULTS_OF = """
+results = next(
+    part[5:]
+    for a in sys.argv
+    for part in a.split(",")
+    if part.startswith("path=") and "mount_tag=results" in a
+)
+"""
+
+
+def test_ben_005_env_a_results_directory_that_is_not_empty_starts_nothing(tmp_path: Path) -> None:
+    qemu = stand_in(tmp_path / "bin", "qemu", "sys.exit(0)")
+    qemu_img = stand_in(tmp_path / "bin", "qemu-img", QEMU_IMG)
+    command = run_command(tmp_path)
+    (tmp_path / "results" / "exit-code").write_text("0\n")
+    done = subprocess.run(
+        command,
+        capture_output=True,
+        text=True,
+        env=environment(tmp_path, qemu, qemu_img),
+        cwd=ROOT,
+        timeout=60,
+    )
+    assert done.returncode != 0, done.stderr
+    assert "empty" in done.stderr, done.stderr
+    assert not (tmp_path / "qemu-img.log").exists(), "an overlay was made"
+    assert not scratch_left(tmp_path)
+
+
+@pytest.mark.parametrize(
+    ("writes", "case"),
+    [(None, "nothing written"), ("ok\n", "not a number"), ("256\n", "out of range")],
+)
+def test_ben_005_env_a_vm_that_ends_without_a_good_exit_code_fails_the_run(
+    tmp_path: Path, writes: str | None, case: str
+) -> None:
+    body = RESULTS_OF
+    if writes is not None:
+        body += f"open(os.path.join(results, 'exit-code'), 'w').write({writes!r})\n"
+    body += "sys.exit(0)"
+    qemu = stand_in(tmp_path / "bin", "qemu", body)
+    qemu_img = stand_in(tmp_path / "bin", "qemu-img", QEMU_IMG)
+    done = subprocess.run(
+        run_command(tmp_path),
+        capture_output=True,
+        text=True,
+        env=environment(tmp_path, qemu, qemu_img),
+        cwd=ROOT,
+        timeout=60,
+    )
+    assert done.returncode not in (0, None), f"{case}: {done.stderr}"
+    assert "Traceback" not in done.stderr, f"{case}: {done.stderr}"
+    assert "without a result" in done.stderr, f"{case}: {done.stderr}"
+    assert not scratch_left(tmp_path)
+
+
+def git(root: Path, *args: str) -> None:
+    subprocess.run(
+        ["git", "-C", str(root), *args],
+        check=True,
+        capture_output=True,
+        env={
+            "PATH": os.environ.get("PATH", ""),
+            "HOME": str(root),
+            "GIT_AUTHOR_NAME": "t",
+            "GIT_AUTHOR_EMAIL": "t@example.invalid",
+            "GIT_COMMITTER_NAME": "t",
+            "GIT_COMMITTER_EMAIL": "t@example.invalid",
+        },
+    )
+
+
+def suite_repository(root: Path) -> None:
+    """A small repository shaped as the suite: a tracked source file, and an
+    ignored `.env` beside it holding a canary."""
+    (root / "src" / "pkg").mkdir(parents=True)
+    (root / "src" / "pkg" / "code.py").write_text("x = 1\n")
+    (root / "src" / "pkg" / ".env").write_text("KEY=canary-543-ignored\n")
+    (root / ".gitignore").write_text(".env\n")
+    (root / "pyproject.toml").write_text("[project]\nname = 't'\n")
+    git(root, "init", "-q")
+    git(root, "add", "-A")
+    git(root, "commit", "-q", "-m", "suite")
+
+
+def test_ben_005_env_the_suite_goes_in_from_the_commit_not_the_working_tree(
+    tmp_path: Path,
+) -> None:
+    root = tmp_path / "suite"
+    suite_repository(root)
+    binaries, _, _ = inputs(tmp_path)
+    made = tmp_path / "inputs"
+    vm().make_inputs(made, binaries, "#!/bin/sh\n", root)
+    copied = made / "conformance"
+    assert (copied / "src" / "pkg" / "code.py").read_text() == "x = 1\n"
+    files = [p for p in made.rglob("*") if p.is_file()]
+    assert not any(p.name == ".env" for p in files), files
+    for path in files:
+        assert b"canary-543-ignored" not in path.read_bytes(), path
+
+
+def test_ben_005_env_a_tracked_symlink_in_the_suite_is_refused(tmp_path: Path) -> None:
+    root = tmp_path / "suite"
+    suite_repository(root)
+    (root / "src" / "pkg" / "link.py").symlink_to("code.py")
+    git(root, "add", "-A")
+    git(root, "commit", "-q", "-m", "a link")
+    binaries, _, _ = inputs(tmp_path)
+    with pytest.raises(vm().Refused) as refused:
+        vm().make_inputs(tmp_path / "inputs", binaries, "#!/bin/sh\n", root)
+    assert "link.py" in str(refused.value), refused.value
+
+
+def test_ben_005_env_a_run_past_its_disk_reserve_is_stopped(tmp_path: Path) -> None:
+    # The stand-in writes 4 MiB into the overlay, then waits; the reserve is
+    # 1 MiB, so the host stops the VM, says the numbers and why, and the
+    # scratch goes.
+    qemu = stand_in(
+        tmp_path / "bin",
+        "qemu",
+        "overlay = next(p[5:] for a in sys.argv for p in a.split(',') if p.startswith('file='))\n"
+        "with open(overlay, 'ab') as f:\n"
+        "    f.write(b'0' * (4 << 20))\n"
+        "time.sleep(60)",
+    )
+    qemu_img = stand_in(tmp_path / "bin", "qemu-img", QEMU_IMG)
+    env = {**environment(tmp_path, qemu, qemu_img), "CONFORMANCE_VM_RESERVE_BYTES": str(1 << 20)}
+    started = time.monotonic()
+    done = subprocess.run(
+        run_command(tmp_path), capture_output=True, text=True, env=env, cwd=ROOT, timeout=90
+    )
+    assert time.monotonic() - started < 50, "the run was not stopped at its reserve"
+    assert done.returncode == vm().RESERVE_EXIT, done.stderr
+    assert "reserve" in done.stderr, done.stderr
+    assert "CONFORMANCE_VM_RESERVE_BYTES" in done.stderr, done.stderr
+    assert not scratch_left(tmp_path), scratch_left(tmp_path)
+
+
+def test_ben_005_env_a_run_says_its_overlay_and_results_sizes(tmp_path: Path) -> None:
+    qemu = stand_in(
+        tmp_path / "bin",
+        "qemu",
+        RESULTS_OF + "open(os.path.join(results, 'exit-code'), 'w').write('0\\n')\nsys.exit(0)",
+    )
+    qemu_img = stand_in(tmp_path / "bin", "qemu-img", QEMU_IMG)
+    done = subprocess.run(
+        run_command(tmp_path),
+        capture_output=True,
+        text=True,
+        env=environment(tmp_path, qemu, qemu_img),
+        cwd=ROOT,
+        timeout=60,
+    )
+    assert done.returncode == 0, done.stderr
+    assert re.search(r"overlay [\d.]+ [KMG]?B", done.stderr), done.stderr
+    assert re.search(r"results [\d.]+ [KMG]?B", done.stderr), done.stderr
+
+
+def test_ben_005_env_a_second_signal_during_cleanup_still_removes_the_overlay(
+    tmp_path: Path,
+) -> None:
+    started = tmp_path / "qemu-started"
+    qemu = stand_in(
+        tmp_path / "bin",
+        "qemu",
+        "import signal\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        f"open({str(started)!r}, 'w').close()\n"
+        "time.sleep(60)",
+    )
+    qemu_img = stand_in(tmp_path / "bin", "qemu-img", QEMU_IMG)
+    process = subprocess.Popen(
+        run_command(tmp_path),
+        env=environment(tmp_path, qemu, qemu_img),
+        cwd=ROOT,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        deadline = time.monotonic() + 30
+        while not started.exists():
+            assert process.poll() is None, process.communicate()
+            assert time.monotonic() < deadline, "the stand-in never started"
+            time.sleep(0.05)
+        process.send_signal(signal.SIGTERM)
+        time.sleep(1)
+        if process.poll() is None:
+            process.send_signal(signal.SIGTERM)
+        process.wait(timeout=60)
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+    assert not scratch_left(tmp_path), f"left behind: {scratch_left(tmp_path)}"
+
+
+def test_ben_005_env_a_download_past_its_limit_is_refused_and_removed(tmp_path: Path) -> None:
+    served = tmp_path / "served.img"
+    served.write_bytes(b"x" * 4096)
+    cache = tmp_path / "cache"
+    pin = vm().Pin(url=served.as_uri(), sha256=hashlib.sha256(b"x" * 4096).hexdigest())
+    with pytest.raises(vm().Refused) as refused:
+        vm().fetch_base(pin, cache, limit=1024)
+    assert "1024" in str(refused.value) or "1.0 KB" in str(refused.value), refused.value
+    assert not [p for p in cache.rglob("*") if p.is_file()], "the partial download was kept"
+
+
+def test_ben_005_env_a_profile_that_is_not_a_name_starts_nothing(tmp_path: Path) -> None:
+    qemu = stand_in(tmp_path / "bin", "qemu", "sys.exit(0)")
+    qemu_img = stand_in(tmp_path / "bin", "qemu-img", QEMU_IMG)
+    done = subprocess.run(
+        run_command(tmp_path, "--profile", "default; touch /tmp/x"),
+        capture_output=True,
+        text=True,
+        env=environment(tmp_path, qemu, qemu_img),
+        cwd=ROOT,
+        timeout=60,
+    )
+    assert done.returncode == 2, done.stderr
+    assert "profile" in done.stderr, done.stderr
+    assert not (tmp_path / "qemu-img.log").exists()
+
+
+def test_ben_005_env_a_disk_figure_not_read_from_the_disk_is_said(tmp_path: Path) -> None:
+    qemu = stand_in(tmp_path / "bin", "qemu", "sys.exit(0)")
+    qemu_img = stand_in(tmp_path / "bin", "qemu-img", QEMU_IMG)
+    env = {**environment(tmp_path, qemu, qemu_img), "CONFORMANCE_VM_FREE_BYTES": str(9 * GIB)}
+    done = subprocess.run(
+        run_command(tmp_path), capture_output=True, text=True, env=env, cwd=ROOT, timeout=60
+    )
+    assert "CONFORMANCE_VM_FREE_BYTES" in done.stderr, done.stderr
+    assert str(9 * GIB) in done.stderr, done.stderr
+
+
+def test_ben_005_env_the_build_boot_masks_the_apt_timers() -> None:
+    # The build boot has a network; Ubuntu's apt timers must not install
+    # packages the build's record does not name. Masked at `bootcmd`, which
+    # runs before them.
+    text = vm().user_data(vm().pins())
+    assert "bootcmd:" in text, text
+    boot = text.split("bootcmd:", 1)[1].split("\n" + "runcmd:", 1)[0]
+    for timer in ("apt-daily.timer", "apt-daily-upgrade.timer"):
+        assert re.search(rf"systemctl.*mask.*{re.escape(timer)}", boot), boot
