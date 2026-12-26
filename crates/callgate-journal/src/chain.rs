@@ -42,11 +42,49 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
     text
 }
 
+/// The ways an entry breaks its run's chain (cli.md, `runs show`; #425).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ChainFault {
+    /// It belongs to another run.
+    WrongRun,
+    /// Its index is not its place: an entry was removed, added or moved.
+    WrongIndex,
+    /// It does not link to the entry before it.
+    WrongLink,
+    /// Its hash is not its content's.
+    WrongHash,
+    /// Its `kind` is one this build does not know.
+    UnknownKind,
+    /// It does not decode: `data` that is not JSON, a column of the wrong
+    /// type (#498).
+    Undecodable,
+    /// Its text parses, and is not the text callgate writes for what it
+    /// parses to: another reader could find something else in it.
+    WrongText,
+}
+
+impl ChainFault {
+    /// The fault in one word, as `runs show --json` gives it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::WrongRun => "wrong_run",
+            Self::WrongIndex => "wrong_index",
+            Self::WrongLink => "wrong_link",
+            Self::WrongHash => "wrong_hash",
+            Self::UnknownKind => "unknown_kind",
+            Self::Undecodable => "undecodable",
+            Self::WrongText => "wrong_text",
+        }
+    }
+}
+
 /// A run's entries do not form an intact chain.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChainError {
     /// The position in the list of the first entry that breaks the chain.
     pub position: usize,
+    /// Which way it breaks it.
+    pub fault: ChainFault,
     /// What is wrong there.
     pub reason: String,
 }
@@ -69,7 +107,13 @@ impl std::error::Error for ChainError {}
 /// inserted entries. (Removing entries from the end leaves an intact, shorter
 /// chain; a run-level check covers that.)
 pub fn verify_chain(entries: &[Entry]) -> Result<(), ChainError> {
-    let broken = |position: usize, reason: String| Err(ChainError { position, reason });
+    let broken = |position: usize, fault: ChainFault, reason: String| {
+        Err(ChainError {
+            position,
+            fault,
+            reason,
+        })
+    };
     let Some(first) = entries.first() else {
         return Ok(());
     };
@@ -78,14 +122,23 @@ pub fn verify_chain(entries: &[Entry]) -> Result<(), ChainError> {
         if entry.run_id != first.run_id {
             return broken(
                 position,
+                ChainFault::WrongRun,
                 format!("belongs to another run, {}", entry.run_id),
             );
         }
         if entry.index != position as u64 {
-            return broken(position, format!("has index {}", entry.index));
+            return broken(
+                position,
+                ChainFault::WrongIndex,
+                format!("has index {}", entry.index),
+            );
         }
         if entry.prev_hash.as_deref() != previous {
-            return broken(position, "does not link to the entry before it".into());
+            return broken(
+                position,
+                ChainFault::WrongLink,
+                "does not link to the entry before it".into(),
+            );
         }
         let expected = entry_hash(
             &entry.run_id,
@@ -95,7 +148,11 @@ pub fn verify_chain(entries: &[Entry]) -> Result<(), ChainError> {
             entry.prev_hash.as_deref(),
         );
         if entry.hash != expected {
-            return broken(position, "its hash does not match its content".into());
+            return broken(
+                position,
+                ChainFault::WrongHash,
+                "its hash does not match its content".into(),
+            );
         }
         previous = Some(&entry.hash);
     }

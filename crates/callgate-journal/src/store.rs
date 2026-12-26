@@ -7,6 +7,7 @@ use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use callgate_gate::canonical_json;
 use sqlx::Row;
 use sqlx::sqlite::{
     SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions, SqliteSynchronous,
@@ -15,7 +16,7 @@ use sqlx::sqlite::{
 use crate::approvals::MemoryApprovals;
 use crate::checkpoint::{Checkpointer, Shared, WalCounts};
 use crate::results::SealedResult;
-use crate::{Entry, EntryKind};
+use crate::{ChainFault, Entry, EntryKind};
 
 /// A store of journal entries, kept per run in index order. Append-only: an
 /// entry, once stored, is never changed or removed.
@@ -221,9 +222,9 @@ pub struct PauseSeen {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoreError {
     message: String,
-    /// A row was read and does not decode, as opposed to a store that
+    /// Why a row that was read does not decode; `None` for a store that
     /// could not be read (N2 of the re-check of #368).
-    undecodable: bool,
+    undecodable: Option<ChainFault>,
     /// Refused because an entry's index is stored already
     /// ([`index_taken`](Self::index_taken)).
     index_taken: bool,
@@ -306,16 +307,21 @@ impl StoreError {
     pub fn new(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
-            undecodable: false,
+            undecodable: None,
             index_taken: false,
         }
     }
 
     /// A row that was read and does not decode.
     pub fn undecodable(message: impl Into<String>) -> Self {
+        Self::undecodable_as(ChainFault::Undecodable, message)
+    }
+
+    /// [`undecodable`](Self::undecodable), a journal entry's, for `fault`.
+    fn undecodable_as(fault: ChainFault, message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
-            undecodable: true,
+            undecodable: Some(fault),
             index_taken: false,
         }
     }
@@ -323,7 +329,7 @@ impl StoreError {
     /// Whether a row was read and does not decode: retrying cannot help,
     /// as it can when the store could not be read.
     pub fn is_undecodable(&self) -> bool {
-        self.undecodable
+        self.undecodable.is_some()
     }
 
     /// An append refused, all of it, because one of its entries has an
@@ -335,7 +341,7 @@ impl StoreError {
     pub fn index_taken(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
-            undecodable: false,
+            undecodable: None,
             index_taken: true,
         }
     }
@@ -985,20 +991,45 @@ fn entry(row: &sqlx::sqlite::SqliteRow) -> Result<Entry, StoreError> {
     let kind: String = column(row, "kind")?;
     entry_of(
         row,
-        EntryKind::from_str(&kind).map_err(StoreError::undecodable)?,
+        EntryKind::from_str(&kind)
+            .map_err(|error| StoreError::undecodable_as(ChainFault::UnknownKind, error))?,
     )
 }
 
+/// What an entry's stored `text` holds (#425): only the text `append`
+/// writes for a value is read as that value. The entry's hash covers the
+/// value, so a repeated key, another order or another form of a number
+/// would verify, and a reader that takes the first of two keys would find
+/// something else in it.
+pub fn entry_data(text: &str) -> Result<serde_json::Value, ChainFault> {
+    let data = serde_json::from_str(text).map_err(|_| ChainFault::Undecodable)?;
+    if canonical_json(&data) == text {
+        Ok(data)
+    } else {
+        Err(ChainFault::WrongText)
+    }
+}
+
 /// `row`, whose kind is `kind`, as an [`Entry`]. A negative index, or
-/// `data` that is not JSON, is [`StoreError::undecodable`] (#498).
+/// `data` that [`entry_data`] does not read, is [`StoreError::undecodable`]
+/// (#498, #425), which says where the entry is and nothing it holds.
 fn entry_of(row: &sqlx::sqlite::SqliteRow, kind: EntryKind) -> Result<Entry, StoreError> {
     let index: i64 = column(row, "idx")?;
-    let data: String = column(row, "data")?;
+    let index =
+        u64::try_from(index).map_err(|_| StoreError::undecodable("negative entry index"))?;
+    let text: String = column(row, "data")?;
+    let data = entry_data(&text).map_err(|fault| {
+        let what = match fault {
+            ChainFault::WrongText => "is not the text callgate writes for it",
+            _ => "is not JSON",
+        };
+        StoreError::undecodable_as(fault, format!("the data of entry {index} {what}"))
+    })?;
     Ok(Entry {
         run_id: column(row, "run_id")?,
-        index: u64::try_from(index).map_err(|_| StoreError::undecodable("negative entry index"))?,
+        index,
         kind,
-        data: serde_json::from_str(&data).map_err(|e| StoreError::undecodable(e.to_string()))?,
+        data,
         prev_hash: column(row, "prev_hash")?,
         hash: column(row, "hash")?,
     })
@@ -1942,7 +1973,9 @@ async fn append_on(
         .bind(&entry.run_id)
         .bind(index)
         .bind(entry.kind.as_str())
-        .bind(entry.data.to_string())
+        // The text the entry's hash covers, and the only text a read takes
+        // back (#425). Nothing else writes an entry.
+        .bind(canonical_json(&entry.data))
         .bind(entry.prev_hash.as_deref())
         .bind(&entry.hash)
         .execute(&mut *connection)

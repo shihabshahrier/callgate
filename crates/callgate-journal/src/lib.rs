@@ -57,7 +57,7 @@ use serde_json::{Map, Value, json};
 use sha2::Sha256;
 use tokio::sync::{Notify, Semaphore, oneshot};
 
-pub use chain::{ChainError, render, verify_chain};
+pub use chain::{ChainError, ChainFault, render, verify_chain};
 pub use checkpoint::{
     CHECKPOINT_FRAMES, CHECKPOINT_QUIET, PAST_B_WARN, TASK_LATE, WAL_BOUND, WAL_CLOSE_AT,
     WAL_FILE_LIMIT, WalCounts,
@@ -77,7 +77,7 @@ pub use results::{
 pub use store::{
     CounterCharge, CounterState, Counters, DEFAULT_WALL_MS, DecodedEntries, Durability, GRACE_MS,
     JournalReader, MemoryStore, PauseSeen, RunEntries, RunQuery, RunRow, SqliteStore, Store,
-    StoreError, UNDECODABLE_HASH, store_privacy, wal_path,
+    StoreError, UNDECODABLE_HASH, entry_data, store_privacy, wal_path,
 };
 pub use suspended::{
     AlsoWaits, Claim, ConversationRun, Held, LEASE_GRACE_MS, MAX_JOIN_CANDIDATES, MAX_JOINS_SHOWN,

@@ -79,6 +79,7 @@ Each parser of untrusted input has a fuzz target (TRU-003; testing.md, "Fuzzing"
 | `server_messages` | A2: any JSON-RPC message a downstream server sends |
 | `client_messages` | Any JSON-RPC message a client sends the front end |
 | `repeated_keys` | A2 and a client: a message that repeats a key, to be read two ways (#336) |
+| `journal_entry` | Whoever can write the store: an entry changed to a text another reader reads as something else (#425) |
 | `tools_list_pages` | A2; "Resource exhaustion": `tools/list` pages against the listing caps (CON-003) |
 | `http_body` | A2; "Resource exhaustion": an HTTP answer body, whatever length it declares (CON-001) |
 | `meta_tool_arguments` | A3; "Secret exfiltration" (#146): the meta-tools' arguments, and the errors that quote them |
