@@ -1169,7 +1169,7 @@ def kill_loop(
     return done, calls, console
 
 
-KILL = ["-u", "conformance", "--", "kill", "-s", "KILL", "--", "-1"]
+KILL = ["-u", "conformance", "--", "kill", "-KILL", "--", "-1"]
 
 
 def test_ben_005_env_the_kill_loop_kills_every_process_of_conformance_until_none_is_left(
@@ -1181,6 +1181,18 @@ def test_ben_005_env_the_kill_loop_kills_every_process_of_conformance_until_none
     assert calls["pgrep"] == [["-u", "conformance"]] * 3, calls
     assert calls["runuser"] == [KILL] * 2, calls
     assert "systemctl" not in calls, calls
+
+
+def test_ben_005_env_the_kill_loops_kill_is_a_form_the_real_kill_takes(tmp_path: Path) -> None:
+    # procps' `kill` (4.0.4, as in the image) refuses `-s KILL -- -1` with
+    # its usage, and kills nothing: the real run at d2000932 showed it. The
+    # loop's own command, with signal 0 in place of KILL, run by this host's
+    # `kill` as the test's user, must be taken.
+    _, calls, _ = kill_loop(tmp_path, found=1)
+    command = calls["runuser"][0][calls["runuser"][0].index("--") + 1 :]
+    assert command[:2] == ["kill", "-KILL"], command
+    probe = subprocess.run(["kill", "-0", *command[2:]], capture_output=True, text=True, timeout=30)
+    assert probe.returncode == 0 and "Usage" not in probe.stderr, probe.stderr
 
 
 def test_ben_005_env_a_process_that_outlives_20_kills_powers_the_vm_off_with_no_result(
