@@ -9181,10 +9181,10 @@ fn resume_run_params(run: &str) -> CallToolRequestParams {
 ///
 /// - Denied: the retry is that first asker and takes the kept refusal,
 ///   `approval_denied` (ruling 2 on #291's merge of #417).
-/// - Expired: past its expiry, the retry is told how its request ended,
-///   `approval_decided`. It is not handed the kept refusal: a run's own
-///   answer goes to an old state through `own_end` only when the run ended
-///   `unknown_outcome` or before it took the decision. The refusal stays for the next asker.
+/// - Expired: past its expiry, the retry is told what the run's end says,
+///   `approval_expired`, read from its chain (item 5 of the architect's
+///   8083933200 on #519). It does not take the kept refusal, which stays
+///   for the next asker.
 ///
 /// The first `resume_run` after it gets the refusal, nothing more is
 /// journaled, and the refund is never sent.
@@ -9252,10 +9252,9 @@ async fn app_006_the_old_state_of_a_run_refused_with_no_call_out_is_answered_as_
 
     assert_eq!(ended.len(), 1, "{what}: the sweep's end: {ended:?}");
     assert_eq!(ended[0]["code"], refusal, "{what}: {ended:?}");
-    let told = if denied { refusal } else { "approval_decided" };
     assert_eq!(
         code_of(&retried),
-        told,
+        refusal,
         "{what}: the old state's retry: {retried}"
     );
     assert_eq!(
