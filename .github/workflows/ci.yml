@@ -23,14 +23,16 @@
 #
 # Which runs survive (#352): a newer push to a pull request cancels its older
 # run, and so does merging or closing it; main finishes the run in progress and
-# keeps only its newest waiting run; each dispatch runs on its own.
+# keeps only its newest waiting run; each dispatch runs on its own. Merging or
+# closing a pull request cancels its run from ci-closed.yml: a `closed` run of
+# this workflow would skip every job, and a skipped check reads as passed.
 name: ci
 
 on:
-  # `closed` (merged or closed) starts a run whose every job is skipped: it
-  # only joins the PR's concurrency group, which cancels the PR's older run.
+  # A pull request merged or closed cancels its run in progress from
+  # ci-closed.yml, which joins this group (#534).
   pull_request:
-    types: [opened, synchronize, reopened, closed]
+    types: [opened, synchronize, reopened]
   push:
     branches: [main]
   # A dispatch runs the whole pass and the macOS and Windows tests.
@@ -39,7 +41,8 @@ on:
 permissions: {}
 
 # A pull request's runs share one group, which cancels the run in progress: a
-# newer push, or the PR being merged or closed, ends its older run. Pushes to
+# newer push, or the PR being merged or closed (ci-closed.yml joins the group
+# by its written-out name), ends its older run. Pushes to
 # main share one group that cancels nothing in progress: a run that started
 # finishes, and a newer commit takes the place of an older one still waiting
 # (GitHub keeps one pending run per group). A dispatch is keyed on its commit.
@@ -56,7 +59,6 @@ jobs:
   # Compiles the workspace once: the test archive the `test` shards run, the
   # binaries the harness tests start, and the doctests, which run here.
   build:
-    if: github.event.action != 'closed'
     name: build
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -100,13 +102,16 @@ jobs:
       # tests start (#142). The archive carries the first ([profile.ci.archive]).
       - name: Build the binaries the tests start
         run: cargo build --locked -p callgate-cli -p callgate-schema -p callgate-testkit --bin callgate --bin callgate-worker --bin callgate-schema-worker --bin callgate-typecheck --bin mock-mcp-server --bin fake-worker --bin outside-group
+      # A tar keeps the binaries' mode, which an artifact does not. It is
+      # packed here, before the archive: the tests' build turns on
+      # `callgate/test-hooks` (callgate-cli's dev-dependency) and writes the
+      # same paths, and the harness tests run the build that ships.
+      - name: Pack the binaries the harness tests start
+        run: tar -cf callgate-binaries.tar -C target/debug callgate callgate-worker callgate-schema-worker callgate-typecheck
       - name: Archive the tests
         run: cargo nextest archive --workspace --locked --profile ci --archive-file nextest-archive.tar.zst
       - name: Doctests
         run: cargo test --doc --workspace --locked
-      # A tar keeps the binaries' mode, which an artifact does not.
-      - name: Pack the binaries the harness tests start
-        run: tar -cf callgate-binaries.tar -C target/debug callgate callgate-worker callgate-schema-worker callgate-typecheck
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: nextest-archive
@@ -131,7 +136,6 @@ jobs:
           key: build-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
 
   fmt:
-    if: github.event.action != 'closed'
     name: fmt
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -146,7 +150,6 @@ jobs:
       - run: cargo fmt --all --check
 
   clippy:
-    if: github.event.action != 'closed'
     name: clippy
     runs-on: ubuntu-24.04
     timeout-minutes: 40
@@ -186,7 +189,6 @@ jobs:
   # TRU-003: every fuzz target builds, on the nightly that nightly.yml fuzzes
   # with (the fuzz crate is outside the workspace, so no other job builds it).
   fuzz-build:
-    if: github.event.action != 'closed'
     name: fuzz build
     runs-on: ubuntu-24.04
     timeout-minutes: 40
@@ -228,7 +230,6 @@ jobs:
           key: fuzz-${{ runner.os }}-${{ hashFiles('fuzz/Cargo.lock') }}
 
   deny:
-    if: github.event.action != 'closed'
     name: cargo-deny
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -259,7 +260,6 @@ jobs:
   # annotation, since the pull request neither caused it nor can fix it. On a
   # push to main (no base) every finding fails.
   advisories:
-    if: github.event.action != 'closed'
     name: advisories
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -285,7 +285,6 @@ jobs:
   # The harness conformance suite (BEN-005, #236): each self-test runs the
   # reference harness end to end. The two harnesses' lint is here too.
   conformance:
-    if: github.event.action != 'closed'
     name: conformance
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -311,7 +310,6 @@ jobs:
   # real Node and Python readers, the corpus of earlier misses and 100,000
   # new cases at seed 309; any miss fails.
   protected-diff:
-    if: github.event.action != 'closed'
     name: protected-path differential
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -327,7 +325,6 @@ jobs:
         run: cargo xtask protected-diff --cases 100000 --seed 309
 
   zizmor:
-    if: github.event.action != 'closed'
     name: zizmor
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -350,7 +347,7 @@ jobs:
 
   dco:
     # Dependabot cannot sign off; its pull requests change only lockfiles and pins.
-    if: github.event.action != 'closed' && github.event.pull_request.user.login != 'dependabot[bot]'
+    if: github.event.pull_request.user.login != 'dependabot[bot]'
     name: dco
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -385,7 +382,6 @@ jobs:
 
   # Changelog fragments (changelog.d/README.md; workflow.md, "Definition of done").
   changelog:
-    if: github.event.action != 'closed'
     name: changelog
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -543,7 +539,9 @@ jobs:
   # snapshot was asserted by some test shard.
   pass:
     needs: [build, fmt, clippy, fuzz-build, deny, advisories, conformance, protected-diff, zizmor, dco, changelog, test, bench, bench-serial]
-    if: ${{ !cancelled() && github.event.action != 'closed' }}
+    # Always, so a run cancelled by hand or a failed need leaves a red `pass`,
+    # never a skipped one, which a required check reads as passed.
+    if: always()
     name: pass
     runs-on: ubuntu-24.04
     timeout-minutes: 10
