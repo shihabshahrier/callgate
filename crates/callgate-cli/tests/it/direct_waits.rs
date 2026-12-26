@@ -7484,6 +7484,13 @@ async fn app_006_a_resume_over_a_last_entry_that_does_not_decode_ends_the_run_on
     let ends = ends(setup.path(), &run).await;
     assert_eq!(ends.len(), 1, "{what}: {ends:?}");
     assert_eq!(ends[0]["code"], "journal_error", "{what}: {ends:?}");
+    // Nit 4 of tester 2's read of #530: the answer is kept for the next
+    // resume, as in the first entry's case.
+    assert_eq!(
+        stored_row(setup.path(), &run).await,
+        Some((true, true)),
+        "{what}: the row does not keep the answer"
+    );
     assert_eq!(setup.called("refund"), 0, "{what}: the call was sent");
 }
 

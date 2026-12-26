@@ -3576,9 +3576,6 @@ mod tests {
         }
     }
 
-    /// #498, criterion 2: `Journal::entries` keeps the store's distinction.
-    /// A run with an entry that does not decode is read as undecodable; a
-    /// store whose read fails is not. No message text is read for it.
     /// The head rule of the architect's answer on #530 (8085005356): a run
     /// whose last stored row has a `hash` that does not decode (a BLOB) is
     /// still ended. The end goes at the next index, its `prev_hash` the
@@ -3625,6 +3622,9 @@ mod tests {
         );
     }
 
+    /// #498, criterion 2: `Journal::entries` keeps the store's distinction.
+    /// A run with an entry that does not decode is read as undecodable; a
+    /// store whose read fails is not. No message text is read for it.
     #[tokio::test]
     async fn jrn_004_the_journal_says_whether_an_entry_did_not_decode_or_the_store_failed() {
         let dir = tempfile::tempdir().expect("dir");
@@ -3650,6 +3650,53 @@ mod tests {
         let error = journal.entries("run_A").await.expect_err("a failure");
         assert!(!error.is_undecodable(), "{error}");
         assert_eq!(error.code(), "journal_error");
+    }
+
+    /// Gap 1 of tester 2's read of #530 (8085040906): the writer's
+    /// `rebuild` reads past an entry that does not decode. A journal holds
+    /// run A's head. Another writer, a newer build, appends the next
+    /// index with a `kind` this build does not know (#531's case). This
+    /// journal's next record finds that index taken, so it rebuilds the
+    /// run's head from the store. The record is stored after the unknown
+    /// entry, on its hash.
+    #[tokio::test]
+    async fn jrn_004_a_record_after_another_writers_entry_that_does_not_decode_is_stored() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = Arc::new(
+            SqliteStore::open(dir.path().join("journal.db"))
+                .await
+                .expect("store"),
+        );
+        let journal = Journal::new(store.clone(), JournalConfig::default());
+        journal
+            .run_started(RunRecord::without_script("run_A").mode("code"))
+            .await;
+        journal.flush().await.expect("flush");
+        let first = Store::entries(store.as_ref(), "run_A")
+            .await
+            .expect("entries");
+        assert_eq!(first.len(), 1, "{first:?}");
+        sqlx::query(
+            "INSERT INTO journal_entries (run_id, idx, kind, data, prev_hash, hash) \
+             VALUES ('run_A', 1, 'a_kind_of_a_later_build', '{}', ?1, 'h-later')",
+        )
+        .bind(&first[0].hash)
+        .execute(store.pool())
+        .await
+        .expect("the newer build's entry");
+        journal.run_state("run_A", RunStateKind::Suspended).await;
+        journal
+            .flush()
+            .await
+            .expect("the record after the unknown entry is stored");
+        let read = store.entries_decoded("run_A").await.expect("read");
+        assert_eq!(read.undecodable, 1, "{read:?}");
+        let indexes: Vec<u64> = read.entries.iter().map(|e| e.index).collect();
+        assert_eq!(indexes, [0, 2], "{read:?}");
+        let last = read.entries.last().expect("an entry");
+        assert_eq!(last.kind, EntryKind::RunState, "{read:?}");
+        assert_eq!(last.prev_hash.as_deref(), Some("h-later"), "{read:?}");
+        assert!(journal.ensure_writable("run_A").is_ok());
     }
 
     /// A memory store that refuses an append holding a `run_finished`

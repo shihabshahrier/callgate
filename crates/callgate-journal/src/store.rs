@@ -2319,6 +2319,12 @@ mod tests {
                 "('run_A', X'01', 'run_state', '{}', 'h0', 'h1')",
                 (0, "h0"),
             ),
+            // Gap 2 of tester 2's read of #530: an index no entry can have.
+            (
+                "a negative `idx`",
+                "('run_A', -1, 'run_state', '{}', 'h0', 'h1')",
+                (0, "h0"),
+            ),
         ] {
             let dir = tempfile::tempdir().expect("dir");
             let store = SqliteStore::open(&dir.path().join("journal.db"))

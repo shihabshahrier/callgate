@@ -952,6 +952,20 @@ async fn stored_ends(setup: &Setup, run_id: &str) -> Vec<Option<String>> {
         .collect()
 }
 
+/// Run `run_id`'s row in `suspended`: whether it keeps an answer, and
+/// whether a claim holds it (`taken`); `None` once it is gone.
+async fn stored_row(setup: &Setup, run_id: &str) -> Option<(bool, bool)> {
+    let pool = setup.store(true).await;
+    let row: Option<(bool, bool)> =
+        sqlx::query_as("SELECT answer IS NOT NULL, taken != 0 FROM suspended WHERE run_id = ?1")
+            .bind(run_id)
+            .fetch_optional(&pool)
+            .await
+            .expect("read the row");
+    pool.close().await;
+    row
+}
+
 // F1: the record is stored first, then counted.
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1367,6 +1381,13 @@ async fn app_006_a_sweep_over_an_entry_that_does_not_decode_ends_the_run_once() 
     }
     let swept = setup.denials().await;
     stop(child, client).await;
+    // Nit 3 of tester 2's read of #530: the sweep answered the row, which
+    // keeps the next pass from claiming the run again.
+    assert_eq!(
+        stored_row(&setup, &run).await,
+        Some((true, true)),
+        "the sweep did not keep its answer on the row"
+    );
     let (child, client) = setup.serve(None).await;
     let answered = resume_run(&client, &run).await;
     stop(child, client).await;
