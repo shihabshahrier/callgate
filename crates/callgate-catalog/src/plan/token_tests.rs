@@ -42,7 +42,7 @@ fn counted(code: &str) -> usize {
 /// A script of exactly `n` tokens (`n` at least 3): `a;` pairs, then a
 /// last statement of two tokens (`a`) or three (`-a`), and its line break.
 fn of_tokens(n: usize) -> String {
-    let (pairs, last) = if n % 2 == 0 {
+    let (pairs, last) = if n.is_multiple_of(2) {
         ((n - 2) / 2, "a\n")
     } else {
         ((n - 3) / 2, "-a\n")
@@ -134,7 +134,8 @@ fn app_001_the_rewinds_of_a_with_and_a_match_after_an_outer_chain_are_answered()
             "yield 1, ".repeat(inner)
         )
     };
-    let shapes: [(&str, fn(&str) -> String); 2] = [
+    type Shape = (&'static str, fn(&str) -> String);
+    let shapes: [Shape; 2] = [
         ("with", |head| format!("with ({head}):\n    pass\n")),
         ("match", |head| {
             format!("match {head}:\n    case _:\n        pass\n")
