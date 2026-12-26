@@ -489,6 +489,8 @@ def cells(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
             "model": {"provider": provider, "id": model_id},
             **_measures(key, utility),
             "harness_errors": len(group) - len(finished),
+            # Attempts that cost something no record says (#511).
+            "costs_unknown": sum(r["efficiency"].get("cost_unknown") is True for r in group),
             "efficiency": _efficiency(finished),
         }
         if security_report.is_security(suite):
@@ -745,6 +747,7 @@ def _success_report(config_hash: str, records: list[dict[str, Any]]) -> list[str
         )
         if cell["harness_errors"]:
             line += f"; {cell['harness_errors']} attempts left out (harness_error)"
+        line += security_report.costs_unknown(cell)
         if cell.get("regraded"):
             line += f"; regraded ({cell['regraded']})"
         if cell.get("regrade_incomplete"):
