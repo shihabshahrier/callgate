@@ -83,7 +83,7 @@ Each decision records the context, the choice, the alternatives considered, and 
 
 ## ADR-010: license and contributions
 
-**Status:** Proposed
+**Status:** Accepted for the license (O1, the owner, 2026-12-26, on #1): the repository carries the Apache-2.0 text as `LICENSE`. The contribution part (DCO, no CLA) is as CI checks it today.
 
 - **Decision:** Apache-2.0 for all code, the policy format, the conformance suite and the benchmark harness. Developer Certificate of Origin (`Signed-off-by`) checked in CI, no CLA.
 - **Why:** permissive licensing dominates agent infrastructure and is expected for foundation projects; DCO is lighter than a CLA.
@@ -174,7 +174,7 @@ Each decision records the context, the choice, the alternatives considered, and 
   - **Python-2.0.1:** the PSF License Agreement and PSF's copyright line ("Copyright (c) 2001 Python Software Foundation; All Rights Reserved") stay with every copy, in source or binary form (clause 2), and a derivative work includes a brief summary of the changes made to Python (clause 3). `NOTICE` gives the copyright line, the three modules and what Monty changed in two of them, and the source. `licenses/Python-2.0.1.txt` is the agreement, as Monty ships it. The agreement grants no right to PSF's trademarks or name.
   - **BSD-2-Clause:** source copies keep the copyright notice, the two conditions and the disclaimer, and binary copies reproduce them in their documentation. Nothing callgate ships contains `zstd-sys`, so nothing is asked of our artifacts. A shipped binary that links it would need a `NOTICE` entry first.
   - **MPL-2.0:** whoever distributes `colored` in executable form must say how to get its Source Code Form, and modified MPL-2.0 files stay under the MPL-2.0. The rest of the binary keeps its own license, because the copyleft is per file. callgate uses `colored` unmodified. Its `NOTICE` entry names its version and where its source is, and `licenses/MPL-2.0.txt` is the license text. Both come with the type checker (#251), which brings `colored` into `Cargo.lock`.
-- **The rule:** every published artifact carries `NOTICE` and every license text `NOTICE` points to (`licenses/`), as copies of the repository's own, and `LICENSE` once the repository has it (O1). Every artifact that holds a binary (the wheels, the npm platform packages, the release archives and the image) also carries `THIRD-PARTY-NOTICES`. It lists each third-party crate in the shipped binaries with the license it is taken under and that license's text, as the crate ships it (#451; release.md, "License files: what ships where").
+- **The rule:** every published artifact carries `NOTICE` and every license text `NOTICE` points to (`licenses/`), as copies of the repository's own, and `LICENSE` (O1; in the repository since 2026-12-26). Every artifact that holds a binary (the wheels, the npm platform packages, the release archives and the image) also carries `THIRD-PARTY-NOTICES`. It lists each third-party crate in the shipped binaries with the license it is taken under and that license's text, as the crate ships it (#451; release.md, "License files: what ships where").
 - **How it stays true:**
   - `cargo deny check` fails on any license beyond these.
   - `exe_005_notice_names_each_crate_at_its_locked_version` (`xtask`) fails when `NOTICE` names a crate at another version than `Cargo.lock`, or leaves out `monty` or `colored` when the lock has them.

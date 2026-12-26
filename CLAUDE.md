@@ -1,12 +1,12 @@
 # CLAUDE.md: callgate
 
-callgate is an open-source (Apache-2.0, planned), model-neutral MCP proxy and library written in Rust. It gives agents code mode (`search_tools`, `call_tool`, `execute_code` in a sandbox) and passes every tool call, direct or from inside a script, through one gate: default-deny policy with data-flow labels, human approvals, a credential vault, and an append-only journal. Owner: Shihab Shahriar (Shahriar Labs).
+callgate is an open-source (Apache-2.0), model-neutral MCP proxy and library written in Rust. It gives agents code mode (`search_tools`, `call_tool`, `execute_code` in a sandbox) and passes every tool call, direct or from inside a script, through one gate: default-deny policy with data-flow labels, human approvals, a credential vault, and an append-only journal. Owner: Shihab Shahriar (Shahriar Labs).
 
-Status: pre-alpha, Phase 0 (see `docs/roadmap.md`).
+Status: pre-alpha, Phase 2 (see `docs/roadmap.md`).
 
 ## Read before working
 
-1. `docs/engineering/workflow.md`: roles (owner, architect, builder, tester), the feature flow, rules for agents.
+1. `docs/engineering/workflow.md`: roles (owner, architect, builder, tester, reviewer), the feature flow, review depth, rules for agents.
 2. `docs/engineering/testing.md`: test-first rules, test layers, commands, build hygiene.
 3. `docs/product/requirements.md`: every feature has an ID (for example `GAT-004`) and acceptance criteria.
 4. The architecture doc for the area you touch: `docs/architecture/{overview,gate,runtime,data,interface,decisions}.md`.
@@ -20,10 +20,10 @@ Status: pre-alpha, Phase 0 (see `docs/roadmap.md`).
 - **Untrusted input** (model output, scripts, tool results, tool descriptions, snapshots, protocol messages) is parsed strictly, bounded, and fuzzed.
 - **Determinism** in the gate: no clock, randomness or I/O in policy evaluation.
 - **Quality bar (owner, 2026-11-01).** No light work: every feature is implemented end to end, with no stubs, placeholder behaviour or "good enough for now". Each phase ends with an end-to-end test of the whole system before the next phase starts.
-- Never push to `main`. Only the **architect** merges, by squash, after CI is green, the tester has reviewed and the architect has reviewed the design (owner decision, 2026-11-01). Publishing packages, creating releases, changing repository settings, making the repository public or moving it, and spending money stay **owner** actions.
-- On the dev box: do not touch other repositories or other tmux sessions; check free disk (`df -h ~`) before heavy builds and stop under 8 GB free.
+- Never push to `main`. Only the **architect** merges, by squash, after CI is green, the tester has reviewed, the reviewer has given its second read and the architect has reviewed the design (owner decisions, 2026-11-01 and 2026-12-27). Publishing packages, creating releases, changing repository settings, making the repository public or moving it, and spending money stay **owner** actions.
+- On a shared development machine: do not touch other repositories or other sessions; check free disk (`df -h ~`) before heavy builds and stop under 8 GB free.
 - When the spec is unclear, ask on the issue and move to the next unblocked item. Do not choose product direction alone.
-- Never test against live products (LetX, offSchool, admax or any real user data). The test product is **BikroyBuddy** (separate repository), with seeded data and simulated channels.
+- Never test against a live product or real user data. The test product is **BikroyBuddy** (separate repository), with seeded data and simulated channels.
 
 ## Commands
 

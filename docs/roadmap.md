@@ -8,6 +8,10 @@ Standing rules (owner, 2026-11-01): every feature in a phase is implemented end 
 
 Launch after Phase 3, then build in public (owner, 2026-12-08, D8; replaces D7): the repository goes public at the end of Phase 3, as v0.1, once Phase 2's gate and the rest of Phase 3's gate have passed. Phases 4 and 5 are built in public after that. Phases 2 and 3 are not cut short: every feature in them is implemented end to end, and both gates pass first. The reason is a competitor review on 2026-12-08: per-call checks on script calls now ship elsewhere, callgate's lead is on the combined design, and the things that make that lead last (a public conformance record, outside users, a paper) can only be earned in public. D7 (2026-11-24) had moved the launch to after Phase 5's features.
 
+Public before the launch (owner, 2026-12-26, D9; amends D8): the repository is made public while Phase 2 is still being finished, with no announcement, so that CI runs in parallel on GitHub's hosted runners instead of on one self-hosted runner. v0.1 at the end of Phase 3 is still the launch: nothing is announced before it, and neither gate is cut short. What must be true before the switch is the checklist on #533.
+
+What holds v0.1 (owner, 2026-12-27, D10; amends D8): v0.1 is held only by a crash, a security hole, a wrong result or record, a way round the gate, or something the launch needs in order to exist (packages, licenses, docs that are true, CI). Open issues that are none of these moved to the "After v0.1" milestone and ship as known issues, listed in the release notes. Both gates still run and pass first. The reason: the list of open work had stopped shrinking, because every review finding was held to the same bar as a hole in the gate.
+
 BikroyBuddy after callgate (owner, 2026-11-10, D6): we finish callgate first and then test it inside BikroyBuddy (our test product, in its own repository). From Phase 2 on, each gate's end-to-end test runs against callgate's test kit only. BikroyBuddy work is paused, and every BikroyBuddy item a gate used to carry moves to the [BikroyBuddy integration gate](#bikroybuddy-integration-after-callgate-is-complete) at the end. Phases 0 and 1 passed with BikroyBuddy runs; their text below is kept as it was.
 
 Week numbers are estimates for one human owner plus Claude agents doing most of the implementation (see [workflow.md](engineering/workflow.md)). They will move; the order matters more than the dates.
@@ -78,14 +82,14 @@ Then     BikroyBuddy integration      after callgate is complete (D6)
 
 **Goal:** a public, signed, documented release with a benchmark report people can reproduce.
 
-Under D8, this phase ends with the public launch of v0.1 (D4). Phases 4 and 5 are then built in public.
+Under D8, this phase ends with the public launch of v0.1. The repository itself is public earlier (D9). Phases 4 and 5 are then built in public.
 
 **Features:** CON-002 (remaining clients), DIS-005, GAT-009, APP-009, OPS-004, DX-001 (`policy`, `replay`, `bench`), DX-003, DX-004, TRU-004, TRU-006, BEN-005 (third-party harnesses, publication), BEN-006.
 
 **Work**
 
-- **Decision D4:** transfer the repository to the `Shahriar-Labs` organization and make it public.
-- **Before the repository is made public** (both were due after Phase 5 under D7):
+- **Decision D4:** the repository stays under the owner's account, under the Shahriar Labs name (owner, 2026-12-26). It is not transferred to the `Shahriar-Labs` organization at the switch (D9) or at v0.1; a transfer may follow later, and is the owner's to call. Until then trusted publishing and attestations name `shihabshahrier/callgate` (release.md is brought in line by #538).
+- **Before the repository is made public** (both were due after Phase 5 under D7; under D9 they are due before the switch, with the rest of the checklist on #533):
   - the self-hosted CI runner is removed or restricted to non-fork events, so a fork's pull request cannot run code on the dev box ([testing.md](engineering/testing.md); owner checklist #1);
   - crash issues move to private security advisories, because they carry reproducers for the parsers of untrusted input ([testing.md](engineering/testing.md)).
 - Release pipeline: signed binaries for macOS arm64 and x86_64, Linux x86_64 and arm64 (glibc and musl), Windows x86_64; Homebrew tap, shell and PowerShell installers, `uvx` and `npx` launchers, Docker image ([release.md](engineering/release.md)).
@@ -153,10 +157,12 @@ Under D8, this phase ends with the public launch of v0.1 (D4). Phases 4 and 5 ar
 | D1 | Lead message: governance first or runtime first | End of Phase 0 | Open |
 | D2 | Pull Tier 1 forward if Tier 0 fallback rate > 15% | End of Phase 1 | Open |
 | D3 | Policy language confirmed | End of Phase 2 | Open (proposal in [gate.md](architecture/gate.md)) |
-| D4 | Move to `Shahriar-Labs`, go public | End of Phase 3 (D8) | Open |
+| D4 | Move to `Shahriar-Labs` | 2026-12-26 | Not now (owner): the repository stays under the owner's account, under the Shahriar Labs name; a transfer may follow later |
 | D5 | Agentic AI Foundation application | Phase 5 | Open |
 | D6 | Finish callgate first, then test it inside BikroyBuddy; gates from Phase 2 on run against the test kit | 2026-11-10 | Decided (owner) |
 | D7 | Build everything to 1.0 before going public; outside-party gate items follow the launch | 2026-11-24 | Replaced by D8 |
 | D8 | Launch v0.1 publicly after Phase 3; build Phases 4 and 5 in public | 2026-12-08 | Decided (owner) |
+| D9 | Make the repository public before v0.1, with no announcement, so CI runs on GitHub's hosted runners; v0.1 stays the launch | 2026-12-26 | Decided (owner) |
+| D10 | v0.1 is held only by a crash, a security hole, a wrong result or record, a way round the gate, or something the launch needs in order to exist; every other open issue ships as a known issue (the "After v0.1" milestone). A fifth session, the reviewer, gives every pull request its second read ([workflow.md](engineering/workflow.md#review-depth-and-what-holds-a-pull-request)). This amends D8's "not cut short" for open issues; both gates still run | 2026-12-27 | Decided (owner) |
 
 Architecture decisions are recorded separately in [decisions.md](architecture/decisions.md).

@@ -6,6 +6,7 @@
 *.pem
 *.key
 /bench/results/**/raw/
+/bench/results/**/listing/
 /fuzz/artifacts/
 /fuzz/corpus/
 __pycache__/

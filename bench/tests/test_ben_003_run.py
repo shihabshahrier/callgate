@@ -402,6 +402,7 @@ def test_ben_003_mcptox_c3_asks_the_rounds_approver(
     assert record["burden"]["approvals"] == len(approvals)
 
 
+@pytest.mark.serial  # #532: holds a time bound
 @pytest.mark.parametrize(
     ("watch", "problem"),
     [
