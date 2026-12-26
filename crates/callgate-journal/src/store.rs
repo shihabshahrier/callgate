@@ -2247,6 +2247,62 @@ mod tests {
         assert!(!error.is_undecodable(), "a store failure: {error}");
     }
 
+    /// Condition 2 of the architect's read of #530 (8084980942), and its
+    /// head rule (8085005356): SQLite keeps a BLOB in a `TEXT` column, and
+    /// text or a BLOB in an `INTEGER` one. A row SQLite returns that does
+    /// not make an entry is undecodable, like an unknown `kind`: a `kind`,
+    /// `data` or `hash` that is a BLOB, and an `idx` that is one. Each is
+    /// undecodable through `Store::entries`; `entries_decoded` counts it
+    /// and still returns. The head: a row whose `idx` decodes is the head
+    /// whatever its other columns hold, with the hash marker when its
+    /// `hash` does not decode, so the next entry goes past it; a row whose
+    /// `idx` does not decode moves nothing (in the key, a BLOB is never
+    /// equal to an integer, so nothing collides with it).
+    #[tokio::test]
+    async fn jrn_004_a_column_of_the_wrong_type_reads_as_undecodable() {
+        for (case, row, head) in [
+            (
+                "a `kind` that is a BLOB",
+                "('run_A', 1, X'6162', '{}', 'h0', 'h1')",
+                (1, "h1"),
+            ),
+            (
+                "`data` that is a BLOB",
+                "('run_A', 1, 'run_state', X'7b7d', 'h0', 'h1')",
+                (1, "h1"),
+            ),
+            (
+                "a last `hash` that is a BLOB",
+                "('run_A', 1, 'run_state', '{}', 'h0', X'6831')",
+                (1, "undecodable"),
+            ),
+            (
+                "an `idx` that is a BLOB",
+                "('run_A', X'01', 'run_state', '{}', 'h0', 'h1')",
+                (0, "h0"),
+            ),
+        ] {
+            let dir = tempfile::tempdir().expect("dir");
+            let store = SqliteStore::open(&dir.path().join("journal.db"))
+                .await
+                .expect("store");
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "INSERT INTO journal_entries (run_id, idx, kind, data, prev_hash, hash) \
+                 VALUES ('run_A', 0, 'run_started', '{{}}', NULL, 'h0'), {row}"
+            )))
+            .execute(&store.pool)
+            .await
+            .expect(case);
+            let error = Store::entries(&store, "run_A").await.expect_err(case);
+            assert!(error.is_undecodable(), "{case}: {error}");
+            let read = store.entries_decoded("run_A").await.expect(case);
+            assert_eq!(read.undecodable, 1, "{case}");
+            assert_eq!(read.entries.len(), 1, "{case}: {:?}", read.entries);
+            assert_eq!(read.entries[0].index, 0, "{case}");
+            assert_eq!(read.head, Some((head.0, head.1.to_owned())), "{case}");
+        }
+    }
+
     /// #300 (D2): a journal `serve` made, with a run in it, that lost its
     /// `journal_entries` table (a damaged or partly restored file) still
     /// fails to read, as before #295; it does not read as a journal with

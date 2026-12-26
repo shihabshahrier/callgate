@@ -7487,6 +7487,104 @@ async fn app_006_a_resume_over_a_last_entry_that_does_not_decode_ends_the_run_on
     assert_eq!(setup.called("refund"), 0, "{what}: the call was sent");
 }
 
+/// The head rule of the architect's answer on #530 (8085005356): a run
+/// whose last stored row has a `hash` that does not decode (a BLOB, which
+/// SQLite keeps in a `TEXT` column). Its claimer ends it once with
+/// `journal_error`; the end is stored at the next index, its `prev_hash`
+/// the marker `undecodable`; the next claimer journals nothing and gets the
+/// same answer; nothing is sent.
+#[rstest::rstest]
+#[case::script(Stored::Script)]
+#[case::plan(Stored::Plan)]
+#[case::call(Stored::Call)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_resume_over_a_last_hash_that_does_not_decode_ends_the_run_once(
+    #[case] kind: Stored,
+) {
+    let what = format!("{kind:?}");
+    let setup = Setup::new("code", "0s");
+    let (child, client) = setup.serve().await;
+    let (run, id) = kind.store(&setup, &client).await;
+    stop(child, client).await;
+    setup.approve(&id).await;
+    let last = last_hash_that_does_not_decode(setup.path(), &run).await;
+    let (child, client) = setup.serve().await;
+    let next = resume_run(&client, Some("c1"), &run).await;
+    stop(child, client).await;
+    assert_eq!(code_of(&next), "journal_error", "{what}: {next}");
+    let (child, client) = setup.serve().await;
+    let again = resume_run(&client, Some("c1"), &run).await;
+    stop(child, client).await;
+    assert_eq!(
+        again["structuredContent"], next["structuredContent"],
+        "{what}: the next claimer's answer"
+    );
+    let ends = ends(setup.path(), &run).await;
+    assert_eq!(ends.len(), 1, "{what}: {ends:?}");
+    assert_eq!(ends[0]["code"], "journal_error", "{what}: {ends:?}");
+    assert_eq!(
+        end_place(setup.path(), &run).await,
+        vec![(last + 1, Some("undecodable".to_owned()))],
+        "{what}: where the end is"
+    );
+    assert_eq!(setup.called("refund"), 0, "{what}: the call was sent");
+}
+
+/// Makes the `hash` of run `run_id`'s last journal entry a BLOB, and says
+/// that entry's index.
+async fn last_hash_that_does_not_decode(dir: &Path, run_id: &str) -> i64 {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(dir.join("journal.db")))
+        .await
+        .expect("open the store");
+    sqlx::query("DROP TRIGGER IF EXISTS journal_entries_no_update")
+        .execute(&pool)
+        .await
+        .expect("drop the trigger");
+    let last: i64 = sqlx::query_scalar("SELECT MAX(idx) FROM journal_entries WHERE run_id = ?1")
+        .bind(run_id)
+        .fetch_one(&pool)
+        .await
+        .expect("the last index");
+    let changed = sqlx::query(
+        "UPDATE journal_entries SET hash = CAST(hash AS BLOB) WHERE run_id = ?1 AND idx = ?2",
+    )
+    .bind(run_id)
+    .bind(last)
+    .execute(&pool)
+    .await
+    .expect("change the journal")
+    .rows_affected();
+    pool.close().await;
+    assert_eq!(changed, 1, "run {run_id} has no entry");
+    last
+}
+
+/// The index and `prev_hash` of each of run `run_id`'s `run_finished`
+/// entries, as stored.
+async fn end_place(dir: &Path, run_id: &str) -> Vec<(i64, Option<String>)> {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(dir.join("journal.db"))
+                .read_only(true),
+        )
+        .await
+        .expect("open the store");
+    let rows: Vec<(i64, Option<String>)> = sqlx::query_as(
+        "SELECT idx, prev_hash FROM journal_entries \
+         WHERE run_id = ?1 AND kind = 'run_finished' ORDER BY idx",
+    )
+    .bind(run_id)
+    .fetch_all(&pool)
+    .await
+    .expect("the run's ends");
+    pool.close().await;
+    rows
+}
+
 /// Makes run `run_id`'s last journal entry one that does not decode, as
 /// [`entry_that_does_not_decode`] does its first.
 async fn last_entry_that_does_not_decode(dir: &Path, run_id: &str) {

@@ -3579,6 +3579,52 @@ mod tests {
     /// #498, criterion 2: `Journal::entries` keeps the store's distinction.
     /// A run with an entry that does not decode is read as undecodable; a
     /// store whose read fails is not. No message text is read for it.
+    /// The head rule of the architect's answer on #530 (8085005356): a run
+    /// whose last stored row has a `hash` that does not decode (a BLOB) is
+    /// still ended. The end goes at the next index, its `prev_hash` the
+    /// marker `undecodable`, which no hash is. The marker claims nothing:
+    /// the chain as stored does not verify, with the end or without it.
+    #[tokio::test]
+    async fn jrn_004_an_end_after_a_hash_that_does_not_decode_is_stored_and_does_not_verify() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = Arc::new(
+            SqliteStore::open(dir.path().join("journal.db"))
+                .await
+                .expect("store"),
+        );
+        let journal = Journal::new(store.clone(), JournalConfig::default());
+        journal
+            .run_started(RunRecord::without_script("run_A").mode("code"))
+            .await;
+        journal.run_state("run_A", RunStateKind::Suspended).await;
+        journal.flush().await.expect("flush");
+        for statement in [
+            "DROP TRIGGER journal_entries_no_update",
+            "UPDATE journal_entries SET hash = CAST(hash AS BLOB) WHERE run_id = 'run_A' AND idx = 1",
+        ] {
+            sqlx::query(statement)
+                .execute(store.pool())
+                .await
+                .expect(statement);
+        }
+        // Another process's journal, which reads the run's head afresh.
+        let later = Journal::new(store.clone(), JournalConfig::default());
+        later
+            .run_finished(RunFinished::new("run_A", RunEnd::Denied))
+            .await;
+        later.flush().await.expect("the end is stored");
+        let read = store.entries_decoded("run_A").await.expect("read");
+        assert_eq!(read.undecodable, 1, "{read:?}");
+        let end = read.entries.last().expect("an entry");
+        assert_eq!(end.kind, EntryKind::RunFinished, "{read:?}");
+        assert_eq!(end.index, 2, "{read:?}");
+        assert_eq!(end.prev_hash.as_deref(), Some("undecodable"), "{read:?}");
+        assert!(
+            verify_chain(&read.entries).is_err(),
+            "the chain verifies with the marker: {read:?}"
+        );
+    }
+
     #[tokio::test]
     async fn jrn_004_the_journal_says_whether_an_entry_did_not_decode_or_the_store_failed() {
         let dir = tempfile::tempdir().expect("dir");
