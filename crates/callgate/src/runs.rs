@@ -442,8 +442,7 @@ pub struct DecisionView {
     /// (cli.md, #238 item 2; #528). `None` on an ask, and on a call that
     /// never asked.
     pub asked: Option<AskedView>,
-    /// The decision entry's own id: shown only as `asked`'s, which an
-    /// approval request names.
+    /// The decision entry's own id: shown only as `asked`'s.
     pub decision_id: Option<String>,
 }
 
@@ -451,7 +450,7 @@ pub struct DecisionView {
 /// (#528).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AskedView {
-    /// The ask's decision id, which its approval request names.
+    /// The ask's own decision record's id.
     pub decision_id: Option<String>,
     /// Its matching rules.
     pub rules: Vec<String>,
