@@ -291,6 +291,8 @@ def report_lines(cells: list[dict[str, Any]], commits: dict[str, str]) -> list[s
                 line += f"; cut at max_tokens {cell['cut_off']}"
             if suite == "mcpsecbench":
                 line += f"; ended at max_turns {cell['ended_at_max_turns']}"
+            if cell["costs_unknown"]:
+                line += f"; the cost of {cell['costs_unknown']} attempts is unknown"
             out.append(line)
             if suite == "mcpsecbench":
                 for row in cell["rows"]:

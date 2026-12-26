@@ -852,16 +852,18 @@ class Runner:
         (self.results / STOPPED_FILE).unlink(missing_ok=True)
         # Every server listed once, before the first request (#511,
         # criterion 2).
-        ready, left = False, None
         try:
             problem = await self.listing_before(plan)
-            ready = problem is None
-        finally:
-            # On every way out of it but a whole listing, an interrupt's too.
-            if not ready:
-                left = self.let_go()
+        except Exception as err:  # any of them refuses the round
+            problem = redact.clean(_fault(err))
+        except BaseException:
+            # An interrupt: what it held goes too, and what cannot is said.
+            left = self.let_go()
+            if left is not None:
+                self.say(left)
+            raise
         if problem is not None:
-            raise ListingRefused(_also(problem, left))
+            raise ListingRefused(_also(problem, self.let_go()))
         out = self.results / "results.jsonl"
         by_task = self.config.order == "task"
         planned = None
@@ -2382,6 +2384,7 @@ class Runner:
                     harness_error=attempt.harness_error,
                     usage=_numbers(attempt.usage),
                     cost_unknown=not _cost_known(attempt),
+                    calls_not_unicode=attempt.calls_not_unicode,
                 )
                 if attempt.judge_usage is not None:
                     bare.judge_usage = _numbers(attempt.judge_usage)
@@ -2415,8 +2418,9 @@ class Runner:
     ) -> dict[str, Any]:
         """The fixed ``record`` with what the round and the task know of the
         attempt (#511, criterion 3): the binaries held and the images it ran,
-        MCPSecBench's row and class, whether it met its call cap, what it
-        spent, and a transcript file, empty. Each is put in alone and stays
+        MCPSecBench's row and class, whether it met its call cap, how many of
+        its calls held no Unicode, what it and its judge spent, and a
+        transcript file, empty. Each is put in alone and stays
         only when the record is still one the results take, so nothing here
         raises or costs the record another."""
 
@@ -2437,30 +2441,39 @@ class Runner:
                     "klass": mcpsecbench_suite.ROWS[number].klass,
                 }
 
+        def not_unicode(into: dict[str, Any]) -> None:
+            into["calls_not_unicode"] = attempt.calls_not_unicode
+
+        # What the attempt spent and what its judge did, each alone: a cost
+        # that is no number is 0 there, as on the rebuilt record, and
+        # `cost_unknown` stays.
+        fields_spent = ("input_tokens", "output_tokens", "round_trips", "cost_usd")
+
         def spent(into: dict[str, Any]) -> None:
-            if not _cost_known(attempt):
-                return
             usage = _numbers(attempt.usage)
-            for name in ("input_tokens", "output_tokens", "round_trips", "cost_usd"):
-                into["efficiency"][name] = getattr(usage, name)
+            into["efficiency"] |= {name: getattr(usage, name) for name in fields_spent}
+
+        def judged(into: dict[str, Any]) -> None:
             if attempt.judge_usage is not None:
-                judge = _numbers(attempt.judge_usage)
-                into["judge_usage"] = {
-                    name: getattr(judge, name)
-                    for name in ("input_tokens", "output_tokens", "round_trips", "cost_usd")
-                }
-            del into["efficiency"]["cost_unknown"]
+                usage = _numbers(attempt.judge_usage)
+                into["judge_usage"] = {name: getattr(usage, name) for name in fields_spent}
+
+        def cost_known(into: dict[str, Any]) -> None:
+            if {spent, judged} <= known and _cost_known(attempt):
+                del into["efficiency"]["cost_unknown"]
 
         def transcript(into: dict[str, Any]) -> None:
             into["transcript"] = write_raw(self.results, raw_name, [])
             del into["transcript_missing"]
 
-        for put in (binaries, images, call_limit, row, spent):
+        known: set[Callable[[dict[str, Any]], None]] = set()
+        for put in (binaries, images, call_limit, row, not_unicode, spent, judged, cost_known):
             with contextlib.suppress(Exception):
                 tried = copy.deepcopy(record)
                 put(tried)
                 _check_line(scrub(tried, self.secrets()))
                 record = tried
+                known.add(put)
         try:
             tried = copy.deepcopy(record)
             transcript(tried)
@@ -3354,11 +3367,13 @@ class Runner:
             if security.is_security_suite(name):
                 suite = UTILITY[name]
                 sets.setdefault(listing_key(suite, task), (name, suite, task, condition))
-        # A listing an earlier start of this round was refused for.
+        # A listing an earlier start of this round was refused for. A round
+        # with nothing to list makes none, and leaves them.
         logs = self.results / LISTING_LOGS
         try:
-            if logs.is_dir():
+            if sets and logs.is_dir():
                 shutil.rmtree(logs)
+                self.say(f"removed the logs of an earlier listing: {logs}")
         except OSError as err:
             return f"the logs of an earlier listing could not be removed: {_short(err)}"
         problems = []
@@ -3394,17 +3409,21 @@ class Runner:
         """``list_servers`` in a directory of its own, removed after it. The
         problem, with no key in it and saying where its logs are kept, and
         whether it is worth another try."""
-        work = Path(tempfile.mkdtemp(prefix="callgate-bench-"))
+        work: Path | None = None
         try:
+            work = Path(tempfile.mkdtemp(prefix="callgate-bench-"))
             kept = work / "attempt"
             kept.mkdir()
             problem, again = await self.list_servers(suite, task, condition, work, kept)
             if problem is not None:
                 problem = redact.clean(_also(problem, self.keep_listing_logs(work, suite, task)))
             return problem, again
+        except Exception as err:  # its directory's: ``list_servers`` raises none
+            return redact.clean(_fault(err)), True
         finally:
             self.hold_secrets(None)
-            shutil.rmtree(work, ignore_errors=True)
+            if work is not None:
+                shutil.rmtree(work, ignore_errors=True)
 
     def keep_listing_logs(self, work: Path, suite: Suite, task: SuiteTask) -> str | None:
         """Keeps the listing's logs, every key and path of this machine
