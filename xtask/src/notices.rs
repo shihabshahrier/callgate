@@ -1820,6 +1820,163 @@ mod tests {
         );
     }
 
+    /// A statement beside a whole text passes (8098896493 on #451): the
+    /// `COPYING` shape, a short file that says where the license is, next
+    /// to the file that holds it. The statement is no text, and it is not
+    /// needed.
+    #[test]
+    fn exe_005_a_statement_beside_a_whole_text_passes() {
+        let dir = tempfile::tempdir().expect("a crates directory");
+        let statement = "This project is licensed under the MIT license: see LICENSE-MIT.\n";
+        assert!(statement.len() < 256);
+        let crate_dir = made_up_crate(
+            dir.path(),
+            "stated",
+            "MIT",
+            &[("COPYING", statement), ("LICENSE-MIT", MIT_TEXT)],
+        );
+        assert_eq!(
+            crate_license_problems(&crate_dir, MIT_OR_APACHE),
+            Vec::<String>::new()
+        );
+    }
+
+    /// A clarification that pins a file with no license text fails: the
+    /// file would be printed as the license (8098896493 on #451).
+    #[test]
+    fn exe_005_a_clarification_that_names_a_file_with_no_text_fails() {
+        let dir = tempfile::tempdir().expect("a crates directory");
+        let crate_dir = made_up_crate(
+            dir.path(),
+            "pinned",
+            "MIT",
+            &[("LICENSE", "../../LICENSE-MIT\n")],
+        );
+        let sum = sha256_hex(&crate_dir.join("LICENSE")).expect("the file's sha256");
+        let about = format!(
+            "accepted = [\"MIT\"]\n\n[pinned.clarify]\nlicense = \"MIT\"\n\
+             [[pinned.clarify.files]]\npath = \"LICENSE\"\nlicense = \"MIT\"\nchecksum = \"{sum}\"\n"
+        );
+        let problems = crate_license_problems(&crate_dir, &about);
+        assert!(
+            problems.iter().any(|p| p.starts_with("pinned 0.1.0: ")
+                && p.contains("clarification names LICENSE")
+                && p.contains("holds no license text")),
+            "{problems:?}"
+        );
+    }
+
+    /// Enough of Apache-2.0's text for [`texts_in`] to name it.
+    const APACHE_TEXT: &str = "\n                                 Apache License\n\
+        Version 2.0, January 2004\n                        http://www.apache.org/licenses/\n\n\
+        TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION\n\n\
+        1. Definitions.\n\n\"License\" shall mean the terms and conditions for use, \
+        reproduction, and distribution as defined by Sections 1 through 9 of this document.\n";
+
+    /// dunce's shape: a crate that offers `CC0-1.0 OR MIT-0 OR Apache-2.0`
+    /// and packages the text of CC0-1.0 alone.
+    fn dunce_like(dir: &Path, name: &str, extra: &[(&str, &str)]) -> PathBuf {
+        let cc0 = "Creative Commons Legal Code\n\nCC0 1.0 Universal\n\n".repeat(8);
+        let mut files = vec![("LICENSE", cc0.as_str())];
+        files.extend_from_slice(extra);
+        made_up_crate(dir, name, "CC0-1.0 OR MIT-0 OR Apache-2.0", &files)
+    }
+
+    /// A crate named in about.toml as taken under Apache-2.0 with no text
+    /// of its own (a clarification to `Apache-2.0` that names no file, the
+    /// architect's answer 8098896493 on #451) is taken under it, offered
+    /// licenses in its index line, and points to the Apache-2.0 text
+    /// another crate ships. No text is filled in for it.
+    #[test]
+    fn exe_005_a_crate_named_as_taken_under_apache_with_no_text_points_to_its_text() {
+        let dir = tempfile::tempdir().expect("a crates directory");
+        let crate_dir = dunce_like(dir.path(), "named", &[]);
+        let about = "accepted = [\"MIT\", \"Apache-2.0\", \"MIT-0\"]\n\n\
+                     [named.clarify]\nlicense = \"Apache-2.0\"\n";
+        assert_eq!(
+            crate_license_problems(&crate_dir, about),
+            Vec::<String>::new()
+        );
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let named = crate_texts(&root, &crate_dir, &read_about(about).expect("about.toml"))
+            .expect("the named crate's texts");
+        let other = krate(
+            "other",
+            "1.0.0",
+            "Apache-2.0",
+            vec![own("Apache-2.0", "LICENSE-APACHE", APACHE_TEXT)],
+        );
+        let notices = render(&[named, other]);
+        assert_eq!(
+            index(&notices),
+            [
+                "named 0.1.0, under Apache-2.0 (offered as CC0-1.0 OR MIT-0 OR Apache-2.0)",
+                "other 1.0.0, under Apache-2.0",
+            ]
+        );
+        let block = format!(
+            "{}\n  named 0.1.0: its package holds no Apache-2.0 text; it offers CC0-1.0 OR MIT-0 \
+             OR Apache-2.0 and is taken under Apache-2.0, named in about.toml\n  other 1.0.0: \
+             LICENSE-APACHE in its package\n{BLOCK_RULE}\n\n{APACHE_TEXT}",
+            block_line(1, 1, "Apache-2.0")
+        );
+        assert!(notices.contains(&block), "{notices}");
+        assert!(!notices.contains("Creative Commons"), "{notices}");
+    }
+
+    /// The other half: a crate with no text of the license it is taken
+    /// under fails by name unless about.toml names it, a NOTICE file alone
+    /// included, and a named crate whose package holds a NOTICE fails too,
+    /// since Apache-2.0 asks for that file to go with the work.
+    #[test]
+    fn exe_005_a_crate_with_no_text_is_taken_under_apache_only_when_named() {
+        let dir = tempfile::tempdir().expect("a crates directory");
+        let accepted = "accepted = [\"MIT\", \"Apache-2.0\", \"MIT-0\"]\n";
+        let plain = made_up_crate(dir.path(), "plain", "Apache-2.0", &[]);
+        let problems = crate_license_problems(&plain, accepted);
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.starts_with("plain 0.1.0: ") && p.contains("no text of Apache-2.0")),
+            "{problems:?}"
+        );
+        let noticed_only = made_up_crate(
+            dir.path(),
+            "noticed-only",
+            "Apache-2.0",
+            &[("NOTICE", "noticed-only\nCopyright 2026 Someone\n")],
+        );
+        let problems = crate_license_problems(&noticed_only, accepted);
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.starts_with("noticed-only 0.1.0: ")
+                    && p.contains("no text of Apache-2.0")),
+            "a NOTICE is not the license's text: {problems:?}"
+        );
+        let unnamed = dunce_like(dir.path(), "unnamed", &[]);
+        let problems = crate_license_problems(&unnamed, accepted);
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.starts_with("unnamed 0.1.0: ") && p.contains("no text of Apache-2.0")),
+            "{problems:?}"
+        );
+        let noticed = dunce_like(
+            dir.path(),
+            "noticed",
+            &[("NOTICE", "noticed\nCopyright 2026 Someone\n")],
+        );
+        let about = format!("{accepted}\n[noticed.clarify]\nlicense = \"Apache-2.0\"\n");
+        let problems = crate_license_problems(&noticed, &about);
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.starts_with("noticed 0.1.0: ") && p.contains("NOTICE")),
+            "{problems:?}"
+        );
+    }
+
     /// #451, `notices --check`: a file that differs names the crates whose
     /// texts differ, not the whole file.
     #[test]
