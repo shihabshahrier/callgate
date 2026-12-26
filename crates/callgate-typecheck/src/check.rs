@@ -796,10 +796,10 @@ impl Lines {
                     u32::try_from(first).unwrap_or(u32::MAX)
                 })
                 .collect();
-            if text.starts_with('\u{FEFF}') {
-                if let Some(first) = firsts.first_mut() {
-                    *first = 1;
-                }
+            if text.starts_with('\u{FEFF}')
+                && let Some(first) = firsts.first_mut()
+            {
+                *first = 1;
             }
             (offsets, firsts)
         });
