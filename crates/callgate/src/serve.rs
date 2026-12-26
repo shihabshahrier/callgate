@@ -1402,6 +1402,73 @@ mod tests {
         }
     }
 
+    /// R3 of the architect's read of #562: a start that fails after the
+    /// approval callback's listener started stops it before the error
+    /// returns, so a library caller of `serve`'s start is left with nothing
+    /// listening. The start fails at the schema worker, which comes after
+    /// the listener, with a schema worker path that does not exist.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ops_441_a_start_that_fails_after_the_callback_listens_stops_its_listener() {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let dir = tempfile::tempdir().expect("dir");
+        let listen = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|listener| listener.local_addr())
+            .expect("a free port");
+        let key = STANDARD.encode([5u8; 32]);
+        let secrets = dir.path().join("secrets.toml");
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .mode(0o600)
+            .open(&secrets)
+            .expect("secrets file");
+        write!(
+            file,
+            "\"{APPROVAL_KEY_SECRET}\" = \"{key}\"\n\"{RESUME_KEY_SECRET}\" = \"{key}\"\n\
+             \"{RESULT_KEY_SECRET}\" = \"{key}\"\n\"approvals-callback\" = \"cb-secret-441-r3\"\n"
+        )
+        .expect("write secrets");
+        drop(file);
+        let text = format!(
+            "version = 1\n\n[expose]\nmode = \"code\"\n\n[journal]\nstore = {journal:?}\n\n\
+             [secrets]\nbackend = \"file\"\nfile = {secrets:?}\n\n[approvals]\n\
+             channels = [\"mcp\", \"callback\"]\n\n[approvals.callback]\n\
+             url = \"http://127.0.0.1:9/approvals\"\nlisten = \"{listen}\"\n\
+             secret = \"secret:approvals-callback\"\n",
+            journal = format!("sqlite:{}", dir.path().join("journal.db").display()),
+            secrets = secrets.display().to_string(),
+        );
+        let config = dir.path().join("callgate.toml");
+        let loaded = crate::config::load(&config, text.as_bytes()).expect("a valid config");
+        let steps = Steps::new();
+        let opened = open(
+            loaded,
+            Redaction::default(),
+            dir.path().join("no-such-callgate-schema-worker"),
+            &steps,
+        )
+        .await;
+        let error = opened.err().expect("the start fails at the schema worker");
+        assert!(error.to_string().contains("schema worker"), "{error}");
+        // Nothing listens on the callback's address any more.
+        let free_by = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            match tokio::net::TcpListener::bind(listen).await {
+                Ok(_) => break,
+                Err(bound) => {
+                    assert!(
+                        std::time::Instant::now() < free_by,
+                        "the callback still listens on {listen} after the start failed: {bound}"
+                    );
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            }
+        }
+    }
+
     /// data.md: a missing key is generated once and then reused, so MACs
     /// stay the same across restarts.
     #[tokio::test]

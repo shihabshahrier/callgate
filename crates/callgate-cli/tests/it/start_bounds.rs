@@ -327,6 +327,67 @@ async fn ops_441_the_passthrough_sweep_held_ends_the_start_naming_it() {
     held_in(Setup::Passthrough, "sweep:passthrough", STEPS[3].1).await;
 }
 
+// R2 of the architect's read of #562: the journal's move waits for the
+// lock `<journal>.lock`. While another process holds it, the wait is the
+// journal step's, so the start ends at the journal's limit, with nothing
+// blocked; no hook holds anything here.
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ops_441_a_journal_lock_another_process_holds_ends_the_start_at_the_journals_limit() {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+
+    let dir = tempfile::tempdir().expect("dir");
+    // The default journal, with the one from before its rename still there.
+    callgate_testkit::home::write_config(
+        &dir.path().join("callgate.toml"),
+        "version = 1\n\n[expose]\nmode = \"code\"\n",
+    );
+    let data = dir.path().join(".local/share/callgate");
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&data)
+        .expect("the data directory");
+    let private = |path: &Path| {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .mode(0o600)
+            .open(path)
+            .expect("a private file")
+    };
+    drop(private(&data.join("journal.db")));
+    // This process holds the lock, as a second `serve` moving it would.
+    let lock = private(&data.join("callgate-journal.db.lock"));
+    lock.lock().expect("lock");
+    let mut child = serve(dir.path())
+        .env("CALLGATE_TEST_START_LIMIT_MS", LIMIT_MS.to_string())
+        .spawn()
+        .expect("start serve");
+    let status = tokio::time::timeout(
+        Duration::from_millis(LIMIT_MS) + Duration::from_secs(30),
+        child.wait(),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("serve did not end at the journal's limit while the lock was held"))
+    .expect("wait");
+    let said = stderr_of(&mut child).await;
+    drop(lock);
+    assert!(!status.success(), "{status}: {said}");
+    let lines: Vec<&str> = said
+        .lines()
+        .filter(|line| line.contains(STEPS[1].1))
+        .collect();
+    assert_eq!(lines.len(), 1, "{said}");
+    assert!(
+        lines[0].contains(LIMIT_SAID) && lines[0].contains("limit"),
+        "{said}"
+    );
+    // The old journal is where it was: nothing was moved under the lock.
+    assert!(data.join("journal.db").exists(), "the old journal moved");
+}
+
 /// `serve` started with `CALLGATE_LOG` at `debug` for callgate, and the
 /// hook's `extra`; its stderr once it has started, then it is ended by
 /// closing its stdin.
