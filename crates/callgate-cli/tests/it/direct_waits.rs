@@ -9245,7 +9245,9 @@ async fn app_006_the_old_state_of_a_run_refused_with_no_call_out_is_answered_as_
     let ended = ended_within_a_minute(setup.path(), &run).await;
     let swept = chain(setup.path(), &run).await;
     let retried = complete(once(&client, retry(call(), &state, approve())).await);
+    let after_retry = stored_row(setup.path(), &run).await;
     let resumed = complete(once(&client, resume_run_params(&run)).await);
+    let after_resume = stored_row(setup.path(), &run).await;
     stop_answering(child, client).await;
     let retried = serde_json::to_value(retried).expect("json");
     let resumed = serde_json::to_value(resumed).expect("json");
@@ -9261,6 +9263,18 @@ async fn app_006_the_old_state_of_a_run_refused_with_no_call_out_is_answered_as_
         code_of(&resumed),
         refusal,
         "{what}: the first resume_run after the retry: {resumed}"
+    );
+    // Denied: the retry is the first asker and takes the refusal, so the row
+    // goes. Expired: the retry is told the end, and the refusal stays kept
+    // for the next asker.
+    assert_eq!(
+        after_retry.map(|(answer, _)| answer),
+        (!denied).then_some(true),
+        "{what}: the kept refusal after the retry"
+    );
+    assert_eq!(
+        after_resume, None,
+        "{what}: the row after the first resume_run"
     );
     assert_eq!(
         chain(setup.path(), &run).await,

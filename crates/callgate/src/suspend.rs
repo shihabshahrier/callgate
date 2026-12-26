@@ -3855,12 +3855,14 @@ mod tests {
     }
 
     /// A store of runs that holds a claimer in each way it lets go of its
-    /// run, right before the store compares its claim: from
+    /// run, right before the store compares its claim, or right
+    /// [`after`](Self::after) it did, its answer still on the way: from
     /// [`armed`](Self::armed) on, each says `entered`, then waits for `go`.
     #[derive(Default)]
     struct Pauses {
         rows: Arc<MemoryStore>,
         armed: std::sync::atomic::AtomicBool,
+        after: std::sync::atomic::AtomicBool,
         entered: tokio::sync::Notify,
         go: tokio::sync::Notify,
         /// The store cannot be read or written: a claim to end a run and a
@@ -3869,7 +3871,20 @@ mod tests {
     }
 
     impl Pauses {
-        async fn pause(&self) {
+        /// Runs a claimer's store `call`, held before it or after it.
+        async fn pause<T>(&self, call: impl Future<Output = T>) -> T {
+            let after = self.after.load(std::sync::atomic::Ordering::SeqCst);
+            if !after {
+                self.hold().await;
+            }
+            let answer = call.await;
+            if after {
+                self.hold().await;
+            }
+            answer
+        }
+
+        async fn hold(&self) {
             if self.armed.load(std::sync::atomic::Ordering::SeqCst) {
                 self.entered.notify_one();
                 self.go.notified().await;
@@ -3905,8 +3920,7 @@ mod tests {
         }
 
         async fn delete_suspended(&self, run_id: &str, held: &Held) -> Result<bool, StoreError> {
-            self.pause().await;
-            self.rows.delete_suspended(run_id, held).await
+            self.pause(self.rows.delete_suspended(run_id, held)).await
         }
 
         async fn not_running(
@@ -3928,13 +3942,11 @@ mod tests {
         }
 
         async fn give_back(&self, run_id: &str, held: &Held) -> Result<bool, StoreError> {
-            self.pause().await;
-            self.rows.give_back(run_id, held).await
+            self.pause(self.rows.give_back(run_id, held)).await
         }
 
         async fn end_lease(&self, run_id: &str, held: &Held) -> Result<bool, StoreError> {
-            self.pause().await;
-            self.rows.end_lease(run_id, held).await
+            self.pause(self.rows.end_lease(run_id, held)).await
         }
 
         async fn widen_claim(
@@ -3964,8 +3976,8 @@ mod tests {
             script: Option<&SuspendedScript>,
             approvals: &[ApprovalRow],
         ) -> Result<bool, StoreError> {
-            self.pause().await;
-            self.rows.store_waiting(row, script, approvals).await
+            self.pause(self.rows.store_waiting(row, script, approvals))
+                .await
         }
 
         async fn claim_to_end(&self, run_id: &str, claim: &Claim) -> Result<bool, StoreError> {
@@ -4105,6 +4117,13 @@ mod tests {
                 assert_eq!(suspend.claim("apr_1").await, Ok(true), "{what}");
                 let held = stored.held().expect("the claim");
 
+                // Released: the store let go already, and only its answer
+                // is out, so a record written under the claim now would be
+                // refused (item 5 of the architect's 8088191475 on #519).
+                // Lost: another claim takes the row before the store looks.
+                store
+                    .after
+                    .store(!lost, std::sync::atomic::Ordering::SeqCst);
                 store.armed.store(true, std::sync::atomic::Ordering::SeqCst);
                 let lets_go = async {
                     match how {
@@ -4207,6 +4226,69 @@ mod tests {
             assert_eq!(journal.claim_lost(run), newer);
             let entries = journal.entries(run).await.expect("entries");
             assert_eq!(entries.len(), stored, "another claim has it: {newer}");
+        }
+    }
+
+    /// Item 6 of the architect's 8088191475 on #519: `not_running`'s compare
+    /// in SQLite, over rows sealed as runs are stored. A stores the run, and
+    /// its word frees its own row. A stores another, B claims it and stores
+    /// it again on the same request, in the same millisecond: A's late word
+    /// leaves B's row live, and B's frees it.
+    #[tokio::test]
+    async fn app_006_a_late_runner_frees_only_its_own_row_in_sqlite() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let store = callgate_journal::SqliteStore::open(dir.path().join("journal.db")).await;
+        let store = Arc::new(store.expect("a SQLite store"));
+        let clock = Arc::new(SetClock::default());
+        clock.at(1_000_000);
+        let serve = || {
+            let journal = Arc::new(Journal::new(store.clone(), JournalConfig::default()));
+            let key = Arc::new(ResultKey::new([3; 32]));
+            Suspensions::new(store.clone(), key, journal, Duration::ZERO).clocked(clock.clone())
+        };
+        let (a, b) = (serve(), serve());
+        let row = async |run: &str| {
+            let row = store.suspended(run).await.expect("read").expect("the row");
+            assert!(row.sealed.len() > 2 * row.mark().len(), "a sealed state");
+            row
+        };
+        for again in [false, true] {
+            let mut snapshot = snapshot();
+            snapshot.run_id = format!("{}_{again}", snapshot.run_id);
+            let run = snapshot.run_id.as_str();
+            let (a_stored, b_stored) = (RowHold::new(), RowHold::new());
+            let of = |suspensions, stored| Suspend {
+                suspensions,
+                snapshot: &snapshot,
+                stored,
+                waited: &[],
+                floor: &[],
+                resume_run: true,
+            };
+            let approval = format!("apr_{again}");
+            let mut asked = request(&approval, run);
+            // A time SQLite's integers hold.
+            asked.expires_at_ms = 2_000_000;
+            let stored = of(&a, &a_stored).store(&approval, 1, &asked).await;
+            assert_eq!(stored, Ok(true), "{again}");
+            let first = row(run).await;
+            assert_ne!(first.live_until_ms, 0, "{again}: the run is not live");
+            if again {
+                let b = of(&b, &b_stored);
+                assert_eq!(b.claim(&approval).await, Ok(true));
+                assert_eq!(b.store_again(&approval, 1).await, Ok(true));
+                let second = row(run).await;
+                assert_eq!(second.live_until_ms, first.live_until_ms, "one time");
+            }
+            a.not_running(run, &a_stored.stored_here().expect("A stored it"))
+                .await;
+            let live = row(run).await.live_until_ms;
+            assert_eq!(live != 0, again, "stored again: {again}");
+            if again {
+                b.not_running(run, &b_stored.stored_here().expect("B stored it"))
+                    .await;
+                assert_eq!(row(run).await.live_until_ms, 0, "B's own row");
+            }
         }
     }
 

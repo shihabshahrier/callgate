@@ -7,9 +7,9 @@ use std::sync::Arc;
 
 use callgate_gate::{Call, Gate, Outcome, RunState};
 use callgate_journal::{
-    CallRecord, CallStatus, Claim, EntryKind, Held, Journal, JournalConfig, LEASE_GRACE_MS, LetGo,
-    MemoryStore, ResultRecord, RunEnd, RunFinished, RunRecord, RunStateKind, SqliteStore, Store,
-    SuspendedRow, SuspendedStore, verify_chain,
+    CallRecord, CallStatus, Claim, Claimer, EntryKind, Held, Journal, JournalConfig,
+    LEASE_GRACE_MS, LetGo, MemoryStore, ResultRecord, RunEnd, RunFinished, RunRecord, RunStateKind,
+    SqliteStore, Store, SuspendedRow, SuspendedStore, verify_chain,
 };
 use callgate_policy::{Policy, Rule, Verdict};
 use serde_json::json;
@@ -39,14 +39,15 @@ fn row(run_id: &str) -> SuspendedRow {
 }
 
 /// `claimer` takes `run_id`'s row at `now_ms`, and its journal writes under
-/// that claim.
+/// that claim while the [`Claimer`] is kept.
 async fn claim(
     store: &impl Both,
     journal: &Journal,
     run_id: &str,
     claimer: &str,
     now_ms: u64,
-) -> SuspendedRow {
+) -> (SuspendedRow, Claimer) {
+    let at_work = journal.claimer(run_id);
     let claim = Claim {
         claimer: claimer.to_owned(),
         now_ms,
@@ -56,8 +57,8 @@ async fn claim(
         .await
         .expect("claim")
         .expect("the row is free");
-    journal.under_claim(run_id, &taken.held());
-    taken
+    journal.under_claim(&at_work, &taken.held());
+    (taken, at_work)
 }
 
 fn journal(store: &Arc<impl Both>) -> Arc<Journal> {
@@ -81,11 +82,12 @@ const AFTER: u64 = WALL_MS + LEASE_GRACE_MS + 1;
 async fn drops_a_lost_claims_records(store: Arc<impl Both>) {
     let (a, b) = (journal(&store), journal(&store));
     stored_run(&*store, &a, "run_1").await;
-    claim(&*store, &a, "run_1", "a", 0).await;
+    let _a_claimed = claim(&*store, &a, "run_1", "a", 0).await;
     a.run_state("run_1", RunStateKind::Running).await;
     a.flush().await.expect("A holds the run");
     // B takes the run over, and has journaled nothing yet.
-    let held = claim(&*store, &b, "run_1", "b", AFTER).await.held();
+    let (held, _held_claimer) = claim(&*store, &b, "run_1", "b", AFTER).await;
+    let held = held.held();
     let args = json!({"order": "o-1"});
     a.call(CallRecord::new("run_1", 1, "svc.refund", args.clone()))
         .await;
@@ -162,11 +164,12 @@ async fn app_006_a_lost_claims_records_are_dropped_and_the_chain_verifies_in_sql
 /// stored.
 async fn drops_one_runs_records(store: Arc<impl Both>) {
     let (a, b) = (journal(&store), journal(&store));
+    let mut claimers = Vec::new();
     for run in ["run_lost", "run_held"] {
         stored_run(&*store, &a, run).await;
-        claim(&*store, &a, run, "a", 0).await;
+        claimers.push(claim(&*store, &a, run, "a", 0).await);
     }
-    claim(&*store, &b, "run_lost", "b", AFTER).await;
+    let _b_claimed = claim(&*store, &b, "run_lost", "b", AFTER).await;
     a.run_started(RunRecord::new("run_live", "python")).await;
     for sequence in 1..=2 {
         for run in ["run_lost", "run_held", "run_live"] {
@@ -215,13 +218,13 @@ async fn keeps_its_own_records(store: Arc<impl Both>) {
     };
     stored_run(&*store, &a, "run_1").await;
     // Stored again.
-    let taken = claim(&*store, &a, "run_1", "a", 0).await;
+    let (taken, _taken_claimer) = claim(&*store, &a, "run_1", "a", 0).await;
     let_go(&taken.held(), 1).await;
     assert!(store.put_suspended(&taken).await.expect("again"));
     a.settle_claim("run_1", &taken.held(), LetGo::Released);
     a.call(stray(2)).await;
     // Its answer kept.
-    let taken = claim(&*store, &a, "run_1", "a", 0).await;
+    let (taken, _taken_claimer) = claim(&*store, &a, "run_1", "a", 0).await;
     let_go(&taken.held(), 3).await;
     let held = taken.held();
     assert!(
@@ -266,7 +269,8 @@ async fn app_006_a_claimer_that_let_go_loses_no_record_in_sqlite() {
 async fn drops_records_of_a_row_that_is_gone(store: Arc<impl Both>) {
     let a = journal(&store);
     stored_run(&*store, &a, "run_1").await;
-    let held = claim(&*store, &a, "run_1", "a", 0).await.held();
+    let (held, _held_claimer) = claim(&*store, &a, "run_1", "a", 0).await;
+    let held = held.held();
     let removed = store.delete_suspended("run_1", &held).await;
     assert!(removed.expect("delete"), "the row stayed");
     let before = store.entries("run_1").await.expect("entries");
@@ -300,9 +304,9 @@ async fn app_006_a_claimer_that_forgets_the_run_still_writes_under_its_claim() {
     let store = Arc::new(MemoryStore::new());
     let (a, b) = (journal(&store), journal(&store));
     stored_run(&*store, &a, "run_1").await;
-    claim(&*store, &a, "run_1", "a", 0).await;
+    let _a_claimed = claim(&*store, &a, "run_1", "a", 0).await;
     a.forget("run_1");
-    claim(&*store, &b, "run_1", "b", AFTER).await;
+    let _b_claimed = claim(&*store, &b, "run_1", "b", AFTER).await;
     a.run_finished(RunFinished::new("run_1", RunEnd::Done))
         .await;
     a.flush().await.expect("a lost claim is no store failure");
@@ -319,8 +323,10 @@ async fn app_006_an_older_claimer_does_not_put_its_claim_over_a_newer_ones() {
     let store = Arc::new(MemoryStore::new());
     let a = journal(&store);
     stored_run(&*store, &a, "run_1").await;
-    let old = claim(&*store, &a, "run_1", "a", 0).await.held();
-    let new = claim(&*store, &a, "run_1", "a", AFTER).await.held();
+    let (old, _old_claimer) = claim(&*store, &a, "run_1", "a", 0).await;
+    let old = old.held();
+    let (new, _new_claimer) = claim(&*store, &a, "run_1", "a", AFTER).await;
+    let new = new.held();
     assert!(!a.leave_claim("run_1", &old), "the older claim was in use");
     a.settle_claim("run_1", &old, LetGo::Lost);
     a.call(CallRecord::new("run_1", 1, "svc.ping", json!({})))

@@ -6457,7 +6457,8 @@ mod tests {
             claimer: "srv_a".to_owned(),
             lease_until_ms: 1,
         };
-        journal.under_claim(run, &held);
+        let claimer = journal.claimer(run);
+        journal.under_claim(&claimer, &held);
         for (step, after) in ["claimed", "lost", "let go"].into_iter().zip(1..) {
             match step {
                 "claimed" => {}
@@ -6538,7 +6539,8 @@ mod tests {
                 .expect("claim")
                 .expect("the row");
             let held = row.held();
-            journal.under_claim(run, &held);
+            let claimer = journal.claimer(run);
+            journal.under_claim(&claimer, &held);
             journal.run_started(RunRecord::new(run, "python")).await;
             assert!(journal.leave_claim(run, &held), "{how:?}");
             journal.wait_leaving().await;
@@ -6605,13 +6607,18 @@ mod tests {
             lease_until_ms: 1,
         };
         // Its row is another claimer's: the store refuses its records.
-        journal.under_claim(run, &held("srv_a"));
+        let claimer = journal.claimer(run);
+        journal.under_claim(&claimer, &held("srv_a"));
         journal.run_started(RunRecord::new(run, "python")).await;
         journal.flush().await.expect("no store failure");
         assert!(journal.claim_lost(run));
+        let mut others = Vec::new();
         for n in 0..5_000 {
-            journal.settle_claim(&format!("run_{n}"), &held("srv_a"), LetGo::Lost);
+            let other = format!("run_{n}");
+            others.push(journal.claimer(&other));
+            journal.settle_claim(&other, &held("srv_a"), LetGo::Lost);
         }
+        assert_eq!(journal.claimed_run_ids().len(), 5_001, "each claim is lost");
         let args = json!({"n": 1});
         journal
             .call(CallRecord::new(run, 1, "svc.fetch", args.clone()))
@@ -6645,7 +6652,7 @@ mod tests {
         };
         for lost in [true, false] {
             let (first, second) = (journal.claimer("run_1"), journal.claimer("run_1"));
-            journal.under_claim("run_1", &held);
+            journal.under_claim(&first, &held);
             if lost {
                 journal.settle_claim("run_1", &held, LetGo::Lost);
                 journal.let_go("run_1");
@@ -6657,6 +6664,41 @@ mod tests {
             assert!(journal.claimed_run_ids().is_empty(), "lost: {lost}");
             assert!(lock(&journal.shared.claims).at_work.is_empty());
         }
+    }
+
+    /// Items 4 and 8 of the architect's 8088191475 on #519. A run whose last
+    /// claimer is dropped has no claim here, also when the store's answer to
+    /// that claimer comes after: a loss, or a store call with no answer. And
+    /// a run claimed anew is under the new claim, not the lost one.
+    #[tokio::test]
+    async fn app_006_no_claim_is_kept_for_a_run_with_no_claimer() {
+        let journal = Journal::new(Arc::new(MemoryStore::new()), JournalConfig::default());
+        let held = |lease_until_ms| Held {
+            claimer: "srv_a".to_owned(),
+            lease_until_ms,
+        };
+        for leaves in [false, true] {
+            for how in [LetGo::Released, LetGo::Lost, LetGo::Kept] {
+                let what = format!("{how:?}, leaving: {leaves}");
+                let claimer = journal.claimer("run_1");
+                journal.under_claim(&claimer, &held(1));
+                assert!(!leaves || journal.leave_claim("run_1", &held(1)));
+                drop(claimer);
+                journal.settle_claim("run_1", &held(1), how);
+                assert!(journal.claimed_run_ids().is_empty(), "{what}");
+                assert!(!journal.claim_lost("run_1"), "{what}");
+                assert!(lock(&journal.shared.claims).leaving.is_empty(), "{what}");
+            }
+        }
+
+        let (older, newer) = (journal.claimer("run_2"), journal.claimer("run_2"));
+        journal.under_claim(&older, &held(1));
+        journal.settle_claim("run_2", &held(1), LetGo::Lost);
+        assert!(journal.claim_lost("run_2"));
+        journal.under_claim(&newer, &held(2));
+        assert!(!journal.claim_lost("run_2"), "claimed again");
+        journal.settle_claim("run_2", &held(1), LetGo::Lost);
+        assert!(!journal.claim_lost("run_2"), "the older claim's loss again");
     }
 
     /// D of 8085417356: two claimers of one run in one process. The older
@@ -6680,7 +6722,8 @@ mod tests {
                 claimer: "srv_a".to_owned(),
                 lease_until_ms: 1,
             };
-            journal.under_claim(run, &newer);
+            let claimer = journal.claimer(run);
+            journal.under_claim(&claimer, &newer);
             assert!(journal.leave_claim(run, &newer));
             journal.settle_claim(run, &older, LetGo::Lost);
             assert!(!journal.claim_lost(run), "{how:?}: the newer claim");
@@ -6706,7 +6749,8 @@ mod tests {
             lease_until_ms: 1,
         };
         // Its row is not this claim's: it has none here.
-        journal.under_claim(run, &held);
+        let claimer = journal.claimer(run);
+        journal.under_claim(&claimer, &held);
         journal.run_started(RunRecord::new(run, "python")).await;
         assert!(journal.leave_claim(run, &held));
         journal.wait_leaving().await;
@@ -6741,7 +6785,8 @@ mod tests {
             now_ms: 0,
         };
         let taken = store.take_suspended(run, "apr_1", &claim).await;
-        a.under_claim(run, &taken.expect("claim").expect("the row").held());
+        let claimer = a.claimer(run);
+        a.under_claim(&claimer, &taken.expect("claim").expect("the row").held());
         b.run_finished(RunFinished::new(run, RunEnd::Done)).await;
         b.flush().await.expect("b's end");
         // Both queued before the writer runs: this test has one thread.
