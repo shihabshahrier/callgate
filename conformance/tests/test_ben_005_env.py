@@ -762,3 +762,350 @@ def test_ben_005_env_a_vm_that_fills_its_results_with_entries_is_stopped(
         unit = "entries" if name.endswith("_ENTRIES") else "bytes"
         assert f"{name} is set: {value} {unit}" in done.stderr, done.stderr
     assert not scratch_left(tmp_path), scratch_left(tmp_path)
+
+
+# ---- the second read of PR #543: G1 to G3 and the nits of the architect's read ------------
+
+# G1: what the run tests cannot write the run's result. Every top-level name
+# in the results is root's alone, and root writes the verdict last.
+
+# A stand-in for QEMU that plays the VM's end: it runs the boot script's
+# finish lines (`vm.FINISH`) against stand-in directories, as root would
+# against the suite's home, the run's log and the results share, then powers
+# off.
+FINISHES = (
+    RESULTS_OF
+    + """
+import subprocess
+guest = os.environ["GUEST"]
+done = subprocess.run(
+    ["sh", "-c", open(os.environ["FINISH"]).read()],
+    env={
+        "PATH": os.environ["PATH"],
+        "home": os.path.join(guest, "home"),
+        "results": results,
+        "log": os.path.join(guest, "log", "run.log"),
+        "code": "7",
+    },
+)
+sys.exit(done.returncode)
+"""
+)
+
+THE_LOG = "the run's own log\n"
+
+
+def suite_wrote(guest: Path, case: str) -> None:
+    """What `conformance` leaves in its home at the run's end: a report,
+    and the case's attempt on the results' top-level names."""
+    out = guest / "home" / "out"
+    elsewhere = guest / "elsewhere"
+    elsewhere.mkdir(parents=True)
+    (elsewhere / "not-the-log").write_text("not the run's log\n")
+    (elsewhere / "exit-code").write_text("0\n")
+    if case == "out_a_link":
+        (guest / "home").mkdir(parents=True)
+        out.symlink_to(elsewhere)
+        return
+    (out / "callgate-default").mkdir(parents=True)
+    (out / "callgate-default" / "report.json").write_text('{"the": "report"}\n')
+    if case == "exit_code_a_link_to_0":
+        (out / "exit-code").symlink_to("0")
+    elif case == "exit_code_a_directory":
+        (out / "exit-code").mkdir()
+        (out / "exit-code" / "0").write_text("0\n")
+    elif case == "vm_run_log_a_link":
+        (out / "vm-run.log").symlink_to(elsewhere / "not-the-log")
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["exit_code_a_link_to_0", "exit_code_a_directory", "vm_run_log_a_link", "out_a_link"],
+)
+def test_ben_005_env_what_the_run_tests_cannot_write_the_runs_result(
+    tmp_path: Path, case: str
+) -> None:
+    guest = tmp_path / "guest"
+    suite_wrote(guest, case)
+    (guest / "log").mkdir()
+    (guest / "log" / "run.log").write_text(THE_LOG)
+    finish = tmp_path / "finish.sh"
+    finish.write_text(vm().FINISH)
+    qemu = stand_in(tmp_path / "bin", "qemu", FINISHES)
+    qemu_img = stand_in(tmp_path / "bin", "qemu-img", QEMU_IMG)
+    env = {**environment(tmp_path, qemu, qemu_img), "GUEST": str(guest), "FINISH": str(finish)}
+    done = subprocess.run(
+        run_command(tmp_path), capture_output=True, text=True, env=env, cwd=ROOT, timeout=60
+    )
+    # The host's reading is the run's own code each time.
+    assert done.returncode == 7, f"{case}: {done.stderr}"
+    assert "Traceback" not in done.stderr, done.stderr
+    results = tmp_path / "results"
+    assert set(os.listdir(results)) <= {"exit-code", "out", "vm-run.log", "vm-serial.log"}, sorted(
+        os.listdir(results)
+    )
+    for name in ("exit-code", "vm-run.log"):
+        assert (results / name).is_file() and not (results / name).is_symlink(), name
+    assert (results / "exit-code").read_text() == "7\n"
+    # The log is the real log.
+    assert (results / "vm-run.log").read_text() == THE_LOG
+    if case == "out_a_link":
+        # A home's `out` that is not a directory of its own is not copied.
+        assert not (results / "out").exists(), sorted(results.rglob("*"))
+    else:
+        # The suite's report is under `out/`.
+        report = results / "out" / "callgate-default" / "report.json"
+        assert report.read_text() == '{"the": "report"}\n'
+
+
+def test_ben_005_env_root_writes_the_results_only_after_conformance_has_ended() -> None:
+    script = vm().BOOT_SCRIPT
+    finish = vm().FINISH
+    assert finish in script
+    # Two shares: the inputs, mounted before the run, and the results,
+    # mounted only once every process of `conformance` is killed, then
+    # made root's, mode 0755.
+    mounts = [m.start() for m in re.finditer(r"mount -t 9p\b.*$", script, re.M)]
+    assert len(mounts) == 2, script
+    assert " inputs " in script[mounts[0] :].split("\n", 1)[0], script
+    assert " results " in script[mounts[1] :].split("\n", 1)[0], script
+    ran = script.index("runuser -l conformance")
+    killed = script.index("kill -s KILL")
+    owned = script.index('chown root:root "$results"', mounts[1])
+    moded = script.index('chmod 0755 "$results"', mounts[1])
+    assert mounts[0] < ran < killed < mounts[1] < owned < moded < script.index(finish), script
+    # The run's log is not under the home of `conformance`.
+    log = re.search(r"^log=(\S+)$", script, re.M)
+    assert log and not log[1].startswith("/home"), script
+    # The verdict is written last, its name removed first.
+    lines = [line.strip() for line in finish.splitlines() if line.strip()]
+    last = ['rm -rf "$results/exit-code"', 'echo "$code" > "$results/exit-code"']
+    assert lines[-2:] == last, lines
+
+
+def exit_code_a_link(results: Path) -> None:
+    (results / "zero").write_text("0\n")
+    (results / "exit-code").symlink_to("zero")
+
+
+def exit_code_a_fifo(results: Path) -> None:
+    os.mkfifo(results / "exit-code")
+
+
+def exit_code_made_a_link_in_the_vm(results: Path) -> None:
+    # Under the share's mapped-xattr model, QEMU keeps a link the VM makes
+    # as a regular file holding the link's target, its type in an xattr.
+    path = results / "exit-code"
+    path.write_text("0")
+    os.setxattr(path, "user.virtfs.mode", (0o120777).to_bytes(4, "little"))
+
+
+def takes_user_xattrs(directory: Path) -> bool:
+    probe = directory / "probe-an-xattr"
+    probe.write_text("")
+    try:
+        os.setxattr(probe, "user.probe", b"1")
+        return True
+    except OSError:
+        return False
+    finally:
+        probe.unlink()
+
+
+@pytest.mark.parametrize(
+    "makes",
+    [exit_code_a_link, exit_code_a_fifo, exit_code_made_a_link_in_the_vm],
+    ids=["a_link_to_a_file_holding_0", "a_fifo", "a_file_the_vm_made_as_a_link"],
+)
+def test_ben_005_env_the_host_reads_exit_code_only_as_a_regular_file(
+    tmp_path: Path, makes: object
+) -> None:
+    if makes is exit_code_made_a_link_in_the_vm and not takes_user_xattrs(tmp_path):
+        pytest.skip(f"the filesystem of {tmp_path} takes no user xattrs (9p's mapped model)")
+    probe = tmp_path / "made"
+    probe.mkdir()
+    makes(probe)  # the stand-in below makes the same in the results
+    qemu = stand_in(
+        tmp_path / "bin",
+        "qemu",
+        RESULTS_OF
+        + "import shutil\n"
+        + f"for name in os.listdir({str(probe)!r}):\n"
+        + f"    source = os.path.join({str(probe)!r}, name)\n"
+        + "    if os.path.islink(source):\n"
+        + "        os.symlink(os.readlink(source), os.path.join(results, name))\n"
+        + "    elif not os.path.isfile(source):\n"
+        + "        os.mkfifo(os.path.join(results, name))\n"
+        + "    else:\n"
+        + "        shutil.copy(source, os.path.join(results, name))\n"
+        + "        for key in os.listxattr(source):\n"
+        + "            os.setxattr(os.path.join(results, name), key, os.getxattr(source, key))\n"
+        + "sys.exit(0)",
+    )
+    qemu_img = stand_in(tmp_path / "bin", "qemu-img", QEMU_IMG)
+    done = subprocess.run(
+        run_command(tmp_path),
+        capture_output=True,
+        text=True,
+        env=environment(tmp_path, qemu, qemu_img),
+        cwd=ROOT,
+        timeout=60,
+    )
+    assert done.returncode not in (0, None), done.stderr
+    assert "without a result" in done.stderr, done.stderr
+    assert "Traceback" not in done.stderr, done.stderr
+
+
+def test_ben_005_env_the_readme_says_where_the_report_is_and_the_one_user_limit() -> None:
+    text = (ENV / "README.md").read_text(encoding="utf-8")
+    assert "`out/`" in text, "the README does not say the suite's report is under out/"
+    assert "one user" in text, "the README does not say the limit of one user in the VM"
+
+
+# G2: a path the host cannot measure stops the run with its message.
+
+# A stand-in for QEMU that writes its console, then builds in the results a
+# tree whose paths pass PATH_MAX in 20 entries: 20 levels of 250-character
+# names, each made from the one above with `dir_fd`, as QEMU's local backend
+# does.
+TOO_DEEP = (
+    RESULTS_OF
+    + """
+serial = next(a[5:] for a in sys.argv if a.startswith("file:"))
+open(serial, "w").write("the console\\n")
+fd = os.open(results, os.O_RDONLY)
+for level in range(20):
+    name = f"{level:02d}" + "d" * 248
+    os.mkdir(name, dir_fd=fd)
+    below = os.open(name, os.O_RDONLY, dir_fd=fd)
+    os.close(fd)
+    fd = below
+time.sleep(60)
+"""
+)
+
+
+def test_ben_005_env_a_path_the_host_cannot_measure_stops_the_run_with_its_message(
+    tmp_path: Path,
+) -> None:
+    qemu = stand_in(tmp_path / "bin", "qemu", TOO_DEEP)
+    qemu_img = stand_in(tmp_path / "bin", "qemu-img", QEMU_IMG)
+    done = subprocess.run(
+        run_command(tmp_path, "--timeout", "30"),
+        capture_output=True,
+        text=True,
+        env=environment(tmp_path, qemu, qemu_img),
+        cwd=ROOT,
+        timeout=90,
+    )
+    assert done.returncode == vm().RESERVE_EXIT, done.stderr
+    assert "Traceback" not in done.stderr, done.stderr
+    assert "could not be measured" in done.stderr, done.stderr
+    assert "ENAMETOOLONG" in done.stderr, done.stderr
+    assert (tmp_path / "results" / "vm-serial.log").read_text() == "the console\n"
+    assert not scratch_left(tmp_path), scratch_left(tmp_path)
+
+
+# G3: three direct tests of `measure`, one for each mutant of the second
+# read that survived (M2, M6, M5).
+
+
+def test_ben_005_env_a_measure_stops_at_the_first_entry_past_its_limit(tmp_path: Path) -> None:
+    listed = tmp_path / "listed"
+    listed.mkdir()
+    for n in range(2000):
+        (listed / f"f{n}").touch()
+    measured = vm().measure([listed], entries_limit=500)
+    assert measured[2] is True, measured
+    assert measured[1] == 501, measured
+
+
+def test_ben_005_env_a_measure_stops_at_the_first_file_past_its_bytes(tmp_path: Path) -> None:
+    files = tmp_path / "files"
+    files.mkdir()
+    for n in range(3):
+        (files / f"f{n}").write_bytes(b"x" * (1 << 20))
+    measured = vm().measure([files], bytes_limit=1 << 20)
+    assert measured[2] is True, measured
+    assert measured[0] < 3 << 20, measured
+
+
+def test_ben_005_env_a_measure_counts_a_sparse_files_blocks_not_its_size(tmp_path: Path) -> None:
+    sparse = tmp_path / "sparse"
+    with sparse.open("wb") as file:
+        file.truncate(GIB)
+    if sparse.stat().st_blocks * 512 >= GIB:
+        pytest.skip(f"the filesystem of {tmp_path} keeps no sparse files")
+    assert vm().measure([sparse])[0] < 1 << 20
+
+
+# The nits.
+
+
+@pytest.mark.parametrize("given", ["CONF-99", "--x", "CONF-0" + chr(0x661), "conf-01"])
+def test_ben_005_env_a_check_the_suite_does_not_have_starts_nothing(
+    tmp_path: Path, given: str
+) -> None:
+    qemu = stand_in(tmp_path / "bin", "qemu", "sys.exit(0)")
+    qemu_img = stand_in(tmp_path / "bin", "qemu-img", QEMU_IMG)
+    done = subprocess.run(
+        run_command(tmp_path, f"--check={given}"),
+        capture_output=True,
+        text=True,
+        env=environment(tmp_path, qemu, qemu_img),
+        cwd=ROOT,
+        timeout=60,
+    )
+    assert done.returncode == 2, done.stderr
+    assert "check" in done.stderr, done.stderr
+    assert not (tmp_path / "qemu-img.log").exists()
+
+
+def test_ben_005_env_a_check_the_suite_has_is_taken(tmp_path: Path) -> None:
+    qemu = stand_in(tmp_path / "bin", "qemu", "sys.exit(99)")
+    qemu_img = stand_in(tmp_path / "bin", "qemu-img", "sys.exit(99)")
+    done = subprocess.run(
+        run_command(tmp_path, "--check", "CONF-01", "--dry-run"),
+        capture_output=True,
+        text=True,
+        env=environment(tmp_path, qemu, qemu_img),
+        cwd=ROOT,
+        timeout=60,
+    )
+    assert done.returncode == 0, done.stderr
+
+
+@pytest.mark.parametrize("where", ["results", "scratch"])
+def test_ben_005_env_a_path_with_a_comma_is_refused_before_qemu_starts(
+    tmp_path: Path, where: str
+) -> None:
+    started = tmp_path / "qemu-started"
+    qemu = stand_in(tmp_path / "bin", "qemu", f"open({str(started)!r}, 'w').close()\nsys.exit(0)")
+    qemu_img = stand_in(tmp_path / "bin", "qemu-img", QEMU_IMG)
+    command = run_command(tmp_path)
+    env = environment(tmp_path, qemu, qemu_img)
+    if where == "results":
+        named = tmp_path / "results,readonly=on"
+        named.mkdir()
+        command[command.index(str(tmp_path / "results"))] = str(named)
+    else:
+        named = tmp_path / "scratch,x"
+        env["CONFORMANCE_VM_SCRATCH"] = str(named)
+    for extra in ([], ["--dry-run"]):
+        done = subprocess.run(
+            command + extra, capture_output=True, text=True, env=env, cwd=ROOT, timeout=60
+        )
+        assert done.returncode == 2, done.stderr
+        assert str(named) in done.stderr, done.stderr
+        assert "comma" in done.stderr, done.stderr
+        assert not started.exists(), "QEMU started"
+        assert not (tmp_path / "qemu-img.log").exists(), "an overlay was made"
+
+
+def test_ben_005_env_a_runs_qemu_has_no_default_devices_and_a_sandbox(tmp_path: Path) -> None:
+    argv = dry_run(tmp_path)["qemu"]
+    assert "-nodefaults" in argv, argv
+    assert "-sandbox" in argv, argv
+    assert argv[argv.index("-sandbox") + 1] == (
+        "on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny"
+    ), argv
