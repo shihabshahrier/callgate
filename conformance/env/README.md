@@ -85,7 +85,9 @@ overlay, 4 GB at most, and its inputs would leave less than 8 GB free.
 
 `--dry-run` prints the QEMU command line as JSON and makes nothing.
 
-A whole run (33 checks, 3 repetitions) is timed at the Phase 2 gate run (#236).
+One check with one repetition (`--check CONF-01 --repetitions 1`) took 61 s, from
+boot to power-off, most of it the boot; it passed. A whole run (33 checks, 3
+repetitions) is timed at the Phase 2 gate run (#236).
 
 ## Tests
 
