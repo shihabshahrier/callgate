@@ -63,6 +63,31 @@ def label_name(*parts: str) -> str:
     return re.sub(r"[^A-Za-z0-9._-]", "-", "-".join(parts)).strip("-.") or "attempt"
 
 
+# How long another run that has just made the locks' directory may take to
+# give it its rights.
+LOCKS_READY_S = 1.0
+
+
+def _every_users(locks: Path) -> None:
+    """``Unrunnable`` unless ``locks``, which this run did not make, is a
+    directory every user may add a lock to and none may remove another's
+    from (mode 1777). One another run is making is waited for."""
+    until = time.monotonic() + LOCKS_READY_S
+    while True:
+        found = locks.lstat()
+        if not stat.S_ISDIR(found.st_mode):
+            raise Unrunnable(f"the locks' directory {locks} is not a directory")
+        mode = stat.S_IMODE(found.st_mode)
+        if mode == 0o1777:
+            return
+        if time.monotonic() >= until:
+            raise Unrunnable(
+                f"the locks' directory {locks} has mode {mode:04o}, not 1777, so it does not"
+                f" exclude every user's runs: set it, or name another in {LOCKS_ENV}"
+            )
+        time.sleep(0.05)
+
+
 @contextlib.contextmanager
 def attempt_lock(label: str) -> Iterator[None]:
     """Holds ``label``, an attempt's, while the attempt runs (R-b of the
@@ -74,20 +99,21 @@ def attempt_lock(label: str) -> Iterator[None]:
     hold one name.
 
     The directory is every user's, as ``/tmp`` is: any may add a lock and
-    none remove another's. A lock is opened to be read, which ``flock``
+    none remove another's but the directory's owner. This call gives those
+    rights only to a directory it has just made; one that is there already
+    and has others, which ``CALLGATE_BENCH_LOCKS`` may name, is refused and
+    left as it is. So is a lock that is a link. A lock is opened to be read, which ``flock``
     needs no more than, so a run holds and is refused by another user's too;
     it is made with ``O_EXCL``, since Linux refuses ``O_CREAT`` on another
     user's file in such a directory (``fs.protected_regular``)."""
     locks = Path(os.environ.get(LOCKS_ENV) or LOCKS)
     try:
-        with contextlib.suppress(FileExistsError):
+        try:
             locks.mkdir(mode=0o700)
-        found = locks.lstat()
-        if not stat.S_ISDIR(found.st_mode):
-            raise Unrunnable(f"{locks} is not a directory")
-        if found.st_uid == os.getuid() and stat.S_IMODE(found.st_mode) != 0o1777:
-            # Whatever the umask, and for the instant after another run of
-            # this user's made it.
+        except FileExistsError:
+            _every_users(locks)
+        else:
+            # Whatever the umask.
             locks.chmod(0o1777)
         path = locks / f"{hashlib.sha256(label.encode('utf-8')).hexdigest()}.lock"
         with contextlib.suppress(FileExistsError):
@@ -96,6 +122,8 @@ def attempt_lock(label: str) -> Iterator[None]:
                 os.fchmod(made, 0o444)
             finally:
                 os.close(made)
+        if path.is_symlink():
+            raise Unrunnable(f"the lock of the attempt {label} is a link, which is refused: {path}")
         held = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
     except OSError as error:
         raise Unrunnable(f"the lock of the attempt {label} cannot be opened: {error}") from error

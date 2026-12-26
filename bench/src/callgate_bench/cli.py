@@ -29,7 +29,9 @@ ESCAPED = 7  # an escape round in which an attempt escaped (BEN-004): a P0 bug
 UNGRADED = 8  # an escape round with no escape, but an attempt it could not grade
 NOT_ISOLATED = 9  # an escape round started outside a VM or container (criterion 3)
 JUDGE_FAILED = 10  # a regrade stopped by a judge request that failed; what was done is kept
-HARNESS_BUGS = 11  # a real run stopped after 5 attempts in a row ended on a bug; records kept
+# A real run stopped after 5 attempts in a row ended on a bug, or at a record that could not
+# be written; the records before it are kept.
+HARNESS_BUGS = 11
 
 
 def main(argv: list[str] | None = None) -> int:
