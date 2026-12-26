@@ -1019,7 +1019,11 @@ impl Scripts {
                 .await;
         }
         calls.planned(run_id, claim, approval_id);
-        calls.make_plan_grants(run_id, claim, approval_id).await;
+        // A plan answered with no stored run of this process's: no row to
+        // check the claim of in the store.
+        calls
+            .make_plan_grants(run_id, claim, None, approval_id)
+            .await;
         calls
             .journal()
             .run_state(run_id, RunStateKind::Running)
@@ -1162,7 +1166,7 @@ impl Scripts {
                         }
                         calls.planned(run_id, stored.claim(), &approval_id);
                         calls
-                            .make_plan_grants(run_id, stored.claim(), &approval_id)
+                            .make_plan_grants(run_id, stored.claim(), stored.held(), &approval_id)
                             .await;
                         approved = Some(approval_id);
                     }
@@ -2003,7 +2007,9 @@ impl Scripts {
         calls.planned(run_id, claim, &approval_id);
         // The grants its approval carries, as for a plan answered live
         // (APP-004): made by the run that takes the plan up.
-        calls.make_plan_grants(run_id, claim, &approval_id).await;
+        calls
+            .make_plan_grants(run_id, claim, Some(row.held()), &approval_id)
+            .await;
         // Where a test stops a claimer once it made them (F1 of the review
         // of #289 at `ad454994`).
         hold_if_asked("plan_grants_made").await;
@@ -8420,6 +8426,7 @@ mod tests {
                     args: String::new(),
                     seal: String::new(),
                     detail: serde_json::json!({"verdict": "ask"}),
+                    grant_expiry: None,
                 }],
                 state,
                 tokens: Default::default(),
@@ -8892,6 +8899,7 @@ mod tests {
                     args: String::new(),
                     seal: String::new(),
                     detail: json!({"verdict": "ask"}),
+                    grant_expiry: None,
                 }],
                 state: ApprovalState::Pending,
                 tokens: Default::default(),
@@ -9043,6 +9051,7 @@ mod tests {
                     args: String::new(),
                     seal: String::new(),
                     detail: serde_json::json!({"verdict": "ask"}),
+                    grant_expiry: None,
                 }],
                 state: ApprovalState::Denied,
                 tokens: Default::default(),
@@ -9268,6 +9277,7 @@ mod tests {
                     args: String::new(),
                     seal: String::new(),
                     detail: serde_json::json!({"verdict": "ask"}),
+                    grant_expiry: None,
                 }],
                 state: ApprovalState::Denied,
                 tokens: Default::default(),
@@ -9687,6 +9697,7 @@ mod tests {
                     args: String::new(),
                     seal: String::new(),
                     detail: serde_json::json!({"verdict": "ask"}),
+                    grant_expiry: None,
                 }],
                 state: ApprovalState::Denied,
                 tokens: Default::default(),
@@ -11304,6 +11315,15 @@ mod tests {
             self.inner.claim_approval(id, claim).await
         }
 
+        async fn seal_grant_expiry(
+            &self,
+            id: &str,
+            item: u32,
+            sealed: &callgate_journal::GrantExpiry,
+        ) -> Result<Option<callgate_journal::GrantExpiry>, callgate_journal::StoreError> {
+            self.inner.seal_grant_expiry(id, item, sealed).await
+        }
+
         async fn expire_approval(
             &self,
             id: &str,
@@ -12417,6 +12437,7 @@ mod tests {
                     args: String::new(),
                     seal: String::new(),
                     detail: serde_json::json!({"verdict": "ask"}),
+                    grant_expiry: None,
                 }],
                 state: ApprovalState::Approved,
                 tokens: Default::default(),
