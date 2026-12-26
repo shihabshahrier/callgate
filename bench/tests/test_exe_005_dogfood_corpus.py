@@ -24,9 +24,10 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+from fakes import _session, identifier, real_callgate
+
 from callgate_bench import runner
 from callgate_bench.dogfood import load_tasks
-from fakes import _session, identifier, real_callgate
 
 TASKS_TOML = Path(runner.__file__).resolve().parent / "dogfood" / "tasks.toml"
 
