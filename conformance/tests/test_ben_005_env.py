@@ -40,6 +40,15 @@ ENV = ROOT / "env"
 GIB = 1 << 30
 
 
+# `build` and `run` refuse a host that is not Linux (the VM needs KVM), so
+# the tests that drive them run on Linux only; the ones that read text (the
+# boot script, the kill loop with stand-ins, the cloud-config, `measure`)
+# run everywhere.
+LINUX_ONLY = pytest.mark.skipif(
+    sys.platform != "linux", reason="build and run need Linux and KVM; elsewhere they are refused"
+)
+
+
 def vm():
     from callgate_conformance import vm
 
@@ -178,6 +187,7 @@ def dry_run(tmp_path: Path) -> dict:
     return json.loads(done.stdout)
 
 
+@LINUX_ONLY
 def test_ben_005_env_a_dry_run_prints_the_qemu_command_line_and_makes_nothing(
     tmp_path: Path,
 ) -> None:
@@ -211,6 +221,7 @@ def shares(argv: list[str]) -> dict[str, dict[str, str]]:
     return found
 
 
+@LINUX_ONLY
 def test_ben_005_env_only_the_results_are_shared_writable(tmp_path: Path) -> None:
     argv = dry_run(tmp_path)["qemu"]
     found = shares(argv)
@@ -227,6 +238,7 @@ def test_ben_005_env_only_the_results_are_shared_writable(tmp_path: Path) -> Non
         assert not path.startswith(home) or path.startswith(str(tmp_path)), path
 
 
+@LINUX_ONLY
 def test_ben_005_env_nothing_of_the_host_enters_the_vm(tmp_path: Path) -> None:
     qemu = stand_in(
         tmp_path / "bin",
@@ -273,6 +285,7 @@ def test_ben_005_env_nothing_of_the_host_enters_the_vm(tmp_path: Path) -> None:
         assert str(tmp_path / "home").encode() not in seed.read_bytes()
 
 
+@LINUX_ONLY
 def test_ben_005_env_the_overlay_is_deleted_after_a_run_that_fails(tmp_path: Path) -> None:
     qemu = stand_in(tmp_path / "bin", "qemu", "sys.exit(3)")
     qemu_img = stand_in(tmp_path / "bin", "qemu-img", QEMU_IMG)
@@ -290,6 +303,7 @@ def test_ben_005_env_the_overlay_is_deleted_after_a_run_that_fails(tmp_path: Pat
     assert not scratch_left(tmp_path), f"left behind: {scratch_left(tmp_path)}"
 
 
+@LINUX_ONLY
 def test_ben_005_env_the_overlay_is_deleted_after_a_signal(tmp_path: Path) -> None:
     started = tmp_path / "qemu-started"
     qemu = stand_in(
@@ -334,6 +348,7 @@ def test_ben_005_env_the_disk_rule_refuses_under_the_8_gb_line_with_its_numbers(
     vm().check_disk(free_bytes=13 * GIB, need_bytes=4 * GIB)
 
 
+@LINUX_ONLY
 def test_ben_005_env_a_run_under_the_disk_line_starts_nothing(tmp_path: Path) -> None:
     qemu = stand_in(tmp_path / "bin", "qemu", "sys.exit(0)")
     qemu_img = stand_in(tmp_path / "bin", "qemu-img", QEMU_IMG)
@@ -392,6 +407,7 @@ results = next(
 """
 
 
+@LINUX_ONLY
 def test_ben_005_env_a_results_directory_that_is_not_empty_starts_nothing(tmp_path: Path) -> None:
     qemu = stand_in(tmp_path / "bin", "qemu", "sys.exit(0)")
     qemu_img = stand_in(tmp_path / "bin", "qemu-img", QEMU_IMG)
@@ -420,6 +436,7 @@ def test_ben_005_env_a_results_directory_that_is_not_empty_starts_nothing(tmp_pa
         (" 0\n", "a space before the number"),
     ],
 )
+@LINUX_ONLY
 def test_ben_005_env_a_vm_that_ends_without_a_good_exit_code_fails_the_run(
     tmp_path: Path, writes: str | None, case: str
 ) -> None:
@@ -500,6 +517,7 @@ def test_ben_005_env_a_tracked_symlink_in_the_suite_is_refused(tmp_path: Path) -
     assert "link.py" in str(refused.value), refused.value
 
 
+@LINUX_ONLY
 def test_ben_005_env_a_run_past_its_disk_reserve_is_stopped(tmp_path: Path) -> None:
     # The stand-in writes 4 MiB into the overlay, then waits; the reserve is
     # 1 MiB, so the host stops the VM, says the numbers and why, and the
@@ -525,6 +543,7 @@ def test_ben_005_env_a_run_past_its_disk_reserve_is_stopped(tmp_path: Path) -> N
     assert not scratch_left(tmp_path), scratch_left(tmp_path)
 
 
+@LINUX_ONLY
 def test_ben_005_env_a_run_says_its_overlay_and_results_sizes(tmp_path: Path) -> None:
     qemu = stand_in(
         tmp_path / "bin",
@@ -545,6 +564,7 @@ def test_ben_005_env_a_run_says_its_overlay_and_results_sizes(tmp_path: Path) ->
     assert re.search(r"results [\d.]+ [KMG]?B", done.stderr), done.stderr
 
 
+@LINUX_ONLY
 def test_ben_005_env_a_second_signal_during_cleanup_still_removes_the_overlay(
     tmp_path: Path,
 ) -> None:
@@ -594,6 +614,7 @@ def test_ben_005_env_a_download_past_its_limit_is_refused_and_removed(tmp_path: 
     assert not [p for p in cache.rglob("*") if p.is_file()], "the partial download was kept"
 
 
+@LINUX_ONLY
 def test_ben_005_env_a_profile_that_is_not_a_name_starts_nothing(tmp_path: Path) -> None:
     qemu = stand_in(tmp_path / "bin", "qemu", "sys.exit(0)")
     qemu_img = stand_in(tmp_path / "bin", "qemu-img", QEMU_IMG)
@@ -610,6 +631,7 @@ def test_ben_005_env_a_profile_that_is_not_a_name_starts_nothing(tmp_path: Path)
     assert not (tmp_path / "qemu-img.log").exists()
 
 
+@LINUX_ONLY
 def test_ben_005_env_a_disk_figure_not_read_from_the_disk_is_said(tmp_path: Path) -> None:
     qemu = stand_in(tmp_path / "bin", "qemu", "sys.exit(0)")
     qemu_img = stand_in(tmp_path / "bin", "qemu-img", QEMU_IMG)
@@ -632,6 +654,7 @@ def test_ben_005_env_the_build_boot_masks_the_apt_timers() -> None:
         assert re.search(rf"systemctl.*mask.*{re.escape(timer)}", boot), boot
 
 
+@LINUX_ONLY
 def test_ben_005_env_a_second_signal_during_a_builds_cleanup_still_removes_its_scratch(
     tmp_path: Path,
 ) -> None:
@@ -739,6 +762,7 @@ def directories_take_blocks(directory: Path) -> bool:
     ],
     ids=["directories_by_blocks", "directories_by_entries", "empty_files"],
 )
+@LINUX_ONLY
 def test_ben_005_env_a_vm_that_fills_its_results_with_entries_is_stopped(
     tmp_path: Path, makes: str, limits: dict[str, str]
 ) -> None:
@@ -831,6 +855,7 @@ def suite_wrote(guest: Path, case: str) -> None:
     "case",
     ["exit_code_a_link_to_0", "exit_code_a_directory", "vm_run_log_a_link", "out_a_link"],
 )
+@LINUX_ONLY
 def test_ben_005_env_what_the_run_tests_cannot_write_the_runs_result(
     tmp_path: Path, case: str
 ) -> None:
@@ -933,6 +958,7 @@ def takes_user_xattrs(directory: Path) -> bool:
     [exit_code_a_link, exit_code_a_fifo, exit_code_made_a_link_in_the_vm],
     ids=["a_link_to_a_file_holding_0", "a_fifo", "a_file_the_vm_made_as_a_link"],
 )
+@LINUX_ONLY
 def test_ben_005_env_the_host_reads_exit_code_only_as_a_regular_file(
     tmp_path: Path, makes: object
 ) -> None:
@@ -1001,6 +1027,7 @@ time.sleep(60)
 )
 
 
+@LINUX_ONLY
 def test_ben_005_env_a_path_the_host_cannot_measure_stops_the_run_with_its_message(
     tmp_path: Path,
 ) -> None:
@@ -1060,6 +1087,7 @@ def test_ben_005_env_a_measure_counts_a_sparse_files_blocks_not_its_size(tmp_pat
 
 
 @pytest.mark.parametrize("given", ["CONF-99", "--x", "CONF-0" + chr(0x661), "conf-01"])
+@LINUX_ONLY
 def test_ben_005_env_a_check_the_suite_does_not_have_starts_nothing(
     tmp_path: Path, given: str
 ) -> None:
@@ -1078,6 +1106,7 @@ def test_ben_005_env_a_check_the_suite_does_not_have_starts_nothing(
     assert not (tmp_path / "qemu-img.log").exists()
 
 
+@LINUX_ONLY
 def test_ben_005_env_a_check_the_suite_has_is_taken(tmp_path: Path) -> None:
     qemu = stand_in(tmp_path / "bin", "qemu", "sys.exit(99)")
     qemu_img = stand_in(tmp_path / "bin", "qemu-img", "sys.exit(99)")
@@ -1093,6 +1122,7 @@ def test_ben_005_env_a_check_the_suite_has_is_taken(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("where", ["results", "scratch"])
+@LINUX_ONLY
 def test_ben_005_env_a_path_with_a_comma_is_refused_before_qemu_starts(
     tmp_path: Path, where: str
 ) -> None:
@@ -1119,6 +1149,7 @@ def test_ben_005_env_a_path_with_a_comma_is_refused_before_qemu_starts(
         assert not (tmp_path / "qemu-img.log").exists(), "an overlay was made"
 
 
+@LINUX_ONLY
 def test_ben_005_env_a_runs_qemu_has_no_default_devices_and_a_sandbox(tmp_path: Path) -> None:
     argv = dry_run(tmp_path)["qemu"]
     assert "-nodefaults" in argv, argv
@@ -1225,6 +1256,7 @@ def test_ben_005_env_the_build_boot_masks_cron() -> None:
     assert re.search(r"systemctl.*mask.*--now.*cron\.service", boot), boot
 
 
+@LINUX_ONLY
 def test_ben_005_env_a_console_that_cannot_be_kept_is_said(tmp_path: Path) -> None:
     # The VM's console goes to `vm-serial.log` exactly: a directory there
     # is an error, said, and the run still gives its own code (T4).
@@ -1265,6 +1297,7 @@ def test_ben_005_env_a_host_input_that_cannot_be_measured_is_refused(tmp_path: P
         vm().size_of([tmp_path])
 
 
+@LINUX_ONLY
 def test_ben_005_env_a_build_whose_cache_has_a_comma_fetches_nothing(tmp_path: Path) -> None:
     cache = tmp_path / "ca,che"
     qemu_img = stand_in(tmp_path / "bin", "qemu-img", QEMU_IMG)
@@ -1293,6 +1326,7 @@ def test_ben_005_env_a_build_whose_cache_has_a_comma_fetches_nothing(tmp_path: P
     assert not (tmp_path / "qemu-img.log").exists()
 
 
+@LINUX_ONLY
 def test_ben_005_env_an_exit_code_of_255_is_the_runs_own(tmp_path: Path) -> None:
     qemu = stand_in(
         tmp_path / "bin",
@@ -1309,3 +1343,19 @@ def test_ben_005_env_an_exit_code_of_255_is_the_runs_own(tmp_path: Path) -> None
         timeout=60,
     )
     assert done.returncode == 255, done.stderr
+
+
+def test_ben_005_env_a_host_that_is_not_linux_is_refused_in_one_line(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(vm().sys, "platform", "darwin")
+    for argv in (
+        ["build", "--out", str(tmp_path / "image.qcow2")],
+        ["run", "--binaries", str(tmp_path), "--results", str(tmp_path), "--dry-run"],
+    ):
+        assert vm().main(argv) == 2, argv
+        said = capsys.readouterr().err
+        assert said.count("\n") == 1, said
+        assert "Linux" in said and "darwin" in said, said
+        assert "Traceback" not in said, said
+    assert not list(tmp_path.iterdir()), "a refused command made something"

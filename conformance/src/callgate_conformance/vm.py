@@ -1010,9 +1010,20 @@ def parser() -> argparse.ArgumentParser:
     return top
 
 
+def linux_only() -> None:
+    """`build` and `run` boot the VM under KVM, so a host that is not
+    Linux is refused before anything else, in one line."""
+    if sys.platform != "linux":
+        raise Refused(
+            f"conformance-vm builds and runs the VM on Linux only, under KVM; this host is "
+            f"{sys.platform}"
+        )
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parser().parse_args(argv)
     try:
+        linux_only()
         return build(args) if args.command == "build" else run(args)
     except Refused as refused:
         print(f"conformance-vm: {refused}", file=sys.stderr)
