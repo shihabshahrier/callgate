@@ -139,6 +139,14 @@ async fn held_past_its_limit(step: &str, named: &str) {
     }
     let held_at = Instant::now();
     let started = descendants(pid);
+    // From the schema worker's start on, `serve` holds child processes: the
+    // check below must see some, or it shows nothing.
+    if matches!(step, "schema_worker" | "sweep") {
+        assert!(
+            !started.is_empty(),
+            "{step}: serve held no process when held"
+        );
+    }
     let status = tokio::time::timeout(
         Duration::from_millis(LIMIT_MS) + Duration::from_secs(30),
         child.wait(),
