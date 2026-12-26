@@ -3106,8 +3106,9 @@ async fn approvals_of(dir: &Path, approval_id: &str) -> usize {
 /// collected by each of the three continuations, its end delivered and
 /// its row gone. A later `requestState` retry with the same state, on a
 /// `serve` with no call waiting for it (here, after a restart), finds the
-/// plan claimed: `approval_decided`, with one `approval` record and one
-/// `run_finished`, and nothing ran.
+/// run's end in its chain and is answered by it: `approval_denied` (#435,
+/// part 4), with one `approval` record and one `run_finished`, and nothing
+/// ran.
 #[rstest::rstest]
 #[case::by_resume_run("resume_run")]
 #[case::by_the_identical_script("script")]
@@ -3141,7 +3142,7 @@ async fn app_001_a_retry_after_a_delivered_plan_denial_ends_nothing_twice(#[case
     );
     stop_answering(child, client).await;
     assert_eq!(code_of(&refused), "approval_denied", "{refused}");
-    assert_eq!(code_of(&again), "approval_decided", "{again}");
+    assert_eq!(code_of(&again), "approval_denied", "{again}");
     assert_eq!(
         approvals_of(setup.path(), &request).await,
         1,
@@ -3426,9 +3427,9 @@ async fn app_006_a_plan_wait_whose_script_mac_was_edited_is_not_joined() {
 /// A of the review of #419, the start-up sweep's case: the plan is denied
 /// while `serve` is down, so the next start's sweep ends the run and keeps
 /// its refusal for the script, and the identical script takes it. A later
-/// `requestState` retry with the same state, after another restart, finds
-/// the plan claimed: `approval_decided`, with one `approval` record and one
-/// `run_finished`, and nothing ran.
+/// `requestState` retry with the same state, after another restart, is
+/// answered by the run's end: `approval_denied` (#435, part 4), with one
+/// `approval` record and one `run_finished`, and nothing ran.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_001_a_retry_after_a_plan_denial_the_start_up_sweep_kept_ends_nothing_twice() {
     use crate::approval_mcp::{approve, input_required, retry, the_request};
@@ -3456,7 +3457,7 @@ async fn app_001_a_retry_after_a_plan_denial_the_start_up_sweep_kept_ends_nothin
     );
     stop_answering(child, client).await;
     assert_eq!(code_of(&refused), "approval_denied", "{refused}");
-    assert_eq!(code_of(&again), "approval_decided", "{again}");
+    assert_eq!(code_of(&again), "approval_denied", "{again}");
     assert_eq!(
         approvals_of(setup.path(), &request).await,
         1,

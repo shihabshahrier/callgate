@@ -1433,11 +1433,10 @@ async fn app_008_a_claimer_whose_record_is_stored_late_counts_nothing_another_co
     // (`approval_storing`, on A's `serve`). A's lease passes. `resume_run`
     // on a second `serve`, B, claims the run again, finds no record in
     // the chain, writes one, counts it, and holds before it ends the run
-    // (`run_ending`). A's record is then stored, late. A finds a record
-    // in the chain and the mark B set: it counts nothing, and, its lease
-    // past, it finds B's claim and ends nothing. One count; two records (a
-    // late claimer can still leave a second record, never a second count);
-    // one end, B's. No sweep takes the run on any `serve`. The lease
+    // (`run_ending`). A's record then reaches the store, late, which takes
+    // none under a claim that was lost (#435, part 3). A counts nothing,
+    // and, its lease past, it finds B's claim and ends nothing. One count;
+    // one record, B's; one end, B's. No sweep takes the run on any `serve`. The lease
     // passes on the test clock, which every `serve` reads, so A's own
     // reading of its lease agrees with the store's (a claimer trusts its
     // lease until its clock passes it: `Suspensions::still_holds`). A's
@@ -1484,8 +1483,8 @@ async fn app_008_a_claimer_whose_record_is_stored_late_counts_nothing_another_co
     denied(&ended, "B's resume_run");
     assert_eq!(
         setup.records(&run, &request).await,
-        (2, 0, 1),
-        "B's record and A's late one, and one end"
+        (1, 0, 1),
+        "B's record alone, not A's late one, and one end"
     );
     assert_eq!(setup.denials().await, 1, "the denial was not counted once");
 }

@@ -8342,8 +8342,8 @@ async fn app_006_a_script_claimers_send_that_outlived_its_claim_journals_no_resu
 /// for a one-call run). One `run_finished`, the last of the run's entries;
 /// one result for the refund; the refund sent once; B's `resume_run`
 /// answered with that end. Later, on a fourth `serve` past B's lease,
-/// `resume_run` gets the same answer, nothing more is journaled, and no
-/// claim is left on the row.
+/// `resume_run` gets the same answer, nothing more is journaled, and the
+/// row, if it is still there, keeps that answer or is claimed by nobody.
 #[rstest::rstest]
 #[case::call(Stored::Call)]
 #[case::script(Stored::Script)]
@@ -8475,8 +8475,10 @@ async fn app_006_a_run_whose_claimer_stopped_after_its_result_is_ended_once_and_
         "{kind:?}: journaled after the end: {:?}",
         &last[after.len().min(last.len())..]
     );
+    // A row that keeps an answer is an ended run and never claimed again,
+    // taken or not (data.md, "Suspension"): only one with none is stuck.
     assert!(
-        row.as_ref().is_none_or(|(_, taken, _)| !taken),
+        row.as_ref().is_none_or(|(kept, taken, _)| *kept || !taken),
         "{kind:?}: the row is still claimed: {row:?}"
     );
 }
@@ -9181,8 +9183,8 @@ fn resume_run_params(run: &str) -> CallToolRequestParams {
 ///   `approval_denied` (ruling 2 on #291's merge of #417).
 /// - Expired: past its expiry, the retry is told how its request ended,
 ///   `approval_decided`. It is not handed the kept refusal: a run's own
-///   answer goes to an old state through `unknown_end` only when the run
-///   ended `unknown_outcome`. The refusal stays for the next asker.
+///   answer goes to an old state through `own_end` only when the run ended
+///   `unknown_outcome` or before it took the decision. The refusal stays for the next asker.
 ///
 /// The first `resume_run` after it gets the refusal, nothing more is
 /// journaled, and the refund is never sent.
