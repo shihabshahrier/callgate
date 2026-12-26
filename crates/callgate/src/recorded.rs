@@ -1119,6 +1119,43 @@ mod tests {
         }
     }
 
+    /// #493, D3 of the architect's read of #566, and script mode of
+    /// `app_002_i2_only_a_stopping_refusal_reads_as_not_sent`: a script's
+    /// call that ended `failed` for any reason but callgate stopping is not
+    /// made again, and with no payload the run stops `result_not_kept`. Some
+    /// of these were refused before they were sent, so the text does not
+    /// say that the call was.
+    #[tokio::test]
+    async fn jrn_004_a_scripts_failed_call_with_no_payload_is_not_said_to_be_sent() {
+        let args = json!({"owner": "acme"});
+        for (code, cause) in [
+            ("server_unavailable", Some("listing_changed")),
+            ("server_unavailable", Some("not_sent_in_time")),
+            ("server_unavailable", None),
+            ("timeout", Some("stopping")),
+        ] {
+            let what = format!("{code}, {cause:?}");
+            let (journal, gate) = journal();
+            refused(&journal, &gate, 1, &args, code, cause).await;
+            let served = recorded(&journal)
+                .await
+                .serve(&journal, 1, TOOL, &args)
+                .await;
+            let error = stopped(served, ErrorCode::JournalError);
+            let details = error.details_value().expect("details");
+            assert_eq!(details["cause"], "result_not_kept", "{what}: {details}");
+            assert!(
+                error
+                    .text()
+                    .contains("(call #1) ended, but what it returned was not kept"),
+                "{what}: {}",
+                error.text()
+            );
+            let results = entries_of(&journal, EntryKind::Result).await;
+            assert_eq!(results.len(), 1, "{what}: {results:?}");
+        }
+    }
+
     /// #493: the same chain with a script that now calls something else
     /// there has diverged; the call it did not make is not named as ended.
     #[tokio::test]

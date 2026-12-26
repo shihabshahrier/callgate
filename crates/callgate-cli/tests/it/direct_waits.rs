@@ -9476,3 +9476,75 @@ async fn jrn_004_a_recorded_result_whose_payload_is_kept_is_served(#[case] reque
     assert_eq!(results_of(&after, refund), ["ok"]);
     assert_eq!(setup.called("refund"), 1, "the refund was sent again");
 }
+
+/// A refund that asks, then a ping, allowed, in one gather, through
+/// aliases so no plan is asked.
+const REFUND_AND_PING: &str = "import asyncio\n\
+     refund = svc.refund\n\
+     ping = svc.ping\n\
+     print(await asyncio.gather(refund(order='o-1'), ping()))\n";
+
+/// Removes the recorded result of call `seq` of run `run_id`, as if it had
+/// never been stored. Its `result` entry stays in the chain.
+async fn remove_result(dir: &Path, run_id: &str, seq: u64) {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(dir.join("journal.db")))
+        .await
+        .expect("open the store");
+    let removed = sqlx::query("DELETE FROM results WHERE run_id = ?1 AND sequence = ?2")
+        .bind(run_id)
+        .bind(i64::try_from(seq).expect("a sequence"))
+        .execute(&pool)
+        .await
+        .expect("remove the result")
+        .rows_affected();
+    pool.close().await;
+    assert_eq!(removed, 1, "no recorded result of call {seq}");
+}
+
+/// #493, D1 of the architect's read of #566: in a batch, the run's end
+/// names the call whose result was not kept, not the lowest call the stop
+/// halted. The refund asks and the ping, gathered after it, is answered;
+/// the ping's payload is gone. The approved refund is not sent, and
+/// `run_finished` names the ping, as the answer does, whether the refund's
+/// request is found (a replay ends the run) or gone (the start sweep does).
+#[rstest::rstest]
+#[case::request_found(false)]
+#[case::request_gone(true)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_004_a_batchs_end_names_the_call_whose_payload_is_not_kept(#[case] request_gone: bool) {
+    let what = format!("request gone: {request_gone}");
+    let setup = Setup::with("code", "0s", "");
+    let (child, client) = setup.serve().await;
+    let answer = setup.past_plans(&client, "c1", REFUND_AND_PING).await;
+    let (run, id) = waiting(&answer);
+    stop(child, client).await;
+    let stored = chain(setup.path(), &run).await;
+    let refund = call_sequence(&stored, "svc.refund");
+    let ping = call_sequence(&stored, "svc.ping");
+    assert!(refund < ping, "{what}: {refund}, {ping}");
+    assert_eq!(results_of(&stored, ping), ["ok"], "{what}");
+    remove_result(setup.path(), &run, ping).await;
+    setup.approve(&id).await;
+    if request_gone {
+        remove_request(setup.path(), &id).await;
+    }
+
+    let (child, client) = setup.serve().await;
+    let answer = resume_run(&client, Some("c1"), &run).await;
+    stop(child, client).await;
+    assert_eq!(code_of(&answer), "journal_error", "{what}: {answer}");
+    assert_eq!(
+        answer["structuredContent"]["details"],
+        json!({"run_id": run, "seq": ping, "tool": "svc.ping", "cause": "result_not_kept"}),
+        "{what}: {answer}"
+    );
+    let ends = ends(setup.path(), &run).await;
+    assert_eq!(ends.len(), 1, "{what}: {ends:?}");
+    assert_eq!(ends[0]["code"], "journal_error", "{what}: {ends:?}");
+    assert_eq!(ends[0]["cause"], "result_not_kept", "{what}: {ends:?}");
+    assert_eq!(ends[0]["sequence"], json!(ping), "{what}: {ends:?}");
+    assert_eq!(setup.called("refund"), 0, "{what}: the refund was sent");
+    assert_eq!(setup.called("ping"), 1, "{what}: the ping's sends");
+}
