@@ -105,7 +105,12 @@ What the processes under test can reach of them:
 - When the suite ends, every process of `conformance` is killed: each
   round kills all of them at once (`kill -1` as that user), until none is
   left. If any outlives 20 rounds, the VM powers off with no result, and
-  the run fails.
+  the run fails. Cron is masked in the image, so no job of that user
+  starts after the kill.
+- Root then moves the home's `out` to a directory of its own
+  (`/var/lib/callgate-conformance`, mode 0700) before it tests it and
+  copies it, so nothing of `conformance` could swap it for a link in
+  between. A link under `out/` is copied as a link, never followed.
 - Only then is the results share mounted. Its mount point, `/mnt/results`,
   is root's, mode 0755. Once mounted, root makes the share's root
   `root:root`, mode 0755. So `conformance` cannot write it at any time:
@@ -142,9 +147,9 @@ is passed. A path the host cannot measure, such as one longer than the
 host's longest path (the VM can build one, a directory at a time), counts
 as past the limits: the VM is stopped with exit 3, said with the error's
 name, and its console is still kept. A run refuses to start when that
-reserve and its inputs would leave less than 8 GB free. It says the overlay's and the
-results' final sizes, and the results' entries, before the overlay is
-deleted. `CONFORMANCE_VM_FREE_BYTES`, `CONFORMANCE_VM_RESERVE_BYTES` and
+reserve and its inputs would leave less than 8 GB free. It says the
+overlay's and the results' final sizes, and the results' entries, before
+the overlay is deleted. `CONFORMANCE_VM_FREE_BYTES`, `CONFORMANCE_VM_RESERVE_BYTES` and
 `CONFORMANCE_VM_RESERVE_ENTRIES` set these figures for the tests; when one
 is set, the run says so. A gate run sets none of them.
 

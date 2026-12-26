@@ -693,7 +693,9 @@ def run(args: argparse.Namespace) -> int:
                 print(f"conformance-vm: overlay {size_text(disk.size)}, {said}", file=sys.stderr)
             if serial.is_file():
                 try:
-                    shutil.copy2(serial, results / "vm-serial.log")
+                    # At that name exactly: a directory there is an error,
+                    # not a place to copy into.
+                    shutil.copyfile(serial, results / "vm-serial.log")
                 except OSError as error:
                     print(
                         f"conformance-vm: the VM's console was not kept ({error_name(error)})",
@@ -705,17 +707,38 @@ def run(args: argparse.Namespace) -> int:
 
 # ---- the build -------------------------------------------------------------------------------
 
+# Nothing of `conformance` runs while root writes the results (G1 of the
+# architect's read of PR #543): each round kills every process of the user
+# at once (kill -1 as that user), until none is left. Past 20 rounds the VM
+# powers off with no result. Its variable: `console`, where it says so.
+KILLS = """\
+tries=0
+while pgrep -u conformance > /dev/null; do
+    if [ "$tries" -ge 20 ]; then
+        echo "callgate-conformance: processes of conformance outlived 20 kills" > "$console"
+        systemctl poweroff
+        exit 1
+    fi
+    runuser -u conformance -- kill -s KILL -- -1
+    tries=$((tries + 1))
+    sleep 0.5
+done
+"""
+
 # The boot script's last lines, run as root once nothing of `conformance`
 # runs and the results share is mounted, root's (G1 of the architect's read
-# of PR #543): every top-level name in the results is root's alone. What the
-# suite wrote goes into `out/`, unless its home's `out` is not a directory
-# of its own; the run's log beside it; and the run's exit code last, its
-# name removed first. Its variables: `home`, `results`, `log`, `code`.
+# of PR #543): every top-level name in the results is root's alone. The
+# home's `out` is first moved to a directory of root's (`held`), so nothing
+# of `conformance` can swap it between the test and the copy (C1 of tester
+# 2's delta read); it is copied into `out/` only when it is a directory of
+# its own. Then the run's log, and the run's exit code last, its name
+# removed first. Its variables: `home`, `held`, `results`, `log`, `code`.
 FINISH = """\
-rm -rf "$results/out" "$results/vm-run.log"
-if [ -d "$home/out" ] && [ ! -L "$home/out" ]; then
+rm -rf "$results/out" "$results/vm-run.log" "$held/out"
+mv "$home/out" "$held/out" 2> /dev/null
+if [ -d "$held/out" ] && [ ! -L "$held/out" ]; then
     mkdir "$results/out"
-    cp -R -P "$home/out/." "$results/out/"
+    cp -R -P "$held/out/." "$results/out/"
 fi
 cp "$log" "$results/vm-run.log"
 rm -rf "$results/exit-code"
@@ -730,15 +753,19 @@ BOOT_SCRIPT = (
     """\
 #!/bin/sh
 set -u
+console=/dev/console
 home=/home/conformance
 results=/mnt/results
 # The run's log, where `conformance` can neither write nor replace it.
 log=/var/log/callgate-conformance/run.log
+# Where root moves the home's `out` before it copies it (`FINISH`).
+held=/var/lib/callgate-conformance
 mkdir -p /mnt/inputs "$results"
 chown root:root "$results"
 chmod 0755 "$results"
+install -d -m 0700 "$held"
 if ! mount -t 9p -o trans=virtio,version=9p2000.L,ro inputs /mnt/inputs; then
-    echo "callgate-conformance: no inputs share" > /dev/console
+    echo "callgate-conformance: no inputs share" > "$console"
     systemctl poweroff
     exit 1
 fi
@@ -750,21 +777,11 @@ install -m 0755 /mnt/inputs/binaries/* /opt/callgate/bin/
 install -d -m 0700 "$(dirname "$log")"
 runuser -l conformance -c "/bin/sh /mnt/inputs/run.sh" > "$log" 2>&1
 code=$?
-# Nothing of `conformance` runs while root writes the results: each round
-# kills every process of the user at once (kill -1 as that user), up to 20.
-tries=0
-while pgrep -u conformance > /dev/null; do
-    if [ "$tries" -ge 20 ]; then
-        echo "callgate-conformance: processes of conformance outlived 20 kills" > /dev/console
-        systemctl poweroff
-        exit 1
-    fi
-    runuser -u conformance -- kill -s KILL -- -1
-    tries=$((tries + 1))
-    sleep 0.5
-done
+"""
+    + KILLS
+    + """\
 if ! mount -t 9p -o trans=virtio,version=9p2000.L results "$results"; then
-    echo "callgate-conformance: no results share" > /dev/console
+    echo "callgate-conformance: no results share" > "$console"
     systemctl poweroff
     exit 1
 fi
@@ -775,7 +792,7 @@ chmod 0755 "$results"
     + """\
 sync
 umount "$results"
-echo "callgate-conformance: run ended with $code" > /dev/console
+echo "callgate-conformance: run ended with $code" > "$console"
 systemctl poweroff
 """
 )
@@ -824,6 +841,9 @@ def user_data(pinned: dict) -> str:
         # build's record does not name (item 8 of the architect's read).
         "bootcmd:\n"
         "  - [systemctl, mask, --now, apt-daily.timer, apt-daily-upgrade.timer]\n"
+        # No job of `conformance` starts after a run's kill loop: cron is
+        # masked in the image (C1 of tester 2's delta read of #543).
+        "  - [systemctl, mask, --now, cron.service]\n"
         "write_files:\n"
         "  - path: /etc/callgate-conformance-vm\n"
         "    content: |\n"
