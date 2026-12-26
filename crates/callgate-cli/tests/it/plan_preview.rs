@@ -2619,3 +2619,179 @@ async fn app_001_a_script_that_ended_its_parser_is_refused_and_serve_and_its_wor
         }
     }
 }
+
+/// Waits until `path` exists, at most [`LIMIT`].
+async fn appears(path: &Path) {
+    let deadline = tokio::time::Instant::now() + LIMIT;
+    while !path.exists() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{} never appeared",
+            path.display()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// #567, the ruling on its reserve: a plan read takes a slot, one for each
+/// of the type checker's (the pool's size, 1 here), and the wait for it
+/// and the read together stay within the type check's bound, the smaller of
+/// 10 s and the run's `wall_ms`. A read is held in its slot by the test
+/// stage `plan_read`.
+///
+/// With the slot held, a second `execute_code` waits, and runs once the
+/// held read ends. With `wall_ms = 1500`, a second one is refused at its
+/// bound with `executor_unavailable` (the architect's ruling 8102432248:
+/// nothing ran, and the same script may be run again), and its run ends
+/// once; the held read's own bound passes too, and it is refused the same
+/// way, its run ended once. Its thread keeps the slot until it ends; then
+/// the slot is free again, and the next script runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_001_a_plan_read_waits_for_a_slot_within_the_type_checks_bound_and_is_refused_past_it()
+{
+    let approvals = "[approvals]\nchannels = [\"terminal\"]\ntimeout = \"60s\"\n";
+
+    // A wait, then the read.
+    let setup = Setup::with_approvals(approvals, "[execute]\npool_size = 1\n", "");
+    let hold = format!("hold:plan_read:{}", setup.path().display());
+    let (child, client) = setup.serve(&[("CALLGATE_TEST_STORE", &hold)]).await;
+    let first = script_in_background(&client, "print('first')\n");
+    appears(&setup.path().join("plan_read-held")).await;
+    let second = script_in_background(&client, "print('second')\n");
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert!(
+        !second.is_finished(),
+        "the second read did not wait for the slot"
+    );
+    std::fs::write(setup.path().join("plan_read-release"), b"").expect("release");
+    for (handle, printed) in [(first, "first"), (second, "second")] {
+        let answer = result_of(&handle.await.expect("the call"));
+        assert!(answer.to_string().contains(printed), "{printed}: {answer}");
+    }
+    stop(child, client).await;
+
+    // Past the bound.
+    let setup = Setup::with_approvals(
+        approvals,
+        "[execute]\npool_size = 1\n\n[execute.limits]\nwall_ms = 1500\n",
+        "",
+    );
+    let hold = format!("hold:plan_read:{}", setup.path().display());
+    let (child, client) = setup.serve(&[("CALLGATE_TEST_STORE", &hold)]).await;
+    let held = script_in_background(&client, "print('held')\n");
+    appears(&setup.path().join("plan_read-held")).await;
+    let busy = "executor_unavailable: callgate is reading as many scripts as it reads at \
+                once, so the script did not start. Nothing ran and nothing was sent. Run the \
+                script again.";
+    let asked = std::time::Instant::now();
+    let refused = run(&client, "print('refused')\n").await;
+    let took = asked.elapsed();
+    assert_eq!(
+        refused["structuredContent"]["code"], "executor_unavailable",
+        "{refused}"
+    );
+    // At `wall_ms`, not at the type check's 10 s.
+    assert!(
+        took >= Duration::from_millis(1500) && took < Duration::from_secs(9),
+        "refused after {took:?}"
+    );
+    let text = refused["content"][0]["text"].as_str().expect("text");
+    assert!(text.starts_with(busy), "{text}");
+    let refused_run = refused["structuredContent"]["details"]["run_id"]
+        .as_str()
+        .expect("the refused run's id")
+        .to_owned();
+    let held = result_of(&held.await.expect("the call"));
+    assert_eq!(
+        held["structuredContent"]["code"], "executor_unavailable",
+        "{held}"
+    );
+    let text = held["content"][0]["text"].as_str().expect("text");
+    assert!(text.starts_with(busy), "{text}");
+    let held_run = held["structuredContent"]["details"]["run_id"]
+        .as_str()
+        .expect("the held run's id")
+        .to_owned();
+    std::fs::write(setup.path().join("plan_read-release"), b"").expect("release");
+    let deadline = tokio::time::Instant::now() + LIMIT;
+    let next = loop {
+        let next = run(&client, "print('next')\n").await;
+        if next.to_string().contains("next") || tokio::time::Instant::now() > deadline {
+            break next;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert!(
+        next.to_string().contains("next"),
+        "the slot came back: {next}"
+    );
+    stop(child, client).await;
+    let entries = crate::support::journal_entries(setup.path()).await;
+    for run_id in [&refused_run, &held_run] {
+        let ends = entries
+            .iter()
+            .filter(|e| &e.run_id == run_id && e.kind == callgate_journal::EntryKind::RunFinished)
+            .count();
+        assert_eq!(ends, 1, "run {run_id} ends once");
+    }
+}
+
+/// #567, the stop: with the one slot held (the test stage `plan_read`)
+/// and a second script waiting for it, `serve`'s stop (SIGTERM) refuses
+/// both reads at once, with #383's `executor_unavailable` ("callgate is
+/// stopping, so the script did not start"; the architect's ruling
+/// 8102432248). Each of the two runs ends once, with that code, while the
+/// stop waits for its runs: the
+/// journal is still open, and the held read's thread is still held. Then
+/// the thread is let go, and `serve` exits by itself, with 0.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_001_plan_reads_under_way_when_serve_stops_are_refused_and_their_runs_end_once() {
+    let approvals = "[approvals]\nchannels = [\"terminal\"]\ntimeout = \"60s\"\n";
+    let setup = Setup::with_approvals(approvals, "[execute]\npool_size = 1\n", "");
+    let hold = format!("hold:plan_read:{}", setup.path().display());
+    let (mut child, client) = setup.serve(&[("CALLGATE_TEST_STORE", &hold)]).await;
+    let held = script_in_background(&client, "print('held')\n");
+    appears(&setup.path().join("plan_read-held")).await;
+    let waiting = script_in_background(&client, "print('waiting')\n");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!waiting.is_finished(), "the second read did not wait");
+    crate::durable_resume::sigterm(&child);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let ended = loop {
+        let entries = crate::support::journal_entries(setup.path()).await;
+        let runs: std::collections::BTreeSet<String> = entries
+            .iter()
+            .filter(|e| e.kind == callgate_journal::EntryKind::RunStarted)
+            .map(|e| e.run_id.clone())
+            .collect();
+        let ends: Vec<&callgate_journal::Entry> = entries
+            .iter()
+            .filter(|e| e.kind == callgate_journal::EntryKind::RunFinished)
+            .collect();
+        if runs.len() == 2 && ends.len() >= 2 {
+            break (runs, ends.into_iter().cloned().collect::<Vec<_>>());
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the runs did not end within 15 s of the stop: {} started, {} ended",
+            runs.len(),
+            ends.len()
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    std::fs::write(setup.path().join("plan_read-release"), b"").expect("release");
+    crate::durable_resume::exited_in_order(&mut child, "serve").await;
+    held.abort();
+    waiting.abort();
+    drop(client);
+    let (runs, ends) = ended;
+    for run_id in &runs {
+        let mine: Vec<&callgate_journal::Entry> =
+            ends.iter().filter(|e| &e.run_id == run_id).collect();
+        assert_eq!(mine.len(), 1, "run {run_id} ends once: {mine:?}");
+        assert_eq!(
+            mine[0].data["code"], "executor_unavailable",
+            "{run_id}: {mine:?}"
+        );
+    }
+}

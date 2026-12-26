@@ -2437,6 +2437,61 @@ async fn app_001_an_approved_plan_wait_runs_its_script_once_by_resume_run() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_001_an_approved_plan_wait_whose_read_passes_its_bound_ends_nothing_and_runs_once_later()
+ {
+    // #567: approved, the stored wait's `resume_run` reads its plan again
+    // in a slot, which the test stage `plan_read` holds past the type
+    // check's bound (10 s). Nothing ends and no worker runs: its claimer
+    // has journaled and counted the plan's answer, stores its records,
+    // ends its claim at once and answers `run_resuming` with
+    // `retry_after_ms` 0 (the architect's ruling 8102432248). Released, the
+    // same `resume_run` claims the run again at once and runs the script
+    // once, under the plan, to its end; the journal holds the plan's answer
+    // once.
+    let setup = Setup::new("0s");
+    let stages = setup.path().join("stages");
+    std::fs::create_dir_all(&stages).expect("the stages' directory");
+    let release = stages.join("plan_read-release");
+    let hold = format!("hold:plan_read:{}", stages.display());
+    let (child, client) = setup.serve_with(&[("CALLGATE_TEST_STORE", &hold)]).await;
+    // The script's own read goes through; the resume's is held.
+    std::fs::write(&release, b"").expect("release");
+    let (run, requests) = pending_run(&send(&client, Some("c1"), PLANNED).await);
+    setup.approve(&requests[0]).await;
+    std::fs::remove_file(&release).expect("hold the next read");
+    let refused = call(&client, Some("c1"), "resume_run", json!({"run_id": run})).await;
+    let before = made(&setup);
+    std::fs::write(&release, b"").expect("release");
+    let resumed = call(&client, Some("c1"), "resume_run", json!({"run_id": run})).await;
+    stop(child, client).await;
+    assert_eq!(code_of(&refused), "run_resuming", "{refused}");
+    assert_eq!(
+        refused["structuredContent"]["details"]["retry_after_ms"],
+        json!(0),
+        "{refused}"
+    );
+    assert!(
+        refused
+            .to_string()
+            .contains("its script could not be read again in time"),
+        "{refused}"
+    );
+    assert_eq!(before, (0, 0), "a worker ran before its plan was read");
+    ran(&resumed, &run);
+    assert_eq!(made(&setup), (1, 1), "the script ran twice");
+    assert_eq!(
+        refunds_allowed_by(setup.path(), &run).await,
+        [json!("plan")]
+    );
+    let approvals = crate::support::journal_entries(setup.path())
+        .await
+        .into_iter()
+        .filter(|e| e.run_id == run && e.kind == callgate_journal::EntryKind::Approval)
+        .count();
+    assert_eq!(approvals, 1, "the plan's answer is journaled once");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_006_an_approved_plan_wait_runs_once_for_the_identical_script() {
     // #397, criteria 2 and 3: approved, the identical script in the same
     // conversation continues the stored wait: the same run, under the
