@@ -1731,6 +1731,93 @@ mod tests {
         );
     }
 
+    const MIT_TEXT: &str = "MIT License\n\nCopyright (c) 2026 The Authors\n\n\
+        Permission is hereby granted, free of charge, to any person obtaining a copy of this \
+        software and associated documentation files (the \"Software\"), to deal in the Software \
+        without restriction, including without limitation the rights to use, copy, modify, \
+        merge, publish, distribute, sublicense, and/or sell copies of the Software, and to \
+        permit persons to whom the Software is furnished to do so, subject to the following \
+        conditions:\n\nThe above copyright notice and this permission notice shall be included \
+        in all copies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED \
+        \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED.\n";
+
+    /// A made-up crate's package in `dir`, under `license`, with `files`.
+    fn made_up_crate(dir: &Path, name: &str, license: &str, files: &[(&str, &str)]) -> PathBuf {
+        let crate_dir = dir.join(format!("{name}-0.1.0"));
+        fs::create_dir_all(&crate_dir).expect("the crate's directory");
+        fs::write(
+            crate_dir.join("Cargo.toml"),
+            format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nlicense = \"{license}\"\n"),
+        )
+        .expect("Cargo.toml");
+        for (path, text) in files {
+            fs::write(crate_dir.join(path), text).expect("a license file");
+        }
+        crate_dir
+    }
+
+    const MIT_OR_APACHE: &str = "accepted = [\"MIT\", \"Apache-2.0\"]\n";
+
+    /// A packaged license file that holds no license text counts as none,
+    /// and fails the generation by crate name (the architect's answer
+    /// 8091877346 on #451): here a file whose whole content is a relative
+    /// path, a link written out as text (sqlx-core 0.9.0's LICENSE-APACHE is
+    /// `../../LICENSE-APACHE`). The path is longer than 256 bytes, so the
+    /// length rule does not decide it; the crate's MIT text, the one it is
+    /// taken under, is whole.
+    #[test]
+    fn exe_005_a_license_file_that_is_a_relative_path_holds_no_text() {
+        let dir = tempfile::tempdir().expect("a crates directory");
+        let link = format!("{}LICENSE-APACHE\n", "../".repeat(90));
+        assert!(link.len() > 256);
+        let whole = made_up_crate(
+            dir.path(),
+            "whole",
+            "MIT OR Apache-2.0",
+            &[("LICENSE-MIT", MIT_TEXT)],
+        );
+        assert_eq!(
+            crate_license_problems(&whole, MIT_OR_APACHE),
+            Vec::<String>::new()
+        );
+        let linked = made_up_crate(
+            dir.path(),
+            "linked",
+            "MIT OR Apache-2.0",
+            &[("LICENSE-MIT", MIT_TEXT), ("LICENSE-APACHE", &link)],
+        );
+        let problems = crate_license_problems(&linked, MIT_OR_APACHE);
+        assert!(
+            problems.iter().any(|p| p.starts_with("linked 0.1.0: ")
+                && p.contains("LICENSE-APACHE")
+                && p.contains("relative path")),
+            "{problems:?}"
+        );
+    }
+
+    /// The same rule's other shape: a license file shorter than 256 bytes
+    /// holds no license text, whatever words it has.
+    #[test]
+    fn exe_005_a_license_file_under_256_bytes_holds_no_text() {
+        let dir = tempfile::tempdir().expect("a crates directory");
+        let short = "Licensed under the Apache License, Version 2.0: see \
+                     https://www.apache.org/licenses/LICENSE-2.0 for its text.\n";
+        assert!(short.len() < 256);
+        let crate_dir = made_up_crate(
+            dir.path(),
+            "short",
+            "MIT OR Apache-2.0",
+            &[("LICENSE-MIT", MIT_TEXT), ("LICENSE-APACHE", short)],
+        );
+        let problems = crate_license_problems(&crate_dir, MIT_OR_APACHE);
+        assert!(
+            problems.iter().any(|p| p.starts_with("short 0.1.0: ")
+                && p.contains("LICENSE-APACHE")
+                && p.contains(&format!("{} bytes", short.len()))),
+            "{problems:?}"
+        );
+    }
+
     /// #451, `notices --check`: a file that differs names the crates whose
     /// texts differ, not the whole file.
     #[test]
