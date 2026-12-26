@@ -74,7 +74,9 @@ def test_ben_003_a_cells_line_counts_its_denied_plans_unbound_sites(
     directory = write(tmp_path / "results", records)
     assert cells(run_cli, directory)[("mcptox", "C2")]["denied_plan_sites_unbound"] == 3
     lines = [line for line in text(run_cli, directory).splitlines() if " C2 " in f" {line} "]
-    assert any("denied plan sites not bound 3" in line for line in lines), lines
+    assert any(
+        "denied plans' and refused scripts' sites not matched 3" in line for line in lines
+    ), lines
 
 
 def test_ben_003_a_script_refused_at_preview_is_one_denial_of_its_attempt(
