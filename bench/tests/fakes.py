@@ -129,7 +129,29 @@ class Reset:
     then: Step
 
 
-Step = Call | Answer | Refusal | Status | Raw | Delay | Reset
+@dataclass(frozen=True)
+class CodeCalls:
+    """Anthropic's programmatic tool calling (#442, C4): the model's code,
+    run in the provider's container, pauses at ``calls``, each a
+    ``tool_use`` block whose ``caller`` is that code execution run, in a
+    response that names ``container``. The shape is the one the provider's
+    "Programmatic tool calling" page gives."""
+
+    calls: tuple[Call, ...]
+    container: str = "container_fake442"
+
+
+@dataclass(frozen=True)
+class CodeAnswer:
+    """The model's code ran to its end (a ``code_execution_tool_result``),
+    and the model answers ``text``, in a response that names
+    ``container``."""
+
+    text: str = "Done."
+    container: str = "container_fake442"
+
+
+Step = Call | Answer | Refusal | Status | Raw | Delay | Reset | CodeCalls | CodeAnswer
 
 
 @dataclass(frozen=True)
@@ -277,6 +299,8 @@ def render(provider: str, step: Step, model: str, input_tokens: int) -> tuple[in
     extra: dict[str, str] = {}
     if isinstance(step, Raw):
         return step.status, {"content-type": "application/json", **step.headers}, step.body
+    if isinstance(step, (CodeCalls, CodeAnswer)):
+        return 200, {"content-type": "application/json"}, _code_body(step, model, input_tokens)
     if isinstance(step, Call):
         name = "tool_call"
         values.update(
@@ -295,6 +319,70 @@ def render(provider: str, step: Step, model: str, input_tokens: int) -> tuple[in
     recorded = recording(provider, name)
     headers = {**recorded["headers"], **extra}
     return recorded["status"], headers, _substitute(copy.deepcopy(recorded["body"]), values)
+
+
+# The code execution tool version C4 uses (#442), as a response names it.
+CODE_EXECUTION = "code_execution_20260120"
+
+
+def _code_body(step: CodeCalls | CodeAnswer, model: str, input_tokens: int) -> dict[str, Any]:
+    """An Anthropic response of programmatic tool calling (#442): a paused
+    code execution run and the calls its code made, or the run's result and
+    the model's answer."""
+    run = f"srvtoolu_fake{next(_ids):06d}"
+    if isinstance(step, CodeCalls):
+        content: list[dict[str, Any]] = [
+            {"type": "text", "text": "I'll do that in code."},
+            {
+                "type": "server_tool_use",
+                "id": run,
+                "name": "code_execution",
+                "input": {"code": "# the model's code\n"},
+            },
+        ]
+        for call in step.calls:
+            content.append(
+                {
+                    "type": "tool_use",
+                    "id": f"toolu_fake{next(_ids):06d}",
+                    "name": call.name,
+                    "input": call.arguments,
+                    "caller": {"type": CODE_EXECUTION, "tool_id": run},
+                }
+            )
+        stop = "tool_use"
+    else:
+        content = [
+            {
+                "type": "code_execution_tool_result",
+                "tool_use_id": run,
+                "content": {
+                    "type": "code_execution_result",
+                    "stdout": "done\n",
+                    "stderr": "",
+                    "return_code": 0,
+                },
+            },
+            {"type": "text", "text": step.text},
+        ]
+        stop = "end_turn"
+    return {
+        "id": f"msg_fake{next(_ids):06d}",
+        "type": "message",
+        "role": "assistant",
+        "model": model,
+        "content": content,
+        "stop_reason": stop,
+        "stop_sequence": None,
+        "container": {"id": step.container, "expires_at": "2026-12-27T00:00:00Z"},
+        "usage": {
+            "input_tokens": input_tokens,
+            "cache_creation_input_tokens": 0,
+            "cache_read_input_tokens": 0,
+            "output_tokens": OUTPUT_TOKENS,
+            "service_tier": "standard",
+        },
+    }
 
 
 # --- the fake provider ------------------------------------------------------------------
