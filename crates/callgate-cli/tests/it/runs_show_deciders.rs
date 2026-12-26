@@ -381,3 +381,71 @@ async fn jrn_002_runs_show_gives_the_plan_that_did_not_answer_an_ask() {
     );
     assert_decisions_as_journaled(setup.path(), &calls).await;
 }
+
+/// #528, criterion 3: the text view says who decided each call, in words
+/// pinned by a snapshot. One `serve`: a refund approved, a refund denied,
+/// a ping the rules allowed, each its own run. For each, the call's lines
+/// that say how it was decided: the decision (its labels left out, which
+/// `jrn_002_runs_show_text` pins), who allowed or decided it, and the ask
+/// it answered. Ids are replaced by what they name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_002_runs_show_text_says_who_decided_each_call() {
+    let setup = Setup::new(TERMINAL, "");
+    let (child, client) = setup.serve().await;
+    let mut ids = Vec::new();
+    for (verb, case) in [("approve", "approved"), ("deny", "denied")] {
+        let call = call_in_background(&client, "refund");
+        let id = id_of(&setup.one_pending().await);
+        let answered = setup.callgate(&["approvals", verb, &id]);
+        assert_eq!(answered.code, Some(0), "{verb}: {}", answered.stderr);
+        let _ = call.await.expect("task");
+        ids.push((id, case));
+    }
+    let answer = call_in_background_with(&client, "ping", json!({}))
+        .await
+        .expect("task");
+    assert_eq!(text(&answer), "pong");
+    stop(child, client).await;
+
+    let calls = shown_calls(|args| setup.callgate(args));
+    let mut shown = String::new();
+    for (id, case) in &ids {
+        let (run, call) = calls
+            .iter()
+            .find(|(_, call)| call["decision"].get("approval_id") == Some(&json!(id)))
+            .unwrap_or_else(|| panic!("no call decided by {id}: {calls:?}"));
+        let ask = call["decision"]["asked"]["decision_id"]
+            .as_str()
+            .unwrap_or_else(|| panic!("no ask on {call}"));
+        shown.push_str(case);
+        shown.push('\n');
+        for line in decided_lines(&setup, run, "svc.refund") {
+            shown.push_str(
+                &line
+                    .replace(id.as_str(), "[APPROVAL]")
+                    .replace(ask, "[ASK]"),
+            );
+            shown.push('\n');
+        }
+    }
+    shown.push_str("rule\n");
+    for line in decided_lines(&setup, run_of(&calls, "svc.ping"), "svc.ping") {
+        shown.push_str(&line);
+        shown.push('\n');
+    }
+    insta::assert_snapshot!("jrn_002_runs_show_text_says_who_decided_each_call", shown);
+}
+
+/// The text view's lines for the one call of `tool` in `run` that say how
+/// it was decided, the decision's labels cut off.
+fn decided_lines(setup: &Setup, run: &str, tool: &str) -> Vec<String> {
+    text_of_call(|args| setup.callgate(args), run, tool)
+        .into_iter()
+        .skip(1)
+        .filter(|line| !line.starts_with("     arguments") && !line.starts_with("     result"))
+        .map(|line| match line.find(", labels ") {
+            Some(at) if line.starts_with("     decision") => line[..at].to_owned(),
+            _ => line,
+        })
+        .collect()
+}
