@@ -20,3 +20,10 @@
   count it reached, which the host reads strictly; the sandbox protocol goes to version 5 for it,
   so a worker and a host of different versions refuse each other at the handshake. A `too_deep`
   failure now also names no depth deeper than a script of 1 MiB can be.
+- What the scan does not bound: it counts the shapes that nest, and a chain it does not count
+  still reaches the parse. At 1 MiB a `yield` list (`x = yield 1, yield 1, …`) holds 196 MiB
+  more than a plain script in a release worker before its depth is refused, and a chain of
+  `lambda`s at the most steps the scan passes holds 40 MiB more. Such a chain can still end the
+  worker, or the host's plan extractor in `serve`, when the parser drops a deep subtree while it
+  parses; that is open until one token bound covers every path (#567). A 1 MiB run of short
+  statements, which nests nothing, ends at the worker's memory limit.
