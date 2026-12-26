@@ -597,6 +597,7 @@ impl Scripts {
             stubs,
             names,
             parameters,
+            positions: _,
             listing,
             ..
         } = tools;
