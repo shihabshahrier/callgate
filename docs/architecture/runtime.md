@@ -263,16 +263,24 @@ The model gets `limit_exceeded` (errors.md), naming the limit and its configured
 
 ## Serve's start (#441)
 
-`serve --stdio` reads its first request only after its start has returned. A start that never returns is a server that never answers `initialize`, and says nothing. Each step of the start that waits on something outside the process runs under a limit of its own. Past it, the start ends: `serve` exits non-zero with one line that names the step and the limit. What the step had started ends with it: a schema worker, or the script workers warmed before the sweep. Nothing is retried, and no limit is configurable yet.
+`serve --stdio` reads its first request only after its start has returned. A start that never returns is a server that never answers `initialize`, and says nothing. So each step of the start that waits on something outside the process runs under a limit of its own.
 
-| Step | Limit | Why this limit |
-|---|---|---|
-| The secrets backend: its open; the servers' secrets; callgate's own keys; the telemetry headers' and the callback's secrets | 30 s (`SECRETS_LIMIT`) | A keychain can wait on a locked keyring, or on a secret service that never answers. The backend's own open runs on a blocking thread, so the limit holds it. |
-| The journal: its store's open and setup; the lock's pins in it; the sweep of grants that ended | 30 s (`JOURNAL_LIMIT`) | Each statement waits at most the store's busy timeout (5 s) for another process's lock on the same store, and the setup runs several statements. |
-| The schema worker's start | 20 s (`SCHEMA_WORKER_LIMIT`) | Its ready handshake is already held to 10 s, and starting the process comes before it. |
-| The sweep of stored runs refused while `serve` was down | 60 s (`SWEEP_LIMIT`) | It makes a read and an end per stored run, through the journal. Past the limit no request is answered at all, so no run the sweep could not end is answered as waiting (fail closed). The next start sweeps again. |
+- **The limit is the whole step's.** A step's parts share it: each part runs under what is left of it. So the longest a start can run before it ends is the four limits added up, **140 s**.
+- **Past a limit, the start ends.** `serve` exits non-zero with one line naming the step, the part it ended in and the step's limit: `serve did not start: <step> did not end within its limit of <n> s (at <part>)`. The secrets step adds what a person can do: "if the keychain is locked, unlock it and start again".
+- **What the start had made is dropped**, and ends with it: the store, a schema worker, the script workers warmed before the sweep, and the approval callback's listener. The listener is held in a guard that stops it when the start's parts are dropped, so a failed start leaves nothing listening.
+- **A thread blocked in the platform's keychain** ends only with the process, which `callgate serve` exits (`shutdown_background`).
+- Nothing is retried, and no limit is configurable yet.
 
-The constants are in `crates/callgate/src/start.rs`. Each step's duration is logged at `debug` (`step`, `took_ms`). A start that took longer than 5 s (`SLOW_START`) says so at `info`, naming its slowest step (`slowest`, `slowest_ms`).
+| Step | Its parts (`at <part>`) | Limit | Why this limit |
+|---|---|---|---|
+| The secrets backend | its open (`open`), callgate's keys (`approval_key`, `journal_mac_key`, `result_key`, `resume_key`), the telemetry headers' secrets (`telemetry`), the callback's secret (`callback_secret`) | 30 s (`SECRETS_LIMIT`) | A keychain can wait on a locked keyring, or on a secret service that never answers. The backend's own open runs on a blocking thread, so the limit holds it. |
+| The journal | the store's open and setup (`store`), with the wait for `<journal>.lock` while another process moves the old journal; the lock's pins (`pins`); the sweep of grants that ended (`grants`) | 30 s (`JOURNAL_LIMIT`) | Each statement waits at most the store's busy timeout (5 s) for another process's lock on the same store, and the setup runs several statements. The old journal's lock is tried every 50 ms on the runtime, so the limit ends that wait too. |
+| The schema worker's start | `start` | 20 s (`SCHEMA_WORKER_LIMIT`) | Its ready handshake is already held to 10 s, and starting the process comes before it. |
+| The sweep of stored runs refused while `serve` was down | `code`, or `passthrough` | 60 s (`SWEEP_LIMIT`) | It makes a read and an end per stored run, through the journal. Past the limit, no request is answered at all, so no run the sweep could not end is answered as waiting (fail closed). The next start sweeps again. |
+
+The constants are in `crates/callgate/src/start.rs`.
+
+When the start ends, each step's whole time is logged at `debug`, one line a step (`step`, `took_ms`). A start that ends at a limit logs the step it ended in. A start that took longer than 5 s (`SLOW_START`) says so at `info`, naming its slowest step (`slowest`, `slowest_ms`).
 
 These were the waits with no bound when `serve` did not answer `initialize` within 60 s in CI run 51415959238. That run cannot tell which one it was, but each now ends the start with its own name.
 

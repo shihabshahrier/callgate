@@ -75,6 +75,15 @@ impl Step {
         }
     }
 
+    /// What a person can do about the step, after its exit line (R4 of the
+    /// architect's read of #562).
+    const fn hint(self) -> &'static str {
+        match self {
+            Step::Secrets => ": if the keychain is locked, unlock it and start again",
+            Step::Journal | Step::SchemaWorker | Step::Sweep => "",
+        }
+    }
+
     /// The step's limit.
     fn limit(self) -> Duration {
         #[cfg(feature = "test-hooks")]
@@ -90,11 +99,12 @@ impl Step {
     }
 }
 
-/// How long each step of one start took, from when it began.
+/// How long each step of one start has taken, its parts added up, from when
+/// the start began.
 #[derive(Debug)]
 pub(crate) struct Steps {
     began: Instant,
-    took: Mutex<Vec<(Step, Duration)>>,
+    spent: Mutex<Vec<(Step, Duration)>>,
 }
 
 impl Steps {
@@ -102,59 +112,93 @@ impl Steps {
     pub(crate) fn new() -> Steps {
         Steps {
             began: Instant::now(),
-            took: Mutex::new(Vec::new()),
+            spent: Mutex::new(Vec::new()),
         }
     }
 
-    /// `work`, one part of `step`, under the step's limit: its result, or
-    /// an error that names the step and the limit when it passes it. What
-    /// `work` holds is dropped then, child processes included.
+    fn spent(&self) -> std::sync::MutexGuard<'_, Vec<(Step, Duration)>> {
+        self.spent
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The time `step` has taken so far, its parts added up, and whether
+    /// it has run before.
+    fn taken(&self, step: Step) -> Option<Duration> {
+        self.spent()
+            .iter()
+            .find(|(seen, _)| *seen == step)
+            .map(|(_, taken)| *taken)
+    }
+
+    /// `work`, one part of `step` (at `site`, the part's name in logs, the
+    /// exit line and the test hooks), under what is left of the step's
+    /// limit: a step's limit is the whole step's, its parts added up (R1 of
+    /// the architect's read of #562). Its result, or, when the step passes
+    /// its limit, an error that names the step, the part and the limit.
+    /// What `work` holds is dropped then, child processes included.
     pub(crate) async fn run<T>(
         &self,
         step: Step,
+        site: &'static str,
         work: impl Future<Output = Result<T, ServeError>>,
     ) -> Result<T, ServeError> {
-        let began = Instant::now();
+        let before = self.taken(step);
         let limit = step.limit();
-        let done = tokio::time::timeout(limit, hooks::held(step, work)).await;
+        let left = limit.saturating_sub(before.unwrap_or_default());
+        let began = Instant::now();
+        let done =
+            tokio::time::timeout(left, hooks::held(step, site, before.is_none(), work)).await;
         let took = began.elapsed();
-        self.took
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push((step, took));
-        tracing::debug!(
-            step = %step.key(),
-            took_ms = millis(took),
-            "a step of serve's start ended",
-        );
-        done.map_err(|_| {
-            ServeError::new(format!(
-                "serve did not start: {} did not end within its limit of {}",
-                step.said(),
-                seconds(limit)
-            ))
-        })?
+        let whole = {
+            let mut spent = self.spent();
+            match spent.iter_mut().find(|(seen, _)| *seen == step) {
+                Some((_, taken)) => {
+                    *taken += took;
+                    *taken
+                }
+                None => {
+                    spent.push((step, took));
+                    took
+                }
+            }
+        };
+        match done {
+            Ok(result) => result,
+            Err(_) => {
+                tracing::debug!(
+                    step = %step.key(),
+                    site,
+                    took_ms = millis(whole),
+                    "a step of serve's start ended at its limit",
+                );
+                Err(ServeError::new(format!(
+                    "serve did not start: {} did not end within its limit of {} (at {site}){}",
+                    step.said(),
+                    seconds(limit),
+                    step.hint()
+                )))
+            }
+        }
     }
 
-    /// The start is done: past [`SLOW_START`], it says so, naming the step
-    /// that took longest (its parts added up).
+    /// The start is done: each step's whole time at `debug`, one line a
+    /// step, and past [`SLOW_START`], a line at `info` naming the step that
+    /// took longest.
     pub(crate) fn done(&self) {
         let whole = self.began.elapsed();
+        let spent = self.spent();
+        for (step, taken) in spent.iter() {
+            tracing::debug!(
+                step = %step.key(),
+                took_ms = millis(*taken),
+                "a step of serve's start ended",
+            );
+        }
         if whole <= SLOW_START {
             return;
         }
-        let took = self
-            .took
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut by_step: Vec<(Step, Duration)> = Vec::new();
-        for (step, part) in took.iter() {
-            match by_step.iter_mut().find(|(seen, _)| seen == step) {
-                Some((_, sum)) => *sum += *part,
-                None => by_step.push((*step, *part)),
-            }
-        }
-        if let Some((slowest, slowest_took)) = by_step.iter().max_by_key(|(_, sum)| *sum) {
+        if let Some((slowest, slowest_took)) = spent.iter().max_by_key(|(_, taken)| *taken) {
             tracing::info!(
                 took_ms = millis(whole),
                 slowest = %slowest.key(),
@@ -178,10 +222,12 @@ fn seconds(limit: Duration) -> String {
     }
 }
 
-/// Test hooks (test-hooks builds only): `CALLGATE_TEST_START_HOLD=<step>`
-/// holds that step after its work, for `CALLGATE_TEST_START_HOLD_MS`
-/// (an hour when unset), and touches `CALLGATE_TEST_START_HELD` when the
-/// hold begins; `CALLGATE_TEST_START_LIMIT_MS` is every step's limit.
+/// Test hooks (test-hooks builds only): `CALLGATE_TEST_START_HOLD` holds,
+/// after its work, each part it names, separated by commas: `<step>` for
+/// the step's first part, `<step>:<site>` for one part. Each is held for
+/// `CALLGATE_TEST_START_HOLD_MS` (an hour when unset), and
+/// `CALLGATE_TEST_START_HELD` is touched when a hold begins;
+/// `CALLGATE_TEST_START_LIMIT_MS` is every step's limit.
 #[cfg(feature = "test-hooks")]
 mod hooks {
     use std::future::Future;
@@ -201,9 +247,19 @@ mod hooks {
         millis("CALLGATE_TEST_START_LIMIT_MS")
     }
 
-    pub(super) async fn held<T>(step: Step, work: impl Future<Output = T>) -> T {
+    pub(super) async fn held<T>(
+        step: Step,
+        site: &str,
+        first: bool,
+        work: impl Future<Output = T>,
+    ) -> T {
         let done = work.await;
-        if std::env::var("CALLGATE_TEST_START_HOLD").as_deref() == Ok(step.key()) {
+        let named = std::env::var("CALLGATE_TEST_START_HOLD").unwrap_or_default();
+        let part = format!("{}:{site}", step.key());
+        let holds = named
+            .split(',')
+            .any(|held| (first && held == step.key()) || held == part);
+        if holds {
             if let Some(path) = std::env::var_os("CALLGATE_TEST_START_HELD") {
                 let _ = std::fs::write(path, step.key());
             }
@@ -220,7 +276,12 @@ mod hooks {
 
     use super::Step;
 
-    pub(super) async fn held<T>(_step: Step, work: impl Future<Output = T>) -> T {
+    pub(super) async fn held<T>(
+        _step: Step,
+        _site: &str,
+        _first: bool,
+        work: impl Future<Output = T>,
+    ) -> T {
         work.await
     }
 }

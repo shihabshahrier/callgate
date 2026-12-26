@@ -320,7 +320,7 @@ impl Service {
                 // run does below.
                 if let Some(suspensions) = &parts.suspensions {
                     steps
-                        .run(Step::Sweep, async {
+                        .run(Step::Sweep, "passthrough", async {
                             crate::script::end_refused_runs(&calls, suspensions).await;
                             Ok(())
                         })
@@ -354,7 +354,7 @@ impl Service {
                 // request finds one half-ended (A3 and A8 of the review of
                 // #280).
                 steps
-                    .run(Step::Sweep, async {
+                    .run(Step::Sweep, "code", async {
                         scripts.end_refused_runs(&calls).await;
                         Ok(())
                     })
@@ -539,6 +539,7 @@ pub(crate) async fn open(
     let secrets = steps
         .run(
             Step::Secrets,
+            "open",
             open_secrets(&loaded, &secrets_loaded, redaction || approvals || sealing),
         )
         .await?;
@@ -549,6 +550,7 @@ pub(crate) async fn open(
             steps
                 .run(
                     Step::Secrets,
+                    "approval_key",
                     key_ring(
                         store.as_ref(),
                         APPROVAL_KEY,
@@ -562,6 +564,7 @@ pub(crate) async fn open(
     let telemetry = steps
         .run(
             Step::Secrets,
+            "telemetry",
             start_telemetry(&loaded, secrets.as_deref(), &secrets_loaded, clock.clone()),
         )
         .await?;
@@ -575,7 +578,11 @@ pub(crate) async fn open(
     let mac_key = match (&secrets, redaction) {
         (Some(store), true) => Some(
             steps
-                .run(Step::Secrets, journal_mac_key(store.as_ref()))
+                .run(
+                    Step::Secrets,
+                    "journal_mac_key",
+                    journal_mac_key(store.as_ref()),
+                )
                 .await?,
         ),
         _ => None,
@@ -591,7 +598,11 @@ pub(crate) async fn open(
     let mut script_key = None;
     if let (Some(store), true) = (&secrets, sealing) {
         let key = steps
-            .run(Step::Secrets, host_key_value(store.as_ref(), RESULT_KEY))
+            .run(
+                Step::Secrets,
+                "result_key",
+                host_key_value(store.as_ref(), RESULT_KEY),
+            )
             .await?;
         let bytes = decode_key(RESULT_KEY, key.expose_secret())?;
         config = config.result_key(ResultKey::new(bytes));
@@ -605,6 +616,7 @@ pub(crate) async fn open(
             steps
                 .run(
                     Step::Secrets,
+                    "resume_key",
                     key_ring(
                         store.as_ref(),
                         RESUME_KEY,
@@ -626,6 +638,7 @@ pub(crate) async fn open(
         steps
             .run(
                 Step::Journal,
+                "store",
                 open_store(path, &loaded.path, loaded.journal.durability),
             )
             .await?,
@@ -641,7 +654,7 @@ pub(crate) async fn open(
             if loaded.approvals.channels.iter().any(|c| c == "callback") =>
         {
             let key = steps
-                .run(Step::Secrets, async {
+                .run(Step::Secrets, "callback_secret", async {
                     secret_store
                         .get(&settings.secret, None)
                         .await
@@ -716,7 +729,7 @@ pub(crate) async fn open(
     // The pins of the servers' tools (CON-004): a lock that does not parse
     // stops `serve`, naming the file and the place.
     let pending = steps
-        .run(Step::Journal, async {
+        .run(Step::Journal, "pins", async {
             PendingTools::open_serving(path, &store)
                 .await
                 .map_err(|error| {
@@ -764,7 +777,7 @@ pub(crate) async fn open(
     // A sweep that fails is said and the start goes on, as before; one
     // that does not end ends the start, as the journal's other steps do.
     steps
-        .run(Step::Journal, async {
+        .run(Step::Journal, "grants", async {
             match grants
                 .sweep_grants(callgate_proto::clock::now_ms(clock.as_ref()))
                 .await
@@ -799,6 +812,7 @@ pub(crate) async fn open(
     let schemas = steps
         .run(
             Step::SchemaWorker,
+            "start",
             start_schema_workers(schema_worker, secrets_loaded.clone()),
         )
         .await?;
