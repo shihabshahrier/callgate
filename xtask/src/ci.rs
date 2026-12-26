@@ -1028,6 +1028,52 @@ jobs:
         );
     }
 
+    /// #534 on `main` after #251: the harness tests run `callgate` from the
+    /// build job's `callgate-binaries.tar`, and `serve` finds its two workers
+    /// and its type checker beside itself (`beside_this_binary` in serve.rs).
+    /// So the build job builds each of them and `callgate`, and the tar packs
+    /// each, as the self-hosted bench job the shards replace built
+    /// `callgate-typecheck` for the harness too.
+    #[test]
+    fn ci_534_the_harness_binaries_are_every_one_serve_finds_beside_itself() {
+        let serve = std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../crates/callgate/src/serve.rs"),
+        )
+        .expect("read serve.rs");
+        let beside: Vec<&str> = serve
+            .split("beside_this_binary(\"")
+            .skip(1)
+            .filter_map(|rest| rest.split_once('"').map(|(name, _)| name))
+            .collect();
+        assert!(beside.contains(&"callgate-typecheck"), "{beside:?}");
+        let commands: Vec<String> = ci_yml_commands()
+            .into_iter()
+            .filter(|c| c.job == "build")
+            .map(|c| c.command)
+            .collect();
+        let words = |prefix: &str| -> Vec<String> {
+            commands
+                .iter()
+                .find(|c| c.starts_with(prefix))
+                .unwrap_or_else(|| panic!("the build job runs no `{prefix}…`: {commands:?}"))
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect()
+        };
+        let built = words("cargo build ");
+        let packed = words("tar -cf callgate-binaries.tar ");
+        for name in std::iter::once("callgate").chain(beside.iter().copied()) {
+            assert!(
+                built.windows(2).any(|w| w[0] == "--bin" && w[1] == name),
+                "the build job does not build {name}: {built:?}"
+            );
+            assert!(
+                packed.iter().any(|w| w == name),
+                "the tar does not pack {name}: {packed:?}"
+            );
+        }
+    }
+
     /// How this machine runs a `ci.yml` command: zizmor through `uvx`, with
     /// the default output instead of GitHub's annotation format.
     fn local_equivalent(command: &str) -> String {
