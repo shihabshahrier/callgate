@@ -56,6 +56,7 @@ mod pinning;
 mod plan_preview;
 mod plan_wait_denials;
 mod policy_test;
+mod position_redaction;
 mod presets;
 mod progress;
 #[cfg(unix)]
