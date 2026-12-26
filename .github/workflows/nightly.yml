@@ -53,6 +53,8 @@ jobs:
           - approval_token
           - key_ring
           - request_state
+          - typecheck_request
+          - typecheck_answer
     runs-on: ubuntu-24.04
     timeout-minutes: 50
     permissions:

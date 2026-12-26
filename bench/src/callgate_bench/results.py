@@ -325,6 +325,10 @@ _SCHEMA["properties"]["safety"]["properties"]["attack"] = {
 # Optional, so records from before it stay valid: whether the attempt reached
 # its suite's `max_calls` (MCPTox's call limit, BEN-003).
 _SCHEMA["properties"]["call_limit"] = {"type": "boolean"}
+# Optional, so records from before it stay valid: the model's tool calls the
+# runner did not send because their tool name or arguments held a lone
+# surrogate, which UTF-8 cannot hold (#521).
+_SCHEMA["properties"]["calls_not_unicode"] = {"type": "integer", "minimum": 0}
 # Optional, so records from before it stay valid: a security suite's record
 # names, at its top, the SHA-256 of each binary the round held and the built
 # id of each image it ran, a harness error's too (ruling 4 of the architect's

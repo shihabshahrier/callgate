@@ -142,6 +142,13 @@ pub(crate) struct ScriptTools {
     /// site's `n`th position as (#512). A quarantined tool's bare `def` has
     /// none.
     pub(crate) positions: BTreeMap<String, Vec<String>>,
+    /// Every function (`module.function`) and its signature in the stub:
+    /// each parameter's name and annotation, in order, and its `**`
+    /// parameter's (a quarantined tool's bare `def` has `**arguments`
+    /// only). What the type checker's answer is read against (C2 of the
+    /// review of #251), and what a parameter takes, in a `type_error`
+    /// (A-2 of the delta read of it).
+    pub(crate) functions: callgate_proto::typecheck::Functions,
     /// The listing the run looks its tools up in.
     pub(crate) listing: RunListing,
 }
@@ -724,6 +731,24 @@ impl Listings {
         self.lookup_as(LOCAL_USER, server, tool).await
     }
 
+    /// `server`'s tool `tool` in the listing kept for it, fresh or not,
+    /// read under the lock (B1 of the architect's review of #251, and A-3
+    /// of the delta read of it): what a hint reads. It sends nothing, ever:
+    /// a call by a bare name, or by a name no listing has, is no request to
+    /// any downstream server, so CON-005's "no request until the TTL"
+    /// holds, and a server with no listing kept (never listed, or down) is
+    /// not hinted. Pins changed meanwhile are applied first, as for any
+    /// lookup, so a quarantined tool is never hinted. `NotListed` when no
+    /// listing is kept or it has no such tool.
+    pub(crate) async fn lookup_kept(&self, server: &str, tool: &str) -> Lookup {
+        self.refresh().await;
+        let key = (LOCAL_USER.to_owned(), server.to_owned());
+        lock(&self.kept)
+            .get(&key)
+            .and_then(|entry| found_in(entry, tool))
+            .unwrap_or(Lookup::NotListed)
+    }
+
     /// [`lookup`](Self::lookup), for `principal`.
     pub(crate) async fn lookup_as(
         &self,
@@ -875,6 +900,7 @@ impl Listings {
         let mut names = Vec::new();
         let mut parameters = BTreeMap::new();
         let mut positions = BTreeMap::new();
+        let mut functions = BTreeMap::new();
         for server in &self.servers {
             let Some(kept) = listed.get(server) else {
                 continue;
@@ -952,10 +978,24 @@ impl Listings {
                     parameters.insert(function, table);
                 }
             }
+            // Each function as its `def` reads, for the host to read the
+            // checker's answer against and to say what a parameter takes
+            // (C2 of the architect's review of #251, A-2 of the delta read).
+            for (function, signature) in module_stub.signatures {
+                functions.insert(format!("{module}.{function}"), signature);
+            }
             for function in &held_names {
+                // A quarantined tool's bare `def` takes `**arguments`, of any type.
+                functions.insert(
+                    format!("{module}.{function}"),
+                    callgate_proto::typecheck::Signature {
+                        parameters: Vec::new(),
+                        keywords: Some(("arguments".to_owned(), "Any".to_owned())),
+                    },
+                );
                 stubs.push_str(&format!(
-                    "\n# Quarantined until an operator accepts it: every call is refused.\n\
-                     def {function}(**arguments) -> Any: ...\n"
+                    "\n{}\ndef {function}(**arguments) -> Any: ...\n",
+                    callgate_proto::python::QUARANTINE_MARK
                 ));
             }
         }
@@ -964,6 +1004,7 @@ impl Listings {
             names,
             parameters,
             positions,
+            functions,
             listing: run,
         }
     }

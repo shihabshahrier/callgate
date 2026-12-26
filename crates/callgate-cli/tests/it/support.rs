@@ -510,3 +510,52 @@ pub async fn denials_counted(dir: &std::path::Path, key: &str) -> Option<i64> {
     pool.close().await;
     counted
 }
+
+// --- EXE-005: scripts that run unchecked ------------------------------------------------------
+
+/// The variable `serve` takes the type checker's path from (EXE-005).
+pub const TYPECHECK_ENV: &str = "CALLGATE_TYPECHECK";
+
+/// A path in `dir` where no type checker is (EXE-005; the architect's
+/// ruling 8083816106 on #251). A `serve` started with [`TYPECHECK_ENV`]
+/// set to it cannot start a checker, so each script fails open with cause
+/// `crash` (runtime.md, "Fail open") and runs unchecked. A test of what
+/// comes after the check, for a script the check refuses (a positional
+/// argument, say), starts `serve` this way. Then
+/// [`assert_scripts_ran_unchecked`] states why the script got that far.
+///
+/// One script per `serve`: the checker's start at `serve`'s start-up and
+/// the script's own start are two failures, below the three that begin
+/// the backoff (`unavailable`), so the cause is always `crash`.
+pub fn absent_checker(dir: &Path) -> PathBuf {
+    dir.join("no-callgate-typecheck-here")
+}
+
+/// Checks the journal `callgate serve` wrote to `<dir>/journal.db`: it has
+/// at least one script run, and every script run has one `type_check`
+/// record, of state `unchecked` and cause `crash`. That is, the scripts
+/// ran unchecked because the checker could not start ([`absent_checker`]).
+pub async fn assert_scripts_ran_unchecked(dir: &Path) {
+    use callgate_journal::EntryKind;
+    let entries = journal_entries(dir).await;
+    let scripts: std::collections::BTreeSet<&str> = entries
+        .iter()
+        .filter(|e| e.kind == EntryKind::RunStarted && e.data["language"].is_string())
+        .map(|e| e.run_id.as_str())
+        .collect();
+    assert!(!scripts.is_empty(), "no script run in the journal");
+    for run in scripts {
+        let checks: Vec<&serde_json::Value> = entries
+            .iter()
+            .filter(|e| e.kind == EntryKind::TypeCheck && e.run_id == run)
+            .map(|e| &e.data)
+            .collect();
+        assert!(
+            matches!(
+                checks.as_slice(),
+                [check] if check["state"] == "unchecked" && check["cause"] == "crash"
+            ),
+            "run {run} did not run unchecked by a checker that could not start: {checks:?}"
+        );
+    }
+}

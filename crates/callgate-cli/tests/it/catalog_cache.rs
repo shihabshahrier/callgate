@@ -549,6 +549,96 @@ async fn con_005_a_script_looks_tools_up_in_the_listing_its_run_started_with() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn con_005_a_bare_name_in_call_tool_lists_no_server_again_within_its_ttl() {
+    // B1 of the architect's review of #251: `call_tool` with a bare name
+    // looks it up in each server's kept listing for its hint, and lists no
+    // server again for it, whether a server offers the name (`echo`) or
+    // none does (`nothing_here`). A model's typo is not a request to every
+    // downstream server, and CON-005's "no request until the TTL" holds.
+    let setup = Setup::new(
+        "code",
+        hinted("alpha", json!(60_000)),
+        hinted("beta", json!(60_000)),
+        "",
+    );
+    let (child, client) = setup.serve().await;
+    let found = call(&client, "search_tools", json!({"query": "echo"})).await;
+    assert_ne!(found["isError"], json!(true), "{found}");
+    let before = setup.listings();
+    let unknown = call(
+        &client,
+        "call_tool",
+        json!({"tool": "nothing_here", "arguments": {}}),
+    )
+    .await;
+    let bare = call(
+        &client,
+        "call_tool",
+        json!({"tool": "echo", "arguments": {}}),
+    )
+    .await;
+    let after = setup.listings();
+    stop(child, client).await;
+    assert_eq!(before, (1, 1), "each server is listed once to search");
+    assert_eq!(unknown["isError"], json!(true), "{unknown}");
+    assert_eq!(bare["isError"], json!(true), "{bare}");
+    let hint = bare.to_string();
+    assert!(
+        hint.contains("alpha.echo") && hint.contains("beta.echo"),
+        "the bare name's hint names both servers' tool: {hint}"
+    );
+    assert_eq!(
+        after, before,
+        "a bare name in call_tool listed a server again within its ttlMs"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn con_005_a_bare_name_sends_nothing_to_a_server_with_no_listing_kept() {
+    // A-3 of the delta read of #251 at `23a1ae57`: a hint reads the kept
+    // listings only and sends nothing, ever (the ruling on B1). beta is
+    // down: each start writes a line to `beta-starts` and exits. alpha's
+    // listing is kept, beta has none. Three bare names in call_tool hint
+    // alpha's tool and start beta not once.
+    let setup = Setup::new("code", hinted("alpha", json!(60_000)), plain("beta"), "");
+    let starts = setup.path().join("beta-starts");
+    let config = setup.path().join("callgate.toml");
+    let mock = format!(
+        "[server.beta]\ncommand = {:?}\nargs = {:?}\n\n",
+        setup.beta.program().display().to_string(),
+        setup.beta.args(),
+    );
+    let down = format!(
+        "[server.beta]\ncommand = \"/bin/sh\"\nargs = [\"-c\", {:?}]\n\n",
+        format!("echo started >> '{}'; exit 1", starts.display()),
+    );
+    let text = std::fs::read_to_string(&config).expect("config");
+    assert!(text.contains(&mock), "{text}");
+    callgate_testkit::home::write_config(&config, &text.replace(&mock, &down));
+    let (child, client) = setup.serve().await;
+    get_tool(&client, "alpha.echo").await;
+    let mut hints = Vec::new();
+    for bare in ["echo", "nothing_here", "echo"] {
+        let answer = call(&client, "call_tool", json!({"tool": bare, "arguments": {}})).await;
+        assert_eq!(answer["isError"], json!(true), "{answer}");
+        hints.push(answer.to_string());
+    }
+    stop(child, client).await;
+    let started = std::fs::read_to_string(&starts).unwrap_or_default();
+    assert_eq!(
+        started.lines().count(),
+        0,
+        "a bare name started beta, which has no listing kept"
+    );
+    for hint in [&hints[0], &hints[2]] {
+        assert!(
+            hint.contains("alpha.echo") && !hint.contains("beta.echo"),
+            "the hint names alpha's kept tool only: {hint}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn con_005_list_changed_during_a_script_relists_before_its_next_call() {
     // Q2's exception: alpha changes `echo`'s description at its first call
     // and sends `list_changed` before answering it. The run's next call to

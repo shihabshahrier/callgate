@@ -169,3 +169,22 @@ fn gat_007_budget_exceeded_is_a_catalogued_model_facing_code() {
         "errors.md has no `budget_exceeded` example saying when a window resets: {examples:?}"
     );
 }
+
+/// EXE-005 criterion 7 (#228, OQ1): a script refused by the type check
+/// gets `type_error`, a model-facing code with its catalog entry and
+/// example (errors.md gains it).
+#[test]
+fn exe_005_type_error_is_a_model_facing_code() {
+    assert!(
+        ErrorCode::ALL
+            .iter()
+            .any(|code| code.as_str() == "type_error"),
+        "no `type_error` in ErrorCode"
+    );
+    assert!(
+        catalog()
+            .iter()
+            .any(|(code, examples)| code == "type_error" && !examples.is_empty()),
+        "errors.md has no `### type_error` section with an example"
+    );
+}

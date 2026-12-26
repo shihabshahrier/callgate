@@ -76,8 +76,8 @@ pub use results::{
 };
 pub use store::{
     CounterCharge, CounterState, Counters, DEFAULT_WALL_MS, Durability, GRACE_MS, JournalReader,
-    MemoryStore, RunEntries, RunQuery, RunRow, SqliteStore, Store, StoreError, store_privacy,
-    wal_path,
+    MemoryStore, PauseSeen, RunEntries, RunQuery, RunRow, SqliteStore, Store, StoreError,
+    store_privacy, wal_path,
 };
 pub use suspended::{
     AlsoWaits, Claim, ConversationRun, Held, LEASE_GRACE_MS, MAX_JOIN_CANDIDATES, MAX_JOINS_SHOWN,
@@ -1087,13 +1087,15 @@ pub enum EntryKind {
     /// A grant revoked (APP-004).
     GrantRevoked,
     GrantInvalid,
+    /// A script that ran without its type check, and why (EXE-005).
+    TypeCheck,
 }
 
 impl EntryKind {
     /// The kind as stored: `run_started`, `call`, `decision`, `result`,
     /// `run_finished`, `read_output`, `approval`, `approval_invalid`,
-    /// `approval_delivery_failed`, `replayed`, `run_state`, `grant` or
-    /// `grant_revoked`.
+    /// `approval_delivery_failed`, `replayed`, `run_state`, `grant`,
+    /// `grant_revoked` or `type_check`.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::RunStarted => "run_started",
@@ -1110,6 +1112,7 @@ impl EntryKind {
             Self::Grant => "grant",
             Self::GrantRevoked => "grant_revoked",
             Self::GrantInvalid => "grant_invalid",
+            Self::TypeCheck => "type_check",
         }
     }
 }
@@ -1133,6 +1136,7 @@ impl FromStr for EntryKind {
             "grant" => Self::Grant,
             "grant_revoked" => Self::GrantRevoked,
             "grant_invalid" => Self::GrantInvalid,
+            "type_check" => Self::TypeCheck,
             other => return Err(format!("unknown entry kind `{other}`")),
         })
     }
@@ -1450,10 +1454,63 @@ enum Body {
     Grant(Box<GrantRecord>),
     GrantRevoked(GrantRevoked),
     GrantInvalid(GrantInvalid),
+    /// A script left unchecked, with why (EXE-005), and the pause it was
+    /// refused a check in, when checks were paused (A-7 of the delta read
+    /// of #251).
+    Unchecked(&'static str, Option<TypeCheckPause>),
+    /// A script checked but for the calls through these servers, whose
+    /// stub sections the checker left out (EXE-005; D-3 of the delta read
+    /// of #251).
+    LeftOut(Vec<String>),
 }
 
 /// Where the writer reports whether a decision was stored, or why not.
 type Stored = oneshot::Sender<Result<(), String>>;
+
+/// Most servers a `type_check` record of a partly checked script names
+/// (D-3 of the delta read of #251); `servers_total` counts them all.
+const MAX_LEFT_OUT_SHOWN: usize = 16;
+
+/// Why `serve`'s type checks are paused (EXE-005; A-7 of the delta read of
+/// #251, the architect's ruling 8043458653): a closed list, with no text
+/// from the checker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PauseReason {
+    /// Starts of the checker failed.
+    StartFailed,
+    /// Checks ran out of their budget.
+    Budget,
+    /// Checkers that started stopped mid-check, or answered what their
+    /// request cannot hold (F4 of the architect's read of `6b650915` on
+    /// #251): neither a failed start nor a spent budget.
+    Crash,
+}
+
+impl PauseReason {
+    /// The name a `type_check` record gives it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PauseReason::StartFailed => "start_failed",
+            PauseReason::Budget => "budget",
+            PauseReason::Crash => "crash",
+        }
+    }
+}
+
+/// The type check's pause as it was when a script was refused a check
+/// (`unavailable`; A-7 of the delta read of #251).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TypeCheckPause {
+    /// Failures in a row: starts that failed, checks that ran out of their
+    /// budget, and checks whose checker stopped mid-check or answered what
+    /// its request cannot hold (`crash`).
+    pub failures: u32,
+    /// Why checks are paused: the failure that began the pause.
+    pub reason: PauseReason,
+    /// What the pause had left when the script was refused, in
+    /// milliseconds: the record's `until_ms` is its `at_ms` plus this.
+    pub left_ms: u64,
+}
 
 /// `CALLGATE_TEST_STORE=fail:approval_record` (test-hooks builds only; F1
 /// of the review of #444): every `approval` record fails its store, as a
@@ -1752,6 +1809,39 @@ impl Journal {
     pub async fn approval_invalid(&self, invalid: ApprovalInvalid) {
         let run_id = invalid.run_id.clone();
         self.enqueue(run_id, Body::ApprovalInvalid(invalid)).await;
+    }
+
+    /// Records that run `run_id`'s script runs without its type check
+    /// (EXE-005; the rulings on #228), and why: `bounds`, `timeout`, `crash`,
+    /// `error` or `unavailable`. Does not wait for the store; waits only while the queue
+    /// is full.
+    pub async fn type_check_skipped(&self, run_id: &str, cause: &'static str) {
+        self.enqueue(run_id.to_owned(), Body::Unchecked(cause, None))
+            .await;
+    }
+
+    /// Records that run `run_id`'s script runs without its type check
+    /// because checks are paused (`unavailable`; EXE-005), with the pause as
+    /// it was when the script was refused (A-7 of the delta read of #251,
+    /// the architect's ruling 8043458653): `failures`, `reason` and
+    /// `until_ms`, the record's own `at_ms` plus what the pause had left.
+    /// Does not wait for the store; waits only while the queue is full.
+    pub async fn type_check_paused(&self, run_id: &str, pause: TypeCheckPause) {
+        self.enqueue(
+            run_id.to_owned(),
+            Body::Unchecked("unavailable", Some(pause)),
+        )
+        .await;
+    }
+
+    /// Records that run `run_id`'s script was checked but for the calls
+    /// through `servers`, the modules whose stub sections the checker left
+    /// out (EXE-005; D-3 of the delta read of #251): a `type_check` record
+    /// with a cause of its own naming them, bounded. Does not wait for the
+    /// store; waits only while the queue is full.
+    pub async fn type_check_left_out(&self, run_id: &str, servers: &[String]) {
+        self.enqueue(run_id.to_owned(), Body::LeftOut(servers.to_vec()))
+            .await;
     }
 
     /// Records a failed delivery of an approval request. Does not wait for
@@ -2823,6 +2913,32 @@ impl Writer {
                     }
                     data
                 },
+                None,
+            ),
+            Body::Unchecked(cause, pause) => (
+                EntryKind::TypeCheck,
+                {
+                    let mut data = json!({"state": "unchecked", "cause": cause, "at_ms": at_ms});
+                    // The pause as it was, its end by the record's own
+                    // clock (the architect's ruling 8043458653).
+                    if let Some(pause) = pause {
+                        data["failures"] = json!(pause.failures);
+                        data["reason"] = json!(pause.reason.as_str());
+                        data["until_ms"] = json!(at_ms.saturating_add(pause.left_ms));
+                    }
+                    data
+                },
+                None,
+            ),
+            Body::LeftOut(servers) => (
+                EntryKind::TypeCheck,
+                json!({
+                    "state": "partial",
+                    "cause": "left_out",
+                    "servers": servers.iter().take(MAX_LEFT_OUT_SHOWN).collect::<Vec<_>>(),
+                    "servers_total": servers.len(),
+                    "at_ms": at_ms,
+                }),
                 None,
             ),
             // A row of `results`: `write` stores it before it gets here.
