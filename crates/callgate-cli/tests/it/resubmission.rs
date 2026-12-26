@@ -2929,10 +2929,9 @@ async fn app_001_a_plan_that_changed_ends_its_run_also_when_the_change_is_revert
     // analyzed again has another plan. The `resume_run` that finds it ends
     // the run: `invalid_answer`, saying the plan changed since it was
     // approved, and nothing runs. The change is then reverted. Nothing
-    // runs under the old request: `resume_run` gets the ended run's kept
-    // answer, the retry with the plan's state gets `approval_decided` (its
-    // run ended and its answer was delivered, as a stored run's retry gets
-    // today), and the identical script is a new script, asked about in a
+    // runs under the old request: `resume_run` and the retry with the plan's
+    // state both get the ended run's kept answer, since the plan never went
+    // on (the architect's 8083969774 on #519), and the identical script is a new script, asked about in a
     // new plan request. Nothing reaches the server.
     use crate::approval_mcp::{approve, input_required, retry, the_request};
     const PINGS_ASK: &str = "[[rule]]\nid = \"pings\"\ntools = [\"svc.ping\"]\nverdict = \"ask\"\n";
@@ -2984,7 +2983,10 @@ async fn app_001_a_plan_that_changed_ends_its_run_also_when_the_change_is_revert
         by_resume["structuredContent"], ended["structuredContent"],
         "not the kept answer"
     );
-    assert_eq!(code_of(&by_retry), "approval_decided", "{by_retry}");
+    assert_eq!(
+        by_retry["structuredContent"], ended["structuredContent"],
+        "the retry did not get the kept answer: {by_retry}"
+    );
     assert!(message.contains("Plan approval needed"), "{message}");
     assert_eq!(pending.len(), 1, "{pending:?}");
     assert_eq!(pending[0]["kind"], "plan", "{pending:?}");
@@ -3106,8 +3108,9 @@ async fn approvals_of(dir: &Path, approval_id: &str) -> usize {
 /// collected by each of the three continuations, its end delivered and
 /// its row gone. A later `requestState` retry with the same state, on a
 /// `serve` with no call waiting for it (here, after a restart), finds the
-/// plan claimed: `approval_decided`, with one `approval` record and one
-/// `run_finished`, and nothing ran.
+/// run's end in its chain and is answered by it: `approval_denied` (#435,
+/// part 4), with one `approval` record and one `run_finished`, and nothing
+/// ran.
 #[rstest::rstest]
 #[case::by_resume_run("resume_run")]
 #[case::by_the_identical_script("script")]
@@ -3141,7 +3144,7 @@ async fn app_001_a_retry_after_a_delivered_plan_denial_ends_nothing_twice(#[case
     );
     stop_answering(child, client).await;
     assert_eq!(code_of(&refused), "approval_denied", "{refused}");
-    assert_eq!(code_of(&again), "approval_decided", "{again}");
+    assert_eq!(code_of(&again), "approval_denied", "{again}");
     assert_eq!(
         approvals_of(setup.path(), &request).await,
         1,
@@ -3426,9 +3429,9 @@ async fn app_006_a_plan_wait_whose_script_mac_was_edited_is_not_joined() {
 /// A of the review of #419, the start-up sweep's case: the plan is denied
 /// while `serve` is down, so the next start's sweep ends the run and keeps
 /// its refusal for the script, and the identical script takes it. A later
-/// `requestState` retry with the same state, after another restart, finds
-/// the plan claimed: `approval_decided`, with one `approval` record and one
-/// `run_finished`, and nothing ran.
+/// `requestState` retry with the same state, after another restart, is
+/// answered by the run's end: `approval_denied` (#435, part 4), with one
+/// `approval` record and one `run_finished`, and nothing ran.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_001_a_retry_after_a_plan_denial_the_start_up_sweep_kept_ends_nothing_twice() {
     use crate::approval_mcp::{approve, input_required, retry, the_request};
@@ -3456,7 +3459,7 @@ async fn app_001_a_retry_after_a_plan_denial_the_start_up_sweep_kept_ends_nothin
     );
     stop_answering(child, client).await;
     assert_eq!(code_of(&refused), "approval_denied", "{refused}");
-    assert_eq!(code_of(&again), "approval_decided", "{again}");
+    assert_eq!(code_of(&again), "approval_denied", "{again}");
     assert_eq!(
         approvals_of(setup.path(), &request).await,
         1,
@@ -3984,4 +3987,52 @@ async fn app_001_an_approved_plan_wait_over_a_chain_that_does_not_verify_is_not_
     assert_eq!(code_of(&retried), "journal_error", "{retried}");
     assert_eq!(made(&setup), (0, 0), "a plan wait over a broken chain ran");
     plan_unclaimed(setup.path(), &request).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_an_ended_plan_runs_row_claimed_again_is_not_replayed() {
+    // #435 part 5 (8060881511), a guard: builder 1's read (8066592028) and
+    // the ruling 8071687321 say #466 closes it, by `claimed_chain`, which
+    // `Scripts::replay` reads before the stored state is opened and the
+    // plan claimed. A person approves the stored plan, and `resume_run`
+    // runs it to its end. Then the store looks as if that claimer
+    // journaled `run_finished` and stopped before it kept the end on its
+    // row: the rows are put back as they were stored, taken, its lease
+    // past, as item 2d of #444's tests builds it. The next `serve` (its
+    // sweep or its `resume_run`) claims the row again and must not replay
+    // the run (`continue_plan`): one `run_finished`, each call made once.
+    let setup = Setup::new("0s");
+    let (child, client) = setup.serve().await;
+    let (run, requests) = pending_run(&send(&client, Some("c1"), PLANNED).await);
+    stop(child, client).await;
+    for statement in [
+        "CREATE TABLE suspended_kept AS SELECT * FROM suspended",
+        "CREATE TABLE suspended_requests_kept AS SELECT * FROM suspended_requests",
+    ] {
+        edit_store(setup.path(), statement, &[]).await;
+    }
+    setup.approve(&requests[0]).await;
+    let (child, client) = setup.serve().await;
+    let done = call(&client, Some("c1"), "resume_run", json!({"run_id": run})).await;
+    stop(child, client).await;
+    ran(&done, &run);
+    assert_eq!(made(&setup), (1, 1), "the approved plan's run: {done}");
+    for statement in [
+        "INSERT OR REPLACE INTO suspended SELECT * FROM suspended_kept",
+        "INSERT OR REPLACE INTO suspended_requests SELECT * FROM suspended_requests_kept",
+        "DROP TABLE suspended_kept",
+        "DROP TABLE suspended_requests_kept",
+    ] {
+        edit_store(setup.path(), statement, &[]).await;
+    }
+    stopped_claimer(setup.path(), &run, None).await;
+    let (child, client) = setup.serve().await;
+    let again = call(&client, Some("c1"), "resume_run", json!({"run_id": run})).await;
+    stop(child, client).await;
+    assert_eq!(
+        ends_of(setup.path(), &run).await,
+        1,
+        "the ended run was ended again: {again}"
+    );
+    assert_eq!(made(&setup), (1, 1), "the ended run was replayed: {again}");
 }
