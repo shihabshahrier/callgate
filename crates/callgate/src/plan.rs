@@ -27,7 +27,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use callgate_catalog::plan::{Context, Kind, Plan, PlanError, Site, Tools, extract};
+use callgate_catalog::plan::{Argument, Context, Kind, Plan, PlanError, Site, Tools, extract};
 use callgate_gate::approvals::{PlanSite, PlanSummary, Source, Taint, Unnamed};
 use callgate_gate::{Call, Previewed, RunState};
 use callgate_policy::labels::{LabelUse, split};
@@ -80,7 +80,7 @@ struct Decision {
 /// runs. `Err` for a script with no plan, which is a `script_error`.
 pub(crate) async fn analyze(calls: &Calls, run_id: &str, code: &str) -> Result<Decided, PlanError> {
     let named = calls.script_tools_named().await;
-    let (names, parameters) = (named.names, named.parameters);
+    let (names, parameters, positions) = (named.names, named.parameters, named.positions);
     // The worker's names, `module.function`, and the tool each is.
     let mut tools = Tools::new();
     let mut real: HashMap<String, String> = HashMap::new();
@@ -238,9 +238,39 @@ pub(crate) async fn analyze(calls: &Calls, run_id: &str, code: &str) -> Result<D
     let scopes = calls.grant_scopes(run_id);
     let items = decided
         .into_iter()
-        .map(|d| item(d, &why, &policy_hash, &scopes))
+        .map(|d| {
+            let names = position_names(&d.site, positions.get(&d.site.tool));
+            item(d, names, &why, &policy_hash, &scopes)
+        })
         .collect();
     Ok(Decided::Ask { items, summary })
+}
+
+/// The property each of `site`'s positions is, by `table`, its tool's
+/// properties in the stub's order (#512): the `n`th position is the `n`th
+/// parameter, whose name the executor's lookup maps to that property
+/// (#401). A position has none past the table's end, with no table, or at
+/// or after a `*` position, which fills an unknown number of places. Only
+/// the request's redaction reads them: the site records each as a
+/// position (#403).
+fn position_names(site: &Site, table: Option<&Vec<String>>) -> Vec<Option<String>> {
+    let mut starred = false;
+    site.arguments
+        .iter()
+        .filter_map(|(kind, argument)| match kind {
+            Kind::Position(index) => Some((*index, argument)),
+            Kind::Keyword(_) | Kind::Mapping => None,
+        })
+        .map(|(index, argument)| {
+            // A `*` position's text starts with its `*`, which no other
+            // expression's does.
+            starred |= matches!(argument, Argument::Dynamic(text) if text.starts_with('*'));
+            if starred {
+                return None;
+            }
+            table?.get(index.checked_sub(1)?).cloned()
+        })
+        .collect()
 }
 
 /// The gate's preview of one site, in a run whose taint is `taint`, of
@@ -340,10 +370,17 @@ async fn decide(
 }
 
 /// A site's item in the plan's request, decided under the policy whose
-/// hash is `policy_hash`. A site that asks offers a grant in the run's
+/// hash is `policy_hash`, with the property each of its positions is
+/// ([`position_names`]). A site that asks offers a grant in the run's
 /// `scopes` (APP-004, criterion 8 of #216; ruling 2 of 22 Dec on #289);
 /// one that does not, none.
-fn item(decision: Decision, why: &[Taint], policy_hash: &str, scopes: &[String]) -> PlanItem {
+fn item(
+    decision: Decision,
+    position_names: Vec<Option<String>>,
+    why: &[Taint],
+    policy_hash: &str,
+    scopes: &[String],
+) -> PlanItem {
     let verdict = verdict_text(decision.verdict);
     let literal = decision.site.literal;
     // Approving binds a literal `ask` site outside a loop to its arguments;
@@ -383,6 +420,7 @@ fn item(decision: Decision, why: &[Taint], policy_hash: &str, scopes: &[String])
         },
         literal,
         dynamic: decision.dynamic,
+        position_names,
     }
 }
 

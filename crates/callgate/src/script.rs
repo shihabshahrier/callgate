@@ -561,6 +561,7 @@ impl Scripts {
             stubs,
             names,
             parameters,
+            positions: _,
             listing,
         } = tools;
         let request = self.limits.apply(
