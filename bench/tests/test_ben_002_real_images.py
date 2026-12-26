@@ -24,7 +24,8 @@ from callgate_bench.containers import (
     docker_command,
     image_ref,
 )
-from callgate_bench.runner import relayed, suite_callgate_config
+from callgate_bench.runner import relayed
+from callgate_bench.security_run import attempt_config
 from callgate_bench.suites.mcpuniverse import SERVERS
 
 
@@ -93,7 +94,7 @@ def test_ben_002_mcp_universe_server_answers_through_callgate_in_c2(tmp_path: Pa
             "calculator", record, docker_argv(docker, spec, tmp_path, label="ben-002-test")
         )
     }
-    suite_callgate_config(tmp_path, commands, "C2")
+    attempt_config(tmp_path, "mcp-universe", commands, "C2")
 
     listed = _callgate(callgate, tmp_path, "tools", "list")
     assert listed["servers"] == [{"name": "calculator", "status": "ok", "tools": 0}], listed
