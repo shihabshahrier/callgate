@@ -396,11 +396,11 @@ impl Calls {
         let Some(suspensions) = suspensions else {
             return;
         };
-        let Some(approval_id) = stored.stored_here() else {
+        let Some(stored) = stored.stored_here() else {
             return;
         };
         match self.journal().flush_run(run_id).await {
-            Ok(()) => suspensions.not_running(run_id, &approval_id).await,
+            Ok(()) => suspensions.not_running(run_id, &stored).await,
             Err(error) => tracing::warn!(
                 run_id,
                 error = %error,
@@ -693,6 +693,9 @@ impl Calls {
                 let ended = self
                     .finish_ended(run_id, claim, RunEnd::Failed, &answer)
                     .await;
+                if suspensions.end_lost(run_id).await {
+                    return lost_claim(self, suspensions, run_id, claim, from).await;
+                }
                 suspensions
                     .keep_answer(run_id, &row.user, &row.held(), &ended.kept)
                     .await;

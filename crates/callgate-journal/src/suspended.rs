@@ -454,17 +454,28 @@ pub trait SuspendedStore: Send + Sync {
     /// changed, and drops one whose run keeps no refusal.
     async fn set_refusal_end(&self, run_id: &str, until_ms: Option<u64>) -> Result<(), StoreError>;
 
-    /// Removes run `run_id`'s row: a run that ended on its request's
-    /// refusal, which the journal records (A8 of the review of #280). Its
-    /// script key goes with it; its joins stay, for `runs show`.
-    async fn delete_suspended(&self, run_id: &str) -> Result<(), StoreError>;
+    /// Removes run `run_id`'s row, for a claimer that ended its run or found
+    /// it ended with nothing to keep (A8 of the review of #280), by
+    /// compare-and-set on its claim `held`, while the row keeps no answer:
+    /// `true` when it was removed. A claimer whose row another claim took
+    /// removes nothing, and neither does any claimer once an answer is kept
+    /// (#435; [`take_kept`](Self::take_kept) removes such a row). Its script
+    /// key goes with it; its joins stay, for `runs show`.
+    async fn delete_suspended(&self, run_id: &str, held: &Held) -> Result<bool, StoreError>;
 
     /// Marks run `run_id`'s row as run by no process: its run suspended or
     /// ended, so a sweep may end it at once ([`SuspendedRow::live_until_ms`]).
-    /// Only the row stored waiting on `approval_id`, the request the caller
-    /// stored it under: one stored again since waits on a later request and
-    /// is a newer claimer's, whose run may still run (#435).
-    async fn not_running(&self, run_id: &str, approval_id: &str) -> Result<(), StoreError>;
+    /// Only the row as the caller stored it: waiting on `approval_id` and
+    /// live until `live_until_ms`. One stored again since is a newer
+    /// claimer's, whose run may still run, also when it waits on the same
+    /// request (#435, criterion 12): whoever stores a run again gives it
+    /// another `live_until_ms`.
+    async fn not_running(
+        &self,
+        run_id: &str,
+        approval_id: &str,
+        live_until_ms: u64,
+    ) -> Result<(), StoreError>;
 
     /// Keeps `script`, the script key of its run's row (#341), in place of
     /// an earlier one of the run.
@@ -765,11 +776,18 @@ impl SuspendedStore for MemoryStore {
         Ok(self.suspended_rows().get(run_id).cloned())
     }
 
-    async fn delete_suspended(&self, run_id: &str) -> Result<(), StoreError> {
-        self.suspended_rows().remove(run_id);
+    async fn delete_suspended(&self, run_id: &str, held: &Held) -> Result<bool, StoreError> {
+        let mut rows = self.suspended_rows();
+        if !rows
+            .get(run_id)
+            .is_some_and(|row| holds(row, held) && row.answer.is_none())
+        {
+            return Ok(false);
+        }
+        rows.remove(run_id);
         self.suspended_scripts().remove(run_id);
         self.suspended_refusals().remove(run_id);
-        Ok(())
+        Ok(true)
     }
 
     async fn put_script(&self, script: &SuspendedScript) -> Result<(), StoreError> {
@@ -945,11 +963,16 @@ impl SuspendedStore for MemoryStore {
         Ok(joins)
     }
 
-    async fn not_running(&self, run_id: &str, approval_id: &str) -> Result<(), StoreError> {
+    async fn not_running(
+        &self,
+        run_id: &str,
+        approval_id: &str,
+        live_until_ms: u64,
+    ) -> Result<(), StoreError> {
         if let Some(row) = self
             .suspended_rows()
             .get_mut(run_id)
-            .filter(|row| row.approval_id == approval_id)
+            .filter(|row| row.approval_id == approval_id && row.live_until_ms == live_until_ms)
         {
             row.live_until_ms = 0;
         }
@@ -1212,6 +1235,9 @@ impl SuspendedStore for SqliteStore {
         // earlier ones.
         let mut transaction = self.pool().begin().await.map_err(sql)?;
         if !put_row_on(&mut transaction, row).await? {
+            // Ended here, not left to the drop: the write lock is let go
+            // before this returns, as in `claim_suspended`.
+            transaction.rollback().await.map_err(sql)?;
             return Ok(false);
         }
         transaction.commit().await.map_err(sql)?;
@@ -1344,14 +1370,35 @@ impl SuspendedStore for SqliteStore {
         self.claim_to_end_where(run_id, claim, true).await
     }
 
-    async fn delete_suspended(&self, run_id: &str) -> Result<(), StoreError> {
+    async fn delete_suspended(&self, run_id: &str, held: &Held) -> Result<bool, StoreError> {
         let _turn = self.write_turn().await?;
-        let mut transaction = self.pool().begin().await.map_err(sql)?;
+        // The write lock first, so the row's delete, which compares the
+        // claim, and its other tables' are one step.
+        let mut transaction = self
+            .pool()
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(sql)?;
+        let removed = sqlx::query(
+            "DELETE FROM suspended
+             WHERE run_id = ?1 AND taken = 1 AND claimer = ?2 AND lease_until_ms = ?3
+               AND answer IS NULL",
+        )
+        .bind(run_id)
+        .bind(&held.claimer)
+        .bind(int(held.lease_until_ms))
+        .execute(&mut *transaction)
+        .await
+        .map_err(sql)?
+        .rows_affected();
+        if removed == 0 {
+            transaction.rollback().await.map_err(sql)?;
+            return Ok(false);
+        }
         for statement in [
             "DELETE FROM suspended_requests WHERE run_id = ?1",
             "DELETE FROM suspended_scripts WHERE run_id = ?1",
             "DELETE FROM suspended_refusals WHERE run_id = ?1",
-            "DELETE FROM suspended WHERE run_id = ?1",
         ] {
             sqlx::query(statement)
                 .bind(run_id)
@@ -1360,7 +1407,7 @@ impl SuspendedStore for SqliteStore {
                 .map_err(sql)?;
         }
         transaction.commit().await.map_err(sql)?;
-        Ok(())
+        Ok(true)
     }
 
     async fn give_back(&self, run_id: &str, held: &Held) -> Result<bool, StoreError> {
@@ -1413,13 +1460,20 @@ impl SuspendedStore for SqliteStore {
         Ok(widened)
     }
 
-    async fn not_running(&self, run_id: &str, approval_id: &str) -> Result<(), StoreError> {
+    async fn not_running(
+        &self,
+        run_id: &str,
+        approval_id: &str,
+        live_until_ms: u64,
+    ) -> Result<(), StoreError> {
         let _turn = self.write_turn().await?;
         sqlx::query(
-            "UPDATE suspended SET live_until_ms = 0 WHERE run_id = ?1 AND approval_id = ?2",
+            "UPDATE suspended SET live_until_ms = 0
+             WHERE run_id = ?1 AND approval_id = ?2 AND live_until_ms = ?3",
         )
         .bind(run_id)
         .bind(approval_id)
+        .bind(int(live_until_ms))
         .execute(self.pool())
         .await
         .map_err(sql)?;
@@ -1535,6 +1589,9 @@ impl SuspendedStore for SqliteStore {
             .await
             .map_err(sql)?;
         if !put_row_on(&mut transaction, row).await? {
+            // Ended here, not left to the drop: the write lock is let go
+            // before this returns, as in `claim_suspended`.
+            transaction.rollback().await.map_err(sql)?;
             return Ok(false);
         }
         if let Some(script) = script {

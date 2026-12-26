@@ -101,6 +101,11 @@ pub const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 /// each run's head is read from the store again at its next record.
 const MAX_CHAINS: usize = 4_096;
 
+/// The most lost claims a process remembers ([`Journal::claim_lost`]). A
+/// claimer that lost its run stops at its next record, so an older one has
+/// no record left to refuse.
+const MAX_LOST_CLAIMS: usize = 4_096;
+
 /// Bounds of [`JournalConfig::write_timeout`].
 const WRITE_TIMEOUT_RANGE: (Duration, Duration) =
     (Duration::from_secs(1), Duration::from_secs(10 * 60));
@@ -1366,26 +1371,141 @@ struct Shared {
     /// rather than let a later resume here write to a run whose records
     /// were refused.
     failed_runs: Mutex<HashSet<String>>,
-    /// The claim this process holds on a stored run's row, by run id
-    /// ([`Journal::under_claim`]).
-    claims: Mutex<HashMap<String, RunClaim>>,
+    /// The claims this process holds on stored runs' rows.
+    claims: Mutex<Claims>,
     /// A store error not yet reported by `flush`.
     unreported_error: Mutex<Option<String>>,
+}
+
+/// The claims a process's records of stored runs are written under
+/// ([`Journal::under_claim`]).
+#[derive(Default)]
+struct Claims {
+    /// Each run's claim, by run id.
+    under: HashMap<String, RunClaim>,
+    /// The claims being let go of ([`Journal::leave_claim`]), oldest first:
+    /// the store has not said yet whether each still held its row.
+    leaving: Vec<Leaving>,
+    /// The runs whose claim was lost, oldest first, of which
+    /// [`MAX_LOST_CLAIMS`] are kept.
+    lost: VecDeque<String>,
 }
 
 /// A claim this process's records of a stored run are written under.
 struct RunClaim {
     held: Held,
-    /// The store dropped a record of the run: another claim has its row.
+    /// Another claim has the run's row, as the store said.
     lost: bool,
 }
 
-impl Shared {
-    /// The claim a record of run `run_id` queued now is written under.
-    fn claim_of(&self, run_id: &str) -> Option<Held> {
-        lock(&self.claims)
+/// A claim being let go of, and what was queued for its run since.
+struct Leaving {
+    run_id: String,
+    held: Held,
+    /// In order, each with whether it holds a queue slot.
+    items: Vec<(Item, bool)>,
+}
+
+/// How the store answered a claimer that let go of its run
+/// ([`Journal::settle_claim`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LetGo {
+    /// The claim held the row and gave it up: what its run journaled since
+    /// is written under no claim.
+    Released,
+    /// Another claim had the row: what its run journaled since is dropped,
+    /// and the claim is lost.
+    Lost,
+    /// The store did not say, or did nothing: the run is still under the
+    /// claim, which the store compares with each record.
+    Kept,
+}
+
+impl Claims {
+    /// Marks `held` as run `run_id`'s lost claim, unless the run is under
+    /// another claim of this process by now.
+    fn lose(&mut self, run_id: &str, held: &Held) {
+        match self.under.get_mut(run_id) {
+            Some(claim) if claim.held != *held || claim.lost => return,
+            Some(claim) => claim.lost = true,
+            None => {
+                let claim = RunClaim {
+                    held: held.clone(),
+                    lost: true,
+                };
+                self.under.insert(run_id.to_owned(), claim);
+            }
+        }
+        self.lost.retain(|lost| lost != run_id);
+        self.lost.push_back(run_id.to_owned());
+        if self.lost.len() > MAX_LOST_CLAIMS
+            && let Some(oldest) = self.lost.pop_front()
+            && self.under.get(&oldest).is_some_and(|claim| claim.lost)
+        {
+            self.under.remove(&oldest);
+        }
+    }
+
+    /// The store refused a group of run `run_id`'s written under `held`: the
+    /// claim is lost, if the run is still under it. One being let go of is
+    /// settled by how the store answers its claimer, and one let go of
+    /// already is no longer anyone's here.
+    fn refused(&mut self, run_id: &str, held: &Held) {
+        if self
+            .under
             .get(run_id)
-            .map(|claim| claim.held.clone())
+            .is_some_and(|claim| claim.held == *held)
+        {
+            self.lose(run_id, held);
+        }
+    }
+
+    /// The claim being let go of that run `run_id`'s records wait for: none
+    /// once this process claimed the run anew.
+    fn leaving(&mut self, run_id: &str) -> Option<&mut Leaving> {
+        if self.under.contains_key(run_id) {
+            return None;
+        }
+        self.leaving
+            .iter_mut()
+            .rev()
+            .find(|leaving| leaving.run_id == run_id)
+    }
+}
+
+impl Shared {
+    /// Queues `body` for run `run_id`, a record its own runner journals: in
+    /// one step under the run's claim as it is now, or, while a claimer lets
+    /// go of the run, held until the store answered it.
+    fn queue_claimed(&self, run_id: String, at_ms: u64, body: Body, holds_slot: bool) {
+        let mut claims = lock(&self.claims);
+        let held = claims
+            .under
+            .get(&run_id)
+            .map(|claim| Box::new(claim.held.clone()));
+        let leaving = claims.leaving(&run_id);
+        let item = Item::Record {
+            run_id,
+            at_ms,
+            body,
+            held,
+        };
+        match leaving {
+            Some(leaving) => leaving.items.push((item, holds_slot)),
+            None => self.push(item, holds_slot),
+        }
+    }
+
+    /// Adds `item` to the queue. `holds_slot` marks a hot-path record that
+    /// took a slot.
+    fn push(&self, item: Item, holds_slot: bool) {
+        let mut queue = lock(&self.queue);
+        if holds_slot {
+            queue.records += 1;
+        }
+        queue.items.push_back(item);
+        drop(queue);
+        self.wake.notify_one();
     }
 
     /// Run `run_id`'s records are no longer written under `held`.
@@ -1393,10 +1513,11 @@ impl Shared {
     fn leave(&self, run_id: &str, held: &Held) -> bool {
         let mut claims = lock(&self.claims);
         let under = claims
+            .under
             .get(run_id)
             .is_some_and(|claim| claim.held == *held && !claim.lost);
         if under {
-            claims.remove(run_id);
+            claims.under.remove(run_id);
         }
         under
     }
@@ -1582,7 +1703,7 @@ impl Journal {
             redacted_without_mac_key: AtomicU64::new(0),
             no_mac_key_error: Mutex::new((None, 0)),
             failed_runs: Mutex::new(HashSet::new()),
-            claims: Mutex::new(HashMap::new()),
+            claims: Mutex::new(Claims::default()),
             unreported_error: Mutex::new(None),
         });
         let writer = Writer {
@@ -1744,7 +1865,8 @@ impl Journal {
     /// id. Does not wait for the store; waits only while the queue is full.
     pub async fn grant_revoked(&self, record: GrantRevoked) {
         let run_id = record.grant_id.clone();
-        self.enqueue(run_id, Body::GrantRevoked(record)).await;
+        self.enqueue_unclaimed(run_id, Body::GrantRevoked(record))
+            .await;
     }
 
     /// Records a grant row that failed its seal, in the run whose call
@@ -1759,14 +1881,16 @@ impl Journal {
     /// the store; waits only while the queue is full.
     pub async fn approval_invalid(&self, invalid: ApprovalInvalid) {
         let run_id = invalid.run_id.clone();
-        self.enqueue(run_id, Body::ApprovalInvalid(invalid)).await;
+        self.enqueue_unclaimed(run_id, Body::ApprovalInvalid(invalid))
+            .await;
     }
 
     /// Records a failed delivery of an approval request. Does not wait for
     /// the store; waits only while the queue is full.
     pub async fn approval_delivery_failed(&self, failed: DeliveryFailed) {
         let run_id = failed.run_id.clone();
-        self.enqueue(run_id, Body::DeliveryFailed(failed)).await;
+        self.enqueue_unclaimed(run_id, Body::DeliveryFailed(failed))
+            .await;
     }
 
     /// Records `outcome`, call `sequence`'s outcome as run `run_id`'s script
@@ -1899,7 +2023,13 @@ impl Journal {
     /// with no record that says so: a live run that lost its claim to a
     /// resume elsewhere (#393).
     pub fn forget(&self, run_id: &str) {
-        self.push(Item::Forget(run_id.to_owned()), false);
+        let mut claims = lock(&self.shared.claims);
+        let item = Item::Forget(run_id.to_owned());
+        match claims.leaving(run_id) {
+            // After the records of the run that wait.
+            Some(leaving) => leaving.items.push((item, false)),
+            None => self.shared.push(item, false),
+        }
     }
 
     /// From here each record of stored run `run_id` is written under
@@ -1910,11 +2040,21 @@ impl Journal {
     /// decision's caller gets an error, so its call is not sent; and
     /// [`ensure_writable`](Self::ensure_writable) refuses the run here.
     /// Another run's `flush` hears nothing of it.
+    ///
+    /// Its runner's records only: one that no claimer writes
+    /// ([`approval_invalid`](Self::approval_invalid),
+    /// [`approval_delivery_failed`](Self::approval_delivery_failed)) is
+    /// written under no claim, whoever has the row.
     pub fn under_claim(&self, run_id: &str, held: &Held) {
         let mut claims = lock(&self.shared.claims);
         // The same claim, lost already, stays lost.
-        if claims.get(run_id).is_none_or(|claim| claim.held != *held) {
-            claims.insert(
+        if claims
+            .under
+            .get(run_id)
+            .is_none_or(|claim| claim.held != *held)
+        {
+            claims.lost.retain(|lost| lost != run_id);
+            claims.under.insert(
                 run_id.to_owned(),
                 RunClaim {
                     held: held.clone(),
@@ -1924,24 +2064,82 @@ impl Journal {
         }
     }
 
-    /// Run `run_id`'s records are no longer written under `held`, which its
-    /// claimer gave up. Records queued already still are. `false`, and
-    /// nothing changed, when they were not written under `held`: a newer
-    /// claim of this process has the run, or `held` was lost.
+    /// Run `run_id`'s claimer starts to let go of `held`: it stores the run
+    /// again, gives its row back, ends its lease or removes it. What is
+    /// queued already is still written under `held`
+    /// ([`flush_leaving`](Self::flush_leaving) waits for it). What the run
+    /// journals from here is held until [`settle_claim`](Self::settle_claim)
+    /// says how the store answered, and so is a `flush` of it (item 1 of
+    /// the architect's 8083933200 on #519). `false`, and nothing changed,
+    /// when the run is not under `held`, or `held` was lost.
     pub fn leave_claim(&self, run_id: &str, held: &Held) -> bool {
-        self.shared.leave(run_id, held)
+        let mut claims = lock(&self.shared.claims);
+        let under = claims
+            .under
+            .get(run_id)
+            .is_some_and(|claim| claim.held == *held && !claim.lost);
+        if under {
+            claims.under.remove(run_id);
+            claims.leaving.push(Leaving {
+                run_id: run_id.to_owned(),
+                held: held.clone(),
+                items: Vec::new(),
+            });
+        }
+        under
     }
 
-    /// `held`, left by [`leave_claim`](Self::leave_claim), was not given up
-    /// after all: the run's records are written under it again, unless this
-    /// process claimed the run anew meanwhile.
-    pub fn keep_claim(&self, run_id: &str, held: &Held) {
-        lock(&self.shared.claims)
-            .entry(run_id.to_owned())
-            .or_insert_with(|| RunClaim {
-                held: held.clone(),
-                lost: false,
-            });
+    /// Ends what [`leave_claim`](Self::leave_claim) started, with how the
+    /// store answered: what the run journaled meanwhile is written, in
+    /// order, or dropped. A decision dropped is an error to its caller, so
+    /// its call is not sent. With no claim of the run being let go of, only
+    /// [`LetGo::Lost`] does anything: it marks `held` lost.
+    pub fn settle_claim(&self, run_id: &str, held: &Held, how: LetGo) {
+        let mut claims = lock(&self.shared.claims);
+        let at = claims
+            .leaving
+            .iter()
+            .position(|leaving| leaving.run_id == run_id && leaving.held == *held);
+        let items = at
+            .map(|at| claims.leaving.remove(at).items)
+            .unwrap_or_default();
+        match how {
+            LetGo::Released => {}
+            LetGo::Lost => claims.lose(run_id, held),
+            LetGo::Kept if at.is_some() => {
+                claims
+                    .under
+                    .entry(run_id.to_owned())
+                    .or_insert_with(|| RunClaim {
+                        held: held.clone(),
+                        lost: false,
+                    });
+            }
+            LetGo::Kept => {}
+        }
+        let mut freed = 0;
+        for (mut item, holds_slot) in items {
+            if let Item::Record {
+                held: under, body, ..
+            } = &mut item
+            {
+                match how {
+                    LetGo::Released => {}
+                    LetGo::Kept => *under = Some(Box::new(held.clone())),
+                    LetGo::Lost => {
+                        if let Body::Decision(_, done) = body {
+                            let (unsent, _) = oneshot::channel();
+                            let done = std::mem::replace(done, unsent);
+                            let _ = done.send(Err(format!("another claim took run {run_id}")));
+                        }
+                        freed += usize::from(holds_slot);
+                        continue;
+                    }
+                }
+            }
+            self.shared.push(item, holds_slot);
+        }
+        self.shared.slots.add_permits(freed);
     }
 
     /// This process's claimer of run `run_id` let go of it: its records
@@ -1951,20 +2149,24 @@ impl Journal {
     /// claimer forgets what an older one kept, right after its own claim.
     pub fn let_go(&self, run_id: &str) {
         let mut claims = lock(&self.shared.claims);
-        if claims.get(run_id).is_some_and(|claim| !claim.lost) {
-            claims.remove(run_id);
+        if claims.under.get(run_id).is_some_and(|claim| !claim.lost) {
+            claims.under.remove(run_id);
         }
     }
 
-    /// Run `run_id`'s row is gone: its records are written under no claim.
-    pub fn leave_run(&self, run_id: &str) {
-        lock(&self.shared.claims).remove(run_id);
+    /// Run `run_id`'s records are no longer written under `held`, whose
+    /// claimer ended the run and kept its answer. A newer claim of this
+    /// process, and a claim that was lost, stay.
+    pub fn end_claim(&self, run_id: &str, held: &Held) {
+        self.shared.leave(run_id, held);
     }
 
-    /// Whether a record of run `run_id` was dropped because the claim it
-    /// was written under no longer held the row.
+    /// Whether the claim this process had on run `run_id` was lost: the
+    /// store dropped a record written under it, or refused it another
+    /// write, because another claim has the row.
     pub fn claim_lost(&self, run_id: &str) -> bool {
         lock(&self.shared.claims)
+            .under
             .get(run_id)
             .is_some_and(|claim| claim.lost)
     }
@@ -2039,12 +2241,53 @@ impl Journal {
     /// Waits until every record queued before this call is stored. Reports a
     /// store error that happened since the last flush.
     pub async fn flush(&self) -> Result<(), JournalError> {
-        let (done, wait) = oneshot::channel();
-        self.push(Item::Flush(done), false);
-        let _ = wait.await;
+        self.stored_all(|_| true).await;
+        self.unreported()
+    }
+
+    /// [`flush`](Self::flush) for a claimer that lets go of its run
+    /// ([`leave_claim`](Self::leave_claim)): it waits for what was queued
+    /// before, and not for records held until a claimer, itself among them,
+    /// let go.
+    pub async fn flush_leaving(&self) -> Result<(), JournalError> {
+        self.stored_all(|_| false).await;
+        self.unreported()
+    }
+
+    /// [`flush_leaving`](Self::flush_leaving), a store error left for
+    /// [`flush`](Self::flush) to report.
+    pub async fn wait_leaving(&self) {
+        self.stored_all(|_| false).await;
+    }
+
+    /// The store error no `flush` reported yet.
+    fn unreported(&self) -> Result<(), JournalError> {
         match lock(&self.shared.unreported_error).take() {
             Some(message) => Err(JournalError::failed(message)),
             None => Ok(()),
+        }
+    }
+
+    /// Waits until every record queued before this call is stored, or
+    /// failed, and those held for a run `held_too` names, whose claimer
+    /// lets go of it now.
+    async fn stored_all(&self, held_too: impl Fn(&str) -> bool) {
+        let mut waits = Vec::new();
+        {
+            let mut claims = lock(&self.shared.claims);
+            for leaving in &mut claims.leaving {
+                if held_too(&leaving.run_id) && !leaving.items.is_empty() {
+                    let (done, wait) = oneshot::channel();
+                    leaving.items.push((Item::Flush(done), false));
+                    waits.push(wait);
+                }
+            }
+            let (done, wait) = oneshot::channel();
+            self.shared.push(Item::Flush(done), false);
+            waits.push(wait);
+        }
+        for wait in waits {
+            let _ = wait.await;
         }
     }
 
@@ -2056,9 +2299,7 @@ impl Journal {
     /// [`flush`](Self::flush) to report, and the run's mark for
     /// [`ensure_writable`](Self::ensure_writable).
     pub async fn wait_stored(&self) {
-        let (done, wait) = oneshot::channel();
-        self.push(Item::Flush(done), false);
-        let _ = wait.await;
+        self.stored_all(|_| true).await;
     }
 
     /// Waits until every record queued before this call is stored, as
@@ -2067,9 +2308,7 @@ impl Journal {
     /// error is left for `flush` to report: a stored run is released only
     /// once its own records are stored (#383).
     pub async fn flush_run(&self, run_id: &str) -> Result<(), JournalError> {
-        let (done, wait) = oneshot::channel();
-        self.push(Item::Flush(done), false);
-        let _ = wait.await;
+        self.stored_all(|held| held == run_id).await;
         self.ensure_writable(run_id)
     }
 
@@ -2109,16 +2348,26 @@ impl Journal {
         }
     }
 
-    /// Queues a hot-path record once a slot is free.
+    /// Queues a hot-path record its run's own runner journals, once a slot
+    /// is free: under the run's claim, if this process holds one.
     async fn enqueue(&self, run_id: String, body: Body) {
         self.take_slot().await;
+        self.shared
+            .queue_claimed(run_id, self.config.now_ms(), body, true);
+    }
+
+    /// Queues a hot-path record that no claimer of its run writes, once a
+    /// slot is free: under no claim, whoever has the run's row (item 4 of
+    /// the architect's 8083933200 on #519).
+    async fn enqueue_unclaimed(&self, run_id: String, body: Body) {
+        self.take_slot().await;
         let item = Item::Record {
-            held: self.shared.claim_of(&run_id).map(Box::new),
+            held: None,
             run_id,
             at_ms: self.config.now_ms(),
             body,
         };
-        self.push(item, true);
+        self.shared.push(item, true);
     }
 
     /// Takes a queue slot, waiting (without blocking the thread) while there
@@ -2156,17 +2405,6 @@ impl Journal {
             *waits = 0;
         }
     }
-
-    /// Adds `item`. `holds_slot` marks a hot-path record that took a slot.
-    fn push(&self, item: Item, holds_slot: bool) {
-        let mut queue = lock(&self.shared.queue);
-        if holds_slot {
-            queue.records += 1;
-        }
-        queue.items.push_back(item);
-        drop(queue);
-        self.shared.wake.notify_one();
-    }
 }
 
 /// The runs a journal holds state for (#393, criterion 4): the writer's
@@ -2193,7 +2431,7 @@ impl Journal {
     /// the writer's state.
     async fn held_runs(&self) -> HeldRuns {
         let (done, held) = oneshot::channel();
-        self.push(Item::Held(done), false);
+        self.shared.push(Item::Held(done), false);
         held.await.expect("the writer answers")
     }
 }
@@ -2207,7 +2445,7 @@ impl Journal {
     /// writer is gone.
     pub async fn held_run_ids(&self) -> Vec<String> {
         let (done, held) = oneshot::channel();
-        self.push(Item::HeldIds(done), false);
+        self.shared.push(Item::HeldIds(done), false);
         held.await.unwrap_or_default()
     }
 }
@@ -2223,13 +2461,12 @@ impl Drop for Journal {
 impl DecisionLog for Journal {
     async fn record(&self, decision: &Decision) -> Result<(), LogError> {
         let (done, stored) = oneshot::channel();
-        let item = Item::Record {
-            held: self.shared.claim_of(&decision.run_id).map(Box::new),
-            run_id: decision.run_id.clone(),
-            at_ms: self.config.now_ms(),
-            body: Body::Decision(Box::new(decision.clone()), done),
-        };
-        self.push(item, false);
+        self.shared.queue_claimed(
+            decision.run_id.clone(),
+            self.config.now_ms(),
+            Body::Decision(Box::new(decision.clone()), done),
+            false,
+        );
         match stored.await {
             Ok(Ok(())) => Ok(()),
             Ok(Err(message)) => Err(LogError::new(message)),
@@ -2469,6 +2706,8 @@ impl Writer {
             // head (#393): the group is built again on the stored head, once.
             // Any other failure, or a second one, fails the run.
             if result.as_ref().is_err_and(StoreError::is_index_taken) {
+                // Its later groups were built on the same old head.
+                unstored.insert(group.run_id.clone());
                 result = match self.rebuild(&mut group).await {
                     // Nothing left to store: the group held only states of
                     // a run another process ended meanwhile (#368).
@@ -2499,10 +2738,8 @@ impl Writer {
                     self.chains.remove(&group.run_id);
                     self.finished.remove(&group.run_id);
                     unstored.insert(group.run_id.clone());
-                    if let Some(claim) = lock(&self.shared.claims).get_mut(&group.run_id)
-                        && Some(&claim.held) == group.held.as_ref()
-                    {
-                        claim.lost = true;
+                    if let Some(held) = &group.held {
+                        lock(&self.shared.claims).refused(&group.run_id, held);
                     }
                     let message = format!("another claim took run {}", group.run_id);
                     for done in group.waiting {

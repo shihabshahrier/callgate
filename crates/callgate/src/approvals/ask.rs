@@ -219,6 +219,11 @@ pub(crate) enum Waited {
     /// The run could not be stored before its request, so no request went
     /// out: the run stops with this error (`journal_error`).
     Failed(ModelError),
+    /// Another claim had the run when it was to be stored again (#435): no
+    /// request was stored or went out. The run stops here and answers from
+    /// its row, as any claimer that lost its claim, and never names a
+    /// request no store holds.
+    Lost,
 }
 
 /// How the asks of [`Approver::ask_each`] ended.
@@ -237,6 +242,8 @@ pub(crate) enum EachWaited {
     /// The run could not be stored before its requests, so none went out:
     /// the run stops with this error (`journal_error`).
     Failed(ModelError),
+    /// Another claim had the run, as [`Waited::Lost`].
+    Lost,
 }
 
 /// How a wait for a request ended.
@@ -468,12 +475,7 @@ impl Approver {
                 Ok(true) => {}
                 // Another claim took the run (#435): it asks nothing and
                 // stops here, and its end answers from the run's row.
-                Ok(false) => {
-                    return Waited::Suspended {
-                        approval_id,
-                        expires_at_ms: pending.row.expires_at_ms,
-                    };
-                }
+                Ok(false) => return Waited::Lost,
                 Err(error) => return Waited::Failed(error),
             }
         } else if let Err(error) = self.engine.insert(&pending).await {
@@ -655,23 +657,7 @@ impl Approver {
         match suspend.store_all(&waits, &rows).await {
             Ok(true) => {}
             // Another claim took the run (#435), as for one call.
-            Ok(false) => {
-                return EachWaited::Suspended {
-                    each: pendings
-                        .iter()
-                        .map(|pending| (pending.approval_id.clone(), pending.row.expires_at_ms))
-                        .collect(),
-                    open: waits
-                        .iter()
-                        .zip(&pendings)
-                        .map(|(waits, pending)| Open {
-                            approval_id: waits.approval_id.clone(),
-                            sequence: waits.sequence,
-                            expires_at_ms: pending.row.expires_at_ms,
-                        })
-                        .collect(),
-                };
-            }
+            Ok(false) => return EachWaited::Lost,
             Err(error) => return EachWaited::Failed(error),
         }
         self.journal

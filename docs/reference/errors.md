@@ -169,7 +169,7 @@ taint_unavailable: callgate could not record what this conversation read, so it 
 The same code answers a resume of a stored run that another resume took over in the same process, once its time ran out (C of the architect's review of #396). What the process keeps for the run (its conversations, its taint) belongs to the resume that runs it now, so the older one decides, sends and delivers nothing more: its next call is refused before it is decided, its answer is withheld, and it journals no end. A call the older one had already sent when it was taken over still has its result journaled when the send returns. The run's result comes from the resume that runs it.
 
 ```text
-taint_unavailable: callgate withheld this answer: another resume of run `run_01JDA8Z0J5V3Q2F6K9M4N7P1R8` runs it now, in this process. A run is run by one resume at a time. This one was taken over after its time ran out, so nothing more of it is decided, sent or delivered here. For the run's result once it ends, call `resume_run` with `run_01JDA8Z0J5V3Q2F6K9M4N7P1R8`, or for a single tool call, make the same call again.
+taint_unavailable: callgate withheld this answer: another resume of run `run_01JDA8Z0J5V3Q2F6K9M4N7P1R8` runs it now. A run is run by one resume at a time. This one was taken over after its time ran out, so nothing more of it is decided, sent or delivered here. For the run's result once it ends, call `resume_run` with `run_01JDA8Z0J5V3Q2F6K9M4N7P1R8`, or for a single tool call, make the same call again.
 ```
 
 ### too_many_denials

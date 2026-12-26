@@ -3376,6 +3376,24 @@ impl Calls {
                             expires_at_ms,
                         });
                     }
+                    // Another claim had the run (#435): it stops here, and
+                    // answers from its row.
+                    Waited::Lost => {
+                        log_call(
+                            run_id,
+                            &namespaced,
+                            "ask",
+                            &ticket.decision().rules,
+                            begun,
+                            "claim_lost",
+                        );
+                        span.end(SpanEnd {
+                            verdict: Some("ask"),
+                            rules: ticket.decision().rules.clone(),
+                            ..SpanEnd::default()
+                        });
+                        return ended(CallEnd::Lost);
+                    }
                     Waited::Failed(error) => {
                         log_call(
                             run_id,
@@ -4339,16 +4357,14 @@ pub(crate) struct Failing<'a> {
 
 /// `taint_unavailable` for a claimer of run `run_id` whose claim on what
 /// this process keeps for the run is no longer the current one (rule 4 of
-/// C of the architect's review of #396 at `d3c445c1`): a newer resume runs
-/// the run here, so this claimer's call is not decided and its answer is
+/// C of the architect's review of #396 at `d3c445c1`), or whose claim on
+/// the run's row was lost (#435): a newer resume runs the run, in this
+/// process or another, so this claimer's call is not decided and its answer is
 /// not delivered.
 pub(crate) fn stale_claim(run_id: &str) -> ModelError {
     ModelError::new(
         ErrorCode::TaintUnavailable,
-        format!(
-            "callgate withheld this answer: another resume of run `{run_id}` runs it now, in this \
-             process."
-        ),
+        format!("callgate withheld this answer: another resume of run `{run_id}` runs it now."),
         "A run is run by one resume at a time. This one was taken over after its time ran out, \
          so nothing more of it is decided, sent or delivered here.",
         format!(

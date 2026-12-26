@@ -15,3 +15,9 @@
   with `unknown_outcome` and names the call, and every caller gets that answer.
 - **A plan's retry on a run that has ended neither runs the script nor ends the run again**
   (APP-001, APP-006, #435), and gets what the run's end says instead of `approval_decided`.
+- **A retry on a run that has ended is no longer told that its call went on when it did
+  not** (APP-006, #435). It gets what the run's end says, also when the run's row is gone,
+  when another of its requests ended it, and when its plan had changed since it was
+  approved.
+- **`approval_pending` no longer names a request that was never stored** (APP-006, #435),
+  when a newer resume took the run over as it was to be stored again.

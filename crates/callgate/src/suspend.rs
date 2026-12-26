@@ -31,8 +31,9 @@ use std::time::Duration;
 
 use callgate_exec::RunRequest;
 use callgate_journal::{
-    AlsoWaits, ApprovalRow, Claim, ConversationRun, Held, Journal, LEASE_GRACE_MS, ResultKey,
-    RunStateKind, StoreError, SuspendedJoin, SuspendedRow, SuspendedScript, SuspendedStore,
+    AlsoWaits, ApprovalRow, Claim, ConversationRun, Held, Journal, LEASE_GRACE_MS, LetGo,
+    ResultKey, RunStateKind, StoreError, SuspendedJoin, SuspendedRow, SuspendedScript,
+    SuspendedStore,
 };
 
 use crate::calls::ClaimToken;
@@ -428,24 +429,42 @@ pub(crate) enum AtStop {
     Broken,
 }
 
-/// A run whose claimer gives up its claim `held` ([`Suspensions::leaving`]):
-/// dropped with the row still under `held`, its records are written under
-/// `held` as before.
+/// A run whose claimer lets go of its claim `held`
+/// ([`Suspensions::leaving`]): dropped before the store answered, the run
+/// is still under `held` ([`LetGo::Kept`]).
 struct Leaving<'a> {
     journal: &'a Journal,
     run_id: &'a str,
     held: &'a Held,
-    /// Nothing to undo: the claim is given up, or was not the one the
-    /// run's records were written under (a newer claim's of this process).
-    left: bool,
+    how: LetGo,
+}
+
+impl Leaving<'_> {
+    /// The store answered: it let go of the claim, or another claim has the
+    /// row.
+    fn answered(mut self, released: bool) {
+        self.how = if released {
+            LetGo::Released
+        } else {
+            LetGo::Lost
+        };
+    }
 }
 
 impl Drop for Leaving<'_> {
     fn drop(&mut self) {
-        if !self.left {
-            self.journal.keep_claim(self.run_id, self.held);
-        }
+        self.journal.settle_claim(self.run_id, self.held, self.how);
     }
+}
+
+/// A row as its storer stored it: what names it among the rows its run was
+/// stored in ([`SuspendedStore::not_running`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StoredAs {
+    /// The request the row waits on.
+    pub(crate) approval_id: String,
+    /// Until when its run may run.
+    pub(crate) live_until_ms: u64,
 }
 
 /// Where suspended runs are kept, and what seals them.
@@ -713,12 +732,15 @@ impl Suspensions {
     /// Run `run_id` no longer runs: it suspended or ended, so it is
     /// released. A sweep on any process may end its row at once, and a
     /// resume anywhere may claim it (#383). A failure leaves the row to its
-    /// wall-time deadline, and is logged. `approval_id` is the request this
-    /// runner stored it under ([`RowHold::stored_here`]): a row a newer
-    /// claimer stored again waits on another, and is left as it is (#435,
-    /// criterion 12).
-    pub(crate) async fn not_running(&self, run_id: &str, approval_id: &str) {
-        if let Err(error) = self.store.not_running(run_id, approval_id).await {
+    /// wall-time deadline, and is logged. `stored` is the row as this runner
+    /// stored it ([`RowHold::stored_here`]): one a newer claimer stored
+    /// again is left as it is (#435, criterion 12).
+    pub(crate) async fn not_running(&self, run_id: &str, stored: &StoredAs) {
+        if let Err(error) = self
+            .store
+            .not_running(run_id, &stored.approval_id, stored.live_until_ms)
+            .await
+        {
             tracing::warn!(
                 run_id,
                 error = %error,
@@ -824,10 +846,15 @@ impl Suspensions {
             }
         };
         for run_id in due {
+            let mut sealed = None;
             let sealed_end = match self.peek(&run_id).await {
-                Ok(Some(row)) => self
-                    .answer_of(&row)
-                    .and_then(|kept| kept.given_once_until()),
+                Ok(Some(row)) => {
+                    let end = self
+                        .answer_of(&row)
+                        .and_then(|kept| kept.given_once_until());
+                    sealed = row.answer;
+                    end
+                }
                 Ok(None) => None,
                 // A row that does not decode shows no sealed refusal, so its
                 // end is dropped as for a run that keeps none: else rows
@@ -840,7 +867,10 @@ impl Suspensions {
                 }
             };
             match sealed_end {
-                Some(until) if until <= now => self.remove(&run_id).await,
+                Some(until) if until <= now => {
+                    self.remove_kept(&run_id, sealed.as_deref().unwrap_or_default())
+                        .await;
+                }
                 end => {
                     if let Err(error) = self.store.set_refusal_end(&run_id, end).await {
                         tracing::warn!(run_id, error = %error, "a kept refusal's end could not be set");
@@ -900,29 +930,56 @@ impl Suspensions {
         self.store.suspended(run_id).await
     }
 
-    /// From here this process's records of run `run_id` are not written
-    /// under `held`, which its claimer is giving up: the caller stores what
-    /// is queued under it, then changes the row. So a claimer that stores
-    /// its run again, gives it back or ends its lease loses no record
-    /// itself (condition 1 of the architect's 8075889508 on #435).
+    /// The claimer of run `run_id` starts to let go of `held`: it stores the
+    /// run again, gives its row back, ends its lease or removes the row.
+    /// What the run journaled before is stored first, under `held`
+    /// ([`Journal::flush_leaving`]). What it journals from here waits for
+    /// the store's answer: written under no claim once the claim is let go
+    /// of, and dropped, the claim lost, when another claim has the row
+    /// (condition 1 of the architect's 8075889508 on #435, and item 1 of
+    /// 8083933200 on #519).
     fn leaving<'a>(&'a self, run_id: &'a str, held: &'a Held) -> Leaving<'a> {
+        self.journal.leave_claim(run_id, held);
         Leaving {
             journal: &self.journal,
             run_id,
             held,
-            left: !self.journal.leave_claim(run_id, held),
+            how: LetGo::Kept,
         }
     }
 
-    /// Removes run `run_id`'s row: it ended on its request's refusal (A8).
+    /// Removes run `run_id`'s row under the claim `held`: its run ended on
+    /// its request's refusal (A8), or was found ended with nothing to keep.
     /// Its records queued so far are stored first, while the row is there.
-    pub(crate) async fn remove(&self, run_id: &str) {
-        let _ = self.journal.flush_run(run_id).await;
-        match self.store.delete_suspended(run_id).await {
-            Ok(()) => self.journal.leave_run(run_id),
+    /// `false`, and nothing removed, when that claim no longer holds the
+    /// row, or the row keeps an answer (item 3 of the architect's
+    /// 8083933200 on #519). A store that fails leaves the row, logged.
+    pub(crate) async fn remove(&self, run_id: &str, held: &Held) -> bool {
+        let leaving = self.leaving(run_id, held);
+        self.journal.wait_leaving().await;
+        match self.store.delete_suspended(run_id, held).await {
+            Ok(removed) => {
+                leaving.answered(removed);
+                if !removed {
+                    tracing::warn!(
+                        run_id,
+                        "another claim took the run, or its end is kept; its row is not removed here"
+                    );
+                }
+                removed
+            }
             Err(error) => {
                 tracing::warn!(run_id, error = %error, "an ended run's row could not be removed");
+                true
             }
+        }
+    }
+
+    /// Removes run `run_id`'s row, which keeps `answer`, a refusal past its
+    /// end, if it still does.
+    pub(crate) async fn remove_kept(&self, run_id: &str, answer: &[u8]) {
+        if let Err(error) = self.store.take_kept(run_id, answer).await {
+            tracing::warn!(run_id, error = %error, "an ended run's row could not be removed");
         }
     }
 
@@ -1098,11 +1155,11 @@ impl Suspensions {
     /// failing, is left as it is: the lease then frees it. `true` when it
     /// was given back.
     pub(crate) async fn give_back(&self, run_id: &str, held: &Held) -> bool {
-        let mut leaving = self.leaving(run_id, held);
-        let _ = self.journal.flush_run(run_id).await;
+        let leaving = self.leaving(run_id, held);
+        self.journal.wait_leaving().await;
         match self.store.give_back(run_id, held).await {
             Ok(given) => {
-                leaving.left |= given;
+                leaving.answered(given);
                 given
             }
             Err(error) => {
@@ -1121,11 +1178,11 @@ impl Suspensions {
     /// `178378a6`). A row another claim took, or the store failing, is left
     /// as it is: the lease then frees it. `true` when it was ended.
     pub(crate) async fn end_lease(&self, run_id: &str, held: &Held) -> bool {
-        let mut leaving = self.leaving(run_id, held);
-        let _ = self.journal.flush_run(run_id).await;
+        let leaving = self.leaving(run_id, held);
+        self.journal.wait_leaving().await;
         match self.store.end_lease(run_id, held).await {
             Ok(ended) => {
-                leaving.left |= ended;
+                leaving.answered(ended);
                 ended
             }
             Err(error) => {
@@ -1170,7 +1227,10 @@ impl Suspensions {
                 row.lease_until_ms = lease_until_ms;
                 self.journal.under_claim(&row.run_id, &row.held());
             }
-            Ok(false) => {}
+            // Another claim has the row.
+            Ok(false) => self
+                .journal
+                .settle_claim(&row.run_id, &row.held(), LetGo::Lost),
             Err(error) => {
                 tracing::warn!(run_id = %row.run_id, error = %error, "a stored run's claim could not be given its pre-run window");
             }
@@ -1244,10 +1304,11 @@ impl Suspensions {
         };
         match result {
             Ok(true) => {
-                self.journal.leave_claim(run_id, held);
+                self.journal.end_claim(run_id, held);
                 true
             }
             Ok(false) => {
+                self.journal.settle_claim(run_id, held, LetGo::Lost);
                 tracing::warn!(
                     run_id,
                     "a stored run's claim was taken again; its end is not kept"
@@ -1281,8 +1342,8 @@ impl Suspensions {
     /// (N1 of the re-check of #368), so no request is stored whose run is
     /// not, and no stored run lacks its requests or its key. A run stored
     /// already is stored again only under `held`, the claim its storer took
-    /// its row with (#435, part 1): `false`, and nothing stored, when that
-    /// claim no longer holds the row.
+    /// its row with (#435, part 1): `None`, and nothing stored, when that
+    /// claim no longer holds the row, else the row as it is stored.
     async fn put(
         &self,
         snapshot: &Snapshot,
@@ -1290,7 +1351,7 @@ impl Suspensions {
         requests: &[ApprovalRow],
         plan: bool,
         held: Option<&Held>,
-    ) -> Result<bool, String> {
+    ) -> Result<Option<StoredAs>, String> {
         let Some((first, also)) = waits.split_first() else {
             return Err("a stored run waits on no call".to_owned());
         };
@@ -1298,11 +1359,10 @@ impl Suspensions {
         // stored before the run is, so a resume finds them (data.md,
         // "Recorded results").
         //
-        // What is queued from here is no longer the claim's, which the
-        // store ends; it is again if the row is not stored.
+        // What the run journals from here waits for the store's answer.
         let leaving = held.map(|held| self.leaving(&snapshot.run_id, held));
         self.journal
-            .flush()
+            .flush_leaving()
             .await
             .map_err(|error| error.to_string())?;
         let stored = Stored {
@@ -1325,6 +1385,25 @@ impl Suspensions {
         // its row is stored free, as #419 stores it, until a plan wait is
         // held to `live_until_ms` too (what is left of #397's criterion 7).
         let wait_ms = u64::try_from(self.short_wait.as_millis()).unwrap_or(u64::MAX);
+        let mut live_until_ms = if plan {
+            0
+        } else {
+            self.now_ms()
+                .saturating_add(snapshot.limits.duration_ms)
+                .saturating_add(wait_ms)
+                .saturating_add(callgate_journal::LEASE_GRACE_MS)
+        };
+        // Never the time the row has now, which an earlier runner may have
+        // stored it with: that runner's late `not_running` names the row by
+        // it (item 2 of the architect's 8083933200 on #519). Only this
+        // claimer stores the row while its claim holds.
+        if live_until_ms > 0
+            && held.is_some()
+            && let Ok(Some(row)) = self.peek(&snapshot.run_id).await
+            && row.live_until_ms == live_until_ms
+        {
+            live_until_ms = live_until_ms.saturating_add(1);
+        }
         let row = SuspendedRow {
             run_id: snapshot.run_id.clone(),
             user: snapshot.user.clone(),
@@ -1347,14 +1426,7 @@ impl Suspensions {
             },
             claimer: held.map(|held| held.claimer.clone()),
             lease_until_ms: held.map_or(0, |held| held.lease_until_ms),
-            live_until_ms: if plan {
-                0
-            } else {
-                self.now_ms()
-                    .saturating_add(snapshot.limits.duration_ms)
-                    .saturating_add(wait_ms)
-                    .saturating_add(callgate_journal::LEASE_GRACE_MS)
-            },
+            live_until_ms,
             sealed,
             answer: None,
             also: also
@@ -1379,11 +1451,11 @@ impl Suspensions {
             .store_waiting(&row, script.as_ref(), requests)
             .await
             .map_err(|error| error.to_string())?;
-        if !stored {
-            return Ok(false);
+        if let Some(leaving) = leaving {
+            leaving.answered(stored);
         }
-        if let Some(mut leaving) = leaving {
-            leaving.left = true;
+        if !stored {
+            return Ok(None);
         }
         if snapshot.minted && !self.minted_said.swap(true, Ordering::Relaxed) {
             tracing::warn!(
@@ -1396,7 +1468,10 @@ impl Suspensions {
                  request shows"
             );
         }
-        Ok(true)
+        Ok(Some(StoredAs {
+            approval_id: row.approval_id,
+            live_until_ms,
+        }))
     }
 }
 
@@ -1460,11 +1535,11 @@ pub(crate) fn start_by_ms(lease_until_ms: u64, duration_ms: u64) -> u64 {
 #[derive(Debug, Default)]
 pub(crate) struct RowHold {
     stored: AtomicBool,
-    /// The request this runner last stored the run under, for the first
-    /// time or again; `None` when it only resumed it from its row. While the
-    /// row waits on that request, its `live_until_ms` is this runner's to
-    /// clear (N2 of the re-check of #291; #435, criterion 12).
-    stored_here: std::sync::Mutex<Option<String>>,
+    /// The row as this runner last stored it, for the first time or again;
+    /// `None` when it only resumed it from its row. While the row is that
+    /// one, its `live_until_ms` is this runner's to clear (N2 of the
+    /// re-check of #291; #435, criterion 12).
+    stored_here: std::sync::Mutex<Option<StoredAs>>,
     held: std::sync::Mutex<Option<Held>>,
     /// The requests whose answer its claimer journaled, or found journaled,
     /// once each (E of the architect's review of #396; #446 and the ruling
@@ -1574,11 +1649,10 @@ impl RowHold {
         self.stored.load(Ordering::Relaxed)
     }
 
-    /// The request this runner last stored the run's row under, when it
-    /// stored it, for the first time or again
+    /// The run's row as this runner last stored it, when it stored it, for the first time or again
     /// ([`is_stored`](Self::is_stored) is also true for a run resumed from
     /// its row).
-    pub(crate) fn stored_here(&self) -> Option<String> {
+    pub(crate) fn stored_here(&self) -> Option<StoredAs> {
         self.stored_here
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1590,12 +1664,12 @@ impl RowHold {
     /// longer holds (N3 of the architect's review of #396 at `7f02e192`).
     /// Its end then claims the row to end it, as a run that never claimed
     /// it does, unless its next wait claims it first.
-    fn set_stored(&self, approval_id: &str) {
+    fn set_stored(&self, stored: StoredAs) {
         self.stored.store(true, Ordering::Relaxed);
         *self
             .stored_here
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(approval_id.to_owned());
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(stored);
         *self
             .held
             .lock()
@@ -1622,8 +1696,8 @@ impl RowHold {
     /// journaled: a run with no row may; a run that claimed its row may
     /// while that claim holds it ([`Suspensions::still_holds`]); a run
     /// with a row it never claimed claims it to end it now. `false` when
-    /// another claim holds the row: the run then journals no end and keeps
-    /// nothing. The test stage `run_ending` holds here.
+    /// another claim holds the row, or the store cannot say: the run then
+    /// journals no end and keeps nothing. The test stage `run_ending` holds here.
     pub(crate) async fn ending(&self, suspensions: &Suspensions, run_id: &str) -> bool {
         crate::approvals::terminal::hold_if_asked("run_ending").await;
         if !self.is_stored() {
@@ -1637,11 +1711,13 @@ impl RowHold {
                     true
                 }
                 Ok(None) => false,
-                // The store cannot tell: the end is journaled, and keeping
-                // it compares the claim.
+                // A store that cannot be read is no claim: an end journaled
+                // now would be checked against none (item 7 of the
+                // architect's 8083933200 on #519). The run is left to its
+                // row, which the next claimer or the sweep ends.
                 Err(error) => {
-                    tracing::warn!(run_id, error = %error, "a stored run could not be claimed to end it");
-                    true
+                    tracing::warn!(run_id, error = %error, "a stored run could not be claimed to end it; it is not ended here");
+                    false
                 }
             },
         };
@@ -1859,17 +1935,16 @@ impl<'a> Suspend<'a> {
                 tracing::warn!(run_id = %self.snapshot.run_id, error = %error, "a run waiting for approval could not be stored");
                 not_stored(&self.snapshot.run_id)
             })?;
-        if stored {
-            if let Some(first) = waits.first() {
-                self.stored.set_stored(&first.approval_id);
-            }
+        let is_stored = stored.is_some();
+        if let Some(stored) = stored {
+            self.stored.set_stored(stored);
         } else {
             tracing::warn!(
                 run_id = %self.snapshot.run_id,
                 "another claim took the run before it was stored again; nothing is stored here"
             );
         }
-        Ok(stored)
+        Ok(is_stored)
     }
 
     /// Whether the run may journal its end now (rule 3 of B of the
@@ -2434,15 +2509,20 @@ impl SuspendedStore for FailingPut {
         self.0.unclaimed(now_ms, after, limit).await
     }
 
-    async fn delete_suspended(&self, run_id: &str) -> Result<(), StoreError> {
-        self.0.delete_suspended(run_id).await
+    async fn delete_suspended(&self, run_id: &str, held: &Held) -> Result<bool, StoreError> {
+        self.0.delete_suspended(run_id, held).await
     }
 
-    async fn not_running(&self, run_id: &str, approval_id: &str) -> Result<(), StoreError> {
+    async fn not_running(
+        &self,
+        run_id: &str,
+        approval_id: &str,
+        live_until_ms: u64,
+    ) -> Result<(), StoreError> {
         if self.1 == Fails::Release {
             return Err(StoreError::new("not_running fails (CALLGATE_TEST_STORE)"));
         }
-        self.0.not_running(run_id, approval_id).await
+        self.0.not_running(run_id, approval_id, live_until_ms).await
     }
 
     async fn claim_suspended(
