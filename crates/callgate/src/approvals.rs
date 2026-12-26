@@ -215,7 +215,13 @@ fn shown_plan_arguments(
 ) -> Result<Vec<Shown>, NoMacKey> {
     let mut bound = items
         .iter()
-        .map(|asked| journal.bind_arguments_keyed(&asked.arguments))
+        .enumerate()
+        .map(|(index, asked)| {
+            let hide = sites.get(index).map_or_else(Vec::new, |site| {
+                hidden_keywords(journal, &asked.arguments, &site.dynamic)
+            });
+            journal.bind_arguments_hiding(&asked.arguments, &hide)
+        })
         .collect::<Result<Vec<Shown>, NoMacKey>>()?;
     for ((shown, _, keys), site) in bound.iter_mut().zip(sites) {
         let names: Vec<String> = site
@@ -264,6 +270,65 @@ fn shown_plan_arguments(
     Ok(bound)
 }
 
+/// Where a `[journal] redact` path has to start to reach into a plan
+/// site's dynamic argument (#571).
+#[derive(Debug, Clone, Copy)]
+enum Reach<'a> {
+    /// A keyword, or a position the stub names: the property it fills.
+    Property(&'a str),
+    /// A `**` mapping: the arguments' root, which every path reaches below.
+    Root,
+}
+
+/// Whether a plan site's dynamic argument is shown as
+/// [`callgate_journal::REDACTED`] whole (#571): the one decision for a
+/// keyword, a position the stub names and a `**` mapping alike. It is when
+/// a configured path starts where `reach` says, and `value`'s text is not
+/// one name, which holds no literal. A path that goes below finds nothing
+/// in the text, which is a string, so without this a literal there would
+/// be shown. A path that names the argument redacts it whole anyway.
+fn hidden(journal: &Journal, reach: Reach<'_>, value: &Value) -> bool {
+    let reached = match reach {
+        Reach::Property(property) => journal.paths_start_at(property),
+        Reach::Root => journal.redacts_paths(),
+    };
+    reached && !one_name(value)
+}
+
+/// The keywords of a plan site that [`hidden`] hides, by their raw keys,
+/// which are the properties they fill (`crate::plan` maps a keyword by its
+/// tool's stub). The site's own list says which are dynamic, never the
+/// look of a string.
+fn hidden_keywords(journal: &Journal, arguments: &Value, dynamic: &[String]) -> Vec<String> {
+    dynamic
+        .iter()
+        .filter(|key| {
+            let value = arguments.get(key.as_str()).unwrap_or(&Value::Null);
+            hidden(journal, Reach::Property(key), value)
+        })
+        .cloned()
+        .collect()
+}
+
+/// Whether `value`, a dynamic argument as a site holds it
+/// (`"dynamic(<expression text>)"`, as the extractor wrote it, before any
+/// redaction or cut), is one ASCII name: the only text that holds no
+/// literal (#571). A text the extractor cut ends with `…`, so it is never
+/// one.
+fn one_name(value: &Value) -> bool {
+    value
+        .as_str()
+        .and_then(|text| text.strip_prefix("dynamic("))
+        .and_then(|rest| rest.strip_suffix(')'))
+        .is_some_and(|name| {
+            let mut chars = name.chars();
+            chars
+                .next()
+                .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
+                && chars.all(|next| next.is_ascii_alphanumeric() || next == '_')
+        })
+}
+
 /// What a plan site's argument with no keyword is to the paths of
 /// `[journal] redact`, which name a call's arguments (#512).
 #[derive(Debug, Clone, Copy)]
@@ -304,14 +369,25 @@ fn shown_as(journal: &Journal, property: &str, value: &Value) -> (Value, bool) {
 /// - a mapping is redacted with its keys as the arguments' names.
 ///
 /// A dynamic one's `dynamic(<expression text>)` is redacted as a keyword's
-/// is, then its expression cut. Nothing binds such an argument (a site
-/// with one is never bound), so no MAC key is needed.
+/// is, then its expression cut. When a path starts at it, its text is
+/// shown only if it is one name (#571): a mapping is the arguments' root,
+/// so every path does; a named position, one at the property it fills.
+/// Nothing binds such an argument (a site with one is never bound), so no
+/// MAC key is needed.
 fn shown_unkeyed(
     journal: &Journal,
     value: &Value,
     dynamic: bool,
     how: Unkeyed<'_>,
 ) -> (Value, bool) {
+    let reach = match how {
+        Unkeyed::Named(property) => Some(Reach::Property(property)),
+        Unkeyed::Mapping(_) => Some(Reach::Root),
+        Unkeyed::Unnamed => None,
+    };
+    if dynamic && reach.is_some_and(|reach| hidden(journal, reach, value)) {
+        return (json!(callgate_journal::REDACTED), true);
+    }
     let (shown, redacted) = match how {
         Unkeyed::Named(property) => shown_as(journal, property, value),
         Unkeyed::Unnamed if journal.redacts_paths() => (json!(callgate_journal::REDACTED), true),
