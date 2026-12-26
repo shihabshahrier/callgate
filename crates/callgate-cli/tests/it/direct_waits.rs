@@ -7445,6 +7445,74 @@ async fn app_006_a_resume_over_an_entry_that_does_not_decode_ends_the_run_once(
     assert_eq!(setup.called("refund"), usize::from(ended), "{what}");
 }
 
+/// #498, criterion 3, with the run's last entry the one that does not
+/// decode (U2 of the mutants named in the PR). The entries before it still
+/// make a chain that verifies and holds no end, so only the count of
+/// entries that did not decode tells this run from an open one: read as
+/// open, its claimer would replay the script and send the approved call.
+/// It ends once with `journal_error`, as the first entry's case does, and
+/// nothing is sent.
+#[rstest::rstest]
+#[case::script(Stored::Script)]
+#[case::plan(Stored::Plan)]
+#[case::call(Stored::Call)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_resume_over_a_last_entry_that_does_not_decode_ends_the_run_once(
+    #[case] kind: Stored,
+) {
+    let what = format!("{kind:?}");
+    let setup = Setup::new("code", "0s");
+    let (child, client) = setup.serve().await;
+    let (run, id) = kind.store(&setup, &client).await;
+    stop(child, client).await;
+    setup.approve(&id).await;
+    assert_eq!(
+        ends(setup.path(), &run).await.len(),
+        0,
+        "{what}: an end before"
+    );
+    last_entry_that_does_not_decode(setup.path(), &run).await;
+    let (child, client) = setup.serve().await;
+    let next = resume_run(&client, Some("c1"), &run).await;
+    let second = resume_run(&client, Some("c1"), &run).await;
+    stop(child, client).await;
+    assert_eq!(code_of(&next), "journal_error", "{what}: {next}");
+    assert_eq!(
+        second["structuredContent"], next["structuredContent"],
+        "{what}: the second asker's answer"
+    );
+    let ends = ends(setup.path(), &run).await;
+    assert_eq!(ends.len(), 1, "{what}: {ends:?}");
+    assert_eq!(ends[0]["code"], "journal_error", "{what}: {ends:?}");
+    assert_eq!(setup.called("refund"), 0, "{what}: the call was sent");
+}
+
+/// Makes run `run_id`'s last journal entry one that does not decode, as
+/// [`entry_that_does_not_decode`] does its first.
+async fn last_entry_that_does_not_decode(dir: &Path, run_id: &str) {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(dir.join("journal.db")))
+        .await
+        .expect("open the store");
+    sqlx::query("DROP TRIGGER IF EXISTS journal_entries_no_update")
+        .execute(&pool)
+        .await
+        .expect("drop the trigger");
+    let changed = sqlx::query(
+        "UPDATE journal_entries SET kind = 'a_kind_of_a_later_build' \
+         WHERE run_id = ?1 \
+         AND idx = (SELECT MAX(idx) FROM journal_entries WHERE run_id = ?1)",
+    )
+    .bind(run_id)
+    .execute(&pool)
+    .await
+    .expect("change the journal")
+    .rows_affected();
+    pool.close().await;
+    assert_eq!(changed, 1, "run {run_id} has no entry");
+}
+
 /// Makes run `run_id`'s first journal entry one that does not decode: its
 /// `kind` becomes one no build knows, its trigger dropped first, as a later
 /// build or anyone who can write the file could leave it.
