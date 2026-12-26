@@ -3869,6 +3869,11 @@ mod tests {
         /// The store cannot be read or written: a claim to end a run and a
         /// read of its row fail.
         down: std::sync::atomic::AtomicBool,
+        /// A claim of a row is held right after the store answered it,
+        /// before its claimer hears the answer (#544): it says `entered`,
+        /// then waits for `go`. Apart from `armed`, which holds the ways a
+        /// claimer lets go.
+        claims: std::sync::atomic::AtomicBool,
     }
 
     impl Pauses {
@@ -3939,7 +3944,12 @@ mod tests {
             approval_id: &str,
             claim: &Claim,
         ) -> Result<Option<(SuspendedRow, bool)>, StoreError> {
-            self.rows.claim_suspended(run_id, approval_id, claim).await
+            let answer = self.rows.claim_suspended(run_id, approval_id, claim).await;
+            if self.claims.load(std::sync::atomic::Ordering::SeqCst) {
+                self.entered.notify_one();
+                self.go.notified().await;
+            }
+            answer
         }
 
         async fn give_back(&self, run_id: &str, held: &Held) -> Result<bool, StoreError> {
@@ -4291,6 +4301,288 @@ mod tests {
                 assert_eq!(row(run).await.live_until_ms, 0, "B's own row");
             }
         }
+    }
+
+    /// Who makes the run's next call when a newer claim of this process
+    /// takes the run's row (#544).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Runner {
+        /// C1: claimed the row and took the process's token, as a replay
+        /// does (criteria 1 and 3).
+        Claimed,
+        /// A run live in this process that never claimed its row (the third
+        /// case of criterion 3, accepted on #544).
+        Live,
+    }
+
+    /// How far the newer claim of this process, C2, went when the runner's
+    /// next call is made (#544).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+    enum Newer {
+        /// No newer claim. The control: the runner's call is decided and
+        /// sent, so the setup can send.
+        None,
+        /// C2's `take_seen`, held right after the store's answer to its
+        /// claim: the store gave C2 the row, and this process's journal has
+        /// not heard of it yet.
+        Stored,
+        /// C2's `take_seen` returned, after `under_claim`, so the journal
+        /// writes the run's records under C2's claim, and C2 has not taken
+        /// the process's token yet: the window #544 names. The test holds
+        /// C2 there by not taking the token until the runner's call is
+        /// over, as a pause between the two steps would.
+        Journaled,
+        /// C2 took the token too.
+        Token,
+    }
+
+    /// #544: from the moment the store gave C2 the run's row, the runner's
+    /// next call is decided nothing: it gets no result, `svc.refund` is not
+    /// called, and nothing of the call is stored, then or after C2's own
+    /// records, which are stored.
+    async fn a_newer_claim_of_the_process_decides_for_the_run(runner: Runner) {
+        use callgate_journal::{EntryKind, RunRecord};
+        use callgate_policy::{Caller, Policy, Rule, Verdict};
+        use callgate_testkit::{MockServer, MockTool, Response};
+
+        use crate::calls::{CallEnd, Calls, Dispatch};
+
+        // The run id of `snapshot()`.
+        const RUN: &str = "run_01";
+        // Each moment's failures, so a run names every moment that fails.
+        let mut failed: Vec<String> = Vec::new();
+        let mut check = |ok: bool, what: String| {
+            if !ok {
+                failed.push(what);
+            }
+        };
+        for newer in [Newer::None, Newer::Stored, Newer::Journaled, Newer::Token] {
+            let what = format!("{runner:?}, {newer:?}");
+            let mock = MockServer::builder("svc")
+                .tool(
+                    MockTool::new("refund")
+                        .input_schema(
+                            json!({"type": "object", "properties": {"n": {"type": "integer"}}}),
+                        )
+                        .respond(Response::text("refunded")),
+                )
+                .build();
+            let http = mock.serve_http().await.expect("svc on loopback");
+            let url = http.url().to_owned();
+            let dir = tempfile::tempdir().expect("a directory");
+            let config = format!("version = 1\n\n[server.svc]\nurl = {url:?}\n");
+            callgate_testkit::home::write_lock(
+                &dir.path().join("callgate.toml"),
+                &config,
+                &[("svc", &mock)],
+            );
+            let store = Arc::new(Pauses::default());
+            let journal = Arc::new(Journal::new(store.rows.clone(), JournalConfig::default()));
+            let policy = Policy::new(vec![Rule::new("all", Verdict::Allow)]).expect("policy");
+            let dispatcher =
+                callgate_mcp::Dispatcher::new(vec![callgate_mcp::ServerConfig::http("svc", url)]);
+            let calls = Calls::new(
+                Arc::new(dispatcher.expect("dispatcher")),
+                callgate_gate::Gate::new(policy, journal.clone()),
+                journal.clone(),
+                vec!["svc".to_owned()],
+                crate::calls::RunIds::new(Arc::new(crate::clock::SystemClock)).expect("run ids"),
+                Arc::new(crate::redaction::LoadedSecrets::default()),
+                Arc::new(
+                    crate::pins::Pins::load(
+                        dir.path().join(callgate_testkit::home::LOCK_FILE),
+                        1024,
+                        Arc::new(callgate_journal::PendingTools::memory()),
+                    )
+                    .expect("the lock"),
+                ),
+                Arc::new(callgate_schema::InProcess::new()),
+            );
+            let Ok(crate::listing::Lookup::Offered(tool, _)) = calls.lookup("svc", "refund").await
+            else {
+                panic!("svc offers refund");
+            };
+            let clock = Arc::new(SetClock::default());
+            clock.at(1_935_817_689_000);
+            let key = Arc::new(ResultKey::new([3; 32]));
+            let suspensions = Suspensions::new(store.clone(), key, journal.clone(), Duration::ZERO)
+                .clocked(clock.clone());
+            let hold = match runner {
+                // The run's row is stored; C1 claims it and takes the
+                // process's token, as a replay does; C2 comes past C1's
+                // lease.
+                Runner::Claimed => {
+                    let mut row = bare_row(RUN);
+                    row.wall_ms = 1_000;
+                    assert!(store.rows.put_suspended(&row).await.expect("put"), "stored");
+                    let c1 = suspensions.take_seen(RUN, "apr_1").await.expect("claim");
+                    let c1 = c1.expect("the row is free");
+                    let hold = RowHold::claimed(&c1.row);
+                    hold.set_claim(calls.take_claim(RUN));
+                    clock.at(c1.row.lease_until_ms + 1);
+                    hold
+                }
+                // A run started here holds its start's token (as
+                // `Calls::start_script` takes it) and never claims a row.
+                Runner::Live => {
+                    let hold = RowHold::new();
+                    hold.set_claim(calls.take_claim(RUN));
+                    hold
+                }
+            };
+            journal.run_started(RunRecord::new(RUN, "python")).await;
+            journal
+                .flush_run(RUN)
+                .await
+                .unwrap_or_else(|e| panic!("{what}: the run's start: {e:?}"));
+            let snapshot = snapshot();
+            if runner == Runner::Live {
+                // The live run waits for `apr_1` and stores its row, which
+                // it does not claim, so a retry may claim it.
+                let suspend = Suspend {
+                    suspensions: &suspensions,
+                    snapshot: &snapshot,
+                    stored: &hold,
+                    waited: &[],
+                    floor: &[],
+                    resume_run: true,
+                };
+                let stored = suspend.store("apr_1", 1, &request("apr_1", RUN)).await;
+                assert_eq!(stored, Ok(true), "{what}: the live run stores its row");
+            }
+
+            // The runner's next call, made when C2 is as far as `newer`.
+            let decided = async {
+                let suspend = Suspend {
+                    suspensions: &suspensions,
+                    snapshot: &snapshot,
+                    stored: &hold,
+                    waited: &[],
+                    floor: &[],
+                    resume_run: true,
+                };
+                let call = Dispatch {
+                    run_id: RUN,
+                    seq: 1,
+                    name: "svc.refund",
+                    server: "svc",
+                    tool: &tool,
+                    listed_at: None,
+                    caller: Caller::Code,
+                    progress: None,
+                    pause: None,
+                    client: None,
+                    suspend: Some(suspend),
+                    resume: None,
+                    recorded: None,
+                };
+                let end = calls
+                    .call(call, json!({"n": 1}), crate::sizes::Shaped::whole)
+                    .await;
+                journal.wait_stored().await;
+                end
+            };
+            let (end, c2) = match newer {
+                Newer::None => (decided.await, None),
+                Newer::Stored => {
+                    // C2's claim is held after the store's answer while the
+                    // runner calls, then goes on.
+                    store
+                        .claims
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                    let held = async {
+                        store.entered.notified().await;
+                        let end = decided.await;
+                        store
+                            .claims
+                            .store(false, std::sync::atomic::Ordering::SeqCst);
+                        store.go.notify_one();
+                        end
+                    };
+                    let (taken, end) = tokio::join!(suspensions.take_seen(RUN, "apr_1"), held);
+                    (end, taken.expect("C2's claim"))
+                }
+                Newer::Journaled | Newer::Token => {
+                    let taken = suspensions.take_seen(RUN, "apr_1").await;
+                    let taken = taken.expect("C2's claim");
+                    if newer == Newer::Token {
+                        calls.take_claim(RUN);
+                    }
+                    (decided.await, taken)
+                }
+            };
+            let sent = mock.recorder().calls_to("refund").len();
+            if newer == Newer::None {
+                let decisions = journal
+                    .entries(RUN)
+                    .await
+                    .expect("entries")
+                    .iter()
+                    .filter(|entry| entry.kind == EntryKind::Decision)
+                    .count();
+                assert!(matches!(end, CallEnd::Answered(..)), "{what}: {end:?}");
+                assert_eq!((sent, decisions), (1, 1), "{what}: the control");
+                continue;
+            }
+            let c2 = c2.unwrap_or_else(|| panic!("{what}: C2 took the row"));
+            assert_eq!(
+                c2.row.claimer,
+                Some(suspensions.claimer.clone()),
+                "{what}: C2 is a claim of this process"
+            );
+            check(
+                !matches!(end, CallEnd::Answered(..) | CallEnd::Suspended { .. }),
+                format!("{what}: the runner's call was decided under C2's claim: {end:?}"),
+            );
+            check(
+                sent == 0,
+                format!("{what}: the runner called refund {sent} times"),
+            );
+
+            // C2's records are its own, and stored.
+            if newer < Newer::Token {
+                calls.take_claim(RUN);
+            }
+            journal.run_state(RUN, RunStateKind::Running).await;
+            let stored = journal.flush_run(RUN).await;
+            check(stored.is_ok(), format!("{what}: C2's record: {stored:?}"));
+            check(
+                !journal.claim_lost(RUN),
+                format!("{what}: C2's claim was lost"),
+            );
+
+            // Nothing of the runner's call is stored, then or later.
+            let entries = journal.entries(RUN).await.expect("entries");
+            let of_the_call: Vec<_> = entries
+                .iter()
+                .filter(|entry| {
+                    [EntryKind::Call, EntryKind::Decision, EntryKind::Result].contains(&entry.kind)
+                })
+                .map(|entry| entry.kind)
+                .collect();
+            check(
+                of_the_call.is_empty(),
+                format!("{what}: the chain holds the runner's call: {of_the_call:?}"),
+            );
+        }
+        assert!(failed.is_empty(), "{}", failed.join("\n"));
+    }
+
+    /// #544, criteria 1 and 3: C1 claimed the run's row and took the
+    /// process's token; past its lease, C2, a newer claim of this process,
+    /// takes the row. C1 decides nothing from the store's answer to C2 on.
+    #[tokio::test]
+    async fn app_006_a_claimer_whose_row_a_newer_claim_of_its_process_took_decides_nothing() {
+        a_newer_claim_of_the_process_decides_for_the_run(Runner::Claimed).await;
+    }
+
+    /// #544, criterion 3's third case (builder 1's, accepted on the issue):
+    /// a run live in this process that never claimed its row, while a retry
+    /// in this process claims it. The run's next decision is refused, its
+    /// call is not sent, and nothing of it is stored.
+    #[tokio::test]
+    async fn app_006_a_live_run_whose_row_a_retry_of_its_process_claimed_decides_nothing() {
+        a_newer_claim_of_the_process_decides_for_the_run(Runner::Live).await;
     }
 
     /// Item 7 of the same read: a store that cannot be read is not a claim.
