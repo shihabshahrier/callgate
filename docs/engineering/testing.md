@@ -246,6 +246,17 @@ After the repository is public, standard runners are free and every pull request
 | `nightly` | Manual dispatch while private; by hand on the box until the box schedule exists (#83) | Fuzz targets (30 min each), full mutation run (weekly), coverage, performance benchmarks against budgets |
 | `release` | Manual dispatch | See [release.md](release.md) |
 
+**The bench harness tests (#532).** The bench job's "Harness tests" step runs `.github/scripts/bench-harness-tests.sh`, and so does `cargo xtask ci`. In `bench/` it runs `uv run --locked pytest -q -m "not serial" -n <N> --dist worksteal` on N pytest-xdist workers, which take waiting tests from each other, then `uv run --locked pytest -q -m serial` in one process, and fails if either run fails; the serial run goes on after a failed first run, so one pass shows every failure. The script gives N and how it was measured. A plain `uv run --locked pytest -q` still runs every test in one process, and it collects exactly the tests of the two runs together.
+
+`serial` marks a test that must not share a machine with the run's other tests. A test is `serial` when:
+
+- it holds a time bound: it fails when something takes longer, or less long, than a time it sets. That is an assertion on a measured time, a deadline it fails at, or a limit in the harness or a fake whose expiry decides its result. A test with only a safety limit, which stops a hung test, is `serial` when its run on several workers takes more than half of that limit (the rule of #488);
+- it measures time: its result rests on a real clock reading, such as a wall time it records and compares;
+- it needs a resource only one test may hold: a fixed port, a directory outside its own temporary ones, the Docker socket, or a real Postgres server;
+- or it fails only on several workers. The failure is quoted in the pull request that marks it.
+
+The mark is `@pytest.mark.serial` on the test, or `pytestmark` for a whole file, with a comment that says which of these applies. A new test that is one of these is marked in the same commit. No time bound is loosened so that a test can run on several workers.
+
 All workflow actions are pinned by commit SHA, workflows default to `permissions: {}`, and no workflow uses `pull_request_target` or `workflow_run` (see [release.md](release.md#ci-and-supply-chain-rules)).
 
 ## Commands
