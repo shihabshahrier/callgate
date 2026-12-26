@@ -133,7 +133,10 @@ pub(crate) enum Cause {
     Timeout,
     /// The checker could not start, or stopped mid-check.
     Crash,
-    /// The checker failed on it, for a reason of its own.
+    /// The checker failed on it, for a reason of its own; or the host never
+    /// sent it, as its request (script and stubs) is over the frame's
+    /// 8 MiB (the architect's read 8081029932 on #251). Neither counts
+    /// toward the pause.
     Error,
     /// Checkers failed [`FAILED_STARTS`] times in a row: to start, within a
     /// check's budget, or by stopping mid-check or answering what their

@@ -2413,12 +2413,13 @@ impl Scripts {
                 )
             }
             // #495: the worker found the script too deep to read, so it did
-            // not run. The answer and the run's end are the plan's own
-            // refusal's (`Calls::refuse_script_kept`): failed, with the
-            // answer's code, and no output or failure (condition 5 of the
-            // ruling).
+            // not run; #518: or past one of the plan's pre-scan bounds, so
+            // it did not parse it. The answer and the run's end are the
+            // plan's own refusal's (`Calls::refuse_script_kept`): failed,
+            // with the answer's code, and no output or failure (condition 5
+            // of the ruling on #495).
             Ok(RunOutcome::Failed {
-                kind: FailureKind::TooDeep,
+                kind: kind @ (FailureKind::TooDeep | FailureKind::PastBound),
                 message,
                 ..
             }) => {
@@ -2427,7 +2428,11 @@ impl Scripts {
                 {
                     return lost_claim(calls, suspend.suspensions, &run_id, claim, client).await;
                 }
-                let answer = error_result(&too_deep(&run_id, &message));
+                let answer = error_result(&if kind == FailureKind::PastBound {
+                    past_bound(&run_id, &message)
+                } else {
+                    too_deep(&run_id, &message)
+                });
                 let ended = calls
                     .finish_script(
                         &run_id,
@@ -7942,7 +7947,7 @@ pub(crate) fn failure_kind(kind: FailureKind) -> Option<&'static str> {
         FailureKind::Limit => "limit",
         FailureKind::Internal => "internal",
         FailureKind::TooDeep => return None,
-        FailureKind::PastBound => todo!("#518"),
+        FailureKind::PastBound => return None,
     })
 }
 
@@ -7983,6 +7988,22 @@ fn script_too_long(run_id: &str, bytes: usize) -> ModelError {
 /// ran, so there is no second or third block, and `details` hold only
 /// `run_id`. `depth` is the worker's message, which the protocol holds to
 /// a depth past the bound in decimal.
+/// The answer to a script the worker refused before it parsed it, past one
+/// of the plan's pre-scan bounds (#518): the plan's own refusal for that
+/// bound, so a script reads the same with or without a plan.
+/// `WorkerMessage::check` read the bound when the message arrived, so a
+/// message that names none never comes here; were it to, the plan's
+/// refusal for nesting is the answer.
+fn past_bound(run_id: &str, message: &str) -> ModelError {
+    let exceeded = callgate_proto::prescan::read_refusal(
+        message,
+        &callgate_proto::prescan::Bounds::PLAN,
+        MAX_SCRIPT_BYTES + 1,
+    )
+    .unwrap_or(callgate_proto::prescan::Exceeded::Nesting);
+    crate::plan::script_error(run_id, &callgate_catalog::plan::PlanError::past(exceeded))
+}
+
 fn too_deep(run_id: &str, depth: &str) -> ModelError {
     ModelError::new(
         ErrorCode::ScriptError,
@@ -8031,7 +8052,7 @@ fn failed(
             "Do less in one script: fewer calls, smaller values, or print only what you need.",
         ),
         FailureKind::TooDeep => return error_result(&too_deep(run_id, message)),
-        FailureKind::PastBound => todo!("#518"),
+        FailureKind::PastBound => return error_result(&past_bound(run_id, message)),
         FailureKind::Syntax => (
             ErrorCode::ScriptError,
             format!("The script does not parse{place}: {}", stop(message)),

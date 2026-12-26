@@ -815,20 +815,26 @@ impl Run<'_> {
                         stats: self.stats(Some(stats)),
                     });
                 }
-                // A worker refuses a script too deep before it runs any of
-                // it, so a `too_deep` from a run that has begun is not a
-                // refusal: the worker is wrong or compromised, and the run
-                // ends as a violation, its calls reported, never as a
-                // script that was not run (item 1 of the architect's read
-                // of #517).
+                // A worker refuses a script too deep, or past a pre-scan
+                // bound, before it runs any of it, so a `too_deep` or a
+                // `past_bound` from a run that has begun is not a refusal:
+                // the worker is wrong or compromised, and the run ends as a
+                // violation, its calls reported, never as a script that was
+                // not run (item 1 of the architect's read of #517; #518).
                 WorkerMessage::Failed {
-                    kind: FailureKind::TooDeep,
+                    kind: kind @ (FailureKind::TooDeep | FailureKind::PastBound),
                     ..
                 } if begun => {
+                    let named = if kind == FailureKind::TooDeep {
+                        "too_deep"
+                    } else {
+                        "past_bound"
+                    };
                     break 'serve Err(Broken::Protocol(
                         violation(ViolationKind::Malformed),
-                        "a `failed` of kind `too_deep` after the run made a call or wrote output"
-                            .to_owned(),
+                        format!(
+                            "a `failed` of kind `{named}` after the run made a call or wrote output"
+                        ),
                     ));
                 }
                 WorkerMessage::Failed {

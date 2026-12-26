@@ -226,8 +226,11 @@ impl PlanError {
     /// what the extractor answers, and what the host answers when a worker
     /// refused the script for it (#518).
     pub fn past(exceeded: Exceeded) -> PlanError {
-        let _ = exceeded;
-        todo!("#518")
+        match exceeded {
+            Exceeded::Nesting | Exceeded::Depth => PlanError::TooDeep,
+            // Tokens: never under the plan's bounds, which count none.
+            Exceeded::Operators | Exceeded::Postfix | Exceeded::Tokens => PlanError::TooLong,
+        }
     }
 }
 
@@ -305,13 +308,7 @@ fn prescan(source: &str) -> Result<(), PlanError> {
 /// refused (fail closed). A cheap first refusal, not a guarantee: the
 /// tree's depth is measured after the parse (#486).
 fn prescan_at(source: &str, bounds: &Bounds) -> Result<(), PlanError> {
-    match callgate_proto::prescan::prescan(source, bounds) {
-        Ok(()) => Ok(()),
-        Err(Exceeded::Nesting | Exceeded::Depth) => Err(PlanError::TooDeep),
-        Err(Exceeded::Operators | Exceeded::Postfix) => Err(PlanError::TooLong),
-        // Never under the plan's bounds, which count no tokens.
-        Err(Exceeded::Tokens) => Err(PlanError::TooLong),
-    }
+    callgate_proto::prescan::prescan(source, bounds).map_err(PlanError::past)
 }
 
 // The plan's bounds, as the scanner holds them, are this module's.

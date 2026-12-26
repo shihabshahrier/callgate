@@ -163,21 +163,39 @@ impl Exceeded {
     /// The bound's name, as a worker's refusal names it (#518): `nesting`,
     /// `operators`, `postfix`, `depth` or `tokens`.
     pub fn name(self) -> &'static str {
-        todo!("#518")
+        match self {
+            Self::Nesting => "nesting",
+            Self::Operators => "operators",
+            Self::Postfix => "postfix",
+            Self::Depth => "depth",
+            Self::Tokens => "tokens",
+        }
     }
 
     /// The bound [`Exceeded::name`] names `name`, if any.
     pub fn named(name: &str) -> Option<Exceeded> {
-        let _ = name;
-        todo!("#518")
+        [
+            Self::Nesting,
+            Self::Operators,
+            Self::Postfix,
+            Self::Depth,
+            Self::Tokens,
+        ]
+        .into_iter()
+        .find(|exceeded| exceeded.name() == name)
     }
 }
 
 impl Bounds {
     /// The bound of these that `exceeded` names.
     pub fn of(&self, exceeded: Exceeded) -> usize {
-        let _ = exceeded;
-        todo!("#518")
+        match exceeded {
+            Exceeded::Nesting => self.nesting,
+            Exceeded::Operators => self.operators,
+            Exceeded::Postfix => self.postfix,
+            Exceeded::Depth => self.depth,
+            Exceeded::Tokens => self.tokens,
+        }
     }
 }
 
@@ -186,8 +204,7 @@ impl Bounds {
 /// stops at the first token past a bound, so the count is the bound plus
 /// one.
 pub fn refusal_text(exceeded: Exceeded, bounds: &Bounds) -> String {
-    let _ = (exceeded, bounds);
-    todo!("#518")
+    format!("{} {}", exceeded.name(), bounds.of(exceeded).saturating_add(1))
 }
 
 /// The bound a worker's refusal names, read strictly (#518): `Some` only
@@ -195,8 +212,11 @@ pub fn refusal_text(exceeded: Exceeded, bounds: &Bounds) -> String {
 /// count in canonical decimal, past that bound of `bounds` and at most
 /// `most`, the highest count a script of the size limit can reach.
 pub fn read_refusal(text: &str, bounds: &Bounds, most: usize) -> Option<Exceeded> {
-    let _ = (text, bounds, most);
-    todo!("#518")
+    let (name, count) = text.split_once(' ')?;
+    let exceeded = Exceeded::named(name)?;
+    let reached: usize = count.parse().ok()?;
+    (reached.to_string() == count && reached > bounds.of(exceeded) && reached <= most)
+        .then_some(exceeded)
 }
 
 /// What one bracket level has counted.

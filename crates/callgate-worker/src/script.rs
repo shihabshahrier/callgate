@@ -110,9 +110,16 @@ pub(crate) fn run(
     // happens between the interpreter's checks.
     let _ = monty_alloc::set_hard_limit(memory_limit_with_headroom(Some(memory), false));
     let baseline = LIVE_MEMORY.load(Ordering::Relaxed);
-    // A tree deeper than the worker reads is refused before the
-    // interpreter sees it, naming its depth (#495).
+    // A script past one of the plan's pre-scan bounds is refused before it
+    // is parsed, naming the bound (#518); a tree deeper than the worker
+    // reads, before the interpreter sees it, naming its depth (#495).
     let futures = FutureCalls::of(code);
+    if let Some(exceeded) = futures.past_bound() {
+        return Ok(Ended {
+            message: past_bound(exceeded),
+            unread: BTreeSet::new(),
+        });
+    }
     if let Some(depth) = futures.too_deep() {
         return Ok(Ended {
             message: too_deep(depth),
@@ -144,6 +151,19 @@ pub(crate) fn run(
 /// than [`crate::MAX_DEPTH`] (#495): `too_deep`, with the depth in decimal
 /// and nothing else. The host words it as the plan's own refusal, so a
 /// script has one answer whichever process measured it.
+fn past_bound(exceeded: callgate_proto::prescan::Exceeded) -> WorkerMessage {
+    WorkerMessage::Failed {
+        kind: FailureKind::PastBound,
+        message: callgate_proto::prescan::refusal_text(
+            exceeded,
+            &callgate_proto::prescan::Bounds::PLAN,
+        ),
+        line: None,
+        partial_output: String::new(),
+        limit: None,
+    }
+}
+
 fn too_deep(depth: usize) -> WorkerMessage {
     WorkerMessage::Failed {
         kind: FailureKind::TooDeep,

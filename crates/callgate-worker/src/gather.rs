@@ -42,8 +42,18 @@ pub(crate) struct FutureCalls {
 }
 
 impl FutureCalls {
-    /// The future calls of `code`: what [`FutureCalls::read`] finds.
+    /// The future calls of `code`. It is pre-scanned first, at the plan's
+    /// bounds (#518, `callgate_proto::prescan`): a script past one is never
+    /// parsed, and keeps the bound for the worker's answer. Otherwise it is
+    /// [`FutureCalls::read`].
     pub(crate) fn of(code: &str) -> Self {
+        let bounds = callgate_proto::prescan::Bounds::PLAN;
+        if let Err(exceeded) = callgate_proto::prescan::prescan(code, &bounds) {
+            return Self {
+                past: Some(exceeded),
+                ..Self::default()
+            };
+        }
         Self::read(code)
     }
 
@@ -100,7 +110,7 @@ impl FutureCalls {
 
     /// The pre-scan's bound the script is past, when it is (#518).
     pub(crate) fn past_bound(&self) -> Option<callgate_proto::prescan::Exceeded> {
-        todo!("#518")
+        self.past
     }
 
     /// Whether the call at bytes `start..end` is a future.
