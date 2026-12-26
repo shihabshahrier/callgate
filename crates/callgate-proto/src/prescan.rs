@@ -204,7 +204,11 @@ impl Bounds {
 /// stops at the first token past a bound, so the count is the bound plus
 /// one.
 pub fn refusal_text(exceeded: Exceeded, bounds: &Bounds) -> String {
-    format!("{} {}", exceeded.name(), bounds.of(exceeded).saturating_add(1))
+    format!(
+        "{} {}",
+        exceeded.name(),
+        bounds.of(exceeded).saturating_add(1)
+    )
 }
 
 /// The bound a worker's refusal names, read strictly (#518): `Some` only
