@@ -1393,6 +1393,10 @@ struct Shared {
     /// rather than let a later resume here write to a run whose records
     /// were refused. The mark says why, for that run alone (#468).
     failed_runs: Mutex<HashMap<String, FailedRun>>,
+    /// Of the runs whose mark was dropped with no `flush` having reported
+    /// it: the first one's report, and how many more there are. One report,
+    /// so nothing grows with the runs that failed (#468).
+    ended_unreported: Mutex<(Option<String>, u64)>,
     /// The claims this process holds on stored runs' rows.
     claims: Mutex<Claims>,
 }
@@ -1404,6 +1408,13 @@ struct FailedRun {
     /// Whether a whole-journal `flush` reported it: each does so once, and
     /// the run's own `flush_run` every time (#468).
     reported: bool,
+}
+
+impl FailedRun {
+    /// What a whole-journal `flush` says of run `run_id`.
+    fn report(&self, run_id: &str) -> String {
+        format!("run {run_id}: {}", self.message)
+    }
 }
 
 /// The claims a process's records of stored runs are written under
@@ -1819,6 +1830,7 @@ impl Journal {
             redacted_without_mac_key: AtomicU64::new(0),
             no_mac_key_error: Mutex::new((None, 0)),
             failed_runs: Mutex::new(HashMap::new()),
+            ended_unreported: Mutex::new((None, 0)),
             claims: Mutex::new(Claims::default()),
         });
         let writer = Writer {
@@ -2450,7 +2462,8 @@ impl Journal {
     /// Waits until every record queued before this call is stored: a
     /// barrier over the whole journal, for a caller that acts for no one
     /// run. Reports each run whose records could not be stored since the
-    /// last flush, by its id. It takes nothing from the run:
+    /// last flush, by its id; of those that have ended since, the first,
+    /// and how many more. It takes nothing from the run:
     /// [`flush_run`](Self::flush_run) still tells it, whoever flushed in
     /// between (#468). A caller that acts for one run uses that.
     pub async fn flush(&self) -> Result<(), JournalError> {
@@ -2460,13 +2473,18 @@ impl Journal {
             .filter(|(_, failure)| !failure.reported)
             .map(|(run_id, failure)| {
                 failure.reported = true;
-                format!("run {run_id}: {}", failure.message)
+                failure.report(run_id)
             })
             .collect();
+        failed.sort_unstable();
+        let (ended, more) = std::mem::take(&mut *lock(&self.shared.ended_unreported));
+        failed.extend(ended);
+        if more > 0 {
+            failed.push(format!("and {more} more ended runs"));
+        }
         if failed.is_empty() {
             return Ok(());
         }
-        failed.sort_unstable();
         Err(JournalError::failed(failed.join("; ")))
     }
 
@@ -3104,7 +3122,15 @@ impl Writer {
             self.finished.remove(&group.run_id);
         }
         if finished {
-            lock(&self.shared.failed_runs).remove(&group.run_id);
+            let failure = lock(&self.shared.failed_runs).remove(&group.run_id);
+            if let Some(failure) = failure.filter(|failure| !failure.reported) {
+                let mut ended = lock(&self.shared.ended_unreported);
+                if ended.0.is_none() {
+                    ended.0 = Some(failure.report(&group.run_id));
+                } else {
+                    ended.1 += 1;
+                }
+            }
             if let Some(held) = &group.held {
                 self.shared.leave(&group.run_id, held);
             }
@@ -6897,6 +6923,23 @@ mod tests {
             !whole.contains("run_a") && !whole.contains("run_b"),
             "{whole}"
         );
+
+        // A run whose end is stored is no longer held, and the whole flush
+        // still tells of it, once: the first such run, and how many more.
+        for run in ["run_a", "run_d", "run_e", "run_f"] {
+            fail_run(&journal.shared, run, "reason four");
+            journal
+                .run_finished(RunFinished::new(run, RunEnd::Failed))
+                .await;
+            journal.flush_run(run).await.expect("its end is stored");
+        }
+        let whole = journal.flush().await.expect_err("three ended").to_string();
+        assert!(
+            whole.contains("run run_d: reason four; and 2 more ended runs"),
+            "{whole}"
+        );
+        assert!(!whole.contains("run_a"), "reported before: {whole}");
+        journal.flush().await.expect("each is reported once");
     }
 
     /// Item 4 of the architect's read of #519 (8083933200): a lost claim
