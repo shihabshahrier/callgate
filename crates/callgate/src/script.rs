@@ -8652,6 +8652,62 @@ mod tests {
         assert!(went_on("apr_1", &[answer("call"), ended(refused)]));
     }
 
+    /// C of the architect's 8085417356: one order, `went_on` first. A run
+    /// went on with request R1, whose call was sent, then asked R2, was
+    /// refused and ended. With its row gone, R1's retry is told that its
+    /// call went on (`approval_decided`, `None` here), and R2's gets the
+    /// refusal that ended the run.
+    #[test]
+    fn app_006_a_request_whose_call_was_sent_is_not_told_a_later_refusal() {
+        use callgate_journal::{Entry, EntryKind};
+        const RUN: &str = "run_01JDA8Z0J5V3Q2F6K9M4N7P1R8";
+        let entry = |kind, data| Entry {
+            run_id: RUN.to_owned(),
+            index: 0,
+            kind,
+            data,
+            prev_hash: None,
+            hash: String::new(),
+        };
+        let answered = |id: &str, response: &str| {
+            let data = json!({"approval_id": id, "kind": "call", "response": response});
+            entry(EntryKind::Approval, data)
+        };
+        let call = |seq: u64| {
+            let data = json!({"sequence": seq, "tool": "svc.refund"});
+            entry(EntryKind::Call, data)
+        };
+        for (response, code) in [
+            ("denied", "approval_denied"),
+            ("expired", "approval_expired"),
+        ] {
+            let allow = json!({"sequence": 1, "tool": "svc.refund", "verdict": "allow",
+                "approval_id": "apr_1"});
+            let refused = json!({"state": "denied", "code": code, "cause": code,
+                "approval_id": "apr_2"});
+            let entries = [
+                entry(
+                    EntryKind::RunStarted,
+                    json!({"mode": "code", "user": LOCAL_USER}),
+                ),
+                call(1),
+                answered("apr_1", "approved"),
+                entry(EntryKind::Decision, allow),
+                entry(EntryKind::Result, json!({"sequence": 1, "status": "ok"})),
+                call(2),
+                answered("apr_2", response),
+                entry(EntryKind::RunFinished, refused),
+            ];
+            assert_eq!(
+                end_says(RUN, "apr_1", &entries),
+                None,
+                "{code}: R1's call was sent"
+            );
+            let told = end_says(RUN, "apr_2", &entries).expect("the refusal");
+            assert_eq!(code_in(&told), code, "{told:?}");
+        }
+    }
+
     /// Item 8 of the architect's read of #519 (8083933200), criterion 14's
     /// condition 3: an end that was journaled and not kept is built again
     /// naming the call its `run_finished` names, so the claimer that ended
@@ -11017,9 +11073,26 @@ mod tests {
         appends_fail: AtomicBool,
         /// How long each append waits first, in ms: a slow store.
         append_ms: std::sync::atomic::AtomicU64,
+        /// The next append of a claimed run's records waits here, once.
+        pause: std::sync::Mutex<Option<std::sync::Arc<Pause>>>,
+    }
+
+    /// Where an append waits: it says that it is there, then goes on once
+    /// it is told to.
+    #[derive(Default)]
+    struct Pause {
+        there: tokio::sync::Notify,
+        go: tokio::sync::Notify,
     }
 
     impl Chain {
+        /// Holds the next append of a claimed run's records.
+        fn pauses(&self) -> std::sync::Arc<Pause> {
+            let pause = std::sync::Arc::<Pause>::default();
+            *self.pause.lock().expect("the pause") = Some(pause.clone());
+            pause
+        }
+
         fn reads(&self, read: Read) {
             *self.read.lock().expect("the read") = read;
         }
@@ -11058,6 +11131,11 @@ mod tests {
         ) -> Result<bool, callgate_journal::StoreError> {
             if self.appends_fail.load(std::sync::atomic::Ordering::SeqCst) {
                 return Err(callgate_journal::StoreError::new("appends fail here"));
+            }
+            let pause = self.pause.lock().expect("the pause").take();
+            if let Some(pause) = pause {
+                pause.there.notify_one();
+                pause.go.notified().await;
             }
             let wait = self.append_ms.load(std::sync::atomic::Ordering::SeqCst);
             if wait > 0 {
@@ -11187,6 +11265,7 @@ mod tests {
                 read: std::sync::Mutex::new(Read::Whole),
                 appends_fail: AtomicBool::new(false),
                 append_ms: std::sync::atomic::AtomicU64::new(0),
+                pause: std::sync::Mutex::new(None),
             });
             let rows = chain.inner.clone();
             let clock = Arc::new(SetClock::default());
@@ -11870,6 +11949,54 @@ mod tests {
         }
     }
 
+    /// F of the architect's 8085417356: the same when the row was freed in
+    /// between. A stores the run and stalls; B stores it again and frees it,
+    /// and C stores it once more, all in one millisecond. A's late word is
+    /// about A's row, and C's stays live.
+    #[tokio::test]
+    async fn app_006_a_late_runner_does_not_free_a_run_freed_and_stored_again() {
+        let run = refusable(Why::Expired).await;
+        let request = callgate_exec::RunRequest::new(
+            run.run_id.clone(),
+            callgate_proto::Language::Python,
+            "print(svc.refund(order='o-1'))\n",
+        );
+        let snapshot = Snapshot::of(&request, LOCAL_USER, Some(REFUSABLE_CONVERSATION));
+        let serves = [run.serve(), run.serve(), run.serve()];
+        let holds = [RowHold::new(), RowHold::new(), RowHold::new()];
+        let frees = async |at: usize| {
+            serves[at]
+                .scripts
+                .stopped_running(&serves[at].calls, &run.run_id, &holds[at], None)
+                .await;
+        };
+        for at in 0..3 {
+            let suspend = Suspend {
+                suspensions: &serves[at].suspensions,
+                snapshot: &snapshot,
+                stored: &holds[at],
+                waited: &[],
+                floor: &[],
+                resume_run: true,
+            };
+            assert_eq!(suspend.claim(&run.request).await, Ok(true), "{at}");
+            assert_eq!(suspend.store_again(&run.request, 2).await, Ok(true), "{at}");
+            if at == 1 {
+                frees(at).await;
+            }
+        }
+        let live = async || {
+            let row = run.serve().suspensions.peek(&run.run_id).await;
+            row.expect("peek").expect("the row").live_until_ms
+        };
+        let before = live().await;
+        assert_ne!(before, 0, "C's run is not live");
+        frees(0).await;
+        assert_eq!(live().await, before, "A freed C's row");
+        frees(2).await;
+        assert_eq!(live().await, 0, "C did not free its own row");
+    }
+
     /// Item 3 of the same read: a claimer removes a row only under its own
     /// claim, and never one that keeps an answer it did not write. A claimed
     /// a run that had ended with nothing sent, and stalled before it read
@@ -12108,64 +12235,112 @@ mod tests {
         }
     }
 
-    /// Item 7 of the same read: every end asks whether the store took it
-    /// before it answers. A stored run's state does not open, and the
-    /// claimer ends it with `journal_error`; while that end is on its way to
-    /// the store, another claimer takes the row, so nothing of it is stored.
-    /// The answer is then the row's, `run_resuming`, and no end is in the
-    /// chain.
+    /// Item 7 of the same read, and B of the architect's 8085417356: every
+    /// end asks whether the store took it before it answers and before it
+    /// ends the run's grants. A claimer ends a run with `journal_error`,
+    /// because its stored state does not open or its chain does not verify.
+    /// While that end is on its way to the store, another claimer takes the
+    /// row, so nothing of it is stored. The answer is then the row's,
+    /// `run_resuming`, and no end is in the chain. A broken chain's end
+    /// leaves the newer claimer's grants.
     #[tokio::test]
     async fn app_006_an_end_the_store_refused_is_not_the_answer() {
-        let run = refusable(Why::Unused).await;
-        let mut serve = run.serve();
-        // Another result key: the row's state does not open.
-        serve.suspensions = std::sync::Arc::new(
-            Suspensions::new(
-                run.rows.clone(),
-                std::sync::Arc::new(callgate_journal::ResultKey::new([4; 32])),
-                serve.calls.journal().clone(),
-                Duration::ZERO,
-            )
-            .clocked(run.clock.clone()),
-        );
-        let row = serve
-            .suspensions
-            .take(&run.run_id, &run.request)
-            .await
-            .expect("claim")
-            .expect("the row");
-        run.chain
-            .append_ms
-            .store(300, std::sync::atomic::Ordering::SeqCst);
-        let claimed = Claimed::Script {
-            row: row.clone(),
-            // Its end needs no worker.
-            pool: Err(store_unavailable(&run.run_id)),
-            again: false,
-        };
-        let scripts = serve.scripts.suspending(serve.suspensions.clone());
-        let from = CallContext::new();
-        let ends = scripts.replay(&serve.calls, claimed, &from, &Unshaped);
-        let takes = async {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            callgate_journal::SuspendedStore::take_suspended(
-                &*run.rows,
-                &run.run_id,
-                &run.request,
-                &callgate_journal::Claim {
-                    claimer: "srv_newer".to_owned(),
-                    now_ms: row.lease_until_ms,
-                },
-            )
-            .await
-            .expect("claim")
-            .expect("the end was kept on the row before the store took it");
-        };
-        let (answer, ()) = tokio::join!(ends, takes);
-        assert_eq!(code_in(&answer), "run_resuming", "{answer:?}");
-        serve.calls.journal().wait_stored().await;
-        let ends = run.of(callgate_journal::EntryKind::RunFinished).await;
-        assert!(ends.is_empty(), "an end of a lost claim: {ends:?}");
+        use callgate_journal::{GrantStore as _, SuspendedStore as _};
+        for broken in [false, true] {
+            let what = if broken {
+                "a broken chain"
+            } else {
+                "a state that does not open"
+            };
+            let run = refusable(Why::Unused).await;
+            let mut serve = run.serve();
+            // Another result key: the row's state does not open.
+            serve.suspensions = std::sync::Arc::new(
+                Suspensions::new(
+                    run.rows.clone(),
+                    std::sync::Arc::new(callgate_journal::ResultKey::new([4; 32])),
+                    serve.calls.journal().clone(),
+                    Duration::ZERO,
+                )
+                .clocked(run.clock.clone()),
+            );
+            if broken {
+                run.chain.reads(Read::Broken);
+            }
+            assert_eq!(
+                run.rows.insert_grant(&run_grant(&run.run_id)).await,
+                Ok(true)
+            );
+            let row = serve
+                .suspensions
+                .take(&run.run_id, &run.request)
+                .await
+                .expect("claim")
+                .expect("the row");
+            let pause = run.chain.pauses();
+            let claimed = Claimed::Script {
+                row: row.clone(),
+                // Its end needs no worker.
+                pool: Err(store_unavailable(&run.run_id)),
+                again: false,
+            };
+            let scripts = serve.scripts.suspending(serve.suspensions.clone());
+            let from = CallContext::new();
+            let ends = scripts.replay(&serve.calls, claimed, &from, &Unshaped);
+            let newer = callgate_journal::Claim {
+                claimer: "srv_newer".to_owned(),
+                now_ms: row.lease_until_ms,
+            };
+            let takes = async {
+                pause.there.notified().await;
+                let taken = run
+                    .rows
+                    .take_suspended(&run.run_id, &run.request, &newer)
+                    .await;
+                pause.go.notify_one();
+                taken.expect("claim").is_some()
+            };
+            let (answer, taken) = tokio::join!(ends, takes);
+            assert!(
+                taken,
+                "{what}: the end was kept on the row before the store took it"
+            );
+            assert_eq!(code_in(&answer), "run_resuming", "{what}: {answer:?}");
+            serve.calls.journal().wait_stored().await;
+            let ends = run.of(callgate_journal::EntryKind::RunFinished).await;
+            assert!(ends.is_empty(), "{what}: an end of a lost claim: {ends:?}");
+            // The other end goes through `stop_script`, which ends the
+            // grants first; the newer claimer then asks again (data.md).
+            if broken {
+                let ended = run.rows.end_run_grants(&run.run_id).await;
+                assert_eq!(ended.expect("grants").len(), 1, "{what}: its grants ended");
+            }
+        }
+    }
+
+    /// A run grant of run `run_id`.
+    fn run_grant(run_id: &str) -> callgate_journal::GrantRow {
+        callgate_journal::GrantRow {
+            grant_id: "grt_1_1".to_owned(),
+            approval_id: "apr_00001".to_owned(),
+            item: 1,
+            run_id: run_id.to_owned(),
+            tool: "svc.refund".to_owned(),
+            constraints: serde_json::Map::new(),
+            rules: vec!["refunds".to_owned()],
+            labels: Vec::new(),
+            scope: "run".to_owned(),
+            keys: vec![run_id.to_owned()],
+            expires_at_ms: None,
+            approver: LOCAL_USER.to_owned(),
+            channel: "terminal".to_owned(),
+            created_ms: 1_000,
+            revoked_ms: None,
+            revoker: None,
+            policy_hash: "p".to_owned(),
+            tool_hash: "t".to_owned(),
+            mac: "m".to_owned(),
+        }
     }
 
     /// Item 9 of the same read, criterion 14's own end: the chain holds the

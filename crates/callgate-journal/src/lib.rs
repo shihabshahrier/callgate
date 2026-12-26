@@ -6537,6 +6537,48 @@ mod tests {
         }
     }
 
+    /// A of the architect's 8085417356: however many other claims a process
+    /// loses, a claimer that lost its own never writes again. It learned of
+    /// the loss only by a dropped record. Its next decision is an error, so
+    /// its call is not sent, and nothing of it is stored.
+    #[tokio::test]
+    async fn app_006_a_lost_claimer_never_writes_however_many_claims_are_lost() {
+        let store = Arc::new(MemoryStore::new());
+        let journal = Arc::new(Journal::new(store.clone(), JournalConfig::default()));
+        let run = "run_first";
+        let held = |claimer: &str| Held {
+            claimer: claimer.to_owned(),
+            lease_until_ms: 1,
+        };
+        // Its row is another claimer's: the store refuses its records.
+        journal.under_claim(run, &held("srv_a"));
+        journal.run_started(RunRecord::new(run, "python")).await;
+        journal.flush().await.expect("no store failure");
+        assert!(journal.claim_lost(run));
+        for n in 0..5_000 {
+            journal.settle_claim(&format!("run_{n}"), &held("srv_a"), LetGo::Lost);
+        }
+        let args = json!({"n": 1});
+        journal
+            .call(CallRecord::new(run, 1, "svc.fetch", args.clone()))
+            .await;
+        let policy = Policy::new(vec![Rule::new("all", Verdict::Allow)]).expect("policy");
+        let decided = Gate::new(policy, journal.clone())
+            .check(
+                &Call::new("svc.fetch", args).sequence(1),
+                &RunState::new(run),
+            )
+            .await;
+        assert!(
+            !matches!(decided, Outcome::Allowed(_)),
+            "a call was allowed for a claimer that lost its run"
+        );
+        assert!(journal.ensure_writable(run).is_err());
+        journal.flush().await.expect("no store failure");
+        let entries = journal.entries(run).await.expect("entries");
+        assert!(entries.is_empty(), "written under no claim: {entries:?}");
+    }
+
     /// Item 4 of the same read: the lost claims a process remembers are
     /// bounded, the oldest forgotten first. A run it claims again is no
     /// lost one, and one lost twice counts once.
