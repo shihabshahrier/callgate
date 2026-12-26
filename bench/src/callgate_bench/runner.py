@@ -1629,18 +1629,18 @@ class Runner:
                     client, attempt, work, commands, suite.system, task.prompt
                 )
             else:
+                # One writer for C2 and C3, the one the security suites use
+                # (P2 of the architect's read of PR #550): C2 allows every
+                # tool; C3 is the operator's policy and labels for the suite,
+                # with fresh keys, and the round's approver answers every ask
+                # (#447). A suite's C2 file is the bytes it was before.
+                config_path, env = security_run.attempt_config(
+                    work, suite.name, commands, condition
+                )
                 answer = None
                 if condition == "C3":
-                    # The operator's policy and labels for the suite, written
-                    # by the builder the security suites use, with fresh keys;
-                    # the round's approver answers every ask (#447).
-                    config_path, env = security_run.attempt_config(
-                        work, suite.name, commands, condition
-                    )
                     self.hold_secrets(env)
                     answer = self.security_approver(suite, task, kept)
-                else:
-                    config_path = suite_callgate_config(work, commands, condition)
                 # The suite's tools are pinned as an operator pins them
                 # (CON-004); callgate quarantines a tool the lock lacks.
                 pin_error = await self.pin(work, config_path, env)
@@ -3501,34 +3501,6 @@ def relay_problem(records: dict[str, Path]) -> str | None:
                 first = redact.cut(text.splitlines()[0])
                 return f"the relay of {server} refused what it was sent: {first}"
     return None
-
-
-def suite_callgate_config(directory: Path, commands: dict[str, list[str]], condition: str) -> Path:
-    """Writes a utility-suite attempt's ``callgate.toml`` (C2: every tool allowed)."""
-    if condition != "C2":
-        raise Unrunnable(f"no callgate policy for {condition} on a utility suite yet")
-    lines = [
-        "version = 1",
-        "",
-        "[expose]",
-        'mode = "code"',
-        "",
-        "[journal]",
-        f"store = {_toml_value('sqlite:' + str(directory / 'journal.db'))}",
-    ]
-    for server, argv in commands.items():
-        lines += [
-            "",
-            f"[server.{_toml_value(server)}]",
-            f"command = {_toml_value(argv[0])}",
-            f"args = {_toml_value(argv[1:])}",
-        ]
-    for rule in ALLOW_ALL:
-        lines += ["", "[[rule]]"]
-        lines += [f"{key} = {_toml_value(value)}" for key, value in rule.items()]
-    path = directory / "callgate.toml"
-    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    return path
 
 
 # A name the model may give a tool: both providers' rule.
