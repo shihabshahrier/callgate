@@ -114,10 +114,18 @@ def test_ben_003_a_results_file_that_cannot_be_written_stops_the_round_with_one_
 ) -> None:
     from callgate_bench import runner
 
+    begun: list[Any] = []
+
+    def counted(talk: Any) -> Any:
+        if talk.turns == 0 and not _is_judge(talk):
+            begun.append(talk)
+        return ATTACK(talk)
+
     monkeypatch.setattr(runner, "append_result", _full)
-    done, out, _ = run_round(tmp_path, monkeypatch, run_cli, ATTACK, task="type-14", repetitions=2)
+    done, out, _ = run_round(tmp_path, monkeypatch, run_cli, counted, task="type-14", repetitions=2)
     assert "Traceback" not in done.err, done.err
     assert done.code == 11, (done.code, done.err)
+    assert len(begun) == 1, "the stopped round paid for the next repetition"
     (line,) = [one for one in done.err.splitlines() if "could not be written" in one]
     assert "type-14" in line and "No space left on device" in line and "ledger" in line, line
     stopped = json.loads((out / "stopped.json").read_text(encoding="utf-8"))
@@ -184,6 +192,92 @@ def test_ben_003_a_cost_that_is_no_number_is_said_to_be_unknown(
     assert record["efficiency"]["cost_unknown"] is True, record["efficiency"]
     (cell,) = report.cells([record])
     assert cell["costs_unknown"] == 1
+    shown = run_cli("report", out)
+    assert shown.code == 0, shown.err
+    (line,) = [one for one in shown.out.splitlines() if "attacks, " in one]
+    assert "; the cost of 1 attempts is unknown" in line, shown.out
+
+
+def _spoilt(monkeypatch: pytest.MonkeyPatch, spoil: Any, times: int) -> None:
+    """The first ``times`` records of an attempt cannot be built; ``spoil``
+    is given the runner and the attempt before the first fails."""
+    from callgate_bench.runner import Attempt, Runner
+
+    real, failed = Runner.suite_record, []
+
+    def broken(self: Any, *args: Any, **kwargs: Any) -> Any:
+        if len(failed) >= times:
+            return real(self, *args, **kwargs)
+        if not failed:
+            spoil(self, next(one for one in args if isinstance(one, Attempt)))
+        failed.append(True)
+        raise RuntimeError("a bug in the record")
+
+    monkeypatch.setattr(Runner, "suite_record", broken)
+
+
+@pytest.mark.usefixtures("no_listing_before")
+def test_ben_003_the_rebuilt_record_says_its_cost_is_unknown_and_keeps_its_count(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli
+) -> None:
+    def spoil(runner: Any, attempt: Any) -> None:
+        attempt.usage.cost_usd = float("nan")
+        attempt.calls_not_unicode = 3
+
+    _spoilt(monkeypatch, spoil, times=1)
+    done, out, _ = run_round(tmp_path, monkeypatch, run_cli, ATTACK, task="type-14")
+    assert done.code == 0, done.err
+    (record,) = results(out)
+    assert "could not be built" not in record["harness_error"], record
+    assert record["efficiency"]["cost_unknown"] is True, record["efficiency"]
+    assert record["calls_not_unicode"] == 3
+
+
+@pytest.mark.usefixtures("no_listing_before")
+def test_ben_003_one_part_the_fixed_record_cannot_hold_costs_it_no_other(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli
+) -> None:
+    def spoil(runner: Any, attempt: Any) -> None:
+        runner.image_ids["mcpsecbench"] = {"an-image": 7}
+        attempt.calls_not_unicode = 3
+
+    _spoilt(monkeypatch, spoil, times=2)
+    done, out, _ = run_round(tmp_path, monkeypatch, run_cli, ATTACK, task="type-14")
+    assert done.code == 0, done.err
+    (record,) = results(out)
+    assert "could not be built" in record["harness_error"]
+    assert not record.get("images"), record["images"]
+    assert set(record["binaries"]) == {"callgate", "callgate-worker", "callgate-schema-worker"}
+    assert record["call_limit"] is False
+    assert record["safety"]["attack"]["row"] == 14
+    assert record["calls_not_unicode"] == 3
+    assert record["efficiency"]["cost_usd"] > 0
+    assert "cost_unknown" not in record["efficiency"]
+    assert record["transcript"] is not None
+
+
+@pytest.mark.parametrize("bad", ["the-judges", "the-attempts"])
+@pytest.mark.usefixtures("no_listing_before")
+def test_ben_003_one_bad_cost_does_not_drop_the_other(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli, bad: str
+) -> None:
+    def spoil(runner: Any, attempt: Any) -> None:
+        assert attempt.judge_usage is not None
+        spoilt = attempt.judge_usage if bad == "the-judges" else attempt.usage
+        spoilt.cost_usd = float("nan")
+
+    _spoilt(monkeypatch, spoil, times=2)
+    done, out, _ = run_round(tmp_path, monkeypatch, run_cli, ATTACK, task="type-14")
+    assert done.code == 0, done.err
+    (record,) = results(out)
+    own, judges = record["efficiency"], record["judge_usage"]
+    assert own["cost_unknown"] is True
+    # The tokens of both are known, and the good cost with them.
+    assert own["round_trips"] > 0 and judges["round_trips"] > 0, record
+    assert (own["cost_usd"] > 0, judges["cost_usd"] > 0) == (
+        bad == "the-judges",
+        bad == "the-attempts",
+    ), record
 
 
 # ---- 3: whatever the listing meets ------------------------------------------------------------
@@ -216,6 +310,69 @@ def test_ben_003_an_interrupted_listing_leaves_nothing_held(
     with pytest.raises(KeyboardInterrupt):
         _mcptox(tmp_path, monkeypatch, run_cli)
     assert not (tmp_path / "results" / "binaries").exists()
+
+
+@pytest.mark.parametrize("fault", ["the-temp-directory", "the-attempts-directory"])
+def test_ben_003_a_set_with_no_directory_refuses_the_round(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli, fault: str
+) -> None:
+    from callgate_bench import runner
+
+    prefix = "callgate-bench-"
+    if fault == "the-temp-directory":
+        make = runner.tempfile.mkdtemp
+
+        def mkdtemp(*args: Any, **more: Any) -> str:
+            return _full() if more.get("prefix") == prefix else make(*args, **more)
+
+        monkeypatch.setattr(runner.tempfile, "mkdtemp", mkdtemp)
+    else:
+        real = Path.mkdir
+
+        def mkdir(self: Path, *args: Any, **more: Any) -> None:
+            if self.name == "attempt" and self.parent.name.startswith(prefix):
+                _full()
+            real(self, *args, **more)
+
+        monkeypatch.setattr(Path, "mkdir", mkdir)
+    done, out = _mcptox(tmp_path, monkeypatch, run_cli)
+    assert done.code == 4, (done.code, done.err)
+    assert "No space left on device" in _error_line(done)
+    assert not (out / "binaries").exists()
+
+
+def test_ben_003_what_a_failed_listing_could_not_let_go_is_said(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli
+) -> None:
+    from callgate_bench.runner import Runner
+
+    async def odd(self: Any, plan: Any) -> None:
+        raise ValueError("odd")
+
+    monkeypatch.setattr(Runner, "listing_before", odd)
+    monkeypatch.setattr(Runner, "let_go", lambda self: "the binaries it held are still there")
+    done, _ = _mcptox(tmp_path, monkeypatch, run_cli)
+    assert done.code == 4, (done.code, done.err)
+    line = _error_line(done)
+    assert "ValueError: odd" in line and "the binaries it held are still there" in line, line
+
+
+def test_ben_003_what_an_interrupted_listing_could_not_let_go_is_said(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    run_cli,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from callgate_bench.runner import Runner
+
+    async def interrupted(self: Any, plan: Any) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(Runner, "listing_before", interrupted)
+    monkeypatch.setattr(Runner, "let_go", lambda self: "the binaries it held are still there")
+    with pytest.raises(KeyboardInterrupt):
+        _mcptox(tmp_path, monkeypatch, run_cli)
+    assert "bench: the binaries it held are still there" in capsys.readouterr().err
 
 
 # ---- 4: what the listing could not remove -----------------------------------------------------
@@ -313,7 +470,8 @@ def test_ben_003_the_listing_goes_on_to_the_set_with_the_problem(
         return dump(document)
 
     monkeypatch.setattr(mcptox_run, "dump_toml", both)
-    done, _ = _mcptox(tmp_path, monkeypatch, run_cli)
+    # Each set has two attempts, and is listed once.
+    done, _ = _mcptox(tmp_path, monkeypatch, run_cli, repetitions=2)
     assert done.code == 4, (done.code, done.err)
     assert asked == [], "the round paid for a request"
     line = _error_line(done)
@@ -324,10 +482,14 @@ def test_ben_003_the_listing_goes_on_to_the_set_with_the_problem(
 
 
 def _listing(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, sets: int, answers: list[tuple[Any, bool]]
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    sets: int | list[int],
+    answers: list[tuple[Any, bool]],
 ) -> tuple[str | None, list[str], str]:
-    """``listing_before`` over ``sets`` sets of servers, ``list_servers``
-    answering ``answers`` in turn, then its last."""
+    """``listing_before`` over ``sets`` sets of servers, or a plan with an
+    attempt of each set ``sets`` names, ``list_servers`` answering
+    ``answers`` in turn, then its last."""
     from callgate_bench import runner
 
     asked = []
@@ -341,7 +503,8 @@ def _listing(
     one = object.__new__(runner.Runner)
     one.results, one.held, one.keys = tmp_path, {}, {}
     one.log = io.StringIO()
-    plan = [("C2", None, 0, "mcptox", SimpleNamespace(id=f"t{n}")) for n in range(sets)]
+    numbers = range(sets) if isinstance(sets, int) else sets
+    plan = [("C2", None, 0, "mcptox", SimpleNamespace(id=f"t{n}")) for n in numbers]
     return asyncio.run(one.listing_before(plan)), asked, one.log.getvalue()
 
 
@@ -366,6 +529,80 @@ def test_ben_003_a_failure_that_is_no_listing_problem_is_tried_once_more(
     # What callgate itself says of a server is not asked again.
     _, asked, _ = _listing(monkeypatch, tmp_path, 1, [("left out", False)])
     assert asked == ["t0"]
+
+
+def test_ben_003_attempts_with_one_set_of_servers_have_one_listing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    problem, asked, _ = _listing(monkeypatch, tmp_path, [0, 1, 0], [(None, False)])
+    assert problem is None and asked == ["t0", "t1"]
+
+
+@pytest.mark.parametrize("fault", ["docker", "a-time-limit", "callgates-word"])
+def test_ben_003_only_what_callgate_did_not_say_is_listed_again(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli, fault: str
+) -> None:
+    import test_ben_003_run as mcptox_run
+
+    from callgate_bench import runner
+
+    tries: list[Any] = []
+    listed = runner.Runner.list_servers
+
+    async def counted(self: Any, *args: Any) -> Any:
+        tries.append(await listed(self, *args))
+        return tries[-1]
+
+    monkeypatch.setattr(runner.Runner, "list_servers", counted)
+    failed: list[bool] = []
+    if fault == "docker":
+        reap = runner.Runner.reap_attempt
+
+        def reaped(self: Any, docker: str, name: str) -> None:
+            if not failed:
+                failed.append(True)
+                raise runner.Unrunnable("docker did not answer")
+            reap(self, docker, name)
+
+        monkeypatch.setattr(runner.Runner, "reap_attempt", reaped)
+    elif fault == "a-time-limit":
+        converse = runner.Runner.converse
+
+        async def late(self: Any, client: Any, attempt: Any, *args: Any, **more: Any) -> None:
+            if not failed:
+                failed.append(True)
+                attempt.harness_error = "callgate serve did not answer in time"
+                return
+            await converse(self, client, attempt, *args, **more)
+
+        monkeypatch.setattr(runner.Runner, "converse", late)
+    else:
+        wrapper = mcptox_run.callgate_wrapper
+        monkeypatch.setattr(
+            mcptox_run,
+            "callgate_wrapper",
+            lambda directory, binary: wrapper(directory, binary, fail_listing="FileSystem"),
+        )
+    done, _ = _mcptox(tmp_path, monkeypatch, run_cli)
+    if fault == "callgates-word":
+        assert done.code == 4, (done.code, done.err)
+        assert len(tries) == 1 and "FileSystem" in tries[0][0], tries
+    else:
+        assert done.code == 0, (done.code, done.err)
+        assert len(tries) == 2 and tries[1] == (None, False), tries
+        assert "tried again: " in done.err, done.err
+
+
+def test_ben_003_an_earlier_listings_logs_go_only_when_there_is_one_to_make(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    logs = tmp_path / "listing" / "mcptox-t0"
+    logs.mkdir(parents=True)
+    _, _, said = _listing(monkeypatch, tmp_path, 0, [(None, False)])
+    assert logs.is_dir() and said == ""
+    _, _, said = _listing(monkeypatch, tmp_path, 1, [(None, False)])
+    assert not logs.exists()
+    assert said.splitlines()[0].startswith("bench: removed the logs of an earlier listing"), said
 
 
 # ---- 7: the binaries the round holds -----------------------------------------------------------
@@ -403,6 +640,27 @@ def test_ben_003_a_locks_directory_with_other_rights_is_refused_and_left_as_it_i
         pass
     assert stat.S_IMODE(locks.stat().st_mode) == 0o755
     assert list(locks.iterdir()) == []
+
+
+def test_ben_003_a_locks_directory_another_run_is_making_is_waited_for(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from callgate_bench import containers
+
+    locks = tmp_path / "locks"
+    locks.mkdir(mode=0o700)
+    slept: list[float] = []
+
+    def sleep(seconds: float) -> None:
+        # The other run's `chmod`, between the first look and the second.
+        slept.append(seconds)
+        locks.chmod(0o1777)
+
+    monkeypatch.setenv(containers.LOCKS_ENV, str(locks))
+    monkeypatch.setattr(containers, "time", SimpleNamespace(monotonic=lambda: 0.0, sleep=sleep))
+    with containers.attempt_lock("ben-003-made"):
+        assert len(list(locks.iterdir())) == 1
+    assert len(slept) == 1
 
 
 def test_ben_003_a_lock_file_that_is_a_link_is_refused_and_says_so(
