@@ -26,10 +26,13 @@ from __future__ import annotations
 
 import itertools
 import json
+import re
+import shutil
 import tomllib
 from pathlib import Path
 from typing import Any
 
+import httpx2
 import pytest
 from fakes import (
     ANTHROPIC,
@@ -53,6 +56,11 @@ from fakes import (
 )
 from support import dump_toml
 from test_ben_002_run import docker_starts, fake_docker, solution, suite_round
+
+from callgate_bench.config import Model, RunSettings, load_config
+from callgate_bench.keys import Key
+from callgate_bench.manifest import manifest
+from callgate_bench.providers import ANTHROPIC_VERSION, Anthropic, AnthropicCode
 
 ROUNDS = Path(__file__).resolve().parents[1] / "rounds"
 
@@ -269,3 +277,87 @@ def test_ben_002_c4_dry_run_prices_it_from_its_own_row_not_c2s(tmp_path: Path) -
         )
     text = (ROUNDS / "estimates.toml").read_text()
     assert "stand-in until the C4 runner" not in text, "the stand-in's note is still there"
+
+
+# ---- the architect's ruling on #442: one API version, the stand-in's mark, the container ----
+
+C1_TO_C4 = ("C1", "C2", "C3", "C4")
+
+
+def anthropic_client(kind: type) -> Any:
+    """A client of `kind` that is never sent anything."""
+    refuse = httpx2.MockTransport(lambda request: httpx2.Response(500))
+    http = httpx2.AsyncClient(transport=refuse, trust_env=False)
+    model = Model(ANTHROPIC, MODEL_IDS[ANTHROPIC], base_url="http://127.0.0.1:9")
+    return kind(model, Key("sk-test-not-a-key"), RunSettings(), http)
+
+
+def test_ben_002_c4_sends_the_api_version_c1_to_c3_send() -> None:
+    # A version that differs between C4 and the others is a difference
+    # between conditions that is not the condition.
+    direct = anthropic_client(Anthropic).headers()["anthropic-version"]
+    code = anthropic_client(AnthropicCode).headers()["anthropic-version"]
+    assert code == direct == ANTHROPIC_VERSION, (code, direct)
+
+
+def test_ben_002_c4_manifest_records_the_api_version_each_condition_sent(tmp_path: Path) -> None:
+    with FakeProvider(replay(Answer("Done."))) as fake:
+        round_path = suite_round(tmp_path / "round", fake, conditions=C1_TO_C4)
+    recorded = manifest(load_config(round_path))
+    assert recorded["api_versions"] == {
+        condition: {MODEL_IDS[ANTHROPIC]: ANTHROPIC_VERSION} for condition in C1_TO_C4
+    }, recorded.get("api_versions")
+    runtime = recorded["reference_runtime"]
+    assert runtime["tool"] == CODE_EXECUTION, runtime
+    # The provider bills the code execution container's time, which no
+    # response reports: the round's record says it is not counted.
+    assert runtime["container_time"].startswith("not counted"), runtime
+
+
+def c4_lines(text: str) -> list[str]:
+    """The dry run's table lines of C4 cells."""
+    return [line for line in text.splitlines() if re.match(r"\S+\s+C4\s", line)]
+
+
+def test_ben_002_c4_dry_run_says_stand_in_while_its_row_is_marked(tmp_path: Path) -> None:
+    estimates = tomllib.loads((ROUNDS / "estimates.toml").read_text())
+    for suite in ("mcpmark", "mcp-universe"):
+        c4 = dict(estimates[suite]["C4"])
+        source = c4.pop("stand_in", None)
+        if c4 == estimates[suite]["C1"]:
+            # C1's numbers, not C4's own: the row says so, and where they
+            # come from, until #553 measures it.
+            assert isinstance(source, str) and "C1" in source, (suite, source)
+    phase0 = ROUNDS / "phase0-baseline.toml"
+    done = run_bench("run", "--dry-run", phase0)
+    assert done.code == 0, done.err
+    lines = c4_lines(done.out)
+    assert lines, done.out
+    for line in lines:
+        assert "stand-in" in line, line
+    assert re.search(r"^estimated cost: .*stand-in", done.out, re.M), done.out
+    assert re.search(r"^C4 container: .*not counted", done.out, re.M), done.out
+    done = run_bench("run", "--dry-run", "--json", phase0)
+    assert done.code == 0, done.err
+    plan = json.loads(done.out)
+    cells = [cell for cell in plan["cells"] if cell["condition"] == "C4"]
+    assert cells and all(cell["stand_in"] for cell in cells), cells
+    assert {(s["suite"], s["condition"]) for s in plan["stand_ins"]} == {
+        (cell["suite"], "C4") for cell in cells
+    }, plan["stand_ins"]
+
+    # The mark drives it: measured rows, unmarked, are priced as any other.
+    measured = tmp_path / "measured"
+    shutil.copytree(ROUNDS, measured)
+    for suite in ("mcpmark", "mcp-universe"):
+        c1 = estimates[suite]["C1"]
+        estimates[suite]["C4"] = {
+            **c1,
+            "input_tokens": c1["input_tokens"] + 1,
+            "cache_read_tokens": c1["cache_read_tokens"] + 1,
+        }
+    (measured / "estimates.toml").write_text(dump_toml(estimates))
+    done = run_bench("run", "--dry-run", measured / "phase0-baseline.toml")
+    assert done.code == 0, done.err
+    assert c4_lines(done.out), done.out
+    assert "stand-in" not in done.out, done.out
