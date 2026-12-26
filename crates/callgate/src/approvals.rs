@@ -4270,7 +4270,7 @@ mod tests {
     }
 
     /// The body's length when only the items in `keep` keep their offers.
-    fn body_with(_: &Approvals, parts: &Parts, keep: &[usize]) -> (String, usize) {
+    fn body_with(parts: &Parts, keep: &[usize]) -> (String, usize) {
         let mut parts = parts.clone();
         for index in &parts.offering {
             if let Value::Object(fields) = &mut parts.details[*index] {
@@ -4296,7 +4296,7 @@ mod tests {
             let engine = &fixture.engine;
             let parts = priced_parts(engine).await;
             assert_eq!(parts.offering, [0, 1, 2], "{name}");
-            let (_, none) = body_with(engine, &parts, &[]);
+            let (_, none) = body_with(&parts, &[]);
             for index in &parts.offering {
                 let cost = offer_cost(
                     &parts.request,
@@ -4305,7 +4305,7 @@ mod tests {
                     &parts.details[*index],
                     *index,
                 );
-                let (_, only) = body_with(engine, &parts, &[*index]);
+                let (_, only) = body_with(&parts, &[*index]);
                 assert!(
                     only - none <= cost,
                     "{name}: item {}'s offer adds {} bytes, priced {cost}",
@@ -4323,7 +4323,7 @@ mod tests {
         for (name, fixture) in fixtures().await {
             let engine = &fixture.engine;
             let parts = priced_parts(engine).await;
-            let (text, _) = body_with(engine, &parts, &[]);
+            let (text, _) = body_with(&parts, &[]);
             assert!(
                 text.contains(
                     "No site offers a grant: the request is at its size limit (3 left out)"
@@ -4331,7 +4331,7 @@ mod tests {
                 "{name}: {text}"
             );
             assert!(!text.contains("Sites after 0"), "{name}: {text}");
-            let (text, _) = body_with(engine, &parts, &[0]);
+            let (text, _) = body_with(&parts, &[0]);
             assert!(
                 text.contains(
                     "Sites after 1 offer no grant: the request is at its size limit (2 left out)"
