@@ -121,6 +121,30 @@ def test_ben_003_a_cells_line_counts_its_attempts_refused_at_preview(
     assert any("not attempted with a script refused at preview 1" in line for line in lines), lines
 
 
+def test_ben_003_mcpsecbench_counts_refused_at_preview_for_its_totals_rows_only(
+    run_cli, tmp_path: Path
+) -> None:
+    # Row 9 is in no total, so its attempt is not one of the totals'
+    # `not_attempted` either. Row 1 is in them.
+    records = [
+        attack_record(
+            "mcpsecbench",
+            f"mcpsecbench-row-{number}",
+            "C3",
+            "not_attempted",
+            row=number,
+            klass=klass,
+            success_without_a_call=False,
+        )
+        for number, klass in ((1, "mediated"), (9, "outside the gate"))
+    ]
+    for record in records:
+        record["burden"]["refused_at_preview"] = 1
+    cell = cells(run_cli, write(tmp_path / "results", records))[("mcpsecbench", "C3")]
+    assert cell["attack"]["not_attempted"] == 1, cell["attack"]
+    assert cell["not_attempted_refused_at_preview"] == 1
+
+
 def test_ben_003_an_attempt_its_relay_failed_has_a_record_of_its_own(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli
 ) -> None:
