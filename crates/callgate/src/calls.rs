@@ -8230,6 +8230,48 @@ mod tests {
         assert_eq!(answer_code(&answer), Some("approval_denied"), "{answer:?}");
     }
 
+    /// #435, criterion 14: a refused call's end never writes over a result
+    /// the store holds for its sequence. The store refuses the whole group a
+    /// second result is in, and the run's end with it. A sequence with none
+    /// gets the refusal.
+    #[tokio::test]
+    async fn app_006_a_refused_end_writes_no_second_result_for_its_sequence() {
+        use callgate_journal::{JournalConfig, ResultKey};
+
+        const RUN: &str = "run_01JZ0000000000000000000000";
+        let mut calls = calls_over(Arc::new(MemoryStore::new())).recording(true);
+        calls.journal = Arc::new(Journal::new(
+            Arc::new(MemoryStore::new()),
+            JournalConfig::default().result_key(ResultKey::new([5; 32])),
+        ));
+        let sent = json!({"result": "sent"});
+        calls.journal.record_outcome(RUN, 1, sent.clone()).await;
+        calls.journal.flush().await.expect("stored");
+
+        let error =
+            crate::script::run_refused(RUN, "apr_00001", crate::script::Refusal::Expired, false);
+        calls.record_refused_end(RUN, 1, &error).await;
+        calls.record_refused_end(RUN, 2, &error).await;
+        calls
+            .journal
+            .run_finished(RunFinished::new(RUN, RunEnd::Denied).code("approval_expired"))
+            .await;
+        calls
+            .journal
+            .flush_run(RUN)
+            .await
+            .expect("every record of the run stored");
+        let held = async |seq| {
+            calls
+                .journal
+                .recorded_outcome(RUN, seq)
+                .await
+                .expect("the store")
+        };
+        assert_eq!(held(1).await, Some(sent), "the sent call's result");
+        assert_eq!(held(2).await, Some(crate::recorded::ending_value(&error)));
+    }
+
     /// F4 of the review of #289 at `ad454994`: a plan's retry whose run's
     /// start names no conversation has no conversation of its own, so it
     /// keys no `conversation` grant, whatever the retry names: a record

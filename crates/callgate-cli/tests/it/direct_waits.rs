@@ -8143,6 +8143,93 @@ async fn app_006_a_plans_retry_on_a_run_that_ended_runs_nothing_and_ends_nothing
     );
 }
 
+/// #435 part 4, its second entry (8074106057, ruled in 8074115887): a
+/// plan's `requestState` retry on an ended run that has no row. The plan's
+/// live wait ends `Unavailable`, so the run ends with no decision on its
+/// request, and its row is removed, as `claimed_chain` removes the row of
+/// an end the journal cannot give again. The same retry then comes twice, to
+/// a second `serve`. Before the fix it reached `Scripts::run_planned`, which
+/// did not look for the run's end: approved, the script ran under the ended
+/// run's id; denied, a second `run_finished` was written.
+///
+/// Required: both retries get the same answer, the one the claimer that
+/// found the end gives (`unknown_run`); nothing is sent, journaled, or
+/// claimed.
+#[rstest::rstest]
+#[case::approved(true)]
+#[case::denied(false)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_plans_retry_on_an_ended_run_with_no_row_runs_nothing_and_ends_nothing(
+    #[case] approved: bool,
+) {
+    let setup = Setup::mcp("code", "30s");
+    let (child, client) = setup.serve_answering().await;
+    let asked = input_required(once(&client, execute(PLANNED)).await);
+    let (_, state) = the_request(&asked);
+    let pending = setup.wait_pending(1).await;
+    let id = pending[0]["id"].as_str().expect("id").to_owned();
+    let run = pending[0]["run_id"].as_str().expect("run_id").to_owned();
+    let data = make_unreadable(setup.path(), &id).await;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while ends(setup.path(), &run).await.is_empty() {
+        assert!(Instant::now() < deadline, "the plan's wait did not end");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    stop_answering(child, client).await;
+    make_readable(setup.path(), &id, &data).await;
+    edit_store(
+        setup.path(),
+        "DELETE FROM suspended WHERE run_id = ?1",
+        &[&run],
+    )
+    .await;
+    let before = verified_chain(setup.path(), &run).await;
+
+    let response = if approved {
+        approve()
+    } else {
+        json!({"action": "accept", "content": {"answer": "deny"}})
+    };
+    let (child, client) = setup.serve_answering().await;
+    let mut answers = Vec::new();
+    for _ in 0..2 {
+        let answer =
+            complete(once(&client, retry(execute(PLANNED), &state, response.clone())).await);
+        answers.push(serde_json::to_value(answer).expect("json"));
+    }
+    stop_answering(child, client).await;
+
+    assert_eq!(
+        (setup.called("ping"), setup.called("refund")),
+        (0, 0),
+        "the ended run's script ran: {answers:?}"
+    );
+    let after = verified_chain(setup.path(), &run).await;
+    assert_eq!(
+        after.len(),
+        before.len(),
+        "journaled after the run's end: {:?}",
+        &after[before.len().min(after.len())..]
+    );
+    let codes: Vec<&str> = answers.iter().map(code_of).collect();
+    assert_eq!(codes, ["unknown_run", "unknown_run"], "{answers:?}");
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new().filename(setup.path().join("journal.db")),
+        )
+        .await
+        .expect("open the store");
+    let claimed: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM approval_spends WHERE approval_id = ?1")
+            .bind(&id)
+            .fetch_one(&pool)
+            .await
+            .expect("the claims");
+    pool.close().await;
+    assert_eq!(claimed, 0, "the ended run's plan was claimed");
+}
+
 /// A script stored at its refund's ask whose run, resumed, then sends the
 /// slow `svc.transfer` (5 s at the server).
 const ASKS_THEN_TRANSFERS: &str =
