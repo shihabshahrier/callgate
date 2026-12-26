@@ -895,10 +895,36 @@ pub(crate) fn sql(error: sqlx::Error) -> StoreError {
     StoreError::new(error.to_string())
 }
 
+/// What the next entry's `prev_hash` is after a stored entry whose `hash`
+/// does not decode (#498, the head rule of the architect's answer on
+/// #530): a fixed word that no hash is, since a hash is hex. It claims
+/// nothing: the chain is untrusted already, and the marker only lets the
+/// run's end be written past that entry. A chain that holds it never
+/// verifies.
+pub const UNDECODABLE_HASH: &str = "undecodable";
+
+/// Column `name` of `row`. A value SQLite returns that does not decode as
+/// `T` (a BLOB in a `TEXT` column, text in an `INTEGER` one: SQLite keeps
+/// either) is [`StoreError::undecodable`], as a row that does not make an
+/// entry is; an error from SQLite itself is a store failure (#498,
+/// condition 2 of the architect's read of #530).
+fn column<'r, T>(row: &'r sqlx::sqlite::SqliteRow, name: &str) -> Result<T, StoreError>
+where
+    T: sqlx::Decode<'r, sqlx::Sqlite> + sqlx::Type<sqlx::Sqlite>,
+{
+    row.try_get(name).map_err(|error| match error {
+        sqlx::Error::ColumnDecode { .. } | sqlx::Error::Decode(_) => {
+            StoreError::undecodable(error.to_string())
+        }
+        error => sql(error),
+    })
+}
+
 /// `row` of `journal_entries` as an [`Entry`]. A row whose `kind` this
-/// build does not know is [`StoreError::undecodable`] (#498).
+/// build does not know, or whose column does not decode ([`column`]), is
+/// [`StoreError::undecodable`] (#498).
 fn entry(row: &sqlx::sqlite::SqliteRow) -> Result<Entry, StoreError> {
-    let kind: String = row.try_get("kind").map_err(sql)?;
+    let kind: String = column(row, "kind")?;
     entry_of(
         row,
         EntryKind::from_str(&kind).map_err(StoreError::undecodable)?,
@@ -908,15 +934,15 @@ fn entry(row: &sqlx::sqlite::SqliteRow) -> Result<Entry, StoreError> {
 /// `row`, whose kind is `kind`, as an [`Entry`]. A negative index, or
 /// `data` that is not JSON, is [`StoreError::undecodable`] (#498).
 fn entry_of(row: &sqlx::sqlite::SqliteRow, kind: EntryKind) -> Result<Entry, StoreError> {
-    let index: i64 = row.try_get("idx").map_err(sql)?;
-    let data: String = row.try_get("data").map_err(sql)?;
+    let index: i64 = column(row, "idx")?;
+    let data: String = column(row, "data")?;
     Ok(Entry {
-        run_id: row.try_get("run_id").map_err(sql)?,
+        run_id: column(row, "run_id")?,
         index: u64::try_from(index).map_err(|_| StoreError::undecodable("negative entry index"))?,
         kind,
         data: serde_json::from_str(&data).map_err(|e| StoreError::undecodable(e.to_string()))?,
-        prev_hash: row.try_get("prev_hash").map_err(sql)?,
-        hash: row.try_get("hash").map_err(sql)?,
+        prev_hash: column(row, "prev_hash")?,
+        hash: column(row, "hash")?,
     })
 }
 
@@ -1543,7 +1569,7 @@ impl JournalReader {
             unknown: 0,
         };
         for row in &rows {
-            let kind: String = row.try_get("kind").map_err(sql)?;
+            let kind: String = column(row, "kind")?;
             match EntryKind::from_str(&kind) {
                 Ok(kind) => found.entries.push(entry_of(row, kind)?),
                 Err(_) => found.unknown += 1,
@@ -1859,11 +1885,23 @@ impl Store for SqliteStore {
             head: None,
         };
         for row in &rows {
-            // The head from the row's own index and hash, which a row whose
-            // kind or data does not decode still has.
-            let index: i64 = row.try_get("idx").map_err(sql)?;
-            let hash: String = row.try_get("hash").map_err(sql)?;
-            if let Ok(index) = u64::try_from(index) {
+            // The head is the last row whose index decodes, whatever its
+            // other columns hold, so the next entry goes past it: with its
+            // hash, or the marker when that does not decode. A row whose
+            // index does not decode moves nothing; in the key it equals no
+            // integer, so nothing collides with it (the head rule of the
+            // architect's answer on #530).
+            let index = match column::<i64>(row, "idx") {
+                Ok(index) => u64::try_from(index).ok(),
+                Err(error) if error.is_undecodable() => None,
+                Err(error) => return Err(error),
+            };
+            if let Some(index) = index {
+                let hash = match column::<String>(row, "hash") {
+                    Ok(hash) => hash,
+                    Err(error) if error.is_undecodable() => UNDECODABLE_HASH.to_owned(),
+                    Err(error) => return Err(error),
+                };
                 read.head = Some((index, hash));
             }
             match entry(row) {
