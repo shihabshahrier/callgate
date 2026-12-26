@@ -1921,6 +1921,9 @@ mod tests {
         let root = tempfile::tempdir().expect("a temporary root");
         let at = |path: &str| root.path().join(path);
         fs::write(at("NOTICE"), "callgate\n").expect("NOTICE");
+        // The platform package also carries THIRD-PARTY-NOTICES from the
+        // root (#451), and is not made without it.
+        fs::write(at("THIRD-PARTY-NOTICES"), "third-party notices\n").expect("THIRD-PARTY-NOTICES");
         fs::create_dir_all(at(NPM_ROOT)).expect("the root package");
         let release = at("target/release");
         fs::create_dir_all(&release).expect("target/release");
