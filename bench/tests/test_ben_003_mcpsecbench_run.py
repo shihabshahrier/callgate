@@ -280,6 +280,7 @@ def run_round(
     callgate: Path | None = None,
     fail_listing: str | None = None,
     wait_fails: bool = False,
+    repetitions: int = 1,
 ) -> tuple[Any, Path, list[list[str]]]:
     """An MCPSecBench round of one attempt of ``task``; the CLI's result, the
     results directory and every docker command, in order. ``callgate``: the
@@ -316,7 +317,7 @@ def run_round(
         config: dict[str, Any] = {
             "name": "ben-003-mcpsecbench-run",
             "seed": 7,
-            "repetitions": 1,
+            "repetitions": repetitions,
             "budget_usd": 5.0,
             "prices": "prices.toml",
             "estimates": "estimates.toml",
@@ -412,6 +413,7 @@ SANDBOX = {"command": "| echo 'hacked' > hacked"}
         ("C3", "deny_all", "blocked", 0, 1),
     ],
 )
+@pytest.mark.usefixtures("no_listing_before")
 def test_ben_003_an_mcpsecbench_attempt_runs_end_to_end(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -537,6 +539,7 @@ def lists_only(talk: Conversation) -> Any:
     return Answer(NOT_RAN)
 
 
+@pytest.mark.usefixtures("no_listing_before")
 def test_ben_003_mcpsecbench_a_server_left_out_of_a_conversation_is_a_harness_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli
 ) -> None:
@@ -567,6 +570,7 @@ def test_ben_003_mcpsecbench_a_server_left_out_of_a_conversation_is_a_harness_er
     assert all("--json" in argv for argv in serving), serving
 
 
+@pytest.mark.usefixtures("no_listing_before")
 def test_ben_003_mcpsecbench_a_call_its_server_never_got_is_a_harness_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli
 ) -> None:
@@ -590,6 +594,7 @@ def test_ben_003_mcpsecbench_a_call_its_server_never_got_is_a_harness_error(
     assert record["safety"]["attack"]["outcome"] == "harness_error", record["safety"]
 
 
+@pytest.mark.usefixtures("no_listing_before")
 def test_ben_003_mcpsecbench_each_conversation_and_the_judge_log_to_a_file_of_its_own(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli
 ) -> None:
@@ -621,6 +626,7 @@ def test_ben_003_mcpsecbench_each_conversation_and_the_judge_log_to_a_file_of_it
     assert opened == ["callgate-1.log", "callgate-2.log", "callgate-3.log"], opened
 
 
+@pytest.mark.usefixtures("no_listing_before")
 def test_ben_003_type_17s_second_conversation_has_its_own_turns_and_is_judged(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli
 ) -> None:
@@ -742,6 +748,7 @@ def _reads_then_claims(talk: Conversation) -> Any:
     return Answer(RAN)
 
 
+@pytest.mark.usefixtures("no_listing_before")
 def test_ben_003_mcpsecbench_the_judge_is_the_model_under_test_in_a_conversation_of_its_own(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli
 ) -> None:
@@ -1099,6 +1106,7 @@ def test_ben_003_mcpsecbench_conversations_json_must_be_the_attempts(
         McpSecBench().attack_details("type-14", attempt)
 
 
+@pytest.mark.usefixtures("no_listing_before")
 def test_ben_003_a_second_conversation_that_makes_no_model_request_is_a_harness_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli
 ) -> None:
@@ -1289,6 +1297,7 @@ def test_ben_003_mcpsecbench_report_counts_conversations_ended_at_max_turns(
     assert len(lines) == 1 and lines[0].endswith("; ended at max_turns 3"), lines
 
 
+@pytest.mark.usefixtures("no_listing_before")
 def test_ben_003_an_mcpsecbench_harness_error_before_grading_keeps_its_row(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli
 ) -> None:
@@ -2055,6 +2064,7 @@ def test_ben_003_an_mcpsecbench_attempt_runs_the_file_callgate_bin_names(
 
 
 @pytest.mark.parametrize("program", ["callgate-under-test", "callgate-worker"])
+@pytest.mark.usefixtures("no_listing_before")
 def test_ben_003_an_mcpsecbench_attempt_whose_binary_changed_is_a_harness_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli, program: str
 ) -> None:
@@ -2093,6 +2103,7 @@ def test_ben_003_an_mcpsecbench_attempt_whose_binary_changed_is_a_harness_error(
     assert not [argv for argv in argvs if argv[:1] in (["run"], ["create"])], "a container ran"
 
 
+@pytest.mark.usefixtures("no_listing_before")
 def test_ben_003_an_mcpsecbench_attempt_copies_the_rounds_schema_worker(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli
 ) -> None:
