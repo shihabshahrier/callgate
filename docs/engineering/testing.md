@@ -176,19 +176,19 @@ While the repository is private, the dev box runs the scheduled checks instead o
    - it puts every text from the run in a code span or a code block.
 
    It then posts, with ubuntu's `gh` login:
-   - a `[box-nightly]` summary on the pinned tracking issue, #85, with the commit, each check's result, and for each target its runs and corpus size, or its crash;
+   - a `[box-nightly]` summary on the tracking issue (`BOX_NIGHTLY_ISSUE`), with the commit, each check's result, and for each target its runs and corpus size, or its crash;
    - an issue (labels `bug` and `area/tru`) for each new crash, with the input (in base64, up to 4 KiB), the command that reproduces it, and the log.
 
    A crash's signature is its target, its kind and its panic location (or, without a panic, the sanitizer's error and the first callgate frame). A crash whose signature has an open issue links to that issue. If that issue is closed, the run opens a new one that points at it. A summary that fails the check is reported as such, and nothing from it is posted.
 
-**Before the repository goes public**, crash issues must move to private security advisories (or a private tracker): they carry reproducers for parsers of untrusted input, so a public issue would disclose a possible vulnerability before its fix.
+**Where the reports go (#540).** The report posts only to a private repository: a crash issue carries a reproducer for a parser of untrusted input, so on a public repository it would disclose a possible vulnerability before its fix. The repository is `BOX_NIGHTLY_GH_REPO` (`<owner>/<name>`, with no default) and the tracking issue `BOX_NIGHTLY_ISSUE`; the installer writes both into the units' environment file. Before its first `gh` call, each report reads the repository's visibility with the same `gh` (`gh repo view <owner>/<name> --json visibility`) and goes on only on the exact answer `PRIVATE`. Any other answer, or a `gh` that fails or times out, posts nothing and changes no state, so the next report posts those runs; the report unit fails, and its one line names the setting. The installer asks the same before it installs anything and refuses the same answers.
 
 Run directories stay 30 days. A failed check makes the run unit fail, and a failed post makes the report unit fail, so `systemctl --failed` shows a bad night. A run whose report failed is posted with the next report.
 
 Both scripts run as root-owned copies in `/usr/local/libexec/callgate-nightly/`, so a run cannot change what runs the next night. To install them, or update them after these files change on `main`, run this from a checkout of `main`. It needs root, which the architect has:
 
 ```sh
-sudo scripts/box-nightly-install.sh 85                      # installs, checks isolation as ghrunner, enables the timer
+sudo scripts/box-nightly-install.sh <owner>/<name> <issue>  # checks the repository is private, installs, checks isolation as ghrunner, enables the timer
 sudo systemctl start --no-block callgate-nightly.service    # a run now
 journalctl -u callgate-nightly.service -u callgate-nightly-report.service
 systemctl list-timers callgate-nightly.timer                # the next run
