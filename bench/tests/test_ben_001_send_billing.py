@@ -56,6 +56,7 @@ def send(answer: Any) -> tuple[Meter, Exception | None]:
     return meter, asyncio.run(go())
 
 
+@pytest.mark.serial  # #532: holds a time bound
 @pytest.mark.parametrize(
     ("content", "problem"),
     [
@@ -75,6 +76,7 @@ def test_ben_001_an_unreadable_200_is_counted_before_the_error(
     assert len(meter.why) == 1 and problem in meter.why[0], meter.why
 
 
+@pytest.mark.serial  # #532: holds a time bound
 def test_ben_001_a_request_that_broke_off_after_it_was_sent_is_counted() -> None:
     def reset(request: httpx2.Request) -> httpx2.Response:
         raise httpx2.RemoteProtocolError("peer closed the connection mid-response", request=request)
@@ -86,6 +88,7 @@ def test_ben_001_a_request_that_broke_off_after_it_was_sent_is_counted() -> None
     assert all("failed after it was sent: RemoteProtocolError" in why for why in meter.why)
 
 
+@pytest.mark.serial  # #532: holds a time bound
 def test_ben_001_a_request_that_never_reached_the_provider_is_not_counted() -> None:
     def refused(request: httpx2.Request) -> httpx2.Response:
         raise httpx2.ConnectError("connection refused", request=request)

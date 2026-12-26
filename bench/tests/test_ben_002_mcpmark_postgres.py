@@ -284,6 +284,7 @@ def connect(directory: Path) -> socket.socket:
     return client
 
 
+@pytest.mark.serial  # #532: holds a time bound
 def test_ben_002_the_forwarder_connects_the_alias_to_the_attempts_database(
     tmp_path: Path, upstream: Upstream
 ) -> None:
@@ -307,6 +308,7 @@ def test_ben_002_the_forwarder_connects_the_alias_to_the_attempts_database(
     assert served.refused == []
 
 
+@pytest.mark.serial  # #532: holds a time bound
 @pytest.mark.parametrize(
     "message",
     [
@@ -351,6 +353,7 @@ def test_ben_002_the_forwarder_refuses_any_other_startup(
     assert len(served.refused) == 1
 
 
+@pytest.mark.serial  # #532: holds a time bound
 def test_ben_002_the_forwarder_refuses_a_connection_after_the_attempt_ends(
     tmp_path: Path, upstream: Upstream
 ) -> None:
@@ -550,6 +553,7 @@ def real_server() -> postgres.Server:
     return postgres.Server.parse(url)
 
 
+@pytest.mark.serial  # #532: a real Postgres server
 def test_ben_002_a_real_attempts_database_is_restored_graded_and_dropped(
     tmp_path: Path,
 ) -> None:
@@ -576,6 +580,7 @@ def test_ben_002_a_real_attempts_database_is_restored_graded_and_dropped(
     assert name not in server.owned()
 
 
+@pytest.mark.serial  # #532: a real Postgres server
 def test_ben_002_postgres_mcp_answers_through_callgate_in_c2(tmp_path: Path) -> None:
     """The image, the forwarder and a real database: callgate pins
     postgres-mcp's tools, and a SQL call through ``callgate serve`` reaches

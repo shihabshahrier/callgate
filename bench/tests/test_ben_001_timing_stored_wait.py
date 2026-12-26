@@ -26,6 +26,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+import pytest
 from fakes import real_callgate
 
 from callgate_bench.runner import (
@@ -152,6 +153,7 @@ async def _session(callgate: Path, work: Path, config: Path, env: dict[str, str]
     return answers, windows
 
 
+@pytest.mark.serial  # #532: holds a time bound; measures time
 def test_ben_001_timing_a_real_stored_wait_counts_only_its_part_inside_the_tool_windows(
     tmp_path: Path,
 ) -> None:
