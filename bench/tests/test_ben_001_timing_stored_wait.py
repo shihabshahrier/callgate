@@ -36,8 +36,9 @@ from callgate_bench.runner import (
 )
 
 # Outside the tool windows: the model's turn before the approval, and
-# after it.
-AWAY_S = 0.4
+# after it. 1 s, so the part of the wait outside the windows is 1 s or more
+# from an approval answered inside one (#523, #488).
+AWAY_S = 1.0
 SECRET_NAMES = (
     "CALLGATE_APPROVAL_KEY",
     "CALLGATE_JOURNAL_MAC",
@@ -181,7 +182,7 @@ def test_ben_001_timing_a_real_stored_wait_counts_only_its_part_inside_the_tool_
     assert first[1] < answered, (approval, windows)
     inside = sum(max(0, min(answered, end) - max(asked, start)) for start, end in windows)
     outside = (answered - asked) - inside
-    assert outside >= 100, (approval, windows)
+    assert outside >= 1000, (approval, windows)
 
     tool_ms = sum(end - start for start, end in windows)
     own, waited = callgate_time(tool_ms, "C3", documents, windows)

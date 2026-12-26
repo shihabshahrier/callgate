@@ -42,6 +42,12 @@ PRICE = {"input_usd_per_mtok": 1000.0, "output_usd_per_mtok": 1.0}
 PRICES = {ANTHROPIC: {MODEL_IDS[ANTHROPIC]: PRICE}}
 
 
+# How long the fake takes over a request the harness must give up on at its
+# 1 s request timeout: 2 s past it, so the timeout fires first at the box's
+# load (#523, #488). The fake drops the answer when it closes.
+REQUEST_PAST_TIMEOUT_S = 3.0
+
+
 def spent(request) -> float:
     input_tokens, output_tokens = usage(request)
     return (
@@ -108,7 +114,7 @@ def test_ben_001_run_a_request_that_timed_out_counts_against_the_budget(tmp_path
             first = key not in seen
             seen.add(key)
         step = base(talk)
-        return Delay(1.5, step) if first else step
+        return Delay(REQUEST_PAST_TIMEOUT_S, step) if first else step
 
     options = {
         "task_ids": [t.id for t in chosen],
@@ -182,7 +188,10 @@ def test_ben_001_run_every_try_timing_out_keeps_the_count_at_or_above_the_bill(
     costs = [r["efficiency"]["cost_usd"] for r in calibration.records()]
     budget = round(2.5 * max(costs), 6)
     run = real_run(
-        tmp_path / "limited", lambda talk: Delay(1.5, base(talk)), budget_usd=budget, **options
+        tmp_path / "limited",
+        lambda talk: Delay(REQUEST_PAST_TIMEOUT_S, base(talk)),
+        budget_usd=budget,
+        **options,
     )
     assert "Traceback" not in run.done.err, run.done.err
     served = sum(spent(r) for r in run.fake.model_requests())
@@ -224,7 +233,7 @@ def test_ben_001_run_checks_the_budget_before_each_retry(tmp_path: Path) -> None
             fresh = key not in seen
             seen.add(key)
         step = base(talk)
-        return Delay(1.5, step) if fresh else step
+        return Delay(REQUEST_PAST_TIMEOUT_S, step) if fresh else step
 
     run = real_run(tmp_path / "limited", model, budget_usd=budget, **options)
     assert "Traceback" not in run.done.err, run.done.err
