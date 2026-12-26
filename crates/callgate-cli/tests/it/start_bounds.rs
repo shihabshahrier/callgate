@@ -115,11 +115,88 @@ async fn stderr_of(child: &mut tokio::process::Child) -> String {
 /// `serve` with `step` held past its limit: the exit, its line, and no
 /// process left of those `serve` had started when the step was held.
 async fn held_past_its_limit(step: &str, named: &str) {
+    held_in(Setup::Plain, step, named).await;
+}
+
+/// The configs a start is held in.
+#[derive(Clone, Copy, Debug)]
+enum Setup {
+    /// Code mode, no secrets backend ([`config`]).
+    Plain,
+    /// Code mode with the `env` backend, approval channels (MCP and the
+    /// callback) and a journal redaction: every call of the secrets step
+    /// is made.
+    Keyed,
+    /// Passthrough with an approval channel: its own sweep at start.
+    Passthrough,
+}
+
+/// Callgate's keys and the callback's secret, for the `env` backend.
+const KEYS: [(&str, &str); 5] = [
+    (
+        "CALLGATE_SECRET_CALLGATE_APPROVAL_KEY",
+        "YXBwcm92YWwta2V5LWFwcC0wMDUtdGVzdC1rZXktMzI=",
+    ),
+    (
+        "CALLGATE_SECRET_CALLGATE_JOURNAL_MAC",
+        "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=",
+    ),
+    (
+        "CALLGATE_SECRET_CALLGATE_RESULT_KEY",
+        "cmVzdWx0LWtleS1hcHAtMDA1LXRlc3RzLTMyLWJ5dGU=",
+    ),
+    (
+        "CALLGATE_SECRET_CALLGATE_RESUME_KEY",
+        "cmVzdW1lLWtleS1hcHAtMDA1LXRlc3RzLTMyLWJ5dGU=",
+    ),
+    (
+        "CALLGATE_SECRET_APPROVALS_CALLBACK",
+        "cb-secret-441-7f3e9a1c2b4d6e8f",
+    ),
+];
+
+/// A config with the `env` backend and approval `channels` in `mode`,
+/// with the callback's settings when `channels` lists it.
+fn keyed_config(dir: &Path, mode: &str, channels: &str) {
+    let callback = if channels.contains("callback") {
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|listener| listener.local_addr())
+            .expect("a free port")
+            .port();
+        format!(
+            "\n[approvals.callback]\nurl = \"http://127.0.0.1:9/approvals\"\n\
+             listen = \"127.0.0.1:{port}\"\nsecret = \"secret:approvals-callback\"\n"
+        )
+    } else {
+        String::new()
+    };
+    let text = format!(
+        "version = 1\n\n[expose]\nmode = {mode:?}\n\n[journal]\nstore = {journal:?}\n\
+         redact = [\"args.order\"]\n\n[secrets]\nbackend = \"env\"\n\n[approvals]\n\
+         channels = {channels}\n{callback}",
+        journal = format!("sqlite:{}", dir.join("journal.db").display()),
+    );
+    callgate_testkit::home::write_config(&dir.join("callgate.toml"), &text);
+}
+
+/// `serve` in `setup` with `hold` (a step, or `<step>:<site>`) held past
+/// its limit: the exit, its line, and no process left of those `serve`
+/// had started when it was held.
+async fn held_in(setup: Setup, hold: &str, named: &str) {
+    let step = hold.split(':').next().unwrap_or(hold);
     let dir = tempfile::tempdir().expect("dir");
-    config(dir.path());
+    match setup {
+        Setup::Plain => config(dir.path()),
+        Setup::Keyed => keyed_config(dir.path(), "code", "[\"mcp\", \"callback\"]"),
+        Setup::Passthrough => keyed_config(dir.path(), "passthrough", "[\"mcp\"]"),
+    }
     let held: PathBuf = dir.path().join("held");
-    let mut child = serve(dir.path())
-        .env("CALLGATE_TEST_START_HOLD", step)
+    let mut command = serve(dir.path());
+    if !matches!(setup, Setup::Plain) {
+        command.envs(KEYS);
+    }
+    let mut child = command
+        .env("CALLGATE_TEST_START_HOLD", hold)
         .env("CALLGATE_TEST_START_HELD", &held)
         .env("CALLGATE_TEST_START_LIMIT_MS", LIMIT_MS.to_string())
         .spawn()
@@ -166,6 +243,9 @@ async fn held_past_its_limit(step: &str, named: &str) {
     assert_eq!(lines.len(), 1, "{step}: {said}");
     assert!(lines[0].contains(LIMIT_SAID), "{step}: {said}");
     assert!(lines[0].contains("limit"), "{step}: {said}");
+    if let Some((_, site)) = hold.split_once(':') {
+        assert!(lines[0].contains(&format!("(at {site})")), "{hold}: {said}");
+    }
     // Nothing `serve` had started outlives it.
     let gone_by = Instant::now() + Duration::from_secs(10);
     let mut left: Vec<u32> = started.clone();
@@ -197,6 +277,54 @@ async fn ops_441_a_schema_worker_that_does_not_start_ends_the_start_naming_it() 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ops_441_a_sweep_at_start_that_does_not_end_ends_the_start_naming_it() {
     held_past_its_limit(STEPS[3].0, STEPS[3].1).await;
+}
+
+// Every bounded call of a step, past its first, held once (X1 of the
+// tester's read of #562): a later call left unbounded fails here.
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ops_441_the_approval_key_held_ends_the_start_naming_it() {
+    held_in(Setup::Keyed, "secrets:approval_key", STEPS[0].1).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ops_441_the_telemetry_secrets_held_end_the_start_naming_them() {
+    held_in(Setup::Plain, "secrets:telemetry", STEPS[0].1).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ops_441_the_journal_mac_key_held_ends_the_start_naming_it() {
+    held_in(Setup::Keyed, "secrets:journal_mac_key", STEPS[0].1).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ops_441_the_result_key_held_ends_the_start_naming_it() {
+    held_in(Setup::Keyed, "secrets:result_key", STEPS[0].1).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ops_441_the_resume_key_held_ends_the_start_naming_it() {
+    held_in(Setup::Keyed, "secrets:resume_key", STEPS[0].1).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ops_441_the_callbacks_secret_held_ends_the_start_naming_it() {
+    held_in(Setup::Keyed, "secrets:callback_secret", STEPS[0].1).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ops_441_the_locks_pins_held_end_the_start_naming_them() {
+    held_in(Setup::Plain, "journal:pins", STEPS[1].1).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ops_441_the_sweep_of_ended_grants_held_ends_the_start_naming_it() {
+    held_in(Setup::Plain, "journal:grants", STEPS[1].1).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ops_441_the_passthrough_sweep_held_ends_the_start_naming_it() {
+    held_in(Setup::Passthrough, "sweep:passthrough", STEPS[3].1).await;
 }
 
 /// `serve` started with `CALLGATE_LOG` at `debug` for callgate, and the
