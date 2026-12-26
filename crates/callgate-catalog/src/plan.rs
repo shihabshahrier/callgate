@@ -1454,11 +1454,17 @@ mod tests {
 
     /// More than [`MAX_NODES`] syntax nodes is an error (finding 11 of the
     /// review of #288): one tuple of that many names, within every other
-    /// bound.
+    /// bound of the walk. It is past the token bound too (#567), so through
+    /// [`extract`] the scan refuses it before any parse; with the scan's
+    /// bounds raised ([`RAISED`]), the walk's own count refuses it.
     #[test]
     fn app_001_more_than_max_nodes_is_an_error() {
         let wide = format!("x = ({})\n", "a,".repeat(MAX_NODES + 1));
-        assert_eq!(extract(&wide, &shop()), Err(PlanError::TooLarge));
+        assert_eq!(extract(&wide, &shop()), Err(PlanError::TooManyTokens));
+        assert_eq!(
+            extract_within(&wide, &shop(), &RAISED),
+            Err(PlanError::TooLarge)
+        );
     }
 
     /// A name bound again keeps what it was bound to before (finding 11 of
