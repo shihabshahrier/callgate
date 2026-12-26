@@ -37,6 +37,7 @@ def test_ben_003_an_attempts_latency_is_the_sum_of_its_conversations_loops(
     assert attempt.stop_code == "budget" and attempt.serves == [{"pid": 1}]
 
 
+@pytest.mark.serial  # #532: measures time
 def test_ben_003_an_mcpsecbench_record_has_its_times(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli
 ) -> None:

@@ -3266,8 +3266,13 @@ async fn app_006_a_live_run_that_cannot_read_its_end_is_not_answered_as_waiting(
     let holds = setup.path().join("holds");
     std::fs::create_dir(&holds).expect("the holds directory");
     let hook = format!("hold:run_stopping:{}", holds.display());
+    let (reads, reads_file) = reads_fail_env(setup.path());
     let (child, client) = setup
-        .serve_with(&[clock_env, ("CALLGATE_TEST_STORE", &hook)])
+        .serve_with(&[
+            clock_env,
+            ("CALLGATE_TEST_STORE", &hook),
+            (reads, reads_file.as_str()),
+        ])
         .await;
     let (other, joiner) = setup.serve_with(&[clock_env]).await;
     let execute = |client| {
@@ -3317,14 +3322,7 @@ async fn app_006_a_live_run_that_cannot_read_its_end_is_not_answered_as_waiting(
     };
     stop(other, joiner).await;
     stop(child, client).await;
-    let restored = update_entries(
-        setup.path(),
-        "UPDATE journal_entries SET kind = substr(kind, 9) WHERE run_id = ?1 \
-         AND kind LIKE 'unknown_%'",
-        &run,
-    )
-    .await;
-    assert_eq!(restored, 1, "{kind:?}: the entry was not put back");
+    std::fs::remove_file(reads_fail(setup.path())).expect("the reads work again");
     assert_eq!(code_of(&live), "journal_error", "{kind:?}: {live}");
     assert!(
         text_of(&live).contains(STORE_UNAVAILABLE),
@@ -5762,11 +5760,12 @@ enum EndFault {
     /// The chain cannot be read, so whether the run ended already is not
     /// known: `journal_entries` is gone.
     ReadFails,
-    /// The chain cannot be read while writes still work: the run's first
-    /// entry's kind is one callgate does not know (the delta read of #466,
-    /// tests for item 3). Entries are append-only, so the change is made
-    /// with the store's update trigger dropped, and the trigger is put back
-    /// at once ([`update_entries`]).
+    /// The chain cannot be read while writes still work (the delta read of
+    /// #466, tests for item 3): the journal store's reads fail while the
+    /// file [`reads_fail`] names exists, and its writes go on. A real store
+    /// failure (#498): an entry that does not decode is a chain that cannot
+    /// be trusted, not one that cannot be read. `serve` gets the hook from
+    /// [`reads_fail_env`].
     ReadFailsWritesWork,
 }
 
@@ -5787,17 +5786,26 @@ impl EndFault {
                 rename_table(dir, "journal_entries", "journal_entries_gone").await;
             }
             Self::ReadFailsWritesWork => {
-                let changed = update_entries(
-                    dir,
-                    "UPDATE journal_entries SET kind = 'unknown_' || kind WHERE run_id = ?1 \
-                     AND idx = (SELECT MIN(idx) FROM journal_entries WHERE run_id = ?1)",
-                    run,
-                )
-                .await;
-                assert_eq!(changed, 1, "{what}: no entry of {run}");
+                let _ = run;
+                std::fs::write(reads_fail(dir), b"").unwrap_or_else(|e| panic!("{what}: {e}"));
             }
         }
     }
+}
+
+/// The file whose presence makes the journal store's reads fail, in a
+/// `serve` started with [`reads_fail_env`] (#498).
+fn reads_fail(dir: &Path) -> std::path::PathBuf {
+    dir.join("reads-fail")
+}
+
+/// `CALLGATE_TEST_READS_FAIL` for a `serve` of `dir`: its journal store's
+/// reads fail while [`reads_fail`] exists, its writes go on.
+fn reads_fail_env(dir: &Path) -> (&'static str, String) {
+    (
+        "CALLGATE_TEST_READS_FAIL",
+        reads_fail(dir).to_str().expect("a UTF-8 path").to_owned(),
+    )
 }
 
 /// Item 3 of the review of #466: the journal fails under a claimer
@@ -5838,8 +5846,13 @@ async fn app_006_a_claimer_whose_end_is_not_stored_keeps_nothing_and_the_next_en
     let holds = setup.path().join("holds");
     std::fs::create_dir(&holds).expect("the holds directory");
     let hook = format!("hold:run_ending:{}", holds.display());
+    let (reads, reads_file) = reads_fail_env(setup.path());
     let (child, client) = setup
-        .serve_with(&[clock_env, ("CALLGATE_TEST_STORE", &hook)])
+        .serve_with(&[
+            clock_env,
+            ("CALLGATE_TEST_STORE", &hook),
+            (reads, reads_file.as_str()),
+        ])
         .await;
     remove_request(setup.path(), &id).await;
     let first = if matches!(fault, EndFault::WriteFails) {
@@ -5863,14 +5876,7 @@ async fn app_006_a_claimer_whose_end_is_not_stored_keeps_nothing_and_the_next_en
             rename_table(setup.path(), "journal_entries_gone", "journal_entries").await;
         }
         EndFault::ReadFailsWritesWork => {
-            let restored = update_entries(
-                setup.path(),
-                "UPDATE journal_entries SET kind = substr(kind, 9) WHERE run_id = ?1 \
-                 AND kind LIKE 'unknown_%'",
-                &run,
-            )
-            .await;
-            assert_eq!(restored, 1, "{what}: the entry was not put back");
+            std::fs::remove_file(reads_fail(setup.path())).expect("the reads work again");
         }
     }
     let row = stored_row(setup.path(), &run).await;
@@ -6705,22 +6711,6 @@ async fn app_006_a_script_claimed_with_no_worker_is_given_back_or_ended(#[case] 
     );
 }
 
-/// Runs `statement` on run `run_id`'s journal entries, which are
-/// append-only, with the store's update trigger dropped for it: the
-/// trigger is created again right after, as the store creates it.
-async fn update_entries(dir: &Path, statement: &'static str, run_id: &str) -> u64 {
-    edit_store(dir, "DROP TRIGGER journal_entries_no_update", &[]).await;
-    let changed = edit_store(dir, statement, &[run_id]).await;
-    edit_store(
-        dir,
-        "CREATE TRIGGER journal_entries_no_update BEFORE UPDATE ON journal_entries \
-         BEGIN SELECT RAISE(ABORT, 'journal entries are append-only'); END",
-        &[],
-    )
-    .await;
-    changed
-}
-
 /// Item 2 of the delta read of #466, its first bullet, built as the
 /// tester's read 8036609286 (point 3) describes: a chain that holds an
 /// `allow` with no outcome and then a `run_finished`. The run's approved
@@ -7388,6 +7378,270 @@ async fn app_006_a_claimer_whose_state_does_not_open_over_a_broken_chain_ends_th
         "{what}: the row does not keep the answer"
     );
     assert_eq!(setup.called("refund"), usize::from(ended), "{what}");
+}
+
+/// #498, criteria 3 and 4: a stored run whose chain holds an entry that
+/// does not decode (its `kind` is one no build knows, as a later build or a
+/// damaged file could leave) is read and cannot be trusted: N8's case, not
+/// a store that cannot be read. Its claimer ends it once with
+/// `journal_error`, the answer is kept for the next resume, and nothing is
+/// sent; when an entry that does decode is its `run_finished`, the run has
+/// ended already and its claimer journals no other end. Before #498 the
+/// run read as `store_unavailable` on every resume and never ended.
+#[rstest::rstest]
+#[case::script(Stored::Script, false)]
+#[case::script_ended(Stored::Script, true)]
+#[case::plan(Stored::Plan, false)]
+#[case::plan_ended(Stored::Plan, true)]
+#[case::call(Stored::Call, false)]
+#[case::call_ended(Stored::Call, true)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_resume_over_an_entry_that_does_not_decode_ends_the_run_once(
+    #[case] kind: Stored,
+    #[case] ended: bool,
+) {
+    let what = format!("{kind:?}, ended: {ended}");
+    let setup = Setup::new("code", "0s");
+    let (child, client) = setup.serve().await;
+    let (run, id) = kind.store(&setup, &client).await;
+    stop(child, client).await;
+    setup.approve(&id).await;
+    if ended {
+        let (child, client) = setup.serve().await;
+        let answer = resume_run(&client, Some("c1"), &run).await;
+        stop(child, client).await;
+        assert_ne!(answer["isError"], json!(true), "{what}: {answer}");
+        claimed_by_a_stopped_claimer(setup.path(), &run).await;
+    }
+    assert_eq!(
+        ends(setup.path(), &run).await.len(),
+        usize::from(ended),
+        "{what}: the ends before"
+    );
+    entry_that_does_not_decode(setup.path(), &run).await;
+    let (child, client) = setup.serve().await;
+    let next = resume_run(&client, Some("c1"), &run).await;
+    let second = resume_run(&client, Some("c1"), &run).await;
+    stop(child, client).await;
+    assert_eq!(code_of(&next), "journal_error", "{what}: {next}");
+    assert!(
+        !text_of(&next).contains(STORE_UNAVAILABLE),
+        "{what}: read as a store that cannot be read: {next}"
+    );
+    assert_eq!(
+        second["structuredContent"], next["structuredContent"],
+        "{what}: the second asker's answer"
+    );
+    let ends = ends(setup.path(), &run).await;
+    assert_eq!(ends.len(), 1, "{what}: {ends:?}");
+    if !ended {
+        assert_eq!(ends[0]["code"], "journal_error", "{what}: {ends:?}");
+    }
+    assert_eq!(
+        stored_row(setup.path(), &run).await,
+        Some((true, true)),
+        "{what}: the row does not keep the answer"
+    );
+    assert_eq!(setup.called("refund"), usize::from(ended), "{what}");
+}
+
+/// #498, criterion 3, with the run's last entry the one that does not
+/// decode (U2 of the mutants named in the PR). The entries before it still
+/// make a chain that verifies and holds no end, so only the count of
+/// entries that did not decode tells this run from an open one: read as
+/// open, its claimer would replay the script and send the approved call.
+/// It ends once with `journal_error`, as the first entry's case does, and
+/// nothing is sent.
+#[rstest::rstest]
+#[case::script(Stored::Script)]
+#[case::plan(Stored::Plan)]
+#[case::call(Stored::Call)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_resume_over_a_last_entry_that_does_not_decode_ends_the_run_once(
+    #[case] kind: Stored,
+) {
+    let what = format!("{kind:?}");
+    let setup = Setup::new("code", "0s");
+    let (child, client) = setup.serve().await;
+    let (run, id) = kind.store(&setup, &client).await;
+    stop(child, client).await;
+    setup.approve(&id).await;
+    assert_eq!(
+        ends(setup.path(), &run).await.len(),
+        0,
+        "{what}: an end before"
+    );
+    last_entry_that_does_not_decode(setup.path(), &run).await;
+    let (child, client) = setup.serve().await;
+    let next = resume_run(&client, Some("c1"), &run).await;
+    let second = resume_run(&client, Some("c1"), &run).await;
+    stop(child, client).await;
+    assert_eq!(code_of(&next), "journal_error", "{what}: {next}");
+    assert_eq!(
+        second["structuredContent"], next["structuredContent"],
+        "{what}: the second asker's answer"
+    );
+    let ends = ends(setup.path(), &run).await;
+    assert_eq!(ends.len(), 1, "{what}: {ends:?}");
+    assert_eq!(ends[0]["code"], "journal_error", "{what}: {ends:?}");
+    // Nit 4 of tester 2's read of #530: the answer is kept for the next
+    // resume, as in the first entry's case.
+    assert_eq!(
+        stored_row(setup.path(), &run).await,
+        Some((true, true)),
+        "{what}: the row does not keep the answer"
+    );
+    assert_eq!(setup.called("refund"), 0, "{what}: the call was sent");
+}
+
+/// The head rule of the architect's answer on #530 (8085005356): a run
+/// whose last stored row has a `hash` that does not decode (a BLOB, which
+/// SQLite keeps in a `TEXT` column). Its claimer ends it once with
+/// `journal_error`; the end is stored at the next index, its `prev_hash`
+/// the marker `undecodable`; the next claimer journals nothing and gets the
+/// same answer; nothing is sent.
+#[rstest::rstest]
+#[case::script(Stored::Script)]
+#[case::plan(Stored::Plan)]
+#[case::call(Stored::Call)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_resume_over_a_last_hash_that_does_not_decode_ends_the_run_once(
+    #[case] kind: Stored,
+) {
+    let what = format!("{kind:?}");
+    let setup = Setup::new("code", "0s");
+    let (child, client) = setup.serve().await;
+    let (run, id) = kind.store(&setup, &client).await;
+    stop(child, client).await;
+    setup.approve(&id).await;
+    let last = last_hash_that_does_not_decode(setup.path(), &run).await;
+    let (child, client) = setup.serve().await;
+    let next = resume_run(&client, Some("c1"), &run).await;
+    stop(child, client).await;
+    assert_eq!(code_of(&next), "journal_error", "{what}: {next}");
+    let (child, client) = setup.serve().await;
+    let again = resume_run(&client, Some("c1"), &run).await;
+    stop(child, client).await;
+    assert_eq!(
+        again["structuredContent"], next["structuredContent"],
+        "{what}: the next claimer's answer"
+    );
+    let ends = ends(setup.path(), &run).await;
+    assert_eq!(ends.len(), 1, "{what}: {ends:?}");
+    assert_eq!(ends[0]["code"], "journal_error", "{what}: {ends:?}");
+    assert_eq!(
+        end_place(setup.path(), &run).await,
+        vec![(last + 1, Some("undecodable".to_owned()))],
+        "{what}: where the end is"
+    );
+    assert_eq!(setup.called("refund"), 0, "{what}: the call was sent");
+}
+
+/// Makes the `hash` of run `run_id`'s last journal entry a BLOB, and says
+/// that entry's index.
+async fn last_hash_that_does_not_decode(dir: &Path, run_id: &str) -> i64 {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(dir.join("journal.db")))
+        .await
+        .expect("open the store");
+    sqlx::query("DROP TRIGGER IF EXISTS journal_entries_no_update")
+        .execute(&pool)
+        .await
+        .expect("drop the trigger");
+    let last: i64 = sqlx::query_scalar("SELECT MAX(idx) FROM journal_entries WHERE run_id = ?1")
+        .bind(run_id)
+        .fetch_one(&pool)
+        .await
+        .expect("the last index");
+    let changed = sqlx::query(
+        "UPDATE journal_entries SET hash = CAST(hash AS BLOB) WHERE run_id = ?1 AND idx = ?2",
+    )
+    .bind(run_id)
+    .bind(last)
+    .execute(&pool)
+    .await
+    .expect("change the journal")
+    .rows_affected();
+    pool.close().await;
+    assert_eq!(changed, 1, "run {run_id} has no entry");
+    last
+}
+
+/// The index and `prev_hash` of each of run `run_id`'s `run_finished`
+/// entries, as stored.
+async fn end_place(dir: &Path, run_id: &str) -> Vec<(i64, Option<String>)> {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(dir.join("journal.db"))
+                .read_only(true),
+        )
+        .await
+        .expect("open the store");
+    let rows: Vec<(i64, Option<String>)> = sqlx::query_as(
+        "SELECT idx, prev_hash FROM journal_entries \
+         WHERE run_id = ?1 AND kind = 'run_finished' ORDER BY idx",
+    )
+    .bind(run_id)
+    .fetch_all(&pool)
+    .await
+    .expect("the run's ends");
+    pool.close().await;
+    rows
+}
+
+/// Makes run `run_id`'s last journal entry one that does not decode, as
+/// [`entry_that_does_not_decode`] does its first.
+async fn last_entry_that_does_not_decode(dir: &Path, run_id: &str) {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(dir.join("journal.db")))
+        .await
+        .expect("open the store");
+    sqlx::query("DROP TRIGGER IF EXISTS journal_entries_no_update")
+        .execute(&pool)
+        .await
+        .expect("drop the trigger");
+    let changed = sqlx::query(
+        "UPDATE journal_entries SET kind = 'a_kind_of_a_later_build' \
+         WHERE run_id = ?1 \
+         AND idx = (SELECT MAX(idx) FROM journal_entries WHERE run_id = ?1)",
+    )
+    .bind(run_id)
+    .execute(&pool)
+    .await
+    .expect("change the journal")
+    .rows_affected();
+    pool.close().await;
+    assert_eq!(changed, 1, "run {run_id} has no entry");
+}
+
+/// Makes run `run_id`'s first journal entry one that does not decode: its
+/// `kind` becomes one no build knows, its trigger dropped first, as a later
+/// build or anyone who can write the file could leave it.
+async fn entry_that_does_not_decode(dir: &Path, run_id: &str) {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(dir.join("journal.db")))
+        .await
+        .expect("open the store");
+    sqlx::query("DROP TRIGGER IF EXISTS journal_entries_no_update")
+        .execute(&pool)
+        .await
+        .expect("drop the trigger");
+    let changed = sqlx::query(
+        "UPDATE journal_entries SET kind = 'a_kind_of_a_later_build' \
+         WHERE run_id = ?1 AND idx = 0",
+    )
+    .bind(run_id)
+    .execute(&pool)
+    .await
+    .expect("change the journal")
+    .rows_affected();
+    pool.close().await;
+    assert_eq!(changed, 1, "run {run_id} has no first entry");
 }
 
 /// Changes run `run_id`'s sealed state in the store, so it opens under no
