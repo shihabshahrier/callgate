@@ -63,8 +63,10 @@ pub const MAX_NODES: usize = 1_000_000;
 /// Most operators, and most postfix operations, an expression may chain,
 /// summed over the brackets open around them (`callgate_proto::prescan`).
 pub const MAX_CHAIN: usize = 10_000;
-/// The stack of the thread a script is parsed, walked and dropped on.
-pub const STACK_BYTES: usize = 64 * 1024 * 1024;
+/// The stack of the thread a script is parsed, walked and dropped on: every
+/// parser's, sized from the token bound (`callgate_proto::STACK_BYTES`,
+/// #567).
+pub const STACK_BYTES: usize = callgate_proto::STACK_BYTES;
 /// Deepest syntax tree the extractor walks, as
 /// [`callgate_proto::tree::measure`] counts it (#486): the one bound of
 /// `callgate_proto::tree`, which the script worker reads too (#495). The
@@ -271,6 +273,8 @@ pub enum PlanError {
     TooManySites,
     /// It has more than [`MAX_NODES`] syntax nodes.
     TooLarge,
+    /// It has more tokens than [`callgate_proto::MAX_TOKENS`] (#567).
+    TooManyTokens,
 }
 
 impl PlanError {
@@ -280,8 +284,8 @@ impl PlanError {
     pub fn past(exceeded: Exceeded) -> PlanError {
         match exceeded {
             Exceeded::Nesting | Exceeded::Depth => PlanError::TooDeep,
-            // Tokens: never under the plan's bounds, which count none.
-            Exceeded::Operators | Exceeded::Postfix | Exceeded::Tokens => PlanError::TooLong,
+            Exceeded::Operators | Exceeded::Postfix => PlanError::TooLong,
+            Exceeded::Tokens => PlanError::TooManyTokens,
         }
     }
 }
@@ -305,6 +309,9 @@ impl std::fmt::Display for PlanError {
             ),
             Self::TooManySites => write!(f, "it has more than {MAX_SITES} tool calls"),
             Self::TooLarge => write!(f, "it has more than {MAX_NODES} syntax nodes"),
+            Self::TooManyTokens => {
+                write!(f, "it has more than {} tokens", callgate_proto::MAX_TOKENS)
+            }
         }
     }
 }
@@ -325,6 +332,13 @@ fn extract_within(source: &str, tools: &Tools, bounds: &Bounds) -> Result<Plan, 
 }
 
 /// [`extract_here`] on the extractor's own thread, past the scan.
+///
+/// The tree never leaves this thread (condition 1 of the ruling on #567's
+/// design note): the parse, the walk, the measure and every drop of the
+/// tree, of a partial tree on a syntax error and of anything that owns a
+/// subtree, happen on it, and its stack is sized from the token bound the
+/// scan has just held. What crosses back is the plan, or a [`PlanError`],
+/// which holds no tree.
 fn on_plan_thread(source: &str, tools: &Tools) -> Result<Plan, PlanError> {
     std::thread::scope(|scope| {
         std::thread::Builder::new()
@@ -369,6 +383,8 @@ const _: () = assert!(
         && Bounds::PLAN.operators == MAX_CHAIN
         && Bounds::PLAN.postfix == MAX_CHAIN
         && Bounds::PLAN.depth == MAX_DEPTH
+        && Bounds::PLAN.tokens == callgate_proto::MAX_TOKENS
+        && Bounds::TYPE_CHECK.tokens == callgate_proto::MAX_TOKENS
 );
 
 /// [`extract`]'s work, on its own thread. The tree is measured before its

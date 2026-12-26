@@ -102,17 +102,19 @@ impl Bounds {
     /// size (`callgate_typecheck::STACK_BYTES`), proven against the deepest
     /// scripts these bounds admit (ruling 8044945570 on #251).
     ///
-    /// Its token bound keeps the checker within its address space (the
-    /// ruling on #251's 1 MiB finding): the checker holds about 2.4 MB a
-    /// KiB of short statements, so a 1 MiB script of them does not fit its
-    /// 832 MiB. Past the bound a script is not checked, as `bounds`, and
-    /// runs.
+    /// Its token bound is every parser's, [`crate::MAX_TOKENS`] (#567). It
+    /// also keeps the checker within its address space (the ruling on
+    /// #251's 1 MiB finding): the checker holds about 2.4 MB a KiB of short
+    /// statements, so a 1 MiB script of them would not fit. Past it a script
+    /// is not checked, as `bounds`, and counts no failure of the checker; as
+    /// the plan's and the worker's bound is the same, they refuse it, and it
+    /// does not run.
     pub const TYPE_CHECK: Bounds = Bounds {
         nesting: 200,
         operators: 1000,
         postfix: 250,
         depth: 2_000,
-        tokens: 100_000,
+        tokens: crate::MAX_TOKENS,
     };
 
     /// APP-001's plan extractor's bounds (D3 of the architect's review of
@@ -121,14 +123,17 @@ impl Bounds {
     /// is refused (fail closed). The depth bound is twice the chain bound
     /// and ten for each level of nesting, room for both chains at their
     /// bound under every level.
-    /// It counts no tokens: the plan reads a script of any size the 1 MiB
-    /// limit lets in.
+    /// Its token bound, [`crate::MAX_TOKENS`], is what the proof rests on
+    /// (#567): a script of more tokens is never parsed, so the parser,
+    /// which consumes a token in each recursion, never recurses deeper than
+    /// the stack sized from it ([`crate::STACK_BYTES`]). The other bounds
+    /// are early refusals that keep the usual shapes cheap.
     pub const PLAN: Bounds = Bounds {
         nesting: 200,
         operators: 10_000,
         postfix: 10_000,
         depth: 22_000,
-        tokens: usize::MAX,
+        tokens: crate::MAX_TOKENS,
     };
 }
 

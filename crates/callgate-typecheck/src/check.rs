@@ -2184,7 +2184,7 @@ mod tests {
     }
 
     /// The named case of the ruling: 1 MiB of `a` statements, whose check
-    /// held about 2.3 GB, past the checker's 832 MiB, is not checked, as
+    /// held about 2.3 GB, past the checker's address space, is not checked, as
     /// `bounds`, and nothing parses it.
     #[test]
     fn exe_005_a_1_mib_script_of_short_statements_is_not_checked() {

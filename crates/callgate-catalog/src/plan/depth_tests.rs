@@ -758,7 +758,7 @@ fn by_its_bounds(code: &str) -> Result<(), PlanError> {
 /// ([`callgate_proto::MAX_SCRIPT_BYTES`]), as one line and as lines of as
 /// many steps as the scan lets one line have, and one line just past
 /// the depth bound, is answered by its bounds through [`extract`], on the
-/// extractor's own 64 MiB thread, without an abort. Run in the debug and
+/// extractor's own thread ([`STACK_BYTES`]), without an abort. Run in the debug and
 /// the release profile, under `timeout`.
 #[test]
 fn app_001_the_four_shapes_are_answered_by_their_bounds_at_the_largest_script() {

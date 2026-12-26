@@ -55,16 +55,42 @@ pub const MAX_MESSAGE_BYTES: usize = 8 * 1024 * 1024;
 /// of up to this many bytes whole.
 pub const MAX_SCRIPT_BYTES: usize = 1024 * 1024;
 
-/// The stack the script worker and the type checker each run on (#495,
-/// #251): one constant for both (the architect's read of #251,
-/// 8072073775). Each process grows it on its main thread with
-/// `stacker::grow` before it confines itself, since a confined process can
-/// start no thread, so what a script needs of the stack never depends on
-/// the `ulimit -s` of whoever started `serve`. It counts in each one's
-/// address space; only the pages a script touches are memory. Each crate
-/// proves its own bounds on it, and gives its measured needs where it
-/// re-exports it.
-pub const STACK_BYTES: usize = 64 * 1024 * 1024;
+/// The most tokens a script may have, as [`prescan`] counts them: `T` of
+/// #567. Every path that parses a script refuses one with more before the
+/// parse (`prescan::Bounds::PLAN`, which the plan's extractor and the
+/// worker read, and `prescan::Bounds::TYPE_CHECK`). The parser consumes a
+/// token in each of its recursions, so this bounds how deep it recurses,
+/// whatever construct nests: no list of shapes is needed.
+pub const MAX_TOKENS: usize = 100_000;
+
+/// The most stack one token can cost the parser, in bytes, the drops it
+/// makes while it parses included: the worst of #567's shapes, measured in
+/// each profile on a thread far larger than any need (the table on #567's
+/// pull request; `callgate-catalog`'s `stack_per_token` example).
+pub const STACK_A_TOKEN: usize = if cfg!(debug_assertions) { 4224 } else { 1888 };
+
+/// The stack every thread that parses a script runs on: the plan's
+/// extractor in `serve`, the script worker and the type checker (#495,
+/// #251, #567). It holds [`MAX_TOKENS`] tokens at [`STACK_A_TOKEN`] twice
+/// over, in whole MiB, and at least the 64 MiB the walks were proven on
+/// (#495), so the parser never leaves it for segments of its own, and what
+/// it drops while it parses is dropped on it too.
+///
+/// The worker and the checker each grow it on their main thread with
+/// `stacker::grow` before they confine themselves, since a confined
+/// process can start no thread, so what a script needs of the stack never
+/// depends on the `ulimit -s` of whoever started `serve`. It counts in
+/// each one's address space; only the pages a script touches are memory.
+pub const STACK_BYTES: usize = {
+    let sized = (2 * MAX_TOKENS * STACK_A_TOKEN).div_ceil(1 << 20) << 20;
+    if sized > 64 << 20 { sized } else { 64 << 20 }
+};
+
+// The stack holds T tokens at the most a token costs, twice over (#567).
+const _: () = assert!(STACK_BYTES >= 2 * MAX_TOKENS * STACK_A_TOKEN);
+// And no parsing thread needs more than 1 GiB (the ruling on #567's design
+// note): past it, T is ruled again.
+const _: () = assert!(STACK_BYTES <= 1 << 30);
 
 /// Deepest nesting of arrays and objects in one message, the message object
 /// itself included.
@@ -481,8 +507,8 @@ impl WorkerMessage {
     /// and a `calls` holds at least one call (EXE-006). The worker is
     /// untrusted, so a mismatch would let it record a limit that was never
     /// hit, or hide which one was. A `too_deep` failure carries a depth past
-    /// [`tree::MAX_DEPTH`] in canonical decimal, no deeper than a script of
-    /// [`MAX_SCRIPT_BYTES`] can be (one level a byte, and one), and no line
+    /// [`tree::MAX_DEPTH`] in canonical decimal, no deeper than a script
+    /// within the token bound can be ([`tree::DEEPEST`], #567), and no line
     /// or output: the script was not run, and the host words the answer
     /// from the depth alone (#495). A `past_bound` failure names one of the
     /// plan's pre-scan bounds and a count past it, read by
@@ -515,9 +541,7 @@ impl WorkerMessage {
                     .parse::<usize>()
                     .ok()
                     .filter(|depth| depth.to_string() == *message);
-                if !depth
-                    .is_some_and(|depth| depth > tree::MAX_DEPTH && depth <= MAX_SCRIPT_BYTES + 1)
-                {
+                if !depth.is_some_and(|depth| depth > tree::MAX_DEPTH && depth <= tree::DEEPEST) {
                     return Err(ProtocolError::Malformed {
                         reason: format!(
                             "a `failed` of kind `too_deep` names no depth past {} that a script \
