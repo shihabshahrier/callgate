@@ -35,6 +35,7 @@ use crate::script::Scripts;
 use crate::suspend::Suspensions;
 use crate::telemetry::Telemetry;
 use crate::tool_labels::ToolLabels;
+use crate::typecheck::TypeChecks;
 
 /// The secret that holds the journal MAC key: 32 random bytes, base64
 /// (data.md, "Redaction").
@@ -274,10 +275,11 @@ impl Service {
         let size = loaded
             .pool_size
             .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, usize::from));
-        // Both workers' paths, or `serve` does not start (F10 of the review
-        // of #372).
+        // Both workers' paths and the type checker's, or `serve` does not
+        // start (F10 of the review of #372).
         let schema_worker = schema_worker_path().map_err(ServeError)?;
         let worker = worker_path().map_err(ServeError)?;
+        let typecheck = typecheck_path().map_err(ServeError)?;
         let (calls, mut parts) = open(loaded, redaction, schema_worker).await?;
         let surface: Arc<dyn callgate_mcp::Surface> = match expose {
             ExposeMode::Passthrough => {
@@ -296,8 +298,14 @@ impl Service {
             mode => {
                 // Pre-warmed (runtime.md, "Worker pool"): the first script
                 // finds the workers ready.
+                // EXE-005: one checker per worker at most, the first one
+                // started now, as the workers are.
+                let checks = Arc::new(TypeChecks::new(typecheck, size));
+                let warming = checks.clone();
+                tokio::spawn(async move { warming.warm().await });
                 let mut scripts = Scripts::new(worker, size, limits, outputs)
                     .redacting(calls.shared_secrets())
+                    .type_checking(checks)
                     .sharing_tasks(calls.run_tasks());
                 if let Some(suspensions) = &parts.suspensions {
                     scripts = scripts.suspending(suspensions.clone());
@@ -947,6 +955,13 @@ pub fn worker_path() -> Result<PathBuf, String> {
     beside_this_binary("callgate-worker", "CALLGATE_WORKER")
 }
 
+/// The `callgate-typecheck` binary scripts are checked with (EXE-005):
+/// `CALLGATE_TYPECHECK` when it is set, otherwise the one next to this
+/// executable, as the worker's.
+pub(crate) fn typecheck_path() -> Result<PathBuf, String> {
+    beside_this_binary("callgate-typecheck", "CALLGATE_TYPECHECK")
+}
+
 /// Opens the journal database at `path`, the default one moved to its new
 /// name first (ruling (a) on #309). Missing directories are created,
 /// readable only by this user (the journal holds call arguments).
@@ -1211,6 +1226,17 @@ impl callgate_journal::Store for SlowJournal {
     ) -> Result<(), callgate_journal::StoreError> {
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
         self.0.append_with_results(entries, results).await
+    }
+
+    async fn append_held(
+        &self,
+        run_id: &str,
+        entries: &[callgate_journal::Entry],
+        results: &[callgate_journal::SealedResult],
+        held: &callgate_journal::Held,
+    ) -> Result<bool, callgate_journal::StoreError> {
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        self.0.append_held(run_id, entries, results, held).await
     }
 
     async fn sealed_result(

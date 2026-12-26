@@ -2219,6 +2219,58 @@ async fn gat_006_doctor_takes_a_preset_without_a_warning() {
     );
 }
 
+/// EXE-005 (C1 of the architect's review of #251): `doctor` starts the
+/// type checker as `serve` starts it and checks a trivial script with it,
+/// in the sandbox check. Its path and the time it took are in the
+/// details. One that does not start leaves every script unchecked (they
+/// still run, and the gate still checks every call), so the sandbox check
+/// warns, naming why, with the fix.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exe_005_doctor_starts_the_type_checker_as_serve_does() {
+    let setup = Setup::new().await;
+    setup.healthy();
+    setup.wired();
+    let (run, checks) = setup.report(&[]);
+    assert_eq!(run.code, Some(0), "{}\n{}", run.stdout, run.stderr);
+    let sandbox = check(&checks, "sandbox");
+    assert_eq!(sandbox["status"], "ok", "{sandbox}");
+    assert!(
+        sandbox["details"]["type_checker"]
+            .as_str()
+            .is_some_and(|path| path.ends_with("callgate-typecheck")),
+        "the type checker's path is not in the details: {sandbox}"
+    );
+    assert!(
+        sandbox["details"]["type_check_ms"].is_u64(),
+        "the type check's time is not in the details: {sandbox}"
+    );
+
+    // One that exits at once: a warning, with why and the fix.
+    let broken = setup.project.path().join("broken-typecheck");
+    std::fs::write(&broken, "#!/bin/sh\nexit 1\n").expect("script");
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&broken, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+    let (run, checks) = setup.report(&[("CALLGATE_TYPECHECK", &broken.display().to_string())]);
+    assert_eq!(run.code, Some(0), "a warning fails nothing: {}", run.stderr);
+    let sandbox = check(&checks, "sandbox");
+    assert_eq!(sandbox["status"], "warn", "{sandbox}");
+    let message = sandbox["message"].as_str().expect("message");
+    assert!(
+        message.contains("the type checker, callgate-typecheck, did not start")
+            && message.contains("scripts run unchecked"),
+        "{message}"
+    );
+    assert!(
+        sandbox["fix"]
+            .as_str()
+            .is_some_and(|fix| fix.contains("CALLGATE_TYPECHECK")),
+        "{sandbox}"
+    );
+}
+
 /// #490 (the ruling's `doctor` line): a stdio mock named `name` with one
 /// tool, `ping`, and `extra` scenario fields (`list_result`, `revision`).
 fn listed_mock(name: &str, extra: Value) -> StdioMock {

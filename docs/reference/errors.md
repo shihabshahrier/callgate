@@ -169,7 +169,7 @@ taint_unavailable: callgate could not record what this conversation read, so it 
 The same code answers a resume of a stored run that another resume took over in the same process, once its time ran out (C of the architect's review of #396). What the process keeps for the run (its conversations, its taint) belongs to the resume that runs it now, so the older one decides, sends and delivers nothing more: its next call is refused before it is decided, its answer is withheld, and it journals no end. A call the older one had already sent when it was taken over still has its result journaled when the send returns. The run's result comes from the resume that runs it.
 
 ```text
-taint_unavailable: callgate withheld this answer: another resume of run `run_01JDA8Z0J5V3Q2F6K9M4N7P1R8` runs it now, in this process. A run is run by one resume at a time. This one was taken over after its time ran out, so nothing more of it is decided, sent or delivered here. For the run's result once it ends, call `resume_run` with `run_01JDA8Z0J5V3Q2F6K9M4N7P1R8`, or for a single tool call, make the same call again.
+taint_unavailable: callgate withheld this answer: another resume of run `run_01JDA8Z0J5V3Q2F6K9M4N7P1R8` runs it now. A run is run by one resume at a time. This one was taken over after its time ran out, so nothing more of it is decided, sent or delivered here. For the run's result once it ends, call `resume_run` with `run_01JDA8Z0J5V3Q2F6K9M4N7P1R8`, or for a single tool call, make the same call again.
 ```
 
 ### too_many_denials
@@ -244,7 +244,7 @@ A one-call run's call (a direct or passthrough call that waited, #390) that a re
 unknown_outcome: The call to `svc__refund` (run run_01JDA8Z0J5V3Q2F6K9M4N7P1R8) was sent before callgate stopped, so it is not sent again. callgate never sends a call twice; its result, if one came, is in the journal, but this answer does not carry it. Ask the user to check whether the call took effect (`callgate runs show run_01JDA8Z0J5V3Q2F6K9M4N7P1R8`) before you make it again.
 ```
 
-A script's run that ended after it sent calls, and whose answer was not kept (its `serve` stopped between the end and the answer), names the first call it sent and how the journal says it ended: the end's code, or `done`. Its calls' results may all be recorded, and `callgate runs show` has them. Nothing is replayed, journaled or sent, and the next caller gets the same answer (the ruling on #466):
+A script's run that ended after it sent calls, and whose answer was not kept (its `serve` stopped between the end and the answer), names the first call it sent and how the journal says it ended: the end's code, or `done`. Its calls' results may all be recorded, and `callgate runs show` has them. Nothing is replayed, journaled or sent, and the next caller gets the same answer (the ruling on #466). A script's run whose claimer stopped after a call that waited for a person was sent and answered, and that is found past its request's expiry, ends with this error too (#435): it names that call, as "one of them" when the run had sent another before it, and `unknown_outcome` as how it ended, and every later caller gets the same:
 
 ```text
 unknown_outcome: The script's run run_01JDA8Z0J5V3Q2F6K9M4N7P1R8 ended (`done`) after it sent calls, the first of them `shop.refunds_issue` (call #4), and its answer was not kept, so it is not given again. callgate never sends a call twice, so the run is not run again. Check what each of its calls did (the user can run `callgate runs show run_01JDA8Z0J5V3Q2F6K9M4N7P1R8`) before you run the script again.
@@ -332,7 +332,7 @@ tool_schema_invalid: `svc__bundle` cannot be called: its input schema does not c
 
 ### unknown_tool
 
-No connected server offers a tool by that name.
+No connected server offers a tool by that name. A bare tool name (`ping`) names, in `next`, the tools of that name the model can call and how each one can be called: with `call_tool`, from a script, or either way (`Call `svc.ping` with `call_tool`.`). A tool its calling mode keeps from every way open to the model is not named (B2 of the review of #251). A hint names only a way that works from where it is given: passthrough names a tool by its direct name (`Call `svc__ping`.`); in `hybrid`, a bare name sent as a direct tool names a tool by its direct name only when `[expose] direct` lists it, and any other as code mode does, with `call_tool`, from a script, or either way (A-1 of the delta read of #251). The hint reads only the listings callgate keeps and sends nothing to any server, so a server whose tools were never listed, or that is down, is not named (A-3).
 
 ```text
 unknown_tool: There is no tool `repo__delete_everything`. Server `repo` does not list a tool `delete_everything`. Use a tool from tools/list.
@@ -388,6 +388,14 @@ It also answers a script, a `resume_run` or a `requestState` retry's replay that
 
 ```text
 executor_unavailable: callgate is stopping, so the script did not start. Nothing ran and nothing was sent. Try again once callgate is running again.
+```
+
+### type_error
+
+The script was refused before it ran (EXE-005): a call to a tool does not match the tool's stub, the same stub the script would have run with. Only calls to tools are checked: an unknown tool, an unknown, missing or mistyped argument, or a positional argument (tools take keyword arguments only). A bare tool name called as a function names the call to make instead. The text names the first mistake by line, counted from line 1 of the script as sent, and the parameters the tool expects (as many of the first 16 as fit, and how many more); its reason and next step are always whole, and when a mistake's words do not fit in what is left, they are what is cut, naming the argument at fault once (A-4 of the delta read of #251); `details` holds `run_id`, `line`, `column`, `tool`, and `errors`, every mistake as `{"line", "column", "message"}` for as many as fit in 4,096 bytes, with `errors_total`. The checker counts at most 10,000 distinct mistakes, keeping a hash of each: past that, `errors_total` is 10,001 and `errors_total_at_least` is `true` (D-4 of the delta read of #251). No call was made.
+
+```text
+type_error: Line 4: repo.create_pull_request() got unexpected argument "repository"; expected owner, repo, title, head, base, body (if the tool takes it although its schema does not say so, pass it with **{"name": value}, the name as the key, which the check does not read). The script's calls to tools were checked against the tools' stubs before it ran, and this one does not match, so nothing ran. Fix the call and run the script again; `get_tool` shows the tool's stub.
 ```
 
 ### script_error

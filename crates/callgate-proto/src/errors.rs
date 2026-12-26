@@ -108,6 +108,10 @@ pub enum ErrorCode {
     ToolError,
     /// callgate cannot run scripts here: no executor, or no sandbox for it.
     ExecutorUnavailable,
+    /// The script was refused before it ran: a call to a tool does not match
+    /// the tool's stub (an unknown tool, an unknown, missing or mistyped
+    /// argument, a positional one), as the type check found (EXE-005).
+    TypeError,
     /// The script did not run to its end: it does not parse, uses a feature
     /// the interpreter does not have, or raised an exception.
     ScriptError,
@@ -163,6 +167,7 @@ impl ErrorCode {
         ErrorCode::ToolQuarantined,
         ErrorCode::ToolError,
         ErrorCode::ExecutorUnavailable,
+        ErrorCode::TypeError,
         ErrorCode::ScriptError,
         ErrorCode::LimitExceeded,
         ErrorCode::UnknownHandle,
@@ -202,6 +207,7 @@ impl ErrorCode {
             ErrorCode::ToolQuarantined => "tool_quarantined",
             ErrorCode::ToolError => "tool_error",
             ErrorCode::ExecutorUnavailable => "executor_unavailable",
+            ErrorCode::TypeError => "type_error",
             ErrorCode::ScriptError => "script_error",
             ErrorCode::LimitExceeded => "limit_exceeded",
             ErrorCode::UnknownHandle => "unknown_handle",

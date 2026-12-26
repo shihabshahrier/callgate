@@ -61,7 +61,7 @@ A non-published crate that every test layer uses.
 
 - **Instrumented mock MCP servers**, in-process (rmcp worker transport) and as child processes (stdio, HTTP), for both protocol generations. Each records every request it receives, so tests can assert "the downstream server saw exactly these calls" (the basis of invariant I1). The harness conformance suite in `conformance/` is Python (ADR-017) and uses Python mock servers that record the same fields. The child-process binary, `mock-mcp-server`, is built by the nextest setup script `mock-server` (`.config/nextest.toml`) before the tests of any crate that uses the test kit; tests never run cargo. Under plain `cargo test -p <crate>`, build it first with `cargo build -p callgate-testkit --bin mock-mcp-server`. The same script builds `fake-worker`, a scripted stand-in for `callgate-worker` that misbehaves on purpose (a compromised worker), which `callgate serve` takes through `CALLGATE_WORKER`. The sandboxed worker, `callgate-worker`, is built the same way by the setup script `worker` before the tests of `callgate-exec` and every crate that depends on it; under plain `cargo test`, build it with `cargo build -p callgate-cli --bin callgate-worker` (the binary ships with `callgate-cli`, beside `callgate`; the `callgate-worker` crate is its library, #112).
 - **Scenario servers**: `mail` (untrusted inbox, send email), `repo` (public issues, private files, create pull request), `crm`, `db` (destructive operations), `echo-secret` (returns its own credential), `rug-pull` (changes a tool's description and schema when first called, and sends `tools/list_changed`), `slow`, `flaky`, `huge` (multi-megabyte results, with an end marker).
-- **Real tool schemas** from BikroyBuddy (our test product), GitHub, Linear, Slack and the filesystem server, as fixtures for stub and search tests. Never from live products such as LetX, offSchool or admax.
+- **Real tool schemas** from BikroyBuddy (our test product), GitHub, Linear, Slack and the filesystem server, as fixtures for stub and search tests. Never from a live product.
 - **Scripted fake model**: given a scenario file, it plays the model's side (which meta-tool to call, which script to send, what to do on errors), so end-to-end tests are deterministic. A connection failure or a timeout always fails a script, so "the call was refused" never passes because callgate died, and leak checks (`text_excludes`) read every text in the answer, not only its text blocks.
 - **Fixtures for policy tests**: calls with run state and expected verdicts, in the same format `callgate policy test` reads, so presets and user policies share one test format.
 
@@ -150,10 +150,12 @@ Every parser of untrusted input (what a model, a script, a downstream server or 
 | `protected_paths` | `callgate_gate::ProtectedPaths` | Any text is judged without a panic, the same way twice; whenever a model of a reader a server might use (the kernel from the working directory with `/proc` and `/dev` links, lossy percent-decoding, WHATWG and Python URL parsing, trimming, quotes, JSON, `~`, a C string's NUL) reaches a protected file, a protected directory or a process file, the gate refuses it; through JSON arguments, what `named_in` reports is a string `names` refuses, and a protected path is found at any depth (GAT-002, #297, the skeleton rule on #309). `cargo xtask protected-diff` runs the real Node and Python readers in CI's bench job |
 | `policy_fixtures` | `callgate::Fixtures` | Any bytes parse or are refused with a message naming the file, never a panic or a stack overflow; what parses is within the bound and has at least one fixture, each with a name, a `server.tool` and arguments at most `MAX_DEPTH` deep (GAT-008, #212) |
 | `policy_call` | `callgate::FixtureCall` | Any bytes parse or are refused with a message naming the file; what parses is within the bound, names a `server.tool`, has arguments at most `MAX_DEPTH` deep with no repeated key, and its arguments written back parse to the same call (GAT-008, #212) |
+| `typecheck_request` | `callgate_proto::CheckRequest` | EXE-005: any frames, and any text checked as a script against a server's stubs, give the type checker an answer, with no panic and no hang past the pre-scan's bounds |
+| `typecheck_answer` | `callgate_proto::CheckerMessage` | EXE-005: what the type checker writes decodes to messages within every bound (findings, names, candidates, lines from 1) or an error, allocating at most 16 times its size plus 64 KiB |
 
 ## Box nightly
 
-While the repository is private, the dev box runs the scheduled checks instead of GitHub Actions (#83). The run executes code from `main` as `ghrunner`, the nightly's own user. The Actions runners run as `ghr-callgate` and `ghr-bb`, behind the same firewall, so CI jobs from unmerged pull requests cannot touch the nightly's clone, corpus or toolchains. The run holds no GitHub credential, and a separate unit, as `ubuntu`, posts its results (#86).
+While the repository is private, the dev box runs the scheduled checks instead of GitHub Actions (#83). The run executes code from `main` as `ghrunner`, the nightly's own user. The Actions runner runs as a user of its own, behind the same firewall, so CI jobs from unmerged pull requests cannot touch the nightly's clone, corpus or toolchains. The run holds no GitHub credential, and a separate unit, as `ubuntu`, posts its results (#86).
 
 `callgate-nightly.timer` starts the chain at 02:41 UTC every night. A night the box was off runs once when it is back.
 
@@ -174,19 +176,19 @@ While the repository is private, the dev box runs the scheduled checks instead o
    - it puts every text from the run in a code span or a code block.
 
    It then posts, with ubuntu's `gh` login:
-   - a `[box-nightly]` summary on the pinned tracking issue, #85, with the commit, each check's result, and for each target its runs and corpus size, or its crash;
+   - a `[box-nightly]` summary on the tracking issue (`BOX_NIGHTLY_ISSUE`), with the commit, each check's result, and for each target its runs and corpus size, or its crash;
    - an issue (labels `bug` and `area/tru`) for each new crash, with the input (in base64, up to 4 KiB), the command that reproduces it, and the log.
 
    A crash's signature is its target, its kind and its panic location (or, without a panic, the sanitizer's error and the first callgate frame). A crash whose signature has an open issue links to that issue. If that issue is closed, the run opens a new one that points at it. A summary that fails the check is reported as such, and nothing from it is posted.
 
-**Before the repository goes public**, crash issues must move to private security advisories (or a private tracker): they carry reproducers for parsers of untrusted input, so a public issue would disclose a possible vulnerability before its fix.
+**Where the reports go (#540).** The report posts only to a private repository: a crash issue carries a reproducer for a parser of untrusted input, so on a public repository it would disclose a possible vulnerability before its fix. The repository is `BOX_NIGHTLY_GH_REPO` (`<owner>/<name>`, with no default) and the tracking issue `BOX_NIGHTLY_ISSUE`; the installer writes both into the units' environment file. Before its first `gh` call, each report reads the repository's visibility with the same `gh` (`gh repo view <owner>/<name> --json visibility`) and goes on only on the exact answer `PRIVATE`. Any other answer, or a `gh` that fails or times out, posts nothing and changes no state, so the next report posts those runs; the report unit fails, and its one line names the setting. The installer asks the same before it installs anything and refuses the same answers. The source the mirror follows is a separate argument, since it may be another repository: after the switch the source is public and the reports go to a private repository that holds no source. A mirror that is already there and follows another repository stops the install before anything is written.
 
 Run directories stay 30 days. A failed check makes the run unit fail, and a failed post makes the report unit fail, so `systemctl --failed` shows a bad night. A run whose report failed is posted with the next report.
 
 Both scripts run as root-owned copies in `/usr/local/libexec/callgate-nightly/`, so a run cannot change what runs the next night. To install them, or update them after these files change on `main`, run this from a checkout of `main`. It needs root, which the architect has:
 
 ```sh
-sudo scripts/box-nightly-install.sh 85                      # installs, checks isolation as ghrunner, enables the timer
+sudo scripts/box-nightly-install.sh <reports owner>/<name> <issue> <source owner>/<name>  # checks, installs, checks isolation as ghrunner, enables the timer
 sudo systemctl start --no-block callgate-nightly.service    # a run now
 journalctl -u callgate-nightly.service -u callgate-nightly-report.service
 systemctl list-timers callgate-nightly.timer                # the next run
@@ -203,7 +205,7 @@ Each script's header lists its settings. `scripts/box-nightly.test.sh` tests who
 
 ## Build hygiene on the box
 
-The box has 8 vCPUs, 30 GB of RAM and a 500 GB disk, shared with other projects (including video rendering), so builds are polite with CPU.
+The box is a shared machine, so builds are polite with CPU.
 
 ```toml
 # Cargo.toml (workspace)
@@ -215,7 +217,7 @@ debug = false
 ```
 
 - One integration-test binary per crate (`tests/it/main.rs` with modules) to cut link time and disk.
-- `sccache` shared by the builder and tester worktrees, with a 10 GB cache. It is set in `~/github/callgate-wt/.cargo/config.toml`, outside the repository: Cargo reads config files from parent directories, so the setting reaches both worktrees and nothing else on the box.
+- `sccache` shared by the builder and tester worktrees, with a 10 GB cache. It is set in a `.cargo/config.toml` in the directory that holds the worktrees, outside the repository: Cargo reads config files from parent directories, so the setting reaches both worktrees and nothing else on the box.
   ```toml
   [build]
   rustc-wrapper = "sccache"

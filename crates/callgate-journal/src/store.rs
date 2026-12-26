@@ -37,6 +37,21 @@ pub trait Store: Send + Sync {
         }
         Err(StoreError::new("this store keeps no recorded results"))
     }
+    /// [`append_with_results`](Self::append_with_results), only while the
+    /// claim `held` holds the entries' run's suspended row, checked in the
+    /// write's own transaction (#435, part 3): `false`, and nothing stored,
+    /// when another claim took the row, or it is gone. A store that keeps
+    /// no suspended runs refuses any.
+    async fn append_held(
+        &self,
+        run_id: &str,
+        entries: &[Entry],
+        results: &[SealedResult],
+        held: &crate::Held,
+    ) -> Result<bool, StoreError> {
+        let _ = (run_id, entries, results, held);
+        Err(StoreError::new("this store keeps no suspended runs"))
+    }
     /// The sealed result of call `sequence` of `run_id`, if one is stored.
     async fn sealed_result(
         &self,
@@ -155,6 +170,23 @@ fn charge_rows(
         })
         .collect();
     (states, Some(rows))
+}
+
+/// A pause of `serve`'s type checks, as the newest `unavailable` record
+/// shows it ([`JournalReader::latest_type_check_pause`]). A record from
+/// before the pause was recorded has none of its fields.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PauseSeen {
+    /// The run whose script was refused a check.
+    pub run_id: String,
+    /// Failures in a row when it was refused.
+    pub failures: Option<u64>,
+    /// Why checks were paused: `start_failed`, `budget` or `crash`.
+    pub reason: Option<String>,
+    /// When the pause was to end, by the host's clock.
+    pub until_ms: Option<u64>,
+    /// Whether a script run started after the record was checked.
+    pub checked_since: bool,
 }
 
 /// A store failed to read or write.
@@ -436,6 +468,41 @@ impl Store for MemoryStore {
         entries: &[Entry],
         results: &[SealedResult],
     ) -> Result<(), StoreError> {
+        self.append_now(entries, results)
+    }
+
+    async fn append_held(
+        &self,
+        run_id: &str,
+        entries: &[Entry],
+        results: &[SealedResult],
+        held: &crate::Held,
+    ) -> Result<bool, StoreError> {
+        // The row's lock is kept over the append, as SQLite's transaction
+        // keeps the write lock.
+        let rows = self.suspended_rows();
+        if !rows
+            .get(run_id)
+            .is_some_and(|row| crate::suspended::holds(row, held))
+        {
+            return Ok(false);
+        }
+        self.append_now(entries, results).map(|()| true)
+    }
+
+    async fn sealed_result(
+        &self,
+        run_id: &str,
+        sequence: u64,
+    ) -> Result<Option<Vec<u8>>, StoreError> {
+        let stored = self.results.lock().unwrap_or_else(|p| p.into_inner());
+        Ok(stored.get(&(run_id.to_owned(), sequence)).cloned())
+    }
+}
+
+impl MemoryStore {
+    /// Stores `entries` and `results`, all or none.
+    fn append_now(&self, entries: &[Entry], results: &[SealedResult]) -> Result<(), StoreError> {
         // All or none, as SQLite's transaction makes it: the entries'
         // indexes (#393) and the results are checked before anything is
         // stored, under both locks.
@@ -462,15 +529,6 @@ impl Store for MemoryStore {
                 .push(entry.clone());
         }
         Ok(())
-    }
-
-    async fn sealed_result(
-        &self,
-        run_id: &str,
-        sequence: u64,
-    ) -> Result<Option<Vec<u8>>, StoreError> {
-        let stored = self.results.lock().unwrap_or_else(|p| p.into_inner());
-        Ok(stored.get(&(run_id.to_owned(), sequence)).cloned())
     }
 }
 
@@ -1645,6 +1703,55 @@ impl JournalReader {
         self.count_suspended(now_ms, false).await
     }
 
+    /// The newest `type_check` record of a script refused while `serve`'s
+    /// checks were paused (`unavailable`), with the pause it carries, and
+    /// whether a script run started after it was checked: one whose run
+    /// has no `type_check` record of an unchecked script, so a partly
+    /// checked one counts (D-3) (A-7 of the delta read of #251, the
+    /// architect's ruling 8043458653), which a script refused before its
+    /// check (by its plan) is too, so the report errs towards ending. A
+    /// one-call run is no script run.
+    /// `None` when the journal holds no such record.
+    pub async fn latest_type_check_pause(&self) -> Result<Option<PauseSeen>, StoreError> {
+        // The record's run, its failures, reason and end of the pause, and
+        // whether a script run after it was checked.
+        type PauseRow = (String, Option<i64>, Option<String>, Option<i64>, i64);
+        let row: Option<PauseRow> = sqlx::query_as(
+            "SELECT t.run_id,
+                        json_extract(t.data, '$.failures'),
+                        json_extract(t.data, '$.reason'),
+                        json_extract(t.data, '$.until_ms'),
+                        EXISTS (SELECT 1 FROM journal_entries AS r
+                                WHERE r.kind = 'run_started' AND r.rowid > t.rowid
+                                  AND COALESCE(json_extract(r.data, '$.mode'), '')
+                                      NOT IN ('direct', 'passthrough')
+                                  AND NOT EXISTS (SELECT 1 FROM journal_entries AS u
+                                                  WHERE u.run_id = r.run_id
+                                                    AND u.kind = 'type_check'
+                                                    AND json_extract(u.data, '$.state')
+                                                        = 'unchecked'))
+                 FROM journal_entries AS t
+                 WHERE t.kind = 'type_check'
+                   AND json_extract(t.data, '$.cause') = 'unavailable'
+                 ORDER BY t.rowid DESC LIMIT 1",
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(sql)?;
+        Ok(
+            row.map(|(run_id, failures, reason, until_ms, checked)| PauseSeen {
+                run_id,
+                failures: failures.and_then(|n| u64::try_from(n).ok()),
+                // A closed list: anything else is not shown.
+                reason: reason.filter(|reason| {
+                    matches!(reason.as_str(), "start_failed" | "budget" | "crash")
+                }),
+                until_ms: until_ms.and_then(|n| u64::try_from(n).ok()),
+                checked_since: checked != 0,
+            }),
+        )
+    }
+
     /// [`suspended_runs`](Self::suspended_runs), counting only script runs
     /// (#390, the architect's ruling on #396): a one-call run, whose
     /// `run_started` names mode `direct` or `passthrough`, is continued by
@@ -1748,6 +1855,49 @@ impl Counters for SqliteStore {
     }
 }
 
+/// Inserts `results`, then `entries`, on `connection`: inside the caller's
+/// transaction.
+async fn append_on(
+    connection: &mut sqlx::SqliteConnection,
+    entries: &[Entry],
+    results: &[SealedResult],
+) -> Result<(), StoreError> {
+    for row in results {
+        let sequence = i64::try_from(row.sequence)
+            .map_err(|_| StoreError::new("result sequence out of range"))?;
+        sqlx::query("INSERT INTO results (run_id, sequence, sealed) VALUES (?, ?, ?)")
+            .bind(&row.run_id)
+            .bind(sequence)
+            .bind(&row.sealed)
+            .execute(&mut *connection)
+            .await
+            .map_err(sql)?;
+    }
+    for entry in entries {
+        let index =
+            i64::try_from(entry.index).map_err(|_| StoreError::new("entry index out of range"))?;
+        sqlx::query(
+            "INSERT INTO journal_entries (run_id, idx, kind, data, prev_hash, hash)
+                 VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&entry.run_id)
+        .bind(index)
+        .bind(entry.kind.as_str())
+        .bind(entry.data.to_string())
+        .bind(entry.prev_hash.as_deref())
+        .bind(&entry.hash)
+        .execute(&mut *connection)
+        .await
+        .map_err(|error| match &error {
+            // The run's `(run_id, idx)` key: another writer stored this
+            // index first (#393). The transaction rolls back whole.
+            sqlx::Error::Database(db) if db.is_unique_violation() => index_taken(entry),
+            _ => sql(error),
+        })?;
+    }
+    Ok(())
+}
+
 #[async_trait]
 impl Store for SqliteStore {
     async fn append(&self, entries: &[Entry]) -> Result<(), StoreError> {
@@ -1761,42 +1911,31 @@ impl Store for SqliteStore {
     ) -> Result<(), StoreError> {
         let turn = self.write_turn().await?;
         let mut transaction = self.pool.begin().await.map_err(sql)?;
-        for row in results {
-            let sequence = i64::try_from(row.sequence)
-                .map_err(|_| StoreError::new("result sequence out of range"))?;
-            sqlx::query("INSERT INTO results (run_id, sequence, sealed) VALUES (?, ?, ?)")
-                .bind(&row.run_id)
-                .bind(sequence)
-                .bind(&row.sealed)
-                .execute(&mut *transaction)
-                .await
-                .map_err(sql)?;
-        }
-        for entry in entries {
-            let index = i64::try_from(entry.index)
-                .map_err(|_| StoreError::new("entry index out of range"))?;
-            sqlx::query(
-                "INSERT INTO journal_entries (run_id, idx, kind, data, prev_hash, hash)
-                 VALUES (?, ?, ?, ?, ?, ?)",
-            )
-            .bind(&entry.run_id)
-            .bind(index)
-            .bind(entry.kind.as_str())
-            .bind(entry.data.to_string())
-            .bind(entry.prev_hash.as_deref())
-            .bind(&entry.hash)
-            .execute(&mut *transaction)
-            .await
-            .map_err(|error| match &error {
-                // The run's `(run_id, idx)` key: another writer stored this
-                // index first (#393). The transaction rolls back whole.
-                sqlx::Error::Database(db) if db.is_unique_violation() => index_taken(entry),
-                _ => sql(error),
-            })?;
-        }
+        append_on(&mut transaction, entries, results).await?;
         transaction.commit().await.map_err(sql)?;
         drop(turn);
         Ok(())
+    }
+
+    async fn append_held(
+        &self,
+        run_id: &str,
+        entries: &[Entry],
+        results: &[SealedResult],
+        held: &crate::Held,
+    ) -> Result<bool, StoreError> {
+        let turn = self.write_turn().await?;
+        // The write lock first, so no other claim is made between the check,
+        // one read of the row however many records follow, and the append.
+        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await.map_err(sql)?;
+        if !crate::suspended::still_held_on(&mut transaction, run_id, held).await? {
+            transaction.rollback().await.map_err(sql)?;
+            return Ok(false);
+        }
+        append_on(&mut transaction, entries, results).await?;
+        transaction.commit().await.map_err(sql)?;
+        drop(turn);
+        Ok(true)
     }
 
     async fn entries(&self, run_id: &str) -> Result<Vec<Entry>, StoreError> {
