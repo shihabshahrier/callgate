@@ -694,13 +694,13 @@ pub(crate) const RESULT_NOT_KEPT: &str = "result_not_kept";
 /// `journal_error`, cause `result_not_kept`: call `seq` to `tool` has its
 /// result in the chain, and its payload is not kept. Why it is not is not
 /// known here, so the text does not say. Nor does it say the call
-/// succeeded: its result may be a failure.
+/// succeeded, or that it was sent: its result may be a failure, and some
+/// failures were refused before they were sent.
 pub(crate) fn result_not_kept(run_id: &str, seq: u64, tool: &str) -> ModelError {
     ModelError::new(
         ErrorCode::JournalError,
         format!(
-            "`{tool}` (call #{seq}) was sent and ended, but what it returned was not kept, so \
-             the run stopped."
+            "`{tool}` (call #{seq}) ended, but what it returned was not kept, so the run stopped."
         ),
         "callgate never sends a call twice, and it cannot go on without what this one returned.",
         format!(

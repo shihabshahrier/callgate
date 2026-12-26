@@ -2684,10 +2684,17 @@ impl Scripts {
                             .await;
                     }
                     let answer = error_result(&error);
-                    let cause = error
-                        .details_value()
+                    let details = error.details_value();
+                    let cause = details
                         .and_then(|details| details["cause"].as_str())
                         .map(str::to_owned);
+                    // An error that names its own call ends the run at that
+                    // call: `seq` is the lowest call of a batch the stop
+                    // halted, which may be one never sent (D1 of the
+                    // architect's read of #566).
+                    let seq = details
+                        .and_then(|details| details["seq"].as_u64())
+                        .unwrap_or(seq);
                     let ended = calls
                         .stop_script(
                             &run_id,
