@@ -266,10 +266,11 @@ jobs:
         with:
           version: "0.13.0"
           enable-cache: false
+      # #532: the tests not marked `serial` on several workers, then the
+      # `serial` ones on one; the script says how the worker count was chosen.
       - name: Harness tests
         if: hashFiles('bench/uv.lock') != ''
-        working-directory: bench
-        run: uv run --locked pytest -q
+        run: bash .github/scripts/bench-harness-tests.sh
         env:
           CALLGATE_BIN: ${{ env.CARGO_TARGET_DIR || format('{0}/target', github.workspace) }}/debug/callgate
       - name: Lint the harness
