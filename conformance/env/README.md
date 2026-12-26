@@ -93,8 +93,9 @@ key) reaches the VM. A tracked symlink is refused.
 **Disk.** A run reserves 4 GiB for its overlay and results together and
 holds them to it: the host measures both every half second and stops the
 VM past it, with exit 3 and the numbers. A directory's own blocks count, as
-a file's do. The results are also held to 100,000 entries, since an empty
-file takes no block but an inode. One check's run wrote 25 entries (26 with the console's copy); a
+a file's do; an empty directory takes a block on ext4, but none on tmpfs, XFS
+or APFS. So the results are also held to 100,000 entries, which holds empty
+directories and empty files (an inode each, no block) on any filesystem. One check's run wrote 25 entries (26 with the console's copy); a
 whole run writes some thousands. Each measure stops its walk as soon as
 either limit is passed. A run refuses to start when that reserve and its
 inputs would leave less than 8 GB free. It says the overlay's and the

@@ -197,7 +197,7 @@ def check_disk(free_bytes: int, need_bytes: int, line: int = DISK_LINE_BYTES) ->
         )
 
 
-def overridden(name: str) -> int | None:
+def overridden(name: str, unit: str = "bytes") -> int | None:
     """A figure the tests set in place of what the host measures: said on
     stderr whenever it is set, so a run's output shows it (item 7 of the
     architect's read of PR #543). A gate run sets none."""
@@ -205,7 +205,7 @@ def overridden(name: str) -> int | None:
     if not value:
         return None
     print(
-        f"conformance-vm: {name} is set: {int(value)} bytes, not what the host measures",
+        f"conformance-vm: {name} is set: {int(value)} {unit}, not what the host measures",
         file=sys.stderr,
     )
     return int(value)
@@ -512,7 +512,7 @@ def run(args: argparse.Namespace) -> int:
         print(json.dumps({"qemu": argv, "overlay": str(overlay), "inputs": str(inputs)}))
         return 0
     reserve = overridden("CONFORMANCE_VM_RESERVE_BYTES") or OVERLAY_NEEDS_BYTES
-    most_entries = overridden("CONFORMANCE_VM_RESERVE_ENTRIES") or MAX_RESULT_ENTRIES
+    most_entries = overridden("CONFORMANCE_VM_RESERVE_ENTRIES", "entries") or MAX_RESULT_ENTRIES
     need = reserve + size_of([binaries / n for n in BINARIES])
     need += size_of([SUITE / part for part in SUITE_PARTS])
     check_disk(free_bytes(root), need)
