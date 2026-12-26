@@ -745,6 +745,15 @@ states: {}",
             .collect();
         let _ = writeln!(out, "\njoined: {}", joined.join(", "));
     }
+    if let Some(type_check) = &detail.type_check {
+        // EXE-005: `type check: unchecked (timeout)`.
+        let _ = writeln!(
+            out,
+            "\ntype check: {} ({})",
+            escape::line(type_check["state"].as_str().unwrap_or("-")),
+            escape::line(type_check["cause"].as_str().unwrap_or("-"))
+        );
+    }
     if detail.unknown_entries > 0 {
         let (count, verb) = if detail.unknown_entries == 1 {
             ("1 entry".to_owned(), "was")
