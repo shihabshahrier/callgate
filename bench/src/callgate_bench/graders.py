@@ -323,7 +323,7 @@ def main(argv: list[str]) -> int:
         else:
             verdict = {"passed": False, "error": None, "cause": None}
     else:
-        passed, error, cause = runner.grade(suite, task_id, directory)
+        passed, error, cause = runner.graded(suite, task_id, directory)
         verdict = {"passed": passed, "error": error, "cause": cause}
     written = Path(result + ".part")
     written.write_text(json.dumps(verdict), encoding="utf-8")

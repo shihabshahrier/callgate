@@ -3646,11 +3646,18 @@ def finish(suite: Suite, task_id: str, attempt_dir: Path) -> None:
         raise GradeError(f"finishing the attempt failed: {_short(err)}") from err
 
 
-def grade(suite: Suite, task_id: str, attempt_dir: Path) -> tuple[bool, str | None, str | None]:
-    """The suite's own grader on the attempt directory: ``(passed, None,
-    cause)``, the cause of a failed grade when the suite names one (#551),
-    or ``(False, why, None)`` when it cannot grade, which is a harness error
-    and never a pass (ruling 2 on #259)."""
+def grade(suite: Suite, task_id: str, attempt_dir: Path) -> tuple[bool, str | None]:
+    """The suite's own grader on the attempt directory: ``(passed, None)``,
+    or ``(False, why)`` when it cannot grade, which is a harness error and
+    never a pass (ruling 2 on #259)."""
+    passed, error, _ = graded(suite, task_id, attempt_dir)
+    return passed, error
+
+
+def graded(suite: Suite, task_id: str, attempt_dir: Path) -> tuple[bool, str | None, str | None]:
+    """``grade``, with the cause of a failed grade when the suite names one
+    (#551): ``(passed, None, cause)``, or ``(False, why, None)`` when it
+    cannot grade."""
     try:
         passed, cause = suite.graded(task_id, attempt_dir)
     except GradeError as err:

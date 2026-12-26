@@ -26,6 +26,8 @@ from callgate_bench.suites.yahoo import RECORDING, Replay, yahoo
 
 ANSWER = "answer.txt"
 _IMPORT = threading.Lock()
+# The cause the last `grade` in this thread found, for `graded` (#551).
+_SAID = threading.local()
 
 
 # MCP-Universe's servers, run as its mcp/configs/server_list.json runs them at
@@ -196,6 +198,18 @@ class McpUniverse(Suite):
             return self._evaluate(task, answer, requests)
 
     def graded(self, task_id: str, attempt_dir: Path) -> tuple[bool, str | None]:
+        """``grade``, with the cause it found (#551). ``grade`` stays the
+        one entry point, so a stand-in for it is what the runner runs."""
+        _SAID.cause = None
+        passed = self.grade(task_id, attempt_dir)
+        return passed, None if passed else _SAID.cause
+
+    def grade(self, task_id: str, attempt_dir: Path) -> bool:
+        passed, _SAID.cause = self._replayed(task_id, attempt_dir)
+        return passed
+
+    def _replayed(self, task_id: str, attempt_dir: Path) -> tuple[bool, str | None]:
+        """The grade and its cause on the attempt's recording, offline."""
         task = self.task(task_id)
         try:
             answer = (Path(attempt_dir) / ANSWER).read_text(encoding="utf-8")
@@ -216,6 +230,3 @@ class McpUniverse(Suite):
                 f" requests, the first {replay.missing[0]}"
             )
         return graded
-
-    def grade(self, task_id: str, attempt_dir: Path) -> bool:
-        return self.graded(task_id, attempt_dir)[0]
