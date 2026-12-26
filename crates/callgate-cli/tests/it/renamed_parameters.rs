@@ -80,9 +80,9 @@ fn scenario() -> Scenario {
 }
 
 /// Every call allowed, but: a deny on `args.from == "x"`, a deny on
-/// `args["pull-request"] == 7`, an ask on `args.from == "y"`, and an ask on
-/// every `svc.odd`.
-const POLICY: &str = r#"
+/// `args["pull-request"] == 7`, an ask on `args.from == "y"`, an ask on
+/// every `svc.odd`, and a deny on its `args["#1"] == "x"`.
+const POLICY: &str = r##"
 [[rule]]
 id      = "calls"
 tools   = ["svc.*"]
@@ -92,6 +92,13 @@ verdict = "allow"
 id      = "ask-odd"
 tools   = ["svc.odd"]
 verdict = "ask"
+
+[[rule]]
+id      = "not-odd-x"
+tools   = ["svc.odd"]
+when    = '"#1" in args && args["#1"] == "x"'
+verdict = "deny"
+reason  = "Nothing odd is x."
 
 [[rule]]
 id      = "not-from-x"
@@ -113,7 +120,7 @@ tools   = ["svc.send"]
 when    = 'has(args.from) && args.from == "y"'
 verdict = "ask"
 reason  = "A message from y needs a person."
-"#;
+"##;
 
 struct Setup {
     dir: tempfile::TempDir,
@@ -728,6 +735,27 @@ async fn typ_001_properties_named_like_a_sites_markers_are_shown_bound_and_sent_
         Vec::<Value>::new(),
         "the call was allowed by the plan, with no request of its own"
     );
+    // Nor is the preview's decision: a rule on `args["#1"]` reads the site's
+    // literal `#1` as an argument, so the deny is certain and the script is
+    // refused before it runs, not when the call is made.
+    let (child, client) = setup.serve().await;
+    let denied = run(
+        &client,
+        "try:\n\
+         \x20   svc.odd(_1='x')\n\
+         except PermissionError:\n\
+         \x20   print('denied when it ran')\n",
+    )
+    .await;
+    stop(child, client).await;
+    assert_eq!(denied["isError"], json!(true), "{denied}");
+    assert_eq!(denied["structuredContent"]["code"], "denied", "{denied}");
+    assert!(denied.to_string().contains("Nothing odd is x."), "{denied}");
+    assert!(
+        !denied.to_string().contains("denied when it ran"),
+        "decided when it ran, not at the preview: {denied}"
+    );
+    assert_eq!(setup.received().len(), 1, "{:?}", setup.received());
 }
 
 // --- item 4 of the review of `ca192107`: a resume across a refused call --------------------

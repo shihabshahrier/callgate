@@ -80,6 +80,7 @@ mod schema;
 mod schema_serve;
 mod schema_worker;
 mod scoped_grants;
+mod site_markers;
 // Workers' scratch directories (EXE-003, #422).
 #[cfg(unix)]
 mod scratch_dirs;
