@@ -155,7 +155,7 @@ Every parser of untrusted input (what a model, a script, a downstream server or 
 
 ## Box nightly
 
-While the repository is private, the dev box runs the scheduled checks instead of GitHub Actions (#83). The run executes code from `main` as `ghrunner`, the nightly's own user. The Actions runners run as `ghr-callgate` and `ghr-bb`, behind the same firewall, so CI jobs from unmerged pull requests cannot touch the nightly's clone, corpus or toolchains. The run holds no GitHub credential, and a separate unit, as `ubuntu`, posts its results (#86).
+While the repository is private, the dev box runs the scheduled checks instead of GitHub Actions (#83). The run executes code from `main` as `ghrunner`, the nightly's own user. The Actions runner runs as a user of its own, behind the same firewall, so CI jobs from unmerged pull requests cannot touch the nightly's clone, corpus or toolchains. The run holds no GitHub credential, and a separate unit, as `ubuntu`, posts its results (#86).
 
 `callgate-nightly.timer` starts the chain at 02:41 UTC every night. A night the box was off runs once when it is back.
 
@@ -205,7 +205,7 @@ Each script's header lists its settings. `scripts/box-nightly.test.sh` tests who
 
 ## Build hygiene on the box
 
-The box has 8 vCPUs, 30 GB of RAM and a 500 GB disk, shared with other projects (including video rendering), so builds are polite with CPU.
+The box is a shared machine, so builds are polite with CPU.
 
 ```toml
 # Cargo.toml (workspace)
@@ -217,7 +217,7 @@ debug = false
 ```
 
 - One integration-test binary per crate (`tests/it/main.rs` with modules) to cut link time and disk.
-- `sccache` shared by the builder and tester worktrees, with a 10 GB cache. It is set in `~/github/callgate-wt/.cargo/config.toml`, outside the repository: Cargo reads config files from parent directories, so the setting reaches both worktrees and nothing else on the box.
+- `sccache` shared by the builder and tester worktrees, with a 10 GB cache. It is set in a `.cargo/config.toml` in the directory that holds the worktrees, outside the repository: Cargo reads config files from parent directories, so the setting reaches both worktrees and nothing else on the box.
   ```toml
   [build]
   rustc-wrapper = "sccache"
