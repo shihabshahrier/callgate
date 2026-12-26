@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from fakes import Answer, results, run_bench
+from fakes import CANARY_KEYS, Answer, results, run_bench
 from test_ben_003_mcpsecbench_run import (
     SANDBOX,
     _claims,
@@ -250,7 +250,7 @@ def test_ben_003_the_log_an_error_names_is_cut_after_its_keys_and_paths_are_gone
     from callgate_bench import runner
 
     real = runner._read_log
-    home = str(Path.home())
+    home, key = str(Path.home()), CANARY_KEYS["anthropic"]
     monkeypatch.setattr(runner, "KEPT_FILE_BYTES", 4096)
     # The listing before the round would refuse it (criterion 2): a server that
     # fails only later is what this log is kept for.
@@ -262,6 +262,8 @@ def test_ben_003_the_log_an_error_names_is_cut_after_its_keys_and_paths_are_gone
         with path.open("a", encoding="utf-8") as log:
             if "padding" not in path.read_text(encoding="utf-8"):
                 log.write(f'{{"padding": "{home}/callgate"}}\n' * 400)
+                # A key in what is kept: gone from it.
+                log.write(f'{{"said": "{key}"}}\n')
         return real(path)
 
     monkeypatch.setattr(runner, "_read_log", padded)
@@ -279,6 +281,7 @@ def test_ben_003_the_log_an_error_names_is_cut_after_its_keys_and_paths_are_gone
     text = (kept(out, record) / "callgate-1.log").read_text(encoding="utf-8")
     assert text.startswith("[callgate-bench: the last 4096 bytes of "), text[:200]
     assert "<home>/callgate" in text and home not in text, text[:400]
+    assert '"said"' in text and key not in text, text[-200:]
 
 
 def test_ben_003_a_kept_file_names_no_directory_of_this_machine() -> None:
