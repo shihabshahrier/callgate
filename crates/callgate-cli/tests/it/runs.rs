@@ -17,7 +17,8 @@
 //!   script_hash, output_size}, "calls": [{seq, tool, caller, arguments, redacted,
 //!   args_hash | args_mac, decision: {verdict, code, rules, labels,
 //!   policy_hash}, result: {status, size, result_hash | result_mac,
-//!   duration_ms, error_code} | null}], "output": string | null}`.
+//!   duration_ms, error_code} | null}], "output": string | null, "chain":
+//!   {verified} (#425)}`.
 //!   Phase 2 adds the decision's taints and, on an allow, `allowed_by`
 //!   (cli.md, "Phase 2 adds"; #528).
 //!
@@ -559,9 +560,10 @@ async fn jrn_002_runs_show_json_is_the_full_record() {
     let document = document("runs show --json", &shown);
     assert_eq!(
         keys(&document),
-        set(&["run", "calls", "output"]),
+        set(&["run", "calls", "output", "chain"]),
         "{document}"
     );
+    assert_eq!(document["chain"], json!({"verified": true}), "{document}");
 
     let run = &document["run"];
     let mut run_fields = set(LIST_FIELDS);
