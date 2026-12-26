@@ -1158,7 +1158,8 @@ jobs:
             own,
             [
                 "test: tests, doctests and snapshots",
-                "bench: harness tests",
+                "bench: harness tests on workers",
+                "bench serial: the serial harness tests",
                 "conformance: suite self-tests",
             ]
         );
