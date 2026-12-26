@@ -12,11 +12,15 @@ these tests and what ``serial`` means.
 
 from __future__ import annotations
 
+import os
 import re
 import shlex
+import shutil
+import subprocess
 import tomllib
 from pathlib import Path
 
+import pytest
 import yaml
 
 REPO = Path(__file__).resolve().parents[2]
@@ -101,3 +105,67 @@ def test_ci_532_cargo_xtask_ci_runs_the_same_script() -> None:
     assert '&["run", "--locked", "pytest", "-q"],\n            Some("bench")' not in source, (
         "cargo xtask ci still runs the bench tests in one process"
     )
+
+
+# A stand-in ``uv`` for the script's runs: it records where it ran and its
+# arguments, one run a line, and exits with the status the test gives the
+# run's marker.
+STAND_IN_UV = """#!/bin/sh
+{ printf '%s' "$PWD"; for word in "$@"; do printf '\\037%s' "$word"; done; echo; } >> "$UV_LOG"
+case "$*" in
+  *"-m not serial"*) exit "$NOT_SERIAL_EXIT" ;;
+  *"-m serial"*) exit "$SERIAL_EXIT" ;;
+esac
+exit 99
+"""
+
+
+@pytest.mark.parametrize(
+    ("not_serial", "serial"),
+    [(0, 0), (1, 0), (0, 1), (1, 2)],
+    ids=["both-pass", "not-serial-fails", "serial-fails", "both-fail"],
+)
+def test_ci_532_the_script_runs_both_runs_and_fails_if_either_failed(
+    tmp_path: Path, not_serial: int, serial: int
+) -> None:
+    # The tester's read of #559 (G1 to G3): the script's text can stay while
+    # what it does breaks, so this runs it. A copy in a tree of its own, with
+    # `bench/` beside `.github/scripts/`, and a stand-in `uv` first on PATH:
+    # whichever run fails, both run, in order, from bench, and the script
+    # fails exactly when one of them did.
+    tree = tmp_path / "tree"
+    (tree / ".github" / "scripts").mkdir(parents=True)
+    (tree / "bench").mkdir()
+    shutil.copy(REPO / SCRIPT, tree / SCRIPT)
+    stand_ins = tmp_path / "bin"
+    stand_ins.mkdir()
+    (stand_ins / "uv").write_text(STAND_IN_UV)
+    (stand_ins / "uv").chmod(0o755)
+    log = tmp_path / "uv.log"
+    env = {
+        **os.environ,
+        "PATH": f"{stand_ins}{os.pathsep}{os.environ['PATH']}",
+        "UV_LOG": str(log),
+        "NOT_SERIAL_EXIT": str(not_serial),
+        "SERIAL_EXIT": str(serial),
+    }
+    done = subprocess.run(
+        ["bash", str(tree / SCRIPT)],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    runs = [line.split("\x1f") for line in log.read_text().splitlines()]
+    assert [_marker(words[1:]) for words in runs] == ["not serial", "serial"], (
+        f"not both runs, in order: {runs}; stderr: {done.stderr}"
+    )
+    assert all(Path(words[0]) == (tree / "bench").resolve() for words in runs), runs
+    assert all(words[1:5] == ["run", "--locked", "pytest", "-q"] for words in runs), runs
+    if not_serial == 0 and serial == 0:
+        assert done.returncode == 0, done
+    else:
+        assert done.returncode != 0, (
+            f"the script passed with not-serial {not_serial} and serial {serial}: {done}"
+        )
