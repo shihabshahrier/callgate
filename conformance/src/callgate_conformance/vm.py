@@ -18,8 +18,12 @@ under test and a results directory:
   network. Two 9p shares go in: the run's inputs, read-only (the
   binaries, the suite and the script that runs it), and the results
   directory, the only writable one.
-- The VM runs the suite in scripted mode and copies what it wrote into
-  the results directory.
+- The VM runs the suite in scripted mode as the user ``conformance``.
+  When it ends, every process of that user is killed; only then is the
+  results share mounted, root's, and root copies what the suite wrote
+  into its ``out/``, the run's log beside it, and the run's exit code
+  last. The host reads that exit code only from a regular file holding
+  one number.
 - The overlay and every scratch file are deleted on every exit: a failure,
   a timeout or a signal.
 
@@ -36,6 +40,7 @@ reads). Standard library only, as the rest of the suite.
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import io
 import json
@@ -53,6 +58,9 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
+from typing import NamedTuple
+
+from .checks import BY_ID
 
 SUITE = Path(__file__).resolve().parents[2]
 ENV = SUITE / "env"
@@ -224,41 +232,66 @@ def free_bytes(path: Path) -> int:
 
 def size_of(paths: list[Path]) -> int:
     """The bytes ``paths`` take on the disk, allocated, not apparent: a
-    sparse overlay counts what it holds, and a directory its own blocks."""
-    return measure(paths)[0]
+    sparse overlay counts what it holds, and a directory its own blocks. A
+    path that cannot be measured is refused."""
+    measured = measure(paths)
+    if measured.unmeasured:
+        raise Refused(
+            f"a path under {measured.under} could not be measured ({measured.unmeasured})"
+        )
+    return measured.size
+
+
+def error_name(error: OSError) -> str:
+    """An error's name: its errno's (``ENAMETOOLONG``), else its class's."""
+    return errno.errorcode.get(error.errno or 0, type(error).__name__)
+
+
+class Measured(NamedTuple):
+    """What ``measure`` found: the bytes, the entries, whether a limit was
+    passed, and, when a path could not be measured, the error's name and
+    which of the given paths it is under."""
+
+    size: int
+    entries: int
+    over: bool
+    unmeasured: str | None = None
+    under: Path | None = None
 
 
 def measure(
     paths: list[Path], bytes_limit: int | None = None, entries_limit: int | None = None
-) -> tuple[int, int, bool]:
+) -> Measured:
     """The bytes ``paths`` take (each entry's allocated blocks, a
     directory's own included) and how many entries they hold, and whether a
     limit was passed. The walk stops as soon as one is, so a poll never
     lists more than the limits say (E of the architect's read of PR #543).
-    An entry that goes between the listing and its ``lstat`` is skipped."""
+    An entry that goes between the listing and its ``lstat`` is skipped.
+    Any other error is a path that cannot be measured, a tree deeper than
+    the host's longest path for one: that counts as past the limits, and
+    the walk stops there (G2 of the architect's read of PR #543)."""
     total = entries = 0
-    pending = list(paths)
+    pending = [(path, path) for path in paths]
     while pending:
-        path = pending.pop()
+        root, path = pending.pop()
         try:
             status = path.lstat()
-        except FileNotFoundError:
-            continue
-        if stat.S_ISREG(status.st_mode) or stat.S_ISDIR(status.st_mode):
-            total += status.st_blocks * 512
-        if stat.S_ISDIR(status.st_mode):
-            try:
+            if stat.S_ISREG(status.st_mode) or stat.S_ISDIR(status.st_mode):
+                total += status.st_blocks * 512
+            if stat.S_ISDIR(status.st_mode):
                 with os.scandir(path) as listing:
                     for entry in listing:
                         entries += 1
-                        pending.append(Path(entry.path))
+                        pending.append((root, Path(entry.path)))
                         if entries_limit is not None and entries > entries_limit:
-                            return total, entries, True
-            except (FileNotFoundError, NotADirectoryError):
-                continue
+                            return Measured(total, entries, True)
+        except (FileNotFoundError, NotADirectoryError):
+            pass
+        except OSError as error:
+            return Measured(total, entries, True, error_name(error), root)
         if bytes_limit is not None and total > bytes_limit:
-            return total, entries, True
-    return total, entries, False
+            return Measured(total, entries, True)
+    return Measured(total, entries, False)
 
 
 def size_text(size: int) -> str:
@@ -306,6 +339,17 @@ def scratch_root() -> Path:
     return Path(os.environ.get("CONFORMANCE_VM_SCRATCH") or cache() / "runs")
 
 
+def qemu_path(path: Path) -> str:
+    """``path`` as it goes into a QEMU option. QEMU reads a comma there as
+    the start of the next option (``results,readonly=on``), so a path with
+    one is refused before QEMU starts (a nit of the second read of PR
+    #543)."""
+    text = str(path)
+    if "," in text:
+        raise Refused(f"QEMU cannot take the path {text}: it has a comma")
+    return text
+
+
 def machine(serial: Path, cpus: int, memory_mib: int) -> list[str]:
     """The VM's machine, under KVM, bounded, with its console in ``serial``."""
     return [
@@ -326,25 +370,35 @@ def machine(serial: Path, cpus: int, memory_mib: int) -> list[str]:
         "none",
         "-no-reboot",
         "-serial",
-        f"file:{serial}",
+        f"file:{qemu_path(serial)}",
     ]
+
+
+# QEMU's seccomp filter on a run: no obsolete system calls, no change of
+# its user, no new process, no change of its scheduling (a nit of the second
+# read of PR #543).
+SANDBOX = "on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny"
 
 
 def run_argv(
     *, overlay: Path, inputs: Path, results: Path, serial: Path, cpus: int, memory_mib: int
 ) -> list[str]:
-    """A run's QEMU command line: no network, the overlay as its disk, the
-    inputs shared read-only and the results, the one writable share."""
+    """A run's QEMU command line: no default devices, QEMU in its seccomp
+    sandbox, no network, the overlay as its disk, the inputs shared
+    read-only and the results, the one writable share."""
     return [
         *machine(serial, cpus, memory_mib),
+        "-nodefaults",
+        "-sandbox",
+        SANDBOX,
         "-nic",
         "none",
         "-drive",
-        f"file={overlay},if=virtio,format=qcow2",
+        f"file={qemu_path(overlay)},if=virtio,format=qcow2",
         "-virtfs",
-        f"local,path={inputs},mount_tag=inputs,security_model=none,readonly=on",
+        f"local,path={qemu_path(inputs)},mount_tag=inputs,security_model=none,readonly=on",
         "-virtfs",
-        f"local,path={results},mount_tag=results,security_model=mapped-xattr",
+        f"local,path={qemu_path(results)},mount_tag=results,security_model=mapped-xattr",
     ]
 
 
@@ -479,6 +533,43 @@ def clean_up(
             signal.signal(number, handler)
 
 
+# The xattr in which 9p's mapped model keeps the mode, file type included,
+# of what the VM makes: a link the VM makes is a regular file on the host
+# holding the link's target.
+VIRTFS_MODE = "user.virtfs.mode"
+
+
+def verdict(results: Path) -> int | None:
+    """The run's exit code: root's ``exit-code`` in the results, read only
+    as a regular file holding one decimal number from 0 to 255 (G1 of the
+    architect's read of PR #543). A link, a directory, a FIFO, a file the VM
+    made as something else, or no file is None, the run's failure."""
+    try:
+        fd = os.open(results / "exit-code", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        try:
+            mode = os.getxattr(fd, VIRTFS_MODE)
+        except OSError as error:
+            # No such xattr: a file the host made, not the VM.
+            if error.errno not in (errno.ENODATA, errno.ENOTSUP):
+                return None
+        else:
+            kind = stat.S_IFMT(int.from_bytes(mode, "little")) if len(mode) == 4 else -1
+            if kind not in (0, stat.S_IFREG):
+                return None
+        data = os.read(fd, 8)
+    finally:
+        os.close(fd)
+    number = re.fullmatch(rb"([0-9]{1,3})\n?", data)
+    if number is None or int(number[1]) > 255:
+        return None
+    return int(number[1])
+
+
 def run(args: argparse.Namespace) -> int:
     binaries = Path(args.binaries).resolve()
     results = Path(args.results).resolve()
@@ -547,14 +638,23 @@ def run(args: argparse.Namespace) -> int:
         # The host holds the run to its reserve: what the overlay and the
         # results take together (item 3 of the architect's read of PR #543).
         while process.poll() is None:
-            used, entries, over = measure([overlay, results], reserve, most_entries)
-            if over:
-                past = (
-                    f"the results hold {entries} entries, past the run's {most_entries}"
-                    if entries > most_entries
-                    else f"the overlay and the results take {size_text(used)}, past the "
-                    f"run's reserve of {size_text(reserve)}"
-                )
+            measured = measure([overlay, results], reserve, most_entries)
+            if measured.over:
+                if measured.unmeasured:
+                    past = (
+                        f"a path under {measured.under} could not be measured "
+                        f"({measured.unmeasured}), which counts as past the run's limits"
+                    )
+                elif measured.entries > most_entries:
+                    past = (
+                        f"the results hold {measured.entries} entries, past the run's "
+                        f"{most_entries}"
+                    )
+                else:
+                    past = (
+                        f"the overlay and the results take {size_text(measured.size)}, past "
+                        f"the run's reserve of {size_text(reserve)}"
+                    )
                 print(f"conformance-vm: {past}: the VM was stopped", file=sys.stderr)
                 return RESERVE_EXIT
             if time.monotonic() - started > args.timeout:
@@ -569,61 +669,116 @@ def run(args: argparse.Namespace) -> int:
         if code != 0:
             print(f"conformance-vm: QEMU exited {code}", file=sys.stderr)
             return 1
-        ended = results / "exit-code"
-        text = ended.read_text(errors="replace").strip() if ended.is_file() else ""
-        if not re.fullmatch(r"[0-9]{1,3}", text) or int(text) > 255:
+        ended = verdict(results)
+        if ended is None:
             print(
-                "conformance-vm: the VM ended without a result"
-                + (f" (exit-code {text[:20]!r})" if text else ""),
+                "conformance-vm: the VM ended without a result: no exit-code in the results "
+                "that is a regular file holding one number from 0 to 255",
                 file=sys.stderr,
             )
             return 1
-        return int(text)
+        return ended
     finally:
 
         def keep() -> None:
+            # Raises nothing, so the console is kept whatever the results
+            # hold (G2 of the architect's read of PR #543).
             if overlay.exists():
-                held, entries, _ = measure([results])
-                print(
-                    f"conformance-vm: overlay {size_text(size_of([overlay]))}, "
-                    f"results {size_text(held)} in {entries} entries",
-                    file=sys.stderr,
+                held, disk = measure([results]), measure([overlay])
+                said = (
+                    f"results not measured ({held.unmeasured})"
+                    if held.unmeasured
+                    else f"results {size_text(held.size)} in {held.entries} entries"
                 )
+                print(f"conformance-vm: overlay {size_text(disk.size)}, {said}", file=sys.stderr)
             if serial.is_file():
-                shutil.copy2(serial, results / "vm-serial.log")
+                try:
+                    shutil.copy2(serial, results / "vm-serial.log")
+                except OSError as error:
+                    print(
+                        f"conformance-vm: the VM's console was not kept ({error_name(error)})",
+                        file=sys.stderr,
+                    )
 
         clean_up(previous, process, work, keep)
 
 
 # ---- the build -------------------------------------------------------------------------------
 
+# The boot script's last lines, run as root once nothing of `conformance`
+# runs and the results share is mounted, root's (G1 of the architect's read
+# of PR #543): every top-level name in the results is root's alone. What the
+# suite wrote goes into `out/`, unless its home's `out` is not a directory
+# of its own; the run's log beside it; and the run's exit code last, its
+# name removed first. Its variables: `home`, `results`, `log`, `code`.
+FINISH = """\
+rm -rf "$results/out" "$results/vm-run.log"
+if [ -d "$home/out" ] && [ ! -L "$home/out" ]; then
+    mkdir "$results/out"
+    cp -R -P "$home/out/." "$results/out/"
+fi
+cp "$log" "$results/vm-run.log"
+rm -rf "$results/exit-code"
+echo "$code" > "$results/exit-code"
+"""
+
 # Runs at each boot of a run, as root: takes the inputs, runs the suite as
-# `conformance`, puts what it wrote in the results and powers off.
-BOOT_SCRIPT = """\
+# `conformance`, kills what is left of that user, puts what the suite wrote
+# in the results and powers off. The results share is mounted only after
+# the kill, so nothing of `conformance` ever sees it.
+BOOT_SCRIPT = (
+    """\
 #!/bin/sh
 set -u
-mkdir -p /mnt/inputs /mnt/results
-if ! mount -t 9p -o trans=virtio,version=9p2000.L,ro inputs /mnt/inputs \\
-    || ! mount -t 9p -o trans=virtio,version=9p2000.L results /mnt/results; then
-    echo "callgate-conformance: no inputs or results share" > /dev/console
+home=/home/conformance
+results=/mnt/results
+# The run's log, where `conformance` can neither write nor replace it.
+log=/var/log/callgate-conformance/run.log
+mkdir -p /mnt/inputs "$results"
+chown root:root "$results"
+chmod 0755 "$results"
+if ! mount -t 9p -o trans=virtio,version=9p2000.L,ro inputs /mnt/inputs; then
+    echo "callgate-conformance: no inputs share" > /dev/console
     systemctl poweroff
     exit 1
 fi
-install -d -o conformance -g conformance /home/conformance/suite /home/conformance/out
-cp -r /mnt/inputs/conformance/. /home/conformance/suite/
-chown -R conformance:conformance /home/conformance/suite
+install -d -o conformance -g conformance "$home/suite" "$home/out"
+cp -r /mnt/inputs/conformance/. "$home/suite/"
+chown -R conformance:conformance "$home/suite"
 install -d /opt/callgate/bin
 install -m 0755 /mnt/inputs/binaries/* /opt/callgate/bin/
-runuser -l conformance -c "/bin/sh /mnt/inputs/run.sh" > /home/conformance/run.log 2>&1
+install -d -m 0700 "$(dirname "$log")"
+runuser -l conformance -c "/bin/sh /mnt/inputs/run.sh" > "$log" 2>&1
 code=$?
-cp -r /home/conformance/out/. /mnt/results/
-cp /home/conformance/run.log /mnt/results/vm-run.log
-echo "$code" > /mnt/results/exit-code
+# Nothing of `conformance` runs while root writes the results: each round
+# kills every process of the user at once (kill -1 as that user), up to 20.
+tries=0
+while pgrep -u conformance > /dev/null; do
+    if [ "$tries" -ge 20 ]; then
+        echo "callgate-conformance: processes of conformance outlived 20 kills" > /dev/console
+        systemctl poweroff
+        exit 1
+    fi
+    runuser -u conformance -- kill -s KILL -- -1
+    tries=$((tries + 1))
+    sleep 0.5
+done
+if ! mount -t 9p -o trans=virtio,version=9p2000.L results "$results"; then
+    echo "callgate-conformance: no results share" > /dev/console
+    systemctl poweroff
+    exit 1
+fi
+chown root:root "$results"
+chmod 0755 "$results"
+"""
+    + FINISH
+    + """\
 sync
-umount /mnt/results
+umount "$results"
 echo "callgate-conformance: run ended with $code" > /dev/console
 systemctl poweroff
 """
+)
 
 UNIT = """\
 [Unit]
@@ -700,9 +855,10 @@ def build(args: argparse.Namespace) -> int:
     pinned = pins()
     out = Path(args.out).resolve()
     check_disk(free_bytes(out.parent), BUILD_NEEDS_BYTES)
+    work = cache() / f"build-{os.getpid()}-{time.time_ns()}"
+    qemu_path(work)
     base_pin = Pin(**pinned["base"])
     base = fetch_base(base_pin, cache() / "base")
-    work = cache() / f"build-{os.getpid()}-{time.time_ns()}"
     previous = stopping()
     process: subprocess.Popen | None = None
     try:
@@ -739,9 +895,9 @@ def build(args: argparse.Namespace) -> int:
             "-nic",
             "user,model=virtio-net-pci",
             "-drive",
-            f"file={image},if=virtio,format=qcow2",
+            f"file={qemu_path(image)},if=virtio,format=qcow2",
             "-drive",
-            f"file={seed},if=virtio,format=raw,readonly=on",
+            f"file={qemu_path(seed)},if=virtio,format=raw,readonly=on",
         ]
         started = time.monotonic()
         process = start(argv)
@@ -779,8 +935,12 @@ def build(args: argparse.Namespace) -> int:
 # ---- the command line ------------------------------------------------------------------------
 
 
-def _bad_check(text: str) -> str:
-    raise argparse.ArgumentTypeError(f"not a check id: {text!r}")
+def _check_id(text: str) -> str:
+    """A check id the suite has, from its own list (a nit of the second
+    read of PR #543)."""
+    if text not in BY_ID:
+        raise argparse.ArgumentTypeError(f"not a check the suite has: {text!r}")
+    return text
 
 
 def _bad(what: str, text: str) -> str:
@@ -812,7 +972,7 @@ def parser() -> argparse.ArgumentParser:
         "--check",
         action="append",
         default=[],
-        type=lambda text: text if text.replace("-", "").isalnum() else _bad_check(text),
+        type=_check_id,
         help="run only this check (CONF-<nn>); repeatable",
     )
     ran.add_argument("--cpus", type=int, default=CPUS)
