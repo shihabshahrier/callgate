@@ -2203,3 +2203,175 @@ async fn gat_007_runs_judges_status_and_since_on_the_host_clock() {
         "abandoned"
     );
 }
+
+// --- #425: `runs show` checks the chain of the run it shows -----------------------------------
+
+/// Runs `sql` on the journal at `path` with its append-only triggers
+/// dropped, as anyone who can write the file can: `?1` is `run_id`.
+async fn tamper(path: &Path, run_id: &str, sql: &'static str) {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(path))
+        .await
+        .expect("open the journal");
+    for trigger in [
+        "DROP TRIGGER IF EXISTS journal_entries_no_update",
+        "DROP TRIGGER IF EXISTS journal_entries_no_delete",
+    ] {
+        sqlx::query(trigger).execute(&pool).await.expect(trigger);
+    }
+    let changed = sqlx::query(sql).bind(run_id).execute(&pool).await;
+    assert_eq!(changed.expect(sql).rows_affected(), 1, "{sql}");
+    pool.close().await;
+}
+
+/// #425, the ruling 8103412885: `runs show` shows a run whose journal does
+/// not verify, marked with the first place that fails and why in one word,
+/// and exits 1. An entry with no single reading (its text is not
+/// callgate's, or it does not decode) is left out and named; nothing of it
+/// is printed, in the fields read from the summary either. The word and the
+/// place are all that is said of any entry.
+#[rstest::rstest]
+// `failed` for `done`: the run is shown as the entry now says, marked.
+#[case::hash(
+    "UPDATE journal_entries SET data = json_set(data, '$.state', 'failed') \
+     WHERE run_id = ?1 AND idx = 2",
+    2,
+    "wrong_hash",
+    false
+)]
+#[case::link(
+    "UPDATE journal_entries SET prev_hash = 'FORGED' WHERE run_id = ?1 AND idx = 1",
+    1,
+    "wrong_link",
+    false
+)]
+#[case::index(
+    "DELETE FROM journal_entries WHERE run_id = ?1 AND idx = 1",
+    1,
+    "wrong_index",
+    false
+)]
+#[case::kind(
+    "UPDATE journal_entries SET kind = 'FORGED' WHERE run_id = ?1 AND idx = 1",
+    1,
+    "unknown_kind",
+    true
+)]
+#[case::undecodable(
+    "UPDATE journal_entries SET data = '{FORGED' WHERE run_id = ?1 AND idx = 2",
+    2,
+    "undecodable",
+    true
+)]
+#[case::undecodable_index(
+    "UPDATE journal_entries SET idx = X'01' WHERE run_id = ?1 AND idx = 2",
+    2,
+    "undecodable",
+    true
+)]
+#[case::text(
+    "UPDATE journal_entries SET data = '{\"state\":\"FORGED\",' || substr(data, 2) \
+     WHERE run_id = ?1 AND idx = 2",
+    2,
+    "wrong_text",
+    true
+)]
+// The start: what the summary shows is read from it.
+#[case::start_text(
+    "UPDATE journal_entries SET data = '{\"client\":\"FORGED\",' || substr(data, 2) \
+     WHERE run_id = ?1 AND idx = 0",
+    0,
+    "wrong_text",
+    true
+)]
+#[case::start_undecodable(
+    "UPDATE journal_entries SET data = '{FORGED' WHERE run_id = ?1 AND idx = 0",
+    0,
+    "undecodable",
+    true
+)]
+#[case::start_kind(
+    "UPDATE journal_entries SET kind = 'FORGED' WHERE run_id = ?1 AND idx = 0",
+    0,
+    "unknown_kind",
+    true
+)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn jrn_002_runs_show_marks_a_run_whose_journal_does_not_verify(
+    #[case] change: &'static str,
+    #[case] entry: u64,
+    #[case] reason: &str,
+    #[case] left_out: bool,
+) {
+    let setup = Setup::new();
+    let id = "run_01CHAINCHECK0000000000";
+    chain_of_three(&setup.journal(), id).await;
+    let intact = setup.callgate(&["runs", "show", id, "--json"]);
+    assert_eq!(intact.code, Some(0), "{}", intact.stderr);
+    let document: Value = serde_json::from_str(&intact.stdout).expect("one JSON document");
+    assert_eq!(document["chain"], json!({"verified": true}));
+    assert_eq!(document["run"]["status"], "ok");
+
+    tamper(&setup.journal(), id, change).await;
+    let shown = setup.callgate(&["runs", "show", id, "--json"]);
+    assert_eq!(shown.code, Some(1), "{}\n{}", shown.stdout, shown.stderr);
+    let document: Value = serde_json::from_str(&shown.stdout).expect("one JSON document");
+    let mut chain = json!({"verified": false, "entry": entry, "reason": reason});
+    if left_out {
+        chain["left_out"] = json!([{"entry": entry, "reason": reason}]);
+    }
+    assert_eq!(document["chain"], chain, "{document}");
+    assert_eq!(document["run"]["id"], id);
+    // Everything the entries that are left say is still shown.
+    if entry > 0 {
+        assert_eq!(document["run"]["script"], "print(1)\n", "{document}");
+        assert_eq!(document["run"]["client"], "c", "{document}");
+    }
+    if entry < 2 {
+        assert_eq!(document["output"], "1\n", "{document}");
+        assert_eq!(document["run"]["status"], "ok", "{document}");
+    }
+    if reason == "wrong_hash" {
+        assert_eq!(document["run"]["status"], "error", "{document}");
+        assert_eq!(document["output"], "1\n", "{document}");
+    }
+
+    let text = setup.callgate(&["runs", "show", id]);
+    assert_eq!(text.code, Some(1), "{}\n{}", text.stdout, text.stderr);
+    let first = text.stdout.lines().next().unwrap_or_default();
+    assert!(
+        first.contains("does not verify")
+            && first.contains(&format!("entry {entry}"))
+            && first.contains(reason),
+        "the first line: {first}"
+    );
+    assert!(text.stdout.contains(id), "{}", text.stdout);
+    for run in [&shown, &text] {
+        assert_eq!(run.stderr.lines().count(), 1, "{}", run.stderr);
+        for part in ["results_unreadable", &format!("entry {entry}"), reason] {
+            assert!(run.stderr.contains(part), "no {part}: {}", run.stderr);
+        }
+        for said in [&run.stdout, &run.stderr] {
+            assert!(!said.contains("FORGED"), "it shows the change: {said}");
+        }
+    }
+}
+
+/// A finished run `id` of three entries: its start, a change of state, its
+/// end.
+async fn chain_of_three(path: &Path, id: &str) {
+    use callgate_journal::{Journal, RunEnd, RunFinished, RunRecord, RunStateKind, SqliteStore};
+    let store = SqliteStore::open(path).await.expect("store");
+    let journal = Journal::new(std::sync::Arc::new(store), system_clocked());
+    let start = RunRecord::new(id, "python").mode("code").client("c");
+    journal
+        .run_started(start.script("print(1)\n").tier(0))
+        .await;
+    journal.run_state(id, RunStateKind::Running).await;
+    let end = RunFinished::new(id, RunEnd::Done)
+        .output("1\n")
+        .output_size(2);
+    journal.run_finished(end).await;
+    journal.close().await.expect("close");
+}
