@@ -37,12 +37,15 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import io
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
 import sys
+import tarfile
 import time
 import tomllib
 import urllib.parse
@@ -58,6 +61,11 @@ DISK_LINE_BYTES = 8 * GIB
 # What a run's overlay may grow to, beside its inputs: the suite's
 # scratch, callgate's journals and the results, inside the VM.
 OVERLAY_NEEDS_BYTES = 4 * GIB
+# The exit of a run the host stopped because its overlay and results passed
+# the reserve (item 3 of the architect's read of PR #543).
+RESERVE_EXIT = 3
+# How often the host measures a running VM's overlay and results.
+RESERVE_POLL_S = 0.5
 # What a build needs: the base, the provisioned image (grown by
 # `IMAGE_GROWTH`) and the seed.
 BUILD_NEEDS_BYTES = 6 * GIB
@@ -81,7 +89,6 @@ SUITE_PARTS = (
     "SPEC.md",
     "README.md",
 )
-LEFT_OUT = shutil.ignore_patterns("__pycache__", "*.pyc", ".pytest_cache", ".venv", "results")
 # What the build boot prints last on the serial console when it worked.
 PROVISIONED = "callgate-conformance: provisioned"
 
@@ -126,10 +133,12 @@ def check_image(path: Path, sha256: str) -> None:
         raise Refused(f"{path} hashes to {actual}, not to the pinned {sha256}: it is not used")
 
 
-def fetch_base(pin: Pin, directory: Path) -> Path:
+def fetch_base(pin: Pin, directory: Path, limit: int | None = None) -> Path:
     """``pin``'s file in ``directory``, fetched when it is not there yet, and
     checked against its hash either way. A file that does not hash to the
-    pin is removed and refused."""
+    pin is removed and refused, and so is a download past ``limit`` bytes
+    (the build's reserve by default), before more of it is written."""
+    limit = BUILD_NEEDS_BYTES if limit is None else limit
     directory.mkdir(parents=True, exist_ok=True)
     name = Path(urllib.parse.urlparse(pin.url).path).name or "download"
     target = directory / f"{pin.sha256[:16]}-{name}"
@@ -143,7 +152,15 @@ def fetch_base(pin: Pin, directory: Path) -> Path:
     partial = directory / f"{target.name}.part"
     try:
         with urllib.request.urlopen(pin.url, timeout=60) as response, partial.open("wb") as out:
-            shutil.copyfileobj(response, out, 1 << 20)
+            written = 0
+            while chunk := response.read(1 << 20):
+                written += len(chunk)
+                if written > limit:
+                    raise Refused(
+                        f"{pin.url} is past its limit of {limit} bytes ({gb(limit)}): "
+                        "it is not used"
+                    )
+                out.write(chunk)
         check_image(partial, pin.sha256)
         partial.rename(target)
     finally:
@@ -168,11 +185,25 @@ def check_disk(free_bytes: int, need_bytes: int, line: int = DISK_LINE_BYTES) ->
         )
 
 
+def overridden(name: str) -> int | None:
+    """A figure the tests set in place of what the host measures: said on
+    stderr whenever it is set, so a run's output shows it (item 7 of the
+    architect's read of PR #543). A gate run sets none."""
+    value = os.environ.get(name)
+    if not value:
+        return None
+    print(
+        f"conformance-vm: {name} is set: {int(value)} bytes, not what the host measures",
+        file=sys.stderr,
+    )
+    return int(value)
+
+
 def free_bytes(path: Path) -> int:
     """Free bytes on the disk ``path`` is on (or would be made on)."""
-    override = os.environ.get("CONFORMANCE_VM_FREE_BYTES")
-    if override:
-        return int(override)
+    override = overridden("CONFORMANCE_VM_FREE_BYTES")
+    if override is not None:
+        return override
     existing = path
     while not existing.exists():
         existing = existing.parent
@@ -180,13 +211,26 @@ def free_bytes(path: Path) -> int:
 
 
 def size_of(paths: list[Path]) -> int:
+    """The bytes ``paths`` take on the disk, allocated, not apparent: a
+    sparse overlay counts what it holds."""
     total = 0
     for path in paths:
-        if path.is_file():
-            total += path.stat().st_size
-        elif path.is_dir():
-            total += sum(p.stat().st_size for p in path.rglob("*") if p.is_file())
+        if path.is_file() and not path.is_symlink():
+            total += path.stat().st_blocks * 512
+        elif path.is_dir() and not path.is_symlink():
+            total += sum(
+                p.lstat().st_blocks * 512
+                for p in path.rglob("*")
+                if p.is_file() and not p.is_symlink()
+            )
     return total
+
+
+def size_text(size: int) -> str:
+    for unit, scale in (("GB", GIB), ("MB", 1 << 20), ("KB", 1 << 10)):
+        if size >= scale:
+            return f"{size / scale:.1f} {unit}"
+    return f"{size} B"
 
 
 # ---- the tools -------------------------------------------------------------------------------
@@ -269,17 +313,17 @@ exec "$HOME/venv/bin/python" -m callgate_conformance.cli run \\
 """
 
 
-def host_commit() -> str:
+def host_commit(suite: Path = SUITE) -> str:
     """The commit the suite is copied from: its checkout's HEAD, with what
     is copied clean, so the run's ``result.json`` names what ran."""
     head = subprocess.run(
-        ["git", "-C", str(SUITE), "rev-parse", "HEAD"], capture_output=True, text=True
+        ["git", "-C", str(suite), "rev-parse", "HEAD"], capture_output=True, text=True
     )
     commit = head.stdout.strip()
     if head.returncode != 0 or len(commit) != 40:
-        raise Refused(f"{SUITE} is not a git checkout: the run could not name its commit")
+        raise Refused(f"{suite} is not a git checkout: the run could not name its commit")
     changed = subprocess.run(
-        ["git", "-C", str(SUITE), "status", "--porcelain", "--", *SUITE_PARTS],
+        ["git", "-C", str(suite), "status", "--porcelain", "--", *SUITE_PARTS],
         capture_output=True,
         text=True,
     )
@@ -291,20 +335,43 @@ def host_commit() -> str:
     return commit
 
 
-def make_inputs(inputs: Path, binaries: Path, script: str) -> None:
+def make_inputs(inputs: Path, binaries: Path, script: str, suite: Path = SUITE) -> None:
     """The run's read-only share: the binaries, the suite and its script.
-    Copies, so nothing of the host is shared but these."""
+    Copies, so nothing of the host is shared but these. The suite comes
+    from its commit, not its working tree: the files git tracks under the
+    copied parts, as HEAD holds them, and nothing git ignores, so no
+    ignored `.env` or key goes in (item 2 of the architect's read of PR
+    #543). A tracked symlink, or any entry that is not a file or a
+    directory, is refused."""
     (inputs / "binaries").mkdir(parents=True)
     for name in BINARIES:
         shutil.copy2(binaries / name, inputs / "binaries" / name)
-    suite = inputs / "conformance"
-    suite.mkdir()
-    for part in SUITE_PARTS:
-        source = SUITE / part
-        if source.is_dir():
-            shutil.copytree(source, suite / part, ignore=LEFT_OUT)
-        elif source.is_file():
-            shutil.copy2(source, suite / part)
+    copy = inputs / "conformance"
+    copy.mkdir()
+    tracked = subprocess.run(
+        ["git", "-C", str(suite), "ls-files", "-z", "--", *SUITE_PARTS],
+        capture_output=True,
+    )
+    if tracked.returncode != 0:
+        raise Refused(f"{suite} is not a git checkout: its files could not be listed")
+    parts = sorted({name.split("/", 1)[0] for name in tracked.stdout.decode().split("\0") if name})
+    if not parts:
+        raise Refused(f"{suite} tracks none of {', '.join(SUITE_PARTS)}")
+    archive = subprocess.run(
+        ["git", "-C", str(suite), "archive", "--format=tar", "HEAD", "--", *parts],
+        capture_output=True,
+    )
+    if archive.returncode != 0:
+        raise Refused(f"{suite}: git archive failed: {archive.stderr.decode().strip()}")
+    with tarfile.open(fileobj=io.BytesIO(archive.stdout)) as tar:
+        members = tar.getmembers()
+        odd = [m.name for m in members if not (m.isfile() or m.isdir())]
+        if odd:
+            raise Refused(
+                "the suite tracks entries that are not files or directories, which do not go "
+                f"into the VM: {', '.join(odd[:5])}"
+            )
+        tar.extractall(copy, filter="data")
     (inputs / "run.sh").write_text(script, encoding="utf-8")
 
 
@@ -325,6 +392,11 @@ def run(args: argparse.Namespace) -> int:
         raise Refused(f"no provisioned image at {image}: run `build` first")
     if not results.is_dir():
         raise Refused(f"no results directory at {results}")
+    if any(results.iterdir()):
+        # An older run's `exit-code` would read as this one's, and the VM
+        # could read or change what is there (item 1 of the architect's
+        # read of PR #543).
+        raise Refused(f"the results directory {results} is not empty: give an empty one")
     root = scratch_root()
     work = root / f"run-{os.getpid()}-{time.time_ns()}"
     overlay, inputs, serial = work / "overlay.qcow2", work / "inputs", work / "serial.log"
@@ -339,7 +411,8 @@ def run(args: argparse.Namespace) -> int:
     if args.dry_run:
         print(json.dumps({"qemu": argv, "overlay": str(overlay), "inputs": str(inputs)}))
         return 0
-    need = OVERLAY_NEEDS_BYTES + size_of([binaries / n for n in BINARIES])
+    reserve = overridden("CONFORMANCE_VM_RESERVE_BYTES") or OVERLAY_NEEDS_BYTES
+    need = reserve + size_of([binaries / n for n in BINARIES])
     need += size_of([SUITE / part for part in SUITE_PARTS])
     check_disk(free_bytes(root), need)
     script = RUN_SCRIPT.format(
@@ -368,23 +441,43 @@ def run(args: argparse.Namespace) -> int:
         make_inputs(inputs, binaries, script)
         started = time.monotonic()
         process = subprocess.Popen(argv, stdin=subprocess.DEVNULL)
-        try:
-            code = process.wait(timeout=args.timeout)
-        except subprocess.TimeoutExpired:
-            print(
-                f"conformance-vm: the run passed {args.timeout} s and was stopped", file=sys.stderr
-            )
-            return 124
+        # The host holds the run to its reserve: what the overlay and the
+        # results take together (item 3 of the architect's read of PR #543).
+        while process.poll() is None:
+            used = size_of([overlay, results])
+            if used > reserve:
+                print(
+                    f"conformance-vm: the overlay and the results take {size_text(used)}, past "
+                    f"the run's reserve of {size_text(reserve)}: the VM was stopped",
+                    file=sys.stderr,
+                )
+                return RESERVE_EXIT
+            if time.monotonic() - started > args.timeout:
+                print(
+                    f"conformance-vm: the run passed {args.timeout} s and was stopped",
+                    file=sys.stderr,
+                )
+                return 124
+            time.sleep(RESERVE_POLL_S)
+        code = process.returncode
         print(f"conformance-vm: the VM ran {time.monotonic() - started:.0f} s", file=sys.stderr)
         if code != 0:
             print(f"conformance-vm: QEMU exited {code}", file=sys.stderr)
             return 1
         ended = results / "exit-code"
-        if not ended.is_file():
-            print("conformance-vm: the VM ended without a result", file=sys.stderr)
+        text = ended.read_text(errors="replace").strip() if ended.is_file() else ""
+        if not re.fullmatch(r"[0-9]{1,3}", text) or int(text) > 255:
+            print(
+                "conformance-vm: the VM ended without a result"
+                + (f" (exit-code {text[:20]!r})" if text else ""),
+                file=sys.stderr,
+            )
             return 1
-        return int(ended.read_text().strip() or 1)
+        return int(text)
     finally:
+        # A second signal does not cut the cleanup short (item 4).
+        for number in previous:
+            signal.signal(number, signal.SIG_IGN)
         if process is not None and process.poll() is None:
             process.terminate()
             try:
@@ -392,6 +485,12 @@ def run(args: argparse.Namespace) -> int:
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait()
+        if overlay.exists():
+            print(
+                f"conformance-vm: overlay {size_text(size_of([overlay]))}, "
+                f"results {size_text(size_of([results]))}",
+                file=sys.stderr,
+            )
         if serial.is_file():
             shutil.copy2(serial, results / "vm-serial.log")
         shutil.rmtree(work, ignore_errors=True)
@@ -469,6 +568,10 @@ def user_data(pinned: dict) -> str:
         "    shell: /bin/bash\n"
         "    lock_passwd: true\n"
         "ssh_pwauth: false\n"
+        # The build boot has a network: no apt timer installs anything the
+        # build's record does not name (item 8 of the architect's read).
+        "bootcmd:\n"
+        "  - [systemctl, mask, --now, apt-daily.timer, apt-daily-upgrade.timer]\n"
         "write_files:\n"
         "  - path: /etc/callgate-conformance-vm\n"
         "    content: |\n"
@@ -579,6 +682,10 @@ def _bad_check(text: str) -> str:
     raise argparse.ArgumentTypeError(f"not a check id: {text!r}")
 
 
+def _bad(what: str, text: str) -> str:
+    raise argparse.ArgumentTypeError(f"not a {what}: {text!r}")
+
+
 def parser() -> argparse.ArgumentParser:
     top = argparse.ArgumentParser(
         prog="conformance-vm", description="The disposable VM of a conformance run."
@@ -591,7 +698,13 @@ def parser() -> argparse.ArgumentParser:
     ran.add_argument("--binaries", required=True, type=Path)
     ran.add_argument("--results", required=True, type=Path)
     ran.add_argument("--image", type=Path, default=cache() / "provisioned.qcow2")
-    ran.add_argument("--profile", default="default")
+    ran.add_argument(
+        "--profile",
+        default="default",
+        type=lambda text: text
+        if re.fullmatch(r"[A-Za-z0-9_-]+", text)
+        else _bad("profile name", text),
+    )
     ran.add_argument("--seed", type=int, default=1)
     ran.add_argument("--repetitions", type=int, default=3)
     ran.add_argument(
@@ -615,6 +728,13 @@ def main(argv: list[str] | None = None) -> int:
     except Refused as refused:
         print(f"conformance-vm: {refused}", file=sys.stderr)
         return 2
+    except FileNotFoundError as missing:
+        # A tool the host lacks (`qemu-img`, `cloud-localds`): said plainly.
+        print(f"conformance-vm: {missing.filename or missing} is not installed", file=sys.stderr)
+        return 2
+    except subprocess.CalledProcessError as failed:
+        print(f"conformance-vm: {failed.cmd[0]} exited {failed.returncode}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

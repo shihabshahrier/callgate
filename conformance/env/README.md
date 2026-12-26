@@ -80,8 +80,21 @@ A run:
 The overlay and every scratch file are deleted on every exit, a failure,
 the time limit (3 hours, `--timeout`) and a signal included. Nothing of the
 host goes in: no home directory, key or token, and no host path but the two
-shares. Scripted mode needs no model key. A run refuses to start when its
-overlay, 4 GB at most, and its inputs would leave less than 8 GB free.
+shares. Scripted mode needs no model key.
+
+The results directory must be empty: an older run's files would read as
+this run's. The suite goes in from its commit: the files git tracks under
+the copied parts, as HEAD holds them, so nothing git ignores (a `.env`, a
+key) reaches the VM. A tracked symlink is refused.
+
+**Disk.** A run reserves 4 GiB for its overlay and results together and
+holds them to it: the host measures both every half second and stops the
+VM past it, with exit 3 and the numbers. A run refuses to start when that
+reserve and its inputs would leave less than 8 GB free. It says the
+overlay's and the results' final sizes before the overlay is deleted.
+`CONFORMANCE_VM_FREE_BYTES` and `CONFORMANCE_VM_RESERVE_BYTES` set these
+figures for the tests; when either is set, the run says so. A gate run sets
+neither.
 
 `--dry-run` prints the QEMU command line as JSON and makes nothing.
 
