@@ -43,6 +43,7 @@ import os
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tarfile
@@ -105,8 +106,14 @@ class Pin:
     sha256: str
 
 
-def pins(path: Path = ENV / "image.toml") -> dict:
-    """The pinned inputs of ``conformance/env/image.toml``."""
+def pins(path: Path | None = None) -> dict:
+    """The pinned inputs of ``conformance/env/image.toml``; the tests name
+    another file in ``CONFORMANCE_VM_PINS``, said on stderr when set."""
+    if path is None:
+        given = os.environ.get("CONFORMANCE_VM_PINS")
+        if given:
+            print(f"conformance-vm: CONFORMANCE_VM_PINS is set: {given}", file=sys.stderr)
+        path = Path(given) if given else ENV / "image.toml"
     return tomllib.loads(path.read_text(encoding="utf-8"))
 
 
@@ -215,15 +222,21 @@ def size_of(paths: list[Path]) -> int:
     sparse overlay counts what it holds."""
     total = 0
     for path in paths:
-        if path.is_file() and not path.is_symlink():
-            total += path.stat().st_blocks * 512
-        elif path.is_dir() and not path.is_symlink():
-            total += sum(
-                p.lstat().st_blocks * 512
-                for p in path.rglob("*")
-                if p.is_file() and not p.is_symlink()
-            )
+        if path.is_dir() and not path.is_symlink():
+            total += sum(_blocks(p) for p in path.rglob("*"))
+        else:
+            total += _blocks(path)
     return total
+
+
+def _blocks(path: Path) -> int:
+    """The bytes a regular file takes, or 0: a file the guest removes between
+    the listing and this is skipped (C of the architect's read of PR #543)."""
+    try:
+        status = path.lstat()
+    except FileNotFoundError:
+        return 0
+    return status.st_blocks * 512 if stat.S_ISREG(status.st_mode) else 0
 
 
 def size_text(size: int) -> str:
@@ -242,6 +255,29 @@ def qemu() -> str:
 
 def qemu_img() -> str:
     return os.environ.get("CONFORMANCE_QEMU_IMG") or "qemu-img"
+
+
+def cloud_localds() -> str:
+    return os.environ.get("CONFORMANCE_CLOUD_LOCALDS") or "cloud-localds"
+
+
+def tool(argv: list[str], **options: object) -> subprocess.CompletedProcess:
+    """``argv``, a host tool, run to its end: one that is not installed is
+    said so; one that fails is said with its exit (C of the architect's read
+    of PR #543). Any other missing file keeps its own message."""
+    try:
+        done = subprocess.run(argv, **options)
+    except FileNotFoundError:
+        raise Refused(f"{argv[0]} is not installed") from None
+    return done
+
+
+def start(argv: list[str]) -> subprocess.Popen:
+    """``argv``, QEMU, started; one that is not installed is said so."""
+    try:
+        return subprocess.Popen(argv, stdin=subprocess.DEVNULL)
+    except FileNotFoundError:
+        raise Refused(f"{argv[0]} is not installed") from None
 
 
 def scratch_root() -> Path:
@@ -375,8 +411,50 @@ def make_inputs(inputs: Path, binaries: Path, script: str, suite: Path = SUITE) 
     (inputs / "run.sh").write_text(script, encoding="utf-8")
 
 
+SIGNALS = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
+
+
 def _stop(signum: int, _frame: object) -> None:
     raise SystemExit(128 + signum)
+
+
+def stopping() -> dict:
+    """The three signals turned into an exit, for a step's ``try``; the
+    handlers they had, for ``clean_up``."""
+    return {number: signal.signal(number, _stop) for number in SIGNALS}
+
+
+def clean_up(
+    previous: dict,
+    process: subprocess.Popen | None,
+    work: Path,
+    keep: object = None,
+) -> None:
+    """The one cleanup of ``run`` and ``build``: with the three signals
+    ignored, so a second one does not cut it short (item 4 and A of the
+    architect's reads of PR #543), QEMU stopped if it still runs, ``keep``
+    called (what a run keeps of its scratch), and ``work`` removed. The
+    handlers are put back after."""
+    for number in previous:
+        signal.signal(number, signal.SIG_IGN)
+    try:
+        if process is not None and process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+        if callable(keep):
+            try:
+                keep()
+            finally:
+                shutil.rmtree(work, ignore_errors=True)
+        else:
+            shutil.rmtree(work, ignore_errors=True)
+    finally:
+        for number, handler in previous.items():
+            signal.signal(number, handler)
 
 
 def run(args: argparse.Namespace) -> int:
@@ -424,11 +502,11 @@ def run(args: argparse.Namespace) -> int:
         repetitions=args.repetitions,
         checks="".join(f" --check {check}" for check in args.check),
     )
-    previous = {s: signal.signal(s, _stop) for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)}
+    previous = stopping()
     process: subprocess.Popen | None = None
     try:
         work.mkdir(parents=True)
-        made = subprocess.run(
+        made = tool(
             [qemu_img(), "create", "-f", "qcow2", "-F", "qcow2", "-b", str(image), str(overlay)],
             capture_output=True,
             text=True,
@@ -440,7 +518,7 @@ def run(args: argparse.Namespace) -> int:
             return 1
         make_inputs(inputs, binaries, script)
         started = time.monotonic()
-        process = subprocess.Popen(argv, stdin=subprocess.DEVNULL)
+        process = start(argv)
         # The host holds the run to its reserve: what the overlay and the
         # results take together (item 3 of the architect's read of PR #543).
         while process.poll() is None:
@@ -475,27 +553,18 @@ def run(args: argparse.Namespace) -> int:
             return 1
         return int(text)
     finally:
-        # A second signal does not cut the cleanup short (item 4).
-        for number in previous:
-            signal.signal(number, signal.SIG_IGN)
-        if process is not None and process.poll() is None:
-            process.terminate()
-            try:
-                process.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait()
-        if overlay.exists():
-            print(
-                f"conformance-vm: overlay {size_text(size_of([overlay]))}, "
-                f"results {size_text(size_of([results]))}",
-                file=sys.stderr,
-            )
-        if serial.is_file():
-            shutil.copy2(serial, results / "vm-serial.log")
-        shutil.rmtree(work, ignore_errors=True)
-        for number, handler in previous.items():
-            signal.signal(number, handler)
+
+        def keep() -> None:
+            if overlay.exists():
+                print(
+                    f"conformance-vm: overlay {size_text(size_of([overlay]))}, "
+                    f"results {size_text(size_of([results]))}",
+                    file=sys.stderr,
+                )
+            if serial.is_file():
+                shutil.copy2(serial, results / "vm-serial.log")
+
+        clean_up(previous, process, work, keep)
 
 
 # ---- the build -------------------------------------------------------------------------------
@@ -606,23 +675,28 @@ def build(args: argparse.Namespace) -> int:
     base_pin = Pin(**pinned["base"])
     base = fetch_base(base_pin, cache() / "base")
     work = cache() / f"build-{os.getpid()}-{time.time_ns()}"
-    previous = {s: signal.signal(s, _stop) for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)}
+    previous = stopping()
     process: subprocess.Popen | None = None
     try:
         work.mkdir(parents=True)
         image, serial = work / "provisioned.qcow2", work / "serial.log"
-        subprocess.run([qemu_img(), "convert", "-O", "qcow2", str(base), str(image)], check=True)
-        subprocess.run([qemu_img(), "resize", str(image), IMAGE_GROWTH], check=True)
+        for step in (
+            [qemu_img(), "convert", "-O", "qcow2", str(base), str(image)],
+            [qemu_img(), "resize", str(image), IMAGE_GROWTH],
+        ):
+            if tool(step).returncode != 0:
+                print(f"conformance-vm: {' '.join(step[:2])} failed", file=sys.stderr)
+                return 1
         (work / "user-data").write_text(user_data(pinned), encoding="utf-8")
         (work / "meta-data").write_text(
             "instance-id: callgate-conformance-build\nlocal-hostname: conformance\n",
             encoding="utf-8",
         )
         seed = work / "seed.iso"
-        subprocess.run(
-            ["cloud-localds", str(seed), str(work / "user-data"), str(work / "meta-data")],
-            check=True,
-        )
+        made = tool([cloud_localds(), str(seed), str(work / "user-data"), str(work / "meta-data")])
+        if made.returncode != 0:
+            print("conformance-vm: the build's seed was not made", file=sys.stderr)
+            return 1
         argv = [
             *machine(serial, CPUS, MEMORY_MIB),
             # The only boot with a network: uv and Python are fetched now.
@@ -634,7 +708,7 @@ def build(args: argparse.Namespace) -> int:
             f"file={seed},if=virtio,format=raw,readonly=on",
         ]
         started = time.monotonic()
-        process = subprocess.Popen(argv, stdin=subprocess.DEVNULL)
+        process = start(argv)
         try:
             code = process.wait(timeout=args.timeout)
         except subprocess.TimeoutExpired:
@@ -663,16 +737,7 @@ def build(args: argparse.Namespace) -> int:
         print(json.dumps(record))
         return 0
     finally:
-        if process is not None and process.poll() is None:
-            process.terminate()
-            try:
-                process.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait()
-        shutil.rmtree(work, ignore_errors=True)
-        for number, handler in previous.items():
-            signal.signal(number, handler)
+        clean_up(previous, process, work)
 
 
 # ---- the command line ------------------------------------------------------------------------
@@ -728,13 +793,6 @@ def main(argv: list[str] | None = None) -> int:
     except Refused as refused:
         print(f"conformance-vm: {refused}", file=sys.stderr)
         return 2
-    except FileNotFoundError as missing:
-        # A tool the host lacks (`qemu-img`, `cloud-localds`): said plainly.
-        print(f"conformance-vm: {missing.filename or missing} is not installed", file=sys.stderr)
-        return 2
-    except subprocess.CalledProcessError as failed:
-        print(f"conformance-vm: {failed.cmd[0]} exited {failed.returncode}", file=sys.stderr)
-        return 1
 
 
 if __name__ == "__main__":
