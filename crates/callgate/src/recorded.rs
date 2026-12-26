@@ -961,6 +961,9 @@ mod tests {
         ];
         for (name, result, resent) in cases {
             let (journal, gate) = journal();
+            journal
+                .run_started(RunRecord::without_script(RUN).mode("direct"))
+                .await;
             match result {
                 Some((code, cause)) => refused(&journal, &gate, 1, &args, code, cause).await,
                 None => sent(&journal, &gate, 1, TOOL, &args, None).await,
