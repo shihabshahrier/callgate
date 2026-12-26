@@ -1053,7 +1053,9 @@ for line in lines:
 deadline = time.monotonic() + 60
 while time.monotonic() < deadline:
     if os.path.exists(killed):
-        time.sleep(0.3)
+        # 2 s to hand the results back: a launcher killed at once dies well
+        # before it, and STOP_WAIT_S (10 s in the test) is far past it (#523).
+        time.sleep(2.0)
         open(handed, "w").close()
         sys.exit(0)
     time.sleep(0.05)

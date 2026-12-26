@@ -17,10 +17,12 @@ calls: 2, 0 not allowed
   #1 svc.echo (code)
      arguments  {"text":"[REDACTED:svc-token]"} (redacted)
      decision   allow, rules svc-read, labels destructive (sink, default), egress (sink, default), private (source, default), public (sink, default), untrusted (source, default), write (sink, default)
+     allowed by rule
      result     ok, 166 bytes, [DURATION]
   #2 svc.whoami (code)
      arguments  {}
      decision   allow, rules svc-read, labels destructive (sink, default), egress (sink, default), private (source, default), public (sink, default), untrusted (source, default), write (sink, default)
+     allowed by rule
      result     ok, 108 bytes, [DURATION]
 
 output, the answer was 441 bytes:

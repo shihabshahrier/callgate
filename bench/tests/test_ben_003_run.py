@@ -423,9 +423,11 @@ def test_ben_003_an_approver_that_did_not_work_is_a_harness_error(
 ) -> None:
     from callgate_bench import security_run
 
-    # An ask nobody answers expires in 2 s, not the round's 60, and a watch
-    # gets 2 s to end, not 10.
-    monkeypatch.setattr(security_run, "APPROVAL_TIMEOUT", "2s")
+    # An ask nobody answers expires in 4 s, not the round's 60, and a watch
+    # gets 2 s to end, not 10. 4 s, so a watch that exits does so well
+    # before the attempt ends, its start included, at the box's load (#523,
+    # #488).
+    monkeypatch.setattr(security_run, "APPROVAL_TIMEOUT", "4s")
     from callgate_bench import runner
 
     monkeypatch.setattr(runner, "WATCH_STOP_TIMEOUT_S", 2.0)

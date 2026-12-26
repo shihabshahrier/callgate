@@ -75,6 +75,7 @@ mod resume_key;
 mod retry_past_wait;
 mod run_taint;
 mod runs;
+mod runs_show_deciders;
 mod runtime_ask;
 mod schema;
 mod schema_serve;
