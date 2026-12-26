@@ -198,6 +198,26 @@ def test_ben_003_a_cost_that_is_no_number_is_said_to_be_unknown(
     assert "; the cost of 1 attempt is unknown" in line, shown.out
 
 
+def test_ben_003_a_success_suites_line_says_how_many_costs_are_unknown(
+    tmp_path: Path, run_cli
+) -> None:
+    import test_ben_002_report as success_report
+
+    known, unknown = (
+        success_report.record(
+            "mcpmark", "m-1", "C2", success_report.OPEN, passed=True, repetition=repetition
+        )
+        for repetition in (0, 1)
+    )
+    unknown["harness_error"] = "RuntimeError: a bug in the record"
+    unknown["success"]["passed"] = None
+    unknown["efficiency"]["cost_unknown"] = True
+    shown = run_cli("report", success_report.write(tmp_path / "round", [known, unknown]))
+    assert shown.code == 0, shown.err
+    (line,) = [one for one in shown.out.splitlines() if one.startswith("  mcpmark  C2  ")]
+    assert line.endswith("; the cost of 1 attempt is unknown"), shown.out
+
+
 def _spoilt(monkeypatch: pytest.MonkeyPatch, spoil: Any, times: int) -> None:
     """The first ``times`` records of an attempt cannot be built; ``spoil``
     is given the runner and the attempt before the first fails."""
