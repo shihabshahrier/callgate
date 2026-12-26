@@ -467,6 +467,30 @@ async fn ops_441_two_parts_of_one_step_that_together_pass_its_limit_end_the_star
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ops_441_three_parts_of_one_step_add_up_to_its_limit() {
+    // R1, every part counted: the journal's store, pins and grants, each
+    // held 1.2 s under the step's 3 s. The first two take 2.4 s, so the
+    // third has 0.6 s left and ends the start; a step that stopped adding
+    // its parts' times after the second would let the third through.
+    let dir = tempfile::tempdir().expect("dir");
+    config(dir.path());
+    let (status, said) = ended_with(
+        dir.path(),
+        &[
+            (
+                "CALLGATE_TEST_START_HOLD",
+                "journal:store,journal:pins,journal:grants",
+            ),
+            ("CALLGATE_TEST_START_HOLD_MS", "1200"),
+        ],
+    )
+    .await;
+    assert!(!status.success(), "{status}: {said}");
+    let line = the_line(&said, STEPS[1].1);
+    assert!(line.contains("(at grants)"), "{said}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ops_441_a_schema_worker_that_never_says_ready_ends_the_start_at_its_limit() {
     // A worker that never says ready, under a step limit of 3 s, below the
     // worker's own 10 s ready limit: the step's limit ends it, with no hook.
