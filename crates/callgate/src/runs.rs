@@ -1256,6 +1256,125 @@ mod tests {
         }
     }
 
+    /// #528 (the architect's ruling 8082030586): a call's decision keeps
+    /// everything its last entry records about who or what decided it, and
+    /// `asked` is the last ask before that entry, whatever came between,
+    /// with the ask's own `plan`. A call whose last entry is an ask shows
+    /// that ask, its `plan` with it, and no `asked`.
+    #[test]
+    fn jrn_002_a_decision_keeps_its_deciders_and_the_last_ask_before_it() {
+        let call = |index, seq, tool: &str| {
+            entry(
+                index,
+                EntryKind::Call,
+                json!({"sequence": seq, "tool": tool, "caller": "code",
+                "arguments": {}, "args_hash": "ah", "at_ms": 1001}),
+            )
+        };
+        let decided = |index, seq, id: &str, more: Value| {
+            let mut data = json!({"sequence": seq, "decision_id": id, "verdict": "ask",
+                "code": null, "rules": ["refunds"], "policy_hash": "ph", "at_ms": 1002});
+            for (key, value) in more.as_object().expect("an object") {
+                data[key] = value.clone();
+            }
+            entry(index, EntryKind::Decision, data)
+        };
+        let plan = |state: &str| json!({"approval_id": "apr_P", "state": state});
+        let entries = [
+            // Two asks, then an approval: `asked` is the second ask.
+            call(1, 1, "svc.refund"),
+            decided(2, 1, "dec_1", json!({"plan": plan("expired")})),
+            decided(
+                3,
+                1,
+                "dec_2",
+                json!({"rules": ["second"], "plan": plan("unbound")}),
+            ),
+            decided(
+                4,
+                1,
+                "dec_3",
+                json!({"verdict": "allow", "allowed_by": "approval", "approval_id": "apr_2"}),
+            ),
+            // Still waiting: the ask, with its plan, and no `asked`.
+            call(5, 2, "svc.refund"),
+            decided(6, 2, "dec_4", json!({"plan": plan("unbound")})),
+            // Denied by its request: the request's id, no `allowed_by`.
+            call(7, 3, "svc.refund"),
+            decided(8, 3, "dec_5", json!({})),
+            decided(
+                9,
+                3,
+                "dec_6",
+                json!({"verdict": "deny", "code": "approval_denied", "approval_id": "apr_3"}),
+            ),
+            // An ask, its approval, then a decision again (a resume): the
+            // ask is still the one the call answered.
+            call(10, 4, "svc.refund"),
+            decided(11, 4, "dec_7", json!({})),
+            decided(
+                12,
+                4,
+                "dec_8",
+                json!({"verdict": "allow", "allowed_by": "approval", "approval_id": "apr_4"}),
+            ),
+            decided(
+                13,
+                4,
+                "dec_9",
+                json!({"verdict": "allow", "allowed_by": "grant", "grant_id": "grt_1"}),
+            ),
+            // Allowed by rule, never asked.
+            call(14, 5, "svc.ping"),
+            decided(
+                15,
+                5,
+                "dec_10",
+                json!({"verdict": "allow", "rules": ["ping"], "allowed_by": "rule"}),
+            ),
+        ];
+        let json = detail(summary(Status::Ok), &entries, 0).json();
+        let calls = json["calls"].as_array().expect("calls");
+        let decision = |n: usize| &calls[n]["decision"];
+        let absent = |n: usize, keys: &[&str]| {
+            for key in keys {
+                assert!(decision(n).get(*key).is_none(), "{key} on {}", decision(n));
+            }
+        };
+
+        assert_eq!(decision(0)["verdict"], "allow");
+        assert_eq!(decision(0)["allowed_by"], "approval");
+        assert_eq!(decision(0)["approval_id"], "apr_2");
+        assert_eq!(
+            decision(0)["asked"],
+            json!({"decision_id": "dec_2", "rules": ["second"], "code": null,
+                "plan": {"approval_id": "apr_P", "state": "unbound"}}),
+            "the last ask, with its own plan"
+        );
+        absent(0, &["grant_id", "plan", "decision_id"]);
+
+        assert_eq!(decision(1)["verdict"], "ask");
+        assert_eq!(
+            decision(1)["plan"],
+            json!({"approval_id": "apr_P", "state": "unbound"})
+        );
+        absent(1, &["asked", "allowed_by", "approval_id", "grant_id"]);
+
+        assert_eq!(decision(2)["verdict"], "deny");
+        assert_eq!(decision(2)["code"], "approval_denied");
+        assert_eq!(decision(2)["approval_id"], "apr_3");
+        assert_eq!(decision(2)["asked"]["decision_id"], "dec_5");
+        absent(2, &["allowed_by", "grant_id", "plan"]);
+
+        assert_eq!(decision(3)["allowed_by"], "grant");
+        assert_eq!(decision(3)["grant_id"], "grt_1");
+        assert_eq!(decision(3)["asked"]["decision_id"], "dec_7");
+        absent(3, &["approval_id", "plan"]);
+
+        assert_eq!(decision(4)["allowed_by"], "rule");
+        absent(4, &["asked", "approval_id", "grant_id", "plan"]);
+    }
+
     #[test]
     fn jrn_002_a_run_in_full_pairs_calls_decisions_and_results() {
         let entries = [
