@@ -27,7 +27,7 @@ use callgate_gate::{
 };
 use callgate_journal::{
     CallRecord, CallStatus, ConversationDenials, Conversations, GrantInvalid, GrantRecord,
-    GrantRow, GrantStore, Journal, MemoryStore, OutputRead, RejectedCall, ReplayFacts,
+    GrantRow, GrantStore, Held, Journal, MemoryStore, OutputRead, RejectedCall, ReplayFacts,
     ResultRecord, RunEnd, RunFinished, RunRecord, RunStateKind, idempotency_key,
 };
 use callgate_mcp::{
@@ -40,7 +40,7 @@ use callgate_proto::errors::{ErrorCode, ModelError};
 use rmcp::model::{CallToolResult, Tool};
 use serde_json::{Map, Value, json};
 
-use crate::approvals::{Approver, Ask, Before, Called, PauseClock, Waited};
+use crate::approvals::{Approver, Ask, Before, Called, PauseClock, SealRefused, Waited};
 use crate::calling::{CallingMode, CallingModes};
 use crate::clock::Clock;
 use crate::listing::{Listings, Lookup, RunListing};
@@ -84,13 +84,15 @@ const MAX_COUNTED_TOOLS: usize = 4096;
 pub(crate) struct ClaimToken(u64);
 
 /// What a grant is made for ([`Calls::make_grants`]).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum Making {
-    /// A call's answer, by the call that asked.
-    Call,
+    /// A call's answer, by the call that asked; under its run's claim on
+    /// the store (`Held`) when it is a stored run's claimer.
+    Call(Option<Held>),
     /// An approved plan, taken up under this claim: made only while it is
-    /// the claim that holds the run here.
-    Claim(Option<ClaimToken>),
+    /// the claim that holds the run here, and, when the run has a row,
+    /// while the store says the row is the claim's (`Held`).
+    Claim(Option<ClaimToken>, Option<Held>),
 }
 
 pub(crate) struct Calls {
@@ -653,6 +655,71 @@ impl Calls {
         })
     }
 
+    /// Whether the store still says run `run_id`'s row is the claim `held`,
+    /// as a run's end asks it (`script::ending`,
+    /// [`Suspensions::still_holds`](crate::suspend::Suspensions::still_holds)):
+    /// yes for a run with no row of its own, or no store of runs. One way to
+    /// ask the store "is this run still mine" (the ruling on item 2 of the
+    /// architect's read of #508).
+    async fn store_holds(&self, run_id: &str, held: Option<&Held>) -> bool {
+        match (held, self.suspensions.as_deref()) {
+            (Some(held), Some(suspensions)) => suspensions.still_holds(run_id, held).await,
+            _ => true,
+        }
+    }
+
+    /// The expiry the first make of grant `id` (item `item` of approved
+    /// request `row`; APP-004, the ruling on #449) would seal, read before
+    /// the seal's transaction: `configured`, what the configuration gives
+    /// now; or, for a store from before the seal whose grant's row is still
+    /// there and verifies, the row's own expiry (criterion 5). With neither
+    /// a seal nor a row, it cannot be told from a first make. An item that
+    /// is sealed already takes its seal, and this value is not used. `None`
+    /// makes nothing: the row fails its seal, or the grants cannot be read.
+    /// A configured expiry that is past already is still sealed: harmless,
+    /// since a past sealed value makes nothing, as the configured one would
+    /// (item 5 of the architect's read of #508).
+    async fn first_expiry(
+        &self,
+        row: &callgate_journal::ApprovalRow,
+        item: &callgate_journal::ApprovalItem,
+        id: &str,
+        configured: u64,
+        now: u64,
+    ) -> Option<u64> {
+        if item.grant_expiry.is_some() {
+            return Some(configured);
+        }
+        match self.grants.grant(id).await {
+            Ok(None) => Some(configured),
+            // Made before the seal existed, under its own seal: its expiry.
+            // A row with none was never written by a `serve` that seals
+            // expiries; it seals what the configuration gives. The row must
+            // be this grant's: its own id, request and item (item 1 of the
+            // architect's read of #508), compared here, where the row is
+            // read to seal from it.
+            Ok(Some(made))
+                if made.grant_id == id
+                    && made.approval_id == row.approval_id
+                    && made.item == item.item
+                    && self.grant_sealed(&made, now) =>
+            {
+                Some(made.expires_at_ms.unwrap_or(configured))
+            }
+            // A row that fails its seal, or another grant's row put under
+            // this id, grants nothing, and the id is known, so nothing is
+            // made: nothing is sealed from it.
+            Ok(Some(_)) => {
+                tracing::warn!(run_id = %row.run_id, "a grant's row fails its seal or is another grant's; no expiry is sealed from it, and the grant is not made");
+                None
+            }
+            Err(error) => {
+                tracing::warn!(run_id = %row.run_id, error = %error, "the grants cannot be read; none is made");
+                None
+            }
+        }
+    }
+
     /// Warns of, and journals once in run `run_id` as `grant_invalid`, a
     /// grant row that failed its seal (R7 of the re-check of #289): its id
     /// as the row names it, if it has a grant id's form, and nothing else of
@@ -777,6 +844,7 @@ impl Calls {
         &self,
         run_id: &str,
         claim: Option<ClaimToken>,
+        held: Option<Held>,
         approval_id: &str,
     ) {
         let Some(approver) = &self.approver else {
@@ -809,8 +877,14 @@ impl Calls {
             };
             let tool_hash =
                 callgate_catalog::lock::pin(&callgate_catalog::lock::definition(&found));
-            self.make_grants(run_id, approval_id, &tool, &tool_hash, Making::Claim(claim))
-                .await;
+            self.make_grants(
+                run_id,
+                approval_id,
+                &tool,
+                &tool_hash,
+                Making::Claim(claim, held.clone()),
+            )
+            .await;
         }
     }
 
@@ -829,6 +903,11 @@ impl Calls {
     ///   conversation_ttl` (F2).
     /// - Its time runs from when it was given, the answer's `decided_ms`
     ///   (F8), as an approved plan's does.
+    /// - Its expiry is set by the configuration once, at its first make,
+    ///   and sealed into the request's item before anything else is
+    ///   written: then its `grant` record, then its row. Every later make
+    ///   takes the sealed value, whatever the configuration says then, and
+    ///   a sealed value that is past makes nothing (the ruling on #449).
     /// - A grant whose scope the item did not offer, or whose run has no
     ///   conversation of its own for a conversation grant, or whose
     ///   constraints are not an object, is not made (F9): the call asked,
@@ -836,6 +915,17 @@ impl Calls {
     /// - Made for a plan ([`Making::Claim`]), it is made only while that
     ///   claim holds the run here: checked first, and again before its
     ///   record and before its row.
+    /// - Its expiry is sealed only while the store says the run's row is
+    ///   still the claim's (`store_holds`, as a run's end asks it), checked
+    ///   for each grant before the seal's transaction and before a
+    ///   refusal's `approval_invalid` record (item 2 of the architect's read
+    ///   of #508). What is left: a claimer that loses its claim between
+    ///   that check and its write can still seal and then complete that one
+    ///   grant. It seals the value its own configuration gives from the
+    ///   sealed answer time, which is what it would have sealed a moment
+    ///   earlier while it held the claim, and the next make would complete
+    ///   the same sealed grant anyway. It writes nothing else for the run:
+    ///   the check is made again for each grant.
     async fn make_grants(
         &self,
         run_id: &str,
@@ -847,9 +937,12 @@ impl Calls {
         let Some(approver) = &self.approver else {
             return;
         };
-        let still = || match making {
-            Making::Call => true,
-            Making::Claim(claim) => self.holds(run_id, claim),
+        let still = || match &making {
+            Making::Call(_) => true,
+            Making::Claim(claim, _) => self.holds(run_id, *claim),
+        };
+        let held = match &making {
+            Making::Call(held) | Making::Claim(_, held) => held.as_ref(),
         };
         if !still() {
             return;
@@ -930,36 +1023,86 @@ impl Calls {
                 .collect();
             labels.sort();
             labels.dedup();
-            // The answer was held to each scope's cap.
+            // The answer was held to each scope's cap. What the
+            // configuration gives is used only at the grant's first make;
+            // the expiry is sealed then (below).
             let lasts = granted["expires_ms"].as_u64();
-            let (grant_keys, expires_at_ms) = match (scope, &own) {
+            let (grant_keys, configured) = match (scope, &own) {
                 // At most the run's own life (R6 of the re-check of #289):
                 // it also leaves the store when the run ends.
                 ("run", _) => (
                     vec![run_id.to_owned()],
-                    Some(given.saturating_add(
+                    given.saturating_add(
                         lasts.map_or(self.run_grant_ms, |ms| ms.min(self.run_grant_ms)),
-                    )),
+                    ),
                 ),
                 ("conversation", Some(own)) => {
                     let ttl = u64::try_from(self.conversation_ttl_ms).unwrap_or(0);
                     let default =
                         u64::try_from(DEFAULT_CONVERSATION_GRANT.as_millis()).unwrap_or(u64::MAX);
                     let lasts = lasts.unwrap_or(default.min(ttl));
-                    (vec![own.clone()], Some(given.saturating_add(lasts)))
+                    (vec![own.clone()], given.saturating_add(lasts))
                 }
                 _ => {
                     tracing::warn!(run_id = %run_id, "a conversation grant for a run with no conversation of its own; none is made");
                     continue;
                 }
             };
+            let id = grant_id(approval_id, item.item);
+            if !still() {
+                return;
+            }
+            let Some(first) = self.first_expiry(&row, item, &id, configured, now).await else {
+                continue;
+            };
+            // The test stage `grant_claim_checking`: a maker past its reads,
+            // before the store's check of its claim, so a test can let
+            // another `serve` take the run first (item 2 of the architect's
+            // read of #508).
+            crate::approvals::terminal::hold_if_asked("grant_claim_checking").await;
+            // The store says the run is still this claim's, as a run's end
+            // asks it (`script::ending`): `still()` cannot see another
+            // `serve` (the ruling on item 2, 8072905271).
+            if !self.store_holds(run_id, held).await {
+                return;
+            }
+            // The test stage `grant_sealing`: a maker past its claim's checks
+            // and its reads (the item's sealed field, the grant's row), right
+            // before the store's transaction, so a test can let another
+            // maker seal first (criterion 1 of the ruling on #449).
+            crate::approvals::terminal::hold_if_asked("grant_sealing").await;
+            if !still() {
+                return;
+            }
+            // Sealed first, then the record, then the row (the ruling on
+            // #449). A crash after the seal leaves a seal with no row, which
+            // the next make completes with the sealed value, or not at all
+            // once it is past.
+            let engine = approver.engine();
+            let expires_at_ms = match engine.seal_grant_expiry(&row, item, &id, first, now).await {
+                Ok(sealed) => sealed,
+                Err(SealRefused::Unsealed) => continue,
+                Err(SealRefused::Invalid(invalid)) => {
+                    // A refusal's record only while the claim holds the run,
+                    // here and in the store.
+                    if !still() || !self.store_holds(run_id, held).await {
+                        return;
+                    }
+                    engine.refuse_grant_expiry(&row, invalid).await;
+                    continue;
+                }
+            };
+            // The test stage `grant_sealed`: a maker once the expiry is
+            // sealed, before its record and its row (criterion 2 of the
+            // ruling on #449).
+            crate::approvals::terminal::hold_if_asked("grant_sealed").await;
             // Past its life when it would be made (a run resumed long after
-            // the answer): no record and no row.
-            if expires_at_ms.is_some_and(|at| at <= now) {
+            // the answer, or after a sealed expiry): no record and no row.
+            if expires_at_ms <= now {
                 continue;
             }
             let mut grant = GrantRow {
-                grant_id: grant_id(approval_id, item.item),
+                grant_id: id,
                 approval_id: approval_id.to_owned(),
                 item: item.item,
                 run_id: run_id.to_owned(),
@@ -969,7 +1112,7 @@ impl Calls {
                 labels,
                 scope: scope.to_owned(),
                 keys: grant_keys,
-                expires_at_ms,
+                expires_at_ms: Some(expires_at_ms),
                 approver: row.approver.clone().unwrap_or_default(),
                 channel: row.channel.clone().unwrap_or_default(),
                 created_ms: given,
@@ -3149,7 +3292,9 @@ impl Calls {
                                 approval.approval_id(),
                                 &namespaced,
                                 &tool_hash,
-                                Making::Call,
+                                Making::Call(
+                                    suspend.as_ref().and_then(|suspend| suspend.stored.held()),
+                                ),
                             )
                             .await;
                         }
@@ -3179,7 +3324,9 @@ impl Calls {
                                 approval.approval_id(),
                                 &namespaced,
                                 &tool_hash,
-                                Making::Call,
+                                Making::Call(
+                                    suspend.as_ref().and_then(|suspend| suspend.stored.held()),
+                                ),
                             )
                             .await;
                         }
@@ -7539,7 +7686,9 @@ mod tests {
         let (calls, approval_id, grant, _kept) = approved_plan_grant(run).await;
         let stale = Some(calls.take_claim(run));
         let holder = Some(calls.take_claim(run));
-        calls.make_plan_grants(run, holder, &approval_id).await;
+        calls
+            .make_plan_grants(run, holder, None, &approval_id)
+            .await;
         assert_eq!(
             live_grant_ids(&calls).await,
             std::slice::from_ref(&grant),
@@ -7549,7 +7698,7 @@ mod tests {
         // Its end, under the holder's claim, ends its run grants.
         calls.end_run_grants(run).await;
         assert!(live_grant_ids(&calls).await.is_empty());
-        calls.make_plan_grants(run, stale, &approval_id).await;
+        calls.make_plan_grants(run, stale, None, &approval_id).await;
         assert!(
             live_grant_ids(&calls).await.is_empty(),
             "a stale claimer made a grant for a finished run"
@@ -7566,7 +7715,9 @@ mod tests {
         let (calls, approval_id, grant, _kept) = approved_plan_grant(run).await;
         let stale = Some(calls.take_claim(run));
         let holder = Some(calls.take_claim(run));
-        calls.make_plan_grants(run, holder, &approval_id).await;
+        calls
+            .make_plan_grants(run, holder, None, &approval_id)
+            .await;
         assert_eq!(
             live_grant_ids(&calls).await,
             std::slice::from_ref(&grant),
@@ -7581,7 +7732,7 @@ mod tests {
                 .expect("revoke")
                 .is_some()
         );
-        calls.make_plan_grants(run, stale, &approval_id).await;
+        calls.make_plan_grants(run, stale, None, &approval_id).await;
         assert!(
             live_grant_ids(&calls).await.is_empty(),
             "the revoked grant is live again"

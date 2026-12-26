@@ -209,6 +209,7 @@ impl RequestBody {
                     args,
                     seal: String::new(),
                     detail,
+                    grant_expiry: None,
                 })
                 .collect(),
             state: ApprovalState::Pending,
