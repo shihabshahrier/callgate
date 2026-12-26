@@ -439,6 +439,20 @@ pub(crate) trait Resume: Send + Sync {
     async fn stores(&self, _run_id: &str) -> Result<bool, CallToolResult> {
         Ok(false)
     }
+
+    /// The answer kept for stored run `run_id`, which waited on request
+    /// `approval_id`, when it ended `unknown_outcome` (#478): a call of it
+    /// went out and what it did is not known, which a retry with an old
+    /// state is told rather than how its request was decided. Given to
+    /// `from`, whose conversations it joins. `None` for any other run.
+    async fn unknown_end(
+        &self,
+        _run_id: &str,
+        _approval_id: &str,
+        _from: &CallContext,
+    ) -> Option<CallToolResult> {
+        None
+    }
 }
 
 impl Approver {
@@ -648,7 +662,10 @@ impl Approver {
             // review of #469). A call that went on with its run keeps its
             // answer.
             if kept.is_empty() {
-                return Ok(self.ended(&id, now).await.into());
+                return Ok(self
+                    .ended_run(resume, state.run_id.as_deref(), &id, from, now)
+                    .await
+                    .into());
             }
             let bound = state.run_id.as_deref().map(|run_id| Suspending {
                 approval_id: &id,
@@ -802,10 +819,13 @@ impl Approver {
     ) -> Result<CallToolResponse, ErrorData> {
         match self.went_on(mcp, from, resume, state, run_id).await {
             Some(went_on) => went_on,
-            None => Ok(self
-                .ended(&state.approval_id, self.engine().now_ms())
-                .await
-                .into()),
+            None => {
+                let now = self.engine().now_ms();
+                Ok(self
+                    .ended_run(Some(resume), Some(run_id), &state.approval_id, from, now)
+                    .await
+                    .into())
+            }
         }
     }
 
@@ -859,6 +879,26 @@ impl Approver {
             }
         };
         joins.join(&run_id, from).await.map_err(|()| withheld())
+    }
+
+    /// What a retry with a stored run's state gets when it neither goes on
+    /// with the run nor finds a call kept for it: the run's own answer when
+    /// it ended `unknown_outcome` ([`Resume::unknown_end`], #478), and how
+    /// request `id` [`ended`](Self::ended) otherwise.
+    async fn ended_run(
+        &self,
+        resume: Option<&dyn Resume>,
+        run_id: Option<&str>,
+        id: &str,
+        from: &CallContext,
+        now_ms: u64,
+    ) -> CallToolResult {
+        if let (Some(resume), Some(run_id)) = (resume, run_id)
+            && let Some(answer) = resume.unknown_end(run_id, id, from).await
+        {
+            return answer;
+        }
+        self.ended(id, now_ms).await
     }
 
     /// How request `id` ended, for a retry no call is kept for at `now_ms`:
