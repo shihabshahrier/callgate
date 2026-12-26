@@ -2793,6 +2793,47 @@ else:
         );
     }
 
+    /// The wheel is published on PyPI as `callgate-mcp` (the architect's
+    /// order on #206, with #451): PyPI compares names with their
+    /// separators removed, so it refuses `callgate` beside the existing
+    /// `call-gate`. The command the wheel installs stays `callgate`, and the
+    /// README PyPI shows installs it from `callgate-mcp`.
+    #[test]
+    fn tru_004_the_wheel_is_published_on_pypi_as_callgate_mcp() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let cli = root.join("crates/callgate-cli");
+        let pyproject =
+            toml_json(&fs::read_to_string(cli.join("pyproject.toml")).expect("pyproject.toml"));
+        let project = pyproject.get("project").expect("[project]");
+        assert_eq!(
+            project.get("name"),
+            Some(&serde_json::json!("callgate-mcp"))
+        );
+        assert_eq!(
+            project.get("readme"),
+            Some(&serde_json::json!("README.md")),
+            "PyPI shows the crate's README"
+        );
+        let cargo = toml_json(&fs::read_to_string(cli.join("Cargo.toml")).expect("Cargo.toml"));
+        let bins: Vec<&str> = cargo
+            .get("bin")
+            .and_then(serde_json::Value::as_array)
+            .expect("[[bin]] tables")
+            .iter()
+            .filter_map(|bin| bin.get("name").and_then(serde_json::Value::as_str))
+            .collect();
+        assert!(bins.contains(&"callgate"), "{bins:?}");
+        let readme = fs::read_to_string(cli.join("README.md")).expect("README.md");
+        assert!(
+            readme.contains("uvx --from callgate-mcp callgate"),
+            "the README installs the command from callgate-mcp:\n{readme}"
+        );
+        assert!(
+            !readme.contains("uvx callgate") && !readme.contains("pip install callgate\n"),
+            "the README names a PyPI project callgate:\n{readme}"
+        );
+    }
+
     /// #451, ruling 4: `THIRD-PARTY-NOTICES` is committed once, at the
     /// repository root; a build stages any other copy.
     #[test]
