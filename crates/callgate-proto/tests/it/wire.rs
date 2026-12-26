@@ -516,8 +516,14 @@ fn exe_003_a_past_bound_failure_is_decoded_strictly() {
         ("nothing", failed("", None, "", None)),
         ("no bound", failed("201", None, "", None)),
         ("no count", failed("nesting", None, "", None)),
-        ("a bound it does not know", failed("brackets 201", None, "", None)),
-        ("a bound the worker counts none of", failed(&tokens, None, "", None)),
+        (
+            "a bound it does not know",
+            failed("brackets 201", None, "", None),
+        ),
+        (
+            "a bound the worker counts none of",
+            failed(&tokens, None, "", None),
+        ),
         ("the bound itself", failed("nesting 200", None, "", None)),
         ("under the bound", failed("operators 1", None, "", None)),
         ("a leading zero", failed("nesting 0201", None, "", None)),
@@ -528,7 +534,10 @@ fn exe_003_a_past_bound_failure_is_decoded_strictly() {
         ("a space after", failed("nesting 201 ", None, "", None)),
         ("capitals", failed("Nesting 201", None, "", None)),
         ("words", failed("nesting 201 levels", None, "", None)),
-        ("more than a script can reach", failed(&past_most, None, "", None)),
+        (
+            "more than a script can reach",
+            failed(&past_most, None, "", None),
+        ),
         ("past usize", failed(&past_usize, None, "", None)),
         ("a line", failed("nesting 201", Some(1), "", None)),
         ("output", failed("nesting 201", None, "printed\n", None)),

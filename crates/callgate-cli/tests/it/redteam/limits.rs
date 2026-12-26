@@ -1344,7 +1344,11 @@ async fn exe_003_a_deep_script_ends_as_an_error_and_the_worker_pool_lives_on() {
         match pre_scan(name, low) {
             Some(refused) => {
                 assert_eq!(first, Some(refused), "{name} at {low} steps");
-                assert_eq!(pre_scan(name, low - 1), None, "{name}: the pre-scan refused first at fewer steps");
+                assert_eq!(
+                    pre_scan(name, low - 1),
+                    None,
+                    "{name}: the pre-scan refused first at fewer steps"
+                );
             }
             None => assert!(
                 matches!(first, Some(Refused::Depth(depth)) if depth > most_depth && depth <= most_depth + 25),

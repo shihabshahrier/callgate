@@ -431,7 +431,9 @@ mod tests {
             } else {
                 format!("x = {}", "(".repeat(1024 * 1024 - 4))
             };
-            let read = on_stack(crate::STACK_BYTES, move || FutureCalls::of(&code).ranges.len());
+            let read = on_stack(crate::STACK_BYTES, move || {
+                FutureCalls::of(&code).ranges.len()
+            });
             std::hint::black_box(read);
             let status = std::fs::read_to_string("/proc/self/status").expect("status");
             let peak = status

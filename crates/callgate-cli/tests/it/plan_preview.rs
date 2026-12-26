@@ -2509,7 +2509,9 @@ async fn exe_003_a_script_past_a_pre_scan_bound_ends_alike_with_or_without_a_pla
             let mut finished: Vec<Value> = crate::support::journal_entries(setup.path())
                 .await
                 .into_iter()
-                .filter(|e| e.kind == callgate_journal::EntryKind::RunFinished && e.run_id == run_id)
+                .filter(|e| {
+                    e.kind == callgate_journal::EntryKind::RunFinished && e.run_id == run_id
+                })
                 .map(|e| e.data)
                 .collect();
             assert_eq!(finished.len(), 1, "{at}: {finished:?}");
@@ -2526,6 +2528,9 @@ async fn exe_003_a_script_past_a_pre_scan_bound_ends_alike_with_or_without_a_pla
                 fields.remove(differs);
             }
         }
-        assert_eq!(ends[0].2, ends[1].2, "{shape}: the two runs end differently");
+        assert_eq!(
+            ends[0].2, ends[1].2,
+            "{shape}: the two runs end differently"
+        );
     }
 }
