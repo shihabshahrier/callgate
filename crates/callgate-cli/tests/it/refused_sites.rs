@@ -31,11 +31,12 @@ const RESUME_KEY: &str = "cmVzdW1lLWtleS1hcHAtMDA1LXRlc3RzLTMyLWJ5dGU=";
 
 /// `look` and `write_file` allowed, `pay` denied, `drop` matched by no
 /// rule, and `move` denied to one account only, so a `move` to an account
-/// known only when the script runs is decided then.
+/// known only when the script runs is decided then. `send` asks. Every call
+/// to `drop_table` matches two rules, and the second decides.
 const POLICY: &str = r#"
 [[rule]]
 id      = "reads"
-tools   = ["bank.look", "bank.write_file", "bank.move"]
+tools   = ["bank.look", "bank.write_file", "bank.move", "bank.drop_table"]
 verdict = "allow"
 
 [[rule]]
@@ -48,6 +49,16 @@ reason  = "Payments are made by a person."
 id      = "not-to-mallory"
 tools   = ["bank.move"]
 when    = 'args.to == "mallory"'
+verdict = "deny"
+
+[[rule]]
+id      = "sends-ask"
+tools   = ["bank.send"]
+verdict = "ask"
+
+[[rule]]
+id      = "no-dropped-tables"
+tools   = ["bank.drop_table"]
 verdict = "deny"
 "#;
 
@@ -67,9 +78,17 @@ impl Setup {
                                                   "note": {"type": "string"},
                                                   "path": {"type": "string"}}}})
         };
-        let tools: Vec<Value> = ["look", "pay", "drop", "move", "write_file"]
-            .map(tool)
-            .to_vec();
+        let tools: Vec<Value> = [
+            "look",
+            "pay",
+            "drop",
+            "move",
+            "write_file",
+            "send",
+            "drop_table",
+        ]
+        .map(tool)
+        .to_vec();
         let bank = StdioMock::new(
             &Scenario::from_json(
                 &json!({"name": "bank",
@@ -223,6 +242,25 @@ fn refused_sites(entries: &[(&str, Value)]) -> Vec<Value> {
     sites
 }
 
+async fn store(dir: &Path) -> sqlx::SqlitePool {
+    sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(dir.join("journal.db")))
+        .await
+        .expect("open the store")
+}
+
+/// The denials counted in every conversation the store holds.
+async fn conversation_denials(dir: &Path) -> i64 {
+    let pool = store(dir).await;
+    let denials = sqlx::query_scalar("SELECT COALESCE(SUM(denials), 0) FROM conversations")
+        .fetch_one(&pool)
+        .await
+        .expect("the conversations");
+    pool.close().await;
+    denials
+}
+
 fn args_hash(arguments: &Value) -> String {
     callgate_gate::args_hash(arguments).to_string()
 }
@@ -238,8 +276,35 @@ async fn app_001_a_script_refused_for_a_certain_deny_journals_the_site_and_its_r
         .await;
     let (run_id, entries) = the_run(&setup).await;
 
+    // Criterion 2: the answer is as it was, whole.
     assert_eq!(
-        refused_sites(&entries),
+        answer,
+        json!({
+            "content": [{"type": "text", "text":
+                "denied: The script was not run: its call to `bank.pay` on line 2 is not allowed \
+                 by rule `no-pay`. Payments are made by a person. Rewrite the script without that \
+                 call, or ask the user."}],
+            "isError": true,
+            "resultType": "complete",
+            "structuredContent": {
+                "code": "denied",
+                "message": "The script was not run: its call to `bank.pay` on line 2 is not \
+                            allowed by rule `no-pay`.",
+                "reason": "Payments are made by a person.",
+                "next": "Rewrite the script without that call, or ask the user.",
+                "details": {"run_id": run_id, "tool": "bank.pay", "rule": "no-pay",
+                            "line": 2, "column": 5},
+            },
+        }),
+        "{answer}"
+    );
+    let mut sites = refused_sites(&entries);
+    let hash = sites[0]
+        .as_object_mut()
+        .and_then(|site| site.remove("policy_hash"));
+    assert!(hash.is_some_and(|hash| hash.is_string()), "{sites:?}");
+    assert_eq!(
+        sites,
         [json!({
             "tool": "bank.pay",
             "arguments": {"to": "mallory"},
@@ -256,17 +321,10 @@ async fn app_001_a_script_refused_for_a_certain_deny_journals_the_site_and_its_r
             "literal": true,
         })]
     );
-    // Criterion 2: the answer is as it was, and nothing ran.
-    assert_eq!(answer["structuredContent"]["code"], "denied", "{answer}");
-    let text = answer["content"][0]["text"].as_str().expect("text");
-    assert!(
-        text.starts_with(
-            "denied: The script was not run: its call to `bank.pay` on line 2 is not allowed by \
-             rule `no-pay`. Payments are made by a person."
-        ),
-        "{text}"
-    );
+    // Criterion 2: nothing ran.
     assert_eq!(setup.calls(), 0, "a call was sent");
+    // One denial in the script's conversation, as before (APP-008).
+    assert_eq!(conversation_denials(setup.path()).await, 1);
 
     // Criterion 3.
     let (document, shown) = setup.shown(&run_id);
@@ -338,6 +396,8 @@ async fn app_001_a_script_refused_for_a_protected_path_journals_the_site() {
         "{answer}"
     );
     assert_eq!(setup.calls(), 0, "a call was sent");
+    // A call refused before the gate never counts (gate.md).
+    assert_eq!(conversation_denials(setup.path()).await, 0);
     let (_, shown) = setup.shown(&run_id);
     assert!(
         shown
@@ -422,6 +482,127 @@ async fn app_001_refused_sites_are_recorded_up_to_what_a_plan_lists() {
     );
 }
 
+/// Exactly as many as are recorded: every site has its record, and none says
+/// that more were left out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_001_as_many_refused_sites_as_are_recorded_leave_none_out() {
+    let setup = Setup::new();
+    setup.run(&"bank.pay(to='mallory')\n".repeat(256)).await;
+    let (run_id, entries) = the_run(&setup).await;
+    let sites = refused_sites(&entries);
+    assert_eq!(sites.len(), 256);
+    assert!(
+        sites.iter().all(|site| site.get("more").is_none()),
+        "{:?}",
+        sites.last()
+    );
+    let (_, shown) = setup.shown(&run_id);
+    assert!(!shown.contains("more)"), "{shown}");
+}
+
+/// Only what refused the script has a record. Beside a certain deny and a
+/// protected path, a site that asks and one whose verdict depends on a value
+/// known only when the script runs have none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_001_only_the_sites_that_refused_the_script_are_journaled() {
+    let setup = Setup::new();
+    setup
+        .run(
+            "who = bank.look()\n\
+             bank.send(to='x')\n\
+             bank.move(to=who)\n\
+             bank.write_file(path='callgate.toml', note='x')\n\
+             bank.pay(to='mallory')\n",
+        )
+        .await;
+    let (_, entries) = the_run(&setup).await;
+    let sites = refused_sites(&entries);
+    let seen: Vec<_> = sites
+        .iter()
+        .map(|site| (site["tool"].as_str(), site["code"].as_str()))
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            (Some("bank.write_file"), Some("protected_path")),
+            (Some("bank.pay"), Some("denied")),
+        ]
+    );
+}
+
+/// `rules` holds every rule that matched, not only the one that decided.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_001_a_refused_site_names_every_rule_that_matched() {
+    let setup = Setup::new();
+    setup.run("bank.drop_table(to='x')\n").await;
+    let (_, entries) = the_run(&setup).await;
+    let sites = refused_sites(&entries);
+    assert_eq!(sites.len(), 1, "{sites:?}");
+    assert_eq!(sites[0]["rules"], json!(["no-dropped-tables", "reads"]));
+    assert_eq!(sites[0]["rule"], "no-dropped-tables");
+}
+
+/// A rule's id means nothing without the policy it is in: the record holds
+/// the policy's hash, the one a `decision` under the same policy holds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_001_a_refused_site_holds_its_policys_hash() {
+    let setup = Setup::new();
+    setup.run("bank.look()\n").await;
+    setup.run("bank.pay(to='mallory')\n").await;
+    let entries = journal_entries(setup.path()).await;
+    let of = |kind: &str| {
+        let found: Vec<Value> = entries
+            .iter()
+            .filter(|entry| entry.kind.as_str() == kind)
+            .map(|entry| entry.data["policy_hash"].clone())
+            .collect();
+        assert_eq!(found.len(), 1, "{kind}: {found:?}");
+        found[0].clone()
+    };
+    assert!(of("decision").is_string());
+    assert_eq!(of("site_refused"), of("decision"));
+}
+
+/// A refused script ends `denied` only once each of its records is stored.
+/// Here the store takes none of them, while every other write works: the
+/// run ends `journal_error`, the script never runs, and no run reads as a
+/// clean `denied` with a part of its sites.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_001_a_run_whose_refused_sites_are_not_stored_does_not_end_denied() {
+    let setup = Setup::new();
+    // The store, made by a run that has nothing refused.
+    setup.run("print('hello')\n").await;
+    let first = the_run(&setup).await.0;
+    let pool = store(setup.path()).await;
+    sqlx::query(
+        "CREATE TRIGGER no_sites BEFORE INSERT ON journal_entries \
+         WHEN NEW.kind = 'site_refused' BEGIN SELECT RAISE(ABORT, 'no sites'); END",
+    )
+    .execute(&pool)
+    .await
+    .expect("the trigger");
+    pool.close().await;
+
+    let answer = setup.run("bank.pay(to='mallory')\n").await;
+    assert_eq!(
+        answer["structuredContent"]["code"], "journal_error",
+        "{answer}"
+    );
+    assert_eq!(answer["isError"], true, "{answer}");
+    assert_eq!(setup.calls(), 0, "a call was sent");
+    let entries = journal_entries(setup.path()).await;
+    let ends: Vec<&Value> = entries
+        .iter()
+        .filter(|entry| entry.run_id != first && entry.kind.as_str() == "run_finished")
+        .map(|entry| &entry.data)
+        .collect();
+    assert_eq!(ends.len(), 1, "{ends:?}");
+    assert_eq!(ends[0]["code"], "journal_error", "{ends:?}");
+    assert_ne!(ends[0]["status"], "denied", "{ends:?}");
+    // The run did not end denied, so it is no denial of its conversation.
+    assert_eq!(conversation_denials(setup.path()).await, 0);
+}
+
 /// Criterion 6: a site whose verdict depends on a value known only when the
 /// script runs refuses nothing at preview, and has no such record.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -440,10 +621,11 @@ async fn app_001_a_site_decided_when_it_runs_has_no_refused_record() {
     assert!(document.get("refused_sites").is_none(), "{document}");
 }
 
-/// Criterion 6: a refused site's record is redacted as a call's is. A value
-/// under a redacted path and a loaded secret are in no entry, and the
-/// arguments are bound by a MAC, never by a hash a guess could be checked
-/// against.
+/// Criterion 6: a refused site's record is redacted as a call's is. A loaded
+/// secret is in no entry of the run. A value under a redacted path is in no
+/// `site_refused` record; the script itself keeps it, since `[journal]
+/// redact` names arguments of calls (#512). The arguments are bound by a
+/// MAC, never by a hash a guess could be checked against.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn jrn_001_a_refused_sites_record_holds_no_secret() {
     let setup = Setup::new();
@@ -458,7 +640,10 @@ async fn jrn_001_a_refused_sites_record_holds_no_secret() {
     assert_eq!(sites.len(), 1, "{sites:?}");
     let text = sites[0].to_string();
     assert!(!text.contains(card), "the card: {text}");
-    assert!(!text.contains(APPROVAL_KEY), "a loaded secret: {text}");
+    for (kind, data) in &entries {
+        let data = data.to_string();
+        assert!(!data.contains(APPROVAL_KEY), "a loaded secret in {kind}");
+    }
     assert_eq!(sites[0]["arguments"]["to"], "mallory", "{text}");
     assert_eq!(sites[0]["redacted"], true, "{text}");
     assert!(sites[0]["args_mac"].is_string(), "{text}");
