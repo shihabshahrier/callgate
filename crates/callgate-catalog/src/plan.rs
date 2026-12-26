@@ -1579,13 +1579,18 @@ mod tests {
 
     /// D3 (condition 3 of the ruling): a flat list of 20,000 items is not
     /// deep, so it is not `TooLong` any more: its plan is extracted, in
-    /// bounded time.
+    /// bounded time. Each item is an operator (`a + 1`), four tokens with
+    /// its comma, so the script is within the token bound (#567).
     #[test]
     fn app_001_a_flat_list_of_20000_items_is_extracted() {
         let tools = shop();
         let flat = format!(
             "items = [{}]\nshop.refund(order='o-1', amount=len(items))\n",
-            "f(a.b) + 1, ".repeat(20_000)
+            "a + 1, ".repeat(20_000)
+        );
+        assert_eq!(
+            callgate_proto::prescan::prescan(&flat, &Bounds::PLAN),
+            Ok(())
         );
         let began = std::time::Instant::now();
         let plan = extract(&flat, &tools).expect("extracted");
