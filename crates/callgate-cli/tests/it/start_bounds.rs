@@ -229,8 +229,9 @@ async fn held_in(setup: Setup, hold: &str, named: &str) {
             "{step}: serve held no process when held"
         );
     }
-    // By the sweep, the script workers are warmed beside the schema worker.
-    let sweep_checked = step == "sweep";
+    // By code mode's sweep, the script workers are warmed beside the schema
+    // worker; passthrough warms none.
+    let sweep_checked = step == "sweep" && !matches!(setup, Setup::Passthrough);
     // What `serve` starts, read until it exits: workers start in spawned
     // tasks, after the hold has begun (the architect's read of #562).
     let exit_by = held_at + Duration::from_millis(LIMIT_MS) + Duration::from_secs(30);
