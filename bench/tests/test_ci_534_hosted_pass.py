@@ -78,9 +78,14 @@ def test_ci_534_the_workspace_is_compiled_once_and_the_shards_run_its_archive() 
         runs = "\n".join(s.get("run", "") for s in job["steps"])
         assert "cargo build" not in runs and "cargo test" not in runs, name
         assert "cargo insta" not in runs, name
-    shard = "\n".join(s.get("run", "") for s in jobs["test"]["steps"])
+    steps = jobs["test"]["steps"]
+    shard = "\n".join(s.get("run", "") for s in steps)
     assert "--archive-file" in shard
-    assert "--partition hash:${{ matrix.shard }}/${{ strategy.job-total }}" in shard
+    # The shard comes in through the environment, not expanded into the
+    # command (zizmor's template-injection audit).
+    assert '--partition "hash:$SHARD"' in shard
+    run = next(s for s in steps if '--partition "hash:$SHARD"' in s.get("run", ""))
+    assert run["env"]["SHARD"] == "${{ matrix.shard }}/${{ strategy.job-total }}"
     assert "nextest-shard-config.py" in shard
 
 
