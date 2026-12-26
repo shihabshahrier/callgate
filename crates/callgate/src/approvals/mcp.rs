@@ -441,11 +441,13 @@ pub(crate) trait Resume: Send + Sync {
     }
 
     /// The answer kept for stored run `run_id`, which waited on request
-    /// `approval_id`, when it ended `unknown_outcome` (#478): a call of it
-    /// went out and what it did is not known, which a retry with an old
-    /// state is told rather than how its request was decided. Given to
-    /// `from`, whose conversations it joins. `None` for any other run.
-    async fn unknown_end(
+    /// `approval_id`, when its end is not how that request was decided: it
+    /// ended `unknown_outcome` (#478), a call of it out and what it did not
+    /// known, or before it took the request's decision (#435, part 4). A
+    /// retry with an old state is told so rather than how its request was
+    /// decided. Given to `from`, whose conversations it joins. `None` for
+    /// any other run.
+    async fn own_end(
         &self,
         _run_id: &str,
         _approval_id: &str,
@@ -883,7 +885,8 @@ impl Approver {
 
     /// What a retry with a stored run's state gets when it neither goes on
     /// with the run nor finds a call kept for it: the run's own answer when
-    /// it ended `unknown_outcome` ([`Resume::unknown_end`], #478), and how
+    /// it ended before it took the decision, or `unknown_outcome`
+    /// ([`Resume::own_end`]; #478, and part 4 of #435), and how
     /// request `id` [`ended`](Self::ended) otherwise.
     async fn ended_run(
         &self,
@@ -894,7 +897,7 @@ impl Approver {
         now_ms: u64,
     ) -> CallToolResult {
         if let (Some(resume), Some(run_id)) = (resume, run_id)
-            && let Some(answer) = resume.unknown_end(run_id, id, from).await
+            && let Some(answer) = resume.own_end(run_id, id, from).await
         {
             return answer;
         }

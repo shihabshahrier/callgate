@@ -255,7 +255,17 @@ impl SuspendedRow {
             lease_until_ms: self.lease_until_ms,
         }
     }
+
+    /// What tells this row from every other its run was stored in, for
+    /// [`SuspendedStore::not_running`]: the nonce its sealed state begins
+    /// with, drawn anew each time the run is stored. No clock is in it.
+    pub fn mark(&self) -> &[u8] {
+        &self.sealed[..self.sealed.len().min(MARK_BYTES)]
+    }
 }
+
+/// The length of a [`SuspendedRow::mark`]: a sealed row's nonce.
+const MARK_BYTES: usize = crate::results::NONCE_BYTES;
 
 /// The claim a stored run's end is kept under (rule 3 of B of the
 /// architect's review of #396): who claimed the row, and until when, as
@@ -291,9 +301,14 @@ pub struct AlsoWaits {
 /// Where suspended runs are kept.
 #[async_trait]
 pub trait SuspendedStore: Send + Sync {
-    /// Stores `row` for its run, in place of an earlier row of the run (a
-    /// later ask of a resumed run). The row is stored unclaimed.
-    async fn put_suspended(&self, row: &SuspendedRow) -> Result<(), StoreError>;
+    /// Stores `row` for its run, unclaimed: the run's first row, or in
+    /// place of the one it is stored in, only under the storer's own claim
+    /// (#435, part 1). The claim is `row`'s, as its claim left it: `taken`,
+    /// its `claimer` and `lease_until_ms`. `false`, and nothing stored,
+    /// when a row of the run is there that this claim does not hold, or
+    /// that holds an answer; or when `row` names a claim and the run has no
+    /// row, which whoever ended the run removed.
+    async fn put_suspended(&self, row: &SuspendedRow) -> Result<bool, StoreError>;
 
     /// Run `run_id`'s row, claimed or not, without claiming it.
     async fn suspended(&self, run_id: &str) -> Result<Option<SuspendedRow>, StoreError>;
@@ -449,14 +464,28 @@ pub trait SuspendedStore: Send + Sync {
     /// changed, and drops one whose run keeps no refusal.
     async fn set_refusal_end(&self, run_id: &str, until_ms: Option<u64>) -> Result<(), StoreError>;
 
-    /// Removes run `run_id`'s row: a run that ended on its request's
-    /// refusal, which the journal records (A8 of the review of #280). Its
-    /// script key goes with it; its joins stay, for `runs show`.
-    async fn delete_suspended(&self, run_id: &str) -> Result<(), StoreError>;
+    /// Removes run `run_id`'s row, for a claimer that ended its run or found
+    /// it ended with nothing to keep (A8 of the review of #280), by
+    /// compare-and-set on its claim `held`, while the row keeps no answer:
+    /// `true` when it was removed. A claimer whose row another claim took
+    /// removes nothing, and neither does any claimer once an answer is kept
+    /// (#435; [`take_kept`](Self::take_kept) removes such a row). Its script
+    /// key goes with it; its joins stay, for `runs show`.
+    async fn delete_suspended(&self, run_id: &str, held: &Held) -> Result<bool, StoreError>;
 
     /// Marks run `run_id`'s row as run by no process: its run suspended or
     /// ended, so a sweep may end it at once ([`SuspendedRow::live_until_ms`]).
-    async fn not_running(&self, run_id: &str) -> Result<(), StoreError>;
+    /// Only the row as the caller stored it: waiting on `approval_id`, with
+    /// the sealed state whose [`SuspendedRow::mark`] is `mark`. One stored
+    /// again since is a newer claimer's, whose run may still run, also when
+    /// it waits on the same request (#435, criterion 12), and its state was
+    /// sealed anew.
+    async fn not_running(
+        &self,
+        run_id: &str,
+        approval_id: &str,
+        mark: &[u8],
+    ) -> Result<(), StoreError>;
 
     /// Keeps `script`, the script key of its run's row (#341), in place of
     /// an earlier one of the run.
@@ -466,12 +495,13 @@ pub trait SuspendedStore: Send + Sync {
     /// `row` (with its other requests), its script key `script` when it has
     /// one, and its new requests `approvals`. No request is then stored
     /// whose run is not, and no stored run lacks its requests or its key.
+    /// `false`, and nothing stored, as for [`put_suspended`](Self::put_suspended).
     async fn store_waiting(
         &self,
         row: &SuspendedRow,
         script: Option<&SuspendedScript>,
         approvals: &[crate::approvals::ApprovalRow],
-    ) -> Result<(), StoreError>;
+    ) -> Result<bool, StoreError>;
 
     /// The runs of `user` whose script key is `conversation` and
     /// `script_mac`, that are stored and wait (no final answer kept), by
@@ -643,16 +673,13 @@ pub(crate) type MemoryScripts = HashMap<String, SuspendedScript>;
 
 #[async_trait]
 impl SuspendedStore for MemoryStore {
-    async fn put_suspended(&self, row: &SuspendedRow) -> Result<(), StoreError> {
-        let row = SuspendedRow {
-            taken: false,
-            answer: None,
-            claimer: None,
-            lease_until_ms: 0,
-            ..row.clone()
-        };
-        self.suspended_rows().insert(row.run_id.clone(), row);
-        Ok(())
+    async fn put_suspended(&self, row: &SuspendedRow) -> Result<bool, StoreError> {
+        let mut rows = self.suspended_rows();
+        if !may_store(rows.get(&row.run_id), row) {
+            return Ok(false);
+        }
+        rows.insert(row.run_id.clone(), unclaimed_row(row));
+        Ok(true)
     }
 
     async fn give_back(&self, run_id: &str, held: &Held) -> Result<bool, StoreError> {
@@ -759,11 +786,18 @@ impl SuspendedStore for MemoryStore {
         Ok(self.suspended_rows().get(run_id).cloned())
     }
 
-    async fn delete_suspended(&self, run_id: &str) -> Result<(), StoreError> {
-        self.suspended_rows().remove(run_id);
+    async fn delete_suspended(&self, run_id: &str, held: &Held) -> Result<bool, StoreError> {
+        let mut rows = self.suspended_rows();
+        if !rows
+            .get(run_id)
+            .is_some_and(|row| holds(row, held) && row.answer.is_none())
+        {
+            return Ok(false);
+        }
+        rows.remove(run_id);
         self.suspended_scripts().remove(run_id);
         self.suspended_refusals().remove(run_id);
-        Ok(())
+        Ok(true)
     }
 
     async fn put_script(&self, script: &SuspendedScript) -> Result<(), StoreError> {
@@ -777,7 +811,7 @@ impl SuspendedStore for MemoryStore {
         row: &SuspendedRow,
         script: Option<&SuspendedScript>,
         approvals: &[crate::approvals::ApprovalRow],
-    ) -> Result<(), StoreError> {
+    ) -> Result<bool, StoreError> {
         // Under one hold of every table it writes, checked before any
         // write, so it stores all or nothing.
         let mut rows = self.suspended_rows();
@@ -792,16 +826,10 @@ impl SuspendedStore for MemoryStore {
                 stored.approval_id
             )));
         }
-        rows.insert(
-            row.run_id.clone(),
-            SuspendedRow {
-                taken: false,
-                answer: None,
-                claimer: None,
-                lease_until_ms: 0,
-                ..row.clone()
-            },
-        );
+        if !may_store(rows.get(&row.run_id), row) {
+            return Ok(false);
+        }
+        rows.insert(row.run_id.clone(), unclaimed_row(row));
         if let Some(script) = script {
             scripts.insert(script.run_id.clone(), script.clone());
         }
@@ -810,7 +838,7 @@ impl SuspendedStore for MemoryStore {
                 .rows
                 .insert(approval.approval_id.clone(), approval.clone());
         }
-        Ok(())
+        Ok(true)
     }
 
     async fn waiting_scripts(
@@ -945,8 +973,17 @@ impl SuspendedStore for MemoryStore {
         Ok(joins)
     }
 
-    async fn not_running(&self, run_id: &str) -> Result<(), StoreError> {
-        if let Some(row) = self.suspended_rows().get_mut(run_id) {
+    async fn not_running(
+        &self,
+        run_id: &str,
+        approval_id: &str,
+        mark: &[u8],
+    ) -> Result<(), StoreError> {
+        if let Some(row) = self
+            .suspended_rows()
+            .get_mut(run_id)
+            .filter(|row| row.approval_id == approval_id && row.mark() == mark)
+        {
             row.live_until_ms = 0;
         }
         Ok(())
@@ -1031,11 +1068,52 @@ impl MemoryStore {
     }
 }
 
+/// Whether run `run_id`'s row is taken under the claim `held`, exactly:
+/// its claimer and its lease, whatever the time. Read on `connection`,
+/// whose transaction holds the write lock.
+pub(crate) async fn still_held_on(
+    connection: &mut sqlx::SqliteConnection,
+    run_id: &str,
+    held: &Held,
+) -> Result<bool, StoreError> {
+    let found: Option<i64> = sqlx::query_scalar(
+        "SELECT 1 FROM suspended
+         WHERE run_id = ?1 AND taken = 1 AND claimer = ?2 AND lease_until_ms = ?3",
+    )
+    .bind(run_id)
+    .bind(&held.claimer)
+    .bind(int(held.lease_until_ms))
+    .fetch_optional(&mut *connection)
+    .await
+    .map_err(sql)?;
+    Ok(found.is_some())
+}
+
 /// Whether `row` is taken under the claim `held`.
-fn holds(row: &SuspendedRow, held: &Held) -> bool {
+pub(crate) fn holds(row: &SuspendedRow, held: &Held) -> bool {
     row.taken
         && row.claimer.as_deref() == Some(held.claimer.as_str())
         && row.lease_until_ms == held.lease_until_ms
+}
+
+/// Whether `row` may be stored for its run, whose row is `stored` now
+/// ([`SuspendedStore::put_suspended`]).
+fn may_store(stored: Option<&SuspendedRow>, row: &SuspendedRow) -> bool {
+    match stored {
+        None => !row.taken,
+        Some(stored) => row.taken && stored.answer.is_none() && holds(stored, &row.held()),
+    }
+}
+
+/// `row` as it is stored: claimed by nobody, with no answer.
+fn unclaimed_row(row: &SuspendedRow) -> SuspendedRow {
+    SuspendedRow {
+        taken: false,
+        answer: None,
+        claimer: None,
+        lease_until_ms: 0,
+        ..row.clone()
+    }
 }
 
 /// When a claim made at `now_ms` of a row whose lease is measured by
@@ -1161,14 +1239,19 @@ impl SqliteStore {
 
 #[async_trait]
 impl SuspendedStore for SqliteStore {
-    async fn put_suspended(&self, row: &SuspendedRow) -> Result<(), StoreError> {
+    async fn put_suspended(&self, row: &SuspendedRow) -> Result<bool, StoreError> {
         let _turn = self.write_turn().await?;
         // The row and its other requests together, in place of the run's
         // earlier ones.
         let mut transaction = self.pool().begin().await.map_err(sql)?;
-        put_row_on(&mut transaction, row).await?;
+        if !put_row_on(&mut transaction, row).await? {
+            // Ended here, not left to the drop: the write lock is let go
+            // before this returns, as in `claim_suspended`.
+            transaction.rollback().await.map_err(sql)?;
+            return Ok(false);
+        }
         transaction.commit().await.map_err(sql)?;
-        Ok(())
+        Ok(true)
     }
 
     async fn suspended(&self, run_id: &str) -> Result<Option<SuspendedRow>, StoreError> {
@@ -1297,14 +1380,35 @@ impl SuspendedStore for SqliteStore {
         self.claim_to_end_where(run_id, claim, true).await
     }
 
-    async fn delete_suspended(&self, run_id: &str) -> Result<(), StoreError> {
+    async fn delete_suspended(&self, run_id: &str, held: &Held) -> Result<bool, StoreError> {
         let _turn = self.write_turn().await?;
-        let mut transaction = self.pool().begin().await.map_err(sql)?;
+        // The write lock first, so the row's delete, which compares the
+        // claim, and its other tables' are one step.
+        let mut transaction = self
+            .pool()
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(sql)?;
+        let removed = sqlx::query(
+            "DELETE FROM suspended
+             WHERE run_id = ?1 AND taken = 1 AND claimer = ?2 AND lease_until_ms = ?3
+               AND answer IS NULL",
+        )
+        .bind(run_id)
+        .bind(&held.claimer)
+        .bind(int(held.lease_until_ms))
+        .execute(&mut *transaction)
+        .await
+        .map_err(sql)?
+        .rows_affected();
+        if removed == 0 {
+            transaction.rollback().await.map_err(sql)?;
+            return Ok(false);
+        }
         for statement in [
             "DELETE FROM suspended_requests WHERE run_id = ?1",
             "DELETE FROM suspended_scripts WHERE run_id = ?1",
             "DELETE FROM suspended_refusals WHERE run_id = ?1",
-            "DELETE FROM suspended WHERE run_id = ?1",
         ] {
             sqlx::query(statement)
                 .bind(run_id)
@@ -1313,7 +1417,7 @@ impl SuspendedStore for SqliteStore {
                 .map_err(sql)?;
         }
         transaction.commit().await.map_err(sql)?;
-        Ok(())
+        Ok(true)
     }
 
     async fn give_back(&self, run_id: &str, held: &Held) -> Result<bool, StoreError> {
@@ -1366,13 +1470,24 @@ impl SuspendedStore for SqliteStore {
         Ok(widened)
     }
 
-    async fn not_running(&self, run_id: &str) -> Result<(), StoreError> {
+    async fn not_running(
+        &self,
+        run_id: &str,
+        approval_id: &str,
+        mark: &[u8],
+    ) -> Result<(), StoreError> {
         let _turn = self.write_turn().await?;
-        sqlx::query("UPDATE suspended SET live_until_ms = 0 WHERE run_id = ?1")
-            .bind(run_id)
-            .execute(self.pool())
-            .await
-            .map_err(sql)?;
+        sqlx::query(
+            "UPDATE suspended SET live_until_ms = 0
+             WHERE run_id = ?1 AND approval_id = ?2 AND substr(sealed, 1, ?4) = ?3",
+        )
+        .bind(run_id)
+        .bind(approval_id)
+        .bind(mark)
+        .bind(i64::try_from(MARK_BYTES).unwrap_or(i64::MAX))
+        .execute(self.pool())
+        .await
+        .map_err(sql)?;
         Ok(())
     }
 
@@ -1477,14 +1592,19 @@ impl SuspendedStore for SqliteStore {
         row: &SuspendedRow,
         script: Option<&SuspendedScript>,
         approvals: &[crate::approvals::ApprovalRow],
-    ) -> Result<(), StoreError> {
+    ) -> Result<bool, StoreError> {
         let _turn = self.write_turn().await?;
         let mut transaction = self
             .pool()
             .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(sql)?;
-        put_row_on(&mut transaction, row).await?;
+        if !put_row_on(&mut transaction, row).await? {
+            // Ended here, not left to the drop: the write lock is let go
+            // before this returns, as in `claim_suspended`.
+            transaction.rollback().await.map_err(sql)?;
+            return Ok(false);
+        }
         if let Some(script) = script {
             put_script_on(&mut transaction, script).await?;
         }
@@ -1492,7 +1612,7 @@ impl SuspendedStore for SqliteStore {
             crate::approvals::insert_approval_on(&mut transaction, approval).await?;
         }
         transaction.commit().await.map_err(sql)?;
-        Ok(())
+        Ok(true)
     }
 
     async fn waiting_scripts(
@@ -1684,31 +1804,52 @@ pub(crate) async fn joins_in(
 
 /// Stores `row` and its other requests on `connection`, in place of the
 /// run's earlier ones: inside the caller's transaction.
+/// `false`, and nothing written, when the store may not hold it
+/// ([`SuspendedStore::put_suspended`]).
 async fn put_row_on(
     connection: &mut sqlx::SqliteConnection,
     row: &SuspendedRow,
-) -> Result<(), StoreError> {
-    sqlx::query(
-        "INSERT INTO suspended
+) -> Result<bool, StoreError> {
+    let query = if row.taken {
+        // Again, under the storer's claim alone.
+        sqlx::query(
+            "UPDATE suspended SET
+                 user = ?2, approval_id = ?3, sequence = ?4, taken = 0, sealed = ?5,
+                 answer = NULL, wall_ms = ?6, claimer = NULL, lease_until_ms = 0,
+                 live_until_ms = ?7
+             WHERE run_id = ?1 AND taken = 1 AND claimer = ?8 AND lease_until_ms = ?9
+               AND answer IS NULL",
+        )
+    } else {
+        // The run's first row.
+        sqlx::query(
+            "INSERT INTO suspended
                  (run_id, user, approval_id, sequence, taken, sealed, wall_ms, lease_until_ms,
                   live_until_ms)
              VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6, 0, ?7)
-             ON CONFLICT (run_id) DO UPDATE SET
-                 user = excluded.user, approval_id = excluded.approval_id,
-                 sequence = excluded.sequence, taken = 0, sealed = excluded.sealed,
-                 answer = NULL, wall_ms = excluded.wall_ms, claimer = NULL,
-                 lease_until_ms = 0, live_until_ms = excluded.live_until_ms",
-    )
-    .bind(&row.run_id)
-    .bind(&row.user)
-    .bind(&row.approval_id)
-    .bind(sequence_of(row.sequence)?)
-    .bind(&row.sealed)
-    .bind(int(row.wall_ms))
-    .bind(int(row.live_until_ms))
-    .execute(&mut *connection)
-    .await
-    .map_err(sql)?;
+             ON CONFLICT (run_id) DO NOTHING",
+        )
+    };
+    let mut query = query
+        .bind(&row.run_id)
+        .bind(&row.user)
+        .bind(&row.approval_id)
+        .bind(sequence_of(row.sequence)?)
+        .bind(&row.sealed)
+        .bind(int(row.wall_ms))
+        .bind(int(row.live_until_ms));
+    if row.taken {
+        let held = row.held();
+        query = query.bind(held.claimer).bind(int(held.lease_until_ms));
+    }
+    let stored = query
+        .execute(&mut *connection)
+        .await
+        .map_err(sql)?
+        .rows_affected();
+    if stored == 0 {
+        return Ok(false);
+    }
     sqlx::query("DELETE FROM suspended_requests WHERE run_id = ?1")
         .bind(&row.run_id)
         .execute(&mut *connection)
@@ -1726,7 +1867,7 @@ async fn put_row_on(
         .await
         .map_err(sql)?;
     }
-    Ok(())
+    Ok(true)
 }
 
 /// Stores `script` on `connection`, in place of the run's earlier key.
@@ -1980,11 +2121,14 @@ mod tests {
                 .expect("kept")
                 .taken
         );
-        // The run's next ask stores a new row, unclaimed.
-        store
-            .put_suspended(&row("run_1", "apr_2"))
-            .await
-            .expect("put");
+        // The run's next ask stores a new row, unclaimed, under the claim
+        // its storer holds (#435, part 1).
+        assert!(
+            store
+                .put_suspended(&claimed(row("run_1", "apr_2"), "srv_a", 10))
+                .await
+                .expect("put")
+        );
         assert_eq!(
             store
                 .take_suspended("run_1", "apr_2", &at(20))
@@ -2018,9 +2162,10 @@ mod tests {
                 .expect("take"),
             None
         );
-        // The run's answer stays with its row, for every later resume; a
-        // new ask clears it. It is kept under the claim that took the row
-        // (B of the architect's review of #396).
+        // The run's answer stays with its row, for every later resume, and
+        // no store of the run writes over it, not even its own claimer's
+        // (#435, criterion 2). It is kept under the claim that took the
+        // row (B of the architect's review of #396).
         let held = claimed(row("run_1", "apr_2"), "srv_b", lease).held();
         assert!(
             store
@@ -2030,12 +2175,15 @@ mod tests {
         );
         let kept = store.suspended("run_1").await.expect("peek").expect("kept");
         assert_eq!(kept.answer.as_deref(), Some(&b"ANSWER"[..]));
-        store
-            .put_suspended(&row("run_1", "apr_3"))
-            .await
-            .expect("put");
+        for again in [
+            row("run_1", "apr_3"),
+            claimed(row("run_1", "apr_3"), "srv_b", lease),
+        ] {
+            assert!(!store.put_suspended(&again).await.expect("put"));
+        }
         let kept = store.suspended("run_1").await.expect("peek").expect("kept");
-        assert_eq!(kept.answer, None);
+        assert_eq!(kept.answer.as_deref(), Some(&b"ANSWER"[..]));
+        assert_eq!(kept.approval_id, "apr_2");
         // A run with no row keeps none.
         assert!(
             !store
@@ -2717,7 +2865,9 @@ mod tests {
             .expect("list");
         assert_eq!(two.len(), 2);
 
-        store.delete_suspended("run_1").await.expect("delete");
+        let held = end_claim(store, "run_1").await;
+        let removed = store.delete_suspended("run_1", &held).await;
+        assert!(removed.expect("delete"), "the row stayed");
         let found = store
             .waiting_scripts("local", "c1", "m1")
             .await
@@ -2970,7 +3120,7 @@ mod tests {
                 .await
                 .expect("answer")
         );
-        store.delete_suspended("run_3").await.expect("delete");
+        assert!(store.take_kept("run_3", b"no").await.expect("take"));
         assert!(store.take_kept("run_1", b"no").await.expect("take"));
         assert_eq!(
             store.refusals_due(u64::MAX, 10).await.expect("due"),
@@ -3344,7 +3494,10 @@ mod tests {
             let _held = store.write_turn().await.expect("the turn");
             let begun = std::time::Instant::now();
             assert!(
-                store.not_running("run_1").await.is_err(),
+                store
+                    .not_running("run_1", "apr_1", live.mark())
+                    .await
+                    .is_err(),
                 "the row was marked while the store's writer held the turn"
             );
             let took = begun.elapsed();
@@ -3356,8 +3509,302 @@ mod tests {
         }
         let row = store.suspended("run_1").await.expect("peek");
         assert_eq!(row, Some(live.clone()), "the refused mark wrote");
-        store.not_running("run_1").await.expect("the turn is free");
+        store
+            .not_running("run_1", "apr_1", live.mark())
+            .await
+            .expect("the turn is free");
         let row = store.suspended("run_1").await.expect("peek");
         assert_eq!(row.map(|row| row.live_until_ms), Some(0));
+    }
+
+    /// #435 part 1 (criteria 1 to 3): storing a run that is already stored
+    /// is a compare-and-set on the storer's own claim. The storer's claim
+    /// is the row it stores, as its claim left it: `taken`, its `claimer`
+    /// and its `lease_until_ms` ([`SuspendedRow::held`]). (The test's
+    /// choice; a `test-change:` may pass the claim another way.)
+    ///
+    /// - A run's first store, with no row yet, is as before (criterion 3).
+    /// - A live run storing again under the claim it still holds (N3 of
+    ///   #396) is as before: the row waits again, untaken, on its new
+    ///   request (criterion 3).
+    /// - A storer whose claim another claim took stores nothing, whether
+    ///   the newer claimer is still running (no answer yet) or ended the
+    ///   run (its answer kept): the row is as the newer claimer left it,
+    ///   and a row that holds an answer is never claimed again
+    ///   (criteria 1 and 2). Through both ways to store a row,
+    ///   `store_waiting` and `put_suspended`.
+    async fn stores_again_only_under_its_own_claim(store: &dyn SuspendedStore) {
+        let holding = |run: SuspendedRow, held: &Held| SuspendedRow {
+            taken: true,
+            claimer: Some(held.claimer.clone()),
+            lease_until_ms: held.lease_until_ms,
+            ..run
+        };
+        let waiting_on = |approval_id: &str, sequence: u64| SuspendedRow {
+            sequence,
+            ..row("run_1", approval_id)
+        };
+        // Both ways to store a row say that they stored nothing.
+        let stores_nothing = async |row: &SuspendedRow, why: &str| {
+            let stored = store.store_waiting(row, None, &[]).await;
+            assert!(!stored.expect("store"), "store_waiting: {why}");
+            let stored = store.put_suspended(row).await;
+            assert!(!stored.expect("store"), "put_suspended: {why}");
+        };
+
+        // The first store.
+        store
+            .store_waiting(&waiting_on("apr_1", 2), None, &[])
+            .await
+            .expect("the first store");
+        let first = store.suspended("run_1").await.expect("peek").expect("row");
+        assert_eq!(first, waiting_on("apr_1", 2), "the first store");
+        // Another first store finds a row, unanswered, and leaves it.
+        stores_nothing(&waiting_on("apr_9", 9), "a first store over a row").await;
+        let kept = store.suspended("run_1").await.expect("peek");
+        assert_eq!(kept, Some(first), "a first store wrote over a row");
+
+        // A claims it and stores it again under its claim, still held.
+        let a = store
+            .take_suspended("run_1", "apr_1", &claim("srv_a", 10))
+            .await
+            .expect("take")
+            .expect("taken")
+            .held();
+        store
+            .store_waiting(&holding(waiting_on("apr_2", 3), &a), None, &[])
+            .await
+            .expect("stored again under the claim it holds");
+        let again = store.suspended("run_1").await.expect("peek").expect("row");
+        assert_eq!(again.approval_id, "apr_2", "stored again: {again:?}");
+        assert_eq!(again.sequence, 3);
+        assert!(!again.taken, "stored again, the row waits: {again:?}");
+        assert_eq!(again.claimer, None);
+        assert_eq!(again.lease_until_ms, 0);
+        assert_eq!(again.answer, None);
+
+        // A claims it again; its lease passes and B claims it, with no
+        // answer yet. A's store, under the claim B took, stores nothing.
+        let a = store
+            .take_suspended("run_1", "apr_2", &claim("srv_a", 20))
+            .await
+            .expect("take")
+            .expect("taken")
+            .held();
+        let b = store
+            .take_suspended("run_1", "apr_2", &claim("srv_b", a.lease_until_ms))
+            .await
+            .expect("take")
+            .expect("taken by B once A's lease passed")
+            .held();
+        assert_ne!(a, b);
+        // B's own name under another lease is an older claim of B's.
+        let older = Held {
+            lease_until_ms: b.lease_until_ms - 1,
+            ..b.clone()
+        };
+        let older = holding(waiting_on("apr_3", 4), &older);
+        stores_nothing(&older, "the claim differs in its lease only").await;
+        let lost = holding(waiting_on("apr_3", 4), &a);
+        stores_nothing(&lost, "the claim is B's").await;
+        let held_by_b = store.suspended("run_1").await.expect("peek").expect("row");
+        assert_eq!(
+            (held_by_b.approval_id.as_str(), held_by_b.sequence),
+            ("apr_2", 3),
+            "A stored the run over B's claim: {held_by_b:?}"
+        );
+        assert!(
+            held_by_b.taken,
+            "A's store gave B's row back: {held_by_b:?}"
+        );
+        assert_eq!(held_by_b.held(), b, "B's claim was written over");
+
+        // B ends the run and keeps its answer. A's store stores nothing:
+        // the row keeps B's answer and is never claimed again.
+        assert!(
+            store
+                .put_answer("run_1", b"B-END", &b)
+                .await
+                .expect("answer"),
+            "B's answer was not kept"
+        );
+        stores_nothing(&lost, "the claim is B's").await;
+        let ended = store.suspended("run_1").await.expect("peek").expect("row");
+        assert_eq!(
+            ended.answer.as_deref(),
+            Some(&b"B-END"[..]),
+            "A's store wrote over B's answer: {ended:?}"
+        );
+        assert_eq!(
+            (ended.approval_id.as_str(), ended.sequence, ended.taken),
+            ("apr_2", 3, true),
+            "{ended:?}"
+        );
+        assert_eq!(ended.held(), b);
+        let later = b.lease_until_ms + 1;
+        assert_eq!(
+            store
+                .take_suspended("run_1", "apr_2", &claim("srv_c", later))
+                .await
+                .expect("take"),
+            None,
+            "a row that holds an answer was claimed"
+        );
+        assert_eq!(
+            store
+                .take_suspended("run_1", "apr_3", &claim("srv_c", later))
+                .await
+                .expect("take"),
+            None,
+            "A's request claims the row"
+        );
+        assert!(
+            !store
+                .claim_to_end("run_1", &claim("srv_c", later))
+                .await
+                .expect("claim to end"),
+            "a row that holds an answer was claimed to end"
+        );
+    }
+
+    #[tokio::test]
+    async fn app_006_a_run_is_stored_again_only_under_its_storers_claim_in_memory() {
+        stores_again_only_under_its_own_claim(&MemoryStore::new()).await;
+    }
+
+    #[tokio::test]
+    async fn app_006_a_run_is_stored_again_only_under_its_storers_claim_in_sqlite() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = SqliteStore::open(dir.path().join("journal.db"))
+            .await
+            .expect("store");
+        stores_again_only_under_its_own_claim(&store).await;
+    }
+
+    /// #435 criterion 12, in the store: marking a run free is scoped to the
+    /// request the marker stored it under. A claimer that lost its claim
+    /// names its own request (`apr_1`); the row a newer claimer stored again
+    /// under `apr_2` keeps its `live_until_ms`. The row's own request frees
+    /// it.
+    async fn frees_a_run_only_under_its_own_request(store: &dyn SuspendedStore) {
+        let newer = SuspendedRow {
+            live_until_ms: 5_000,
+            ..row("run_1", "apr_2")
+        };
+        assert!(
+            store.put_suspended(&newer).await.expect("put"),
+            "not stored"
+        );
+        store
+            .not_running("run_1", "apr_1", newer.mark())
+            .await
+            .expect("the stale mark");
+        assert_eq!(
+            store.suspended("run_1").await.expect("peek"),
+            Some(newer.clone()),
+            "a mark under another request freed the newer claimer's row"
+        );
+        // Stored again on the same request, its state is sealed anew (item 2
+        // of the architect's 8083933200 on #519, F of 8085417356).
+        store
+            .not_running("run_1", "apr_2", b"an earlier store")
+            .await
+            .expect("a mark of an earlier store");
+        assert_eq!(
+            store.suspended("run_1").await.expect("peek"),
+            Some(newer.clone()),
+            "a mark of an earlier store freed the newer claimer's row"
+        );
+        store
+            .not_running("run_1", "apr_2", newer.mark())
+            .await
+            .expect("the row's own mark");
+        assert_eq!(
+            store
+                .suspended("run_1")
+                .await
+                .expect("peek")
+                .map(|row| row.live_until_ms),
+            Some(0)
+        );
+    }
+
+    /// Item 3 of the architect's read of #519 (8083933200), in the store: a
+    /// row is removed only under the claim that holds it, and never once it
+    /// keeps an answer. An older claim, another claimer of the same lease
+    /// and one of the same name under another lease remove nothing.
+    async fn removes_a_row_only_under_its_claim(store: &dyn SuspendedStore) {
+        assert!(
+            store
+                .put_suspended(&row("run_1", "apr_1"))
+                .await
+                .expect("put")
+        );
+        let held = end_claim(store, "run_1").await;
+        let others = [
+            Held {
+                claimer: "srv_other".to_owned(),
+                ..held.clone()
+            },
+            Held {
+                lease_until_ms: held.lease_until_ms + 1,
+                ..held.clone()
+            },
+        ];
+        for other in &others {
+            let removed = store.delete_suspended("run_1", other).await;
+            assert!(!removed.expect("delete"), "removed under {other:?}");
+        }
+        assert!(store.suspended("run_1").await.expect("peek").is_some());
+        assert!(
+            store
+                .put_answer("run_1", b"done", &held)
+                .await
+                .expect("answer")
+        );
+        let removed = store.delete_suspended("run_1", &held).await;
+        assert!(!removed.expect("delete"), "a kept answer was removed");
+        assert!(store.suspended("run_1").await.expect("peek").is_some());
+
+        assert!(
+            store
+                .put_suspended(&row("run_2", "apr_1"))
+                .await
+                .expect("put")
+        );
+        let held = end_claim(store, "run_2").await;
+        let removed = store.delete_suspended("run_2", &held).await;
+        assert!(removed.expect("delete"), "not removed under its claim");
+        assert_eq!(store.suspended("run_2").await.expect("peek"), None);
+        let removed = store.delete_suspended("run_2", &held).await;
+        assert!(!removed.expect("delete"), "a row that is gone was removed");
+    }
+
+    #[tokio::test]
+    async fn app_006_a_row_is_removed_only_under_its_claim_in_memory() {
+        removes_a_row_only_under_its_claim(&MemoryStore::new()).await;
+    }
+
+    #[tokio::test]
+    async fn app_006_a_row_is_removed_only_under_its_claim_in_sqlite() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = SqliteStore::open(dir.path().join("journal.db"))
+            .await
+            .expect("store");
+        removes_a_row_only_under_its_claim(&store).await;
+    }
+
+    #[tokio::test]
+    async fn app_006_a_run_is_freed_only_under_its_own_request_in_memory() {
+        frees_a_run_only_under_its_own_request(&MemoryStore::new()).await;
+    }
+
+    #[tokio::test]
+    async fn app_006_a_run_is_freed_only_under_its_own_request_in_sqlite() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = SqliteStore::open(dir.path().join("journal.db"))
+            .await
+            .expect("store");
+        frees_a_run_only_under_its_own_request(&store).await;
     }
 }
