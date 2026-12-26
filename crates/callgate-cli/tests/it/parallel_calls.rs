@@ -1035,10 +1035,31 @@ async fn exe_006_a_batch_asks_each_of_its_asking_calls_on_its_own() {
         hashes[0], hashes[1],
         "each request bound to its own call: {requests:?}"
     );
+    // The ping is one of the gather's three calls and runs beside the
+    // refunds, so the two requests can be printed before the stand-in has
+    // recorded it (#552). The test waits for it, within `LIMIT` and before
+    // either refund is approved: the ping reaching the server while both
+    // requests are still pending is the proof that it did not wait for
+    // their answers.
+    let deadline = std::time::Instant::now() + LIMIT;
+    while setup.received("ping") < 1 && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     assert_eq!(
         setup.received("ping"),
         1,
-        "the allowed call went out at once"
+        "the allowed call did not go out while both refunds waited"
+    );
+    let ids: Vec<&Value> = requests.iter().map(|request| &request["id"]).collect();
+    let still: Vec<Value> = setup
+        .pending()
+        .into_iter()
+        .filter(|pending| ids.contains(&&pending["id"]))
+        .collect();
+    assert_eq!(
+        still.len(),
+        2,
+        "both refunds' requests are pending once the ping went out: {still:?}"
     );
     assert_eq!(setup.received("refund"), 0, "a refund went out unapproved");
 
@@ -1456,7 +1477,13 @@ async fn exe_006_an_allowed_call_gathered_after_a_denied_one_is_sent_every_time(
             ))
             .or_default() += 1;
     }
-    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    // A round's ping may reach the stand-in after the run's answer, since
+    // the script caught the denial and never awaited the ping's result: the
+    // test waits for the 30th, within `LIMIT`, not a fixed 500 ms (#552).
+    let deadline = std::time::Instant::now() + LIMIT;
+    while setup.received("ping").len() < rounds && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     let total = setup.received("ping").len();
     stop(child, client).await;
     assert_eq!(
