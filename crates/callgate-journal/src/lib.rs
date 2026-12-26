@@ -35,7 +35,7 @@ mod results;
 mod store;
 mod suspended;
 
-pub use approvals::{ApprovalItem, ApprovalRow, ApprovalState, ApprovalStore};
+pub use approvals::{ApprovalItem, ApprovalRow, ApprovalState, ApprovalStore, GrantExpiry};
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
@@ -747,7 +747,12 @@ pub struct GrantRecord {
     pub constraints: serde_json::Map<String, Value>,
     /// `run` or `conversation`.
     pub scope: String,
-    /// When it expires; `None` for a run grant, which ends with its run.
+    /// When it expires: the expiry sealed into the request's item at the
+    /// grant's first make, the same in every record of the grant (APP-004,
+    /// the ruling on #449). A run grant has one too, at most a run's wall
+    /// time plus one wait for a person after it was given, and it also ends
+    /// with its run (R6 of the re-check of #289). `None` only in a record
+    /// written before grants had an expiry each.
     pub expires_at_ms: Option<u64>,
     /// Who gave it.
     pub approver: String,
@@ -854,6 +859,13 @@ pub struct SiteRecord {
     pub dynamic: Vec<String>,
     /// Whether every argument is literal.
     pub literal: bool,
+    /// Its positional arguments, in order, apart from its keywords
+    /// (APP-001, #403): each `{"value", "dynamic"}` as the request shows
+    /// it. Recorded only when it has any.
+    pub positional: Vec<Value>,
+    /// Its `**mapping` arguments, in order, as
+    /// [`positional`](Self::positional) says.
+    pub mapping: Vec<Value>,
 }
 
 /// Arguments with something to redact, and no journal MAC key to bind
@@ -2933,6 +2945,47 @@ impl Writer {
                     data["bound"] = json!(site.bound);
                     data["dynamic"] = json!(site.dynamic);
                     data["literal"] = json!(site.literal);
+                    // A site's positions and mappings, apart from its
+                    // keywords (#403); a site with none records as before.
+                    // Each value goes through the write-time redaction as
+                    // `arguments` do, and `redacted` says so (item 1 of the
+                    // architect's source read of #509). They come from the
+                    // stored row as it is, so an entry may be any JSON
+                    // value: an object has its `value` redacted, then goes
+                    // through the redaction whole, so a secret under any
+                    // other key is not kept either; any other entry is
+                    // redacted whole (B of the delta read, and its answer).
+                    for (key, entries) in
+                        [("positional", &site.positional), ("mapping", &site.mapping)]
+                    {
+                        if entries.is_empty() {
+                            continue;
+                        }
+                        let mut touched = false;
+                        let redone: Vec<Value> = entries
+                            .iter()
+                            .map(|entry| {
+                                if !entry.is_object() {
+                                    let (whole, redacted) = self.redact_arguments(entry);
+                                    touched |= redacted;
+                                    return whole;
+                                }
+                                let mut entry = entry.clone();
+                                if let Some(value) = entry.get_mut("value") {
+                                    let (redone, redacted) = self.redact_arguments(value);
+                                    touched |= redacted;
+                                    *value = redone;
+                                }
+                                let (whole, redacted) = self.redact_arguments(&entry);
+                                touched |= redacted;
+                                whole
+                            })
+                            .collect();
+                        data[key] = Value::Array(redone);
+                        if touched {
+                            data["redacted"] = json!(true);
+                        }
+                    }
                 }
                 data
             })
@@ -3877,6 +3930,169 @@ mod tests {
                 other => other.clone(),
             }
         }
+    }
+
+    /// B of the architect's delta read of #509 at `67cdeb25` (8077092496):
+    /// a site's `positional` and `mapping` reach the record as the stored
+    /// row holds them, so an entry may be any JSON value, not the
+    /// `{"value", "dynamic"}` object the engine writes. An object entry has
+    /// its `value` redacted; any other entry is redacted whole. A record
+    /// whose site has `"positional": ["<secret>", 5]` and a mapping that is
+    /// a bare `"<secret>"` is written, the secret redacted in both, with
+    /// `redacted: true`, and the writer goes on.
+    #[tokio::test]
+    async fn app_001_a_records_position_that_is_no_object_is_redacted_whole() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = SqliteStore::open(dir.path().join("journal.db"))
+            .await
+            .expect("store");
+        let journal = Journal::new(
+            Arc::new(store),
+            JournalConfig::default()
+                .secret_values(Arc::new(Canary))
+                .mac_key([5; 32]),
+        );
+        let run = "run_NOOBJ1";
+        journal
+            .run_started(RunRecord::without_script(run).mode("code"))
+            .await;
+        let site = SiteRecord {
+            line: 1,
+            column: 1,
+            context: "once".to_owned(),
+            depends: false,
+            bound: false,
+            dynamic: Vec::new(),
+            literal: true,
+            positional: vec![json!("ghp-secret"), json!(5)],
+            mapping: vec![json!("ghp-secret")],
+        };
+        journal
+            .approval(ApprovalRecord {
+                run_id: run.to_owned(),
+                approval_id: "apr_1".to_owned(),
+                kind: "plan".to_owned(),
+                text: "Plan approval needed".to_owned(),
+                items: vec![ApprovalRecordItem {
+                    item: 1,
+                    tool: "auth.login".to_owned(),
+                    arguments: json!({}),
+                    args: None,
+                    verdict: "ask".to_owned(),
+                    rules: Vec::new(),
+                    why: Vec::new(),
+                    sequence: None,
+                    site: Some(site),
+                }],
+                expires_at_ms: 60_000,
+                channel: Some("terminal".to_owned()),
+                approver: Some("local".to_owned()),
+                response: "deny".to_owned(),
+                latency_ms: 0,
+                plan: None,
+                delivery_failures: std::collections::BTreeMap::new(),
+            })
+            .await;
+        journal
+            .run_started(RunRecord::without_script("run_NOOBJ2").mode("direct"))
+            .await;
+        journal.flush().await.expect("flush");
+        let entries = journal.entries(run).await.expect("entries");
+        let approval = entries
+            .iter()
+            .find(|entry| entry.kind == EntryKind::Approval)
+            .unwrap_or_else(|| panic!("no `approval` record: {entries:?}"));
+        let item = &approval.data["items"][0];
+        assert_eq!(item["positional"], json!(["[REDACTED:gh]", 5]), "{item}");
+        assert_eq!(item["mapping"], json!(["[REDACTED:gh]"]), "{item}");
+        assert_eq!(item["redacted"], json!(true), "{item}");
+        assert!(
+            !approval.data.to_string().contains("ghp-secret"),
+            "{}",
+            approval.data
+        );
+        // The writer went on: a later run's record is stored.
+        let later = journal.entries("run_NOOBJ2").await.expect("entries");
+        assert_eq!(later.len(), 1, "{later:?}");
+    }
+
+    /// The architect's answer to B's question on #509: an object entry of a
+    /// site's `positional` or `mapping` has its `value` redacted, then goes
+    /// through the write-time redaction whole, so a secret under any other
+    /// key of a damaged or edited row is not kept either. A position
+    /// `{"value": 1, "note": "<secret>"}` is recorded with the note
+    /// redacted, its value as it is, and `redacted: true`.
+    #[tokio::test]
+    async fn app_001_a_records_position_with_a_secret_beside_its_value_is_redacted() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = SqliteStore::open(dir.path().join("journal.db"))
+            .await
+            .expect("store");
+        let journal = Journal::new(
+            Arc::new(store),
+            JournalConfig::default()
+                .secret_values(Arc::new(Canary))
+                .mac_key([5; 32]),
+        );
+        let run = "run_BESIDE";
+        journal
+            .run_started(RunRecord::without_script(run).mode("code"))
+            .await;
+        let site = SiteRecord {
+            line: 1,
+            column: 1,
+            context: "once".to_owned(),
+            depends: false,
+            bound: false,
+            dynamic: Vec::new(),
+            literal: true,
+            positional: vec![json!({"value": 1, "note": "ghp-secret"})],
+            mapping: Vec::new(),
+        };
+        journal
+            .approval(ApprovalRecord {
+                run_id: run.to_owned(),
+                approval_id: "apr_1".to_owned(),
+                kind: "plan".to_owned(),
+                text: "Plan approval needed".to_owned(),
+                items: vec![ApprovalRecordItem {
+                    item: 1,
+                    tool: "auth.login".to_owned(),
+                    arguments: json!({}),
+                    args: None,
+                    verdict: "ask".to_owned(),
+                    rules: Vec::new(),
+                    why: Vec::new(),
+                    sequence: None,
+                    site: Some(site),
+                }],
+                expires_at_ms: 60_000,
+                channel: Some("terminal".to_owned()),
+                approver: Some("local".to_owned()),
+                response: "deny".to_owned(),
+                latency_ms: 0,
+                plan: None,
+                delivery_failures: std::collections::BTreeMap::new(),
+            })
+            .await;
+        journal.flush().await.expect("flush");
+        let entries = journal.entries(run).await.expect("entries");
+        let approval = entries
+            .iter()
+            .find(|entry| entry.kind == EntryKind::Approval)
+            .unwrap_or_else(|| panic!("no `approval` record: {entries:?}"));
+        let item = &approval.data["items"][0];
+        assert_eq!(
+            item["positional"],
+            json!([{"value": 1, "note": "[REDACTED:gh]"}]),
+            "{item}"
+        );
+        assert_eq!(item["redacted"], json!(true), "{item}");
+        assert!(
+            !approval.data.to_string().contains("ghp-secret"),
+            "{}",
+            approval.data
+        );
     }
 
     /// Condition 1 of the architect's answer (a) on item 2 of #396: a

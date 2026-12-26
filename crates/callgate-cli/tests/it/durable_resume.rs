@@ -6512,6 +6512,286 @@ async fn app_001_p_a_start_whose_plan_went_on_elsewhere_keeps_nothing_here() {
     );
 }
 
+// --- #427: a resumed run that ends before its call is decided again ---------------------------
+
+/// How the resumed run of [`SCRIPT`] ends, or goes on, before its refund,
+/// approved while the run waited, is decided again with that approval
+/// (#427, criterion 3).
+#[derive(Clone, Copy, Debug)]
+enum EndsFirst {
+    /// The replay sends another tool where the refund asked:
+    /// `replay_diverged`.
+    Diverges,
+    /// The server no longer lists `svc.refund`.
+    Unlisted,
+    /// A rule now allows the refund: it is sent with no ask.
+    NowAllowed,
+    /// A rule now denies the refund.
+    NowDenied,
+}
+
+/// Who resumes the run in the end (#427, criterion 3).
+#[derive(Clone, Copy, Debug)]
+enum Resumer {
+    /// The first claimer.
+    First,
+    /// The next claimer after one that stopped once it claimed the row,
+    /// with nothing journaled: the row as such a claimer leaves it.
+    AfterStoppedUnjournaled,
+    /// The next claimer after one that stopped once the request's
+    /// `approval` record was stored: the test stage `approval_journaled`
+    /// (#419), where the first `serve` is killed.
+    AfterStoppedJournaled,
+}
+
+/// Makes the change `ends` names, after the refund was approved: the
+/// environment every later `serve` takes, and the server it uses when it
+/// is not `setup`'s (kept alive here).
+fn ends_first(setup: &Setup, ends: EndsFirst) -> (Vec<(String, String)>, Option<StdioMock>) {
+    match ends {
+        EndsFirst::Diverges => {
+            let fake = callgate_testkit::fake_worker::install_scripted(
+                setup.path(),
+                &[
+                    json!({"type": "call", "seq": 1, "tool": "svc.ping", "arguments": {},
+                           "position": {"line": 1, "column": 1}}),
+                    json!({"type": "call", "seq": 2, "tool": "svc.fetch", "arguments": {},
+                           "position": {"line": 2, "column": 1}}),
+                ],
+            );
+            (
+                vec![("CALLGATE_WORKER".to_owned(), fake.display().to_string())],
+                None,
+            )
+        }
+        EndsFirst::Unlisted => {
+            let tool = |name: &str| {
+                json!({"name": name, "description": format!("The {name} tool."),
+                       "inputSchema": {"type": "object"}})
+            };
+            let unlisted = StdioMock::new(
+                &Scenario::from_json(
+                    &json!({
+                        "name": "svc",
+                        "tools": [tool("ping"), tool("fetch")],
+                        "responses": {"ping": {"text": "pong"}, "fetch": {"json": {"n": 7}}}
+                    })
+                    .to_string(),
+                )
+                .expect("a valid scenario"),
+            );
+            let config =
+                std::fs::read_to_string(setup.path().join("callgate.toml")).expect("config");
+            let moved = config
+                .replace(
+                    &format!("command = {:?}", setup.svc.program().display().to_string()),
+                    &format!("command = {:?}", unlisted.program().display().to_string()),
+                )
+                .replace(
+                    &format!("args = {:?}", setup.svc.args()),
+                    &format!("args = {:?}", unlisted.args()),
+                );
+            assert_ne!(moved, config, "the config did not move to the server");
+            std::fs::write(setup.path().join("callgate.toml"), moved).expect("config");
+            (Vec::new(), Some(unlisted))
+        }
+        EndsFirst::NowAllowed => {
+            setup.write_config("0s", false, "", "allow");
+            (Vec::new(), None)
+        }
+        EndsFirst::NowDenied => {
+            setup.write_config("0s", false, "", "deny");
+            (Vec::new(), None)
+        }
+    }
+}
+
+/// Runs `sql` with `run_id` bound as `?1` against `dir`'s store: the rows
+/// it changed.
+async fn edit_rows(dir: &Path, sql: &'static str, run_id: &str) -> u64 {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(dir.join("journal.db")))
+        .await
+        .expect("open the store");
+    let changed = sqlx::query(sql)
+        .bind(run_id)
+        .execute(&pool)
+        .await
+        .expect("edit the store")
+        .rows_affected();
+    pool.close().await;
+    changed
+}
+
+/// The items of request `approval_id` that a permit spent.
+async fn spends_of_request(dir: &Path, approval_id: &str) -> i64 {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(dir.join("journal.db"))
+                .read_only(true),
+        )
+        .await
+        .expect("open the store");
+    let (spent,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM approval_spends WHERE approval_id = ?1")
+            .bind(approval_id)
+            .fetch_one(&pool)
+            .await
+            .expect("count");
+    pool.close().await;
+    spent
+}
+
+/// Run `run_id`'s chain: each entry's kind and data, in order.
+async fn chain_of(dir: &Path, run_id: &str) -> Vec<(callgate_journal::EntryKind, Value)> {
+    journal_entries(dir)
+        .await
+        .into_iter()
+        .filter(|entry| entry.run_id == run_id)
+        .map(|entry| (entry.kind, entry.data))
+        .collect()
+}
+
+/// #427: a stored script run whose refund a person approved, resumed, ends
+/// (or goes on without asking) before the refund is decided again with the
+/// approval. However it ends, the request's `approval` record is in the
+/// run's chain once, saying `approved`, before `run_finished`; the approval
+/// authorized nothing, so it stays unspent. The same when the run is
+/// claimed again after a claimer that stopped before its record was stored
+/// and after (`approval_journaled`, #419).
+///
+/// Before the fix a resume journals the person's answer only where the
+/// pending call is decided again (`refused_before`, `act`), so each of
+/// these runs ends with no `approval` record.
+#[rstest::rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_resumed_run_that_ends_before_its_call_is_decided_again_journals_its_approval_once(
+    #[values(
+        EndsFirst::Diverges,
+        EndsFirst::Unlisted,
+        EndsFirst::NowAllowed,
+        EndsFirst::NowDenied
+    )]
+    ends: EndsFirst,
+    #[values(
+        Resumer::First,
+        Resumer::AfterStoppedUnjournaled,
+        Resumer::AfterStoppedJournaled
+    )]
+    resumer: Resumer,
+) {
+    let what = format!("{ends:?}, {resumer:?}");
+    let setup = Setup::new("0s", false, "");
+    let (approval, run_id) = suspended(&setup).await;
+    setup.approve(&approval);
+    let (env, _server) = ends_first(&setup, ends);
+    let extra: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    match resumer {
+        Resumer::First => {}
+        Resumer::AfterStoppedUnjournaled => {
+            let taken = edit_rows(
+                setup.path(),
+                "UPDATE suspended SET taken = 1, claimer = 'stopped', lease_until_ms = 1 \
+                 WHERE run_id = ?1",
+                &run_id,
+            )
+            .await;
+            assert_eq!(taken, 1, "{what}: no row for the run");
+        }
+        Resumer::AfterStoppedJournaled => {
+            let stages = setup.path().join("stages");
+            std::fs::create_dir_all(&stages).expect("the stages' directory");
+            let hold = format!("hold:approval_journaled:{}", stages.display());
+            let mut holding = extra.clone();
+            holding.push(("CALLGATE_TEST_STORE", hold.as_str()));
+            let (child, client) = setup.serve(&holding).await;
+            let held = stages.join("approval_journaled-held");
+            {
+                let resuming = resume(&client, &run_id);
+                tokio::pin!(resuming);
+                let deadline = Instant::now() + LIMIT;
+                while !held.exists() {
+                    tokio::select! {
+                        answer = &mut resuming => panic!(
+                            "{what}: the first claimer answered with no `approval` record \
+                             journaled (`approval_journaled` never held): {answer}"
+                        ),
+                        () = tokio::time::sleep(Duration::from_millis(20)) => {}
+                    }
+                    assert!(
+                        Instant::now() < deadline,
+                        "{what}: `approval_journaled` never held"
+                    );
+                }
+            }
+            kill(child, client).await;
+            let records = chain_of(setup.path(), &run_id)
+                .await
+                .iter()
+                .filter(|(kind, data)| {
+                    *kind == callgate_journal::EntryKind::Approval
+                        && data["approval_id"] == json!(approval)
+                })
+                .count();
+            assert_eq!(
+                records, 1,
+                "{what}: at `approval_journaled`, the record is not stored once"
+            );
+            // Past the killed claim's lease, within the approval's hour.
+            setup.set_clock(T3);
+        }
+    }
+    let (child, client) = setup.serve(&extra).await;
+    let resumed = resume(&client, &run_id).await;
+    stop(child, client).await;
+
+    let chain = chain_of(setup.path(), &run_id).await;
+    let ends_at: Vec<usize> = chain
+        .iter()
+        .enumerate()
+        .filter(|(_, (kind, _))| *kind == callgate_journal::EntryKind::RunFinished)
+        .map(|(at, _)| at)
+        .collect();
+    let records: Vec<usize> = chain
+        .iter()
+        .enumerate()
+        .filter(|(_, (kind, data))| {
+            *kind == callgate_journal::EntryKind::Approval && data["approval_id"] == json!(approval)
+        })
+        .map(|(at, _)| at)
+        .collect();
+    let refunds = setup.received("refund");
+    let spent = spends_of_request(setup.path(), &approval).await;
+    // What is true before the fix too: how the run ends.
+    match ends {
+        EndsFirst::NowAllowed => {
+            assert!(output(&resumed).contains("refunded"), "{what}: {resumed}");
+            assert_eq!(refunds, 1, "{what}: the refund, allowed by the rule");
+        }
+        _ => assert_eq!(refunds, 0, "{what}: the refund was sent: {resumed}"),
+    }
+    assert_eq!(ends_at.len(), 1, "{what}: not one end: {chain:?}");
+    assert_eq!(
+        spent, 0,
+        "{what}: the approval authorized nothing, yet it was spent: {resumed}"
+    );
+    // The rule (#427, criteria 1 and 2).
+    assert_eq!(
+        records.len(),
+        1,
+        "{what}: not one `approval` record for {approval}: {chain:?}\nresumed: {resumed}"
+    );
+    assert_eq!(
+        chain[records[0]].1["response"], "approved",
+        "{what}: {chain:?}"
+    );
+    assert!(
+        records[0] < ends_at[0],
+        "{what}: the `approval` record comes after `run_finished`: {chain:?}"
+    );
+}
+
 // --- The architect's review of #466 at `77acdbb1` (tester's part) ------------------------------
 
 /// The review of #466, "one of several requests missing ended by a
