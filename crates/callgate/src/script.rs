@@ -1574,11 +1574,12 @@ impl Scripts {
             }
             Claimed::Script { taken, pool } => (taken, pool),
         };
-        // Dropped as this returns: nothing is journaled for the run then.
+        // `claimer` is dropped as this returns: nothing is journaled for the
+        // run then.
         let Taken {
             row,
             again,
-            claimer: _claimer,
+            claimer,
         } = taken;
         let run_id = row.run_id.clone();
         let run_id = run_id.as_str();
@@ -1681,7 +1682,7 @@ impl Scripts {
         // chain is read (finding 4 of the architect's read of #396 at
         // `178378a6`).
         let row = suspensions
-            .with_window(row, stored.snapshot.limits.duration_ms)
+            .with_window(row, &claimer, stored.snapshot.limits.duration_ms)
             .await;
         // A run stored while it waited for its plan starts under it, once
         // the plan still holds (#397).
@@ -5333,11 +5334,21 @@ async fn end_refused(
                             }
                             Ok(_) => {
                                 let removed = suspensions.remove(run_id, &held).await;
-                                calls.release(run_id, claim);
-                                if removed == Ok(false) {
-                                    return None;
+                                if removed.is_err() {
+                                    // The row is there, and its plan's run
+                                    // is another's: untaken again, so the
+                                    // next claimer comes here too and never
+                                    // ends that run as one it claims again
+                                    // (item 7 of the architect's 8088191475
+                                    // on #519).
+                                    suspensions.give_back(run_id, &held).await;
                                 }
-                                return Some(error_result(&plan_claimed(run_id, id)));
+                                calls.release(run_id, claim);
+                                return match removed {
+                                    Ok(true) => Some(error_result(&plan_claimed(run_id, id))),
+                                    Ok(false) => None,
+                                    Err(_) => Some(error_result(&store_unavailable(run_id))),
+                                };
                             }
                             Err(error) => {
                                 tracing::warn!(run_id, error = %error, "a plan could not be claimed");

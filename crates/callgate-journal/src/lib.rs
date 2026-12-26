@@ -1451,12 +1451,14 @@ pub enum LetGo {
 
 impl Claims {
     /// Marks `held` as run `run_id`'s lost claim, unless the run is under
-    /// another claim of this process by now, or one is being let go of.
+    /// another claim of this process by now, or one is being let go of, or
+    /// no claimer of the run is at work here, who alone could still write.
     fn lose(&mut self, run_id: &str, held: &Held) {
         match self.under.get_mut(run_id) {
             Some(claim) if claim.held == *held => claim.lost = true,
             Some(_) => {}
             None if self.leaving.iter().any(|leaving| leaving.run_id == run_id) => {}
+            None if !self.at_work.contains_key(run_id) => {}
             None => {
                 let claim = RunClaim {
                     held: held.clone(),
@@ -2068,7 +2070,15 @@ impl Journal {
     /// ([`approval_invalid`](Self::approval_invalid),
     /// [`approval_delivery_failed`](Self::approval_delivery_failed)) is
     /// written under no claim, whoever has the row.
-    pub fn under_claim(&self, run_id: &str, held: &Held) {
+    ///
+    /// `claimer` is the run's claimer at work, so no claim is kept here for
+    /// a run that has none.
+    pub fn under_claim(&self, claimer: &Claimer, held: &Held) {
+        debug_assert!(
+            Arc::ptr_eq(&self.shared, &claimer.shared),
+            "a claimer of another journal"
+        );
+        let run_id = claimer.run_id.as_str();
         let mut claims = lock(&self.shared.claims);
         // The same claim, lost already, stays lost.
         if claims
@@ -2134,7 +2144,9 @@ impl Journal {
         match how {
             LetGo::Released => {}
             LetGo::Lost => claims.lose(run_id, held),
-            LetGo::Kept if at.is_some() => {
+            // With no claimer left at work, what was queued still carries
+            // the claim, and nothing more comes.
+            LetGo::Kept if at.is_some() && claims.at_work.contains_key(run_id) => {
                 claims
                     .under
                     .entry(run_id.to_owned())

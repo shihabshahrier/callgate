@@ -1058,7 +1058,7 @@ impl Suspensions {
             .take_suspended(run_id, approval_id, &claim)
             .await?;
         if let Some(row) = &taken {
-            self.journal.under_claim(run_id, &row.held());
+            self.journal.under_claim(&claimer, &row.held());
         }
         Ok(taken.map(|row| (row, claimer)))
     }
@@ -1082,7 +1082,7 @@ impl Suspensions {
             .claim_suspended(run_id, approval_id, &claim)
             .await?;
         if let Some((row, _)) = &taken {
-            self.journal.under_claim(run_id, &row.held());
+            self.journal.under_claim(&claimer, &row.held());
         }
         Ok(taken.map(|(row, again)| Taken {
             row,
@@ -1160,7 +1160,7 @@ impl Suspensions {
                 claimer: claim.claimer,
                 lease_until_ms: claim.now_ms.saturating_add(LEASE_GRACE_MS),
             };
-            self.journal.under_claim(run_id, &held);
+            self.journal.under_claim(&claimer, &held);
             (held, claimer)
         }))
     }
@@ -1228,6 +1228,7 @@ impl Suspensions {
     pub(crate) async fn with_window(
         &self,
         mut row: SuspendedRow,
+        claimer: &Claimer,
         duration_ms: u64,
     ) -> SuspendedRow {
         if row.wall_ms != duration_ms {
@@ -1243,7 +1244,7 @@ impl Suspensions {
             Ok(true) => {
                 row.wall_ms = wall_ms;
                 row.lease_until_ms = lease_until_ms;
-                self.journal.under_claim(&row.run_id, &row.held());
+                self.journal.under_claim(claimer, &row.held());
             }
             // Another claim has the row.
             Ok(false) => self
