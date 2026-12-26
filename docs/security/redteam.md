@@ -94,6 +94,8 @@ Each parser of untrusted input has a fuzz target (TRU-003; testing.md, "Fuzzing"
 | `protected_paths` | I4 (GAT-002, #297): every string of a call's arguments, read as Node, Python, URL and C readers and the kernel's `/proc` and `/dev` links read it, against callgate's own files and directories; `cargo xtask protected-diff` runs the real readers in CI |
 | `policy_fixtures` | A fixture file for `callgate policy test`, which whoever sent the suite wrote (GAT-008) |
 | `policy_call` | A call for `callgate policy explain`, which may be built from a model's call or a server's tool (GAT-008) |
+| `typecheck_request` | A3 (the model writes scripts), "Resource exhaustion": any script the type checker parses before a run, against a server's stubs (EXE-005) |
+| `typecheck_answer` | A3, B1/B2: what a type checker that a script took over writes back to `serve`, including a length prefix claiming 4 GiB (EXE-005) |
 
 ## Planned cases
 

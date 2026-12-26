@@ -13,7 +13,8 @@ readme = "README.md"
 include = ["src/**/*", "README.md", "LICENSE", "NOTICE", "licenses/*"]
 
 [dependencies]
-# Start-up confinement (ADR-007), shared with the schema worker (#347).
+# Start-up confinement (ADR-007), shared with the schema worker (#347) and the
+# type checker (EXE-005).
 callgate-confine.workspace = true
 callgate-proto.workspace = true
 # The Tier 0 Python interpreter (EXE-002; runtime.md).
