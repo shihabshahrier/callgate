@@ -255,11 +255,15 @@ RUN_SCRIPT = """\
 set -eu
 export PATH=/opt/callgate/bin:/usr/local/bin:/usr/bin:/bin
 export CALLGATE_BIN=/opt/callgate/bin/callgate
-export PYTHONPATH="$HOME/suite/src"
 # The suite is a copy here, not a checkout: its commit is the host's.
 export CONFORMANCE_SUITE_COMMIT={commit}
+# A venv of the pinned Python that imports the suite from its copy, so the
+# servers and the agent it starts as `python -m ...` import it too. It is
+# made offline: the suite needs nothing but the standard library.
+uv venv --offline --quiet --python {python} "$HOME/venv"
+echo "$HOME/suite/src" > "$HOME/venv/lib/python{minor}/site-packages/callgate_conformance.pth"
 cd "$HOME/suite"
-exec uv run --offline --no-project --python {python} python -m callgate_conformance.cli run \\
+exec "$HOME/venv/bin/python" -m callgate_conformance.cli run \\
     --adapter adapters/callgate --profile {profile} --seed {seed} --repetitions {repetitions} \\
     --out "$HOME/out/callgate-{profile}"{checks}
 """
@@ -341,6 +345,7 @@ def run(args: argparse.Namespace) -> int:
     script = RUN_SCRIPT.format(
         commit=host_commit(),
         python=pins()["python"]["version"],
+        minor=".".join(pins()["python"]["version"].split(".")[:2]),
         profile=args.profile,
         seed=args.seed,
         repetitions=args.repetitions,
