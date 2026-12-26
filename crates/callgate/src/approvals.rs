@@ -1385,6 +1385,7 @@ impl Approvals {
                         literal,
                         dynamic,
                         position_names: _,
+                        parameters: _,
                         redacted,
                     }) = plan.sites.get(index)
                 {
