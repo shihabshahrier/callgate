@@ -800,6 +800,8 @@ impl SqliteStore {
         crate::conversations::add_columns(&pool, "suspended", crate::suspended::ADDED).await?;
         crate::conversations::add_columns(&pool, "approval_spends", crate::approvals::ADDED)
             .await?;
+        crate::conversations::add_columns(&pool, "approvals", crate::approvals::APPROVALS_ADDED)
+            .await?;
         crate::conversations::add_columns(&pool, "wal_restart", crate::checkpoint::ADDED).await?;
         let shared = if serving {
             Some(Arc::new(Shared::open(wal_path(path), &options).await?))

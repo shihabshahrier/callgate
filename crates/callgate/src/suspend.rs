@@ -1466,10 +1466,14 @@ pub(crate) struct RowHold {
     /// clear (N2 of the re-check of #291; #435, criterion 12).
     stored_here: std::sync::Mutex<Option<String>>,
     held: std::sync::Mutex<Option<Held>>,
-    /// Whether its claimer journaled the request's answer already, once
-    /// (E of the architect's review of #396): the call it decides again
-    /// then journals it no second time.
-    answer_journaled: AtomicBool,
+    /// The requests whose answer its claimer journaled, or found journaled,
+    /// once each (E of the architect's review of #396; #446 and the ruling
+    /// on #503): one entry for each request, never one for the run, so one
+    /// request's record stands in for no other's. `journal_answer_once`
+    /// reserves a request here before it reads the run's chain, so two
+    /// paths of one claim never journal one answer twice; a later claimer
+    /// starts with none and reads the chain.
+    answers: std::sync::Mutex<std::collections::BTreeSet<String>>,
     /// The claim on what this process keeps for the run that its runner
     /// holds (C of the architect's review of #396 at `d3c445c1`): taken
     /// at the run's start here, or at the resume that runs it here. Every
@@ -1506,7 +1510,7 @@ impl RowHold {
             stored: AtomicBool::new(true),
             stored_here: std::sync::Mutex::new(None),
             held: std::sync::Mutex::new(Some(row.held())),
-            answer_journaled: AtomicBool::new(false),
+            answers: std::sync::Mutex::new(std::collections::BTreeSet::new()),
             claim: std::sync::Mutex::new(None),
             spent: std::sync::Mutex::new(None),
         }
@@ -1546,14 +1550,23 @@ impl RowHold {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(claim);
     }
 
-    /// Whether its claimer journaled the request's answer already.
-    pub(crate) fn answer_journaled(&self) -> bool {
-        self.answer_journaled.load(Ordering::Relaxed)
+    /// Reserves request `approval_id`'s answer for its claimer to journal,
+    /// or to find journaled: `true` when this call reserved it, `false`
+    /// when it was reserved already, and so is not this call's.
+    pub(crate) fn reserve_answer(&self, approval_id: &str) -> bool {
+        self.answers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(approval_id.to_owned())
     }
 
-    /// Its claimer journaled the request's answer, once.
-    pub(crate) fn set_answer_journaled(&self) {
-        self.answer_journaled.store(true, Ordering::Relaxed);
+    /// Gives back a reservation that journaled nothing: the request is
+    /// still pending, and is no answer yet.
+    pub(crate) fn release_answer(&self, approval_id: &str) {
+        self.answers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(approval_id);
     }
 
     /// Whether the run has a row.
@@ -1942,6 +1955,22 @@ pub(crate) fn store_unavailable(run_id: &str) -> ModelError {
         ErrorCode::JournalError,
         "callgate could not read the stored run, so it did not resume it.",
         "A run is resumed only from what the store holds of it.",
+        "Try again later; if it keeps failing, tell the user the journal is unavailable.",
+    )
+    .details(json!({"run_id": run_id}))
+}
+
+/// `journal_error`: the record of a plan's answer is not in its run's
+/// chain as the store holds it, or the store could not count it, so the
+/// answer is not counted and the run neither goes on nor ends here
+/// (APP-008; the delta read of #444 at `4d07f52c`). The run is left to its
+/// lease: a later continuation writes the record if the chain lacks it,
+/// and counts it.
+pub(crate) fn record_unstored(run_id: &str) -> ModelError {
+    ModelError::new(
+        ErrorCode::JournalError,
+        "callgate could not store the record of the plan's answer, read it back, or count it, so it did not go on with the run or end it.",
+        "A plan's answer counts, and its run goes on or ends, only once its record is stored and the answer counted.",
         "Try again later; if it keeps failing, tell the user the journal is unavailable.",
     )
     .details(json!({"run_id": run_id}))

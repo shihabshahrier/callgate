@@ -32,6 +32,11 @@ use toml::de::{DeTable, DeValue};
 /// Largest config file accepted, in bytes (1 MiB).
 pub const MAX_CONFIG_BYTES: usize = 1024 * 1024;
 
+/// Most characters of a `[server.<name>]` name, all ASCII. It is in every
+/// tool name of the server, which a plan request repeats for each of its
+/// sites (#407).
+const MAX_SERVER_NAME: usize = 64;
+
 /// Most files a config may include.
 pub const MAX_INCLUDES: usize = 32;
 
@@ -2385,6 +2390,15 @@ impl Checker {
                     Some(name.span()),
                     format!("invalid server name `{}`", name.get_ref()),
                     Some("server names use letters, digits, `_` and `-`".into()),
+                );
+            } else if name.get_ref().len() > MAX_SERVER_NAME {
+                self.error(
+                    Some(name.span()),
+                    format!(
+                        "server name `{}` is longer than {MAX_SERVER_NAME} characters",
+                        name.get_ref()
+                    ),
+                    Some("rename the server: its name is in every tool name it has".into()),
                 );
             } else if name.get_ref().contains(PASSTHROUGH_SEPARATOR) {
                 // Passthrough names tools `<server>__<tool>` and splits at the

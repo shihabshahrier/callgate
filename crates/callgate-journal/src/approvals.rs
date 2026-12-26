@@ -7,7 +7,7 @@
 //! The store keeps what the engine (`callgate`'s approvals) tells it and
 //! checks nothing about tokens: binding and verifying are the engine's.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use async_trait::async_trait;
 use serde_json::{Map, Value, json};
@@ -318,6 +318,41 @@ pub(crate) struct MemoryApprovals {
     /// it is known.
     spent: HashMap<(String, u32), Option<String>>,
     failures: BTreeMap<(String, String), u32>,
+    /// The requests whose answer was counted (APP-008; the column
+    /// `counted`).
+    counted: HashSet<String>,
+}
+
+impl MemoryApprovals {
+    /// Sets request `approval_id`'s `counted` mark if it is decided and
+    /// unmarked: whether this call set it
+    /// ([`Conversations::count_plan_answer`](crate::Conversations::count_plan_answer)).
+    pub(crate) fn mark_counted(&mut self, approval_id: &str) -> bool {
+        let decided = self
+            .rows
+            .get(approval_id)
+            .is_some_and(|row| row.state != ApprovalState::Pending);
+        decided && self.counted.insert(approval_id.to_owned())
+    }
+}
+
+/// Sets request `approval_id`'s `counted` mark in transaction `tx`, by
+/// compare-and-set, if it is decided and unmarked: whether this statement
+/// set it
+/// ([`Conversations::count_plan_answer`](crate::Conversations::count_plan_answer)).
+pub(crate) async fn mark_counted_on(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    approval_id: &str,
+) -> Result<bool, StoreError> {
+    let done = sqlx::query(
+        "UPDATE approvals SET counted = 1
+         WHERE approval_id = ?1 AND counted = 0 AND state != 'pending'",
+    )
+    .bind(approval_id)
+    .execute(&mut **tx)
+    .await
+    .map_err(sql)?;
+    Ok(done.rows_affected() == 1)
 }
 
 #[async_trait]
@@ -503,12 +538,25 @@ pub(crate) const ADDED: &[(&str, &str)] = &[(
     "ALTER TABLE approval_spends ADD COLUMN decision_id TEXT",
 )];
 
+/// The columns added to `approvals` since it was made, each with the
+/// statement that adds it to a table made before them: `counted`, whether
+/// a plan's answer was counted (APP-008; the delta read of #444). A
+/// request from then is not counted, and is counted once by the next
+/// claimer that finds its record in the run's chain.
+pub(crate) const APPROVALS_ADDED: &[(&str, &str)] = &[(
+    "counted",
+    "ALTER TABLE approvals ADD COLUMN counted INTEGER NOT NULL DEFAULT 0",
+)];
+
 pub(crate) const SCHEMA: &[&str] = &[
+    // `counted`: 1 once a plan's answer was counted, by the one claimer
+    // whose compare-and-set set it (APP-008; the delta read of #444).
     "CREATE TABLE IF NOT EXISTS approvals (
         approval_id   TEXT    NOT NULL PRIMARY KEY,
         state         TEXT    NOT NULL,
         expires_at_ms INTEGER NOT NULL,
-        data          TEXT    NOT NULL
+        data          TEXT    NOT NULL,
+        counted       INTEGER NOT NULL DEFAULT 0
     )",
     // `decision_id`: the decision that spent the item, so that it alone can
     // give the spend back (answer (i) on item 2 of #396); NULL for a plan's
@@ -1228,6 +1276,274 @@ mod tests {
                 .await
                 .expect("spend"),
             "and the item is not spent twice"
+        );
+    }
+
+    /// APP-008, the delta read of #444 at `4d07f52c` (8032492977): a
+    /// decided request's `counted` mark is set once, by compare-and-set,
+    /// and the count it carries is made with it, in the conversation named:
+    /// a denial added, or the count reset. A pending request and one the
+    /// store does not hold are not marked and count nothing. A request
+    /// marked with no conversation counts nowhere, then or later.
+    async fn the_counted_mark_is_set_once_with_its_count<S>(store: &S, name: &str)
+    where
+        S: ApprovalStore + crate::Conversations,
+    {
+        const MINUTE: i64 = 60_000;
+        let denial = crate::PlanCount::Denial("svc.refund".to_owned());
+        let count = |now: i64| async move {
+            store
+                .conversation_denials("c1", now, MINUTE)
+                .await
+                .expect("read")
+                .count
+        };
+        approve(store, "apr_1").await;
+        store
+            .insert_approval(&approved("apr_pending"))
+            .await
+            .expect("insert");
+        for id in ["apr_pending", "apr_none"] {
+            assert!(
+                !store
+                    .count_plan_answer(id, Some("c1"), &denial, 1_000, MINUTE)
+                    .await
+                    .expect("mark"),
+                "{name}: {id} was marked"
+            );
+        }
+        assert_eq!(count(1_000).await, 0, "{name}: counted with no mark");
+        assert!(
+            store
+                .count_plan_answer("apr_1", Some("c1"), &denial, 1_000, MINUTE)
+                .await
+                .expect("mark"),
+            "{name}: the first mark was not set"
+        );
+        for (now, again) in [(1_001, &denial), (1_002, &crate::PlanCount::Reset)] {
+            assert!(
+                !store
+                    .count_plan_answer("apr_1", Some("c1"), again, now, MINUTE)
+                    .await
+                    .expect("mark"),
+                "{name}: marked a second time with {again:?}"
+            );
+        }
+        assert_eq!(
+            count(1_003).await,
+            1,
+            "{name}: not the one count of the mark"
+        );
+        approve(store, "apr_2").await;
+        assert!(
+            store
+                .count_plan_answer("apr_2", Some("c1"), &crate::PlanCount::Reset, 1_004, MINUTE)
+                .await
+                .expect("mark"),
+            "{name}: the reset's mark was not set"
+        );
+        assert_eq!(count(1_005).await, 0, "{name}: the reset did not reset");
+        approve(store, "apr_3").await;
+        assert!(
+            store
+                .count_plan_answer("apr_3", None, &denial, 1_006, MINUTE)
+                .await
+                .expect("mark"),
+            "{name}: a mark with no conversation was not set"
+        );
+        assert!(
+            !store
+                .count_plan_answer("apr_3", Some("c1"), &denial, 1_007, MINUTE)
+                .await
+                .expect("mark"),
+            "{name}: a request marked with no conversation was marked again"
+        );
+        assert_eq!(count(1_008).await, 0, "{name}: counted past its mark");
+    }
+
+    #[tokio::test]
+    async fn app_008_the_counted_mark_is_set_once_with_its_count_in_memory() {
+        the_counted_mark_is_set_once_with_its_count(&MemoryStore::new(), "memory").await;
+    }
+
+    #[tokio::test]
+    async fn app_008_the_counted_mark_is_set_once_with_its_count_in_sqlite() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let store = SqliteStore::open(dir.path().join("journal.db"))
+            .await
+            .expect("a SQLite store");
+        the_counted_mark_is_set_once_with_its_count(&store, "sqlite").await;
+    }
+
+    /// A store whose `approvals` table was made before `counted` (APP-008;
+    /// the architect's answer 8040463079 on #444): the column is added when
+    /// the store opens, a request from then reads not counted, and a decided
+    /// one is counted once. Opening again adds nothing twice.
+    #[tokio::test]
+    async fn app_008_a_store_from_before_the_counted_column_gets_it_and_counts_once() {
+        const MINUTE: i64 = 60_000;
+        let dir = tempfile::tempdir().expect("a directory");
+        let path = dir.path().join("journal.db");
+        {
+            let store = SqliteStore::open(&path).await.expect("a SQLite store");
+            approve(&store, "apr_1").await;
+            // One connection for the four: another connection of the pool
+            // may still hold the schema from before the `DROP`, and SQLite
+            // checks a new statement against the schema its connection
+            // holds, so the rename would find `approvals` there.
+            let mut connection = store.pool().acquire().await.expect("a connection");
+            for statement in [
+                "CREATE TABLE approvals_then (
+                     approval_id   TEXT    NOT NULL PRIMARY KEY,
+                     state         TEXT    NOT NULL,
+                     expires_at_ms INTEGER NOT NULL,
+                     data          TEXT    NOT NULL
+                 )",
+                "INSERT INTO approvals_then
+                     SELECT approval_id, state, expires_at_ms, data FROM approvals",
+                "DROP TABLE approvals",
+                "ALTER TABLE approvals_then RENAME TO approvals",
+            ] {
+                sqlx::query(statement)
+                    .execute(&mut *connection)
+                    .await
+                    .expect("the table as it was");
+            }
+            drop(connection);
+            crate::Store::close(&store).await;
+        }
+        let store = SqliteStore::open(&path).await.expect("reopen");
+        let counted: i64 =
+            sqlx::query_scalar("SELECT counted FROM approvals WHERE approval_id = 'apr_1'")
+                .fetch_one(store.pool())
+                .await
+                .expect("the column, added");
+        assert_eq!(
+            counted, 0,
+            "a request from before the column must read not counted"
+        );
+        let denial = crate::PlanCount::Denial("svc.refund".to_owned());
+        assert!(
+            crate::Conversations::count_plan_answer(
+                &store,
+                "apr_1",
+                Some("c1"),
+                &denial,
+                1_000,
+                MINUTE
+            )
+            .await
+            .expect("mark"),
+            "the request from then was not marked"
+        );
+        assert!(
+            !crate::Conversations::count_plan_answer(
+                &store,
+                "apr_1",
+                Some("c1"),
+                &denial,
+                1_001,
+                MINUTE
+            )
+            .await
+            .expect("mark"),
+            "the request from then was marked twice"
+        );
+        assert_eq!(
+            crate::Conversations::conversation_denials(&store, "c1", 1_002, MINUTE)
+                .await
+                .expect("read")
+                .count,
+            1
+        );
+        crate::Store::close(&store).await;
+        SqliteStore::open(&path).await.expect("open again");
+    }
+
+    /// APP-008, item 2e of the delta read of #444 at `e1aa31fa`: in SQLite
+    /// a request's `counted` mark and the count it carries are one
+    /// transaction. A count that fails inside it, here on a conversation
+    /// row whose refused tools do not parse, leaves the mark unset and the
+    /// count as it was; once the row parses, the next count marks and
+    /// counts once. (Mutant: the mark committed, then the count made in a
+    /// second transaction, so a failed count leaves the mark set and the
+    /// answer never counted.)
+    #[tokio::test]
+    async fn app_008_a_count_that_fails_in_sqlite_leaves_the_mark_unset() {
+        const MINUTE: i64 = 60_000;
+        let dir = tempfile::tempdir().expect("a directory");
+        let store = SqliteStore::open(dir.path().join("journal.db"))
+            .await
+            .expect("a SQLite store");
+        approve(&store, "apr_1").await;
+        crate::Conversations::add_conversation_denial(&store, "c1", "svc.ping", 1_000, MINUTE)
+            .await
+            .expect("one denial");
+        let refused = |text: &'static str| {
+            let store = &store;
+            async move {
+                sqlx::query("UPDATE conversations SET refused = ?1 WHERE key = 'c1'")
+                    .bind(text)
+                    .execute(store.pool())
+                    .await
+                    .expect("the refused tools");
+            }
+        };
+        let counted = || async {
+            sqlx::query_scalar::<_, i64>(
+                "SELECT counted FROM approvals WHERE approval_id = 'apr_1'",
+            )
+            .fetch_one(store.pool())
+            .await
+            .expect("the counted column")
+        };
+        let denial = crate::PlanCount::Denial("svc.refund".to_owned());
+        let count = |now: i64| {
+            crate::Conversations::count_plan_answer(
+                &store,
+                "apr_1",
+                Some("c1"),
+                &denial,
+                now,
+                MINUTE,
+            )
+        };
+        refused("not a list").await;
+        let failed = count(1_001).await;
+        assert!(
+            failed.is_err(),
+            "a count on a row that does not parse: {failed:?}"
+        );
+        assert_eq!(
+            counted().await,
+            0,
+            "the mark of a count that failed was set"
+        );
+        refused("[\"svc.ping\"]").await;
+        assert_eq!(
+            crate::Conversations::conversation_denials(&store, "c1", 1_002, MINUTE)
+                .await
+                .expect("read")
+                .count,
+            1,
+            "the count that failed changed the conversation"
+        );
+        assert!(
+            count(1_003).await.expect("count"),
+            "the count once the row parses did not mark"
+        );
+        assert!(
+            !count(1_004).await.expect("count"),
+            "the request was marked twice"
+        );
+        assert_eq!(counted().await, 1);
+        assert_eq!(
+            crate::Conversations::conversation_denials(&store, "c1", 1_005, MINUTE)
+                .await
+                .expect("read")
+                .count,
+            2,
+            "the answer was not counted once"
         );
     }
 }
