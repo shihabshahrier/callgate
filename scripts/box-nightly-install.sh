@@ -70,7 +70,12 @@ if [ -e "$mirror" ]; then
     # Read as a file: git would refuse ubuntu's repository to root.
     origin=$(git config --file "$mirror/config" --get remote.origin.url 2> /dev/null) || origin=""
     if [ -z "$origin" ] || [ "$(github_repository_of "$origin")" != "${source_repo,,}" ]; then
-        die "the mirror $mirror follows ${origin:-no origin}, not $source_repo; move it away, or pass the repository it follows"
+        # Shown without a user:password@ part, which may hold a token (F2).
+        shown=$origin
+        if [[ $origin =~ ^([A-Za-z][A-Za-z0-9+.-]*://)[^/]*@(.*)$ ]]; then
+            shown="${BASH_REMATCH[1]}${BASH_REMATCH[2]} (with a user:password@ part, not shown)"
+        fi
+        die "the mirror $mirror follows ${shown:-no origin}, not $source_repo; move it away, or pass the repository it follows"
     fi
 fi
 # --- end mirror check ---
