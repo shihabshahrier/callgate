@@ -1883,16 +1883,21 @@ mod tests {
     }
 
     /// A crate named in about.toml as taken under Apache-2.0 with no text
-    /// of its own (a clarification to `Apache-2.0` that names no file, the
-    /// architect's answer 8098896493 on #451) is taken under it, offered
-    /// licenses in its index line, and points to the Apache-2.0 text
-    /// another crate ships. No text is filled in for it.
+    /// of its own (an `[[apache-without-text]]` entry for its name and
+    /// version, the architect's answer 8098896493 on #451) is taken under
+    /// it, offered licenses in its index line, and points to the
+    /// Apache-2.0 text another crate ships. No text is filled in for it.
+    /// The entry is in the part of about.toml cargo-about is never given:
+    /// cargo-about 0.9.3 refuses a clarification that names no file.
     #[test]
     fn exe_005_a_crate_named_as_taken_under_apache_with_no_text_points_to_its_text() {
         let dir = tempfile::tempdir().expect("a crates directory");
         let crate_dir = dunce_like(dir.path(), "named", &[]);
         let about = "accepted = [\"MIT\", \"Apache-2.0\", \"MIT-0\"]\n\n\
-                     [named.clarify]\nlicense = \"Apache-2.0\"\n";
+                     [[apache-without-text]]\ncrate = \"named\"\nversion = \"0.1.0\"\n";
+        let part = cargo_about_part(about).expect("about.toml's part for cargo-about");
+        assert!(part.contains("accepted"), "{part}");
+        assert!(!part.contains("apache-without-text"), "{part}");
         assert_eq!(
             crate_license_problems(&crate_dir, about),
             Vec::<String>::new()
@@ -1967,12 +1972,26 @@ mod tests {
             "noticed",
             &[("NOTICE", "noticed\nCopyright 2026 Someone\n")],
         );
-        let about = format!("{accepted}\n[noticed.clarify]\nlicense = \"Apache-2.0\"\n");
+        let about = format!(
+            "{accepted}\n[[apache-without-text]]\ncrate = \"noticed\"\nversion = \"0.1.0\"\n"
+        );
         let problems = crate_license_problems(&noticed, &about);
         assert!(
             problems
                 .iter()
                 .any(|p| p.starts_with("noticed 0.1.0: ") && p.contains("NOTICE")),
+            "{problems:?}"
+        );
+        // Named for another version, it is not named: a version bump is
+        // seen in the pull request, as an upstream entry's is.
+        let about = format!(
+            "{accepted}\n[[apache-without-text]]\ncrate = \"unnamed\"\nversion = \"0.0.9\"\n"
+        );
+        let problems = crate_license_problems(&unnamed, &about);
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.starts_with("unnamed 0.1.0: ") && p.contains("Apache-2.0")),
             "{problems:?}"
         );
     }
