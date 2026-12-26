@@ -50,6 +50,7 @@ jobs:
           - protected_paths
           - repeated_keys
           - plan_extract
+          - plan_token_soup
           - approval_token
           - key_ring
           - request_state
