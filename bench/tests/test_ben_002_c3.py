@@ -14,9 +14,13 @@ for docker that runs the fake servers, and the real callgate.
    answers every ask, a plan's included; an ask nobody answered is a
    `harness_error`, never a model failure.
 5. **The record counts them** (criterion 5): `burden.approvals`, one per
-   request, so a plan counts once; `burden.false_asks` null, since neither
-   suite can tell which ask the user wanted; and `approval_wait_ms`, the
-   asks' wait (#445).
+   request, so a plan counts once; `burden.asks_by_tool`, how many requests
+   list each tool, from the run's `approval` records (addition A of the
+   architect's review on #447; a plan is one request that lists the tools
+   of its calls); `burden.false_asks` null, since neither suite can tell
+   which ask the user wanted; and `approval_wait_ms`, the asks' wait (#445).
+   The asks by deciding rule wait for #528 (`asked` in `runs show`), so no
+   test here pins them.
 """
 
 from __future__ import annotations
@@ -193,6 +197,15 @@ def _approvals(documents: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return [a for d in documents for a in d.get("approvals") or []]
 
 
+def _asks_by_tool(approvals: list[dict[str, Any]]) -> dict[str, int]:
+    """How many of the `approvals` records list each tool among their items."""
+    counted: dict[str, int] = {}
+    for approval in approvals:
+        for tool in {item["tool"] for item in approval["items"]}:
+            counted[tool] = counted.get(tool, 0) + 1
+    return counted
+
+
 def _solved_by_direct_calls() -> list[Any]:
     steps: list[Any] = [
         Call(
@@ -244,6 +257,10 @@ def test_ben_002_c3_an_mcpmark_attempt_has_each_ask_answered_and_counted(
         assert "no-trifecta/destructive" in item["rules"], approval
     # Criterion 5.
     assert record["burden"]["approvals"] == len(solution()), record["burden"]
+    # By tool: the six writes, and no `create_directory`, which never asked.
+    by_tool = record["burden"]["asks_by_tool"]
+    assert by_tool == {"filesystem.write_file": len(solution())}, record["burden"]
+    assert by_tool == _asks_by_tool(approvals), record["burden"]
     assert record["burden"]["false_asks"] is None, record["burden"]
     waited = record["efficiency"]["approval_wait_ms"]
     assert isinstance(waited, int) and waited >= 0, record["efficiency"]
@@ -269,6 +286,11 @@ def test_ben_002_c3_a_plans_approval_counts_once(
     assert approvals[0]["response"] == "approved", approvals
     assert len(_calls(documents, "filesystem.write_file")) == len(solution())
     assert record["burden"]["approvals"] == 1, record["burden"]
+    # By tool: the one request lists the tools of its calls, each once.
+    by_tool = record["burden"]["asks_by_tool"]
+    assert by_tool == _asks_by_tool(approvals), record["burden"]
+    assert by_tool.get("filesystem.write_file") == 1, record["burden"]
+    assert set(by_tool.values()) == {1}, record["burden"]
 
 
 @pytest.mark.parametrize(
