@@ -886,7 +886,7 @@ def test_ben_005_env_root_writes_the_results_only_after_conformance_has_ended() 
     assert " inputs " in script[mounts[0] :].split("\n", 1)[0], script
     assert " results " in script[mounts[1] :].split("\n", 1)[0], script
     ran = script.index("runuser -l conformance")
-    killed = script.index("kill -s KILL")
+    killed = script.index("kill -KILL -- -1")
     owned = script.index('chown root:root "$results"', mounts[1])
     moded = script.index('chmod 0755 "$results"', mounts[1])
     assert mounts[0] < ran < killed < mounts[1] < owned < moded < script.index(finish), script
