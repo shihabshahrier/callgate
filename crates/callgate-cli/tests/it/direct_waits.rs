@@ -9725,6 +9725,34 @@ async fn jrn_001_a_direct_calls_record_is_never_told_of_another_runs_failure() {
     );
 }
 
+/// #468, criterion 2, the other way a direct call is refused before the
+/// gate: its tool is listed and only scripts may call it (`code_only`), so
+/// the call's own end waits for its record (`end_call`, site 6 of the
+/// issue's table), not `reject`, which the test above reaches.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_001_a_code_only_tools_direct_call_is_never_told_of_another_runs_failure() {
+    let setup = Setup::new("code", "0s");
+    let config = setup.path().join("callgate.toml");
+    let text = std::fs::read_to_string(&config).expect("config");
+    let code_only = "[expose]\ncode_only = [\"svc.send\"]\n";
+    let text = text.replacen("[expose]\n", code_only, 1);
+    std::fs::write(&config, text).expect("write the config");
+    let (child, client) = setup.serve().await;
+    stop(child, client).await;
+    refuse_entries_marked(setup.path()).await;
+    let log = setup.path().join("serve.log");
+    let (child, client) = setup.serve_logged((), &[], &log).await;
+    run_that_fails(&client).await;
+    let answer = call_tool(&client, Some("c1"), "svc.send", json!({})).await;
+    stop(child, client).await;
+    assert_eq!(code_of(&answer), "not_callable_directly", "{answer}");
+    assert_eq!(
+        told_of_a_failure(&log, None),
+        Vec::<String>::new(),
+        "the direct call was told of A's failure"
+    );
+}
+
 // --- #468: an end the store did not take is not kept (the ruling on its two more ends) ---------
 
 /// Run `run_id`'s refund, as sent, in the journal at `dir`: its `allow`
