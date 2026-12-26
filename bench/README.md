@@ -24,6 +24,7 @@ uv run bench fetch [SUITE ...]                       # the pinned assets too lar
 uv run bench escape report results/<date>-<round>    # grade an escape round (BEN-004)
 uv run bench regrade --dry-run --results results/<name> round.toml   # what judging again would cost
 uv run bench regrade --results results/<name> round.toml             # judge again (costs money: O15)
+uv run bench corpus results/<name> corpus.jsonl      # the round's C2 and C3 scripts, for the type checker
 uv run pytest -q                                     # tests
 ```
 
@@ -257,6 +258,22 @@ Raw files are JSON Lines files under `<results dir>/raw/` (gitignored), written 
 A record's `harness_error` is the harness's own sentence. Text from outside the harness that explains it (a servers' stderr tail, a provider's message) goes in `harness_detail`, present only when there is some.
 
 **`bench export RESULTS OUT`** writes what the repository may hold of a results directory to `OUT`, a new directory. `results.jsonl` goes with each `harness_detail` cut to its size and SHA-256, for every suite; `manifest.json` and `regrade.jsonl` go as they are, after the same checks as the records. Each record's transcript goes at its own path, after its SHA-256 is checked against the one the record names: a transcript that changed since the run is refused. A suite's tool results, and their error text, are cut to size and SHA-256 too, unless the suite's file says they may be redistributed. Nothing else of `raw/` goes; `OUT/export.json` lists what stayed on the box.
+
+**`bench corpus RESULTS OUT`** writes every `execute_code` script of the round's C2 and C3 dogfood attempts to `OUT`, a new file, one JSON line per script, for the type checker's corpus (#471, EXE-005). Each line has:
+- the round, task, condition, model and repetition;
+- `call`, the script's place among its attempt's scripts;
+- `ended`: `completed`, `error` with callgate's `code`, or `no_answer` when the runner got none;
+- the script.
+
+No tool result and no other model text goes with it, and a call whose arguments hold no string `code` is only counted.
+
+A transcript is model output, so it is read strictly and within bounds:
+- `results.jsonl` and each transcript have a size cap of 64 MiB, and a script has callgate's cap of 1 MiB. A round gives at most 10,000 scripts.
+- A transcript is the one its record names, inside `RESULTS`, with the record's SHA-256.
+- Each line is strict JSON (UTF-8, no `NaN`, no key twice) of a kind the runner writes, and a `tool` entry has exactly the runner's fields.
+- Nothing in it is run.
+
+Any departure refuses the whole round, with exit code `1` and the file and line named.
 
 ### Timing
 

@@ -75,6 +75,8 @@ def main(argv: list[str] | None = None) -> int:
         return _regrade(args)
     if args.command == "ledger":
         return _ledger(args)
+    if args.command == "corpus":
+        return _corpus(Path(args.results), Path(args.out))
     if args.command == "export":
         from callgate_bench.export import ExportError, export
 
@@ -340,6 +342,32 @@ def _ledger(args: argparse.Namespace) -> int:
         used = spent.get(key, 0.0)
         left = "no total" if total is None else f"{usd(total - used)} left of {usd(total)}"
         print(f"  {key}: {usd(used)} spent, {left}")
+    return OK
+
+
+def _corpus(results: Path, out: Path) -> int:
+    """`bench corpus`: the round's scripts to ``out``, and what they were."""
+    from callgate_bench.corpus import CorpusError, extract, write
+
+    if out.exists():
+        print(f"bench: error: {out} exists; give a new file", file=sys.stderr)
+        return CONFIG_ERROR
+    try:
+        corpus = extract(results)
+        write(corpus, out)
+    except (CorpusError, OSError) as err:
+        print(f"bench: error: {err}", file=sys.stderr)
+        return CONFIG_ERROR
+    ended: dict[str, int] = {}
+    for script in corpus.scripts:
+        key = script["ended"] if script["code"] is None else f"{script['ended']} {script['code']}"
+        ended[key] = ended.get(key, 0) + 1
+    shown = ", ".join(f"{count} {key}" for key, count in sorted(ended.items()))
+    print(
+        f"bench: wrote {len(corpus.scripts)} scripts from {corpus.attempts} C2 and C3 attempts"
+        f" to {out} ({shown or 'none'}); {corpus.without_script} execute_code calls had no script",
+        file=sys.stderr,
+    )
     return OK
 
 
@@ -909,6 +937,13 @@ def _parser() -> argparse.ArgumentParser:
     )
     exporting.add_argument("results", metavar="RESULTS", help="a `bench run --results` directory")
     exporting.add_argument("out", metavar="OUT", help="a new directory for the export")
+    scripts = commands.add_parser(
+        "corpus",
+        help="every execute_code script of a round's C2 and C3 dogfood attempts, with its task,"
+        " attempt and how its run ended, for the type checker's corpus (#471)",
+    )
+    scripts.add_argument("results", metavar="RESULTS", help="a `bench run --results` directory")
+    scripts.add_argument("out", metavar="OUT", help="a new file for the scripts, one JSON line each")
     ledger = commands.add_parser(
         "ledger",
         help="what each provider key has spent on this machine, against the owner's totals",
