@@ -3804,6 +3804,7 @@ mod tests {
             },
             literal: dynamic.is_empty(),
             dynamic: dynamic.iter().map(|key| (*key).to_owned()).collect(),
+            position_names: Vec::new(),
         }
     }
 
@@ -4290,6 +4291,8 @@ mod tests {
                 site: item.site,
                 literal: item.literal,
                 dynamic: item.dynamic,
+                position_names: Vec::new(),
+                redacted: false,
             });
         }
         let plan = PlanParts {
@@ -5178,6 +5181,7 @@ mod tests {
             },
             literal: bound,
             dynamic: Vec::new(),
+            position_names: Vec::new(),
         };
         let bindable = MAX_BOUND_SITES + 4;
         let listed = MAX_LISTED_SITES + 10;

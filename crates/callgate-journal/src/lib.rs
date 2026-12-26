@@ -4014,6 +4014,7 @@ mod tests {
             literal: true,
             positional: vec![json!("ghp-secret"), json!(5)],
             mapping: vec![json!("ghp-secret")],
+            redacted: false,
         };
         journal
             .approval(ApprovalRecord {
@@ -4096,6 +4097,7 @@ mod tests {
             literal: true,
             positional: vec![json!({"value": 1, "note": "ghp-secret"})],
             mapping: Vec::new(),
+            redacted: false,
         };
         journal
             .approval(ApprovalRecord {
