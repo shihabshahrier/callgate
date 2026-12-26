@@ -67,8 +67,9 @@ use crate::redaction::LoadedSecrets;
 use crate::sizes::json_len;
 use crate::suspend::{
     AtStop, Kept, KeptFor, Open, REQUEST_MISSING, RowHold, Snapshot, Stored, StoredCall, Suspend,
-    Suspensions, Unopened, Waits, pending_call, plan_waiting, record_unstored, request_missing,
-    resuming, resuming_call, state_unreadable, store_unavailable, unknown_run, waiting_all,
+    Suspensions, Taken, Unopened, Waits, pending_call, plan_waiting, record_unstored,
+    request_missing, resuming, resuming_call, state_unreadable, store_unavailable, unknown_run,
+    waiting_all,
 };
 
 /// The seed every script run's randomness starts from: `run_started`
@@ -1349,10 +1350,12 @@ impl Scripts {
         // A one-call run needs no worker (#390).
         if one_call {
             return match take(calls, suspensions, &row, from).await {
-                Ok((row, _)) => {
-                    calls
+                Ok(Taken { row, claimer, .. }) => {
+                    let answer = calls
                         .send_claimed(suspensions, row, from, None, shaper)
-                        .await
+                        .await;
+                    drop(claimer);
+                    answer
                 }
                 Err(answer) => answer,
             };
@@ -1368,11 +1371,11 @@ impl Scripts {
         // replay runs. Whether it was claimed before is what the claim
         // read, not the row read before it (item 3 of the architect's read
         // of #396 at `e838de3c`).
-        let (row, again) = match take(calls, suspensions, &row, from).await {
+        let taken = match take(calls, suspensions, &row, from).await {
             Ok(taken) => taken,
             Err(answer) => return answer,
         };
-        self.replay(calls, Claimed::Script { row, pool, again }, from, shaper)
+        self.replay(calls, Claimed::Script { taken, pool }, from, shaper)
             .await
     }
 
@@ -1470,7 +1473,7 @@ impl Scripts {
             return Some(
                 take_retried(calls, suspensions, &row, approval_id)
                     .await?
-                    .map(|(row, _)| Claimed::Call(row)),
+                    .map(Claimed::Call),
             );
         }
         // A script's run is claimed only where it can run, or where it
@@ -1483,7 +1486,7 @@ impl Scripts {
         Some(
             take_retried(calls, suspensions, &row, approval_id)
                 .await?
-                .map(|(row, again)| Claimed::Script { row, pool, again }),
+                .map(|taken| Claimed::Script { taken, pool }),
         )
     }
 
@@ -1559,16 +1562,24 @@ impl Scripts {
         let Some(suspensions) = self.suspensions.as_deref() else {
             return error_result(&unknown_run());
         };
-        let (row, pool, again) = match claimed {
+        let (taken, pool) = match claimed {
             // A one-call run (#390), claimed by a `requestState` retry: its
             // call is decided again and sent, with no worker.
-            Claimed::Call(row) => {
-                return calls
+            Claimed::Call(Taken { row, claimer, .. }) => {
+                let answer = calls
                     .send_claimed(suspensions, row, from, None, shaper)
                     .await;
+                drop(claimer);
+                return answer;
             }
-            Claimed::Script { row, pool, again } => (row, pool, again),
+            Claimed::Script { taken, pool } => (taken, pool),
         };
+        // Dropped as this returns: nothing is journaled for the run then.
+        let Taken {
+            row,
+            again,
+            claimer: _claimer,
+        } = taken;
         let run_id = row.run_id.clone();
         let run_id = run_id.as_str();
         // What this process keeps for the run is this claimer's from now on,
@@ -3503,7 +3514,7 @@ pub(crate) async fn take_retried(
     suspensions: &Suspensions,
     row: &SuspendedRow,
     approval_id: &str,
-) -> Option<Result<(SuspendedRow, bool), CallToolResult>> {
+) -> Option<Result<Taken, CallToolResult>> {
     let run_id = row.run_id.as_str();
     hold_if_asked("claim_take").await;
     match suspensions.take_seen(run_id, &row.approval_id).await {
@@ -3657,7 +3668,7 @@ pub(crate) async fn take(
     suspensions: &Suspensions,
     row: &SuspendedRow,
     from: &CallContext,
-) -> Result<(SuspendedRow, bool), CallToolResult> {
+) -> Result<Taken, CallToolResult> {
     let run_id = row.run_id.as_str();
     match suspensions.take_seen(run_id, &row.approval_id).await {
         Ok(Some(taken)) => Ok(taken),
@@ -3923,8 +3934,8 @@ async fn unjoinable(
     // at `4cf7ae16`): a run ended here can never be claimed and replayed
     // after its end. One that another caller holds, or that ended already,
     // is not ended again.
-    let held = match suspensions.claim_to_end(run_id, true).await {
-        Ok(Some(held)) => held,
+    let (held, _claimer) = match suspensions.claim_to_end(run_id, true).await {
+        Ok(Some(claimed)) => claimed,
         Ok(None) => return error_result(&join_unavailable(one_call)),
         Err(error) => {
             tracing::warn!(run_id, error = %error, "a stored run could not be claimed to end it");
@@ -4394,6 +4405,12 @@ pub(crate) async fn claimed_chain(
                     return Err(None);
                 }
                 Recorded::refuse(calls.journal(), run_id).await;
+                // Another claim took the run while its end was written: the
+                // store took none of it, and the run and its grants are that
+                // claimer's (B of the architect's 8085417356 on #519).
+                if suspensions.end_lost(run_id).await {
+                    return Err(None);
+                }
                 calls.release(run_id, claim);
                 calls.end_run_grants(run_id).await;
             }
@@ -4407,10 +4424,12 @@ pub(crate) async fn claimed_chain(
     let Some(kept) = found else {
         // Under this claim alone: a newer claimer may have kept the run's
         // answer on the row meanwhile.
-        if !suspensions.remove(run_id, &held.claimed).await {
-            return Err(None);
-        }
-        return Err(Some(error_result(&unknown_run())));
+        return Err(match suspensions.remove(run_id, &held.claimed).await {
+            Ok(true) => Some(error_result(&unknown_run())),
+            Ok(false) => None,
+            // The row is there: the next claimer finds the same end.
+            Err(_) => Some(error_result(&store_unavailable(run_id))),
+        });
     };
     let user = held.row.map_or(LOCAL_USER, |row| row.user.as_str());
     suspensions
@@ -4978,8 +4997,8 @@ async fn end_missing(
     // Marked before its claim, so a resume that finds the claim waits for
     // this end, as for `end_refused`'s.
     let _ending = suspensions.ending_here(run_id);
-    let taken = match suspensions.take_seen(run_id, &row.approval_id).await {
-        Ok(Some((taken, _))) => taken,
+    let (taken, _claimer) = match suspensions.take_seen(run_id, &row.approval_id).await {
+        Ok(Some(taken)) => (taken.row, taken.claimer),
         Ok(None) => return,
         Err(error) => {
             tracing::warn!(run_id, error = %error, "a stored run could not be claimed");
@@ -5116,7 +5135,11 @@ async fn end_refused(
     // Its end is kept under this claim (rule 3 of B of the review of #396),
     // with whether the row was claimed before, as the claim read it (item 3
     // of the architect's read of #396 at `e838de3c`).
-    let (taken, again) = match suspensions.take_seen(run_id, &row.approval_id).await {
+    let Taken {
+        row: taken,
+        again,
+        claimer: _claimer,
+    } = match suspensions.take_seen(run_id, &row.approval_id).await {
         Ok(taken) => taken?,
         Err(error) => {
             tracing::warn!(run_id, error = %error, "a stored run could not be claimed");
@@ -5311,7 +5334,7 @@ async fn end_refused(
                             Ok(_) => {
                                 let removed = suspensions.remove(run_id, &held).await;
                                 calls.release(run_id, claim);
-                                if !removed {
+                                if removed == Ok(false) {
                                     return None;
                                 }
                                 return Some(error_result(&plan_claimed(run_id, id)));
@@ -5488,6 +5511,11 @@ async fn end_refused(
     }
     if let Err(error) = calls.journal().flush_run(run_id).await {
         tracing::warn!(run_id, error = %error, "an ended run could not be recorded");
+        // As `finish_claimed`: the next claimer of an answered caller ends
+        // the run at once; a sweep's row waits for its lease.
+        if answering {
+            suspensions.end_lease(run_id, &held).await;
+        }
         return Some(answer);
     }
     for tool in &refused_tools {
@@ -5496,7 +5524,8 @@ async fn end_refused(
             .await;
     }
     if answering {
-        suspensions.remove(run_id, &held).await;
+        // A row that stays is found ended by its next claimer.
+        let _ = suspensions.remove(run_id, &held).await;
     } else {
         // Nobody was answered (a sweep): the refusal is kept, sealed, for
         // the first caller answered with it, the script's resubmission
@@ -5641,17 +5670,16 @@ pub(crate) fn plan_wait_refused(run_id: &str, approval_id: &str, refusal: Refusa
 /// and the pool it replays in.
 pub(crate) enum Claimed {
     /// A one-call run's row (#390): its call is sent with no worker.
-    Call(SuspendedRow),
+    Call(Taken),
     /// A script's run, with the pool its replay runs in: an error when
     /// none could be had, for a run claimed only to end it because one of
     /// its requests has no approval row (item 9 of the review of #466).
     Script {
-        row: SuspendedRow,
+        /// [`Taken::again`]: whether it was claimed before, and that
+        /// claim's lease passed with no answer, so its claimer stopped
+        /// mid-way (A2 of the review of #280).
+        taken: Taken,
         pool: Result<WorkerPool, ModelError>,
-        /// Whether it was claimed before, and that claim's lease passed
-        /// with no answer: its claimer stopped mid-way (A2 of the review of
-        /// #280).
-        again: bool,
     },
 }
 
@@ -5939,22 +5967,24 @@ async fn retry_kept(
 }
 
 /// What the end of run `run_id`, whose verified chain is `entries`, says to
-/// a retry that answered its request `approval_id` (#435, part 4): the
-/// refusal the journal can give again ([`ended_answer_in`]), `unknown_outcome`
-/// for one that let a call out ([`ended_unkept`]), or `unknown_run`, as the
-/// claimer that found the end answered ([`claimed_chain`]). `None` for a run
-/// that went on with the request's decision, which its chain records, and
-/// then ended as it did: how the request was decided is the retry's answer.
+/// a retry that answered its request `approval_id` (#435, part 4). `None`
+/// for a run that went on with the request's decision ([`went_on`]): how the
+/// request was decided is the retry's answer, whatever ended the run later,
+/// asked first here as with the run's row (C of the architect's 8085417356
+/// on #519). Else the refusal the journal can give again
+/// ([`ended_answer_in`]), `unknown_outcome` for one that let a call out
+/// ([`ended_unkept`]), or `unknown_run`, as the claimer that found the end
+/// answered ([`claimed_chain`]).
 fn end_says(
     run_id: &str,
     approval_id: &str,
     entries: &[callgate_journal::Entry],
 ) -> Option<CallToolResult> {
-    if let Some(refused) = ended_answer_in(run_id, entries) {
-        return Some(refused.answer());
-    }
     if went_on(approval_id, entries) {
         return None;
+    }
+    if let Some(refused) = ended_answer_in(run_id, entries) {
+        return Some(refused.answer());
     }
     Some(error_result(
         &ended_unkept(run_id, entries, None).unwrap_or_else(unknown_run),
@@ -5966,33 +5996,35 @@ fn end_says(
 /// run took the answer (its `approval` record) and
 ///
 /// - the request was its plan's, and the script ran under it: a `running`
-///   state follows the record;
-/// - a call was decided under it: that `decision` names it; or
-/// - it ended the run, which its `run_finished` names.
+///   state follows the record; or
+/// - a call was decided under it: that `decision` names it.
 ///
-/// The record alone does not say so. A resumed run journals each answer
-/// before it replays (#427), and may then end before the call that asked,
-/// as one that diverged does; a plan's is journaled before the checks that
-/// end the run with nothing run, as for a plan that changed (8083933200 and
-/// 8083969774 on #519).
+/// Not for a request that ended the run, which its `run_finished` names:
+/// the end is what a retry is told. The record alone does not say that the
+/// run went on. A resumed run journals each answer before it replays
+/// (#427), and may then end before the call that asked, as one that
+/// diverged does; a plan's is journaled before the checks that end the run
+/// with nothing run, as for a plan that changed (8083933200 and 8083969774
+/// on #519).
 fn went_on(approval_id: &str, entries: &[callgate_journal::Entry]) -> bool {
     use callgate_journal::EntryKind;
-    let of_it = |entry: &callgate_journal::Entry| entry.data["approval_id"] == approval_id;
-    let Some(at) = entries
-        .iter()
-        .position(|entry| entry.kind == EntryKind::Approval && of_it(entry))
-    else {
+    let of_it = |kind: EntryKind| {
+        entries
+            .iter()
+            .position(|entry| entry.kind == kind && entry.data["approval_id"] == approval_id)
+    };
+    let Some(at) = of_it(EntryKind::Approval) else {
         return false;
     };
+    if of_it(EntryKind::RunFinished).is_some() {
+        return false;
+    }
     let ran = entries[at].data["kind"] == "plan"
         && entries[at..].iter().any(|entry| {
             entry.kind == EntryKind::RunState
                 && entry.data["state"] == RunStateKind::Running.as_str()
         });
-    ran || entries
-        .iter()
-        .filter(|entry| matches!(entry.kind, EntryKind::Decision | EntryKind::RunFinished))
-        .any(of_it)
+    ran || of_it(EntryKind::Decision).is_some()
 }
 
 /// [`Resume::own_end`]: what the end of run `run_id`, which waited on

@@ -255,7 +255,17 @@ impl SuspendedRow {
             lease_until_ms: self.lease_until_ms,
         }
     }
+
+    /// What tells this row from every other its run was stored in, for
+    /// [`SuspendedStore::not_running`]: the nonce its sealed state begins
+    /// with, drawn anew each time the run is stored. No clock is in it.
+    pub fn mark(&self) -> &[u8] {
+        &self.sealed[..self.sealed.len().min(MARK_BYTES)]
+    }
 }
+
+/// The length of a [`SuspendedRow::mark`]: a sealed row's nonce.
+const MARK_BYTES: usize = crate::results::NONCE_BYTES;
 
 /// The claim a stored run's end is kept under (rule 3 of B of the
 /// architect's review of #396): who claimed the row, and until when, as
@@ -465,16 +475,16 @@ pub trait SuspendedStore: Send + Sync {
 
     /// Marks run `run_id`'s row as run by no process: its run suspended or
     /// ended, so a sweep may end it at once ([`SuspendedRow::live_until_ms`]).
-    /// Only the row as the caller stored it: waiting on `approval_id` and
-    /// live until `live_until_ms`. One stored again since is a newer
-    /// claimer's, whose run may still run, also when it waits on the same
-    /// request (#435, criterion 12): whoever stores a run again gives it
-    /// another `live_until_ms`.
+    /// Only the row as the caller stored it: waiting on `approval_id`, with
+    /// the sealed state whose [`SuspendedRow::mark`] is `mark`. One stored
+    /// again since is a newer claimer's, whose run may still run, also when
+    /// it waits on the same request (#435, criterion 12), and its state was
+    /// sealed anew.
     async fn not_running(
         &self,
         run_id: &str,
         approval_id: &str,
-        live_until_ms: u64,
+        mark: &[u8],
     ) -> Result<(), StoreError>;
 
     /// Keeps `script`, the script key of its run's row (#341), in place of
@@ -967,12 +977,12 @@ impl SuspendedStore for MemoryStore {
         &self,
         run_id: &str,
         approval_id: &str,
-        live_until_ms: u64,
+        mark: &[u8],
     ) -> Result<(), StoreError> {
         if let Some(row) = self
             .suspended_rows()
             .get_mut(run_id)
-            .filter(|row| row.approval_id == approval_id && row.live_until_ms == live_until_ms)
+            .filter(|row| row.approval_id == approval_id && row.mark() == mark)
         {
             row.live_until_ms = 0;
         }
@@ -1464,16 +1474,17 @@ impl SuspendedStore for SqliteStore {
         &self,
         run_id: &str,
         approval_id: &str,
-        live_until_ms: u64,
+        mark: &[u8],
     ) -> Result<(), StoreError> {
         let _turn = self.write_turn().await?;
         sqlx::query(
             "UPDATE suspended SET live_until_ms = 0
-             WHERE run_id = ?1 AND approval_id = ?2 AND live_until_ms = ?3",
+             WHERE run_id = ?1 AND approval_id = ?2 AND substr(sealed, 1, ?4) = ?3",
         )
         .bind(run_id)
         .bind(approval_id)
-        .bind(int(live_until_ms))
+        .bind(mark)
+        .bind(i64::try_from(MARK_BYTES).unwrap_or(i64::MAX))
         .execute(self.pool())
         .await
         .map_err(sql)?;

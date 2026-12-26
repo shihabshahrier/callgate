@@ -101,11 +101,6 @@ pub const DEFAULT_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 /// each run's head is read from the store again at its next record.
 const MAX_CHAINS: usize = 4_096;
 
-/// The most lost claims a process remembers ([`Journal::claim_lost`]). A
-/// claimer that lost its run stops at its next record, so an older one has
-/// no record left to refuse.
-const MAX_LOST_CLAIMS: usize = 4_096;
-
 /// Bounds of [`JournalConfig::write_timeout`].
 const WRITE_TIMEOUT_RANGE: (Duration, Duration) =
     (Duration::from_secs(1), Duration::from_secs(10 * 60));
@@ -1386,9 +1381,39 @@ struct Claims {
     /// The claims being let go of ([`Journal::leave_claim`]), oldest first:
     /// the store has not said yet whether each still held its row.
     leaving: Vec<Leaving>,
-    /// The runs whose claim was lost, oldest first, of which
-    /// [`MAX_LOST_CLAIMS`] are kept.
-    lost: VecDeque<String>,
+    /// How many of this process's claimers of each run are at work
+    /// ([`Journal::claimer`]). A run's claim, a lost one too, is forgotten
+    /// once the last is done, and never before.
+    at_work: HashMap<String, usize>,
+}
+
+/// A claimer of a stored run at work in this process, from before it claims
+/// the run's row until it can journal nothing more for the run: it is
+/// dropped then ([`Journal::claimer`]).
+#[must_use = "the run's claim is forgotten once its claimers are dropped"]
+pub struct Claimer {
+    shared: Arc<Shared>,
+    run_id: String,
+}
+
+impl fmt::Debug for Claimer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("Claimer").field(&self.run_id).finish()
+    }
+}
+
+impl Drop for Claimer {
+    fn drop(&mut self) {
+        let mut claims = lock(&self.shared.claims);
+        let left = claims.at_work.get_mut(&self.run_id).map_or(0, |at_work| {
+            *at_work -= 1;
+            *at_work
+        });
+        if left == 0 {
+            claims.at_work.remove(&self.run_id);
+            claims.under.remove(&self.run_id);
+        }
+    }
 }
 
 /// A claim this process's records of a stored run are written under.
@@ -1402,6 +1427,9 @@ struct RunClaim {
 struct Leaving {
     run_id: String,
     held: Held,
+    /// The store refused a record queued before, under `held`: another
+    /// claim has the row, whatever the claimer hears.
+    refused: bool,
     /// In order, each with whether it holds a queue slot.
     items: Vec<(Item, bool)>,
 }
@@ -1423,11 +1451,12 @@ pub enum LetGo {
 
 impl Claims {
     /// Marks `held` as run `run_id`'s lost claim, unless the run is under
-    /// another claim of this process by now.
+    /// another claim of this process by now, or one is being let go of.
     fn lose(&mut self, run_id: &str, held: &Held) {
         match self.under.get_mut(run_id) {
-            Some(claim) if claim.held != *held || claim.lost => return,
-            Some(claim) => claim.lost = true,
+            Some(claim) if claim.held == *held => claim.lost = true,
+            Some(_) => {}
+            None if self.leaving.iter().any(|leaving| leaving.run_id == run_id) => {}
             None => {
                 let claim = RunClaim {
                     held: held.clone(),
@@ -1436,27 +1465,21 @@ impl Claims {
                 self.under.insert(run_id.to_owned(), claim);
             }
         }
-        self.lost.retain(|lost| lost != run_id);
-        self.lost.push_back(run_id.to_owned());
-        if self.lost.len() > MAX_LOST_CLAIMS
-            && let Some(oldest) = self.lost.pop_front()
-            && self.under.get(&oldest).is_some_and(|claim| claim.lost)
-        {
-            self.under.remove(&oldest);
-        }
     }
 
     /// The store refused a group of run `run_id`'s written under `held`: the
-    /// claim is lost, if the run is still under it. One being let go of is
-    /// settled by how the store answers its claimer, and one let go of
-    /// already is no longer anyone's here.
+    /// claim is lost, if the run is still under it or its claimer is letting
+    /// go of it. One let go of already is no longer anyone's here.
     fn refused(&mut self, run_id: &str, held: &Held) {
-        if self
-            .under
-            .get(run_id)
-            .is_some_and(|claim| claim.held == *held)
+        if let Some(claim) = self.under.get_mut(run_id)
+            && claim.held == *held
         {
-            self.lose(run_id, held);
+            claim.lost = true;
+        }
+        for leaving in &mut self.leaving {
+            if leaving.run_id == run_id && leaving.held == *held {
+                leaving.refused = true;
+            }
         }
     }
 
@@ -2053,7 +2076,6 @@ impl Journal {
             .get(run_id)
             .is_none_or(|claim| claim.held != *held)
         {
-            claims.lost.retain(|lost| lost != run_id);
             claims.under.insert(
                 run_id.to_owned(),
                 RunClaim {
@@ -2083,6 +2105,7 @@ impl Journal {
             claims.leaving.push(Leaving {
                 run_id: run_id.to_owned(),
                 held: held.clone(),
+                refused: false,
                 items: Vec::new(),
             });
         }
@@ -2100,9 +2123,14 @@ impl Journal {
             .leaving
             .iter()
             .position(|leaving| leaving.run_id == run_id && leaving.held == *held);
-        let items = at
-            .map(|at| claims.leaving.remove(at).items)
-            .unwrap_or_default();
+        let left = at.map(|at| claims.leaving.remove(at));
+        // The store refused a record of the claim already: it is lost, also
+        // when the store did not answer the claimer.
+        let how = match &left {
+            Some(left) if left.refused => LetGo::Lost,
+            _ => how,
+        };
+        let items = left.map(|left| left.items).unwrap_or_default();
         match how {
             LetGo::Released => {}
             LetGo::Lost => claims.lose(run_id, held),
@@ -2142,10 +2170,36 @@ impl Journal {
         self.shared.slots.add_permits(freed);
     }
 
+    /// A claimer of run `run_id` starts work: taken before it claims the
+    /// run's row, and dropped once it can journal nothing more for the run.
+    /// What this journal knows of the run's claim, that it was lost among
+    /// it, stays until every claimer of the run here is dropped, so a
+    /// claimer that lost its run never writes (A of the architect's
+    /// 8085417356 on #519), and what is kept is bounded by the claimers at
+    /// work.
+    pub fn claimer(&self, run_id: &str) -> Claimer {
+        *lock(&self.shared.claims)
+            .at_work
+            .entry(run_id.to_owned())
+            .or_default() += 1;
+        Claimer {
+            shared: self.shared.clone(),
+            run_id: run_id.to_owned(),
+        }
+    }
+
+    /// The runs this journal keeps a claim of, held or lost: what `serve`'s
+    /// test hook `held.json` reports as `row_claim`.
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn claimed_run_ids(&self) -> Vec<String> {
+        lock(&self.shared.claims).under.keys().cloned().collect()
+    }
+
     /// This process's claimer of run `run_id` let go of it: its records
     /// are written under no claim from here. A lost claim stays: whatever
-    /// else of its claimer comes late is refused too, until this process
-    /// claims the run again. Not [`forget`](Self::forget)'s to do: a new
+    /// else of its claimer comes late is refused too, until its claimer is
+    /// dropped ([`claimer`](Self::claimer)) or this process claims the run
+    /// again. Not [`forget`](Self::forget)'s to do: a new
     /// claimer forgets what an older one kept, right after its own claim.
     pub fn let_go(&self, run_id: &str) {
         let mut claims = lock(&self.shared.claims);

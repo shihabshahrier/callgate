@@ -1101,14 +1101,14 @@ impl Approver {
         }
         if row.state == ApprovalState::Pending && now < row.expires_at_ms {
             if let Some(suspend) = &suspend {
-                // Stored again or not (#435), the run stops here: when
-                // another claim took it, its end answers from its row.
-                if let Err(error) = suspend.store_again(approval_id, seq).await {
-                    return Waited::Failed(error);
-                }
-                return Waited::Suspended {
-                    approval_id: approval_id.to_owned(),
-                    expires_at_ms: row.expires_at_ms,
+                return match suspend.store_again(approval_id, seq).await {
+                    Ok(true) => Waited::Suspended {
+                        approval_id: approval_id.to_owned(),
+                        expires_at_ms: row.expires_at_ms,
+                    },
+                    // Another claim took the run (#435), as for a first ask.
+                    Ok(false) => Waited::Lost,
+                    Err(error) => Waited::Failed(error),
                 };
             }
             return Waited::Answered(Answered::Unavailable);

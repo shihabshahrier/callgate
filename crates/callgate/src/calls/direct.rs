@@ -41,7 +41,7 @@ use crate::script::{
 };
 use crate::sizes::Shaped;
 use crate::suspend::{
-    AtStop, CALL_PRE_SEND_MS, KeptFor, RowHold, Snapshot, StoredCall, Suspend, Suspensions,
+    AtStop, CALL_PRE_SEND_MS, KeptFor, RowHold, Snapshot, StoredCall, Suspend, Suspensions, Taken,
     call_run_gone, pending_call, resuming_call, state_unreadable, store_unavailable,
 };
 
@@ -115,7 +115,7 @@ impl Calls {
         run_id: &str,
         approval_id: &str,
         stopping: bool,
-    ) -> Option<Result<SuspendedRow, CallToolResult>> {
+    ) -> Option<Result<Taken, CallToolResult>> {
         let (row, kind) = match retried_row(self, suspensions, run_id, approval_id).await? {
             Ok(found) => found,
             Err(answer) => return Some(Err(answer)),
@@ -137,9 +137,7 @@ impl Calls {
             });
             return Some(Err(error_result(&error)));
         }
-        take_retried(self, suspensions, &row, approval_id)
-            .await
-            .map(|taken| taken.map(|(row, _)| row))
+        take_retried(self, suspensions, &row, approval_id).await
     }
 
     /// The refusal of a `requestState` retry whose state names run
@@ -478,9 +476,12 @@ impl Calls {
                 )));
             }
             BeforeClaim::Claim { row, .. } => match take(self, suspensions, &row, from).await {
-                Ok((row, _)) => {
-                    self.send_claimed(suspensions, row, from, progress, shaper)
-                        .await
+                Ok(Taken { row, claimer, .. }) => {
+                    let answer = self
+                        .send_claimed(suspensions, row, from, progress, shaper)
+                        .await;
+                    drop(claimer);
+                    answer
                 }
                 Err(answer) => answer,
             },

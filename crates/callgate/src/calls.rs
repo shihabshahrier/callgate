@@ -4106,7 +4106,7 @@ impl Calls {
     /// What this process keeps for each run, by run id, as the test hook
     /// `held.json` reports it (test-hooks builds only; C of the architect's
     /// review of #396 at `d3c445c1`): `conversation`, `resumed`, `claim`,
-    /// `taint`, `plan`, `span` and `writer`.
+    /// `taint`, `plan`, `span`, `writer` and `row_claim`.
     #[cfg(feature = "test-hooks")]
     pub(crate) async fn held(&self) -> BTreeMap<String, Vec<&'static str>> {
         let mut held: BTreeMap<String, Vec<&'static str>> = BTreeMap::new();
@@ -4133,6 +4133,11 @@ impl Calls {
         }
         for run_id in self.journal.held_run_ids().await {
             note(&run_id, "writer");
+        }
+        // Once no claimer of the run is at work, none is kept (A of the
+        // architect's 8085417356 on #519).
+        for run_id in self.journal.claimed_run_ids() {
+            note(&run_id, "row_claim");
         }
         held
     }
