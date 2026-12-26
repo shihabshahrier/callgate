@@ -12,7 +12,7 @@ rust-version = "1.99"
 [workspace.dependencies]
 # Workspace crates. Dependency direction (docs/architecture/overview.md):
 # proto <- policy <- gate <- (catalog, journal, secrets, exec, mcp) <- callgate <- cli.
-# The worker depends only on proto.
+# The worker depends only on proto and confine; so does the type checker.
 callgate = { path = "crates/callgate", version = "0.0.1" }
 callgate-catalog = { path = "crates/callgate-catalog", version = "0.0.1" }
 callgate-confine = { path = "crates/callgate-confine", version = "0.0.1" }
@@ -24,6 +24,7 @@ callgate-policy = { path = "crates/callgate-policy", version = "0.0.1" }
 callgate-proto = { path = "crates/callgate-proto", version = "0.0.1" }
 callgate-schema = { path = "crates/callgate-schema", version = "0.0.1" }
 callgate-secrets = { path = "crates/callgate-secrets", version = "0.0.1" }
+callgate-typecheck = { path = "crates/callgate-typecheck", version = "0.0.1" }
 callgate-worker = { path = "crates/callgate-worker", version = "0.0.1" }
 
 # External crates. Each one arrives with the feature that needs it.
@@ -112,6 +113,7 @@ tracing-subscriber = { version = "0.3.23", default-features = false, features = 
 clap = "4.6.7"
 toml = { version = "1.1.8", default-features = false, features = ["std", "parse"] }
 # Protected paths compare NFKC-folded text (#297, the ruling on #309).
+unicode-ident = "1.0.27"
 unicode-normalization = "0.1.26"
 
 # The Tier 0 Python interpreter in the worker (EXE-002; runtime.md, ADR-006).
@@ -120,9 +122,24 @@ unicode-normalization = "0.1.26"
 # checker and the runtime must agree on semantics. 1.5.0's checker built
 # only against salsa 0.28.2, which has RUSTSEC-2026-0308 (a use-after-free);
 # 1.7.0's builds against 0.28.5, the fixed release. A Monty upgrade moves
-# monty, monty-types, monty-alloc and the ruff pins below together (ADR-013).
+# monty, monty-types, monty-alloc, monty-type-checking, the salsa pins and
+# the ruff pins below together (ADR-013).
 monty = { version = "=1.7.0", default-features = false }
 monty-types = { version = "=1.7.0", default-features = false }
+# EXE-005's type checker (`callgate-typecheck`; #228): `ty`, as Monty embeds
+# it, at Monty's version, with its typeshed built in.
+monty-type-checking = { version = "=1.7.0", default-features = false }
+# `monty-type-checking` 1.7.0 asks for salsa 0.28.5, but its `ty` 0.0.21
+# does not build against 0.28.6 (`cycle_initial` takes a fourth argument),
+# so the three salsa crates are pinned at 0.28.5 for the checker alone.
+# 0.28.5 is the first release without RUSTSEC-2026-0308.
+salsa = { version = "=0.28.5", default-features = false }
+salsa-macros = "=0.28.5"
+salsa-macro-rules = "=0.28.5"
+# The type checker's own stack, of a named size, on its main thread and
+# allocated before it is confined (ruling 8044945570 on #251). Already in
+# the lockfile, through the parser's `stacker` feature.
+stacker = "0.1.25"
 # Integers of any size between JSON and the interpreter (the worker).
 num-bigint = "0.4.8"
 # The worker's global allocator, so Monty's memory limit holds (EXE-003).

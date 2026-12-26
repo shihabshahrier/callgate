@@ -224,6 +224,14 @@ fn steps(base: &str, head: &str, xtask: &str, bench: bool, zizmor_online: bool) 
             &[],
         ),
         command(
+            "cargo-deny: the type checker's dependency allowlist",
+            minutes(10),
+            "cargo",
+            &["xtask", "typecheck-deps"],
+            None,
+            &[],
+        ),
+        command(
             "cargo-deny: no jsonschema outside the schema worker",
             minutes(10),
             "cargo",
@@ -264,6 +272,8 @@ fn steps(base: &str, head: &str, xtask: &str, bench: bool, zizmor_online: bool) 
                 "callgate-worker",
                 "--bin",
                 "callgate-schema-worker",
+                "--bin",
+                "callgate-typecheck",
             ],
             None,
             &[],

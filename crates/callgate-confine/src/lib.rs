@@ -1,6 +1,8 @@
-//! A worker's start-up confinement (runtime.md, "Start-up sequence";
-//! ADR-007), before it reads any input. Shared by the script worker and the
-//! schema worker (#347, ADR-019), each with its own [`Limits`]:
+//! A sandboxed process's start-up confinement (runtime.md, "Start-up
+//! sequence"; ADR-007), before it reads any input. Shared by the script
+//! worker, the schema worker (#347, ADR-019) and the type checker (EXE-005;
+//! the rulings on #228: "the checker runs under the worker's own
+//! confinement, unchanged"), each with its own [`Limits`]:
 //!
 //! 1. every descriptor above stderr is closed, whatever the host passed;
 //! 2. resource limits: no new processes (not on macOS, where Seatbelt
@@ -15,8 +17,8 @@
 //! On macOS the host starts the worker under a `(deny default)` Seatbelt
 //! profile (callgate-exec), and the worker applies steps 1 and 2.
 //!
-//! Any step that fails stops the worker: it never runs a script, a schema
-//! or a probe less confined than it should be.
+//! Any step that fails stops the process: it never runs a script, a schema,
+//! a type check or a probe less confined than it should be.
 
 use std::fmt;
 

@@ -369,9 +369,14 @@ pub struct Detail {
     /// Grant rows its calls read that failed their seal (R7 of the
     /// re-check of #289): each `grant_invalid` record, its time as RFC 3339.
     pub grants_invalid: Vec<Value>,
+    /// Its `type_check` record, its time as RFC 3339, when its script ran
+    /// without its type check (EXE-005): `{"state": "unchecked", "cause"}`.
+    pub type_check: Option<Value>,
     /// Its changes of state (APP-001, APP-006): each `run_state` record,
-    /// its time as RFC 3339. None for a run that never asked and had no
-    /// plan preview.
+    /// its time as RFC 3339. A script run's start with `analyzing`, its
+    /// plan and type check, with an approval channel or none (E2 of the
+    /// architect's review of #251); a one-call run that never asked has
+    /// none.
     pub states: Vec<Value>,
     /// The resubmissions that joined it while it waited (#341, criterion
     /// 7): each `{"at_ms", "conversation"}`, the conversation as the store
@@ -427,6 +432,77 @@ pub struct DecisionView {
     /// Every budget that applied, as the decision recorded it (GAT-007):
     /// `[{"id", "limit", "count", "resets_at"?}]`; `None` when none did.
     pub budgets: Option<Value>,
+    /// What allowed it, on an allow: `rule`, `plan`, `approval` or `grant`
+    /// (APP-002, APP-005; #528).
+    pub allowed_by: Option<String>,
+    /// The approval request its record names (#528, the architect's
+    /// 8082030586 and 8083442223): the request or the run's plan that
+    /// allowed it; the request that denied it or let it expire; one whose
+    /// approval did not fit the call (`approval_unavailable`); or one whose
+    /// approval a spent budget overruled (`budget_exceeded`).
+    pub approval_id: Option<String>,
+    /// The grant that allowed it (APP-004).
+    pub grant_id: Option<String>,
+    /// On an ask in a run whose approved plan did not answer it: the plan
+    /// request and why it did not (APP-001).
+    pub plan: Option<PlanMissView>,
+    /// The ask this decision answered: the last `ask` entry before it
+    /// (cli.md, #238 item 2; #528). `None` on an ask, and on a call that
+    /// never asked.
+    pub asked: Option<AskedView>,
+    /// The decision entry's own id: shown only as `asked`'s.
+    pub decision_id: Option<String>,
+}
+
+/// An ask that a later decision answered, as its own entry records it
+/// (#528).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AskedView {
+    /// The ask's own decision record's id.
+    pub decision_id: Option<String>,
+    /// Its matching rules.
+    pub rules: Vec<String>,
+    /// Its code, if any.
+    pub code: Option<String>,
+    /// The run's approved plan that did not answer it, and why.
+    pub plan: Option<PlanMissView>,
+}
+
+/// The run's approved plan, on an ask it did not answer (data.md, "Phase 2
+/// records"; APP-001).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanMissView {
+    /// The plan request's id.
+    pub approval_id: Option<String>,
+    /// Why the plan did not answer the ask (`expired`, `unbound`, …).
+    pub state: Option<String>,
+}
+
+impl PlanMissView {
+    fn of(value: &Value) -> Option<Self> {
+        value.is_object().then(|| Self {
+            approval_id: text(&value["approval_id"]),
+            state: text(&value["state"]),
+        })
+    }
+
+    fn json(&self) -> Value {
+        json!({"approval_id": self.approval_id, "state": self.state})
+    }
+}
+
+impl AskedView {
+    fn json(&self) -> Value {
+        let mut asked = json!({
+            "decision_id": self.decision_id,
+            "rules": self.rules,
+            "code": self.code,
+        });
+        if let Some(plan) = &self.plan {
+            asked["plan"] = plan.json();
+        }
+        asked
+    }
 }
 
 /// One of a call's labels, as its decision records it (data.md, "Phase 2
@@ -493,6 +569,10 @@ impl Detail {
             }
             if let Some(plan) = &self.plan {
                 fields.insert("plan".into(), plan.clone());
+            }
+            // EXE-005: a script that ran without its type check says why.
+            if let Some(type_check) = &self.type_check {
+                fields.insert("type_check".into(), type_check.clone());
             }
             // EXE-003, #409: the limit that stopped it, as the text view's
             // ` (limit: …)` names it; no field when none did.
@@ -571,6 +651,23 @@ impl CallView {
                 // No field when no budget applied (data.md, "Phase 2 records").
                 if let Some(budgets) = &d.budgets {
                     decision["budgets"] = budgets.clone();
+                }
+                // Who or what decided it, as its entry records it, and the
+                // ask it answered (#528): no field where there is none.
+                if let Some(allowed_by) = &d.allowed_by {
+                    decision["allowed_by"] = json!(allowed_by);
+                }
+                if let Some(approval_id) = &d.approval_id {
+                    decision["approval_id"] = json!(approval_id);
+                }
+                if let Some(grant_id) = &d.grant_id {
+                    decision["grant_id"] = json!(grant_id);
+                }
+                if let Some(plan) = &d.plan {
+                    decision["plan"] = plan.json();
+                }
+                if let Some(asked) = &d.asked {
+                    decision["asked"] = asked.json();
                 }
                 decision
             }),
@@ -701,6 +798,7 @@ fn detail(summary: Summary, entries: &[Entry], unknown: usize) -> Detail {
     let mut grants_invalid = Vec::new();
     let mut refused_sites = Vec::new();
     let mut grants = Vec::new();
+    let mut type_check = None;
     let mut states = Vec::new();
     for entry in entries {
         let data = &entry.data;
@@ -712,7 +810,7 @@ fn detail(summary: Summary, entries: &[Entry], unknown: usize) -> Detail {
                 calls.insert(seq, call_view(seq, data));
             }
             EntryKind::Decision => {
-                let decision = DecisionView {
+                let mut decision = DecisionView {
                     verdict: text(&data["verdict"]).unwrap_or_default(),
                     code: text(&data["code"]),
                     rules: strings(&data["rules"]),
@@ -721,6 +819,12 @@ fn detail(summary: Summary, entries: &[Entry], unknown: usize) -> Detail {
                     conversation_taint: strings(&data["conversation_taint"]),
                     policy_hash: text(&data["policy_hash"]),
                     budgets: data.get("budgets").and_then(budgets_view),
+                    allowed_by: text(&data["allowed_by"]),
+                    approval_id: text(&data["approval_id"]),
+                    grant_id: text(&data["grant_id"]),
+                    plan: PlanMissView::of(&data["plan"]),
+                    asked: None,
+                    decision_id: text(&data["decision_id"]),
                 };
                 // By the call's sequence; an entry without one decides the
                 // earliest undecided call of its tool.
@@ -733,6 +837,23 @@ fn detail(summary: Summary, entries: &[Entry], unknown: usize) -> Detail {
                         .map(|c| c.seq)
                 });
                 if let Some(call) = seq.and_then(|seq| calls.get_mut(&seq)) {
+                    // The last ask before this entry is the ask it answered
+                    // (#528): kept as `asked`, unless this is an ask too.
+                    let before = call.decision.take();
+                    if decision.verdict != "ask" {
+                        decision.asked = before.and_then(|before| {
+                            if before.verdict == "ask" {
+                                Some(AskedView {
+                                    decision_id: before.decision_id,
+                                    rules: before.rules,
+                                    code: before.code,
+                                    plan: before.plan,
+                                })
+                            } else {
+                                before.asked
+                            }
+                        });
+                    }
                     call.decision = Some(decision);
                 }
             }
@@ -759,6 +880,7 @@ fn detail(summary: Summary, entries: &[Entry], unknown: usize) -> Detail {
             EntryKind::SiteRefused => refused_sites.push(with_times(data)),
             EntryKind::Grant => grants.push(with_times(data)),
             EntryKind::GrantInvalid => grants_invalid.push(with_times(data)),
+            EntryKind::TypeCheck => type_check = Some(with_times(data)),
             EntryKind::RunState => states.push(with_times(data)),
             EntryKind::RunStarted
             | EntryKind::RunFinished
@@ -802,6 +924,7 @@ fn detail(summary: Summary, entries: &[Entry], unknown: usize) -> Detail {
         refused_sites,
         grants,
         grants_invalid,
+        type_check,
         states,
         joined: Vec::new(),
         state,
@@ -811,7 +934,7 @@ fn detail(summary: Summary, entries: &[Entry], unknown: usize) -> Detail {
 
 /// A record's data with each `<name>_ms` time as an RFC 3339 `<name>`, as
 /// `runs show` shows times: `at_ms` as `at`, `expires_at_ms` as
-/// `expires_at`.
+/// `expires_at`, and a type check pause's `until_ms` as `until`.
 fn with_times(data: &Value) -> Value {
     let Value::Object(fields) = data else {
         return data.clone();
@@ -819,7 +942,9 @@ fn with_times(data: &Value) -> Value {
     let mut shown = Map::new();
     for (key, value) in fields {
         match (key.strip_suffix("_ms"), value.as_u64()) {
-            (Some(name), Some(ms)) if matches!(name, "at" | "expires_at") => {
+            // `until_ms`: when a type check pause was to end (A-7 of the
+            // delta read of #251, the ruling 8043458653).
+            (Some(name), Some(ms)) if matches!(name, "at" | "expires_at" | "until") => {
                 shown.insert(name.to_owned(), json!(rfc3339(ms)));
             }
             // A run grant has no expiry: it ends with its run (APP-004).
@@ -1263,6 +1388,125 @@ mod tests {
                 "call {index}: {call}"
             );
         }
+    }
+
+    /// #528 (the architect's ruling 8082030586): a call's decision keeps
+    /// everything its last entry records about who or what decided it, and
+    /// `asked` is the last ask before that entry, whatever came between,
+    /// with the ask's own `plan`. A call whose last entry is an ask shows
+    /// that ask, its `plan` with it, and no `asked`.
+    #[test]
+    fn jrn_002_a_decision_keeps_its_deciders_and_the_last_ask_before_it() {
+        let call = |index, seq, tool: &str| {
+            entry(
+                index,
+                EntryKind::Call,
+                json!({"sequence": seq, "tool": tool, "caller": "code",
+                "arguments": {}, "args_hash": "ah", "at_ms": 1001}),
+            )
+        };
+        let decided = |index, seq, id: &str, more: Value| {
+            let mut data = json!({"sequence": seq, "decision_id": id, "verdict": "ask",
+                "code": null, "rules": ["refunds"], "policy_hash": "ph", "at_ms": 1002});
+            for (key, value) in more.as_object().expect("an object") {
+                data[key] = value.clone();
+            }
+            entry(index, EntryKind::Decision, data)
+        };
+        let plan = |state: &str| json!({"approval_id": "apr_P", "state": state});
+        let entries = [
+            // Two asks, then an approval: `asked` is the second ask.
+            call(1, 1, "svc.refund"),
+            decided(2, 1, "dec_1", json!({"plan": plan("expired")})),
+            decided(
+                3,
+                1,
+                "dec_2",
+                json!({"rules": ["second"], "plan": plan("unbound")}),
+            ),
+            decided(
+                4,
+                1,
+                "dec_3",
+                json!({"verdict": "allow", "allowed_by": "approval", "approval_id": "apr_2"}),
+            ),
+            // Still waiting: the ask, with its plan, and no `asked`.
+            call(5, 2, "svc.refund"),
+            decided(6, 2, "dec_4", json!({"plan": plan("unbound")})),
+            // Denied by its request: the request's id, no `allowed_by`.
+            call(7, 3, "svc.refund"),
+            decided(8, 3, "dec_5", json!({})),
+            decided(
+                9,
+                3,
+                "dec_6",
+                json!({"verdict": "deny", "code": "approval_denied", "approval_id": "apr_3"}),
+            ),
+            // An ask, its approval, then a decision again (a resume): the
+            // ask is still the one the call answered.
+            call(10, 4, "svc.refund"),
+            decided(11, 4, "dec_7", json!({})),
+            decided(
+                12,
+                4,
+                "dec_8",
+                json!({"verdict": "allow", "allowed_by": "approval", "approval_id": "apr_4"}),
+            ),
+            decided(
+                13,
+                4,
+                "dec_9",
+                json!({"verdict": "allow", "allowed_by": "grant", "grant_id": "grt_1"}),
+            ),
+            // Allowed by rule, never asked.
+            call(14, 5, "svc.ping"),
+            decided(
+                15,
+                5,
+                "dec_10",
+                json!({"verdict": "allow", "rules": ["ping"], "allowed_by": "rule"}),
+            ),
+        ];
+        let json = detail(summary(Status::Ok), &entries, 0).json();
+        let calls = json["calls"].as_array().expect("calls");
+        let decision = |n: usize| &calls[n]["decision"];
+        let absent = |n: usize, keys: &[&str]| {
+            for key in keys {
+                assert!(decision(n).get(*key).is_none(), "{key} on {}", decision(n));
+            }
+        };
+
+        assert_eq!(decision(0)["verdict"], "allow");
+        assert_eq!(decision(0)["allowed_by"], "approval");
+        assert_eq!(decision(0)["approval_id"], "apr_2");
+        assert_eq!(
+            decision(0)["asked"],
+            json!({"decision_id": "dec_2", "rules": ["second"], "code": null,
+                "plan": {"approval_id": "apr_P", "state": "unbound"}}),
+            "the last ask, with its own plan"
+        );
+        absent(0, &["grant_id", "plan", "decision_id"]);
+
+        assert_eq!(decision(1)["verdict"], "ask");
+        assert_eq!(
+            decision(1)["plan"],
+            json!({"approval_id": "apr_P", "state": "unbound"})
+        );
+        absent(1, &["asked", "allowed_by", "approval_id", "grant_id"]);
+
+        assert_eq!(decision(2)["verdict"], "deny");
+        assert_eq!(decision(2)["code"], "approval_denied");
+        assert_eq!(decision(2)["approval_id"], "apr_3");
+        assert_eq!(decision(2)["asked"]["decision_id"], "dec_5");
+        absent(2, &["allowed_by", "grant_id", "plan"]);
+
+        assert_eq!(decision(3)["allowed_by"], "grant");
+        assert_eq!(decision(3)["grant_id"], "grt_1");
+        assert_eq!(decision(3)["asked"]["decision_id"], "dec_7");
+        absent(3, &["approval_id", "plan"]);
+
+        assert_eq!(decision(4)["allowed_by"], "rule");
+        absent(4, &["asked", "approval_id", "grant_id", "plan"]);
     }
 
     #[test]
