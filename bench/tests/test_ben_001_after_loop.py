@@ -30,9 +30,12 @@ may change them, with the reason):
   ``Runner.grader`` (suites) and ``Runner.journal`` (dogfood); both run after
   the loop on ``main`` and the issue does not move them.
 
-``AFTER_S`` is a few seconds so that the loop itself (two loopback model
-answers and one tool call; the setup is outside the clock since #482) stays
-well below it on a loaded box.
+``AFTER_S`` is 12 s so that the loop itself (two loopback model answers
+and one tool call; the setup is outside the clock since #482) stays 1 s or
+more below it at any load the memory gate admits, where an attempt's
+latency has been measured at up to 5.2 s (load 30-37, #491), and so that a
+partial ``after_ms`` (the after-loop work less its slow step, up to 9.6 s at
+load 66-79) stays below it too (#523, #488).
 """
 
 from __future__ import annotations
@@ -71,8 +74,8 @@ from callgate_bench import runner
 from callgate_bench.suites import SUITES
 
 REPO = Path(__file__).resolve().parents[2]
-# How long the work after the model's loop is made to take.
-AFTER_S = 5.0
+# How long the work after the model's loop is made to take (#523: 12 s).
+AFTER_S = 12.0
 AFTER_MS = int(AFTER_S * 1000)
 # How long the judge's stand-in takes to answer.
 JUDGE_S = 8.0
