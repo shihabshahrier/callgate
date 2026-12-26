@@ -8201,19 +8201,23 @@ async fn app_006_a_script_claimers_send_that_outlived_its_claim_journals_no_resu
 /// that ended is not claimed again.
 ///
 /// A run of this kind is stored at its refund's ask and approved. Claimer
-/// A (a second `serve`) resumes it: the refund is sent and its result
-/// journaled, and A is held at its check before the run's end
-/// (`run_ending`) and killed. The clock then passes the request's hour and
-/// A's lease. Claimer B, the start sweep of a third `serve`, reads an
-/// approved request past its expiry as unused and goes to `end_refused`.
-/// Before the fix that end queues a `results` row for the refund's
-/// sequence, which A stored. The group is dropped, the row stays claimed,
-/// and each sweep after claims it again and fails the same way, with
-/// `run_resuming` between.
+/// A (a second `serve`) resumes it: the refund is sent, A is held at its
+/// check before the run's end (`run_ending`), and once the refund's result
+/// is in the chain A is killed (builder 1's note 2 on #435, 8078076463: the
+/// result may still be queued when A is held). The clock then passes the
+/// request's hour and A's lease. Claimer B, the start sweep of a third
+/// `serve`, reads an approved request past its expiry as unused and goes
+/// to `end_refused`. Before the fix that end queues a `results` row for the
+/// refund's sequence, which A stored. The group is dropped, the row stays
+/// claimed, and each sweep after claims it again and fails the same way,
+/// with `run_resuming` between.
 ///
-/// Required: one `run_finished`, the last of the run's entries; one result
-/// for the refund; the refund sent once; B's `resume_run` answered with the
-/// end the journal holds. Later, on a fourth `serve` past B's lease,
+/// Required: B's sweep ends the run before anybody resumes it, and its end
+/// is `unknown_outcome`: the run sent its refund and never gave its answer
+/// (the architect's answer on #435, 8078117804, for the script's run; #478
+/// for a one-call run). One `run_finished`, the last of the run's entries;
+/// one result for the refund; the refund sent once; B's `resume_run`
+/// answered with that end. Later, on a fourth `serve` past B's lease,
 /// `resume_run` gets the same answer, nothing more is journaled, and no
 /// claim is left on the row.
 #[rstest::rstest]
@@ -8240,15 +8244,6 @@ async fn app_006_a_run_whose_claimer_stopped_after_its_result_is_ended_once_and_
     let (mut a_child, a_client) = setup
         .serve_with(&[clock_env, ("CALLGATE_TEST_STORE", &hook)])
         .await;
-    {
-        let a = resume_run(&a_client, Some("c1"), &run);
-        tokio::pin!(a);
-        until_held(&mut a, &holds, "run_ending").await;
-    }
-    a_child.start_kill().expect("kill serve");
-    let _ = a_child.wait().await;
-    drop(a_client);
-    let before = verified_chain(setup.path(), &run).await;
     let refund_results = |entries: &[callgate_journal::Entry]| {
         entries
             .iter()
@@ -8262,6 +8257,25 @@ async fn app_006_a_run_whose_claimer_stopped_after_its_result_is_ended_once_and_
             })
             .count()
     };
+    {
+        let a = resume_run(&a_client, Some("c1"), &run);
+        tokio::pin!(a);
+        until_held(&mut a, &holds, "run_ending").await;
+        // Held, A may still have the refund's result queued: the kill comes
+        // once it is in the chain.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while refund_results(&verified_chain(setup.path(), &run).await) == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "{kind:?}: A, held at run_ending, did not journal the refund's result"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+    a_child.start_kill().expect("kill serve");
+    let _ = a_child.wait().await;
+    drop(a_client);
+    let before = verified_chain(setup.path(), &run).await;
     assert_eq!(
         refund_results(&before),
         1,
@@ -8272,9 +8286,20 @@ async fn app_006_a_run_whose_claimer_stopped_after_its_result_is_ended_once_and_
         "{kind:?}: A ended the run before it was killed"
     );
 
-    // B: past the request's hour and A's lease; its start sweep ends the run.
+    // B: past the request's hour and A's lease. Its start sweep ends the
+    // run before anybody resumes it (builder 1's note 1): the resume comes
+    // once the end is in the journal.
     set_clock(&clock, 4_000);
     let (child, client) = setup.serve_with(&[clock_env]).await;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while ends(setup.path(), &run).await.is_empty() {
+        assert!(
+            Instant::now() < deadline,
+            "{kind:?}: B's sweep did not end the run; row (answer kept, taken, claimer): {:?}",
+            row_kept_taken_claimer(setup.path(), &run).await
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     let first = resume_run(&client, Some("c1"), &run).await;
     stop(child, client).await;
     let after = verified_chain(setup.path(), &run).await;
@@ -8300,6 +8325,11 @@ async fn app_006_a_run_whose_claimer_stopped_after_its_result_is_ended_once_and_
         "{kind:?}: a second result for the refund"
     );
     assert_eq!(setup.called("refund"), 1, "{kind:?}: the refund");
+    assert_eq!(
+        ended[0]["code"],
+        json!("unknown_outcome"),
+        "{kind:?}: the run sent its refund and never gave its answer: {ended:?}"
+    );
     assert_ne!(
         code_of(&first),
         "run_resuming",
