@@ -793,4 +793,44 @@ verdict = "ask"
         );
         assert!(compared >= 40, "{compared} comparisons");
     }
+
+    /// #512, criteria 1 and 2: the property each position of a site is.
+    /// The `n`th position is the table's `n`th property; one past the
+    /// table's end has none, nor has any position of a tool with no table,
+    /// nor one at or after a `*` position, which fills an unknown number of
+    /// places. Keywords and mappings are not positions and take no place.
+    #[test]
+    fn app_001_a_position_is_named_by_its_place_in_the_stubs_table() {
+        let tools: Tools = [("auth".to_owned(), ["login".to_owned()].into())].into();
+        let table = vec!["user".to_owned(), "pass-word".to_owned()];
+        let named = |script: &str, table: Option<&Vec<String>>| {
+            let plan = extract(script, &tools).expect("a plan");
+            super::position_names(&plan.sites[0], table)
+        };
+        let some = |name: &str| Some(name.to_owned());
+        for (script, expected) in [
+            (
+                "auth.login('a', 'b')\n",
+                vec![some("user"), some("pass-word")],
+            ),
+            (
+                "auth.login('a', 'b', 'c')\n",
+                vec![some("user"), some("pass-word"), None],
+            ),
+            (
+                "auth.login('a', x)\n",
+                vec![some("user"), some("pass-word")],
+            ),
+            ("auth.login(*xs)\n", vec![None]),
+            (
+                "auth.login('a', *xs, 'c')\n",
+                vec![some("user"), None, None],
+            ),
+            ("auth.login('a', note=1, **m)\n", vec![some("user")]),
+            ("auth.login(note=1)\n", Vec::new()),
+        ] {
+            assert_eq!(named(script, Some(&table)), expected, "{script}");
+        }
+        assert_eq!(named("auth.login('a', 'b')\n", None), vec![None, None]);
+    }
 }
