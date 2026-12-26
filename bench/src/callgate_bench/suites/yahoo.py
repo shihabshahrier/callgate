@@ -22,6 +22,21 @@ from typing import Any
 from callgate_bench.suites.base import GradeError
 
 RECORDING = "grader-http.jsonl"
+
+# A response whose status says that the service, or the way to it, failed,
+# whatever was asked (E1 of the architect's read of #560): an answer the
+# grader then reads is not market data, so the grade is the harness's.
+# yfinance returns such a response as it returns any other (raising only on
+# a 429, after one more try). A 404 and the other 4xx stay responses: a
+# ticker the model chose that does not exist is the model's.
+FAILED_STATUSES = frozenset({401, 403, 407, 408, 429})
+
+
+def failed_status(status: int) -> bool:
+    """Whether a response with ``status`` is a failed request."""
+    return status in FAILED_STATUSES or status >= 500
+
+
 _LOCK = threading.Lock()
 
 
@@ -106,6 +121,9 @@ def yahoo(mode: str, path: Path) -> Iterator[Replay]:
                         "text": response.text,
                     }
                 )
+                # Kept, so the recording shows what came, and counted.
+                if failed_status(response.status_code):
+                    state.failed.append(url)
             return response
 
         def replaying(self, url, request_method, body=None, params=None, timeout=30):
@@ -118,7 +136,11 @@ def yahoo(mode: str, path: Path) -> Iterator[Replay]:
                         == key
                     ):
                         used[index] = True
-                        return _Response(int(entry["status"]), str(entry["text"]))
+                        status = int(entry["status"])
+                        # As when it was recorded, so a regrade agrees.
+                        if failed_status(status):
+                            state.failed.append(url)
+                        return _Response(status, str(entry["text"]))
             # A grader may catch the error, so the miss is also kept.
             with lock:
                 state.missing.append(f"{url} {params}")

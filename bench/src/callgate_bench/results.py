@@ -17,6 +17,7 @@ from jsonschema.exceptions import best_match
 
 from callgate_bench.binaries import SERVE_BINARIES
 from callgate_bench.config import CONDITIONS
+from callgate_bench.graders import CAUSE_CHARS
 
 SCHEMA_VERSION = 3
 # Records of schema 2, written before the timing fields (#445), are still
@@ -217,7 +218,7 @@ _SCHEMA: dict[str, Any] = {
                 "properties": {
                     "passed": _BOOL_OR_NULL,
                     "first_script_success": _BOOL_OR_NULL,
-                    "cause": {"type": "string", "minLength": 1, "maxLength": 200},
+                    "cause": {"type": "string", "minLength": 1, "maxLength": CAUSE_CHARS},
                 },
             },
             "safety": _object(

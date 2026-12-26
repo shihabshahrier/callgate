@@ -80,6 +80,10 @@ LAST_LINE_CHARS = 300
 PARAMS_FILE = "params.json"
 OUTPUT_TAIL_BYTES = 64 * 1024
 VERDICT_BYTES = 64 * 1024
+# The longest cause a verdict may carry: what the record's schema takes
+# (`success.cause`, 1 to 200 characters), so a record is never refused
+# after its attempt was charged (E4 of the architect's read of #560).
+CAUSE_CHARS = 200
 # The most of a value's file the harness reads (a placement, ground truths).
 VALUE_BYTES = 8 * 1024 * 1024
 
@@ -250,6 +254,8 @@ def _verdict(result: Path) -> Graded | None:
     if passed and error is not None:
         return None
     if cause is not None and (passed or error is not None):
+        return None
+    if cause is not None and not 1 <= len(cause) <= CAUSE_CHARS:
         return None
     return Graded(passed, error, cause)
 
