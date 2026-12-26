@@ -2534,3 +2534,88 @@ async fn exe_003_a_script_past_a_pre_scan_bound_ends_alike_with_or_without_a_pla
         );
     }
 }
+
+/// The names under `root` that callgate made: `serve`'s home and each
+/// worker's scratch directory. A worker replaced has a new one.
+fn made_by_callgate(root: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(root)
+        .expect("list the scratch root")
+        .map(|entry| {
+            entry
+                .expect("an entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .filter(|name| name.starts_with("callgate-"))
+        .collect();
+    names.sort();
+    names
+}
+
+/// #567, criterion 4, through `callgate serve` and a real worker: a script
+/// under the size limit whose parse ended the process that parsed it. A
+/// `yield` list nests through its commas past the parser's stack, then the
+/// parser drops a deep argument on one of its own segments. With a channel
+/// the plan's extractor parses it in `serve`; with none the worker does.
+/// Both answer `script_error`, and neither dies: the next script is
+/// answered by the same `serve`, on the same worker (one in the pool, and
+/// no scratch directory of a replacement). At the debug build's sizes the
+/// script is under `T` and refused by its depth; at the release build's it
+/// is past `T`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_001_a_script_that_ended_its_parser_is_refused_and_serve_and_its_worker_go_on() {
+    let shape = |outer: usize, inner: usize| {
+        format!(
+            "x = {}f({}yield 1 = 1)\n",
+            "yield 1, ".repeat(outer),
+            "yield 1, ".repeat(inner)
+        )
+    };
+    let shapes = [
+        ("under T", shape(20_000, 5_000), "it nests too deep"),
+        (
+            "past T",
+            shape(60_000, 25_000),
+            "it has more than 100000 tokens",
+        ),
+    ];
+    for (size, code, words) in &shapes {
+        for (path, approvals) in [
+            (
+                "the plan",
+                "[approvals]\nchannels = [\"terminal\"]\ntimeout = \"60s\"\n",
+            ),
+            ("the worker", ""),
+        ] {
+            let at = format!("{size}, {path}");
+            let setup = Setup::with_approvals(approvals, "[execute]\npool_size = 1\n", "");
+            let (mut child, client) = setup.serve(&[]).await;
+            let warm = run(&client, "print('warm')\n").await;
+            assert!(warm.to_string().contains("warm"), "{at}: {warm}");
+            let workers = made_by_callgate(setup.path());
+            let answer = run(&client, code).await;
+            assert_eq!(
+                answer["structuredContent"]["code"], "script_error",
+                "{at}: {answer}"
+            );
+            let text = answer["content"][0]["text"].as_str().expect("text");
+            assert!(
+                text.starts_with("script_error: The script was not run: ") && text.contains(words),
+                "{at}: {text}"
+            );
+            let after = run(&client, "print('still here')\n").await;
+            assert!(after.to_string().contains("still here"), "{at}: {after}");
+            assert!(
+                child.try_wait().expect("serve's status").is_none(),
+                "{at}: serve ended"
+            );
+            assert_eq!(
+                made_by_callgate(setup.path()),
+                workers,
+                "{at}: the worker was replaced"
+            );
+            stop(child, client).await;
+        }
+    }
+}

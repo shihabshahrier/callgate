@@ -1135,6 +1135,36 @@ mod tests {
         }
     }
 
+    /// #567, criterion 1: the checker's child parses a script the type
+    /// check's scan passes, so a script that ended the process parsing it
+    /// must not end the checker. A `yield` list nests through its commas,
+    /// which reset the scan's counts, past the parser's stack; then `f(`
+    /// takes a second list as its argument, which the parser drops at `= 1`
+    /// on one of its own 1 MiB segments. Under the type check's token bound,
+    /// on the checker's own stack, it is answered: not checked, by the
+    /// depth measured after the parse.
+    #[test]
+    fn exe_005_a_yield_list_around_an_argument_the_parser_drops_is_answered_on_the_checkers_stack()
+    {
+        let script = format!(
+            "x = {}f({}yield 1 = 1)\n",
+            "yield 1, ".repeat(20_000),
+            "yield 1, ".repeat(5_000)
+        );
+        assert_eq!(
+            prescan(&script, &Bounds::TYPE_CHECK),
+            Ok(()),
+            "the scan passes it"
+        );
+        let answer = on_the_checkers_stack(|| Checker::default().check(&request(&script, STUBS)));
+        assert_eq!(
+            answer,
+            CheckerMessage::Unchecked {
+                cause: Unchecked::Bounds
+            }
+        );
+    }
+
     /// Past [`MAX_FINDINGS`], the answer holds that many and counts all.
     #[test]
     fn exe_005_findings_past_the_bound_are_counted() {
