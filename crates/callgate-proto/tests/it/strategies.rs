@@ -41,8 +41,8 @@ fn stream() -> impl Strategy<Value = Stream> {
     prop_oneof![Just(Stream::Stdout), Just(Stream::Stderr)]
 }
 
-/// Every kind but `too_deep`, whose fields have rules of their own
-/// ([`worker_message`]'s last arm).
+/// Every kind but `too_deep` and `past_bound`, whose fields have rules of
+/// their own ([`worker_message`]'s last two arms).
 fn failure_kind() -> impl Strategy<Value = FailureKind> {
     prop_oneof![
         Just(FailureKind::Syntax),
@@ -125,17 +125,41 @@ pub fn worker_message() -> impl Strategy<Value = WorkerMessage> {
                 }
             }),
         // `too_deep` (#495): its message is a depth past the bound, in
-        // decimal, and it has no line, no output and no limit (the wire
-        // rule).
-        ((callgate_proto::tree::MAX_DEPTH + 1)..=usize::MAX).prop_map(|depth| {
-            WorkerMessage::Failed {
+        // decimal, no deeper than a script of the size limit can be (item 1
+        // of the architect's read of #517), and it has no line, no output
+        // and no limit (the wire rule).
+        ((callgate_proto::tree::MAX_DEPTH + 1)..=(callgate_proto::MAX_SCRIPT_BYTES + 1)).prop_map(
+            |depth| WorkerMessage::Failed {
                 kind: FailureKind::TooDeep,
                 message: depth.to_string(),
                 line: None,
                 partial_output: String::new(),
                 limit: None,
             }
-        }),
+        ),
+        // `past_bound` (#518): a bound the worker counts and a count past
+        // it, no higher than a script of the size limit reaches, and no
+        // line, no output and no limit (the wire rule).
+        (
+            proptest::sample::select(vec![
+                callgate_proto::prescan::Exceeded::Nesting,
+                callgate_proto::prescan::Exceeded::Operators,
+                callgate_proto::prescan::Exceeded::Postfix,
+                callgate_proto::prescan::Exceeded::Depth,
+            ]),
+            0..=callgate_proto::MAX_SCRIPT_BYTES,
+        )
+            .prop_map(|(exceeded, above)| {
+                let bound = callgate_proto::prescan::Bounds::PLAN.of(exceeded);
+                let count = (bound + 1 + above).min(callgate_proto::MAX_SCRIPT_BYTES + 1);
+                WorkerMessage::Failed {
+                    kind: FailureKind::PastBound,
+                    message: format!("{} {count}", exceeded.name()),
+                    line: None,
+                    partial_output: String::new(),
+                    limit: None,
+                }
+            }),
     ]
 }
 
