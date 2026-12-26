@@ -32,9 +32,12 @@ pub trait Store: Send + Sync {
     /// entries that do decode hold the run's end. A store that holds its
     /// entries decoded has none that do not.
     async fn entries_decoded(&self, run_id: &str) -> Result<DecodedEntries, StoreError> {
+        let entries = self.entries(run_id).await?;
+        let head = entries.last().map(|last| (last.index, last.hash.clone()));
         Ok(DecodedEntries {
-            entries: self.entries(run_id).await?,
+            entries,
             undecodable: 0,
+            head,
         })
     }
     /// Stores `entries` and the sealed `results` (all of one run), all or
@@ -69,6 +72,10 @@ pub struct DecodedEntries {
     pub entries: Vec<Entry>,
     /// How many stored entries of the run did not decode.
     pub undecodable: usize,
+    /// The index and hash of the run's last stored entry, whether it
+    /// decodes or not: where the next entry goes, so a run whose chain
+    /// holds an entry that does not decode can still be ended (#498).
+    pub head: Option<(u64, String)>,
 }
 
 /// One counter a call is checked against (GAT-007): its key, the calls it
@@ -1849,8 +1856,16 @@ impl Store for SqliteStore {
         let mut read = DecodedEntries {
             entries: Vec::with_capacity(rows.len()),
             undecodable: 0,
+            head: None,
         };
         for row in &rows {
+            // The head from the row's own index and hash, which a row whose
+            // kind or data does not decode still has.
+            let index: i64 = row.try_get("idx").map_err(sql)?;
+            let hash: String = row.try_get("hash").map_err(sql)?;
+            if let Ok(index) = u64::try_from(index) {
+                read.head = Some((index, hash));
+            }
             match entry(row) {
                 Ok(entry) => read.entries.push(entry),
                 Err(error) if error.is_undecodable() => read.undecodable += 1,

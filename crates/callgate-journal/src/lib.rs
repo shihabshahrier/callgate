@@ -2300,14 +2300,20 @@ impl Writer {
                 continue;
             }
             if !self.chains.contains_key(&run_id) {
-                let stored = self.within_timeout(self.store.entries(&run_id)).await;
+                // Every stored entry's place, and the end among those that
+                // decode: a run whose chain holds an entry that does not
+                // decode can still be ended (#498).
+                let stored = self
+                    .within_timeout(self.store.entries_decoded(&run_id))
+                    .await;
                 match stored {
-                    Ok(entries) => {
-                        let state = entries
-                            .last()
-                            .map_or((0, None), |last| (last.index + 1, Some(last.hash.clone())));
+                    Ok(stored) => {
+                        let state = stored
+                            .head
+                            .map_or((0, None), |(index, hash)| (index + 1, Some(hash)));
                         self.chains.insert(run_id.clone(), state);
-                        if entries
+                        if stored
+                            .entries
                             .iter()
                             .any(|entry| entry.kind == EntryKind::RunFinished)
                         {
@@ -2420,9 +2426,10 @@ impl Writer {
     /// the head after the end, as any record of another process is (#393).
     async fn rebuild(&mut self, group: &mut Group) -> Result<(), StoreError> {
         let stored = self
-            .within_timeout(self.store.entries(&group.run_id))
+            .within_timeout(self.store.entries_decoded(&group.run_id))
             .await?;
         if stored
+            .entries
             .iter()
             .any(|entry| entry.kind == EntryKind::RunFinished)
         {
@@ -2432,8 +2439,8 @@ impl Writer {
             self.finished.insert(group.run_id.clone());
         }
         let (mut index, mut prev_hash) = stored
-            .last()
-            .map_or((0, None), |last| (last.index + 1, Some(last.hash.clone())));
+            .head
+            .map_or((0, None), |(index, hash)| (index + 1, Some(hash)));
         for entry in &mut group.entries {
             let hash = entry_hash(
                 &entry.run_id,
