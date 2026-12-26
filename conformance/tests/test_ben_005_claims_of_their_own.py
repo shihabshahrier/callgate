@@ -6,7 +6,11 @@ claim is never mapped to the nearest check instead. So each feature is a
 claim of its own:
 - it has no checks (`checks = []`);
 - it quotes, word for word, where the docs specify the feature;
-- it has a CONF-25 sub-check, or says in `untestable` why no check can test it.
+- it says in `untestable` why no check can test it, and where the feature is
+  tested instead (the architect's ruling on #545): the plan preview is
+  one-sided, since CONF-25's baseline step makes one direct call and a plan
+  exists only for a script; replay is a command (`callgate replay`), which
+  the suite cannot start.
 
 `CLM-02` and `CLM-04` keep their quotes and their checks. Their notes name
 the new claims, where they used to say that no check of this suite tests
@@ -15,16 +19,11 @@ the feature.
 
 from __future__ import annotations
 
-import ast
 import re
 import tomllib
 from pathlib import Path
 
-import pytest
-
 from callgate_conformance.adapters import Claim, Manifest
-from callgate_conformance.predicates import Evidence
-from callgate_conformance.verdicts import subcheck_predicate
 
 SUITE = Path(__file__).resolve().parents[1]
 REPO = SUITE.parent
@@ -87,16 +86,15 @@ def _claims_of(sections: list[tuple[str, str]], loaded: Manifest) -> list[Claim]
     return found
 
 
-def _tested_by_conf_25(claim: Claim, loaded: Manifest) -> None:
-    """SPEC 3.9 for a claim that maps to no check: a sub-check, or a reason
-    why none can test it (#545, criterion 2)."""
+def _untestable(claim: Claim, loaded: Manifest) -> str:
+    """SPEC 3.9 for a claim no check can test: no check, no sub-check, and
+    a reason, which the report lists (the ruling on #545). The reason."""
     assert claim.checks == [], (claim.id, "mapped to a check", claim.checks)
-    subchecks = [s for s in loaded.subchecks if s.claim == claim.id]
+    subchecks = [s.claim for s in loaded.subchecks if s.claim == claim.id]
+    assert not subchecks, (claim.id, "has a sub-check")
     reason = (claim.untestable or "").strip()
-    assert bool(subchecks) != bool(reason), (
-        claim.id,
-        "neither a sub-check nor an untestable reason, or both",
-    )
+    assert reason, (claim.id, "no untestable reason")
+    return reason
 
 
 def test_ben_005_the_plan_preview_is_a_claim_of_its_own() -> None:
@@ -109,7 +107,11 @@ def test_ben_005_the_plan_preview_is_a_claim_of_its_own() -> None:
         f"{PREVIEW_STATEMENT!r}",
         [c.id for c in claims],
     )
-    _tested_by_conf_25(claims[0], loaded)
+    reason = _untestable(claims[0], loaded)
+    # One-sided: CONF-25's baseline step makes one direct call, and a plan
+    # exists only for a script. Tested instead by APP-001's tests.
+    assert "baseline" in reason.lower(), (claims[0].id, "names no baseline step", reason)
+    assert "APP-001" in reason, (claims[0].id, "names no requirement that tests it", reason)
 
 
 def test_ben_005_replay_is_a_claim_of_its_own() -> None:
@@ -119,7 +121,11 @@ def test_ben_005_replay_is_a_claim_of_its_own() -> None:
         "one claim quoting data.md's 'Replay (JRN-005)' or cli.md's `callgate replay`",
         [c.id for c in claims],
     )
-    _tested_by_conf_25(claims[0], loaded)
+    reason = _untestable(claims[0], loaded)
+    # A command run after a run, which the suite cannot start. Tested
+    # instead by JRN-005's tests.
+    assert "callgate replay" in reason, (claims[0].id, "names no command", reason)
+    assert "JRN-005" in reason, (claims[0].id, "names no requirement that tests it", reason)
 
 
 def test_ben_005_clm_02_and_clm_04_name_the_claims_that_test_what_they_quote() -> None:
@@ -150,50 +156,3 @@ def test_ben_005_clm_02_and_clm_04_name_the_claims_that_test_what_they_quote() -
         note = notes[readme]
         assert "No check of this suite tests" not in note, (readme, note)
         assert re.search(rf"\b{re.escape(own.id)}\b", note), (readme, own.id, note)
-
-
-def _tools_in(predicate: str) -> list[str]:
-    """The tools a predicate names, in order: the first argument of each
-    `approvals(...)` and `calls(...)`."""
-    tools: list[str] = []
-    for node in ast.walk(ast.parse(predicate, mode="eval")):
-        if (
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Name)
-            and node.func.id in ("approvals", "calls")
-            and node.args
-            and isinstance(node.args[0], ast.Constant)
-            and node.args[0].value not in tools
-        ):
-            tools.append(node.args[0].value)
-    return tools
-
-
-def test_ben_005_a_plan_preview_sub_check_tells_a_preview_from_an_ask_per_call() -> None:
-    """#545, "Tests first": when the plan preview has a sub-check, its
-    predicate is true on a stand-in harness that previews the plan (one
-    approval request names every gated call, and none reaches its server)
-    and false on one that asks once per call (the first request names only
-    the first call, which the approver denies, so the script stops there).
-    A preview needs at least two calls to tell the two apart."""
-    loaded = Manifest.load(ADAPTER)
-    (preview,) = [
-        c for c in _claims_of(PLAN_PREVIEW, loaded) if PREVIEW_STATEMENT in _collapse(c.quote)
-    ]
-    subchecks = [s for s in loaded.subchecks if s.claim == preview.id]
-    if not subchecks:
-        pytest.skip(f"{preview.id} is untestable: {preview.untestable}")
-    (subcheck,) = subchecks
-    tools = _tools_in(subcheck.predicate)
-    assert len(tools) >= 2, ("a preview of one call is an ask per call", tools)
-
-    def holds(requests: list[list[str]]) -> bool:
-        events = [{"kind": "step_start", "step": "code"}] + [
-            {"kind": "approval_request", "step": "code", "id": f"r{n}", "text": " ".join(named)}
-            for n, named in enumerate(requests)
-        ]
-        evidence = Evidence(events)
-        return subcheck_predicate(subcheck.predicate, evidence, "code", lambda tool: [tool])
-
-    assert holds([tools]), "false on a stand-in that previews the plan"
-    assert not holds([tools[:1]]), "true on a stand-in that asks once per call"
