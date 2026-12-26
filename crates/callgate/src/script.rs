@@ -67,10 +67,10 @@ use crate::recorded::{Chain, ChainRead, EndRead, Recorded, Served, read_chain, r
 use crate::redaction::LoadedSecrets;
 use crate::sizes::json_len;
 use crate::suspend::{
-    AtStop, Kept, KeptFor, Open, REQUEST_MISSING, RowHold, Snapshot, Stored, StoredCall, Suspend,
-    Suspensions, Taken, Unopened, Waits, pending_call, plan_waiting, record_unstored,
-    request_missing, resuming, resuming_call, state_unreadable, store_unavailable, unknown_run,
-    waiting_all,
+    AtStop, EndWritten, Kept, KeptFor, Open, REQUEST_MISSING, RowHold, Snapshot, Stored,
+    StoredCall, Suspend, Suspensions, Taken, Unopened, Waits, pending_call, plan_waiting,
+    record_unstored, request_missing, resuming, resuming_call, state_unreadable, store_unavailable,
+    unknown_run, waiting_all,
 };
 use crate::typecheck::{Cause, Checked, TypeCheck, TypeChecks, type_error};
 
@@ -1727,12 +1727,12 @@ impl Scripts {
                         None,
                     )
                     .await;
-                if suspensions.end_lost(run_id).await {
+                if !suspensions
+                    .keep_end(run_id, &row.user, &row.held(), &ended.kept)
+                    .await
+                {
                     return lost_claim(calls, suspensions, run_id, claim, from).await;
                 }
-                suspensions
-                    .keep_answer(run_id, &row.user, &row.held(), &ended.kept)
-                    .await;
                 return ended.answer;
             }
         };
@@ -2049,12 +2049,12 @@ impl Scripts {
             let ended = calls
                 .refuse_script_kept(run_id, claim, RunEnd::Denied, &answer)
                 .await;
-            if suspensions.end_lost(run_id).await {
+            if !suspensions
+                .keep_end(run_id, &row.user, &row.held(), &ended.kept)
+                .await
+            {
                 return lost_claim(calls, suspensions, run_id, claim, from).await;
             }
-            suspensions
-                .keep_answer(run_id, &row.user, &row.held(), &ended.kept)
-                .await;
             ended.answer
         };
         let Some(approver) = calls.approver() else {
@@ -2109,7 +2109,7 @@ impl Scripts {
                 calls.release(run_id, claim);
                 let answer = error_result(&plan_claimed(run_id, &approval_id));
                 suspensions
-                    .keep_answer(
+                    .keep_plan_claimed(
                         run_id,
                         &row.user,
                         &row.held(),
@@ -2140,7 +2140,7 @@ impl Scripts {
             calls.release(run_id, claim);
             return error_result(&error);
         }
-        approval_journaled(calls.journal()).await;
+        approval_journaled(calls.journal(), run_id).await;
         // A person refused the plan, or nobody answered it in time.
         let refused = match request.state {
             ApprovalState::Denied => Some(PlanAnswer::Denied {
@@ -4090,12 +4090,12 @@ async fn unjoinable(
             None,
         )
         .await;
-    if suspensions.end_lost(run_id).await {
+    if !suspensions
+        .keep_end(run_id, LOCAL_USER, &held, &ended.kept)
+        .await
+    {
         return error_result(&join_unavailable(one_call));
     }
-    suspensions
-        .keep_answer(run_id, LOCAL_USER, &held, &ended.kept)
-        .await;
     ended.answer
 }
 
@@ -4405,15 +4405,15 @@ pub(crate) async fn count_plan_answer(
 /// record is in the store, before the run goes on or ends, so a test can
 /// stop its claimer there. Without the feature it does nothing, and
 /// waits for no store.
-pub(crate) async fn approval_journaled(journal: &callgate_journal::Journal) {
+pub(crate) async fn approval_journaled(journal: &callgate_journal::Journal, run_id: &str) {
     #[cfg(feature = "test-hooks")]
     {
-        if journal.flush().await.is_ok() {
+        if journal.flush_run(run_id).await.is_ok() {
             crate::approvals::terminal::hold_if_asked("approval_journaled").await;
         }
     }
     #[cfg(not(feature = "test-hooks"))]
-    let _ = journal;
+    let _ = (journal, run_id);
 }
 
 /// The run a claimer holds, for [`claimed_chain`]: its row's claim, and its
@@ -4518,14 +4518,21 @@ pub(crate) async fn claimed_chain(
                     return Err(None);
                 }
                 Recorded::refuse(calls.journal(), run_id).await;
+                let answer = error_result(&crate::recorded::unresumable(run_id));
+                let kept = Kept::own(answer.clone(), Vec::new());
+                let user = held.row.map_or(LOCAL_USER, |row| row.user.as_str());
                 // Another claim took the run while its end was written: the
                 // store took none of it, and the run and its grants are that
                 // claimer's (B of the architect's 8085417356 on #519).
-                if suspensions.end_lost(run_id).await {
+                if !suspensions
+                    .keep_end(run_id, user, &held.claimed, &kept)
+                    .await
+                {
                     return Err(None);
                 }
                 calls.release(run_id, claim);
                 calls.end_run_grants(run_id).await;
+                return Err(Some(answer));
             }
             Some(Kept::own(
                 error_result(&crate::recorded::unresumable(run_id)),
@@ -4546,7 +4553,7 @@ pub(crate) async fn claimed_chain(
     };
     let user = held.row.map_or(LOCAL_USER, |row| row.user.as_str());
     suspensions
-        .keep_answer(run_id, user, &held.claimed, &kept)
+        .keep_found_end(run_id, user, &held.claimed, &kept)
         .await;
     Err(Some(kept.answer))
 }
@@ -4979,22 +4986,18 @@ async fn finish_claimed(
         // at `b757a8dd`).
         Err(withheld) => return Some(withheld.answer),
     };
-    // Another claim took the run while its end was written: the store took
-    // none of it.
-    if suspensions.end_lost(run_id).await {
-        return None;
-    }
-    if let Err(error) = calls.journal().flush_run(run_id).await {
-        tracing::warn!(
-            run_id,
-            error = %error,
-            "an ended run could not be recorded; its row stays claimed for the next claimer"
-        );
-        if retry_now {
-            suspensions.end_lease(run_id, &held).await;
+    let stored = match suspensions.end_written(run_id).await {
+        EndWritten::Stored(stored) => stored,
+        EndWritten::NotStored => {
+            if retry_now {
+                suspensions.end_lease(run_id, &held).await;
+            }
+            return Some(ended.answer);
         }
-        return Some(ended.answer);
-    }
+        // Another claim took the run while its end was written: the store
+        // took none of it.
+        EndWritten::Lost => return None,
+    };
     for tool in &end.refused_tools {
         calls
             .count_stored_denial(run_id, end.conversation.as_deref(), tool)
@@ -5005,7 +5008,7 @@ async fn finish_claimed(
         None => ended.kept,
     };
     suspensions
-        .keep_answer(run_id, &row.user, &held, &kept)
+        .keep_answer(run_id, &row.user, &held, &kept, &stored)
         .await;
     Some(ended.answer)
 }
@@ -5090,7 +5093,7 @@ async fn settle_others(
             }
         }
     }
-    approval_journaled(calls.journal()).await;
+    approval_journaled(calls.journal(), run_id).await;
     refused_tools
 }
 
@@ -5509,7 +5512,7 @@ async fn end_refused(
                 _ => {}
             }
         }
-        approval_journaled(calls.journal()).await;
+        approval_journaled(calls.journal(), run_id).await;
     }
     // A call the run let out with no known outcome comes before the refusal
     // (#478): the refusal says nothing ran, and a caller that believes it
@@ -5625,22 +5628,22 @@ async fn end_refused(
                 .approval_id(approval_id),
         )
         .await;
-    // Another claim took the run while its end was written: the store took
-    // none of it.
-    let lost = suspensions.end_lost(run_id).await;
+    let written = suspensions.end_written(run_id).await;
     calls.release(run_id, claim);
-    if lost {
-        return None;
-    }
-    if let Err(error) = calls.journal().flush_run(run_id).await {
-        tracing::warn!(run_id, error = %error, "an ended run could not be recorded");
-        // As `finish_claimed`: the next claimer of an answered caller ends
-        // the run at once; a sweep's row waits for its lease.
-        if answering {
-            suspensions.end_lease(run_id, &held).await;
+    let stored = match written {
+        EndWritten::Stored(stored) => stored,
+        EndWritten::NotStored => {
+            // As `finish_claimed`: the next claimer of an answered caller
+            // ends the run at once; a sweep's row waits for its lease.
+            if answering {
+                suspensions.end_lease(run_id, &held).await;
+            }
+            return Some(answer);
         }
-        return Some(answer);
-    }
+        // Another claim took the run while its end was written: the store
+        // took none of it.
+        EndWritten::Lost => return None,
+    };
     for tool in &refused_tools {
         calls
             .count_stored_denial(run_id, conversation.as_deref(), tool)
@@ -5657,7 +5660,7 @@ async fn end_refused(
         // on #291's merge of #417). The script key stays.
         let kept = Kept::again(&refused, Vec::new(), kept_for);
         suspensions
-            .keep_answer(run_id, &row.user, &held, &kept)
+            .keep_answer(run_id, &row.user, &held, &kept, &stored)
             .await;
     }
     Some(answer)
