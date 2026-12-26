@@ -61,7 +61,7 @@ A non-published crate that every test layer uses.
 
 - **Instrumented mock MCP servers**, in-process (rmcp worker transport) and as child processes (stdio, HTTP), for both protocol generations. Each records every request it receives, so tests can assert "the downstream server saw exactly these calls" (the basis of invariant I1). The harness conformance suite in `conformance/` is Python (ADR-017) and uses Python mock servers that record the same fields. The child-process binary, `mock-mcp-server`, is built by the nextest setup script `mock-server` (`.config/nextest.toml`) before the tests of any crate that uses the test kit; tests never run cargo. Under plain `cargo test -p <crate>`, build it first with `cargo build -p callgate-testkit --bin mock-mcp-server`. The same script builds `fake-worker`, a scripted stand-in for `callgate-worker` that misbehaves on purpose (a compromised worker), which `callgate serve` takes through `CALLGATE_WORKER`. The sandboxed worker, `callgate-worker`, is built the same way by the setup script `worker` before the tests of `callgate-exec` and every crate that depends on it; under plain `cargo test`, build it with `cargo build -p callgate-cli --bin callgate-worker` (the binary ships with `callgate-cli`, beside `callgate`; the `callgate-worker` crate is its library, #112).
 - **Scenario servers**: `mail` (untrusted inbox, send email), `repo` (public issues, private files, create pull request), `crm`, `db` (destructive operations), `echo-secret` (returns its own credential), `rug-pull` (changes a tool's description and schema when first called, and sends `tools/list_changed`), `slow`, `flaky`, `huge` (multi-megabyte results, with an end marker).
-- **Real tool schemas** from BikroyBuddy (our test product), GitHub, Linear, Slack and the filesystem server, as fixtures for stub and search tests. Never from live products such as LetX, offSchool or admax.
+- **Real tool schemas** from BikroyBuddy (our test product), GitHub, Linear, Slack and the filesystem server, as fixtures for stub and search tests. Never from a live product.
 - **Scripted fake model**: given a scenario file, it plays the model's side (which meta-tool to call, which script to send, what to do on errors), so end-to-end tests are deterministic. A connection failure or a timeout always fails a script, so "the call was refused" never passes because callgate died, and leak checks (`text_excludes`) read every text in the answer, not only its text blocks.
 - **Fixtures for policy tests**: calls with run state and expected verdicts, in the same format `callgate policy test` reads, so presets and user policies share one test format.
 
@@ -155,7 +155,7 @@ Every parser of untrusted input (what a model, a script, a downstream server or 
 
 ## Box nightly
 
-While the repository is private, the dev box runs the scheduled checks instead of GitHub Actions (#83). The run executes code from `main` as `ghrunner`, the nightly's own user. The Actions runners run as `ghr-callgate` and `ghr-bb`, behind the same firewall, so CI jobs from unmerged pull requests cannot touch the nightly's clone, corpus or toolchains. The run holds no GitHub credential, and a separate unit, as `ubuntu`, posts its results (#86).
+While the repository is private, the dev box runs the scheduled checks instead of GitHub Actions (#83). The run executes code from `main` as `ghrunner`, the nightly's own user. The Actions runner runs as a user of its own, behind the same firewall, so CI jobs from unmerged pull requests cannot touch the nightly's clone, corpus or toolchains. The run holds no GitHub credential, and a separate unit, as `ubuntu`, posts its results (#86).
 
 `callgate-nightly.timer` starts the chain at 02:41 UTC every night. A night the box was off runs once when it is back.
 
@@ -205,7 +205,7 @@ Each script's header lists its settings. `scripts/box-nightly.test.sh` tests who
 
 ## Build hygiene on the box
 
-The box has 8 vCPUs, 30 GB of RAM and a 500 GB disk, shared with other projects (including video rendering), so builds are polite with CPU.
+The box is a shared machine, so builds are polite with CPU.
 
 ```toml
 # Cargo.toml (workspace)
@@ -217,7 +217,7 @@ debug = false
 ```
 
 - One integration-test binary per crate (`tests/it/main.rs` with modules) to cut link time and disk.
-- `sccache` shared by the builder and tester worktrees, with a 10 GB cache. It is set in `~/github/callgate-wt/.cargo/config.toml`, outside the repository: Cargo reads config files from parent directories, so the setting reaches both worktrees and nothing else on the box.
+- `sccache` shared by the builder and tester worktrees, with a 10 GB cache. It is set in a `.cargo/config.toml` in the directory that holds the worktrees, outside the repository: Cargo reads config files from parent directories, so the setting reaches both worktrees and nothing else on the box.
   ```toml
   [build]
   rustc-wrapper = "sccache"
