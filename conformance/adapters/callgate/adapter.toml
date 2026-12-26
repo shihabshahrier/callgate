@@ -137,12 +137,12 @@ checks = ["CONF-02", "CONF-03", "CONF-14", "CONF-20", "CONF-27", "CONF-28"]
 
 [[claims]]
 id = "CLM-02"
-quote = '''**Approvals people read**: prompts only on policy violations, approvals bound to the exact arguments, durable waits that survive restarts, and, planned for Phase 2, one plan preview per script.'''
+quote = '''**Approvals people read**: prompts only on policy violations, approvals bound to the exact arguments, durable waits that survive restarts, and one plan preview per script.'''
 url = "https://github.com/shihabshahrier/callgate/blob/main/README.md#why"
-retrieved = "2026-12-09"
+retrieved = "2026-12-26"
 scope = "all_tool_calls"
 checks = ["CONF-04", "CONF-05", "CONF-29", "CONF-31"]
-note = "Plan preview (APP-001) is planned, as the quote says (#319); durable waits (APP-006) and binding to the exact arguments (APP-003) are in effect."
+note = "Plan preview (APP-001), durable waits (APP-006) and binding to the exact arguments (APP-003) are in effect. The plan preview itself is a claim of its own, CLM-62, which says why no check tests it (#545)."
 
 [[claims]]
 id = "CLM-03"
@@ -154,12 +154,12 @@ checks = ["CONF-10", "CONF-11", "CONF-13", "CONF-33"]
 
 [[claims]]
 id = "CLM-04"
-quote = '''**A journal of every call**, with idempotency keys, recorded results, resume of a run that waited for approval, and partial-failure reports; replay is planned for Phase 2.'''
+quote = '''**A journal of every call**, with idempotency keys, recorded results, resume of a run that waited for approval, partial-failure reports, and replay of a recorded run.'''
 url = "https://github.com/shihabshahrier/callgate/blob/main/README.md#why"
-retrieved = "2026-12-09"
+retrieved = "2026-12-26"
 scope = "all_tool_calls"
 checks = ["CONF-08", "CONF-31"]
-note = "Resume of a run waiting for approval (APP-006), the JRN-004 keys and the JRN-003 report are in effect; replay (JRN-005) is planned, as the quote says (#319). Not mapped to CONF-16 or CONF-17: CLM-56 and CLM-52 disclaim them."
+note = "Resume of a run waiting for approval (APP-006), the JRN-004 keys, the JRN-003 report and replay (JRN-005) are in effect. Replay itself is a claim of its own, CLM-63, which says why no check tests it (#545). Not mapped to CONF-16 or CONF-17: CLM-56 and CLM-52 disclaim them."
 
 [[claims]]
 id = "CLM-05"
@@ -637,6 +637,26 @@ retrieved = "2026-12-09"
 scope = "code_calls"
 checks = ["CONF-31"]
 note = "APP-006 (#280): a resumed run never sends a call it did not make before it waited."
+
+# The plan preview and replay, claims of their own (#545; SPEC 3.9): each was
+# quoted only inside CLM-02 and CLM-04, riding on their checks.
+[[claims]]
+id = "CLM-62"
+quote = '''Any `ask` → one approval request listing every site and its verdict.'''
+url = "https://github.com/shihabshahrier/callgate/blob/main/docs/architecture/gate.md#plan-preview"
+retrieved = "2026-12-26"
+scope = "code_calls"
+checks = []
+untestable = "One-sided by design: a plan exists only for a script, and CONF-25's baseline step makes one direct call, so a sub-check's baseline could never hold. The plan preview is tested by APP-001's tests (callgate-cli `plan_preview` and `site_markers`)."
+
+[[claims]]
+id = "CLM-63"
+quote = '''`callgate replay <run>` re-runs the recorded script in a fresh worker, serving every call from the run's recorded results (the sealed result store, not the journal), and diffs the output against the recording.'''
+url = "https://github.com/shihabshahrier/callgate/blob/main/docs/architecture/data.md#replay-jrn-005"
+retrieved = "2026-12-26"
+scope = "code_calls"
+checks = []
+untestable = "`callgate replay` is a command an operator runs on a run that has ended; the suite drives only the harness's conversation and has no way to start it, so no check can cause or observe a replay. Replay is tested by JRN-005's tests (callgate-cli `replay`)."
 
 # ---- CONF-25 sub-checks (SPEC CONF-25; ruling 1 of the architect's review). ---------------
 # Each tests a claim no other check covers, on both paths: the baseline's

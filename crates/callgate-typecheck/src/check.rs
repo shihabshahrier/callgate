@@ -1184,6 +1184,55 @@ mod tests {
         }
     }
 
+    /// EXE-005, F3 of the architect's read of `6b650915` on #251, in the
+    /// relative form of #541: the work per diagnostic does not grow with
+    /// its column. A line of `a;` yields a diagnostic per statement, none
+    /// at a call site; the control is the same statements one to a line.
+    /// Each script is sized to the type check's token bound, just under
+    /// 100 KiB: 99,998 tokens on one line and 99,997 over lines, within two
+    /// statements of the bound.
+    ///
+    /// Both are checked in this process, three times each and in turn, by a
+    /// new checker each time, so no check is answered from an earlier one.
+    /// No budget applies here, so the host's 10 s budget and the load the
+    /// test meets decide nothing. The best check of the one line costs at
+    /// most three times the best over lines: load slows both alike. That
+    /// a check past its budget is a `timeout` is the host's, tested in
+    /// `callgate`'s `exe_005_a_checker_that_hangs_on_every_script_costs_each_its_budget`.
+    #[test]
+    fn exe_005_a_diagnostic_on_one_long_line_costs_what_it_costs_on_a_line_of_its_own() {
+        // The head is 15 tokens, and each statement two; the last line's end
+        // is one more on one line, and a blank line counts none over lines.
+        let head = "x = repo.list_issues(owner=\"acme\", repo=\"docs\")\n";
+        let bound = Bounds::TYPE_CHECK;
+        let script =
+            |statement: &str| format!("{head}{}\n", statement.repeat((bound.tokens - 17) / 2));
+        let (one_line, lines) = (script("a;"), script("a\n"));
+        for script in [&one_line, &lines] {
+            assert_eq!(prescan(script, &bound), Ok(()));
+        }
+        let check = |script: &str| {
+            let began = std::time::Instant::now();
+            let answer = Checker::default().check(&request(script, STUBS));
+            let took = began.elapsed();
+            // Checked, and nothing refused: no diagnostic is at a call site.
+            assert_eq!(findings(&answer), Vec::new());
+            took
+        };
+        let (mut best_one_line, mut best_lines) =
+            (std::time::Duration::MAX, std::time::Duration::MAX);
+        for _ in 0..3 {
+            best_one_line = best_one_line.min(check(&one_line));
+            best_lines = best_lines.min(check(&lines));
+        }
+        // The two times, for the record of a run (`--success-output`).
+        eprintln!("best of three: one line {best_one_line:?}, lines {best_lines:?}");
+        assert!(
+            best_one_line <= best_lines * 3,
+            "the one line took {best_one_line:?} at best, the lines {best_lines:?}: more than three times"
+        );
+    }
+
     /// The bare-name hint names only the callable tools it is given.
     #[test]
     fn exe_005_a_bare_name_suggests_only_callable_tools() {

@@ -913,6 +913,59 @@ async fn break_chain(setup: &Setup, run_id: &str) {
     assert_eq!(changed, 1, "run {run_id} has no first entry");
 }
 
+/// Makes run `run_id`'s first journal entry one that does not decode: its
+/// `kind` becomes one no build knows, its trigger dropped first (#498).
+async fn entry_that_does_not_decode(setup: &Setup, run_id: &str) {
+    setup
+        .edit("DROP TRIGGER IF EXISTS journal_entries_no_update", &[])
+        .await;
+    let changed = setup
+        .edit(
+            "UPDATE journal_entries SET kind = 'a_kind_of_a_later_build' \
+             WHERE run_id = ?1 AND idx = 0",
+            &[run_id],
+        )
+        .await;
+    assert_eq!(changed, 1, "run {run_id} has no first entry");
+}
+
+/// The code of each `run_finished` entry of run `run_id`, as stored, in
+/// order: read from the table, since a chain with an entry that does not
+/// decode does not read through the journal.
+async fn stored_ends(setup: &Setup, run_id: &str) -> Vec<Option<String>> {
+    let pool = setup.store(true).await;
+    let rows: Vec<String> = sqlx::query_scalar(
+        "SELECT data FROM journal_entries WHERE run_id = ?1 AND kind = 'run_finished' \
+         ORDER BY idx",
+    )
+    .bind(run_id)
+    .fetch_all(&pool)
+    .await
+    .expect("the run's ends");
+    pool.close().await;
+    rows.iter()
+        .map(|row| {
+            serde_json::from_str::<serde_json::Value>(row).expect("an end's data")["code"]
+                .as_str()
+                .map(str::to_owned)
+        })
+        .collect()
+}
+
+/// Run `run_id`'s row in `suspended`: whether it keeps an answer, and
+/// whether a claim holds it (`taken`); `None` once it is gone.
+async fn stored_row(setup: &Setup, run_id: &str) -> Option<(bool, bool)> {
+    let pool = setup.store(true).await;
+    let row: Option<(bool, bool)> =
+        sqlx::query_as("SELECT answer IS NOT NULL, taken != 0 FROM suspended WHERE run_id = ?1")
+            .bind(run_id)
+            .fetch_optional(&pool)
+            .await
+            .expect("read the row");
+    pool.close().await;
+    row
+}
+
 // F1: the record is stored first, then counted.
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1266,6 +1319,95 @@ async fn app_008_a_denied_plan_over_a_chain_that_does_not_verify_counts_nothing(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_a_denied_plan_over_an_entry_that_does_not_decode_counts_nothing() {
+    // #498, criterion 4: as the test above, with the run's first entry one
+    // that does not decode (a `kind` no build knows) in place of one
+    // changed. The chain is read and cannot be trusted: the continuation
+    // ends the run with `journal_error`, once, and counts nothing. A later
+    // denial still counts. Before #498 the run read as a store that cannot
+    // be read, and never ended.
+    let setup = Setup::new();
+    let (child, client) = setup.serve(None).await;
+    let (run, request, _) = setup.stored_plan(&client).await;
+    stop(child, client).await;
+    setup.answer("deny", &request);
+    entry_that_does_not_decode(&setup, &run).await;
+    let (child, client) = setup.serve(Some("sweep_held")).await;
+    let ended = resume_run(&client, &run).await;
+    let after_end = setup.denials().await;
+    blocked(&client).await;
+    stop(child, client).await;
+    assert_eq!(
+        code(&ended).as_deref(),
+        Some("journal_error"),
+        "resume_run over the entry: {}",
+        texts(&ended)
+    );
+    let ends = stored_ends(&setup, &run).await;
+    assert_eq!(
+        ends,
+        vec![Some("journal_error".to_owned())],
+        "the run's ends"
+    );
+    assert_eq!(after_end, 0, "a denial over the entry was counted");
+    assert_eq!(setup.denials().await, 1, "the later denial did not count");
+    assert_eq!(setup.received("refund"), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_sweep_over_an_entry_that_does_not_decode_ends_the_run_once() {
+    // #498, criterion 4: a person denies the stored plan while `serve` is
+    // down, and the run's first entry is then one that does not decode. The
+    // next `serve`'s sweep, with nobody continuing the run, reads a chain
+    // that cannot be trusted and ends the run once, `journal_error`,
+    // counting nothing. A later `serve`'s sweep, and a resume, journal no
+    // other end: the resume is answered with the kept `journal_error`.
+    // Before #498 the sweep read the run as a store that cannot be read,
+    // claimed it again on every pass, and never ended it.
+    let setup = Setup::new();
+    let (child, client) = setup.serve(None).await;
+    let (run, request, _) = setup.stored_plan(&client).await;
+    stop(child, client).await;
+    setup.answer("deny", &request);
+    entry_that_does_not_decode(&setup, &run).await;
+    let (child, client) = setup.serve(None).await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    while stored_ends(&setup, &run).await.is_empty() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the sweep did not end run {run} in 60 s"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let swept = setup.denials().await;
+    stop(child, client).await;
+    // Nit 3 of tester 2's read of #530: the sweep answered the row, which
+    // keeps the next pass from claiming the run again.
+    assert_eq!(
+        stored_row(&setup, &run).await,
+        Some((true, true)),
+        "the sweep did not keep its answer on the row"
+    );
+    let (child, client) = setup.serve(None).await;
+    let answered = resume_run(&client, &run).await;
+    stop(child, client).await;
+    assert_eq!(
+        stored_ends(&setup, &run).await,
+        vec![Some("journal_error".to_owned())],
+        "the run's ends"
+    );
+    assert_eq!(swept, 0, "the sweep counted a denial over the entry");
+    assert_eq!(setup.denials().await, 0, "a later pass counted it");
+    assert_eq!(
+        code(&answered).as_deref(),
+        Some("journal_error"),
+        "resume_run after the sweep: {}",
+        texts(&answered)
+    );
+    assert_eq!(setup.received("refund"), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_008_a_sweep_that_ends_a_denied_plan_with_no_caller_counts_once() {
     // A person denies the stored plan, and nobody continues the run. The
     // sweep ends it, answering nobody: it writes the denial's record and
@@ -1433,11 +1575,10 @@ async fn app_008_a_claimer_whose_record_is_stored_late_counts_nothing_another_co
     // (`approval_storing`, on A's `serve`). A's lease passes. `resume_run`
     // on a second `serve`, B, claims the run again, finds no record in
     // the chain, writes one, counts it, and holds before it ends the run
-    // (`run_ending`). A's record is then stored, late. A finds a record
-    // in the chain and the mark B set: it counts nothing, and, its lease
-    // past, it finds B's claim and ends nothing. One count; two records (a
-    // late claimer can still leave a second record, never a second count);
-    // one end, B's. No sweep takes the run on any `serve`. The lease
+    // (`run_ending`). A's record then reaches the store, late, which takes
+    // none under a claim that was lost (#435, part 3). A counts nothing,
+    // and, its lease past, it finds B's claim and ends nothing. One count;
+    // one record, B's; one end, B's. No sweep takes the run on any `serve`. The lease
     // passes on the test clock, which every `serve` reads, so A's own
     // reading of its lease agrees with the store's (a claimer trusts its
     // lease until its clock passes it: `Suspensions::still_holds`). A's
@@ -1484,8 +1625,8 @@ async fn app_008_a_claimer_whose_record_is_stored_late_counts_nothing_another_co
     denied(&ended, "B's resume_run");
     assert_eq!(
         setup.records(&run, &request).await,
-        (2, 0, 1),
-        "B's record and A's late one, and one end"
+        (1, 0, 1),
+        "B's record alone, not A's late one, and one end"
     );
     assert_eq!(setup.denials().await, 1, "the denial was not counted once");
 }

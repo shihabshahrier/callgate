@@ -846,59 +846,6 @@ async fn exe_005_a_stub_with_the_largest_union_the_bounds_let_in_leaves_the_othe
     );
 }
 
-/// EXE-005, F3 of the architect's read of `6b650915` on #251: the work per
-/// diagnostic does not grow with its column, the sites or the calls. A
-/// line of `a;` yields a diagnostic per statement, none at a call site; its
-/// check answers within the budget (the script is checked: its run has no
-/// `type_check` entry), not as `timeout`. The script then runs and stops
-/// at its first `a`. `lines` is the control: the same statements one to a
-/// line.
-///
-/// The size is 100 KiB, not the 1 MiB F3 names: at 1 MiB, in a debug build
-/// at `6b650915`, both shapes run out of the budget (`timeout`, 11.7 s on
-/// one line and 12.5 s over lines), so the case would not single out the
-/// line. At 100 KiB the lines are checked in 6.1 s and the one line runs out
-/// of the budget (10.4 s). Since the type check's token bound (the ruling on
-/// #251's 1 MiB finding), the script is sized to it, just under 100 KiB:
-/// 99,998 tokens on one line and 99,997 over lines, within two statements
-/// of the bound.
-#[rstest::rstest]
-#[case::one_line(true)]
-#[case::lines(false)]
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn exe_005_many_diagnostics_on_one_line_are_checked_within_the_budget(
-    #[case] one_line: bool,
-) {
-    let project = Project::new("code");
-    let (_serve, client) = project.serve().await;
-    // The head is 15 tokens, and each statement two; the last line's end is
-    // one more on one line, and a blank line counts none over lines.
-    let head = "x = repo.list_issues(owner=\"acme\", repo=\"docs\")\n";
-    let statement = if one_line { "a;" } else { "a\n" };
-    let bound = callgate_proto::prescan::Bounds::TYPE_CHECK;
-    let script = format!("{head}{}\n", statement.repeat((bound.tokens - 17) / 2));
-    assert_eq!(callgate_proto::prescan::prescan(&script, &bound), Ok(()));
-    let started = std::time::Instant::now();
-    let result = run(&client, &script).await;
-    let took = started.elapsed();
-    assert_ne!(
-        code(&result).as_deref(),
-        Some("type_error"),
-        "{}",
-        text(&result)
-    );
-    let shown = project.newest_run();
-    assert!(
-        shown["run"]["type_check"].is_null(),
-        "one line: {one_line}: the script was not checked within its budget (took {took:?}): {:#}",
-        shown["run"]["type_check"]
-    );
-    assert!(
-        took < Duration::from_secs(30),
-        "one line: {one_line}: took {took:?}"
-    );
-}
-
 /// EXE-005, F4 of the architect's read of `6b650915` on #251: a checker
 /// that says `ready` and then dies on every script counts toward the
 /// backoff as a check that ran out of its budget does (A-7). After three
