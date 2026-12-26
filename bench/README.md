@@ -26,6 +26,7 @@ uv run bench regrade --dry-run --results results/<name> round.toml   # what judg
 uv run bench regrade --results results/<name> round.toml             # judge again (costs money: O15)
 uv run bench corpus results/<name> corpus.jsonl      # the round's C2 and C3 scripts, for the type checker
 uv run pytest -q                                     # tests
+bash ../.github/scripts/bench-harness-tests.sh       # the tests as CI runs them: on workers, then the serial ones (#532)
 ```
 
 A dry run makes no network calls, starts no processes and reads no API keys. `bench report` reads only the results directory.
