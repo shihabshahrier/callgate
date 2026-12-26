@@ -134,6 +134,33 @@ def test_ben_002_an_answer_the_comparison_cannot_read_fails_live_as_in_replay(
     assert universe().graded(TASK, directory) == (False, CAUSE)
 
 
+async def raises_a_transport_error(x: Any, *args: Any, **kwargs: Any) -> tuple[bool, str]:
+    """A comparison that reads the market data, every request answered, then
+    raises an error of a transport's type on the answer itself."""
+    from mcpuniverse.evaluator.yfinance.functions import yfinance__calculate_portfolio_return
+
+    yfinance__calculate_portfolio_return(["MSFT"], "2023-01-09", "2025-01-08", 25000.0, [1.0])
+    raise ConnectionError("the stand-in comparison raises on the answer")
+
+
+def test_ben_002_an_error_of_a_transports_type_with_every_request_answered_is_a_failed_grade(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, network_guard
+) -> None:
+    # The exception's type does not decide it (#551, criterion 3): with no
+    # request failed and none missing, the comparison's ConnectionError is
+    # the answer's fail, live and in replay.
+    _, comparisons, _ = universe()._functions()
+    monkeypatch.setitem(comparisons, OP, raises_a_transport_error)
+    cause = f"{OP} raised ConnectionError"
+    replayed = attempt(tmp_path / "replayed", "212.10")
+    assert universe().graded(TASK, replayed) == (False, cause)
+    made = yahoo_from(monkeypatch, RECORDINGS / "wrong" / "grader-http.jsonl")
+    live = attempt(tmp_path / "live", "212.10")
+    (live / "grader-http.jsonl").unlink()
+    assert universe().record(TASK, live) == (False, cause)
+    assert made, "the comparison made no request"
+
+
 def test_ben_002_a_comparison_that_raises_after_a_failed_request_is_a_harness_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, network_guard
 ) -> None:
