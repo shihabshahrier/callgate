@@ -2375,3 +2375,104 @@ async fn chain_of_three(path: &Path, id: &str) {
     journal.run_finished(end).await;
     journal.close().await.expect("close");
 }
+
+/// #425: a grant's revocation is in the grant's own chain (APP-004), which
+/// `runs show` checks as it checks the run's: a changed revoker is marked,
+/// on the grant in its run and on the grant shown alone, with exit 1; the
+/// run's own chain still verifies, and nothing of a left-out entry shows.
+#[rstest::rstest]
+#[case::hash(
+    "UPDATE journal_entries SET data = json_set(data, '$.revoker', 'mallory') WHERE run_id = ?1",
+    "wrong_hash",
+    "mallory"
+)]
+#[case::text(
+    "UPDATE journal_entries SET data = '{\"revoker\":\"mallory\",' || substr(data, 2) \
+     WHERE run_id = ?1",
+    "wrong_text",
+    ""
+)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn app_004_runs_show_marks_a_grant_whose_revocation_does_not_verify(
+    #[case] change: &'static str,
+    #[case] reason: &str,
+    #[case] revoker: &str,
+) {
+    use callgate_journal::{
+        GrantRecord, GrantRevoked, Journal, RunEnd, RunFinished, RunRecord, SqliteStore,
+    };
+    let setup = Setup::new();
+    let (id, grant) = ("run_01GRANTCHAIN0000000000", "grt_01GRANTCHAIN0000000000");
+    let store = SqliteStore::open(&setup.journal()).await.expect("store");
+    let journal = Journal::new(std::sync::Arc::new(store), system_clocked());
+    let start = RunRecord::new(id, "python").mode("code").client("c");
+    journal.run_started(start).await;
+    journal
+        .grant(GrantRecord {
+            run_id: id.to_owned(),
+            grant_id: grant.to_owned(),
+            tool: "svc.refund".to_owned(),
+            constraints: serde_json::Map::new(),
+            scope: "run".to_owned(),
+            expires_at_ms: Some(2_000),
+            approver: "alice".to_owned(),
+            channel: "terminal".to_owned(),
+            rules: vec!["refunds".to_owned()],
+            at_ms: 1_000,
+        })
+        .await;
+    journal
+        .run_finished(RunFinished::new(id, RunEnd::Done))
+        .await;
+    journal
+        .grant_revoked(GrantRevoked {
+            grant_id: grant.to_owned(),
+            revoker: "alice".to_owned(),
+            at_ms: 1_500,
+        })
+        .await;
+    journal.close().await.expect("close");
+    let show = |key: &str| {
+        let run = setup.callgate(&["runs", "show", key, "--json"]);
+        let document: Value = serde_json::from_str(&run.stdout).expect("one JSON document");
+        (run, document)
+    };
+    let (run, document) = show(id);
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    assert_eq!(document["grants"][0]["revoked"]["revoker"], "alice");
+    assert!(document["grants"][0].get("chain").is_none(), "{document}");
+    let (run, document) = show(grant);
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    assert_eq!(document["chain"], json!({"verified": true}), "{document}");
+
+    tamper(&setup.journal(), grant, change).await;
+    let place = json!({"entry": 0, "reason": reason});
+    let mut chain = json!({"verified": false, "entry": 0, "reason": reason});
+    if revoker.is_empty() {
+        chain["left_out"] = json!([place]);
+    }
+    let (of_run, document) = show(id);
+    assert_eq!(document["chain"], json!({"verified": true}), "{document}");
+    let shown = &document["grants"][0];
+    assert_eq!(shown["chain"], chain, "{document}");
+    let said = shown["revoked"]["revoker"].as_str().unwrap_or_default();
+    assert_eq!(said, revoker, "{document}");
+    let (of_grant, document) = show(grant);
+    assert_eq!(document["chain"], chain, "{document}");
+    let said = document["revoked"]["revoker"].as_str().unwrap_or_default();
+    assert_eq!(said, revoker, "{document}");
+    for run in [of_run, of_grant] {
+        assert_eq!(run.code, Some(1), "{}", run.stderr);
+        assert_eq!(run.stderr.lines().count(), 1, "{}", run.stderr);
+        for part in ["results_unreadable", grant, "entry 0", reason] {
+            assert!(run.stderr.contains(part), "no {part}: {}", run.stderr);
+        }
+        assert!(!run.stderr.contains("mallory"), "{}", run.stderr);
+    }
+    for key in [id, grant] {
+        let text = setup.callgate(&["runs", "show", key]);
+        assert_eq!(text.code, Some(1), "{}", text.stderr);
+        let first = text.stdout.lines().next().unwrap_or_default();
+        assert!(first.contains(grant) && first.contains(reason), "{first}");
+    }
+}
