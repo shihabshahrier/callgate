@@ -11,4 +11,6 @@
   `ulimit -s` `callgate serve` was started with. Its refusal is the plan's own, `script_error`
   naming the depth, recorded in the journal as the plan records one; the sandbox protocol goes to
   version 4 for it (the `too_deep` failure kind), so a worker and a host of different versions
-  refuse each other at the handshake.
+  refuse each other at the handshake. A recording made before this change of a script past the
+  bound, which Monty answered then as "too deeply nested" (`failure: syntax`), now replays as a
+  mismatch, since the worker refuses the script first; no call is sent either way.
