@@ -939,6 +939,65 @@ fn license_copy_problems(root: &Path) -> Vec<String> {
     problems
 }
 
+// --- #451: the verifier, the third-party notices and their generator ----------------------
+//
+// The rulings on #451 (issuecomment-8087495327). The bodies are the
+// builder's; each stub keeps the tests compiling until then, and is
+// `cfg(test)` only until `package verify` and `package notices` use it.
+
+/// #451, criterion 1: what the artifact at `path` lacks, for
+/// `cargo xtask package verify`, with the predicate `check` uses
+/// ([`missing_files`] by the artifact's kind): each file of
+/// [`required_license_files`] where its kind keeps license files, and in an
+/// artifact that holds a binary (a wheel, an npm platform package, a release
+/// archive) a `THIRD-PARTY-NOTICES` byte-equal to the root's. Each failure
+/// names the artifact and the file. An artifact it cannot read, or one it
+/// does not know, is one failure naming it; a bare executable is one failure
+/// saying it is not a publishable artifact. Empty when nothing is missing.
+#[cfg(test)]
+fn verify_failures(root: &Path, path: &Path) -> Vec<String> {
+    let _ = (root, path);
+    todo!("#451, criterion 1: the builder's")
+}
+
+/// #451, criterion 2: what makes `notices`, the text of
+/// `THIRD-PARTY-NOTICES`, untrue of `closure`, the `(name, version)` of
+/// every crate in the closure of the shipped binaries: a crate of the
+/// closure with no index line, an index line for a crate or version not in
+/// it, an index line given twice, and index lines out of order (crate name,
+/// then version). An index line is `<name> <version>, under <license>`,
+/// one per crate. Each problem names the crate and version it is about.
+#[cfg(test)]
+fn notices_problems(closure: &[(&str, &str)], notices: &str) -> Vec<String> {
+    let _ = (closure, notices);
+    todo!("#451, criterion 2: the builder's")
+}
+
+/// #451, criterion 3: why the crate whose packaged source is `crate_dir`
+/// cannot be in `THIRD-PARTY-NOTICES` under `about`, the generator's
+/// config (`about.toml`): its license, as [`taken_under`] reads its
+/// `Cargo.toml`'s `license` with `about`'s `accepted` order, is not
+/// accepted; or a text that license needs is in none of its own files; or
+/// the clarification `about` has for it names a file it lacks or whose
+/// sha256 differs. No text is filled in from elsewhere. Each problem names
+/// the crate and version.
+#[cfg(test)]
+fn crate_license_problems(crate_dir: &Path, about: &str) -> Vec<String> {
+    let _ = (crate_dir, about);
+    todo!("#451, criterion 3: the builder's")
+}
+
+/// #451, criterion 3: the license a crate whose `license` is `expression`
+/// is taken under, with `accepted` as the one order that decides every
+/// choice (`about.toml`'s `accepted`): for an `OR`, the first of its terms
+/// in that order; for an `AND`, every term, as written. An expression no
+/// accepted license satisfies is an error naming it.
+#[cfg(test)]
+fn taken_under(expression: &str, accepted: &[&str]) -> Result<String, String> {
+    let _ = (expression, accepted);
+    todo!("#451, criterion 3: the builder's")
+}
+
 /// The prefix of every test hook's variable name (#32).
 const TEST_HOOK_MARKER: &[u8] = b"CALLGATE_TEST_";
 
@@ -1956,5 +2015,1011 @@ mod tests {
                 "{file} in {manifest}"
             );
         }
+    }
+
+    // --- #451, criterion 1: `cargo xtask package verify` on the artifacts --------------------
+
+    /// What a Python process writes an archive with: a zip for a `.whl`, a
+    /// gzipped tar otherwise, of the `[path, text]` pairs in `argv[2]`.
+    const WRITE_ARCHIVE: &str = r#"
+import io, json, sys, tarfile, zipfile
+path, files = sys.argv[1], json.loads(sys.argv[2])
+if path.endswith(".whl"):
+    with zipfile.ZipFile(path, "w") as archive:
+        for name, text in files:
+            archive.writestr(name, text)
+else:
+    with tarfile.open(path, "w:gz") as archive:
+        for name, text in files:
+            body = text.encode()
+            info = tarfile.TarInfo(name)
+            info.size = len(body)
+            archive.addfile(info, io.BytesIO(body))
+"#;
+
+    /// Writes the archive `path` holding `files` (path in the archive, text).
+    fn write_archive(path: &Path, files: &[(String, String)]) {
+        let status = Command::new("python3")
+            .args(["-I", "-c", WRITE_ARCHIVE])
+            .arg(path)
+            .arg(serde_json::to_string(files).expect("JSON"))
+            .status()
+            .expect("python3");
+        assert!(status.success(), "cannot write {}", path.display());
+    }
+
+    /// The root's third-party notices in [`verify_root`].
+    const ROOT_NOTICES: &str = "Third-party notices\n\nserde 1.0.228, under MIT\n\nMIT text\n";
+
+    /// A repository root for the verifier: `LICENSE`, a `NOTICE` that names
+    /// `licenses/MPL-2.0.txt`, that text, and `THIRD-PARTY-NOTICES`.
+    fn verify_root() -> tempfile::TempDir {
+        let root = tempfile::tempdir().expect("a temporary root");
+        let at = |path: &str| root.path().join(path);
+        fs::write(at("LICENSE"), "Apache License\n").expect("LICENSE");
+        fs::write(at("NOTICE"), "callgate\nSee licenses/MPL-2.0.txt.\n").expect("NOTICE");
+        fs::create_dir(at("licenses")).expect("licenses/");
+        fs::write(at("licenses/MPL-2.0.txt"), "Mozilla Public License\n").expect("MPL");
+        fs::write(at("THIRD-PARTY-NOTICES"), ROOT_NOTICES).expect("THIRD-PARTY-NOTICES");
+        root
+    }
+
+    /// One artifact of each kind the release ships: its file name, its other
+    /// files, where it keeps its license files, and whether it holds a binary
+    /// (ruling 2 on #451).
+    struct Kind {
+        name: &'static str,
+        files: &'static [(&'static str, &'static str)],
+        at: &'static str,
+        binary: bool,
+    }
+
+    const KINDS: [Kind; 5] = [
+        Kind {
+            name: "callgate-mcp-0.0.1.crate",
+            files: &[
+                ("callgate-mcp-0.0.1/Cargo.toml", "[package]\n"),
+                ("callgate-mcp-0.0.1/src/lib.rs", "\n"),
+            ],
+            at: "callgate-mcp-0.0.1/",
+            binary: false,
+        },
+        Kind {
+            name: "callgate-0.0.1-py3-none-manylinux_2_17_x86_64.whl",
+            files: &[
+                ("callgate-0.0.1.dist-info/METADATA", "Name: callgate\n"),
+                ("callgate-0.0.1.data/scripts/callgate", "a binary\n"),
+            ],
+            at: "callgate-0.0.1.dist-info/licenses/",
+            binary: true,
+        },
+        Kind {
+            name: "callgate-0.0.1.tar.gz",
+            files: &[
+                ("callgate-0.0.1/PKG-INFO", "Name: callgate\n"),
+                ("callgate-0.0.1/pyproject.toml", "[project]\n"),
+            ],
+            at: "callgate-0.0.1/",
+            binary: false,
+        },
+        Kind {
+            name: "callgate-0.0.1.tgz",
+            files: &[
+                (
+                    "package/package.json",
+                    r#"{"name": "callgate", "version": "0.0.1", "bin": {"callgate": "bin/callgate.js"}}"#,
+                ),
+                ("package/bin/callgate.js", "#!/usr/bin/env node\n"),
+            ],
+            at: "package/",
+            binary: false,
+        },
+        Kind {
+            name: "shahriar-labs-callgate-linux-x64-0.0.1.tgz",
+            files: &[
+                (
+                    "package/package.json",
+                    r#"{"name": "@shahriar-labs/callgate-linux-x64", "version": "0.0.1", "os": ["linux"], "cpu": ["x64"]}"#,
+                ),
+                ("package/bin/callgate", "a binary\n"),
+            ],
+            at: "package/",
+            binary: true,
+        },
+    ];
+
+    impl Kind {
+        /// The license files `verify` asks of this kind, against [`verify_root`].
+        fn required(&self) -> Vec<&'static str> {
+            let mut required = vec!["LICENSE", "NOTICE", "licenses/MPL-2.0.txt"];
+            if self.binary {
+                required.push("THIRD-PARTY-NOTICES");
+            }
+            required
+        }
+
+        /// Writes this artifact into `dir` with `license` files at `at`, each
+        /// a copy of the root's, and returns its path.
+        fn write(&self, root: &Path, dir: &Path, at: &str, license: &[&str]) -> PathBuf {
+            let path = dir.join(self.name);
+            let mut files: Vec<(String, String)> = self
+                .files
+                .iter()
+                .map(|(name, text)| ((*name).to_owned(), (*text).to_owned()))
+                .collect();
+            for file in license {
+                let text = fs::read_to_string(root.join(file)).expect("a root license file");
+                files.push((format!("{at}{file}"), text));
+            }
+            write_archive(&path, &files);
+            path
+        }
+    }
+
+    /// #451, criterion 1: an artifact of each kind that holds its license
+    /// files where its kind keeps them passes, read from the archive itself.
+    /// Only a kind that holds a binary needs `THIRD-PARTY-NOTICES` (ruling 2).
+    #[test]
+    fn exe_005_verify_passes_each_kind_of_artifact_that_holds_its_license_files() {
+        let root = verify_root();
+        let dir = tempfile::tempdir().expect("an artifact directory");
+        for kind in &KINDS {
+            let path = kind.write(root.path(), dir.path(), kind.at, &kind.required());
+            assert_eq!(
+                verify_failures(root.path(), &path),
+                Vec::<String>::new(),
+                "{}",
+                kind.name
+            );
+        }
+    }
+
+    /// #451, criterion 1: an artifact that lacks one license file fails
+    /// once, and the failure names the artifact and the file.
+    #[test]
+    fn exe_005_verify_names_the_artifact_and_the_license_file_it_lacks() {
+        let root = verify_root();
+        for kind in &KINDS {
+            let required = kind.required();
+            for lacking in &required {
+                let dir = tempfile::tempdir().expect("an artifact directory");
+                let held: Vec<&str> = required.iter().copied().filter(|f| f != lacking).collect();
+                let path = kind.write(root.path(), dir.path(), kind.at, &held);
+                let failures = verify_failures(root.path(), &path);
+                assert_eq!(
+                    failures.len(),
+                    1,
+                    "{} without {lacking}: {failures:?}",
+                    kind.name
+                );
+                let shown = path.display().to_string();
+                assert!(
+                    failures[0].contains(&shown) && failures[0].contains(lacking),
+                    "{} without {lacking}: {failures:?}",
+                    kind.name
+                );
+            }
+        }
+    }
+
+    /// #451, criterion 1, with `check`'s predicate: license files anywhere
+    /// but where the kind keeps them do not count. An npm tarball's files
+    /// count only under its `package/` directory.
+    #[test]
+    fn exe_005_verify_counts_license_files_only_where_the_kind_keeps_them() {
+        let root = verify_root();
+        let elsewhere: [(usize, &[&str]); 5] = [
+            (0, &["callgate-mcp-0.0.1/src/", ""]),
+            (1, &["callgate-0.0.1.dist-info/", "", "callgate/"]),
+            (2, &["callgate-0.0.1/docs/"]),
+            (3, &["package/docs/", ""]),
+            (4, &["package/bin/", ""]),
+        ];
+        for (index, places) in elsewhere {
+            let kind = &KINDS[index];
+            for at in places {
+                let dir = tempfile::tempdir().expect("an artifact directory");
+                let path = kind.write(root.path(), dir.path(), at, &kind.required());
+                let failures = verify_failures(root.path(), &path);
+                assert_eq!(
+                    failures.len(),
+                    kind.required().len(),
+                    "{} with its license files at {at:?}: {failures:?}",
+                    kind.name
+                );
+            }
+        }
+    }
+
+    /// #451, ruling 2: the `.crate`s, the sdist and the root npm package
+    /// ship no compiled dependency, so they pass without
+    /// `THIRD-PARTY-NOTICES`; a wheel and a platform package do not.
+    #[test]
+    fn exe_005_verify_asks_for_the_third_party_notices_only_where_a_binary_is() {
+        let root = verify_root();
+        for kind in &KINDS {
+            let dir = tempfile::tempdir().expect("an artifact directory");
+            let path = kind.write(
+                root.path(),
+                dir.path(),
+                kind.at,
+                &["LICENSE", "NOTICE", "licenses/MPL-2.0.txt"],
+            );
+            let failures = verify_failures(root.path(), &path);
+            if kind.binary {
+                assert_eq!(failures.len(), 1, "{}: {failures:?}", kind.name);
+                assert!(failures[0].contains("THIRD-PARTY-NOTICES"), "{failures:?}");
+            } else {
+                assert_eq!(failures, Vec::<String>::new(), "{}", kind.name);
+            }
+        }
+    }
+
+    /// #451, ruling 4: the copy in an artifact that holds a binary is
+    /// byte-equal to the root's; one that differs by a byte, or is empty,
+    /// fails, naming the artifact and the file.
+    #[test]
+    fn exe_005_verify_asks_for_a_copy_of_the_third_party_notices_equal_to_the_roots() {
+        let root = verify_root();
+        let differing = [ROOT_NOTICES.replace("1.0.228", "1.0.229"), String::new()];
+        for kind in KINDS.iter().filter(|kind| kind.binary) {
+            for text in &differing {
+                let dir = tempfile::tempdir().expect("an artifact directory");
+                let path = dir.path().join(kind.name);
+                let mut files: Vec<(String, String)> = kind
+                    .files
+                    .iter()
+                    .map(|(name, text)| ((*name).to_owned(), (*text).to_owned()))
+                    .collect();
+                for file in ["LICENSE", "NOTICE", "licenses/MPL-2.0.txt"] {
+                    let copy = fs::read_to_string(root.path().join(file)).expect("a root file");
+                    files.push((format!("{}{file}", kind.at), copy));
+                }
+                files.push((format!("{}THIRD-PARTY-NOTICES", kind.at), text.clone()));
+                write_archive(&path, &files);
+                let failures = verify_failures(root.path(), &path);
+                assert_eq!(failures.len(), 1, "{}: {failures:?}", kind.name);
+                assert!(
+                    failures[0].contains(&path.display().to_string())
+                        && failures[0].contains("THIRD-PARTY-NOTICES"),
+                    "{failures:?}"
+                );
+            }
+        }
+    }
+
+    /// #451, ruling 5: a bare executable is never published, so `verify`
+    /// refuses one (ELF, Mach-O, PE) and says it is not a publishable
+    /// artifact.
+    #[test]
+    fn exe_005_verify_refuses_a_bare_executable() {
+        let root = verify_root();
+        let dir = tempfile::tempdir().expect("an artifact directory");
+        let executables: [(&str, &[u8]); 3] = [
+            (
+                "callgate",
+                b"\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00",
+            ),
+            (
+                "callgate-darwin",
+                b"\xcf\xfa\xed\xfe\x0c\x00\x00\x01\x00\x00\x00\x00",
+            ),
+            (
+                "callgate.exe",
+                b"MZ\x90\x00\x03\x00\x00\x00\x04\x00\x00\x00",
+            ),
+        ];
+        for (name, bytes) in executables {
+            let path = dir.path().join(name);
+            fs::write(&path, bytes).expect("an executable");
+            let failures = verify_failures(root.path(), &path);
+            assert!(!failures.is_empty(), "{name} passed");
+            for failure in &failures {
+                assert!(
+                    failure.contains(&path.display().to_string())
+                        && failure.contains("not a publishable artifact"),
+                    "{name}: {failures:?}"
+                );
+            }
+        }
+    }
+
+    /// #451, criterion 1: what `verify` cannot read, or does not know, fails
+    /// and is named; it never passes for want of a listing.
+    #[test]
+    fn exe_005_verify_fails_on_an_artifact_it_cannot_read() {
+        let root = verify_root();
+        let dir = tempfile::tempdir().expect("an artifact directory");
+        let unreadable: [(&str, Option<&[u8]>); 5] = [
+            ("callgate-0.0.1-py3-none-any.whl", Some(b"not a zip")),
+            ("callgate-0.0.1.tgz", Some(b"not gzip")),
+            ("callgate-mcp-0.0.1.crate", Some(b"")),
+            ("notes.txt", Some(b"a text file\n")),
+            ("absent-0.0.1.tar.gz", None),
+        ];
+        for (name, bytes) in unreadable {
+            let path = dir.path().join(name);
+            if let Some(bytes) = bytes {
+                fs::write(&path, bytes).expect("a file");
+            }
+            let failures = verify_failures(root.path(), &path);
+            assert!(!failures.is_empty(), "{name} passed");
+            assert!(
+                failures
+                    .iter()
+                    .all(|failure| failure.contains(&path.display().to_string())),
+                "{name}: {failures:?}"
+            );
+        }
+    }
+
+    /// The jobs of a workflow's text, each with its lines: a job is a key
+    /// indented two spaces under `jobs:`.
+    fn workflow_jobs(text: &str) -> Vec<(String, Vec<&str>)> {
+        let mut jobs: Vec<(String, Vec<&str>)> = Vec::new();
+        let mut in_jobs = false;
+        for line in text.lines() {
+            if line == "jobs:" {
+                in_jobs = true;
+                continue;
+            }
+            if !in_jobs {
+                continue;
+            }
+            let header = line
+                .strip_prefix("  ")
+                .and_then(|rest| rest.strip_suffix(':'))
+                .filter(|name| {
+                    !name.is_empty()
+                        && name
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                });
+            match header {
+                Some(name) => jobs.push((name.to_owned(), Vec::new())),
+                None => {
+                    if let Some((_, lines)) = jobs.last_mut() {
+                        lines.push(line);
+                    }
+                }
+            }
+        }
+        jobs
+    }
+
+    /// The `path:` entries of the step whose `uses:` line starts `step`.
+    fn upload_paths(step: &[&str]) -> Vec<String> {
+        let indent = |line: &str| line.len() - line.trim_start().len();
+        let start = indent(step[0]);
+        let mut paths = Vec::new();
+        let mut lines = step[1..]
+            .iter()
+            .take_while(|line| line.trim().is_empty() || indent(line) > start);
+        while let Some(line) = lines.next() {
+            let Some(value) = line.trim_start().strip_prefix("path:") else {
+                continue;
+            };
+            let value = value.trim();
+            if value == "|" || value == ">" {
+                let at = indent(line);
+                for more in lines.by_ref() {
+                    if indent(more) <= at {
+                        break;
+                    }
+                    paths.push(more.trim().to_owned());
+                }
+                break;
+            }
+            paths.push(value.to_owned());
+        }
+        paths
+    }
+
+    /// #451, criterion 1: every job of the release workflow that uploads an
+    /// archive runs `cargo xtask package verify` on it first: a `run` line
+    /// before the upload that holds `package verify` and the upload's path.
+    /// The bare executable the `binary` job uploads stays inside the
+    /// workflow (ruling 5), so only archives are asked about here.
+    #[test]
+    fn exe_005_each_release_job_verifies_the_archives_it_uploads() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let workflow = fs::read_to_string(root.join(".github/workflows/prerelease-build.yml"))
+            .expect("prerelease-build.yml");
+        let archive = |path: &str| {
+            [".crate", ".whl", ".tar.gz", ".tgz"]
+                .iter()
+                .any(|suffix| path.ends_with(suffix))
+        };
+        let mut uploading = std::collections::BTreeSet::new();
+        let mut unverified = Vec::new();
+        for (job, lines) in workflow_jobs(&workflow) {
+            for (at, line) in lines.iter().enumerate() {
+                if !line.contains("uses: actions/upload-artifact@") {
+                    continue;
+                }
+                for path in upload_paths(&lines[at..])
+                    .into_iter()
+                    .filter(|p| archive(p))
+                {
+                    uploading.insert(job.clone());
+                    let verified = lines[..at]
+                        .iter()
+                        .any(|line| line.contains("package verify") && line.contains(&path));
+                    if !verified {
+                        unverified.push(format!("{job}: {path}"));
+                    }
+                }
+            }
+        }
+        for job in ["check", "binary", "wheel", "sdist"] {
+            assert!(uploading.contains(job), "no archive upload found in {job}");
+        }
+        assert_eq!(
+            unverified,
+            Vec::<String>::new(),
+            "uploaded without `package verify`"
+        );
+    }
+
+    // --- #451, criterion 2: THIRD-PARTY-NOTICES ------------------------------------------------
+
+    /// #451, ruling 4: the platform package's build stages
+    /// `THIRD-PARTY-NOTICES`, byte-equal to the root's, and lists it in its
+    /// `files`; with no such file at the root there is no package.
+    #[test]
+    fn exe_005_a_platform_package_carries_the_third_party_notices() {
+        let root = verify_root();
+        let bin = tempfile::tempdir().expect("a binary directory");
+        let platform = &NPM_PLATFORMS[0];
+        let binary = bin.path().join(platform.exe);
+        for name in [
+            platform.exe,
+            platform.worker,
+            platform.schema_worker,
+            platform.typecheck,
+        ] {
+            fs::write(bin.path().join(name), name).expect("a binary");
+        }
+        let out = tempfile::tempdir().expect("an output directory");
+        let package = out.path().join("package");
+        write_platform_package(root.path(), platform, &binary, &package).expect("the package");
+        assert_eq!(
+            fs::read(package.join("THIRD-PARTY-NOTICES")).expect("THIRD-PARTY-NOTICES"),
+            ROOT_NOTICES.as_bytes()
+        );
+        let manifest: Value = serde_json::from_str(
+            &fs::read_to_string(package.join("package.json")).expect("package.json"),
+        )
+        .expect("JSON");
+        assert!(
+            manifest["files"]
+                .as_array()
+                .expect("files")
+                .contains(&json!("THIRD-PARTY-NOTICES")),
+            "{manifest}"
+        );
+
+        fs::remove_file(root.path().join("THIRD-PARTY-NOTICES")).expect("remove");
+        assert!(
+            write_platform_package(root.path(), platform, &binary, &out.path().join("none"))
+                .is_err(),
+            "THIRD-PARTY-NOTICES is missing from the root"
+        );
+    }
+
+    /// `text`, a TOML document, as JSON. xtask builds `toml` without serde,
+    /// so the document is read with its `de` API, as `notice_problems`
+    /// reads Cargo.lock. Numbers and dates are `null`: no check here reads
+    /// one.
+    fn toml_json(text: &str) -> serde_json::Value {
+        use toml::de::{DeTable, DeValue};
+        fn json(of: &DeValue<'_>) -> serde_json::Value {
+            match of {
+                DeValue::String(text) => serde_json::Value::String(text.to_string()),
+                DeValue::Boolean(flag) => serde_json::Value::Bool(*flag),
+                DeValue::Array(items) => items.iter().map(|item| json(item.get_ref())).collect(),
+                DeValue::Table(entries) => table(entries),
+                _ => serde_json::Value::Null,
+            }
+        }
+        fn table(entries: &DeTable<'_>) -> serde_json::Value {
+            let map: serde_json::Map<String, serde_json::Value> = entries
+                .iter()
+                .map(|(key, entry)| (key.get_ref().to_string(), json(entry.get_ref())))
+                .collect();
+            serde_json::Value::Object(map)
+        }
+        table(DeTable::parse(text).expect("TOML").get_ref())
+    }
+
+    /// #451, ruling 4: the wheel takes `THIRD-PARTY-NOTICES` as a license
+    /// file (PEP 639), staged beside its `pyproject.toml` by the build.
+    #[test]
+    fn exe_005_the_wheel_takes_the_third_party_notices_as_a_license_file() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let pyproject = fs::read_to_string(root.join("crates/callgate-cli/pyproject.toml"))
+            .expect("pyproject.toml");
+        let pyproject = toml_json(&pyproject);
+        let files = pyproject
+            .get("project")
+            .and_then(|project| project.get("license-files"))
+            .and_then(serde_json::Value::as_array)
+            .expect("license-files");
+        assert!(
+            files.contains(&serde_json::Value::String("THIRD-PARTY-NOTICES".to_owned())),
+            "{files:?}"
+        );
+    }
+
+    /// #451, ruling 4: `THIRD-PARTY-NOTICES` is committed once, at the
+    /// repository root; a build stages any other copy.
+    #[test]
+    fn exe_005_the_third_party_notices_are_committed_once_at_the_root() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let listed = Command::new("git")
+            .args(["ls-files", "-z"])
+            .current_dir(&root)
+            .output()
+            .expect("git ls-files");
+        assert!(listed.status.success(), "git ls-files failed");
+        let copies: Vec<String> = String::from_utf8_lossy(&listed.stdout)
+            .split('\0')
+            .filter(|path| path.rsplit('/').next() == Some("THIRD-PARTY-NOTICES"))
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(copies, ["THIRD-PARTY-NOTICES"]);
+    }
+
+    /// The index lines of a `THIRD-PARTY-NOTICES` text: each
+    /// `<name> <version>, under <license>`, as `(name, version, license)`.
+    fn index_lines(text: &str) -> Vec<(String, String, String)> {
+        text.lines()
+            .filter_map(|line| {
+                let (crate_part, license) = line.split_once(", under ")?;
+                let (name, version) = crate_part.split_once(' ')?;
+                let semver = version.split(['-', '+']).next().unwrap_or_default();
+                let parts: Vec<&str> = semver.split('.').collect();
+                let well_formed = parts.len() == 3
+                    && parts
+                        .iter()
+                        .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+                    && !name.is_empty()
+                    && name
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                    && !license.trim().is_empty();
+                well_formed.then(|| {
+                    (
+                        name.to_owned(),
+                        version.to_owned(),
+                        license.trim().to_owned(),
+                    )
+                })
+            })
+            .collect()
+    }
+
+    /// #451, criterion 2, on the committed file: every index line names a
+    /// crate at a version `Cargo.lock` has, in order and once; the crates
+    /// whose licenses `NOTICE` already covers are there at their locked
+    /// versions; and no workspace crate, nor `zstd-sys`, which only the
+    /// type checker's build uses (ruling 3; ADR-020), is. That the file
+    /// holds the whole closure is `cargo xtask package notices --check`'s.
+    #[test]
+    fn exe_005_the_root_third_party_notices_are_true_of_cargo_lock() {
+        use std::collections::BTreeSet;
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let notices = fs::read_to_string(root.join("THIRD-PARTY-NOTICES"))
+            .expect("THIRD-PARTY-NOTICES at the repository root (#451, ruling 4)");
+        let lock = toml_json(&fs::read_to_string(root.join("Cargo.lock")).expect("Cargo.lock"));
+        let field = |package: &serde_json::Value, key: &str| {
+            package
+                .get(key)
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_else(|| panic!("a package with no {key}"))
+                .to_owned()
+        };
+        let locked: BTreeSet<(String, String)> = lock
+            .get("package")
+            .and_then(serde_json::Value::as_array)
+            .expect("packages")
+            .iter()
+            .map(|package| (field(package, "name"), field(package, "version")))
+            .collect();
+        let index = index_lines(&notices);
+        assert!(!index.is_empty(), "no index line in THIRD-PARTY-NOTICES");
+        let named: Vec<(String, String)> = index
+            .iter()
+            .map(|(n, v, _)| (n.clone(), v.clone()))
+            .collect();
+        for entry in &named {
+            assert!(
+                locked.contains(entry),
+                "{} {} is not in Cargo.lock",
+                entry.0,
+                entry.1
+            );
+        }
+        let mut sorted = named.clone();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(named, sorted, "index lines out of order, or given twice");
+        for name in NOTICED {
+            let versions: Vec<&String> = locked
+                .iter()
+                .filter(|(n, _)| n == name)
+                .map(|(_, v)| v)
+                .collect();
+            for version in versions {
+                assert!(
+                    named.contains(&(name.to_owned(), version.clone())),
+                    "{name} {version} has no index line"
+                );
+            }
+        }
+        for (name, _) in &named {
+            assert!(
+                !name.starts_with("callgate") && name != "xtask" && name != "zstd-sys",
+                "{name} is not a third-party crate that ships"
+            );
+        }
+    }
+
+    /// The closure of the tests below.
+    const CLOSURE: [(&str, &str); 3] = [
+        ("anyhow", "1.0.98"),
+        ("serde", "1.0.228"),
+        ("syn", "2.0.100"),
+    ];
+
+    /// #451, criterion 2 (the drift check's predicate): a crate of the
+    /// closure left out, a stale version, a crate not in the closure, an
+    /// entry given twice and entries out of order are each caught, and the
+    /// problem names the crate.
+    #[test]
+    fn exe_005_a_crate_of_the_closure_with_no_entry_fails() {
+        let file = |lines: &[&str]| {
+            let mut text = String::from("Third-party notices\n\n");
+            for line in lines {
+                text.push_str(line);
+                text.push_str("\n\nthe license text\n\n");
+            }
+            text
+        };
+        let all = [
+            "anyhow 1.0.98, under MIT",
+            "serde 1.0.228, under MIT",
+            "syn 2.0.100, under MIT",
+        ];
+        assert_eq!(
+            notices_problems(&CLOSURE, &file(&all)),
+            Vec::<String>::new()
+        );
+
+        let cases: [(&str, Vec<&str>, &[&str]); 5] = [
+            ("left out", vec![all[0], all[2]], &["serde 1.0.228"]),
+            (
+                "stale",
+                vec![all[0], "serde 1.0.200, under MIT", all[2]],
+                &["serde 1.0.228", "serde 1.0.200"],
+            ),
+            (
+                "not in the closure",
+                vec![all[0], "regex 1.11.1, under MIT", all[1], all[2]],
+                &["regex 1.11.1"],
+            ),
+            (
+                "given twice",
+                vec![all[0], all[1], all[1], all[2]],
+                &["serde 1.0.228"],
+            ),
+            ("out of order", vec![all[1], all[0], all[2]], &[]),
+        ];
+        for (case, lines, named) in cases {
+            let problems = notices_problems(&CLOSURE, &file(&lines));
+            assert!(!problems.is_empty(), "{case}: passed");
+            for crate_version in named {
+                assert!(
+                    problems.iter().any(|p| p.contains(crate_version)),
+                    "{case}: {crate_version} not named in {problems:?}"
+                );
+            }
+        }
+    }
+
+    // --- #451, criterion 3: each text from the crate's own files -------------------------------
+
+    const MIT_TEXT: &str = "MIT License\n\nCopyright (c) 2026 The Authors\n\n\
+        Permission is hereby granted, free of charge, to any person obtaining a copy\n\
+        of this software and associated documentation files (the \"Software\"), to deal\n\
+        in the Software without restriction, including without limitation the rights\n\
+        to use, copy, modify, merge, publish, distribute, sublicense, and/or sell\n\
+        copies of the Software, and to permit persons to whom the Software is\n\
+        furnished to do so, subject to the following conditions:\n\n\
+        The above copyright notice and this permission notice shall be included in all\n\
+        copies or substantial portions of the Software.\n\n\
+        THE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\n\
+        IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\n\
+        FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\n\
+        AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\n\
+        LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\n\
+        OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\n\
+        SOFTWARE.\n";
+
+    const ISC_TEXT: &str = "ISC License\n\nCopyright (c) 2026 The Authors\n\n\
+        Permission to use, copy, modify, and/or distribute this software for any\n\
+        purpose with or without fee is hereby granted, provided that the above\n\
+        copyright notice and this permission notice appear in all copies.\n\n\
+        THE SOFTWARE IS PROVIDED \"AS IS\" AND THE AUTHOR DISCLAIMS ALL WARRANTIES\n\
+        WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF\n\
+        MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR\n\
+        ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES\n\
+        WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN\n\
+        ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF\n\
+        OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.\n";
+
+    /// The generator's config in the tests below.
+    const ABOUT: &str = "accepted = [\"MIT\", \"ISC\"]\n";
+
+    /// A made-up crate's packaged source in `dir`: a `Cargo.toml` with
+    /// `license` and the given files.
+    fn made_up_crate(dir: &Path, name: &str, license: &str, files: &[(&str, &str)]) -> PathBuf {
+        let crate_dir = dir.join(format!("{name}-0.1.0"));
+        fs::create_dir_all(crate_dir.join("src")).expect("the crate's directory");
+        fs::write(
+            crate_dir.join("Cargo.toml"),
+            format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nlicense = \"{license}\"\n"),
+        )
+        .expect("Cargo.toml");
+        fs::write(crate_dir.join("src/lib.rs"), "//! A crate.\n").expect("lib.rs");
+        fs::write(
+            crate_dir.join("README.md"),
+            "# A crate\n\nIt does things.\n",
+        )
+        .expect("README");
+        for (file, text) in files {
+            fs::write(crate_dir.join(file), text).expect("a file");
+        }
+        crate_dir
+    }
+
+    /// #451, criterion 3: a crate passes only when each text its license
+    /// needs is in its own files; one with no license file is refused by
+    /// name, with no text filled in; an `AND` needs every text; an `OR`
+    /// needs the text of the license taken; a license not accepted fails.
+    #[test]
+    fn exe_005_a_crate_with_no_license_text_of_its_own_is_refused_by_name() {
+        let dir = tempfile::tempdir().expect("a crates directory");
+        let passing = [
+            made_up_crate(dir.path(), "one-file", "MIT", &[("LICENSE", MIT_TEXT)]),
+            made_up_crate(
+                dir.path(),
+                "either",
+                "ISC OR MIT",
+                &[("LICENSE-MIT", MIT_TEXT)],
+            ),
+            made_up_crate(
+                dir.path(),
+                "both",
+                "MIT AND ISC",
+                &[("LICENSE-MIT", MIT_TEXT), ("LICENSE-ISC", ISC_TEXT)],
+            ),
+        ];
+        for crate_dir in &passing {
+            assert_eq!(
+                crate_license_problems(crate_dir, ABOUT),
+                Vec::<String>::new(),
+                "{}",
+                crate_dir.display()
+            );
+        }
+        let refused = [
+            made_up_crate(dir.path(), "no-text-crate", "MIT", &[]),
+            made_up_crate(
+                dir.path(),
+                "half-of-and",
+                "MIT AND ISC",
+                &[("LICENSE-MIT", MIT_TEXT)],
+            ),
+            made_up_crate(
+                dir.path(),
+                "not-accepted",
+                "GPL-3.0-only",
+                &[("LICENSE", "GNU GPL\n")],
+            ),
+        ];
+        for crate_dir in &refused {
+            let name = crate_dir.file_name().expect("a name").to_string_lossy();
+            let named = name.replacen("-0.1.0", " 0.1.0", 1);
+            let problems = crate_license_problems(crate_dir, ABOUT);
+            assert!(!problems.is_empty(), "{name} passed");
+            assert!(
+                problems.iter().all(|p| p.contains(&named)),
+                "{name}: {problems:?}"
+            );
+        }
+    }
+
+    /// The SHA-256 of `bytes`, in lowercase hex, as `about.toml` writes it.
+    fn sha256_hex(bytes: &[u8]) -> String {
+        use std::io::Write;
+        let mut child = Command::new("python3")
+            .args([
+                "-I",
+                "-c",
+                "import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())",
+            ])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("python3");
+        child
+            .stdin
+            .take()
+            .expect("stdin")
+            .write_all(bytes)
+            .expect("write");
+        let output = child.wait_with_output().expect("python3");
+        String::from_utf8(output.stdout)
+            .expect("hex")
+            .trim()
+            .to_owned()
+    }
+
+    /// #451, criterion 3: a clarification committed in `about.toml` stands
+    /// for a crate's text only when the file it names is in the crate with
+    /// that sha256; a wrong hash or a missing file is refused by name.
+    #[test]
+    fn exe_005_a_clarification_counts_only_with_its_files_hash() {
+        let dir = tempfile::tempdir().expect("a crates directory");
+        let notes = format!("Notes.\n\n{MIT_TEXT}");
+        let crate_dir = made_up_crate(dir.path(), "clarified", "MIT", &[("NOTES.txt", &notes)]);
+        let about = |path: &str, checksum: &str| {
+            format!(
+                "{ABOUT}\n[clarified.clarify]\nlicense = \"MIT\"\n\n\
+                 [[clarified.clarify.files]]\npath = \"{path}\"\nlicense = \"MIT\"\n\
+                 checksum = \"{checksum}\"\n"
+            )
+        };
+        let good = sha256_hex(notes.as_bytes());
+        assert_eq!(
+            crate_license_problems(&crate_dir, &about("NOTES.txt", &good)),
+            Vec::<String>::new()
+        );
+        assert!(
+            !crate_license_problems(&crate_dir, ABOUT).is_empty(),
+            "no clarification and no license file passed"
+        );
+        let wrong = sha256_hex(b"another file");
+        for (path, checksum) in [
+            ("NOTES.txt", wrong.as_str()),
+            ("MISSING.txt", good.as_str()),
+        ] {
+            let problems = crate_license_problems(&crate_dir, &about(path, checksum));
+            assert!(!problems.is_empty(), "{path} with {checksum} passed");
+            assert!(
+                problems.iter().all(|p| p.contains("clarified 0.1.0")),
+                "{problems:?}"
+            );
+        }
+    }
+
+    /// #451, criterion 3: one order decides every choice, and the result
+    /// says which license a crate is taken under.
+    #[test]
+    fn exe_005_one_order_decides_which_license_a_choice_is_taken_under() {
+        let cases: [(&str, &[&str], &str); 6] = [
+            ("MIT OR Apache-2.0", &["Apache-2.0", "MIT"], "Apache-2.0"),
+            ("MIT OR Apache-2.0", &["MIT", "Apache-2.0"], "MIT"),
+            ("MIT OR GPL-3.0-only", &["Apache-2.0", "MIT"], "MIT"),
+            (
+                "(MIT OR Apache-2.0) AND Unicode-3.0",
+                &["Apache-2.0", "MIT", "Unicode-3.0"],
+                "Apache-2.0 AND Unicode-3.0",
+            ),
+            ("MIT AND ISC", &["ISC", "MIT"], "MIT AND ISC"),
+            (
+                "Apache-2.0 WITH LLVM-exception",
+                &["Apache-2.0 WITH LLVM-exception"],
+                "Apache-2.0 WITH LLVM-exception",
+            ),
+        ];
+        for (expression, accepted, taken) in cases {
+            assert_eq!(
+                taken_under(expression, accepted).as_deref(),
+                Ok(taken),
+                "{expression} with {accepted:?}"
+            );
+        }
+        for expression in ["GPL-3.0-only", "MIT AND GPL-3.0-only"] {
+            let error = taken_under(expression, &["MIT", "Apache-2.0"]).expect_err("not accepted");
+            assert!(error.contains("GPL-3.0-only"), "{expression}: {error}");
+        }
+    }
+
+    /// #451, criterion 3: the licenses the generator accepts are
+    /// `deny.toml`'s, its `allow` list and each crate's exception; it leaves
+    /// out build and dev dependencies, and reads the closure over the
+    /// release targets of release.md (ruling 3).
+    #[test]
+    fn exe_005_the_generator_accepts_what_cargo_deny_allows() {
+        use std::collections::BTreeSet;
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let read = |file: &str| {
+            toml_json(
+                &fs::read_to_string(root.join(file))
+                    .unwrap_or_else(|_| panic!("{file} at the repository root (#451, ruling 1)")),
+            )
+        };
+        let about = read("about.toml");
+        let deny = read("deny.toml");
+        let strings = |value: &serde_json::Value| -> BTreeSet<String> {
+            value
+                .as_array()
+                .expect("a list")
+                .iter()
+                .map(|v| v.as_str().expect("a string").to_owned())
+                .collect()
+        };
+        let licenses = deny.get("licenses").expect("deny.toml's [licenses]");
+        assert_eq!(
+            strings(about.get("accepted").expect("about.toml's accepted")),
+            strings(licenses.get("allow").expect("deny.toml's allow")),
+            "about.toml's accepted and deny.toml's allow differ"
+        );
+        let exceptions: BTreeSet<(String, BTreeSet<String>)> = licenses
+            .get("exceptions")
+            .and_then(serde_json::Value::as_array)
+            .map(|list| {
+                list.iter()
+                    .map(|exception| {
+                        let name = exception.get("crate").and_then(serde_json::Value::as_str);
+                        let allow = exception.get("allow").expect("an exception's allow");
+                        (
+                            name.expect("an exception's crate").to_owned(),
+                            strings(allow),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let per_crate: BTreeSet<(String, BTreeSet<String>)> = about
+            .as_object()
+            .expect("about.toml is a table")
+            .iter()
+            .filter_map(|(name, value)| {
+                let accepted = value.as_object()?.get("accepted")?;
+                Some((name.clone(), strings(accepted)))
+            })
+            .collect();
+        assert_eq!(
+            per_crate, exceptions,
+            "about.toml's crate exceptions and deny.toml's differ"
+        );
+        for key in ["ignore-build-dependencies", "ignore-dev-dependencies"] {
+            assert_eq!(
+                about.get(key).and_then(serde_json::Value::as_bool),
+                Some(true),
+                "{key}"
+            );
+        }
+        let targets: BTreeSet<String> =
+            strings(about.get("targets").expect("about.toml's targets"));
+        let release: BTreeSet<String> = [
+            "aarch64-apple-darwin",
+            "x86_64-apple-darwin",
+            "x86_64-unknown-linux-gnu",
+            "aarch64-unknown-linux-gnu",
+            "x86_64-unknown-linux-musl",
+            "aarch64-unknown-linux-musl",
+            "x86_64-pc-windows-msvc",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        assert_eq!(
+            targets, release,
+            "about.toml's targets are not release.md's"
+        );
     }
 }

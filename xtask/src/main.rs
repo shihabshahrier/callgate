@@ -320,6 +320,14 @@ mod tests {
         assert_eq!(size, 1024);
     }
 
+    /// #451: the verifier and the generator are commands of their own.
+    #[test]
+    fn exe_005_usage_names_package_verify_and_package_notices() {
+        for command in ["package verify <artifact>", "package notices [--check]"] {
+            assert!(USAGE.contains(command), "{command} is not in the usage");
+        }
+    }
+
     #[test]
     fn minimum_is_eight_gib() {
         assert_eq!(MIN_FREE_BYTES, 8_589_934_592);
