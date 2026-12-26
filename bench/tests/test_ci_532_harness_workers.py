@@ -101,7 +101,9 @@ def test_ci_532_cargo_xtask_ci_runs_the_same_script() -> None:
     # xtask's own test pairs each ci.yml command with a step; this one says
     # which: the script, not the old single `pytest -q`.
     source = (REPO / "xtask" / "src" / "ci.rs").read_text()
-    assert f'"bash",\n            &["{SCRIPT}"]' in source, "cargo xtask ci does not run the script"
+    assert re.search(rf'"bash",\s*&\["{re.escape(SCRIPT)}"\]', source), (
+        "cargo xtask ci does not run the script"
+    )
     assert '&["run", "--locked", "pytest", "-q"],\n            Some("bench")' not in source, (
         "cargo xtask ci still runs the bench tests in one process"
     )
