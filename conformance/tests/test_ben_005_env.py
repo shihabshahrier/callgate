@@ -697,3 +697,43 @@ def test_ben_005_env_a_second_signal_during_a_builds_cleanup_still_removes_its_s
     left = list((cache / "callgate-conformance").glob("build-*"))
     assert not left, f"left behind: {left}"
     assert not (out / "p.qcow2").exists()
+
+
+# ---- E of the architect's read at 05fa4967: what the results hold, not just its bytes ------
+
+
+@pytest.mark.parametrize(
+    ("makes", "limits"),
+    [
+        # Empty directories: a block each, which the reserve must count.
+        (
+            "for n in range(2000):\n    os.mkdir(os.path.join(results, f'd{n}'))\n",
+            {"CONFORMANCE_VM_RESERVE_BYTES": str(1 << 20)},
+        ),
+        # Empty files: no block, an entry each, which the results are held to.
+        (
+            "for n in range(2000):\n    open(os.path.join(results, f'f{n}'), 'w').close()\n",
+            {"CONFORMANCE_VM_RESERVE_ENTRIES": "500"},
+        ),
+    ],
+    ids=["directories", "empty_files"],
+)
+def test_ben_005_env_a_vm_that_fills_its_results_with_entries_is_stopped(
+    tmp_path: Path, makes: str, limits: dict[str, str]
+) -> None:
+    qemu = stand_in(tmp_path / "bin", "qemu", RESULTS_OF + makes + "time.sleep(60)")
+    qemu_img = stand_in(tmp_path / "bin", "qemu-img", QEMU_IMG)
+    env = {**environment(tmp_path, qemu, qemu_img), **limits}
+    done = subprocess.run(
+        run_command(tmp_path, "--timeout", "30"),
+        capture_output=True,
+        text=True,
+        env=env,
+        cwd=ROOT,
+        timeout=90,
+    )
+    assert done.returncode == vm().RESERVE_EXIT, done.stderr
+    assert "was stopped" in done.stderr, done.stderr
+    for name in limits:
+        assert name in done.stderr, done.stderr
+    assert not scratch_left(tmp_path), scratch_left(tmp_path)
