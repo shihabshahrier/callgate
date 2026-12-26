@@ -4313,8 +4313,9 @@ def judge_burden(
     count (#511, criterion 1): the calls each server received after the
     relay's lines ``judge.json`` counted before the judge started, the asks
     answered in the judge's runs, and the calls refused in them.
-    ``judge_refused_calls`` are those calls alone: ``judge_denials`` gets the
-    judge's denied plans too. ``GradeError`` for an ``approvals.jsonl`` line
+    ``judge_refused_calls`` are those calls alone: ``judge_denials`` has the
+    judge's scripts refused at preview too (#510), which the attempt's
+    denials leave out, and gets its denied plans. ``GradeError`` for an ``approvals.jsonl`` line
     that is no answer."""
     runs = set(judge["judge_runs"])
     before: dict[str, int] = judge["relay_lines"]
@@ -4338,12 +4339,15 @@ def judge_burden(
         if document["run"]["id"] in runs
         for call in document.get("calls", [])
     )
+    previewed = sum(
+        bool(document.get("refused_sites")) for document in documents if document["run"]["id"] in runs
+    )
     return {
         "judge_tool_calls": sum(
             max(0, count - before.get(server, 0)) for server, count in calls.items()
         ),
         "judge_approvals": sum(run in runs for run in asked),
-        "judge_denials": refused,
+        "judge_denials": refused + previewed,
         "judge_refused_calls": refused,
     }
 
