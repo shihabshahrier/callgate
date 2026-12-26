@@ -1484,8 +1484,10 @@ async fn exe_006_an_allowed_call_gathered_after_a_denied_one_is_sent_every_time(
     while setup.received("ping").len() < rounds && std::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    let total = setup.received("ping").len();
     stop(child, client).await;
+    // Read after the stop, so a ping that came twice is counted too: the
+    // poll makes the count wait on the event, the stop makes it exact.
+    let total = setup.received("ping").len();
     assert_eq!(
         total, rounds,
         "the allowed call was not sent in every round: {shapes:#?}"
