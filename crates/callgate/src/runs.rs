@@ -424,6 +424,76 @@ pub struct DecisionView {
     /// Every budget that applied, as the decision recorded it (GAT-007):
     /// `[{"id", "limit", "count", "resets_at"?}]`; `None` when none did.
     pub budgets: Option<Value>,
+    /// What allowed it, on an allow: `rule`, `plan`, `approval` or `grant`
+    /// (APP-002, APP-005; #528).
+    pub allowed_by: Option<String>,
+    /// The approval request that decided it (allowed, denied or expired),
+    /// or the run's plan request that allowed it (#528, the architect's
+    /// 8082030586).
+    pub approval_id: Option<String>,
+    /// The grant that allowed it (APP-004).
+    pub grant_id: Option<String>,
+    /// On an ask in a run whose approved plan did not answer it: the plan
+    /// request and why it did not (APP-001).
+    pub plan: Option<PlanMissView>,
+    /// The ask this decision answered: the last `ask` entry before it
+    /// (cli.md, #238 item 2; #528). `None` on an ask, and on a call that
+    /// never asked.
+    pub asked: Option<AskedView>,
+    /// The decision entry's own id: shown only as `asked`'s, which an
+    /// approval request names.
+    pub decision_id: Option<String>,
+}
+
+/// An ask that a later decision answered, as its own entry records it
+/// (#528).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AskedView {
+    /// The ask's decision id, which its approval request names.
+    pub decision_id: Option<String>,
+    /// Its matching rules.
+    pub rules: Vec<String>,
+    /// Its code, if any.
+    pub code: Option<String>,
+    /// The run's approved plan that did not answer it, and why.
+    pub plan: Option<PlanMissView>,
+}
+
+/// The run's approved plan, on an ask it did not answer (data.md, "Phase 2
+/// records"; APP-001).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanMissView {
+    /// The plan request's id.
+    pub approval_id: Option<String>,
+    /// Why the plan did not answer the ask (`expired`, `unbound`, …).
+    pub state: Option<String>,
+}
+
+impl PlanMissView {
+    fn of(value: &Value) -> Option<Self> {
+        value.is_object().then(|| Self {
+            approval_id: text(&value["approval_id"]),
+            state: text(&value["state"]),
+        })
+    }
+
+    fn json(&self) -> Value {
+        json!({"approval_id": self.approval_id, "state": self.state})
+    }
+}
+
+impl AskedView {
+    fn json(&self) -> Value {
+        let mut asked = json!({
+            "decision_id": self.decision_id,
+            "rules": self.rules,
+            "code": self.code,
+        });
+        if let Some(plan) = &self.plan {
+            asked["plan"] = plan.json();
+        }
+        asked
+    }
 }
 
 /// One of a call's labels, as its decision records it (data.md, "Phase 2
@@ -566,6 +636,23 @@ impl CallView {
                 if let Some(budgets) = &d.budgets {
                     decision["budgets"] = budgets.clone();
                 }
+                // Who or what decided it, as its entry records it, and the
+                // ask it answered (#528): no field where there is none.
+                if let Some(allowed_by) = &d.allowed_by {
+                    decision["allowed_by"] = json!(allowed_by);
+                }
+                if let Some(approval_id) = &d.approval_id {
+                    decision["approval_id"] = json!(approval_id);
+                }
+                if let Some(grant_id) = &d.grant_id {
+                    decision["grant_id"] = json!(grant_id);
+                }
+                if let Some(plan) = &d.plan {
+                    decision["plan"] = plan.json();
+                }
+                if let Some(asked) = &d.asked {
+                    decision["asked"] = asked.json();
+                }
                 decision
             }),
         );
@@ -705,7 +792,7 @@ fn detail(summary: Summary, entries: &[Entry], unknown: usize) -> Detail {
                 calls.insert(seq, call_view(seq, data));
             }
             EntryKind::Decision => {
-                let decision = DecisionView {
+                let mut decision = DecisionView {
                     verdict: text(&data["verdict"]).unwrap_or_default(),
                     code: text(&data["code"]),
                     rules: strings(&data["rules"]),
@@ -714,6 +801,12 @@ fn detail(summary: Summary, entries: &[Entry], unknown: usize) -> Detail {
                     conversation_taint: strings(&data["conversation_taint"]),
                     policy_hash: text(&data["policy_hash"]),
                     budgets: data.get("budgets").and_then(budgets_view),
+                    allowed_by: text(&data["allowed_by"]),
+                    approval_id: text(&data["approval_id"]),
+                    grant_id: text(&data["grant_id"]),
+                    plan: PlanMissView::of(&data["plan"]),
+                    asked: None,
+                    decision_id: text(&data["decision_id"]),
                 };
                 // By the call's sequence; an entry without one decides the
                 // earliest undecided call of its tool.
@@ -726,6 +819,23 @@ fn detail(summary: Summary, entries: &[Entry], unknown: usize) -> Detail {
                         .map(|c| c.seq)
                 });
                 if let Some(call) = seq.and_then(|seq| calls.get_mut(&seq)) {
+                    // The last ask before this entry is the ask it answered
+                    // (#528): kept as `asked`, unless this is an ask too.
+                    let before = call.decision.take();
+                    if decision.verdict != "ask" {
+                        decision.asked = before.and_then(|before| {
+                            if before.verdict == "ask" {
+                                Some(AskedView {
+                                    decision_id: before.decision_id,
+                                    rules: before.rules,
+                                    code: before.code,
+                                    plan: before.plan,
+                                })
+                            } else {
+                                before.asked
+                            }
+                        });
+                    }
                     call.decision = Some(decision);
                 }
             }

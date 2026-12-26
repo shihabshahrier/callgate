@@ -484,6 +484,36 @@ async fn show(reader: &Reader, args: &ArgMatches, output: Output) -> Result<(), 
 
 /// The text view of one run: the run, its script, each call with its
 /// decision and result, then its output and status.
+/// The text view's line for an ask a later decision answered: its rules,
+/// its code, its decision id, and the plan that did not answer it (#528).
+fn asked_line(asked: &callgate::runs::AskedView) -> String {
+    let mut parts = Vec::new();
+    if !asked.rules.is_empty() {
+        parts.push(format!("rules {}", escape::line(&asked.rules.join(", "))));
+    }
+    if let Some(code) = &asked.code {
+        parts.push(format!("code {}", escape::line(code)));
+    }
+    if let Some(id) = &asked.decision_id {
+        parts.push(format!("decision {}", escape::line(id)));
+    }
+    let mut line = parts.join(", ");
+    if let Some(plan) = &asked.plan {
+        line.push_str(&plan_missed(plan));
+    }
+    line
+}
+
+/// `, plan <approval_id> <state>`: the run's approved plan, on an ask it
+/// did not answer, and why (#528; APP-001).
+fn plan_missed(plan: &callgate::runs::PlanMissView) -> String {
+    format!(
+        ", plan {} {}",
+        escape::line(plan.approval_id.as_deref().unwrap_or("-")),
+        escape::line(plan.state.as_deref().unwrap_or("-"))
+    )
+}
+
 fn show_text(detail: &Detail) -> String {
     let summary = &detail.summary;
     let mut out = String::new();
@@ -563,7 +593,28 @@ fn show_text(detail: &Detail) -> String {
                         .collect();
                     let _ = write!(line, ", labels {}", escape::line(&labels.join(", ")));
                 }
+                // An ask the run's approved plan did not answer (#528).
+                if let Some(plan) = &decision.plan {
+                    line.push_str(&plan_missed(plan));
+                }
                 let _ = writeln!(out, "     decision   {line}");
+                // Who or what decided it (#528): what allowed an allow; on
+                // any other verdict, the approval request its record names
+                // (the one that refused it, or one whose approval a budget
+                // then overruled: so `request`, not "decided by").
+                if let Some(allowed_by) = &decision.allowed_by {
+                    let mut line = escape::line(allowed_by);
+                    if let Some(id) = decision.grant_id.as_ref().or(decision.approval_id.as_ref()) {
+                        let _ = write!(line, " {}", escape::line(id));
+                    }
+                    let _ = writeln!(out, "     allowed by {line}");
+                } else if let Some(approval_id) = &decision.approval_id {
+                    let _ = writeln!(out, "     request    {}", escape::line(approval_id));
+                }
+                // The ask it answered (#528; cli.md, `asked`).
+                if let Some(asked) = &decision.asked {
+                    let _ = writeln!(out, "     asked      {}", asked_line(asked));
+                }
             }
             None => {
                 let _ = writeln!(out, "     decision   none: refused before the gate");
