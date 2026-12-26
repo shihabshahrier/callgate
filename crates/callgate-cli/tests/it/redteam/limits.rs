@@ -379,6 +379,8 @@ impl Session {
             Refused::TooDeep
         } else if words == TOO_LONG_WORDS {
             Refused::TooLong
+        } else if words == TOO_MANY_TOKENS_WORDS {
+            Refused::TooManyTokens
         } else {
             let depth = words
                 .strip_prefix("it nests too deep: its syntax tree is ")
@@ -1251,12 +1253,17 @@ enum Refused {
     /// The pre-scan refused it before the parse, for a chain: the plan's
     /// `TooLong`.
     TooLong,
+    /// The pre-scan refused it before the parse, for its tokens: the plan's
+    /// `TooManyTokens` (#567).
+    TooManyTokens,
 }
 
-/// The plan's words for `TooDeep` and `TooLong` (`PlanError`'s `Display`).
+/// The plan's words for `TooDeep`, `TooLong` and `TooManyTokens`
+/// (`PlanError`'s `Display`).
 const TOO_DEEP_WORDS: &str = "it nests too deep: more than 200 levels of brackets and blocks, \
                               or a syntax tree more than 22000 levels deep";
 const TOO_LONG_WORDS: &str = "one of its statements chains more than 10000 operators";
+const TOO_MANY_TOKENS_WORDS: &str = "it has more than 100000 tokens";
 
 /// How the pre-scan, at the plan's bounds, refuses shape `name` at `n`
 /// steps, if it does: what the worker answers before it parses (#518).
@@ -1265,7 +1272,8 @@ fn pre_scan(name: &str, n: usize) -> Option<Refused> {
     match prescan(&deep_script(name, n), &Bounds::PLAN) {
         Ok(()) => None,
         Err(Exceeded::Nesting | Exceeded::Depth) => Some(Refused::TooDeep),
-        Err(Exceeded::Operators | Exceeded::Postfix | Exceeded::Tokens) => Some(Refused::TooLong),
+        Err(Exceeded::Operators | Exceeded::Postfix) => Some(Refused::TooLong),
+        Err(Exceeded::Tokens) => Some(Refused::TooManyTokens),
     }
 }
 
