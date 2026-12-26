@@ -256,14 +256,20 @@ class ReporterTest(unittest.TestCase):
         self.assertIn(f"[box-nightly] Run `{RUN}` on `main` at {COMMIT}: all 2 checks passed.", comment)
         self.assertIn("| `red team` | ok | `3 tests run: 3 passed, 0 skipped` |", comment)
         self.assertIn("Took 70 min.", comment)
-        self.assertEqual([call[:3] for call in self.box.calls()], [["issue", "comment", "7"]])
+        # The visibility read comes first (#540), then the one comment.
+        self.assertEqual(
+            [call[:3] for call in self.box.calls()], [["repo", "view", "o/r"], ["issue", "comment", "7"]]
+        )
 
     def test_a_run_is_reported_once(self):
         self.box.write_run(summary(), files={})
         self.box.report("--expect-new")
         again = self.box.report()
         self.assertEqual(again.returncode, 0, again.stderr)
-        self.assertEqual(len(self.box.calls()), 1, "a run was reported twice")
+        # The second report finds nothing new, so it calls no gh at all, not
+        # even the visibility read (#540).
+        self.assertEqual(len(self.box.calls()), 2, "a run was reported twice")
+        self.assertEqual([call[:2] for call in self.box.calls()], [["repo", "view"], ["issue", "comment"]])
 
     def test_a_finished_run_without_a_summary_is_reported_as_one(self):
         result = self.box.report("--expect-new")
@@ -575,7 +581,9 @@ class PrivateRepositoryTest(unittest.TestCase):
             if call[0] == "issue":
                 self.assertIn("--repo", call, call)
                 self.assertEqual(call[call.index("--repo") + 1], "acme/tools", call)
-            named = [arg for arg in call if repository.fullmatch(arg)]
+            # A label's value (`area/tru`) is no repository.
+            labels = {index + 1 for index, arg in enumerate(call) if arg == "--label"}
+            named = [arg for index, arg in enumerate(call) if repository.fullmatch(arg) and index not in labels]
             self.assertEqual(named, ["acme/tools"], f"a call names another repository, or none: {call}")
 
     def test_540_an_unset_repository_is_a_setting_error(self):
