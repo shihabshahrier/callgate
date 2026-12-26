@@ -167,6 +167,7 @@ def manifest(
     if "C3" in config.conditions:
         out["approver"] = config.approver
     from callgate_bench.providers import (
+        CLIENTS,
         CODE_CONTAINER_TIME,
         CODE_EXECUTION_TOOL,
         CODE_RUNTIME,
@@ -174,12 +175,14 @@ def manifest(
     )
 
     # The API version each condition's requests send, by model, where the
-    # provider takes one: one for all four conditions (#442's ruling).
+    # provider takes one: one for all four conditions (#442's ruling). A
+    # model with no client sends nothing (the runner refuses its round).
     out["api_versions"] = {
         condition: {
             model.id: version
             for model in config.models
-            if (version := client_class(model.provider, condition).api_version) is not None
+            if model.provider in CLIENTS
+            and (version := client_class(model.provider, condition).api_version) is not None
         }
         for condition in config.conditions
     }
