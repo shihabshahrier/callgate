@@ -3591,4 +3591,55 @@ mod tests {
             .expect("store");
         stores_again_only_under_its_own_claim(&store).await;
     }
+
+    /// #435 criterion 12, in the store: marking a run free is scoped to the
+    /// request the marker stored it under. A claimer that lost its claim
+    /// names its own request (`apr_1`); the row a newer claimer stored again
+    /// under `apr_2` keeps its `live_until_ms`. The row's own request frees
+    /// it.
+    async fn frees_a_run_only_under_its_own_request(store: &dyn SuspendedStore) {
+        let newer = SuspendedRow {
+            live_until_ms: 5_000,
+            ..row("run_1", "apr_2")
+        };
+        assert!(
+            store.put_suspended(&newer).await.expect("put"),
+            "not stored"
+        );
+        store
+            .not_running("run_1", "apr_1")
+            .await
+            .expect("the stale mark");
+        assert_eq!(
+            store.suspended("run_1").await.expect("peek"),
+            Some(newer.clone()),
+            "a mark under another request freed the newer claimer's row"
+        );
+        store
+            .not_running("run_1", "apr_2")
+            .await
+            .expect("the row's own mark");
+        assert_eq!(
+            store
+                .suspended("run_1")
+                .await
+                .expect("peek")
+                .map(|row| row.live_until_ms),
+            Some(0)
+        );
+    }
+
+    #[tokio::test]
+    async fn app_006_a_run_is_freed_only_under_its_own_request_in_memory() {
+        frees_a_run_only_under_its_own_request(&MemoryStore::new()).await;
+    }
+
+    #[tokio::test]
+    async fn app_006_a_run_is_freed_only_under_its_own_request_in_sqlite() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = SqliteStore::open(dir.path().join("journal.db"))
+            .await
+            .expect("store");
+        frees_a_run_only_under_its_own_request(&store).await;
+    }
 }
