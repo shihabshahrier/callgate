@@ -886,8 +886,10 @@ mod tests {
         let tokens = refusal_text(Exceeded::Tokens, &B);
         assert_eq!(tokens, "tokens 100001");
         assert_eq!(read_refusal(&tokens, &B, most), Some(Exceeded::Tokens));
-        // The plan counts no tokens: no count is past its bound.
-        assert_eq!(read_refusal(&tokens, &plan, most), None);
+        // The plan's token bound is the type check's (#567): the same count
+        // is past it.
+        assert_eq!(plan.of(Exceeded::Tokens), B.tokens);
+        assert_eq!(read_refusal(&tokens, &plan, most), Some(Exceeded::Tokens));
         // What `prescan` refuses is what the text names.
         let open = format!("x = {}1{}\n", "(".repeat(201), ")".repeat(201));
         assert_eq!(prescan(&open, &plan), Err(Exceeded::Nesting));
