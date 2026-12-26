@@ -25,10 +25,17 @@ name = "callgate-worker"
 path = "src/worker.rs"
 doc = false
 
+[[bin]]
+name = "callgate-typecheck"
+path = "src/typecheck.rs"
+doc = false
+
 [dependencies]
 callgate.workspace = true
 # The worker's code, for the `callgate-worker` binary (#112).
 callgate-worker.workspace = true
+# The type checker's code, for the `callgate-typecheck` binary (EXE-005).
+callgate-typecheck.workspace = true
 clap.workspace = true
 # `secrets set`'s no-echo prompt on a terminal.
 rpassword.workspace = true

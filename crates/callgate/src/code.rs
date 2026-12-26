@@ -35,8 +35,8 @@ use serde_json::{Value, json};
 
 use crate::approvals::{Replay, Resume};
 use crate::calls::{
-    Calls, Retried, Shaper, dispatch_error, not_allowed, not_listed, quarantined_tool, quotable,
-    unknown_tool,
+    Calls, Retried, Shaper, bare_name_next, code_mode_how, dispatch_error, not_allowed, not_listed,
+    quarantined_tool, quotable, unknown_tool,
 };
 use crate::listing::Lookup;
 use crate::outputs::Scope;
@@ -224,10 +224,18 @@ impl CodeMode {
             return calls.reject(MODE, name, call_arguments, &error, from).await;
         }
         let Some((server, tool)) = self.route(name) else {
+            // A bare tool name names the call it meant (the comments on #228).
+            let offering = calls.offering(name).await;
+            let next = bare_name_next(
+                name,
+                &offering,
+                |server, tool, _| format!("{server}.{tool}"),
+                code_mode_how,
+            );
             let error = unknown_tool(
                 name,
                 "Tool names have the form `server.tool`, with a server callgate knows.",
-                NEXT,
+                next.as_deref().unwrap_or(NEXT),
             );
             return calls.reject(MODE, name, call_arguments, &error, from).await;
         };
