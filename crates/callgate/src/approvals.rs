@@ -165,6 +165,8 @@ struct PlanItemSite {
     dynamic: Vec<String>,
     /// The property each of its positions is ([`PlanItem::position_names`]).
     position_names: Vec<Option<String>>,
+    /// Its tool's stub table ([`PlanItem::parameters`]).
+    parameters: Vec<(String, String)>,
     /// Whether the request shows one of its positions or mappings redacted
     /// (#512), set with them by [`shown_plan_arguments`].
     redacted: bool,
@@ -180,6 +182,7 @@ impl PlanItemSite {
                 literal: item.literal,
                 dynamic: item.dynamic,
                 position_names: item.position_names,
+                parameters: item.parameters,
                 redacted: false,
             },
         )
@@ -251,7 +254,7 @@ fn shown_plan_arguments(
             redacted |= touched;
         }
         for unnamed in &mut site.site.mapping {
-            let how = Unkeyed::Mapping;
+            let how = Unkeyed::Mapping(&site.parameters);
             let (value, touched) = shown_unkeyed(journal, &unnamed.value, unnamed.dynamic, how);
             unnamed.value = value;
             redacted |= touched;
@@ -269,8 +272,24 @@ enum Unkeyed<'a> {
     Named(&'a str),
     /// A position with no name ([`crate::plan`]'s `position_names`).
     Unnamed,
-    /// A `**mapping`: its keys are the arguments' own names.
-    Mapping,
+    /// A `**mapping`: its keys are the arguments' own names, and each is
+    /// also the property the stub's table maps it to (the executor's
+    /// lookup, #401; the ruling on #535): the table given, empty when the
+    /// tool renames nothing or has none.
+    Mapping(&'a [(String, String)]),
+}
+
+/// `value` as the request shows the argument `property`: redacted by the
+/// paths and the loaded secret values as if it were written by that
+/// keyword, and whether anything in it was (#512).
+fn shown_as(journal: &Journal, property: &str, value: &Value) -> (Value, bool) {
+    let alone = Value::Object(serde_json::Map::from_iter([(
+        property.to_owned(),
+        value.clone(),
+    )]));
+    let (shown, redacted, keys) = journal.shown_arguments_keyed(&alone);
+    let key = keys.get(property).map_or(property, String::as_str);
+    (shown.get(key).cloned().unwrap_or(Value::Null), redacted)
 }
 
 /// A plan site's argument that has no keyword (a position or a
@@ -294,19 +313,37 @@ fn shown_unkeyed(
     how: Unkeyed<'_>,
 ) -> (Value, bool) {
     let (shown, redacted) = match how {
-        Unkeyed::Named(property) => {
-            let alone = Value::Object(serde_json::Map::from_iter([(
-                property.to_owned(),
-                value.clone(),
-            )]));
-            let (shown, redacted, keys) = journal.shown_arguments_keyed(&alone);
-            let key = keys.get(property).map_or(property, String::as_str);
-            (shown.get(key).cloned().unwrap_or(Value::Null), redacted)
-        }
+        Unkeyed::Named(property) => shown_as(journal, property, value),
         Unkeyed::Unnamed if journal.redacts_paths() => (json!(callgate_journal::REDACTED), true),
+        // A literal mapping's value is redacted when a path names it under
+        // its key as written or under the property its key maps to: each
+        // value goes through the paths as that property first, then the
+        // whole mapping as the arguments' own names, its keys as written.
+        // Two keys of one property are each redacted, neither merged.
+        Unkeyed::Mapping(table) => {
+            let mut as_property = false;
+            let value = match value {
+                Value::Object(map) if !table.is_empty() => Value::Object(
+                    map.iter()
+                        .map(|(key, item)| {
+                            let property = callgate_proto::python::property_of(table, key);
+                            if property == key {
+                                return (key.clone(), item.clone());
+                            }
+                            let (shown, redacted) = shown_as(journal, property, item);
+                            as_property |= redacted;
+                            (key.clone(), shown)
+                        })
+                        .collect(),
+                ),
+                other => other.clone(),
+            };
+            let (shown, redacted, _) = journal.shown_arguments_keyed(&value);
+            (shown, redacted || as_property)
+        }
         // With no path, only the loaded secret values apply, wherever the
         // root is.
-        Unkeyed::Unnamed | Unkeyed::Mapping => {
+        Unkeyed::Unnamed => {
             let (shown, redacted, _) = journal.shown_arguments_keyed(value);
             (shown, redacted)
         }
@@ -386,6 +423,11 @@ pub(crate) struct PlanItem {
     /// (#512): `None` for one with no name. Only the request's redaction
     /// reads it; the site records each as a position (#403).
     pub(crate) position_names: Vec<Option<String>>,
+    /// Its tool's stub table, each parameter's name in the stub and the
+    /// property it is, as the executor maps a call's keywords by it
+    /// (#399, #401): empty when the tool renames nothing. A `**` literal's
+    /// key is redacted as that property too (the ruling on #535).
+    pub(crate) parameters: Vec<(String, String)>,
 }
 
 /// One call a request asks about, as the host built it from the call and

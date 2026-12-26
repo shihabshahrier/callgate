@@ -14,7 +14,9 @@
     literal `{'password': …}` given for `user` is no longer redacted by `args.password`, and
     the journal's record no longer runs the paths on a position's `{value, dynamic}` entry.
 
-  A `**` mapping is redacted as before, its keys as the arguments' names. The journal's item
+  A literal `**` mapping is redacted with its keys as the arguments' names and, for a key the
+  tool's stub renames, also as the property it is: `auth.rotate(**{'old_secret': '…'})` with
+  `args.old-secret` shows `[redacted]`, as the call itself is redacted. The journal's item
   says `redacted: true` when a position or a mapping was redacted. A plan request made before
   this change whose positions a path now redacts no longer matches its retry, which then asks
   again.

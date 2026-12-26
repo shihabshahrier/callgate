@@ -240,7 +240,8 @@ pub(crate) async fn analyze(calls: &Calls, run_id: &str, code: &str) -> Result<D
         .into_iter()
         .map(|d| {
             let names = position_names(&d.site, positions.get(&d.site.tool));
-            item(d, names, &why, &policy_hash, &scopes)
+            let table = parameters.get(&d.site.tool).cloned().unwrap_or_default();
+            item(d, names, table, &why, &policy_hash, &scopes)
         })
         .collect();
     Ok(Decided::Ask { items, summary })
@@ -371,12 +372,14 @@ async fn decide(
 
 /// A site's item in the plan's request, decided under the policy whose
 /// hash is `policy_hash`, with the property each of its positions is
-/// ([`position_names`]). A site that asks offers a grant in the run's
+/// ([`position_names`]) and its tool's stub table (`parameters`, the one
+/// the executor maps keywords by). A site that asks offers a grant in the run's
 /// `scopes` (APP-004, criterion 8 of #216; ruling 2 of 22 Dec on #289);
 /// one that does not, none.
 fn item(
     decision: Decision,
     position_names: Vec<Option<String>>,
+    parameters: Vec<(String, String)>,
     why: &[Taint],
     policy_hash: &str,
     scopes: &[String],
@@ -421,6 +424,7 @@ fn item(
         literal,
         dynamic: decision.dynamic,
         position_names,
+        parameters,
     }
 }
 
