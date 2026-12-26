@@ -75,9 +75,9 @@ pub use results::{
     MAX_RESULT_BYTES, RESULT_KEY_SECRET, ResultError, ResultKey, STUBS_SEQUENCE, SealedResult,
 };
 pub use store::{
-    CounterCharge, CounterState, Counters, DEFAULT_WALL_MS, DecodedEntries, Durability, GRACE_MS,
-    JournalReader, MemoryStore, PauseSeen, RunEntries, RunQuery, RunRow, SqliteStore, Store,
-    StoreError, UNDECODABLE_HASH, entry_data, store_privacy, wal_path,
+    CheckedEntries, CounterCharge, CounterState, Counters, DEFAULT_WALL_MS, DecodedEntries,
+    Durability, GRACE_MS, JournalReader, MemoryStore, PauseSeen, RunEntries, RunQuery, RunRow,
+    SqliteStore, Store, StoreError, UNDECODABLE_HASH, entry_data, store_privacy, wal_path,
 };
 pub use suspended::{
     AlsoWaits, Claim, ConversationRun, Held, LEASE_GRACE_MS, MAX_JOIN_CANDIDATES, MAX_JOINS_SHOWN,
