@@ -1584,7 +1584,8 @@ async fn jrn_002_a_journal_in_a_directory_runs_cannot_write_says_what_is_needed(
 async fn jrn_002_runs_show_skips_entry_kinds_it_does_not_know_and_says_so() {
     // Design review on #131, item 6: an entry of a kind this build does not
     // know (a Phase 2 `approval_requested`, say) does not hide the run.
-    // `runs show` shows the known entries and says how many it skipped.
+    // `runs show` shows the known entries and says how many it skipped. Since #425
+    // it exits 1: such a chain cannot be checked (the ruling 8103412885).
     let setup = Setup::new();
     let id = "run_01NEWKIND00000000000000";
     journal_with(&setup.journal(), id, "c", "print(1)\n", "1\n").await;
@@ -1617,7 +1618,7 @@ async fn jrn_002_runs_show_skips_entry_kinds_it_does_not_know_and_says_so() {
     pool.close().await;
 
     let shown = setup.callgate(&["runs", "show", id]);
-    assert_eq!(shown.code, Some(0), "{}", shown.stderr);
+    assert_eq!(shown.code, Some(1), "{}", shown.stderr);
     assert!(
         shown.stdout.contains("print(1)"),
         "the known entries are not shown:\n{}",
@@ -1631,7 +1632,7 @@ async fn jrn_002_runs_show_skips_entry_kinds_it_does_not_know_and_says_so() {
         shown.stderr
     );
     let json = setup.callgate(&["runs", "show", id, "--json"]);
-    assert_eq!(json.code, Some(0), "{}", json.stderr);
+    assert_eq!(json.code, Some(1), "{}", json.stderr);
     let listed = setup.callgate(&["runs", "list", "--json"]);
     assert_eq!(listed_ids(&listed), [id], "the run is not listed");
 }
