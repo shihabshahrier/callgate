@@ -8592,9 +8592,70 @@ mod tests {
         ));
         assert!(!went_on("apr_1", &[diverged()]), "no answer was taken");
         assert!(went_on("apr_1", &[answer("call"), decision("apr_1")]));
-        assert!(went_on("apr_1", &[answer("plan"), diverged()]));
+        // A plan's answer is journaled before the checks that can end the run
+        // without running its script (item 5 of 8083933200 on #519): only a
+        // `running` state after it says that the script ran.
+        let changed = || ended(json!({"state": "denied", "code": "invalid_answer"}));
+        assert!(!went_on("apr_1", &[answer("plan"), changed()]));
+        let state = |state: &str| entry(EntryKind::RunState, json!({"state": state}));
+        assert!(!went_on(
+            "apr_1",
+            &[state("running"), answer("plan"), changed()]
+        ));
+        assert!(went_on(
+            "apr_1",
+            &[answer("plan"), state("running"), diverged()]
+        ));
         let refused = json!({"state": "denied", "code": "approval_denied", "approval_id": "apr_1"});
         assert!(went_on("apr_1", &[answer("call"), ended(refused)]));
+    }
+
+    /// Item 8 of the architect's read of #519 (8083933200), criterion 14's
+    /// condition 3: an end that was journaled and not kept is built again
+    /// naming the call its `run_finished` names, so the claimer that ended
+    /// the run and every later one say the same. Calls 1 and 2 were let out
+    /// by rule and answered, and the run ended at call 3. An end that names
+    /// no call that was let out names the lowest one that was.
+    #[test]
+    fn app_006_a_rebuilt_end_names_the_call_the_stored_end_names() {
+        use callgate_journal::{Entry, EntryKind};
+        const RUN: &str = "run_01JDA8Z0J5V3Q2F6K9M4N7P1R8";
+        let entry = |kind, data| Entry {
+            run_id: RUN.to_owned(),
+            index: 0,
+            kind,
+            data,
+            prev_hash: None,
+            hash: String::new(),
+        };
+        let chain = |sequence: Value| {
+            let mut entries = vec![entry(EntryKind::RunStarted, json!({"mode": "code"}))];
+            for seq in 1..=3_u64 {
+                let tool = format!("svc.call_{seq}");
+                let call = json!({"sequence": seq, "tool": tool});
+                entries.push(entry(EntryKind::Call, call));
+                let allow = json!({"sequence": seq, "tool": tool, "verdict": "allow"});
+                entries.push(entry(EntryKind::Decision, allow));
+                let result = json!({"sequence": seq, "status": "ok"});
+                entries.push(entry(EntryKind::Result, result));
+            }
+            let mut end = json!({"state": "failed", "code": "unknown_outcome"});
+            end["sequence"] = sequence;
+            entries.push(entry(EntryKind::RunFinished, end));
+            entries
+        };
+        for (named, at, tool) in [
+            (json!(3), (3, false), "svc.call_3"),
+            (json!(1), (1, true), "svc.call_1"),
+            (json!(9), (1, true), "svc.call_1"),
+            (Value::Null, (1, true), "svc.call_1"),
+        ] {
+            assert_eq!(
+                ended_unkept(RUN, &chain(named.clone()), None),
+                Some(ended_after_sending(RUN, "unknown_outcome", at, tool)),
+                "the end names {named}"
+            );
+        }
     }
 
     #[test]
@@ -11799,6 +11860,250 @@ mod tests {
                 "kept {kept}: A answered for B's run"
             );
         }
+    }
+
+    /// Item 5 of the same read: every retry on a run whose chain holds its
+    /// end is told what the end says, with or without the run's row, and
+    /// `approval_decided` (`None` here) only when the run went on with the
+    /// request's decision. No row: a resumed run took the approval, diverged
+    /// before the call that asked, and its row went. Its first retry got
+    /// `unknown_run`; so does the next.
+    #[tokio::test]
+    async fn app_006_a_retry_on_an_ended_run_with_no_row_is_told_its_end() {
+        for went in [false, true] {
+            let run = refusable(Why::Unused).await;
+            let serve = run.serve();
+            let calls = serve.calls.storing(serve.suspensions.clone());
+            let engine = calls.approver().expect("an approver").engine();
+            let request = engine.row(&run.request).await.expect("read").expect("row");
+            engine.journal_decided(&request, engine.now_ms()).await;
+            let end = RunFinished::new(&run.run_id, RunEnd::Failed).code("replay_diverged");
+            // An end that names the request ended on its decision.
+            let end = if went {
+                end.approval_id(&run.request)
+            } else {
+                end
+            };
+            calls.journal().run_finished(end).await;
+            calls.journal().flush().await.expect("flushed");
+            // Its row goes.
+            {
+                use callgate_journal::SuspendedStore as _;
+                let claim = callgate_journal::Claim {
+                    claimer: "srv_ended".to_owned(),
+                    now_ms: 0,
+                };
+                let row = run.rows.take_suspended(&run.run_id, &run.request, &claim);
+                let held = row.await.expect("claim").expect("the row").held();
+                let kept = run.rows.put_answer(&run.run_id, b"gone", &held);
+                assert!(kept.await.expect("kept"));
+                let taken = run.rows.take_kept(&run.run_id, b"gone");
+                assert!(taken.await.expect("taken"));
+            }
+            let told = own_end(&calls, &run.run_id, &run.request, &CallContext::new()).await;
+            let code = told.as_ref().map(code_in);
+            let want = (!went).then(|| "unknown_run".to_owned());
+            assert_eq!(code, want, "went on: {went}: {told:?}");
+        }
+    }
+
+    /// The same rule for a run that keeps its end for the first asker: it
+    /// ended because another of its requests had no approval row, and its
+    /// sibling request was never decided on. A retry on the sibling is told
+    /// that end, not that its call went on, and leaves the kept answer.
+    #[tokio::test]
+    async fn app_006_a_retry_on_a_sibling_request_is_told_the_runs_end() {
+        let run = refusable(Why::Missing).await;
+        let sweeper = run.serve();
+        claims_it(&sweeper, &run.run_id, false).await;
+        sweeper.calls.journal().flush().await.expect("flushed");
+        let serve = run.serve();
+        let calls = serve.calls.storing(serve.suspensions.clone());
+        let before = serve.suspensions.peek(&run.run_id).await.expect("peek");
+        assert!(
+            before.as_ref().is_some_and(|row| row.answer.is_some()),
+            "the sweep kept no answer: {before:?}"
+        );
+        let told = own_end(&calls, &run.run_id, &run.request, &CallContext::new())
+            .await
+            .expect("told that its call went on");
+        assert_eq!(code_in(&told), "journal_error", "{told:?}");
+        assert_eq!(
+            serve.suspensions.peek(&run.run_id).await.expect("peek"),
+            before,
+            "the retry took the answer kept for the script's next caller"
+        );
+    }
+
+    /// Item 6 of the same read: a claimer that lost its claim stores no new
+    /// request, and never says that its run waits on it. A claimed the run,
+    /// and past its lease B claimed it and stored it again. A's next call
+    /// asks, alone or in a batch: its store is refused, the ask is not a
+    /// stored wait, the claim is marked lost, and A answers from the row,
+    /// naming no request.
+    #[tokio::test]
+    async fn app_006_a_refused_store_is_not_a_wait_on_the_request_it_did_not_store() {
+        use callgate_policy::{Policy, Rule, Verdict};
+
+        for batch in [false, true] {
+            let run = refusable(Why::Expired).await;
+            let code = "print(svc.refund(order='o-1'))\n";
+            let snapshot = Snapshot::of(
+                &callgate_exec::RunRequest::new(
+                    run.run_id.clone(),
+                    callgate_proto::Language::Python,
+                    code,
+                ),
+                LOCAL_USER,
+                Some(REFUSABLE_CONVERSATION),
+            );
+            let (a, b) = (run.serve(), run.serve());
+            let (a_stored, b_stored) = (RowHold::new(), RowHold::new());
+            let of = |serve, stored| Suspend {
+                suspensions: serve,
+                snapshot: &snapshot,
+                stored,
+                waited: &[],
+                floor: &[],
+                resume_run: true,
+            };
+            let a_suspend = of(&a.suspensions, &a_stored);
+            let b_suspend = of(&b.suspensions, &b_stored);
+            assert_eq!(a_suspend.claim(&run.request).await, Ok(true));
+            run.passes(Duration::from_secs(24 * 3_600));
+            assert_eq!(b_suspend.claim(&run.request).await, Ok(true));
+            assert_eq!(b_suspend.store_again(&run.request, 2).await, Ok(true));
+
+            let journal = a.calls.journal().clone();
+            let arguments = json!({"order": "o-2"});
+            let policy = Policy::new(vec![Rule::new("refunds", Verdict::Ask)]).expect("policy");
+            // Decided over a journal of its own: the run's says nothing here.
+            let other = std::sync::Arc::new(callgate_journal::Journal::new(
+                std::sync::Arc::new(callgate_journal::MemoryStore::new()),
+                callgate_journal::JournalConfig::default(),
+            ));
+            other
+                .call(callgate_journal::CallRecord::new(
+                    &run.run_id,
+                    3,
+                    "svc.refund",
+                    arguments.clone(),
+                ))
+                .await;
+            let asked = callgate_gate::Gate::new(policy, other)
+                .approvals(true)
+                .check(
+                    &callgate_gate::Call::new("svc.refund", arguments.clone()).sequence(3),
+                    &callgate_gate::RunState::new(&run.run_id).calls(2),
+                )
+                .await;
+            let callgate_gate::Outcome::NeedsApproval(ticket) = asked else {
+                panic!("the call does not ask: {asked:?}");
+            };
+            let ask = crate::approvals::Ask {
+                run_id: &run.run_id,
+                seq: 3,
+                tool: "svc.refund",
+                arguments: &arguments,
+                decision: ticket.decision(),
+                asking: vec!["refunds".to_owned()],
+                scopes: vec!["run".to_owned()],
+                policy_hash: "policy",
+                tool_hash: "tool",
+                why: Vec::new(),
+                pause: None,
+                client: None,
+                suspend: Some(a_suspend),
+                resume: None,
+            };
+            let approver = a.calls.approver().expect("an approver");
+            let waits = if batch {
+                let each = approver.ask_each(vec![ask], a_suspend).await;
+                matches!(each, crate::approvals::EachWaited::Suspended { .. })
+            } else {
+                let one = approver.ask(ask).await;
+                matches!(one, crate::approvals::Waited::Suspended { .. })
+            };
+            assert!(!waits, "batch {batch}: a wait on a request in no store");
+            assert!(
+                journal.claim_lost(&run.run_id),
+                "batch {batch}: the refused store did not mark the claim lost"
+            );
+            let answer = lost_claim(
+                &a.calls,
+                &a.suspensions,
+                &run.run_id,
+                None,
+                &CallContext::new(),
+            )
+            .await;
+            assert_eq!(
+                code_in(&answer),
+                "run_resuming",
+                "batch {batch}: {answer:?}"
+            );
+            assert!(!format!("{answer:?}").contains("apr_"), "{answer:?}");
+        }
+    }
+
+    /// Item 7 of the same read: every end asks whether the store took it
+    /// before it answers. A stored run's state does not open, and the
+    /// claimer ends it with `journal_error`; while that end is on its way to
+    /// the store, another claimer takes the row, so nothing of it is stored.
+    /// The answer is then the row's, `run_resuming`, and no end is in the
+    /// chain.
+    #[tokio::test]
+    async fn app_006_an_end_the_store_refused_is_not_the_answer() {
+        let run = refusable(Why::Unused).await;
+        let mut serve = run.serve();
+        // Another result key: the row's state does not open.
+        serve.suspensions = std::sync::Arc::new(
+            Suspensions::new(
+                run.rows.clone(),
+                std::sync::Arc::new(callgate_journal::ResultKey::new([4; 32])),
+                serve.calls.journal().clone(),
+                Duration::ZERO,
+            )
+            .clocked(run.clock.clone()),
+        );
+        let row = serve
+            .suspensions
+            .take(&run.run_id, &run.request)
+            .await
+            .expect("claim")
+            .expect("the row");
+        run.chain
+            .append_ms
+            .store(300, std::sync::atomic::Ordering::SeqCst);
+        let claimed = Claimed::Script {
+            row: row.clone(),
+            // Its end needs no worker.
+            pool: Err(store_unavailable(&run.run_id)),
+            again: false,
+        };
+        let scripts = serve.scripts.suspending(serve.suspensions.clone());
+        let from = CallContext::new();
+        let ends = scripts.replay(&serve.calls, claimed, &from, &Unshaped);
+        let takes = async {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            callgate_journal::SuspendedStore::take_suspended(
+                &*run.rows,
+                &run.run_id,
+                &run.request,
+                &callgate_journal::Claim {
+                    claimer: "srv_newer".to_owned(),
+                    now_ms: row.lease_until_ms,
+                },
+            )
+            .await
+            .expect("claim")
+            .expect("the end was kept on the row before the store took it");
+        };
+        let (answer, ()) = tokio::join!(ends, takes);
+        assert_eq!(code_in(&answer), "run_resuming", "{answer:?}");
+        serve.calls.journal().wait_stored().await;
+        let ends = run.of(callgate_journal::EntryKind::RunFinished).await;
+        assert!(ends.is_empty(), "an end of a lost claim: {ends:?}");
     }
 
     /// What happens between two claimers' `settle_others`, right after the

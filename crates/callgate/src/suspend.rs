@@ -4033,4 +4033,48 @@ mod tests {
             }
         }
     }
+
+    /// Item 7 of the same read: a store that cannot be read is not a claim.
+    /// A stored run that holds no claim and cannot claim its row, because
+    /// the store is down, may not journal its end, since nothing would check
+    /// it. Its answer says that the store could not be read, never that
+    /// there is no such run.
+    #[tokio::test]
+    async fn app_006_a_run_that_cannot_claim_its_row_does_not_end() {
+        let store = Arc::new(Pauses::default());
+        let (calls, _) = join_calls();
+        let journal = Arc::new(Journal::new(store.rows.clone(), JournalConfig::default()));
+        let suspensions = Suspensions::new(
+            store.clone(),
+            Arc::new(ResultKey::new([3; 32])),
+            journal,
+            Duration::ZERO,
+        );
+        let snapshot = snapshot();
+        let run = snapshot.run_id.as_str();
+        let stored = RowHold::new();
+        let suspend = Suspend {
+            suspensions: &suspensions,
+            snapshot: &snapshot,
+            stored: &stored,
+            waited: &[],
+            floor: &[],
+            resume_run: true,
+        };
+        suspend
+            .store("apr_1", 1, &request("apr_1", run))
+            .await
+            .expect("stored");
+        store.down.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(!suspend.ending().await, "an end under no claim");
+        let from = callgate_mcp::CallContext::new();
+        let answer = crate::script::lost_claim(&calls, &suspensions, run, None, &from).await;
+        assert_eq!(
+            answer.structured_content,
+            callgate_mcp::error_result(&store_unavailable(run)).structured_content,
+            "{answer:?}"
+        );
+        store.down.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(suspend.ending().await, "the store is back");
+    }
 }
