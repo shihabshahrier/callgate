@@ -1,14 +1,21 @@
-//! JRN-002 (#528): `callgate runs show --json` says what allowed each call,
-//! as `docs/reference/cli.md` ("`runs show`", "Phase 2 adds") documents:
+//! JRN-002 (#528): `callgate runs show --json` drops nothing a decision
+//! entry records about who or what decided a call (the architect's ruling on
+//! #528, 8082030586). `docs/reference/cli.md` ("`runs show`", "Phase 2
+//! adds") documents:
 //!
 //! - "`decision` is the call's last decision. When the call asked first, it
 //!   also has `"asked": {"decision_id", "rules", "code"}`, from the ask's own
 //!   decision record (#238 item 2)."
 //! - "A decision has `approval_id` or `grant_id` when an approval or a grant
 //!   allowed it." The page's example decision ends with `"allowed_by":
-//!   "rule"`.
+//!   "rule"`. The ruling widens it: a decision has `approval_id` when an
+//!   approval request decided it (allowed, denied or expired) or the run's
+//!   plan allowed it.
 //! - data.md, "Phase 2 records": a decision's `allowed_by` is `rule`, `plan`,
-//!   `approval` or `grant` on an allow, and absent on an ask or a deny.
+//!   `approval` or `grant` on an allow, and absent on an ask or a deny. An
+//!   ask in a run whose approved plan did not answer it has `plan:
+//!   {"approval_id", "state"}`; the view shows it where it shows the ask
+//!   (criterion 5 of the ruling).
 //!
 //! The journal records each of these on the call's decision entries
 //! (`decision_data` in callgate-journal). Each test checks named values,
@@ -20,10 +27,8 @@
 //!
 //! The text view shows the ask too, on a line of the call's own (the
 //! architect on #447, 8081748108); its wording is the builder's, so the
-//! tests ask only for a line that says `asked` and names the ask's rule.
-//!
-//! Open on #528, so no test here pins it: whether a denied call's decision
-//! shows the denied request's `approval_id`.
+//! tests ask only for a line that says `asked` and names the ask's rule
+//! (and its plan's state, when it has one).
 
 use std::path::Path;
 
@@ -125,11 +130,11 @@ fn run_of<'a>(calls: &'a [(String, Value)], tool: &str) -> &'a str {
 /// Checks each shown call's decision against its decision entries in the
 /// journal at `dir`:
 /// - the verdict is the last entry's;
-/// - on an allow, `allowed_by`, `approval_id` and `grant_id` are the last
-///   entry's, and absent where it has none;
-/// - on any other verdict, there is no `allowed_by` and no `grant_id`;
+/// - `allowed_by`, `approval_id`, `grant_id` and `plan` are the last
+///   entry's, whatever its verdict, and absent where it has none;
 /// - `asked` is `{decision_id, rules, code}` of the last `ask` entry before
-///   the last entry, and absent when the call never asked.
+///   the last entry, with that entry's `plan` when it has one, and absent
+///   when the call never asked (or its last entry is the ask).
 pub(crate) async fn assert_decisions_as_journaled(dir: &Path, calls: &[(String, Value)]) {
     let entries = journal_entries(dir).await;
     let mut checked = 0;
@@ -151,29 +156,29 @@ pub(crate) async fn assert_decisions_as_journaled(dir: &Path, calls: &[(String, 
             shown["verdict"], last["verdict"],
             "{call}\njournaled: {last}"
         );
-        if last["verdict"] == "allow" {
-            for key in ["allowed_by", "approval_id", "grant_id"] {
-                assert_eq!(
-                    shown.get(key),
-                    last.get(key),
-                    "{key} of {call}\njournaled: {last}"
-                );
-            }
-        } else {
-            for key in ["allowed_by", "grant_id"] {
-                assert!(shown.get(key).is_none(), "{key} on {call}");
-            }
+        for key in ["allowed_by", "approval_id", "grant_id", "plan"] {
+            assert_eq!(
+                shown.get(key),
+                last.get(key),
+                "{key} of {call}\njournaled: {last}"
+            );
         }
         match before.iter().rev().find(|d| d["verdict"] == "ask") {
-            Some(ask) => assert_eq!(
-                shown.get("asked"),
-                Some(&json!({
+            Some(ask) => {
+                let mut asked = json!({
                     "decision_id": ask["decision_id"],
                     "rules": ask["rules"],
                     "code": ask["code"],
-                })),
-                "{call}\nthe ask journaled: {ask}"
-            ),
+                });
+                if let Some(plan) = ask.get("plan") {
+                    asked["plan"] = plan.clone();
+                }
+                assert_eq!(
+                    shown.get("asked"),
+                    Some(&asked),
+                    "{call}\nthe ask journaled: {ask}"
+                );
+            }
             None => assert!(shown.get("asked").is_none(), "asked on {call}"),
         }
         checked += 1;
@@ -237,6 +242,8 @@ async fn jrn_002_runs_show_keeps_the_ask_of_a_denied_call() {
     assert_eq!(refund["verdict"], "deny", "{refund}");
     assert_eq!(refund["code"], "approval_denied", "{refund}");
     assert!(refund.get("allowed_by").is_none(), "{refund}");
+    // The ruling on #528: the request that refused it is named too.
+    assert_eq!(refund["approval_id"], json!(id), "{refund}");
     assert_eq!(refund["asked"]["rules"], json!(["refunds"]), "{refund}");
     let block = text_of_call(
         |args| setup.callgate(args),
@@ -314,5 +321,63 @@ async fn jrn_002_runs_show_names_the_plan_that_allowed_a_call() {
     let ping = decision_of(&calls, "svc.ping");
     assert_eq!(ping["verdict"], "allow", "{ping}");
     assert!(ping.get("allowed_by").is_some(), "{ping}");
+    assert_decisions_as_journaled(setup.path(), &calls).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_002_runs_show_gives_the_plan_that_did_not_answer_an_ask() {
+    // Criterion 5 of the ruling on #528. The refund's argument is dynamic,
+    // so the approved plan cannot bind it (APP-001): the refund asks, and
+    // its ask records the plan's request and `unbound` (data.md, "Phase 2
+    // records"). Once approved, the call shows that ask, plan included, in
+    // `asked`, and the text view's ask line gives the plan's state.
+    let setup = Setup::new(TERMINAL, "");
+    let (child, client) = setup.serve().await;
+    let script = script_in_background(
+        &client,
+        "print(svc.ping())\nprint(svc.refund(order='o-' + '1'))\n",
+    );
+    let (plan, _) = setup.approve_plan().await;
+    let pending = setup.one_pending().await;
+    assert_eq!(pending["kind"], "call", "{pending}");
+    let id = id_of(&pending);
+    let approved = setup.callgate(&["approvals", "approve", &id]);
+    assert_eq!(approved.code, Some(0), "approve: {}", approved.stderr);
+    let answer = script.await.expect("task");
+    let output = answer
+        .value()
+        .and_then(|v| v["output"].as_str().map(str::to_owned));
+    assert_eq!(
+        output.as_deref(),
+        Some("pong\nrefunded\n"),
+        "{}",
+        text(&answer)
+    );
+    stop(child, client).await;
+
+    let calls = shown_calls(|args| setup.callgate(args));
+    let refund = decision_of(&calls, "svc.refund");
+    assert_eq!(refund["verdict"], "allow", "{refund}");
+    assert_eq!(refund["allowed_by"], "approval", "{refund}");
+    assert_eq!(refund["approval_id"], json!(id), "{refund}");
+    assert!(refund.get("plan").is_none(), "{refund}");
+    assert_eq!(refund["asked"]["rules"], json!(["refunds"]), "{refund}");
+    assert_eq!(
+        refund["asked"]["plan"],
+        json!({"approval_id": plan, "state": "unbound"}),
+        "{refund}"
+    );
+    let block = text_of_call(
+        |args| setup.callgate(args),
+        run_of(&calls, "svc.refund"),
+        "svc.refund",
+    );
+    assert!(
+        block.iter().skip(1).any(|line| line.contains("asked")
+            && line.contains("refunds")
+            && line.contains("unbound")),
+        "no ask line gives the plan's state:\n{}",
+        block.join("\n")
+    );
     assert_decisions_as_journaled(setup.path(), &calls).await;
 }
