@@ -89,6 +89,18 @@ def test_ci_534_the_workspace_is_compiled_once_and_the_shards_run_its_archive() 
     assert "nextest-shard-config.py" in shard
 
 
+def test_ci_534_a_test_shard_installs_the_toolchain_before_its_tests() -> None:
+    # Some tests run cargo while they run: the trybuild compile-fail tests of
+    # callgate-gate and callgate-mcp, and xtask's schema_deps test (by the
+    # path of the toolchain that built it). A shard job starts on a fresh
+    # runner, so it installs rust-toolchain.toml's toolchain before the run.
+    steps = workflow()["jobs"]["test"]["steps"]
+    runs = [s.get("run", "") for s in steps]
+    install = runs.index("rustup toolchain install")
+    archive = next(i for i, r in enumerate(runs) if "--archive-file" in r)
+    assert install < archive, runs
+
+
 def test_ci_534_each_shard_list_counts_from_one() -> None:
     jobs = workflow()["jobs"]
     for name in ("test", "bench", "bench-serial"):
