@@ -39,11 +39,18 @@ build-backend = "uv_build"
 dev = [
     "jsonschema>=4.25",
     "pytest>=8.4",
+    "pytest-xdist>=3.9.0",
 ]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = ["-ra", "--strict-markers", "--strict-config"]
+# CI runs the tests not marked `serial` on several workers, then the `serial`
+# ones on one (#532, .github/scripts/bench-harness-tests.sh). A plain
+# `pytest -q` runs every test in one process.
+markers = [
+    "serial: holds a time bound, measures time, needs a resource only one test may hold, or fails only on several workers; CI runs it on one worker after the others (#532)",
+]
 xfail_strict = true
 # A failed test's temporary directory (its results, records and kept
 # attempt files) survives 30 later sessions; a passed test's is removed at
