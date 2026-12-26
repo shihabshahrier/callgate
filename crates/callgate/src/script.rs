@@ -67,8 +67,9 @@ use crate::redaction::LoadedSecrets;
 use crate::sizes::json_len;
 use crate::suspend::{
     AtStop, Kept, KeptFor, Open, REQUEST_MISSING, RowHold, Snapshot, Stored, StoredCall, Suspend,
-    Suspensions, Unopened, Waits, pending_call, plan_waiting, record_unstored, request_missing,
-    resuming, resuming_call, state_unreadable, store_unavailable, unknown_run, waiting_all,
+    Suspensions, Unopened, Waits, pending_call, plan_waiting, record_unstored, refusal_unstored,
+    request_missing, resuming, resuming_call, state_unreadable, store_unavailable, unknown_run,
+    waiting_all,
 };
 
 /// The seed every script run's randomness starts from: `run_started`
@@ -1099,6 +1100,15 @@ impl Scripts {
                 // record names it, since none of its calls was made.
                 for site in crate::approvals::refused_sites(journal, run_id, sites) {
                     journal.site_refused(site).await;
+                }
+                // Stored before the end is journaled: the records are queued,
+                // and stored in groups, so one lost beside a stored end would
+                // leave a run that reads as `denied` for only a part of what
+                // refused it (condition 1 of the read of #526). Such a run
+                // is no refusal, so it counts none.
+                if let Err(error) = journal.flush_run(run_id).await {
+                    tracing::warn!(run_id, error = %error, "what refused a script was not stored; its run ends with journal_error");
+                    return refuse(refusal_unstored(run_id), RunEnd::Failed).await;
                 }
                 calls.count_rejected_script(run_id, &error).await;
                 return refuse(error, RunEnd::Denied).await;

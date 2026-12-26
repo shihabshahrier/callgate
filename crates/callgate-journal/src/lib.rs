@@ -922,6 +922,8 @@ pub struct RefusedSite {
     /// The rule that decided; `None` when no rule allows the call, and for
     /// a protected path.
     pub rule: Option<String>,
+    /// The hash of the policy those rules are in, as a `decision` holds it.
+    pub policy_hash: String,
     /// Where the site is, and what the preview made of it.
     pub site: SiteRecord,
     /// On the last record of a script with more such sites than are
@@ -2940,6 +2942,7 @@ impl Writer {
             "code": record.code,
             "rules": record.rules,
             "rule": record.rule,
+            "policy_hash": record.policy_hash,
             "at_ms": at_ms,
         });
         bound_data(&mut data, record.args, redacted);

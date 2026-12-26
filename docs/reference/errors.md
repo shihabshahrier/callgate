@@ -230,6 +230,12 @@ A plan's answer (APP-001, #397) whose record callgate could not store or read ba
 journal_error: callgate could not store the record of the plan's answer, read it back, or count it, so it did not go on with the run or end it. A plan's answer counts, and its run goes on or ends, only once its record is stored and the answer counted. Try again later; if it keeps failing, tell the user the journal is unavailable.
 ```
 
+A script refused before it ran (a certain deny or a protected path, APP-001) whose `site_refused` records callgate could not store ends with `journal_error`, not `denied` (#510). The script did not run, and the refusal does not count toward `[limits] denials_per_conversation`. `details` is `{"run_id"}`:
+
+```text
+journal_error: callgate could not store the record of the calls that refused the script, so the run stopped before the script ran. A script is refused by the policy only with what refused it in the journal, and none of its calls was sent. Try again later; if it keeps failing, tell the user the journal is unavailable.
+```
+
 ### unknown_outcome
 
 A run's call was sent, and the caller cannot be given what came of it: a resumed run's call was sent before callgate stopped and its result was never recorded (a crash in between), or a run ended after it sent calls and its answer was not kept (#462). It is never answered as "no run", which would invite the caller to send the calls again. In the first case what the call did is unknown, so it is never sent again: the run stops, and `callgate runs show` marks the call `unknown` (JRN-004; data.md, "Idempotency"). `details` is `{"run_id", "seq", "tool"}`.

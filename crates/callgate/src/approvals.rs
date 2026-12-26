@@ -224,7 +224,14 @@ pub(crate) fn refused_sites(
             }];
             let items = [asked];
             // Arguments with anything to redact and no MAC key to bind them
-            // by, which `serve` does not start with: none is recorded.
+            // by. `serve` never gets here (condition 4 of the read of #526):
+            // `[journal] redact` or a server's secret makes
+            // `Loaded::needs_journal_mac` true, and `serve` then stops at
+            // its start when `journal_mac_key` gives no key. It gives the
+            // journal its secret values only with that key, so without one
+            // there is nothing to redact. An embedder's journal can be
+            // built otherwise: none of its arguments is recorded, and no
+            // name of one, which could hold what was to be redacted.
             let (arguments, args) = match shown_plan_arguments(journal, &items, &mut parts) {
                 Ok(shown) => shown
                     .into_iter()
@@ -232,6 +239,7 @@ pub(crate) fn refused_sites(
                     .map_or((json!({}), None), |(shown, args, _)| (shown, Some(args))),
                 Err(error) => {
                     tracing::warn!(run_id, error = %error, "a refused call site is recorded with no arguments");
+                    parts[0].dynamic.clear();
                     (json!({}), None)
                 }
             };
@@ -249,6 +257,7 @@ pub(crate) fn refused_sites(
                 .to_owned(),
                 rules: asked.rules,
                 rule: asked.rule,
+                policy_hash: asked.policy_hash,
                 site: SiteRecord {
                     line: part.site.line as u64,
                     column: part.site.column as u64,

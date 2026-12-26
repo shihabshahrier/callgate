@@ -1834,6 +1834,19 @@ pub(crate) fn record_unstored(run_id: &str) -> ModelError {
     .details(json!({"run_id": run_id}))
 }
 
+/// `journal_error`: the records of the call sites that refused a script at
+/// its preview are not all in its run's chain, so the run does not end
+/// `denied` as if they were (#510). The script never runs.
+pub(crate) fn refusal_unstored(run_id: &str) -> ModelError {
+    ModelError::new(
+        ErrorCode::JournalError,
+        "callgate could not store the record of the calls that refused the script, so the run stopped before the script ran.",
+        "A script is refused by the policy only with what refused it in the journal, and none of its calls was sent.",
+        "Try again later; if it keeps failing, tell the user the journal is unavailable.",
+    )
+    .details(json!({"run_id": run_id}))
+}
+
 /// `journal_error`: the stored run does not open (changed, moved from
 /// another run or user, or sealed under another key), so it is not
 /// resumed and nothing is sent.
