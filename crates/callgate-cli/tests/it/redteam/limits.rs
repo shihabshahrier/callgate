@@ -836,12 +836,67 @@ async fn exe_003_output_log_messages_from_a_worker_are_capped() {
     );
 }
 
-/// The number of descriptors `pid` has open (Linux).
+/// The descriptors `pid` has open (Linux), counted by what each is open on
+/// (#558): a file in the test's directory `dir` by its name there, any
+/// other file as one outside it, and a pipe, a socket or an anonymous inode
+/// by its kind. A failure can say what was kept, and names no path outside
+/// the test's directory.
 #[cfg(target_os = "linux")]
-fn open_descriptors(pid: u32) -> usize {
-    std::fs::read_dir(format!("/proc/{pid}/fd"))
+fn descriptor_targets(pid: u32, dir: &Path) -> BTreeMap<String, usize> {
+    let dir = dir.canonicalize().unwrap_or_else(|_| dir.to_owned());
+    let mut targets = BTreeMap::new();
+    for entry in std::fs::read_dir(format!("/proc/{pid}/fd"))
         .expect("serve's descriptors")
-        .count()
+        .flatten()
+    {
+        // One closed since the directory was read is not counted.
+        let Ok(target) = std::fs::read_link(entry.path()) else {
+            continue;
+        };
+        let text = target.to_string_lossy();
+        let named = if let Ok(inside) = target.strip_prefix(&dir) {
+            format!("<test dir>/{}", inside.display())
+        } else if text.starts_with("anon_inode:") {
+            text.into_owned()
+        } else if let Some((kind, _)) = text.split_once(":[") {
+            // `pipe:[<inode>]`, `socket:[<inode>]`: the kind, not the inode.
+            kind.to_owned()
+        } else {
+            "a file outside the test's directory".to_owned()
+        };
+        *targets.entry(named).or_insert(0) += 1;
+    }
+    targets
+}
+
+/// `pid`'s descriptors, by [`descriptor_targets`], once they and the pool
+/// have stayed the same for 500 ms, within [`LIMIT`] (#558, criterion 5). A
+/// worker being replaced moves the count by a few for a moment (65, then 61
+/// or 68, in builder 1's samples on #558), so a count taken at any one
+/// moment can be off by that much. The pool's own settling time is 300 ms;
+/// the descriptors get more.
+#[cfg(target_os = "linux")]
+async fn settled_descriptors(pid: u32, dir: &Path) -> BTreeMap<String, usize> {
+    const SETTLED: Duration = Duration::from_millis(500);
+    let deadline = Instant::now() + LIMIT;
+    let mut last = (BTreeMap::new(), BTreeSet::new());
+    let mut since = Instant::now();
+    loop {
+        let now = (descriptor_targets(pid, dir), live(&workers(pid)));
+        if now != last {
+            last = now;
+            since = Instant::now();
+        } else if !last.1.is_empty() && since.elapsed() >= SETTLED {
+            return last.0;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "serve's descriptors never settled: {:?} with the pool {:?}",
+            last.0,
+            last.1
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -869,8 +924,9 @@ async fn exe_003_pool_survives_1000_violations() {
     let session = setup.serve().await;
     session.good("print('warm')", "warm").await;
     let pool = stable_workers(session.pid).await;
+    // Both counts are taken once the descriptors have settled (#558).
     #[cfg(target_os = "linux")]
-    let descriptors = open_descriptors(session.pid);
+    let descriptors = settled_descriptors(session.pid, setup.dir.path()).await;
 
     for i in 0..500 {
         session.good(&format!("print({i})"), &i.to_string()).await;
@@ -896,11 +952,15 @@ async fn exe_003_pool_survives_1000_violations() {
         .collect();
     assert!(zombies.is_empty(), "unreaped workers: {zombies:?}");
     #[cfg(target_os = "linux")]
-    assert_eq!(
-        open_descriptors(session.pid),
-        descriptors,
-        "serve leaked descriptors"
-    );
+    {
+        let now = settled_descriptors(session.pid, setup.dir.path()).await;
+        let total = |targets: &BTreeMap<String, usize>| targets.values().sum::<usize>();
+        assert_eq!(
+            total(&now),
+            total(&descriptors),
+            "serve leaked descriptors: before {descriptors:?}, after {now:?}"
+        );
+    }
     session.stop().await;
 }
 
