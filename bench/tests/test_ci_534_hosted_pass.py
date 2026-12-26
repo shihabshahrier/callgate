@@ -7,7 +7,10 @@ the switch (#534, the architect's answer of 2026-12-26).
 
 from __future__ import annotations
 
+import json
 import re
+import shutil
+import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +19,13 @@ import yaml
 REPO = Path(__file__).resolve().parents[2]
 CI = REPO / ".github/workflows/ci.yml"
 CLOSED = REPO / ".github/workflows/ci-closed.yml"
+# `pass`'s last step (the architect's ruling 8105233225): every need must
+# succeed, and only `dco` may be skipped (its own condition skips it on a
+# Dependabot pull request).
+PASS_LINE = (
+    "jq -e 'to_entries | all(.[]; .value.result == \"success\" or "
+    """(.key == "dco" and .value.result == "skipped"))' <<< "$NEEDS\""""
+)
 LIMIT = 14
 
 
@@ -195,9 +205,30 @@ def test_ci_534_pass_runs_always() -> None:
     assert job["if"] in ("always()", "${{ always() }}"), job["if"]
     last = job["steps"][-1]
     assert "if" not in last, last
-    assert last["run"].startswith(
-        """jq -e 'all(.[]; .result == "success" or .result == "skipped")"""
-    ), last["run"]
+    assert last["run"] == PASS_LINE, last["run"]
+    # The rule itself, through the step's own line: with every other need a
+    # success, `dco` is the only need that may be skipped, and no need may
+    # fail or be cancelled. A need that was cancelled before it started
+    # (`!cancelled()` in its own condition) reads `skipped`, so a run
+    # cancelled after `build` leaves a red `pass`.
+    jq = shutil.which("jq")
+    assert jq, "jq is needed to read pass's last step"
+    found = re.fullmatch(r"jq -e '(.*)' <<< \"\$NEEDS\"", last["run"])
+    assert found, last["run"]
+    names = needs(job)
+
+    def green(results: dict[str, str]) -> bool:
+        given = json.dumps({name: {"result": result} for name, result in results.items()})
+        done = subprocess.run(
+            [jq, "-e", found.group(1)], input=given, capture_output=True, text=True, timeout=30
+        )
+        return done.returncode == 0
+
+    success = dict.fromkeys(names, "success")
+    assert green(success)
+    assert [name for name in names if green({**success, name: "skipped"})] == ["dco"]
+    for result in ("failure", "cancelled"):
+        assert not any(green({**success, name: result}) for name in names), result
 
 
 def test_ci_534_no_job_named_pass_can_be_skipped_by_an_event() -> None:
