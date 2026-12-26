@@ -237,6 +237,10 @@ def test_ben_003_reaps_help_says_it_skips_live_attempts() -> None:
     assert "not while a round runs" not in " ".join(done.out.split()), done.out
 
 
+async def _nothing_listed(self: Any, plan: Any) -> None:
+    return None
+
+
 # ---- criterion 6: the log an error names ------------------------------------------------------
 
 
@@ -248,6 +252,9 @@ def test_ben_003_the_log_an_error_names_is_cut_after_its_keys_and_paths_are_gone
     real = runner._read_log
     home = str(Path.home())
     monkeypatch.setattr(runner, "KEPT_FILE_BYTES", 4096)
+    # The listing before the round would refuse it (criterion 2): a server that
+    # fails only later is what this log is kept for.
+    monkeypatch.setattr(runner.Runner, "listing_before", _nothing_listed)
 
     def padded(path: Path) -> tuple[str, bool]:
         # The conversation's log, then more than is kept of it, with a path
