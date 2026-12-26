@@ -168,6 +168,7 @@ def _specs(suite: str) -> dict[str, ServerSpec]:
     }
 
 
+@pytest.mark.serial  # #532: needs the Docker daemon, and holds a 120 s deadline
 @pytest.mark.parametrize("suite", sorted(SUITE_SERVERS))
 def test_ben_002_c3_the_listing_is_what_the_pinned_servers_list(suite: str, tmp_path: Path) -> None:
     try:

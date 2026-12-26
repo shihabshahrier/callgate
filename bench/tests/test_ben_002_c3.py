@@ -293,6 +293,7 @@ def test_ben_002_c3_a_plans_approval_counts_once(
     assert set(by_tool.values()) == {1}, record["burden"]
 
 
+@pytest.mark.serial  # #532: holds a time bound (a 2 s expiry decides its result)
 @pytest.mark.parametrize(
     ("watch", "problem"),
     [
