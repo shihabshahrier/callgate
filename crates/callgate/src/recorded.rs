@@ -682,7 +682,7 @@ mod tests {
 
     use callgate_gate::{Call, Gate, Outcome, RunState, args_hash, canonical_json};
     use callgate_journal::{
-        CallRecord, CallStatus, JournalConfig, MemoryStore, RejectedCall, ResultKey,
+        CallRecord, CallStatus, JournalConfig, MemoryStore, RejectedCall, ResultKey, RunRecord,
         idempotency_key,
     };
     use callgate_policy::{Policy, Rule, Verdict};
@@ -974,6 +974,98 @@ mod tests {
             } else {
                 stopped(served, ErrorCode::UnknownOutcome);
             }
+        }
+    }
+
+    /// #493: a call the chain holds a result of, and the store no payload,
+    /// stops the run with `journal_error`, cause `result_not_kept`: a
+    /// script's call that came back (`ok`, `tool_error` or `failed`) is not
+    /// `unknown_outcome`. Its text is errors.md's, and it gets no second
+    /// result.
+    #[tokio::test]
+    async fn jrn_004_a_result_with_no_payload_is_not_an_unknown_outcome() {
+        let args = json!({"owner": "acme"});
+        for status in [CallStatus::Ok, CallStatus::ToolError, CallStatus::Failed] {
+            let (journal, gate) = journal();
+            sent(&journal, &gate, 1, TOOL, &args, None).await;
+            journal
+                .result(ResultRecord::new(RUN, 1, status, json!({})))
+                .await;
+            let served = recorded(&journal)
+                .await
+                .serve(&journal, 1, TOOL, &args)
+                .await;
+            let error = stopped(served, ErrorCode::JournalError);
+            assert_eq!(
+                error.details_value(),
+                Some(&json!({
+                    "run_id": RUN, "seq": 1, "tool": TOOL, "cause": "result_not_kept"
+                }))
+            );
+            let catalog = std::fs::read_to_string(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../docs/reference/errors.md"),
+            )
+            .expect("docs/reference/errors.md");
+            let shown = error
+                .text()
+                .replace(TOOL, "shop.refunds_issue")
+                .replace("#1", "#4");
+            assert!(
+                catalog.lines().any(|line| line == shown),
+                "errors.md does not show {shown}"
+            );
+            let results = entries_of(&journal, EntryKind::Result).await;
+            assert_eq!(results.len(), 1, "{status:?}: {results:?}");
+        }
+    }
+
+    /// #493: the same chain with a script that now calls something else
+    /// there has diverged; the call it did not make is not named as ended.
+    #[tokio::test]
+    async fn jrn_004_a_result_with_no_payload_is_only_its_own_calls() {
+        let (journal, gate) = journal();
+        let args = json!({"owner": "acme"});
+        sent(&journal, &gate, 1, TOOL, &args, None).await;
+        journal
+            .result(ResultRecord::new(RUN, 1, CallStatus::Ok, json!({})))
+            .await;
+        let served = recorded(&journal)
+            .await
+            .serve(&journal, 1, "repo.close_issue", &args)
+            .await;
+        stopped(served, ErrorCode::InternalError);
+        assert_eq!(entries_of(&journal, EntryKind::Result).await.len(), 1);
+    }
+
+    /// #493: a chain that holds a result for a call never gets a second
+    /// from a replay, whatever stops it. An `unknown` one an earlier
+    /// claimer wrote before it stopped stays the only one; a one-call run
+    /// records no payload, so its answered call is still
+    /// `unknown_outcome`, and its `ok` stays the only one too.
+    #[tokio::test]
+    async fn jrn_004_an_unknown_outcome_adds_no_second_result() {
+        let args = json!({"owner": "acme"});
+        for (mode, status) in [
+            ("code", CallStatus::Unknown),
+            ("direct", CallStatus::Ok),
+            ("passthrough", CallStatus::Failed),
+        ] {
+            let (journal, gate) = journal();
+            journal
+                .run_started(RunRecord::without_script(RUN).mode(mode))
+                .await;
+            sent(&journal, &gate, 1, TOOL, &args, None).await;
+            journal
+                .result(ResultRecord::new(RUN, 1, status, json!({})))
+                .await;
+            let served = recorded(&journal)
+                .await
+                .serve(&journal, 1, TOOL, &args)
+                .await;
+            stopped(served, ErrorCode::UnknownOutcome);
+            let results = entries_of(&journal, EntryKind::Result).await;
+            assert_eq!(results.len(), 1, "{mode}: {results:?}");
         }
     }
 

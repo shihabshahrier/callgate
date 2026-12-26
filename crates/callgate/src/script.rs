@@ -4583,6 +4583,25 @@ async fn outcome_journaled(calls: &Calls, run_id: &str) {
     let _ = (calls, run_id);
 }
 
+/// The test stage `result_entry_stored` (test-hooks builds only; #493): a
+/// script's call whose `result` entry is journaled holds here once that
+/// entry is in the store, before the outcome the script gets is sealed and
+/// recorded, so a test can stop callgate between the two writes. Without
+/// the feature, or when the stage is not named, it waits for no store.
+async fn result_entry_stored(calls: &Calls, run_id: &str) {
+    #[cfg(feature = "test-hooks")]
+    {
+        let stage = "result_entry_stored";
+        if crate::approvals::terminal::asked_to_hold(stage).is_some()
+            && calls.journal().flush_run(run_id).await.is_ok()
+        {
+            crate::approvals::terminal::hold_if_asked(stage).await;
+        }
+    }
+    #[cfg(not(feature = "test-hooks"))]
+    let _ = (calls, run_id);
+}
+
 /// The first request of `waits` with no row in the approvals store
 /// (#462), in the order the stored run's sealed state lists them; else the
 /// first one [closed](callgate_journal::ApprovalState::Closed). A request is
@@ -7410,6 +7429,7 @@ impl Host<'_> {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(seq);
         let end = self.calls.send(*ready, out).await;
+        result_entry_stored(self.calls, self.run_id).await;
         let outcome = self.outcome(seq, tool, end);
         self.settled_outcome(seq, outcome, ends.done).await;
     }
