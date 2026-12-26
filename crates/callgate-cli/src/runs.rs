@@ -482,8 +482,6 @@ async fn show(reader: &Reader, args: &ArgMatches, output: Output) -> Result<(), 
     Ok(())
 }
 
-/// The text view of one run: the run, its script, each call with its
-/// decision and result, then its output and status.
 /// The text view's line for an ask a later decision answered: its rules,
 /// its code, its decision id, and the plan that did not answer it (#528).
 fn asked_line(asked: &callgate::runs::AskedView) -> String {
@@ -514,6 +512,8 @@ fn plan_missed(plan: &callgate::runs::PlanMissView) -> String {
     )
 }
 
+/// The text view of one run: the run, its script, each call with its
+/// decision and result, then its output and status.
 fn show_text(detail: &Detail) -> String {
     let summary = &detail.summary;
     let mut out = String::new();

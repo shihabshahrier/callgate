@@ -427,9 +427,11 @@ pub struct DecisionView {
     /// What allowed it, on an allow: `rule`, `plan`, `approval` or `grant`
     /// (APP-002, APP-005; #528).
     pub allowed_by: Option<String>,
-    /// The approval request that decided it (allowed, denied or expired),
-    /// or the run's plan request that allowed it (#528, the architect's
-    /// 8082030586).
+    /// The approval request its record names (#528, the architect's
+    /// 8082030586 and 8083442223): the request or the run's plan that
+    /// allowed it; the request that denied it or let it expire; one whose
+    /// approval did not fit the call (`approval_unavailable`); or one whose
+    /// approval a spent budget overruled (`budget_exceeded`).
     pub approval_id: Option<String>,
     /// The grant that allowed it (APP-004).
     pub grant_id: Option<String>,
