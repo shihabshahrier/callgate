@@ -113,6 +113,12 @@ const WRITE_TIMEOUT_RANGE: (Duration, Duration) =
 /// of the whole.
 pub use callgate_proto::MAX_SCRIPT_BYTES;
 
+/// The store format this build writes, and the highest it reads: kept in
+/// the store's `PRAGMA user_version`, 0 there read as 1 (#531, rulings 2 to
+/// 4). The tester's red step declares it so the tests compile; the builder
+/// owns it and the check.
+pub const STORE_FORMAT: u32 = 1;
+
 /// Recorded results up to this size are sealed on the caller's task; a
 /// larger one is sealed on a blocking thread, so no async thread spends long
 /// on it.
