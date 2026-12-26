@@ -559,9 +559,11 @@ fn exe_003_a_past_bound_failure_is_decoded_strictly() {
 }
 
 /// Item 1 of the architect's read of #517 (8076147235), with #518's
-/// criterion 4: a `too_deep` names no depth a script of the size limit
-/// cannot have. A tree is at most one level deeper than its script has
-/// bytes, so a depth past `MAX_SCRIPT_BYTES + 1` is refused.
+/// criterion 4 and #567's criterion 7: a `too_deep` names no depth a script
+/// within the limits cannot have. Every path refuses a script past the
+/// token bound before it parses, and a tree is about as deep as its script
+/// has tokens, so a depth past `tree::DEEPEST`, twice the token bound, is
+/// refused.
 #[test]
 fn exe_003_a_too_deep_failure_names_no_depth_a_script_cannot_have() {
     let failed = |depth: usize| {
@@ -575,7 +577,7 @@ fn exe_003_a_too_deep_failure_names_no_depth_a_script_cannot_have() {
         .encode()
         .expect("encode")
     };
-    let most = callgate_proto::MAX_SCRIPT_BYTES + 1;
+    let most = callgate_proto::tree::DEEPEST;
     assert!(
         callgate_proto::decode_worker_message(&failed(most)).is_ok(),
         "the deepest a script can be"
@@ -588,6 +590,52 @@ fn exe_003_a_too_deep_failure_names_no_depth_a_script_cannot_have() {
                 Err(callgate_proto::ProtocolError::Malformed { .. })
             ),
             "{depth}: {decoded:?}"
+        );
+    }
+}
+
+/// #567, criterion 7: the reason for `tree::DEEPEST`. The deepest trees
+/// #567's probe found a token builds, `-` and `[` repeated (one level a
+/// token, and the module and the statement around them), at exactly the
+/// token bound, are past the depth bound, so a worker names their depth,
+/// and within what the wire takes, with room for a shape that builds two
+/// levels a token. Measured on the stack every parsing thread has, which is
+/// sized for scripts of the token bound.
+#[test]
+fn exe_003_the_deepest_trees_at_the_token_bound_are_within_what_the_wire_takes() {
+    use callgate_proto::prescan::{Bounds, Exceeded, prescan};
+    use callgate_proto::{MAX_TOKENS, STACK_BYTES, tree};
+
+    let tokens = |most: usize| Bounds {
+        nesting: usize::MAX,
+        operators: usize::MAX,
+        postfix: usize::MAX,
+        depth: usize::MAX,
+        tokens: most,
+    };
+    // The lexer ends brackets left open with two tokens of its own.
+    for code in [
+        format!("{}a\n", "-".repeat(MAX_TOKENS - 2)),
+        format!("{}\n", "[".repeat(MAX_TOKENS - 2)),
+    ] {
+        assert_eq!(prescan(&code, &tokens(MAX_TOKENS)), Ok(()));
+        assert_eq!(
+            prescan(&code, &tokens(MAX_TOKENS - 1)),
+            Err(Exceeded::Tokens),
+            "exactly the token bound"
+        );
+        let depth = std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .stack_size(STACK_BYTES)
+                .spawn_scoped(scope, || tree::depth_of(&code))
+                .expect("a thread")
+                .join()
+                .expect("measured")
+        });
+        assert!(
+            depth > tree::MAX_DEPTH && depth <= MAX_TOKENS + 2 && depth <= tree::DEEPEST,
+            "{}: {depth}",
+            &code[..1]
         );
     }
 }
