@@ -650,6 +650,36 @@ async fn jrn_001_a_refused_sites_record_holds_no_secret() {
     assert!(sites[0].get("args_hash").is_none(), "{text}");
 }
 
+/// Criterion 6 for arguments that have no name (#403): a position and a
+/// `**mapping` are recorded apart from the keywords, each redacted as they
+/// are, and a site with one is never literal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_001_a_refused_sites_positions_hold_no_secret() {
+    let setup = Setup::new();
+    let card = "4111-2222-3333-4444";
+    setup
+        .run(&format!(
+            "bank.pay('key {APPROVAL_KEY}', {{'card': '{card}'}}, to='mallory', \
+             **{{'card': '{card}'}})\n"
+        ))
+        .await;
+    let (_, entries) = the_run(&setup).await;
+    let sites = refused_sites(&entries);
+    assert_eq!(sites.len(), 1, "{sites:?}");
+    let text = sites[0].to_string();
+    assert!(!text.contains(card), "the card: {text}");
+    for (kind, data) in &entries {
+        let data = data.to_string();
+        assert!(!data.contains(APPROVAL_KEY), "a loaded secret in {kind}");
+    }
+    let count = |key: &str| sites[0][key].as_array().map(Vec::len);
+    assert_eq!(count("positional"), Some(2), "{text}");
+    assert_eq!(count("mapping"), Some(1), "{text}");
+    assert_eq!(sites[0]["arguments"]["to"], "mallory", "{text}");
+    assert_eq!(sites[0]["literal"], false, "{text}");
+    assert_eq!(sites[0]["redacted"], true, "{text}");
+}
+
 /// Criterion 4: `callgate replay` says of a run with the record what it says
 /// of one without: it ended `denied` and no worker ever ran it, so it kept
 /// no output to compare a replay with. No worker starts and no call is made.
