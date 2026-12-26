@@ -1109,3 +1109,162 @@ def test_ben_005_env_a_runs_qemu_has_no_default_devices_and_a_sandbox(tmp_path: 
     assert argv[argv.index("-sandbox") + 1] == (
         "on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny"
     ), argv
+
+
+# ---- tester 2's delta read of PR #543: C1, T1, T4 and N4 -----------------------------------
+
+
+def kill_loop(
+    tmp_path: Path, found: int
+) -> tuple[subprocess.CompletedProcess[str], dict[str, list[list[str]]], Path]:
+    """The boot script's kill loop (`vm.KILLS`) with stand-ins for `pgrep`,
+    `runuser`, `sleep` and `systemctl` on PATH: `pgrep` finds a process of
+    the user it is asked about for its first `found` calls, then none. What
+    the loop did, each tool's calls, and where it wrote its console line."""
+    tools = tmp_path / "tools"
+    log = tmp_path / "calls.jsonl"
+    logs = (
+        "import json\n"
+        f"with open({str(log)!r}, 'a') as f:\n"
+        "    f.write(json.dumps([os.path.basename(sys.argv[0]), sys.argv[1:]]) + '\\n')\n"
+    )
+    stand_in(
+        tools,
+        "pgrep",
+        logs
+        + f"made = [json.loads(line)[0] for line in open({str(log)!r})].count('pgrep')\n"
+        + f"sys.exit(0 if made <= {found} else 1)",
+    )
+    for name in ("runuser", "sleep", "systemctl"):
+        stand_in(tools, name, logs + "sys.exit(0)")
+    console = tmp_path / "console"
+    done = subprocess.run(
+        ["sh", "-c", vm().KILLS],
+        env={"PATH": f"{tools}:/usr/bin:/bin", "console": str(console)},
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    calls: dict[str, list[list[str]]] = {}
+    for line in log.read_text().splitlines() if log.exists() else []:
+        name, args = json.loads(line)
+        calls.setdefault(name, []).append(args)
+    return done, calls, console
+
+
+KILL = ["-u", "conformance", "--", "kill", "-s", "KILL", "--", "-1"]
+
+
+def test_ben_005_env_the_kill_loop_kills_every_process_of_conformance_until_none_is_left(
+    tmp_path: Path,
+) -> None:
+    assert vm().KILLS in vm().BOOT_SCRIPT
+    done, calls, _ = kill_loop(tmp_path, found=2)
+    assert done.returncode == 0, done.stderr
+    assert calls["pgrep"] == [["-u", "conformance"]] * 3, calls
+    assert calls["runuser"] == [KILL] * 2, calls
+    assert "systemctl" not in calls, calls
+
+
+def test_ben_005_env_a_process_that_outlives_20_kills_powers_the_vm_off_with_no_result(
+    tmp_path: Path,
+) -> None:
+    done, calls, console = kill_loop(tmp_path, found=10**6)
+    assert done.returncode != 0, done.stderr
+    assert calls["runuser"] == [KILL] * 20, len(calls["runuser"])
+    assert calls["systemctl"] == [["poweroff"]], calls
+    assert "outlived 20 kills" in console.read_text()
+
+
+def test_ben_005_env_the_build_boot_masks_cron() -> None:
+    # A cron job of `conformance` could start after the kill loop (C1 of
+    # tester 2's delta read): cron is masked in the image.
+    text = vm().user_data(vm().pins())
+    boot = text.split("bootcmd:", 1)[1].split("\n" + "runcmd:", 1)[0]
+    assert re.search(r"systemctl.*mask.*--now.*cron\.service", boot), boot
+
+
+def test_ben_005_env_a_console_that_cannot_be_kept_is_said(tmp_path: Path) -> None:
+    # The VM's console goes to `vm-serial.log` exactly: a directory there
+    # is an error, said, and the run still gives its own code (T4).
+    qemu = stand_in(
+        tmp_path / "bin",
+        "qemu",
+        RESULTS_OF
+        + "serial = next(a[5:] for a in sys.argv if a.startswith('file:'))\n"
+        + "open(serial, 'w').write('the console\\n')\n"
+        + "os.mkdir(os.path.join(results, 'vm-serial.log'))\n"
+        + "open(os.path.join(results, 'exit-code'), 'w').write('0\\n')\n"
+        + "sys.exit(0)",
+    )
+    qemu_img = stand_in(tmp_path / "bin", "qemu-img", QEMU_IMG)
+    done = subprocess.run(
+        run_command(tmp_path),
+        capture_output=True,
+        text=True,
+        env=environment(tmp_path, qemu, qemu_img),
+        cwd=ROOT,
+        timeout=60,
+    )
+    assert done.returncode == 0, done.stderr
+    assert "the VM's console was not kept (EISDIR)" in done.stderr, done.stderr
+    assert "Traceback" not in done.stderr, done.stderr
+
+
+def test_ben_005_env_a_host_input_that_cannot_be_measured_is_refused(tmp_path: Path) -> None:
+    fd = os.open(tmp_path, os.O_RDONLY)
+    for level in range(20):
+        name = f"{level:02d}" + "d" * 248
+        os.mkdir(name, dir_fd=fd)
+        below = os.open(name, os.O_RDONLY, dir_fd=fd)
+        os.close(fd)
+        fd = below
+    os.close(fd)
+    with pytest.raises(vm().Refused, match="ENAMETOOLONG"):
+        vm().size_of([tmp_path])
+
+
+def test_ben_005_env_a_build_whose_cache_has_a_comma_fetches_nothing(tmp_path: Path) -> None:
+    cache = tmp_path / "ca,che"
+    qemu_img = stand_in(tmp_path / "bin", "qemu-img", QEMU_IMG)
+    env = {
+        "PATH": os.environ.get("PATH", ""),
+        "HOME": str(tmp_path / "home"),
+        "XDG_CACHE_HOME": str(cache),
+        "CONFORMANCE_QEMU_IMG": str(qemu_img),
+        "QEMU_IMG_LOG": str(tmp_path / "qemu-img.log"),
+        "CONFORMANCE_VM_FREE_BYTES": str(100 * GIB),
+        # Were the check made after the fetch, the fetch fails here at once.
+        "HTTPS_PROXY": "http://127.0.0.1:9",
+        "https_proxy": "http://127.0.0.1:9",
+    }
+    done = subprocess.run(
+        [sys.executable, "-m", "callgate_conformance.vm", "build"],
+        capture_output=True,
+        text=True,
+        env=env,
+        cwd=ROOT,
+        timeout=60,
+    )
+    assert done.returncode == 2, done.stderr
+    assert "comma" in done.stderr and str(cache) in done.stderr, done.stderr
+    assert not (cache / "callgate-conformance" / "base").exists(), "the build fetched"
+    assert not (tmp_path / "qemu-img.log").exists()
+
+
+def test_ben_005_env_an_exit_code_of_255_is_the_runs_own(tmp_path: Path) -> None:
+    qemu = stand_in(
+        tmp_path / "bin",
+        "qemu",
+        RESULTS_OF + "open(os.path.join(results, 'exit-code'), 'w').write('255\\n')\nsys.exit(0)",
+    )
+    qemu_img = stand_in(tmp_path / "bin", "qemu-img", QEMU_IMG)
+    done = subprocess.run(
+        run_command(tmp_path),
+        capture_output=True,
+        text=True,
+        env=environment(tmp_path, qemu, qemu_img),
+        cwd=ROOT,
+        timeout=60,
+    )
+    assert done.returncode == 255, done.stderr
