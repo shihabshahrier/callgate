@@ -15,6 +15,14 @@
 //! `app_001_a_sites_shown_arguments_are_what_its_script_wrote_by_kind`, over
 //! the shown form's shape: `arguments` for keywords, and `positional` and
 //! `mapping`, each a list of `{"value", "dynamic"}`.
+//!
+//! EXE-005's type check refuses a positional argument before anything
+//! runs, so no checked script reaches the preview with one. #403's rules
+//! for positions are the fail-open path's (the architect's ruling
+//! 8083816106 on #251): each test of a position runs its scripts
+//! unchecked, by a checker that cannot start ([`Check::Unchecked`]), and
+//! checks that the run's `type_check` record says so. A `**mapping` is not
+//! refused, so the mapping cases run checked.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -33,7 +41,10 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 
 use crate::approval_flows::Setup as Keys;
-use crate::support::{Run, callgate_with_env, journal_entries};
+use crate::support::{
+    Run, TYPECHECK_ENV, absent_checker, assert_scripts_ran_unchecked, callgate_with_env,
+    journal_entries,
+};
 
 const LIMIT: Duration = Duration::from_secs(60);
 
@@ -95,9 +106,21 @@ reason  = "A y needs a person."
     )
 }
 
+/// Whether a test's scripts meet the type check (EXE-005).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Check {
+    /// `serve` finds its checker, as it is installed.
+    Checked,
+    /// `serve` cannot start a checker ([`absent_checker`]), so each script
+    /// fails open, `crash`, and runs unchecked; every run of
+    /// [`Setup::requests`] checks that the journal says so.
+    Unchecked,
+}
+
 struct Setup {
     dir: tempfile::TempDir,
     svc: StdioMock,
+    check: Check,
 }
 
 impl Setup {
@@ -121,7 +144,16 @@ impl Setup {
             args = svc.args(),
         );
         callgate_testkit::home::write_config(&dir.path().join("callgate.toml"), &config);
-        Setup { dir, svc }
+        Setup {
+            dir,
+            svc,
+            check: Check::Checked,
+        }
+    }
+
+    /// This setup, its scripts meeting the type check as `check` says.
+    fn checking(self, check: Check) -> Setup {
+        Setup { check, ..self }
     }
 
     fn path(&self) -> &Path {
@@ -149,6 +181,9 @@ impl Setup {
             .kill_on_drop(true);
         for (key, value) in Keys::env() {
             command.env(key, value);
+        }
+        if self.check == Check::Unchecked {
+            command.env(TYPECHECK_ENV, absent_checker(self.path()));
         }
         command
     }
@@ -185,7 +220,9 @@ impl Setup {
 
     /// Runs `code` and answers each request `approvals watch --json` prints
     /// with the next of `answers` (`approve` or `deny`), and any request
-    /// past them with `deny`: every request, and the script's answer.
+    /// past them with `deny`: every request, and the script's answer. With
+    /// [`Check::Unchecked`], it also checks that every script run so far
+    /// ran unchecked, `crash`.
     async fn requests(&self, code: &str, answers: &[&str]) -> (Vec<Value>, Value) {
         let (child, client) = self.serve().await;
         let mut watch = self
@@ -226,6 +263,9 @@ impl Setup {
         drop(client);
         if tokio::time::timeout(LIMIT, { child }.wait()).await.is_err() {
             panic!("serve did not stop");
+        }
+        if self.check == Check::Unchecked {
+            assert_scripts_ran_unchecked(self.path()).await;
         }
         (requests, serde_json::to_value(answer).expect("json"))
     }
@@ -328,19 +368,26 @@ async fn app_001_an_ask_on_a_property_named_like_a_marker_is_certain_at_the_prev
 /// expression quoted, `dynamic("m")` (R4 of the re-check of #288), and the
 /// JSON and the record as `"dynamic(m)"`.
 #[rstest::rstest]
-#[case::position_and_property("svc.mark('pos-value', _1='kw-value')\n", "pos-value", "pos-value")]
+#[case::position_and_property(
+    "svc.mark('pos-value', _1='kw-value')\n",
+    "pos-value",
+    "pos-value",
+    Check::Unchecked
+)]
 #[case::mapping_and_property(
     "m = {'to': 'c'}\nsvc.mark(**m, __='kw-value')\n",
     "dynamic(m)",
-    "dynamic(\"m\")"
+    "dynamic(\"m\")",
+    Check::Checked
 )]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_001_a_site_with_a_marker_and_a_property_named_like_it_shows_both(
     #[case] code: &str,
     #[case] other: &str,
     #[case] other_in_text: &str,
+    #[case] check: Check,
 ) {
-    let setup = Setup::new(ASK_EVERY_MARK);
+    let setup = Setup::new(ASK_EVERY_MARK).checking(check);
     let (item, request) = setup.plan_item(code).await;
     let records = setup.approval_records().await;
     let shown = item.to_string();
@@ -368,15 +415,21 @@ async fn app_001_a_site_with_a_marker_and_a_property_named_like_it_shows_both(
 /// the value. So what is hashed differs too. Before #403 each pair shows
 /// as one argument keyed `#1` or `**`.
 #[rstest::rstest]
-#[case::position("svc.mark('v-1')\n", "svc.mark(_1='v-1')\n", "v-1")]
-#[case::mapping("svc.mark(**{'to': 'v-2'})\n", "svc.mark(__={'to': 'v-2'})\n", "v-2")]
+#[case::position("svc.mark('v-1')\n", "svc.mark(_1='v-1')\n", "v-1", Check::Unchecked)]
+#[case::mapping(
+    "svc.mark(**{'to': 'v-2'})\n",
+    "svc.mark(__={'to': 'v-2'})\n",
+    "v-2",
+    Check::Checked
+)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_001_a_marker_and_a_property_named_like_it_are_shown_apart(
     #[case] marker: &str,
     #[case] property: &str,
     #[case] value: &str,
+    #[case] check: Check,
 ) {
-    let setup = Setup::new(ASK_EVERY_MARK);
+    let setup = Setup::new(ASK_EVERY_MARK).checking(check);
     let (by_marker, marker_request) = setup.plan_item(marker).await;
     let (by_property, property_request) = setup.plan_item(property).await;
     assert_ne!(
@@ -414,10 +467,13 @@ async fn app_001_a_marker_and_a_property_named_like_it_are_shown_apart(
 /// override and 300 characters shows in `positional` or `mapping` exactly
 /// as the same value shows as the keyword `to` of a site the plan lists.
 #[rstest::rstest]
-#[case::position("positional")]
-#[case::mapping("mapping")]
+#[case::position("positional", Check::Unchecked)]
+#[case::mapping("mapping", Check::Checked)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn app_001_a_position_or_a_mapping_is_shown_as_a_keyword_is(#[case] kind: &str) {
+async fn app_001_a_position_or_a_mapping_is_shown_as_a_keyword_is(
+    #[case] kind: &str,
+    #[case] check: Check,
+) {
     // The script's literal escapes U+202E, so the value holds the character.
     let value = format!("'\\u202e{}'", long());
     let (unnamed_code, keyword_code) = if kind == "positional" {
@@ -431,7 +487,7 @@ async fn app_001_a_position_or_a_mapping_is_shown_as_a_keyword_is(#[case] kind: 
             format!("svc.mark(to={{'to': {value}}})\n"),
         )
     };
-    let setup = Setup::new(ASK_EVERY_MARK);
+    let setup = Setup::new(ASK_EVERY_MARK).checking(check);
     let (unnamed, _) = setup.plan_item(&unnamed_code).await;
     let (keyword, _) = setup.plan_item(&keyword_code).await;
     // Both sites are listed, not bound: neither is shown whole.
@@ -711,7 +767,9 @@ async fn site_shows_what_was_written(
     let literal = wrote.literal();
     let keywords = Value::Object(wrote.keywords.clone());
     let binds = literal && callgate_gate::approvals::plan_binds_whole(&keywords);
-    let setup = Setup::serving(ASK_EVERY_MARK, &scenario);
+    // Unchecked, since the type check refuses a call with a position (the
+    // architect's ruling 8083816106 on #251).
+    let setup = Setup::serving(ASK_EVERY_MARK, &scenario).checking(Check::Unchecked);
     let (requests, answer) = setup
         .requests(&code, &[if binds { "approve" } else { "deny" }])
         .await;
@@ -986,11 +1044,14 @@ async fn app_001_a_calls_request_offers_a_property_named_like_a_marker(
 
 /// A position or a mapping is never offered.
 #[rstest::rstest]
-#[case::position("svc.mark('k', to='c')\n")]
-#[case::mapping("svc.mark(**{'to': 'k'})\n")]
+#[case::position("svc.mark('k', to='c')\n", Check::Unchecked)]
+#[case::mapping("svc.mark(**{'to': 'k'})\n", Check::Checked)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn app_001_a_position_or_a_mapping_is_never_offered(#[case] code: &str) {
-    let setup = Setup::new(ASK_EVERY_MARK);
+async fn app_001_a_position_or_a_mapping_is_never_offered(
+    #[case] code: &str,
+    #[case] check: Check,
+) {
+    let setup = Setup::new(ASK_EVERY_MARK).checking(check);
     let (item, _) = setup.plan_item(code).await;
     let offered = item["offer"].as_object().cloned().unwrap_or_default();
     assert!(
@@ -1009,7 +1070,7 @@ async fn app_001_a_position_or_a_mapping_is_never_offered(#[case] code: &str) {
 /// `(left free: "#1")`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_001_a_long_position_is_never_named_left_free() {
-    let setup = Setup::new(ASK_EVERY_MARK);
+    let setup = Setup::new(ASK_EVERY_MARK).checking(Check::Unchecked);
     let (item, request) = setup
         .plan_item(&format!("svc.mark('{}', to='c')\n", long()))
         .await;
@@ -1072,5 +1133,45 @@ async fn app_001_a_property_named_like_a_position_with_a_cut_literal_makes_a_pla
     assert_eq!(
         item["offer"], control["offer"],
         "the site with `#1` cut offers what the site with `to` cut does not:\n{item}\n{control}"
+    );
+}
+
+// --- EXE-005: the checked path refuses a position first ------------------------------------
+
+/// EXE-005, the checked path (the architect's ruling 8083816106 on #251):
+/// the position script of `app_001_a_position_or_a_mapping_is_never_offered`,
+/// with the checker present, is refused `type_error` before anything runs.
+/// No approval request is made, nothing is sent and no `approval` record is
+/// written. The journal has no `type_check` record, since the script was
+/// checked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exe_005_a_position_is_refused_before_the_plan_preview() {
+    let setup = Setup::new(ASK_EVERY_MARK);
+    let (requests, answer) = setup.requests("svc.mark('k', to='c')\n", &[]).await;
+    assert!(
+        requests.is_empty(),
+        "a request was made: {requests:?}\n{answer}"
+    );
+    let result: rmcp::model::CallToolResult =
+        serde_json::from_value(answer.clone()).expect("a tool result");
+    let answer = callgate_testkit::model::Answer::Result(result);
+    assert_eq!(
+        answer.error_code().as_deref(),
+        Some("type_error"),
+        "{answer:?}"
+    );
+    assert!(
+        answer.text().contains("takes keyword arguments only"),
+        "{}",
+        answer.text()
+    );
+    assert!(setup.received().is_empty(), "{:?}", setup.received());
+    assert!(setup.approval_records().await.is_empty());
+    let entries = journal_entries(setup.path()).await;
+    assert!(
+        !entries
+            .iter()
+            .any(|e| e.kind == callgate_journal::EntryKind::TypeCheck),
+        "the script was checked, so no type_check record: {entries:?}"
     );
 }
