@@ -7818,6 +7818,8 @@ mod tests {
             },
             literal: true,
             dynamic: Vec::new(),
+            position_names: Vec::new(),
+            parameters: Vec::new(),
         };
         let summary = callgate_gate::approvals::PlanSummary {
             sites_total: 1,

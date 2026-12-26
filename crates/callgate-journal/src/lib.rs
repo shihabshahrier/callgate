@@ -87,7 +87,7 @@ pub use suspended::{
 use chain::{entry_hash, hex, hex_sha256};
 
 /// What redaction leaves in place of a value.
-const REDACTED: &str = "[redacted]";
+pub const REDACTED: &str = "[redacted]";
 
 /// Default of [`JournalConfig::queue_capacity`] (`[journal] queue_capacity`).
 pub const DEFAULT_QUEUE_CAPACITY: usize = 10_000;
@@ -866,6 +866,11 @@ pub struct SiteRecord {
     /// Its `**mapping` arguments, in order, as
     /// [`positional`](Self::positional) says.
     pub mapping: Vec<Value>,
+    /// Whether the request showed one of its positions or mappings
+    /// redacted, by a path or as a loaded secret (#512): its record says
+    /// `redacted: true`, since what it keeps of them is what the request
+    /// showed.
+    pub redacted: bool,
 }
 
 /// Arguments with something to redact, and no journal MAC key to bind
@@ -1844,6 +1849,19 @@ impl Journal {
         &self,
         arguments: &Value,
     ) -> Result<(Value, BoundArgs, std::collections::BTreeMap<String, String>), NoMacKey> {
+        let (shown, redacted, keys) = self.shown_arguments_keyed(arguments);
+        let (shown, args) = bound_by(&self.config, arguments, shown, redacted)?;
+        Ok((shown, args, keys))
+    }
+
+    /// `arguments` redacted as [`bind_arguments_keyed`](Self::bind_arguments_keyed)
+    /// redacts them, whether anything was, and the name each top-level key
+    /// has in them, with no binding, so no MAC key is needed: how a plan
+    /// site's position or mapping is shown, which nothing binds (#512).
+    pub fn shown_arguments_keyed(
+        &self,
+        arguments: &Value,
+    ) -> (Value, bool, std::collections::BTreeMap<String, String>) {
         let (by_path, by_paths) = redact(arguments, &self.config.redact);
         let (shown, names) = match &self.config.values {
             Some(values) => values.redact_keyed(&by_path),
@@ -1860,8 +1878,15 @@ impl Journal {
             .as_object()
             .map(|map| map.keys().cloned().zip(names).collect())
             .unwrap_or_default();
-        let (shown, args) = bound_by(&self.config, arguments, shown, redacted)?;
-        Ok((shown, args, keys))
+        (shown, redacted, keys)
+    }
+
+    /// Whether any `[journal] redact` path is configured. The paths name a
+    /// call's arguments, and none names a tool, so each could apply to any
+    /// tool's arguments: a plan site's position that has no name is shown
+    /// redacted when there is one (#512, criterion 2).
+    pub fn redacts_paths(&self) -> bool {
+        !self.config.redact.is_empty()
     }
 
     /// Records that a run started. Does not wait for the store; waits only
@@ -3480,6 +3505,20 @@ impl Writer {
         redact_arguments(&self.config, arguments)
     }
 
+    /// `value` with the loaded secret values in it redacted, and whether
+    /// anything was: no path, since a path names a call's arguments, and
+    /// `value` is not their root (#512).
+    fn redact_values(&self, value: &Value) -> (Value, bool) {
+        match &self.config.values {
+            Some(values) => {
+                let shown = values.redact(value);
+                let redacted = shown != *value;
+                (shown, redacted)
+            }
+            None => (value.clone(), false),
+        }
+    }
+
     /// An `approval` record's data: its text and each item's arguments
     /// redacted, and an item's arguments hash a MAC when anything in them
     /// was, as a call record's.
@@ -3535,14 +3574,23 @@ impl Writer {
                     data["literal"] = json!(site.literal);
                     // A site's positions and mappings, apart from its
                     // keywords (#403); a site with none records as before.
-                    // Each value goes through the write-time redaction as
-                    // `arguments` do, and `redacted` says so (item 1 of the
-                    // architect's source read of #509). They come from the
-                    // stored row as it is, so an entry may be any JSON
+                    // The request showed them redacted by the paths: a
+                    // position as the property its stub names, a mapping
+                    // with its keys as the arguments' names (#512). Here
+                    // each value goes through the loaded secret values
+                    // again, as `arguments` do, and `redacted` says when
+                    // either redacted one (item 1 of the architect's source
+                    // read of #509). No path runs here: a path names a
+                    // call's arguments, and neither an entry nor its value
+                    // is their root (the ruling on #512). They come from
+                    // the stored row as it is, so an entry may be any JSON
                     // value: an object has its `value` redacted, then goes
-                    // through the redaction whole, so a secret under any
-                    // other key is not kept either; any other entry is
-                    // redacted whole (B of the delta read, and its answer).
+                    // through the values whole, so a secret under any other
+                    // key is not kept either; any other entry is redacted
+                    // whole (B of the delta read of #509, and its answer).
+                    if site.redacted {
+                        data["redacted"] = json!(true);
+                    }
                     for (key, entries) in
                         [("positional", &site.positional), ("mapping", &site.mapping)]
                     {
@@ -3554,17 +3602,17 @@ impl Writer {
                             .iter()
                             .map(|entry| {
                                 if !entry.is_object() {
-                                    let (whole, redacted) = self.redact_arguments(entry);
+                                    let (whole, redacted) = self.redact_values(entry);
                                     touched |= redacted;
                                     return whole;
                                 }
                                 let mut entry = entry.clone();
                                 if let Some(value) = entry.get_mut("value") {
-                                    let (redone, redacted) = self.redact_arguments(value);
+                                    let (redone, redacted) = self.redact_values(value);
                                     touched |= redacted;
                                     *value = redone;
                                 }
-                                let (whole, redacted) = self.redact_arguments(&entry);
+                                let (whole, redacted) = self.redact_values(&entry);
                                 touched |= redacted;
                                 whole
                             })
@@ -4554,6 +4602,7 @@ mod tests {
             literal: true,
             positional: vec![json!("ghp-secret"), json!(5)],
             mapping: vec![json!("ghp-secret")],
+            redacted: false,
         };
         journal
             .approval(ApprovalRecord {
@@ -4636,6 +4685,7 @@ mod tests {
             literal: true,
             positional: vec![json!({"value": 1, "note": "ghp-secret"})],
             mapping: Vec::new(),
+            redacted: false,
         };
         journal
             .approval(ApprovalRecord {

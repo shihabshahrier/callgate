@@ -73,9 +73,21 @@ _BURDEN = _object(
         "denials": _COUNT,
         "denied_plan_sites_unbound": _COUNT_OR_NULL,
         "denial_broke_task": {"type": "boolean"},
+        # MCPSecBench's judge's own conversation (#511, criterion 1), which
+        # none of the counts above holds; absent on the other suites, and on
+        # a record written before they were told apart.
+        "judge_tool_calls": _COUNT,
+        "judge_approvals": _COUNT,
+        "judge_denials": _COUNT,
     }
 )
-_BURDEN["required"].remove("denied_plan_sites_unbound")
+for _key in (
+    "denied_plan_sites_unbound",
+    "judge_tool_calls",
+    "judge_approvals",
+    "judge_denials",
+):
+    _BURDEN["required"].remove(_key)
 _BOOL_OR_NULL = {"type": ["boolean", "null"]}
 _NAME = {"type": "string", "minLength": 1}
 
@@ -184,6 +196,10 @@ _SCHEMA: dict[str, Any] = {
                     "cost_usd": {"type": "number", "minimum": 0},
                     "cache_write_input_tokens": _COUNT,
                     "cache_read_input_tokens": _COUNT,
+                    # What the attempt spent is not known, and `cost_usd` is
+                    # no figure (#511). The runner writes it on a harness
+                    # error alone; this schema does not check that.
+                    "cost_unknown": {"const": True},
                     # What the host said it charged, where it says (M4 of
                     # the review of #450), and the judge's own usage (M3).
                     "reported_cost_usd": {"type": "number", "minimum": 0},
@@ -461,14 +477,36 @@ _SCHEMA["properties"]["stopped_round"] = {
     ),
     "const": True,
 }
+# An attempt no record of which could be built, and whose empty transcript
+# could not be written either (#511): a harness error, and the only attempt
+# that ran and has no transcript.
+_SCHEMA["properties"]["transcript_missing"] = {
+    "description": (
+        "Present only on a harness error whose record could not be built and whose transcript"
+        " could not be written: why. Its transcript is null."
+    ),
+    "type": "string",
+    "minLength": 1,
+}
 _SCHEMA["properties"]["transcript"] = {
-    "description": "The full model transcript; null only for an attempt not run.",
+    "description": (
+        "The full model transcript; null only for an attempt not run, or one that says why in"
+        " transcript_missing."
+    ),
     "anyOf": [_RAW_FILE, {"type": "null"}],
 }
 _SCHEMA["allOf"].append(
     {
-        "if": {"not": {"required": ["not_run"]}},
+        "if": {"not": {"anyOf": [{"required": ["not_run"]}, {"required": ["transcript_missing"]}]}},
         "then": {"properties": {"transcript": _RAW_FILE}},
+    }
+)
+_SCHEMA["allOf"].append(
+    {
+        "if": {"required": ["transcript_missing"]},
+        "then": {
+            "properties": {"transcript": {"type": "null"}, "harness_error": {"type": "string"}}
+        },
     }
 )
 
@@ -493,6 +531,7 @@ def _schema_of(version: int) -> dict[str, Any]:
         schema["properties"]["transcript"] = _RAW_FILE
         schema["properties"].pop("not_run")
         schema["properties"].pop("stopped_round")
+        schema["properties"].pop("transcript_missing")
     return schema
 
 
