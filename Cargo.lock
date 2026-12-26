@@ -684,6 +684,7 @@ dependencies = [
  "assert_cmd",
  "base64 0.23.1",
  "callgate",
+ "callgate-catalog",
  "callgate-gate",
  "callgate-journal",
  "callgate-policy",
