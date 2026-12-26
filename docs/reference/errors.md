@@ -390,6 +390,12 @@ It also answers a script, a `resume_run` or a `requestState` retry's replay that
 executor_unavailable: callgate is stopping, so the script did not start. Nothing ran and nothing was sent. Try again once callgate is running again.
 ```
 
+It also answers a script whose tool calls could not be read before it runs (#567): `serve` reads only a few scripts' plans at once (runtime.md, "Parsing stacks"), and no slot was free, or the read did not end, within the type check's bound, the smaller of 10 s and `wall_ms`. Nothing ran and nothing was sent, and the run ends `failed`; the same script may be run again. A read that waits or reads when `serve` begins to stop gets the text above. `details` holds `run_id`.
+
+```text
+executor_unavailable: callgate is reading as many scripts as it reads at once, so the script did not start. Nothing ran and nothing was sent. Run the script again.
+```
+
 ### type_error
 
 The script was refused before it ran (EXE-005): a call to a tool does not match the tool's stub, the same stub the script would have run with. Only calls to tools are checked: an unknown tool, an unknown, missing or mistyped argument, or a positional argument (tools take keyword arguments only). A bare tool name called as a function names the call to make instead. The text names the first mistake by line, counted from line 1 of the script as sent, and the parameters the tool expects (as many of the first 16 as fit, and how many more); its reason and next step are always whole, and when a mistake's words do not fit in what is left, they are what is cut, naming the argument at fault once (A-4 of the delta read of #251); `details` holds `run_id`, `line`, `column`, `tool`, and `errors`, every mistake as `{"line", "column", "message"}` for as many as fit in 4,096 bytes, with `errors_total`. The checker counts at most 10,000 distinct mistakes, keeping a hash of each: past that, `errors_total` is 10,001 and `errors_total_at_least` is `true` (D-4 of the delta read of #251). No call was made.
@@ -523,6 +529,12 @@ A script's resume that had no worker within 60 seconds of its claim did not star
 
 ```text
 run_resuming: Run run_01JDA8Z0J5V3Q2F6K9M4N7P1R8 was not resumed: no worker was free to run it in time. A resumed run starts only within a bounded time of being claimed, so it never runs past its claim; nothing was run or sent from here. Call `resume_run` with run_id "run_01JDA8Z0J5V3Q2F6K9M4N7P1R8" again to get its result.
+```
+
+A plan taken up again, by a stored run's resume or by a plan's `requestState` retry, has its script's plan read again before it goes on, in one of `serve`'s few plan read slots (#567). When no slot was free, or the read did not end, within the type check's bound, nothing was run or sent, and the answer is the same: a stored run's claim is ended at once, with its records stored first, so `retry_after_ms` is 0 and the next resume may claim it; were that not possible, `retry_after_ms` is the time left on the claim. A plan's retry is told to make the same call again. Once `serve` has begun to stop, the answer is `executor_unavailable` ("callgate is stopping, so the run was not resumed.").
+
+```text
+run_resuming: Run run_01JDA8Z0J5V3Q2F6K9M4N7P1R8 was not resumed: its script could not be read again in time. A run's plan is read again before it goes on, and callgate reads only a few scripts at once; nothing was run or sent from here. Call `resume_run` with run_id "run_01JDA8Z0J5V3Q2F6K9M4N7P1R8" again to get its result.
 ```
 
 ## Downstream servers

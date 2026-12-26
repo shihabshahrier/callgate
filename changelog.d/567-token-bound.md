@@ -10,6 +10,12 @@
   each worker and each type checker run on a stack of twice what 100,000 tokens cost it at
   their costliest: 361 MiB of address space in a release build (806 MiB in a debug one),
   touched only as deep as a script goes.
+- `serve` read every script's plan on a thread of its own, with nothing to bound how many at
+  once (#567). Now it reads at most as many plans at once as the type checker has slots, at
+  most one per CPU and at most 8, and the wait for a slot and the read together stay within the
+  type check's bound, the smaller of 10 s and `wall_ms`. Past it nothing of the script runs,
+  and it is answered `executor_unavailable` (a plan taken up again: `run_resuming` with
+  `retry_after_ms` 0), so the same call may be made again.
 
 ### Changed
 
