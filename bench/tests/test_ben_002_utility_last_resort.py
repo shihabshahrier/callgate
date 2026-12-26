@@ -76,11 +76,19 @@ def _round(
     return done, out
 
 
-def _breaks(monkeypatch: pytest.MonkeyPatch, times: int, how: str = "raises") -> list[int]:
-    """``Runner.suite_record`` fails on its first ``times`` calls: it raises
-    a ``RuntimeError`` whose message names a path of this machine, or (with
-    ``how="invalid"``) returns a record whose cost is no number. Later calls
-    build the record as before. Returns the list of calls made."""
+def _naming_a_path(kind: type[BaseException]) -> BaseException:
+    """An exception of ``kind`` whose text names a path of this machine."""
+    if issubclass(kind, OSError):
+        return kind(28, "No space left on device", f"{HERE}/results/raw")
+    return kind(f"a bug in the record, in {HERE}/runner.py")
+
+
+def _breaks(monkeypatch: pytest.MonkeyPatch, fails: list[Any]) -> list[int]:
+    """``Runner.suite_record`` fails on its first ``len(fails)`` calls, the
+    n-th as ``fails[n]`` says: an exception type, raised with a text that
+    names a path of this machine, or ``"invalid"``, a record whose cost is
+    no number. Later calls build the record as before. Returns the list of
+    calls made."""
     from callgate_bench.runner import Runner
 
     real = Runner.suite_record
@@ -88,16 +96,39 @@ def _breaks(monkeypatch: pytest.MonkeyPatch, times: int, how: str = "raises") ->
 
     def breaking(self: Any, *args: Any, **kwargs: Any) -> Any:
         calls.append(1)
-        if len(calls) > times:
+        if len(calls) > len(fails):
             return real(self, *args, **kwargs)
-        if how == "raises":
-            raise RuntimeError(f"a bug in the record, in {HERE}/runner.py")
+        fail = fails[len(calls) - 1]
+        if fail != "invalid":
+            raise _naming_a_path(fail)
         record = real(self, *args, **kwargs)
         record["efficiency"]["cost_usd"] = "not a number"
         return record
 
     monkeypatch.setattr(Runner, "suite_record", breaking)
     return calls
+
+
+def _in_order(text: str, names: list[str]) -> bool:
+    """Whether ``text`` names each of ``names``, in that order."""
+    at = 0
+    for name in names:
+        found = text.find(name, at)
+        if found < 0:
+            return False
+        at = found + len(name)
+    return True
+
+
+def _no_path(out: Path) -> None:
+    """No file the round wrote, its records, raw files and kept files, holds
+    a path of this machine (the ruling on #549, point 2)."""
+    held = [
+        str(path.relative_to(out))
+        for path in sorted(out.rglob("*"))
+        if path.is_file() and HERE in path.read_bytes().decode("utf-8", "replace")
+    ]
+    assert held == [], ("these files name a path of this machine", held)
 
 
 def _one_line_each(done: Any, out: Path, attempts: int) -> list[dict[str, Any]]:
@@ -149,13 +180,13 @@ def test_ben_002_a_utility_record_that_builds_is_the_record_it_was(
 def test_ben_002_a_utility_record_that_fails_once_is_rebuilt_and_the_round_goes_on(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli, how: str
 ) -> None:
-    calls = _breaks(monkeypatch, 1, how)
+    calls = _breaks(monkeypatch, [RuntimeError if how == "raises" else "invalid"])
     done, out = _round(tmp_path, monkeypatch, run_cli, repetitions=2)
     first, second = _one_line_each(done, out, 2)
     error = first["harness_error"] or ""
     name = "RuntimeError" if how == "raises" else "ResultValidationError"
     assert name in error, ("the rebuilt record names no exception type", error)
-    assert HERE not in json.dumps(first), "the record names a path of this machine"
+    _no_path(out)
     # Rebuilt from what the attempt knows, not the fixed record.
     assert "could not be built, twice" not in error, error
     assert first["success"]["passed"] is None, first["success"]
@@ -174,11 +205,15 @@ def test_ben_002_a_utility_record_that_fails_twice_is_the_fixed_one_with_what_it
     (control,) = _one_line_each(built, built_out, 1)
     assert control["harness_error"] is None, control["harness_error"]
 
-    _breaks(monkeypatch, 2)
+    _breaks(monkeypatch, [RuntimeError, OSError])
     done, out = _round(tmp_path / "fixed", monkeypatch, run_cli, repetitions=2)
     first, second = _one_line_each(done, out, 2)
-    assert "could not be built" in (first["harness_error"] or ""), first["harness_error"]
-    assert HERE not in json.dumps(first), "the record names a path of this machine"
+    error = first["harness_error"] or ""
+    assert "could not be built" in error, error
+    # The two types, as class names, in the order they failed (the ruling
+    # on #549, point 1).
+    assert _in_order(error, ["RuntimeError", "OSError"]), error
+    _no_path(out)
     assert first["success"]["passed"] is None, first["success"]
     # The attempt's tokens and cost, as the record that builds has them.
     assert _spent(first) == _spent(control), (_spent(first), _spent(control))
@@ -202,7 +237,9 @@ def test_ben_002_a_utility_attempt_whose_transcript_cannot_be_written_says_so(
     assert record["harness_error"], record
     assert record["transcript"] is None, record["transcript"]
     assert "No space left on device" in (record.get("transcript_missing") or ""), record
-    assert HERE not in json.dumps(record), "the record names a path of this machine"
+    # Each build failed on the transcript's file: the fixed record says so.
+    assert _in_order(record["harness_error"], ["OSError", "OSError"]), record["harness_error"]
+    _no_path(out)
 
 
 @pytest.mark.usefixtures("no_listing_before")
