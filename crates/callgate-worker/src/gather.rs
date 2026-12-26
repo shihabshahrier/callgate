@@ -517,7 +517,10 @@ mod tests {
     fn exe_003_a_tree_at_the_bound_is_read_on_the_workers_stack() {
         // #495: each shape at the deepest tree the worker reads, within
         // `MAX_DEPTH`, on a thread of exactly the worker's own stack: read
-        // whole, and not refused.
+        // whole, and not refused. Since #518 the pre-scan in front refuses
+        // most of these shapes before the parse, so this reads below it
+        // (`read`): the depth bound still holds for a tree the pre-scan
+        // passes, as an error-recovery shape's can be.
         for name in DEEP {
             let code = deep(name, steps_within(name, crate::MAX_DEPTH));
             let measured = depth(&code);
@@ -526,7 +529,7 @@ mod tests {
                 "{name}: {measured} levels is not at the bound"
             );
             let read = on_stack(crate::STACK_BYTES, move || {
-                FutureCalls::of(&code).too_deep()
+                FutureCalls::read(&code).too_deep()
             });
             assert_eq!(read, None, "{name} at {measured} levels");
         }
@@ -538,13 +541,24 @@ mod tests {
         // 1 MiB: the tree's depth is named, and nothing walks or drops it
         // with recursion, so it is read on 8 MiB, the stack a worker
         // inherits from a `serve` started with the usual `ulimit -s`.
+        // Since #518 this reads below the pre-scan (`read`), and `of`
+        // refuses each one way or the other: a pre-scan bound before the
+        // parse, or the depth after it.
         for name in DEEP {
             let past = steps_within(name, crate::MAX_DEPTH) + 1;
             for code in [deep(name, past), deep(name, most_steps(name))] {
                 let measured = depth(&code);
                 assert!(measured > crate::MAX_DEPTH, "{name}: {measured}");
-                let read = on_stack(8 * 1024 * 1024, move || FutureCalls::of(&code).too_deep());
-                assert_eq!(read, Some(measured), "{name}");
+                let read = on_stack(8 * 1024 * 1024, move || {
+                    let below = FutureCalls::read(&code).too_deep();
+                    let of = FutureCalls::of(&code);
+                    (below, of.past_bound(), of.too_deep())
+                });
+                assert_eq!(read.0, Some(measured), "{name}");
+                assert!(
+                    read.1.is_some() || read.2 == Some(measured),
+                    "{name}: `of` read it: {read:?}"
+                );
             }
         }
     }

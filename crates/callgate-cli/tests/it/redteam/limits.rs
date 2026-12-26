@@ -346,9 +346,10 @@ impl Session {
     }
 
     /// Runs shape `name` of #495 at `n` steps, which must end as
-    /// `script_error`, never as a dead worker; returns the depth the answer
-    /// names, if it names one (the worker's own refusal).
-    async fn deep(&self, name: &str, n: usize) -> Option<usize> {
+    /// `script_error`, never as a dead worker; returns the refusal the
+    /// answer names, if it is one of the worker's: the depth it measured
+    /// (#495), or the plan's words for a pre-scan bound (#518).
+    async fn deep(&self, name: &str, n: usize) -> Option<Refused> {
         let ran = self.execute(&deep_script(name, n)).await;
         let text = ran.answer.text();
         assert_eq!(
@@ -357,21 +358,6 @@ impl Session {
             "{name} at {n} steps: {}",
             text.chars().take(400).collect::<String>()
         );
-        let at = text.find(" levels deep")?;
-        let digits: String = text[..at]
-            .chars()
-            .rev()
-            .take_while(char::is_ascii_digit)
-            .collect();
-        let depth: usize = digits
-            .chars()
-            .rev()
-            .collect::<String>()
-            .parse()
-            .expect("a depth");
-        // The plan's answer, in its words, with the depth and the bound
-        // (condition 5 of the ruling on #495, 8072097425): one text block,
-        // and `details` with only `run_id`.
         let callgate_testkit::model::Answer::Result(result) = &ran.answer else {
             panic!("{name} at {n} steps: not a tool result: {text}");
         };
@@ -380,17 +366,36 @@ impl Session {
             .iter()
             .filter_map(|block| block.as_text().map(|t| t.text.clone()))
             .collect();
-        assert_eq!(
-            blocks,
-            vec![format!(
-                "script_error: The script was not run: it nests too deep: its syntax tree is \
-                 {depth} levels deep, more than {}. Every script's tool calls are read before \
-                 it runs, and this one cannot be read. Split the work into smaller, simpler \
-                 scripts.",
-                callgate_worker::MAX_DEPTH
-            )],
-            "{name} at {n} steps"
-        );
+        // The first text block is the error; `text` adds the structured
+        // content after it.
+        let first = blocks.first().map_or("", String::as_str);
+        let words = first
+            .strip_prefix("script_error: The script was not run: ")?
+            .strip_suffix(
+                ". Every script's tool calls are read before it runs, and this one cannot be \
+                 read. Split the work into smaller, simpler scripts.",
+            )?;
+        let refused = if words == TOO_DEEP_WORDS {
+            Refused::TooDeep
+        } else if words == TOO_LONG_WORDS {
+            Refused::TooLong
+        } else {
+            let depth = words
+                .strip_prefix("it nests too deep: its syntax tree is ")
+                .and_then(|rest| {
+                    rest.strip_suffix(&format!(
+                        " levels deep, more than {}",
+                        callgate_worker::MAX_DEPTH
+                    ))
+                })
+                .and_then(|depth| depth.parse().ok())
+                .unwrap_or_else(|| panic!("{name} at {n} steps: not run, but why? {words}"));
+            Refused::Depth(depth)
+        };
+        // The plan's answer, in its words (condition 5 of the ruling on
+        // #495, 8072097425; #518, criterion 3): one text block, and
+        // `details` with only `run_id`.
+        assert_eq!(blocks.len(), 1, "{name} at {n} steps: {blocks:?}");
         let details = ran.answer.value().expect("structured")["details"].clone();
         assert_eq!(
             details
@@ -399,7 +404,7 @@ impl Session {
             Some(vec!["run_id".to_owned()]),
             "{name} at {n} steps: {details}"
         );
-        Some(depth)
+        Some(refused)
     }
 
     async fn stop(mut self) {
@@ -1223,16 +1228,61 @@ const DEEP_SHAPES: [&str; 12] = [
     "conditionals",
 ];
 
-/// The six shapes of valid Python, with the most steps the plan passes to
-/// the worker: 10,000 (`MAX_CHAIN`), or 200 calls (`MAX_NESTING`).
-const PLANNED: [(&str, usize); 6] = [
-    ("unary", 10_000),
-    ("calls", 200),
-    ("attributes", 10_000),
-    ("lambdas", 10_000),
-    ("not", 10_000),
-    ("conditionals", 10_000),
+/// The six shapes of valid Python. Each is run at the most steps the
+/// pre-scan passes ([`most_passed`]), which is the most the plan passes to
+/// the worker: 10,000 (the chain bound), or 200 calls (the nesting bound),
+/// as `MAX_CHAIN` and `MAX_NESTING` were before #251.
+const PLANNED: [&str; 6] = [
+    "unary",
+    "calls",
+    "attributes",
+    "lambdas",
+    "not",
+    "conditionals",
 ];
+/// The refusals of a script the worker does not run (#495, #518).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Refused {
+    /// Its tree, measured after the parse, is this deep: past `MAX_DEPTH`.
+    Depth(usize),
+    /// The pre-scan refused it before the parse, for nesting or depth: the
+    /// plan's `TooDeep`.
+    TooDeep,
+    /// The pre-scan refused it before the parse, for a chain: the plan's
+    /// `TooLong`.
+    TooLong,
+}
+
+/// The plan's words for `TooDeep` and `TooLong` (`PlanError`'s `Display`).
+const TOO_DEEP_WORDS: &str = "it nests too deep: more than 200 levels of brackets and blocks, \
+                              or a syntax tree more than 22000 levels deep";
+const TOO_LONG_WORDS: &str = "one of its statements chains more than 10000 operators";
+
+/// How the pre-scan, at the plan's bounds, refuses shape `name` at `n`
+/// steps, if it does: what the worker answers before it parses (#518).
+fn pre_scan(name: &str, n: usize) -> Option<Refused> {
+    use callgate_proto::prescan::{Bounds, Exceeded, prescan};
+    match prescan(&deep_script(name, n), &Bounds::PLAN) {
+        Ok(()) => None,
+        Err(Exceeded::Nesting | Exceeded::Depth) => Some(Refused::TooDeep),
+        Err(Exceeded::Operators | Exceeded::Postfix | Exceeded::Tokens) => Some(Refused::TooLong),
+    }
+}
+
+/// The most steps of `name`, within 1 MiB, that the pre-scan passes: the
+/// most the plan, and now the worker, read (#518).
+fn most_passed(name: &str) -> usize {
+    let (mut low, mut high) = (0, most_steps(name));
+    while low < high {
+        let mid = (low + high).div_ceil(2);
+        if pre_scan(name, mid).is_none() {
+            low = mid;
+        } else {
+            high = mid - 1;
+        }
+    }
+    low
+}
 
 /// The most steps of `name` that fit in 1 MiB.
 fn most_steps(name: &str) -> usize {
@@ -1253,29 +1303,35 @@ async fn exe_003_a_deep_script_ends_as_an_error_and_the_worker_pool_lives_on() {
     // #495: each shape of step 1's table through `execute_code`, with no
     // approval channel, so no plan reads it first and every script up to
     // 1 MiB reaches the worker:
-    // - the most steps that fit in 1 MiB: deeper than the worker reads,
-    //   and its answer names the depth;
-    // - the six valid shapes at the most steps the plan passes to the
-    //   worker on the other path (`PLANNED`): answered without a kill (in
-    //   debug, five of them killed the worker on main);
-    // - the worker's bound, found by bisection: the least steps whose
-    //   answer names a depth name one past `MAX_DEPTH` (a step adds up to
-    //   a few levels), and a step fewer is answered without one.
+    // - the most steps that fit in 1 MiB: refused. Since #518 the worker
+    //   pre-scans first, so a shape the pre-scan refuses is answered in the
+    //   plan's words for the bound, and one it passes (the error-recovery
+    //   shapes the scan cannot count) names the depth measured after the
+    //   parse;
+    // - the six valid shapes at the most steps the pre-scan passes
+    //   ([`most_passed`]): answered without a kill (in debug, five of them
+    //   killed the worker on main at the plan's most);
+    // - the worker's bound, found by bisection: the least refused steps
+    //   are where the pre-scan first refuses (a step fewer it passes), or
+    //   where the depth first passes `MAX_DEPTH` (named up to a few levels
+    //   past it, as a step adds up to a few levels); a step fewer is run.
     // Every answer is `script_error`, serve's log names no worker that
     // stopped, and the next script runs.
     let setup = Setup::new("wall_ms = 60000", 100);
     let session = setup.serve().await;
     session.good("print('warm')", "warm").await;
     let most_depth = callgate_worker::MAX_DEPTH;
+    let past = |refused: Option<Refused>| matches!(refused, Some(Refused::Depth(depth)) if depth > most_depth);
     for name in DEEP_SHAPES {
-        let named = session.deep(name, most_steps(name)).await;
-        assert!(
-            named.is_some_and(|depth| depth > most_depth),
-            "{name} at 1 MiB names {named:?}"
-        );
+        let most = most_steps(name);
+        let named = session.deep(name, most).await;
+        match pre_scan(name, most) {
+            Some(refused) => assert_eq!(named, Some(refused), "{name} at 1 MiB"),
+            None => assert!(past(named), "{name} at 1 MiB names {named:?}"),
+        }
         // Each step adds a level at least, so the bound is within
         // `MAX_DEPTH` + 1 steps.
-        let (mut low, mut high) = (1, (most_depth + 1).min(most_steps(name)));
+        let (mut low, mut high) = (1, (most_depth + 1).min(most));
         while low < high {
             let mid = (low + high) / 2;
             if session.deep(name, mid).await.is_some() {
@@ -1285,22 +1341,30 @@ async fn exe_003_a_deep_script_ends_as_an_error_and_the_worker_pool_lives_on() {
             }
         }
         let first = session.deep(name, low).await;
-        assert!(
-            first.is_some_and(|depth| depth > most_depth && depth <= most_depth + 25),
-            "{name}: the least steps that name a depth, {low}, name {first:?}"
-        );
+        match pre_scan(name, low) {
+            Some(refused) => {
+                assert_eq!(first, Some(refused), "{name} at {low} steps");
+                assert_eq!(pre_scan(name, low - 1), None, "{name}: the pre-scan refused first at fewer steps");
+            }
+            None => assert!(
+                matches!(first, Some(Refused::Depth(depth)) if depth > most_depth && depth <= most_depth + 25),
+                "{name}: the least steps refused, {low}, name {first:?}"
+            ),
+        }
         assert_eq!(
             session.deep(name, low - 1).await,
             None,
-            "{name}: {} steps name a depth",
+            "{name}: {} steps are refused",
             low - 1
         );
     }
-    for (name, steps) in PLANNED {
+    for name in PLANNED {
+        let steps = most_passed(name);
+        assert!(steps >= 200, "{name}: the pre-scan passes {steps} steps");
         assert_eq!(
             session.deep(name, steps).await,
             None,
-            "{name} at the plan's most, {steps} steps"
+            "{name} at the most the pre-scan passes, {steps} steps"
         );
     }
     session.good("print('next')", "next").await;
@@ -1320,16 +1384,20 @@ async fn exe_003_a_deep_script_ends_as_an_error_whatever_stack_serve_was_given()
     // which it inherits. With 1 MiB, the valid shapes near the bound (20,000
     // steps; 10,000 calls) and at the plan's most are answered as
     // `script_error`, as on 8 MiB, and no worker stops. On main, a worker
-    // with 8 MiB stopped at 7,934 calls in debug.
+    // with 8 MiB stopped at 7,934 calls in debug. Since #518 the pre-scan
+    // refuses the shapes near the bound before the parse.
     let setup = Setup::new("wall_ms = 60000", 100);
     let session = setup.serve_in(None, Some(1024)).await;
     session.good("print('warm')", "warm").await;
-    for (name, planned) in PLANNED {
+    for name in PLANNED {
         let near = if name == "calls" { 10_000 } else { 20_000 };
-        for steps in [planned, near] {
+        for steps in [most_passed(name), near] {
+            // Since #518, past the pre-scan's bounds the worker refuses
+            // before the parse, in the plan's words; within them it runs
+            // the script.
             assert_eq!(
                 session.deep(name, steps).await,
-                None,
+                pre_scan(name, steps),
                 "{name} at {steps} steps"
             );
         }
