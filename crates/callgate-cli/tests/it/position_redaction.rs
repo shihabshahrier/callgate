@@ -16,8 +16,10 @@
 //! A positional call is a type error once the type check runs (EXE-005,
 //! #251), and that check fails open: a script it cannot check runs, and its
 //! plan request goes out. So each `serve` here has a checker that cannot
-//! start (`CALLGATE_TYPECHECK`), which is the path where what a preview
-//! shows of a position still reaches a person.
+//! start ([`absent_checker`]), which is the path where what a preview shows
+//! of a position still reaches a person, and each test asserts its script
+//! ran unchecked for that cause, `crash` ([`assert_scripts_ran_unchecked`];
+//! the architect's ruling 8083816106 on #251).
 //!
 //! Before #512 a position is redacted as if it were the arguments' root:
 //! `auth.login('alice', 'hunter2')` with `redact = ["args.password"]` shows
@@ -28,7 +30,7 @@
 //! (text and `--json`) is the one that shows a pending request. Criterion 7
 //! (docs) has no test here.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -46,7 +48,10 @@ use tokio::process::{Child, Command};
 
 use crate::approval_flows::{Setup as Keys, free_port, receiver, script_in_background, stop};
 use crate::approval_mcp::{answering_client, input_required, object, once};
-use crate::support::{Run, callgate_with_env, journal_entries};
+use crate::support::{
+    Run, TYPECHECK_ENV, absent_checker, assert_scripts_ran_unchecked, callgate_with_env,
+    journal_entries,
+};
 
 const LIMIT: Duration = Duration::from_secs(60);
 
@@ -148,12 +153,6 @@ impl Setup {
         self.dir.path()
     }
 
-    /// Where `CALLGATE_TYPECHECK` points: no file, so no checker starts
-    /// and each script runs unchecked (see the module's comment).
-    fn no_checker(&self) -> PathBuf {
-        self.path().join("no-typecheck")
-    }
-
     fn callgate(&self, args: &[&str]) -> Run {
         callgate_with_env(self.path(), self.path(), &Keys::env(), args)
     }
@@ -170,7 +169,7 @@ impl Setup {
             .env("TMPDIR", dir)
             .env("XDG_CONFIG_HOME", dir.join(".config"))
             .env("XDG_DATA_HOME", dir.join(".local/share"))
-            .env("CALLGATE_TYPECHECK", self.no_checker())
+            .env(TYPECHECK_ENV, absent_checker(self.path()))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -246,6 +245,7 @@ impl Setup {
         let _ = watch.start_kill();
         let _ = watch.wait().await;
         stop(child, client).await;
+        assert_scripts_ran_unchecked(self.path()).await;
         let answer = serde_json::to_value(crate::approval_flows::text(&answer)).expect("json");
         assert_eq!(requests.len(), 1, "{requests:?}\n{answer}");
         let request = requests.remove(0);
@@ -500,6 +500,7 @@ async fn app_001_a_named_positions_secret_is_not_in_the_callback_body() {
     let body = receiver.delivery(1).await.body;
     script.abort();
     stop(child, client).await;
+    assert_scripts_ran_unchecked(setup.path()).await;
     let body = String::from_utf8(body).expect("a UTF-8 body");
     let request: Value = serde_json::from_str(&body).expect("a JSON body");
     assert_eq!(request["kind"], "plan", "{request}");
@@ -522,6 +523,7 @@ async fn app_001_a_named_positions_secret_is_not_in_the_mcp_form() {
         .with_arguments(object(json!({"code": by_position()})));
     let asked = input_required(once(&client, execute).await);
     stop(child, client).await;
+    assert_scripts_ran_unchecked(setup.path()).await;
     let form = serde_json::to_string(&asked).expect("json");
     assert!(
         form.contains("requestedSchema") && form.contains("alice"),
