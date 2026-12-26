@@ -901,8 +901,19 @@ const LITERAL_571: &str = "hunter2-571";
 /// The five places one plan request's site is shown: the approval text,
 /// the callback's body, the MCP form, the stored request and the journal's
 /// `approval` record, each as text, all from the one request `code` makes,
-/// with `[journal] redact = redact`, and the item's sealed detail.
+/// with `[journal] redact = redact`, and the item's sealed detail. The
+/// site is `login`'s.
 async fn five_places(redact: &[&str], code: &str) -> (Vec<(&'static str, String)>, Value) {
+    five_places_at("login", redact, code).await
+}
+
+/// [`five_places`] for a site of the tool `tool`, which each place must
+/// name.
+async fn five_places_at(
+    tool: &str,
+    redact: &[&str],
+    code: &str,
+) -> (Vec<(&'static str, String)>, Value) {
     let receiver = receiver(0).await;
     let listen = format!("127.0.0.1:{}", free_port());
     let setup = Setup::new(
@@ -968,7 +979,7 @@ async fn five_places(redact: &[&str], code: &str) -> (Vec<(&'static str, String)
     // nothing of it cannot pass.
     for (place, shown) in &places {
         assert!(
-            shown.contains("login"),
+            shown.contains(tool),
             "{place} does not show the site: {shown}"
         );
     }
@@ -1010,6 +1021,7 @@ async fn app_001_a_literal_inside_a_dynamic_mapping_is_redacted_everywhere() {
     assert_eq!(mapping.len(), 1, "{detail}");
     assert_eq!(mapping[0]["value"], REDACTED, "{detail}");
     assert_eq!(detail["unkeyed_redacted"], true, "{detail}");
+    record_says_redacted(&places);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1080,3 +1092,43 @@ async fn app_001_a_literal_in_any_shape_of_dynamic_argument_is_redacted(
 /// The long name's row: a name of 300 characters, past the shown cut of
 /// 256, then the literal.
 const LONG_NAME_ROW: &str = "{'id': LONG, 'password': 'LIT'}";
+
+/// The journal's `approval` record, among `places`, says its one item was
+/// redacted (#512's mark, from the sealed `unkeyed_redacted`).
+fn record_says_redacted(places: &[(&str, String)]) {
+    let (_, record) = places
+        .iter()
+        .find(|(place, _)| *place == "the journal's approval record")
+        .expect("the record among the places");
+    let record: Value = serde_json::from_str(record).expect("the record's JSON");
+    assert_eq!(record["items"][0]["redacted"], true, "{record}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_001_a_literal_inside_a_dynamic_named_position_is_redacted_everywhere() {
+    // Point 6 of the design note on #571: `login`'s first position is
+    // `user` by its stub, so `args.user.password` reaches below it as it
+    // does below the keyword.
+    let code =
+        format!("n = len('ab')\nauth.login({{'id': n, 'password': '{LITERAL_571}'}}, str(n))\n");
+    let (places, data) = five_places(&["args.user.password"], &code).await;
+    literal_nowhere(&places);
+    let detail = sealed_detail(&data);
+    assert_eq!(detail["positional"][0]["value"], REDACTED, "{detail}");
+    assert_eq!(detail["unkeyed_redacted"], true, "{detail}");
+    record_says_redacted(&places);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_001_a_dynamic_keyword_the_stub_renames_is_reached_by_its_property() {
+    // Condition 2 of the design check on #571: the keyword `old_secret` is
+    // `rotate`'s property `old-secret` by its stub (#399), and the site
+    // holds it under the property, so a path below the property reaches it.
+    let code = format!(
+        "n = len('ab')\nauth.rotate(old_secret={{'id': n, 'password': '{LITERAL_571}'}})\n"
+    );
+    let (places, data) = five_places_at("rotate", &["args.old-secret.password"], &code).await;
+    literal_nowhere(&places);
+    let detail = sealed_detail(&data);
+    assert_eq!(detail["arguments"]["old-secret"], REDACTED, "{detail}");
+}

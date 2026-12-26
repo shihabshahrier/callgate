@@ -6442,4 +6442,128 @@ mod tests {
             assert_eq!(detail["arguments"]["user"], REDACTED, "{name}: {detail}");
         }
     }
+
+    /// A site whose keyword `key` is dynamic, with `text` as its expression,
+    /// beside a literal `order`.
+    fn dynamic_keyword(key: &str, text: &str) -> PlanItem {
+        let mut arguments = serde_json::Map::new();
+        arguments.insert("order".to_owned(), json!("o-1"));
+        arguments.insert(key.to_owned(), json!(format!("dynamic({text})")));
+        plan_item(1, Value::Object(arguments), "once", false, &[key])
+    }
+
+    /// A site whose first position, which the stub names `user`, is
+    /// dynamic, with `text` as its expression.
+    fn named_position(text: &str) -> PlanItem {
+        let mut item = plan_item(1, json!({}), "once", false, &[]);
+        item.literal = false;
+        item.position_names = vec![Some("user".to_owned())];
+        item.site.positional = vec![Unnamed {
+            value: json!(format!("dynamic({text})")),
+            dynamic: true,
+        }];
+        item
+    }
+
+    /// A site with one dynamic `**` mapping, with `text` as its expression.
+    fn dynamic_mapping(text: &str) -> PlanItem {
+        let mut item = plan_item(1, json!({}), "once", false, &[]);
+        item.literal = false;
+        item.site.mapping = vec![Unnamed {
+            value: json!(format!("dynamic({text})")),
+            dynamic: true,
+        }];
+        item
+    }
+
+    /// What a request's detail shows for the dynamic argument of `item`,
+    /// built by [`dynamic_keyword`] (`key`), [`named_position`] or
+    /// [`dynamic_mapping`].
+    fn shown_of<'a>(detail: &'a Value, place: &str, key: &str) -> &'a Value {
+        match place {
+            "a keyword" => &detail["arguments"][key],
+            "a named position" => &detail["positional"][0]["value"],
+            _ => &detail["mapping"][0]["value"],
+        }
+    }
+
+    /// Condition 3 of the design check on #571 (the tester's ask 1): a text
+    /// is one name only when it is wholly `[A-Za-z_][A-Za-z0-9_]*`, with
+    /// nothing trimmed. Condition 1: one decision holds for a keyword, a
+    /// position the stub names and a `**` mapping, so each text is tried in
+    /// all three.
+    #[tokio::test]
+    async fn app_001_only_a_whole_ascii_name_keeps_a_dynamic_arguments_text() {
+        let hidden = ["(u)", "u.v", "u[0]", "*u", "ü", " u", "u "];
+        let kept = ["u", "_u", "u2"];
+        let cases = hidden.iter().map(|text| (*text, json!(REDACTED))).chain(
+            kept.iter()
+                .map(|text| (*text, json!(format!("dynamic({text})")))),
+        );
+        for (text, shown) in cases {
+            for (place, item) in [
+                ("a keyword", dynamic_user(text)),
+                ("a named position", named_position(text)),
+                ("a mapping", dynamic_mapping(text)),
+            ] {
+                let config = JournalConfig::default()
+                    .redact(["args.user.password"])
+                    .mac_key([5; 32]);
+                for (name, pending) in planned(config, &item).await {
+                    let detail = &pending.row.items[0].detail;
+                    assert_eq!(
+                        shown_of(detail, place, "user"),
+                        &shown,
+                        "{text:?} as {place}, {name}: {detail}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Condition 2 of the design check on #571 (the tester's ask 2): a
+    /// path's first part is compared with the property whole, part to
+    /// part, so `username` does not reach `user`, nor `user` reach
+    /// `username`. A string prefix check would.
+    #[tokio::test]
+    async fn app_001_a_path_reaches_a_dynamic_argument_by_its_whole_property() {
+        let dict = a_dict();
+        let as_text = json!(format!("dynamic({dict})"));
+        for (place, key, item, path) in [
+            (
+                "a keyword",
+                "user",
+                dynamic_keyword("user", &dict),
+                "args.username.password",
+            ),
+            (
+                "a keyword",
+                "username",
+                dynamic_keyword("username", &dict),
+                "args.user.password",
+            ),
+            (
+                "a named position",
+                "user",
+                named_position(&dict),
+                "args.username.password",
+            ),
+            (
+                "a named position",
+                "user",
+                named_position(&dict),
+                "args.use.password",
+            ),
+        ] {
+            let config = JournalConfig::default().redact([path]).mac_key([5; 32]);
+            for (name, pending) in planned(config, &item).await {
+                let detail = &pending.row.items[0].detail;
+                assert_eq!(
+                    shown_of(detail, place, key),
+                    &as_text,
+                    "{place} `{key}` under {path}, {name}: {detail}"
+                );
+            }
+        }
+    }
 }
