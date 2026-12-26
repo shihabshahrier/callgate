@@ -385,7 +385,9 @@ fn exe_003_wire_failed_limit_goes_with_kind_limit_only() {
 /// strictly. The worker is untrusted, and the host words the answer itself
 /// from the depth, so a `too_deep` failure carries exactly a depth past
 /// `tree::MAX_DEPTH`, in canonical decimal, and nothing a run would have
-/// left: no line, no output, no limit.
+/// left: no line, no output, no limit. Since #567 the deepest it takes is
+/// `tree::DEEPEST`, the deepest tree a script within the token bound can
+/// have.
 #[test]
 fn exe_001_a_too_deep_failure_is_decoded_strictly() {
     let bound = callgate_proto::tree::MAX_DEPTH;
@@ -400,7 +402,7 @@ fn exe_001_a_too_deep_failure_is_decoded_strictly() {
         .encode()
         .expect("encode")
     };
-    for depth in [bound + 1, 30_003, 1_048_576] {
+    for depth in [bound + 1, 30_003, callgate_proto::tree::DEEPEST] {
         let frame = failed(&depth.to_string(), None, "");
         let (decoded, used) = callgate_proto::decode_worker_message(&frame)
             .expect("decode")
@@ -488,6 +490,7 @@ fn exe_003_a_past_bound_failure_is_decoded_strictly() {
         (Exceeded::Operators, "operators"),
         (Exceeded::Postfix, "postfix"),
         (Exceeded::Depth, "depth"),
+        (Exceeded::Tokens, "tokens"),
     ] {
         let bound = Bounds::PLAN.of(exceeded);
         for count in [bound + 1, most] {
@@ -510,7 +513,7 @@ fn exe_003_a_past_bound_failure_is_decoded_strictly() {
         }
     }
     let past_most = format!("nesting {}", most + 1);
-    let tokens = format!("tokens {most}");
+    let tokens = format!("tokens {}", Bounds::PLAN.of(Exceeded::Tokens));
     let past_usize = format!("nesting {}0", usize::MAX);
     let refused = [
         ("nothing", failed("", None, "", None)),
@@ -520,10 +523,7 @@ fn exe_003_a_past_bound_failure_is_decoded_strictly() {
             "a bound it does not know",
             failed("brackets 201", None, "", None),
         ),
-        (
-            "a bound the worker counts none of",
-            failed(&tokens, None, "", None),
-        ),
+        ("the token bound itself", failed(&tokens, None, "", None)),
         ("the bound itself", failed("nesting 200", None, "", None)),
         ("under the bound", failed("operators 1", None, "", None)),
         ("a leading zero", failed("nesting 0201", None, "", None)),
