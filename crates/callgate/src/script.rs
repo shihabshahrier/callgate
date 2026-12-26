@@ -12238,7 +12238,13 @@ mod tests {
                 let answer = Kept::own(error_result(&store_unavailable(&run.run_id)), Vec::new());
                 assert!(
                     b.suspensions
-                        .keep_answer(&run.run_id, LOCAL_USER, &b_row.held(), &answer)
+                        .keep_answer(
+                            &run.run_id,
+                            LOCAL_USER,
+                            &b_row.held(),
+                            &answer,
+                            &crate::suspend::EndStored::assumed()
+                        )
                         .await,
                     "B kept nothing"
                 );
@@ -14349,7 +14355,7 @@ mod tests {
     ///
     /// The first claimer ends the run while the store refuses the group
     /// that holds its end, and no other claim has the row. Its caller gets
-    /// the end's answer (`code`, when given), not a lost claim's. The row
+    /// the end's answer (`code`, when the end records one), not a lost claim's. The row
     /// stays, keeps no answer, and its lease is over; nothing of the end
     /// is stored, and no denial is counted. The next claimer, the store
     /// taking ends again, ends the run with the same answer, and the chain
@@ -14398,11 +14404,12 @@ mod tests {
         );
         let ends_stored = run.of(callgate_journal::EntryKind::RunFinished).await;
         assert_eq!(ends_stored.len(), 1, "{what}: {ends_stored:?}");
-        assert_eq!(
-            ends_stored[0]["code"],
-            json!(told),
-            "{what}: {ends_stored:?}"
-        );
+        // A one-call run's own end records its state and no code.
+        let (field, value) = match code {
+            Some(code) => ("code", code),
+            None => ("state", "failed"),
+        };
+        assert_eq!(ends_stored[0][field], value, "{what}: {ends_stored:?}");
     }
 
     /// The end of a replay whose stored state does not open

@@ -3635,7 +3635,7 @@ mod tests {
             let held = ended(&suspensions, &run_id).await;
             assert!(
                 suspensions
-                    .keep_answer(&run_id, "local", &held, &done())
+                    .keep_answer(&run_id, "local", &held, &done(), &EndStored::assumed())
                     .await
             );
         }
@@ -3650,7 +3650,7 @@ mod tests {
         let held = ended(&suspensions, "run_99999").await;
         assert!(
             suspensions
-                .keep_answer("run_99999", "local", &held, &refused)
+                .keep_answer("run_99999", "local", &held, &refused, &EndStored::assumed())
                 .await
         );
 
@@ -3688,7 +3688,7 @@ mod tests {
             let claim = ended(&suspensions, run_id).await;
             assert!(
                 suspensions
-                    .keep_answer(run_id, "local", &claim, &refused)
+                    .keep_answer(run_id, "local", &claim, &refused, &EndStored::assumed())
                     .await
             );
             held.insert(run_id, claim);
