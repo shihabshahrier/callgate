@@ -301,6 +301,15 @@ impl Answer {
         }
     }
 
+    /// The `details` of a refused call's structured content; `Null` for a
+    /// JSON-RPC error or a call that ran.
+    fn details(&self) -> Value {
+        match self {
+            Answer::Result(value) => value["structuredContent"]["details"].clone(),
+            Answer::Rpc(_) => Value::Null,
+        }
+    }
+
     fn text(&self) -> String {
         match self {
             Answer::Result(value) => value.to_string(),
@@ -438,9 +447,18 @@ async fn con_006_matrix_a_denied_server_never_starts_or_answers(
     let blocked = direct(&client, mode, "blocked.x").await;
     stop(child, client).await;
     assert_eq!(read.code(), None, "{}", read.text());
-    assert!(
-        blocked.code().is_some(),
+    // Refused as callgate refuses it, not by any error: a dropped
+    // connection or an unknown tool would read as an error too.
+    assert_eq!(
+        blocked.code().as_deref(),
+        Some("server_unavailable"),
         "a denied server answered: {}",
+        blocked.text()
+    );
+    assert_eq!(
+        blocked.details()["cause"],
+        "not_allowed",
+        "{}",
         blocked.text()
     );
     let started = matrix.others[0].1.requests();
@@ -499,24 +517,25 @@ async fn exp_004_matrix_a_code_only_tool_refuses_a_direct_call(
     let with_mode = config.replacen("[expose]\n", "[expose]\ncode_only = [\"svc.op\"]\n", 1);
     std::fs::write(matrix.path().join("callgate.toml"), with_mode).expect("config");
     let (child, client) = matrix.serve(transport, revision).await;
+    // The control: `svc` is up and a direct call of its other tool runs,
+    // so `op`'s count of 0 below is the refusal's, not a server that never
+    // answered.
+    let read = direct(&client, mode, "svc.read").await;
     let op = direct(&client, mode, "svc.op").await;
     let in_script = match mode {
         Mode::Code => Some(script(&client, "svc.op").await),
         Mode::Passthrough => None, // no scripts in passthrough
     };
     stop(child, client).await;
-    assert!(
-        op.code().is_some(),
-        "a direct call of a code-only tool ran: {}",
+    assert_eq!(read.code(), None, "{}", read.text());
+    assert_eq!(matrix.received("read"), 1);
+    assert_eq!(
+        op.code().as_deref(),
+        Some("not_callable_directly"),
+        "a direct call of a code-only tool: {}",
         op.text()
     );
     if mode == Mode::Code {
-        assert_eq!(
-            op.code().as_deref(),
-            Some("not_callable_directly"),
-            "{}",
-            op.text()
-        );
         assert_eq!(in_script.as_deref(), Some("ok\n"));
         assert_eq!(matrix.received("op"), 1);
     } else {
@@ -1139,8 +1158,13 @@ async fn direct_with(client: &Client, mode: Mode, tool: &str, arguments: Value) 
 }
 
 /// `execute_code` of `code`, its plan request approved through the
-/// terminal channel once it is pending (APP-001: a script with an `ask`
-/// site waits live for its plan): the answer, and the plan's run id.
+/// terminal channel once it is pending (APP-001): the answer past the
+/// plan, and the plan's run id. Since #397 a plan's wait is stored past
+/// the short wait, so under `"0s"` the call answers `approval_pending` for
+/// the plan's own request at once. That request is the one approved here,
+/// so `resume_run` starts the script under the plan, and its answer is the
+/// one the call gives when the plan waits live (as `on_past_plans` in
+/// `durable_resume.rs`).
 async fn past_its_plan(matrix: &Matrix, client: &Client, code: &str) -> (Value, String) {
     let peer = client.peer().clone();
     let request = CallToolRequestParams::new("execute_code").with_arguments(
@@ -1151,13 +1175,28 @@ async fn past_its_plan(matrix: &Matrix, client: &Client, code: &str) -> (Value, 
     );
     let call =
         tokio::spawn(async move { tokio::time::timeout(LIMIT, peer.call_tool(request)).await });
-    let (_, run_id) = crate::support::approve_plan(|args| matrix.callgate(args)).await;
+    let (plan, run_id) = crate::support::approve_plan(|args| matrix.callgate(args)).await;
     let answer = call
         .await
         .expect("task")
         .unwrap_or_else(|_| panic!("execute_code: no answer in time"))
         .unwrap_or_else(|e| panic!("execute_code: {e}"));
-    (serde_json::to_value(answer).expect("json"), run_id)
+    let answer = serde_json::to_value(answer).expect("json");
+    let waits_for_its_plan = answer["isError"] == json!(true)
+        && answer["structuredContent"]["code"] == "approval_pending"
+        && answer["structuredContent"]["details"]["approval_id"] == json!(plan);
+    if !waits_for_its_plan {
+        return (answer, run_id);
+    }
+    assert_eq!(
+        answer["structuredContent"]["details"]["run_id"],
+        json!(run_id),
+        "{answer}"
+    );
+    match raw_call(client, "resume_run", json!({"run_id": run_id})).await {
+        Answer::Result(resumed) => (resumed, run_id),
+        Answer::Rpc(message) => panic!("resume_run past the plan: {message}"),
+    }
 }
 
 /// The `tools/list` requests `svc` received.
