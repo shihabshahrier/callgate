@@ -60,6 +60,9 @@ nix = { workspace = true, features = ["fs"] }
 assert_cmd.workspace = true
 # The gate's own canonical hash of a call's arguments (JRN-001, GAT-001).
 callgate-gate.workspace = true
+# APP-001's property test (#403, criterion 5) writes a call by the stub
+# generator's own table of a tool's parameter names.
+callgate-catalog.workspace = true
 # GAT-008: `policy test` and `explain` decide as `Gate::check` over the same
 # policy, built in the test.
 callgate-policy.workspace = true

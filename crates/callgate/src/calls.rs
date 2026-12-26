@@ -2690,10 +2690,11 @@ impl Calls {
         lock(&self.plans).get(run_id).cloned()
     }
 
-    /// The labels of a plan's call site to `server`'s `tool` with
-    /// `arguments`, whose `dynamic` ones are known only when it runs
-    /// (APP-001): as a script's call to it would have them, where a `when`
-    /// on a dynamic argument counts as holding, and those labels on their
+    /// The labels of a plan's call site to `server`'s `tool` with keyword
+    /// `arguments`, whose `dynamic` ones are known only when it runs, and
+    /// every one of them when `opaque` (a position or a `**mapping`;
+    /// APP-001): as a script's call to it would have them, where a `when`
+    /// on an unknown argument counts as holding, and those labels on their
     /// own (`callgate_policy::labels::Resolved::preview_uses`).
     pub(crate) fn preview_labels(
         &self,
@@ -2701,10 +2702,11 @@ impl Calls {
         tool: &Tool,
         arguments: &Value,
         dynamic: &[String],
+        opaque: bool,
     ) -> (Vec<LabelUse>, Vec<String>) {
         self.labels
             .resolve(server, tool)
-            .preview_uses(arguments, Caller::Code, dynamic)
+            .preview_uses(arguments, Caller::Code, dynamic, opaque)
     }
 
     /// The gate's preview of `call` in `run`, with `unknowns` not known
@@ -7614,6 +7616,8 @@ mod tests {
                 depends: false,
                 bound: true,
                 dynamic: Vec::new(),
+                positional: Vec::new(),
+                mapping: Vec::new(),
             },
             literal: true,
             dynamic: Vec::new(),

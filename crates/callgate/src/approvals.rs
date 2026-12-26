@@ -60,7 +60,7 @@ use callgate_catalog::plan::MAX_DYNAMIC_CHARS;
 use callgate_gate::PlanMiss;
 use callgate_gate::approvals::{
     Approval, Binding, BoundArgs, Invalid, Item, KeyRing, MAX_BOUND_SITES, MAX_LISTED_SITES,
-    PlanSite, PlanSummary, PlanView, Request, Spend, Taint, approve, check, check_seal,
+    PlanSite, PlanSummary, PlanView, Request, Spend, Taint, Unnamed, approve, check, check_seal,
     plan_binds_whole, render_plan_with_offers, render_with_offers, seal, sign,
 };
 use callgate_journal::{
@@ -219,8 +219,50 @@ fn shown_plan_arguments(
                 *text = format!("dynamic({cut})");
             }
         }
+        // Its positions and mappings (#403), redacted as its keywords are,
+        // a dynamic one's expression cut only once it is redacted.
+        for unnamed in site
+            .site
+            .positional
+            .iter_mut()
+            .chain(site.site.mapping.iter_mut())
+        {
+            unnamed.value = shown_unnamed(journal, &unnamed.value, unnamed.dynamic)?;
+        }
     }
     Ok(bound)
+}
+
+/// A plan site's argument that has no name (a position or a `**mapping`,
+/// #403), as the request shows it: a literal redacted as a call's arguments
+/// are ([`Journal::bind_arguments`]), and a dynamic one's
+/// `dynamic(<expression text>)` with the expression redacted, then cut, as
+/// a keyword's is.
+fn shown_unnamed(journal: &Journal, value: &Value, dynamic: bool) -> Result<Value, NoMacKey> {
+    if dynamic
+        && let Some(expression) = value
+            .as_str()
+            .and_then(|text| text.strip_prefix("dynamic("))
+            .and_then(|rest| rest.strip_suffix(')'))
+    {
+        let cut = match callgate_catalog::plan::cut_text(expression) {
+            Some(uncut) => journal.shown_cut_text(uncut, MAX_DYNAMIC_CHARS),
+            None => journal.shown_text(expression, MAX_DYNAMIC_CHARS),
+        };
+        return Ok(Value::String(format!("dynamic({cut})")));
+    }
+    journal.bind_arguments(value).map(|(shown, _)| shown)
+}
+
+/// A plan site's arguments that have no name, as its sealed detail holds
+/// them (#403): each `{"value", "dynamic"}`.
+fn unnamed_json(unnamed: &[Unnamed]) -> Value {
+    Value::Array(
+        unnamed
+            .iter()
+            .map(|unnamed| json!({"value": unnamed.value, "dynamic": unnamed.dynamic}))
+            .collect(),
+    )
 }
 
 /// What a plan's bounds keep of its sites, in order (ruling 9 of the review
@@ -1242,6 +1284,11 @@ impl Approvals {
                     fields.insert("bound".into(), json!(site.bound));
                     fields.insert("literal".into(), json!(literal));
                     fields.insert("dynamic".into(), json!(dynamic));
+                    // Its positions and mappings, apart from its keywords
+                    // (#403). Always there in a plan's item, so an item
+                    // without them is one from before #403.
+                    fields.insert("positional".into(), unnamed_json(&site.positional));
+                    fields.insert("mapping".into(), unnamed_json(&site.mapping));
                     fields.insert(
                         "plan".into(),
                         json!({
@@ -1794,16 +1841,19 @@ impl Approvals {
         let Ok(shown) = shown_plan_arguments(journal, &asked, &mut sites) else {
             return false;
         };
-        let kept: Vec<(&PlanItem, bool, &BoundArgs)> = items
+        let kept: Vec<(&PlanItem, bool, &BoundArgs, &PlanItemSite)> = items
             .iter()
             .zip(&shown)
+            .zip(&sites)
             .zip(plan_bounds(
                 items
                     .iter()
                     .zip(&shown)
                     .map(|(item, (shown, _, _))| (item.site.bound, shown)),
             ))
-            .filter_map(|((item, (_, args, _)), keep)| keep.map(|binds| (item, binds, args)))
+            .filter_map(|(((item, (_, args, _)), site), keep)| {
+                keep.map(|binds| (item, binds, args, site))
+            })
             .collect();
         let counts = &first.detail["plan"];
         // The sites the size rule cut from the request's end (#407): counted
@@ -1820,9 +1870,13 @@ impl Approvals {
         row.items
             .iter()
             .zip(kept)
-            .all(|(stored, (item, binds, args))| {
+            .all(|(stored, (item, binds, args, shown))| {
                 let detail = &stored.detail;
                 let site = &item.site;
+                // Its positions and mappings as the request shows them
+                // (item 3 of the architect's source read of #509); an item
+                // from before #403 has none recorded.
+                let none = json!([]);
                 stored.tool == item.asked.tool
                     && args.to_string() == stored.args
                     && detail["site"] == json!({"line": site.line, "column": site.column})
@@ -1830,6 +1884,9 @@ impl Approvals {
                     && detail["verdict"] == json!(site.verdict)
                     && detail["bound"] == json!(binds)
                     && detail["literal"] == json!(item.literal)
+                    && *detail.get("positional").unwrap_or(&none)
+                        == unnamed_json(&shown.site.positional)
+                    && *detail.get("mapping").unwrap_or(&none) == unnamed_json(&shown.site.mapping)
             })
     }
 
@@ -2331,7 +2388,14 @@ fn site_record(detail: &Value) -> SiteRecord {
             })
             .unwrap_or_default(),
         literal: detail["literal"].as_bool().unwrap_or(false),
+        positional: array_of(&detail["positional"]),
+        mapping: array_of(&detail["mapping"]),
     }
+}
+
+/// `value`'s entries when it is an array, else none.
+fn array_of(value: &Value) -> Vec<Value> {
+    value.as_array().cloned().unwrap_or_default()
 }
 
 /// A plan request's counts, from an item's detail (APP-001).
@@ -3664,6 +3728,8 @@ mod tests {
                 depends: false,
                 bound,
                 dynamic: dynamic.iter().map(|key| (*key).to_owned()).collect(),
+                positional: Vec::new(),
+                mapping: Vec::new(),
             },
             literal: dynamic.is_empty(),
             dynamic: dynamic.iter().map(|key| (*key).to_owned()).collect(),
@@ -4630,7 +4696,7 @@ mod tests {
             ),
         ] {
             let plan = callgate_catalog::plan::extract(&code, &tools).expect("a plan");
-            let arguments = plan.sites[0].arguments_json();
+            let arguments = plan.sites[0].keywords_json();
             for (name, fixture) in fixtures_with(config.clone()).await {
                 let pending = fixture
                     .engine
@@ -4649,6 +4715,180 @@ mod tests {
                     "{case} ({name}): part of the secret is stored: {stored}"
                 );
             }
+        }
+    }
+
+    /// #403: a site's positions and mappings are kept apart from its
+    /// keywords, and redacted as its keywords are: a literal holding a
+    /// loaded secret, a dynamic expression holding one, and a mapping
+    /// holding one show none of it in the request's stored detail, its
+    /// text or its body. Before #403 they were keys of its arguments and
+    /// redacted with them.
+    #[tokio::test]
+    async fn app_001_a_secret_in_a_position_or_a_mapping_is_redacted_in_the_request() {
+        const SECRET: &str = "sk-live-0123456789abcdefghijklmnopqrstuvwxyz";
+        struct Whole;
+        impl callgate_journal::SecretValues for Whole {
+            fn redact(&self, value: &Value) -> Value {
+                match value {
+                    Value::String(text) => Value::String(text.replace(SECRET, "[REDACTED]")),
+                    Value::Array(items) => {
+                        Value::Array(items.iter().map(|item| self.redact(item)).collect())
+                    }
+                    Value::Object(map) => Value::Object(
+                        map.iter()
+                            .map(|(key, item)| {
+                                (key.replace(SECRET, "[REDACTED]"), self.redact(item))
+                            })
+                            .collect(),
+                    ),
+                    other => other.clone(),
+                }
+            }
+
+            fn partial_suffix(&self, text: &str) -> usize {
+                (1..SECRET.len())
+                    .rev()
+                    .find(|&n| text.ends_with(&SECRET[..n]))
+                    .unwrap_or(0)
+            }
+        }
+        let config = JournalConfig::default()
+            .secret_values(Arc::new(Whole))
+            .mac_key([5; 32]);
+        let mut item = plan_item(1, json!({"order": "o-1"}), "once", false, &[]);
+        item.literal = false;
+        item.site.positional = vec![
+            Unnamed {
+                value: json!(format!("pay {SECRET}")),
+                dynamic: false,
+            },
+            Unnamed {
+                value: json!(format!("dynamic(note + '{SECRET}')")),
+                dynamic: true,
+            },
+        ];
+        item.site.mapping = vec![Unnamed {
+            value: json!({"token": SECRET}),
+            dynamic: false,
+        }];
+        let code = format!("shop.refund('pay {SECRET}', note + '{SECRET}', order='o-1', **m)\n");
+        for (name, fixture) in fixtures_with(config.clone()).await {
+            let pending = fixture
+                .engine
+                .request_plan("run_1", vec![item.clone()], SUMMARY, &code, NOW_MS)
+                .await
+                .expect("requested");
+            let stored = pending.row.items[0].detail.to_string();
+            let body = body::request_body(&pending.row).to_string();
+            for (what, shown) in [
+                ("detail", &stored),
+                ("text", &pending.text),
+                ("body", &body),
+            ] {
+                assert!(
+                    !shown.contains(&SECRET[..12]),
+                    "{name}: the secret is in the {what}: {shown}"
+                );
+            }
+            assert_eq!(
+                pending.row.items[0].detail["positional"]
+                    .as_array()
+                    .map(Vec::len),
+                Some(2),
+                "{name}: {stored}"
+            );
+            assert!(stored.contains("[REDACTED]"), "{name}: {stored}");
+        }
+    }
+
+    /// F1 of the tester's read of #509: a listed site's positions and
+    /// mappings take at most `LISTED_ARGUMENT_BYTES` of the body together,
+    /// in the order written while they fit, and the body counts the ones
+    /// left out, so the callback's body stays bounded whatever a site
+    /// passes. The stored detail keeps them all.
+    #[tokio::test]
+    async fn app_001_a_listed_sites_positions_and_mappings_are_bounded_in_the_body() {
+        let mut item = plan_item(1, json!({"order": "o-1"}), "once", false, &[]);
+        item.literal = false;
+        item.site.positional = (0..8)
+            .map(|n| Unnamed {
+                value: json!(format!("{n}{}", "p".repeat(90))),
+                dynamic: false,
+            })
+            .collect();
+        item.site.mapping = vec![Unnamed {
+            value: json!({"k": "m".repeat(90)}),
+            dynamic: false,
+        }];
+        for (name, fixture) in fixtures().await {
+            let pending = fixture
+                .engine
+                .request_plan("run_1", vec![item.clone()], SUMMARY, "svc.call()\n", NOW_MS)
+                .await
+                .expect("requested");
+            let body = body::request_body(&pending.row);
+            let shown = &body["items"][0];
+            let positional = shown["positional"].as_array().expect("positional");
+            let kept = positional.len();
+            assert!((1..8).contains(&kept), "{name}: {shown}");
+            assert_eq!(shown["more_positional"], json!(8 - kept), "{name}: {shown}");
+            assert!(
+                positional[0]["value"]
+                    .as_str()
+                    .is_some_and(|value| value.starts_with('0')),
+                "{name}: not in order: {shown}"
+            );
+            assert_eq!(shown["mapping"], json!([]), "{name}: {shown}");
+            assert_eq!(shown["more_mapping"], json!(1), "{name}: {shown}");
+            let width = shown["positional"].to_string().len() + shown["mapping"].to_string().len();
+            assert!(
+                width <= body::LISTED_ARGUMENT_BYTES,
+                "{name}: {width} bytes"
+            );
+            assert_eq!(
+                pending.row.items[0].detail["positional"]
+                    .as_array()
+                    .map(Vec::len),
+                Some(8),
+                "{name}: the detail keeps them all"
+            );
+        }
+    }
+
+    /// Item 4 of the architect's source read of #509 (8072297213): the
+    /// bound counted a list's `[]` only once the list was reached, so two
+    /// 98-character positions filled the budget and the mapping's empty
+    /// `[]` took the two lists to 257 bytes. Both lists' brackets are
+    /// reserved before any entry is fitted.
+    #[tokio::test]
+    async fn app_001_a_listed_sites_mapping_brackets_fit_in_the_bound() {
+        let mut item = plan_item(1, json!({"order": "o-1"}), "once", false, &[]);
+        item.literal = false;
+        item.site.positional = (0..2)
+            .map(|_| Unnamed {
+                value: json!("x".repeat(98)),
+                dynamic: false,
+            })
+            .collect();
+        item.site.mapping = vec![Unnamed {
+            value: json!({"k": "m".repeat(90)}),
+            dynamic: false,
+        }];
+        for (name, fixture) in fixtures().await {
+            let pending = fixture
+                .engine
+                .request_plan("run_1", vec![item.clone()], SUMMARY, "svc.call()\n", NOW_MS)
+                .await
+                .expect("requested");
+            let body = body::request_body(&pending.row);
+            let shown = &body["items"][0];
+            let width = shown["positional"].to_string().len() + shown["mapping"].to_string().len();
+            assert!(
+                width <= body::LISTED_ARGUMENT_BYTES,
+                "{name}: {width} bytes: {shown}"
+            );
+            assert!(shown["mapping"].is_array(), "{name}: {shown}");
         }
     }
 
@@ -4712,7 +4952,7 @@ mod tests {
             SECRET.repeat(9)
         );
         let plan = callgate_catalog::plan::extract(&code, &tools).expect("a plan");
-        let arguments = plan.sites[0].arguments_json();
+        let arguments = plan.sites[0].keywords_json();
         for (name, fixture) in fixtures_with(config.clone()).await {
             let pending = fixture
                 .engine
@@ -4750,7 +4990,7 @@ mod tests {
         let long = format!("note + '{}'", "q".repeat(600));
         let code = format!("shop.refund(order='o-1', note={long})\n");
         let plan = callgate_catalog::plan::extract(&code, &tools).expect("a plan");
-        let arguments = plan.sites[0].arguments_json();
+        let arguments = plan.sites[0].keywords_json();
         assert!(arguments["note"].as_str().expect("text").len() > 600);
         for (name, fixture) in fixtures().await {
             let pending = fixture
@@ -4862,6 +5102,8 @@ mod tests {
                 depends: true,
                 bound,
                 dynamic: Vec::new(),
+                positional: Vec::new(),
+                mapping: Vec::new(),
             },
             literal: bound,
             dynamic: Vec::new(),
@@ -5568,6 +5810,242 @@ mod tests {
                     .await
                     .is_ok(),
                 "{name}: one item"
+            );
+        }
+    }
+
+    // --- the architect's source read of `e6a98d48` on #509 (8072297213) ----------------------
+
+    /// A plan item for `shop.refund` with `keywords`, and the positions and
+    /// mappings given: never literal, so listed.
+    fn unnamed_item(keywords: Value, positional: Vec<Value>, mapping: Vec<Value>) -> PlanItem {
+        let mut item = plan_item(1, keywords, "once", false, &[]);
+        item.literal = false;
+        let unnamed = |values: Vec<Value>| {
+            values
+                .into_iter()
+                .map(|value| Unnamed {
+                    value,
+                    dynamic: false,
+                })
+                .collect::<Vec<_>>()
+        };
+        item.site.positional = unnamed(positional);
+        item.site.mapping = unnamed(mapping);
+        item
+    }
+
+    /// Item 1 of the architect's source read of `e6a98d48` on #509: every
+    /// value of an `approval` record goes through the journal's write-time
+    /// redaction, positions and mappings as keywords and text do, and the
+    /// item says `"redacted": true` when one was. The sequence: a plan
+    /// request for a site whose position and mapping hold a value that is
+    /// not a loaded secret yet; the secret is loaded; the request is
+    /// decided (or expires). The record holds none of it, and its item says
+    /// `"redacted": true`. The secret in a keyword alone is the control: it
+    /// is redacted at head, and sets the flag.
+    #[tokio::test]
+    async fn app_001_a_secret_loaded_after_a_plan_request_is_redacted_in_its_records_positions() {
+        const SECRET: &str = "tok_abc0123456789abcdefghijklmnop";
+        struct Later(Arc<AtomicBool>);
+        impl callgate_journal::SecretValues for Later {
+            fn redact(&self, value: &Value) -> Value {
+                if !self.0.load(Ordering::SeqCst) {
+                    return value.clone();
+                }
+                match value {
+                    Value::String(text) => Value::String(text.replace(SECRET, "[REDACTED]")),
+                    Value::Array(items) => {
+                        Value::Array(items.iter().map(|item| self.redact(item)).collect())
+                    }
+                    Value::Object(map) => Value::Object(
+                        map.iter()
+                            .map(|(key, item)| {
+                                (key.replace(SECRET, "[REDACTED]"), self.redact(item))
+                            })
+                            .collect(),
+                    ),
+                    other => other.clone(),
+                }
+            }
+
+            fn partial_suffix(&self, _text: &str) -> usize {
+                0
+            }
+        }
+        let loaded = Arc::new(AtomicBool::new(false));
+        let config = JournalConfig::default()
+            .secret_values(Arc::new(Later(loaded.clone())))
+            .mac_key([5; 32]);
+        let mut wrong = Vec::new();
+        for (case, keywords, positional, mapping) in [
+            (
+                "keyword",
+                json!({"note": SECRET}),
+                vec![json!("p")],
+                Vec::new(),
+            ),
+            (
+                "position",
+                json!({"note": "n"}),
+                vec![json!(SECRET)],
+                Vec::new(),
+            ),
+            (
+                "mapping",
+                json!({"note": "n"}),
+                Vec::new(),
+                vec![json!({"to": SECRET})],
+            ),
+        ] {
+            let item = unnamed_item(keywords, positional, mapping);
+            for ends in ["decided", "expired"] {
+                for (name, fixture) in fixtures_with(config.clone()).await {
+                    loaded.store(false, Ordering::SeqCst);
+                    let pending = fixture
+                        .engine
+                        .request_plan("run_1", vec![item.clone()], SUMMARY, "code", NOW_MS)
+                        .await
+                        .expect("requested");
+                    assert!(
+                        pending.row.items[0].detail.to_string().contains(SECRET),
+                        "{case}, {ends} ({name}): the value was redacted before it was a secret"
+                    );
+                    loaded.store(true, Ordering::SeqCst);
+                    let id = &pending.approval_id;
+                    if ends == "decided" {
+                        assert_eq!(
+                            fixture
+                                .engine
+                                .answer(id, Answer::Deny, "local", "terminal", NOW_MS + 1_000)
+                                .await,
+                            Ok(()),
+                            "{case}, {ends} ({name})"
+                        );
+                        journal_decided(&fixture, id, NOW_MS + 1_000).await;
+                    } else {
+                        assert!(
+                            fixture
+                                .engine
+                                .expire(id, NOW_MS + TIMEOUT_MS + 1_000)
+                                .await
+                                .expect("expired"),
+                            "{case}, {ends} ({name}): not expired"
+                        );
+                    }
+                    let records = fixture.records("run_1").await;
+                    let approval = records
+                        .iter()
+                        .find(|(kind, _)| *kind == EntryKind::Approval)
+                        .map(|(_, data)| data)
+                        .unwrap_or_else(|| {
+                            panic!("{case}, {ends} ({name}): no record: {records:?}")
+                        });
+                    let item = &approval["items"][0];
+                    let at = format!("{case}, {ends} ({name})");
+                    if approval.to_string().contains(SECRET) {
+                        wrong.push(format!("{at}: the record keeps the secret: {item}"));
+                    }
+                    if item["redacted"] != json!(true) {
+                        wrong.push(format!("{at}: not `redacted`: {item}"));
+                    }
+                    if !item["positional"].is_array() && !item["mapping"].is_array() {
+                        wrong.push(format!("{at}: the record dropped them: {item}"));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// Item 2 of the architect's source read of `e6a98d48` on #509: an offer
+    /// is made only from keywords the item's line shows, one budget, as
+    /// gate.md's "Equalities" says. The line shows the first
+    /// `MAX_SHOWN_ARGUMENTS` of the positions, then the keywords: with that
+    /// many positions and `amount=5`, the line shows no keyword, and no
+    /// grant is offered for `amount`. One position fewer is the control:
+    /// the line shows `amount`, and the offer is `amount == 5`.
+    #[tokio::test]
+    async fn app_004_no_offer_is_made_for_a_keyword_the_line_does_not_show() {
+        use callgate_gate::approvals::MAX_SHOWN_ARGUMENTS;
+        for (positions, offered) in [
+            (MAX_SHOWN_ARGUMENTS - 1, true),
+            (MAX_SHOWN_ARGUMENTS, false),
+        ] {
+            let item = unnamed_item(
+                json!({"amount": 5}),
+                (0..positions).map(|n| json!(n)).collect(),
+                Vec::new(),
+            );
+            for (name, fixture) in fixtures().await {
+                let pending = fixture
+                    .engine
+                    .request_plan("run_1", vec![item.clone()], SUMMARY, "code", NOW_MS)
+                    .await
+                    .expect("requested");
+                let body = body::request_body(&pending.row);
+                let offer = body["items"][0].get("offer");
+                let case = format!("{positions} positions ({name})");
+                assert_eq!(offer.is_some(), offered, "{case}: {:#}", body["items"][0]);
+                assert_eq!(
+                    pending.text.contains("[grant: "),
+                    offered,
+                    "{case}: {}",
+                    pending.text
+                );
+                if offered {
+                    assert_eq!(
+                        offer,
+                        Some(&callgate_gate::approvals::shown_arguments(
+                            &json!({"amount": 5})
+                        )),
+                        "{case}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Item 3 of the architect's source read of `e6a98d48` on #509:
+    /// `plan_matches` compares each stored item's positions and mappings
+    /// with the plan's, so a retry answers the plan the approver saw. The
+    /// same lines and keywords with another position, or another mapping,
+    /// do not match; the same plan does (the control).
+    #[tokio::test]
+    async fn app_001_a_plan_with_another_position_or_mapping_does_not_match() {
+        let asked = unnamed_item(
+            json!({"order": "o-1"}),
+            vec![json!("a")],
+            vec![json!({"to": "c"})],
+        );
+        let position = unnamed_item(
+            json!({"order": "o-1"}),
+            vec![json!("b")],
+            vec![json!({"to": "c"})],
+        );
+        let mapping = unnamed_item(
+            json!({"order": "o-1"}),
+            vec![json!("a")],
+            vec![json!({"to": "d"})],
+        );
+        for (name, fixture) in fixtures().await {
+            let pending = fixture
+                .engine
+                .request_plan("run_1", vec![asked.clone()], SUMMARY, "code", NOW_MS)
+                .await
+                .expect("requested");
+            let engine = &fixture.engine;
+            assert!(
+                engine.plan_matches(&pending.row, std::slice::from_ref(&asked), &SUMMARY),
+                "{name}: the same plan does not match"
+            );
+            assert!(
+                !engine.plan_matches(&pending.row, std::slice::from_ref(&position), &SUMMARY),
+                "{name}: another position matches"
+            );
+            assert!(
+                !engine.plan_matches(&pending.row, std::slice::from_ref(&mapping), &SUMMARY),
+                "{name}: another mapping matches"
             );
         }
     }
