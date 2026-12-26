@@ -35,6 +35,7 @@ use crate::script::Scripts;
 use crate::suspend::Suspensions;
 use crate::telemetry::Telemetry;
 use crate::tool_labels::ToolLabels;
+use crate::typecheck::TypeChecks;
 
 /// The secret that holds the journal MAC key: 32 random bytes, base64
 /// (data.md, "Redaction").
@@ -274,18 +275,38 @@ impl Service {
         let size = loaded
             .pool_size
             .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, usize::from));
-        // Both workers' paths, or `serve` does not start (F10 of the review
-        // of #372).
+        // Both workers' paths and the type checker's, or `serve` does not
+        // start (F10 of the review of #372).
         let schema_worker = schema_worker_path().map_err(ServeError)?;
         let worker = worker_path().map_err(ServeError)?;
+        let typecheck = typecheck_path().map_err(ServeError)?;
         let (calls, mut parts) = open(loaded, redaction, schema_worker).await?;
         let surface: Arc<dyn callgate_mcp::Surface> = match expose {
-            ExposeMode::Passthrough => Arc::new(Passthrough::new(calls)),
+            ExposeMode::Passthrough => {
+                // Stored one-call runs whose request was refused meanwhile
+                // end before `serve` answers anything (#390), as a script's
+                // run does below.
+                if let Some(suspensions) = &parts.suspensions {
+                    crate::script::end_refused_runs(&calls, suspensions).await;
+                    // And while it runs, as in the other modes (R6 of the
+                    // re-check of #291).
+                    parts.sweeper =
+                        crate::script::sweep_refused(calls.clone(), suspensions.clone());
+                }
+                Arc::new(Passthrough::new(calls))
+            }
             mode => {
                 // Pre-warmed (runtime.md, "Worker pool"): the first script
                 // finds the workers ready.
-                let mut scripts =
-                    Scripts::new(worker, size, limits, outputs).redacting(calls.shared_secrets());
+                // EXE-005: one checker per worker at most, the first one
+                // started now, as the workers are.
+                let checks = Arc::new(TypeChecks::new(typecheck, size));
+                let warming = checks.clone();
+                tokio::spawn(async move { warming.warm().await });
+                let mut scripts = Scripts::new(worker, size, limits, outputs)
+                    .redacting(calls.shared_secrets())
+                    .type_checking(checks)
+                    .sharing_tasks(calls.run_tasks());
                 if let Some(suspensions) = &parts.suspensions {
                     scripts = scripts.suspending(suspensions.clone());
                 }
@@ -300,7 +321,6 @@ impl Service {
                 // denied, and soon after one expires (R6 of the re-check of
                 // #291).
                 parts.sweeper = scripts.sweep_refused(calls.clone());
-                parts.run_tasks = Some(scripts.run_tasks());
                 if mode == ExposeMode::Hybrid {
                     // The meta-tools, and the tools `[expose] direct` names
                     // (EXP-004).
@@ -633,6 +653,7 @@ pub(crate) async fn open(
     );
 
     let listing_ttl_max = loaded.listing_ttl_max;
+    let listing_ttl_min = loaded.listing_ttl_min.clone();
     // A run grant lasts at most a run's wall time and one wait for a
     // person (R6 of the re-check of #289).
     let run_grant_lasts =
@@ -701,8 +722,9 @@ pub(crate) async fn open(
     .labels(labels)
     .recording(recording)
     // CON-005: listings kept until they expire by `serve`'s clock, each at
-    // most `[limits] listing_ttl_max`.
-    .listing_cache(clock.clone(), listing_ttl_max)
+    // most `[limits] listing_ttl_max`, and a server's at least its
+    // `listing_ttl_min`.
+    .listing_cache(clock.clone(), listing_ttl_max, listing_ttl_min)
     .sizes(resolved.sizes)
     .excluding(excluded)
     .conversations(conversations, loaded.conversation_ttl, mac_key)
@@ -715,6 +737,15 @@ pub(crate) async fn open(
         Some(approver) => calls.with_approver(approver),
         None => calls,
     };
+    // A direct or passthrough call that waits for a person past the short
+    // wait is stored as a one-call run in the same store (#390).
+    let calls = match &suspensions {
+        Some(suspensions) => calls.storing(suspensions.clone()),
+        None => calls,
+    };
+    // Every mode's: a one-call run is a run task too (criterion 8 of #390),
+    // passthrough's included.
+    let run_tasks = Some(calls.run_tasks());
     Ok((
         Arc::new(calls),
         Parts {
@@ -726,7 +757,7 @@ pub(crate) async fn open(
             pending,
             suspensions,
             sweeper: None,
-            run_tasks: None,
+            run_tasks,
             stopping,
         },
     ))
@@ -922,6 +953,13 @@ fn beside(
 /// is set, otherwise the one next to this executable.
 pub fn worker_path() -> Result<PathBuf, String> {
     beside_this_binary("callgate-worker", "CALLGATE_WORKER")
+}
+
+/// The `callgate-typecheck` binary scripts are checked with (EXE-005):
+/// `CALLGATE_TYPECHECK` when it is set, otherwise the one next to this
+/// executable, as the worker's.
+pub(crate) fn typecheck_path() -> Result<PathBuf, String> {
+    beside_this_binary("callgate-typecheck", "CALLGATE_TYPECHECK")
 }
 
 /// Opens the journal database at `path`, the default one moved to its new
@@ -1188,6 +1226,17 @@ impl callgate_journal::Store for SlowJournal {
     ) -> Result<(), callgate_journal::StoreError> {
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
         self.0.append_with_results(entries, results).await
+    }
+
+    async fn append_held(
+        &self,
+        run_id: &str,
+        entries: &[callgate_journal::Entry],
+        results: &[callgate_journal::SealedResult],
+        held: &callgate_journal::Held,
+    ) -> Result<bool, callgate_journal::StoreError> {
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        self.0.append_held(run_id, entries, results, held).await
     }
 
     async fn sealed_result(

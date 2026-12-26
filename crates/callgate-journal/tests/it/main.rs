@@ -5,6 +5,7 @@
 
 mod approvals;
 mod chain;
+mod claims;
 mod fail_closed;
 mod hot_path;
 mod idempotency_key;

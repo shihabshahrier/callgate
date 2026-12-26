@@ -76,6 +76,14 @@ pub enum CheckpointStage {
     /// named, that time is over once `past_b_warn-release` exists, and not
     /// before (at most two minutes). Never held: a writer reads it.
     PastBWarn,
+    /// [`TASK_LATE`](crate::TASK_LATE) for the last reader event, at the
+    /// writers' reads past B (#461): while this stage is named, a reader
+    /// event counts as younger than `TASK_LATE` until `task_late-release`
+    /// exists (at most two minutes). The release stands for `TASK_LATE`
+    /// having passed. A test that needs every reader event to stay young
+    /// names it and never releases it, so it does not race the 2 s clock
+    /// on a loaded box. Never held: a writer reads it.
+    TaskLate,
 }
 
 impl CheckpointStage {
@@ -95,6 +103,7 @@ impl CheckpointStage {
             Self::BoundJob => "bound_job",
             Self::BoundCheckpoint => "bound_checkpoint",
             Self::PastBWarn => "past_b_warn",
+            Self::TaskLate => "task_late",
         }
     }
 }
@@ -148,15 +157,50 @@ pub async fn hold_each_time(stage: &str) -> bool {
     held
 }
 
+#[cfg(all(test, feature = "test-hooks"))]
+thread_local! {
+    /// A unit test's stand-in for `CALLGATE_TEST_STORE`, for its own
+    /// thread only: read before the variable, so a test names a stage with
+    /// no change to the process's environment, which other tests share.
+    pub(crate) static STORE_HOOK: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// The directory `CALLGATE_TEST_STORE` names for `stage`, if it names it.
 #[cfg(feature = "test-hooks")]
 fn named_dir(stage: &str) -> Option<std::path::PathBuf> {
+    #[cfg(test)]
+    let named = STORE_HOOK
+        .with(|hook| hook.borrow().clone())
+        .or_else(|| std::env::var("CALLGATE_TEST_STORE").ok())?;
+    #[cfg(not(test))]
     let named = std::env::var("CALLGATE_TEST_STORE").ok()?;
-    let (stages, dir) = named.strip_prefix("hold:")?.split_once(':')?;
+    let (stages, dir) = named_hold(&named)?;
     stages
         .split(',')
         .any(|named| named == stage)
         .then(|| std::path::PathBuf::from(dir))
+}
+
+/// The stages and the directory that the `hold:<stages>:<dir>` item of
+/// `CALLGATE_TEST_STORE`'s value `value` names (test-hooks builds only).
+/// The item comes first, or after `fail:<operation>` items, each followed
+/// by a comma, so one `serve` can hold a stage while the store fails an
+/// operation (#444: a failing store with its sweep held); the directory is
+/// the rest of the value. `None` when the value names no hold.
+#[cfg(feature = "test-hooks")]
+pub fn named_hold(value: &str) -> Option<(&str, &str)> {
+    let mut rest = value;
+    loop {
+        if let Some(hold) = rest.strip_prefix("hold:") {
+            return hold.split_once(':');
+        }
+        let (item, after) = rest.split_once(',')?;
+        if !item.starts_with("fail:") {
+            return None;
+        }
+        rest = after;
+    }
 }
 
 /// [`hold_if_asked`] in a build without test hooks: it never holds.
@@ -175,4 +219,27 @@ pub async fn hold_each_time(_stage: &str) -> bool {
 #[cfg(not(feature = "test-hooks"))]
 pub fn wait_over(_stage: &str, _since: tokio::time::Instant) -> Option<bool> {
     None
+}
+
+#[cfg(all(test, feature = "test-hooks"))]
+mod named_hold_tests {
+    use super::named_hold;
+
+    /// A hold is read first in the value, or after `fail:` items, and its
+    /// stages may be a list; a value with an item of another kind before
+    /// it, or with no hold, names none.
+    #[test]
+    fn app_008_a_hold_may_follow_the_failures_of_one_value() {
+        assert_eq!(named_hold("hold:a:/d"), Some(("a", "/d")));
+        assert_eq!(named_hold("hold:a,b:/d"), Some(("a,b", "/d")));
+        assert_eq!(
+            named_hold("fail:approval_record,hold:sweep_held:/d"),
+            Some(("sweep_held", "/d"))
+        );
+        assert_eq!(named_hold("fail:x,fail:y,hold:a,b:/d"), Some(("a,b", "/d")));
+        assert_eq!(named_hold("fail:approval_record"), None);
+        assert_eq!(named_hold("other,hold:a:/d"), None);
+        assert_eq!(named_hold("hold:a"), None);
+        assert_eq!(named_hold(""), None);
+    }
 }

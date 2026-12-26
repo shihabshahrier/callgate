@@ -15,6 +15,17 @@ dependencies = [
     # and the harness creates, restores and drops each attempt's database
     # with it (#259).
     "psycopg2-binary==2.9.13",
+    # The vendored AgentDojo's task suites, environments and graders, which
+    # its wrapped servers run and the harness grades with (BEN-003, #234):
+    # docstring-parser builds its tools' schemas, pyyaml loads its
+    # environments, deepdiff is in its travel and workspace graders, rich in
+    # its logging, and email-validator checks its `EmailStr` fields. Its LLM
+    # SDKs are not installed: `suites.agentdojo` never imports them.
+    "docstring-parser==0.17.0",
+    "pyyaml==6.0.3",
+    "deepdiff==8.6.1",
+    "rich==14.2.0",
+    "email-validator==2.3.0",
 ]
 
 [project.scripts]

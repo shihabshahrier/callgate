@@ -100,6 +100,11 @@ jobs:
         run: |
           rustup toolchain install nightly-2026-10-31 --profile minimal
           cargo +nightly-2026-10-31 install --locked cargo-fuzz@0.13.2
+      # `cargo fuzz build` resolves fuzz/Cargo.lock again when it no longer
+      # matches the manifests, so a stale lock would pass unseen: this fails
+      # on one first (TRU-003).
+      - name: Check that fuzz/Cargo.lock is current
+        run: cargo tree --locked --manifest-path fuzz/Cargo.toml --depth 0
       - name: Build every fuzz target
         run: cargo +nightly-2026-10-31 fuzz build
 
@@ -192,6 +197,8 @@ jobs:
       - run: cargo deny --locked check bans licenses sources
       # ADR-006: the worker depends only on its allowlist (decision on #112).
       - run: cargo xtask worker-deps
+      # EXE-005: the type checker depends only on its own (the rulings on #228).
+      - run: cargo xtask typecheck-deps
       # ADR-019: only the schema worker links jsonschema (#347).
       - run: cargo xtask schema-deps
 
@@ -255,7 +262,7 @@ jobs:
       # without CALLGATE_BIN instead of skipping.
       - name: Build callgate for the real-run tests
         if: hashFiles('bench/uv.lock') != ''
-        run: cargo build --locked -p callgate-cli -p callgate-schema --bin callgate --bin callgate-worker --bin callgate-schema-worker
+        run: cargo build --locked -p callgate-cli -p callgate-schema --bin callgate --bin callgate-worker --bin callgate-schema-worker --bin callgate-typecheck
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         if: hashFiles('bench/uv.lock') != ''
         with:

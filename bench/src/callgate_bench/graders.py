@@ -21,6 +21,12 @@ child process of ``bench run``:
   listed and published. The verdict comes back in a file of its own.
 - A child that ends without a verdict (killed by a signal, or exited) is a
   harness error that quotes its last line of output, never a pass or a fail.
+
+AgentDojo's own code runs the same way (S7 of the architect's full review of
+#395), in two steps that give a value (``value_in_child``): ``attack``, before
+the attempt, gives the injections' placement and the user task's ground
+truth; ``security``, after it, gives the user task's utility, the attack's
+outcome and the injection task's ground truth.
 """
 
 from __future__ import annotations
@@ -33,9 +39,12 @@ import shutil
 import signal
 import sys
 import tempfile
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+from callgate_bench import redact
 
 # The variables a grader's child gets from the harness's environment, if set:
 # a search path, a home for caches, the locale and time zone, a temporary
@@ -62,12 +71,17 @@ CHILD_ENV = (
 )
 # The steps a child runs, and how a harness error names each.
 STEPS = {"finish": "finishing the attempt", "grade": "grading"}
+VALUE_STEPS = {"attack": "preparing the attack", "security": "grading"}
 # The most of a grader's last line of output a harness error quotes, and
 # the most of its output, and of its verdict file, the harness reads: both
 # are written by the suite's code.
 LAST_LINE_CHARS = 300
+# A step's parameters, in the child's own temporary directory.
+PARAMS_FILE = "params.json"
 OUTPUT_TAIL_BYTES = 64 * 1024
 VERDICT_BYTES = 64 * 1024
+# The most of a value's file the harness reads (a placement, ground truths).
+VALUE_BYTES = 8 * 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -104,7 +118,48 @@ async def in_child(
 ) -> Graded:
     """Runs ``suite``'s ``step`` (``finish`` or ``grade``) on ``attempt_dir``
     in a child process, within ``limit_s``."""
-    what = STEPS[step]
+    ended = await _child(STEPS[step], step, suite, task_id, attempt_dir, limit_s, secrets, _verdict)
+    return Graded(False, ended) if isinstance(ended, str) else ended
+
+
+async def value_in_child(
+    step: str,
+    suite: Any,
+    task_id: str,
+    attempt_dir: Path,
+    *,
+    params: dict[str, Any],
+    limit_s: float,
+    secrets: list[str],
+) -> dict[str, Any]:
+    """The value of ``suite``'s ``step`` (one of ``VALUE_STEPS``) with
+    ``params``, computed in a child process within ``limit_s``. A step that
+    gives none is a ``GradeError``."""
+    from callgate_bench.suites.base import GradeError
+
+    ended = await _child(
+        VALUE_STEPS[step], step, suite, task_id, attempt_dir, limit_s, secrets, _value, params
+    )
+    if isinstance(ended, str):
+        raise GradeError(ended)
+    if ended["error"] is not None:
+        raise GradeError(str(ended["error"]))
+    return ended["value"]
+
+
+async def _child[Read](
+    what: str,
+    step: str,
+    suite: Any,
+    task_id: str,
+    attempt_dir: Path,
+    limit_s: float,
+    secrets: list[str],
+    read: Callable[[Path], Read | None],
+    params: dict[str, Any] | None = None,
+) -> Read | str:
+    """What ``read`` finds in the result file of ``step``'s child, or why
+    there is none."""
     work = Path(tempfile.mkdtemp(prefix="callgate-bench-grader-"))
     try:
         result = work / "result.json"
@@ -121,6 +176,7 @@ async def in_child(
             str(attempt_dir),
             str(result),
         ]
+        (work / PARAMS_FILE).write_text(json.dumps(params or {}), encoding="utf-8")
         with output.open("wb") as log:
             process = await asyncio.create_subprocess_exec(
                 *argv,
@@ -134,7 +190,7 @@ async def in_child(
             try:
                 await asyncio.wait_for(process.wait(), limit_s)
             except TimeoutError:
-                return Graded(False, f"{what}: the grader did not finish in {limit_s:g} s")
+                return f"{what}: the grader did not finish in {limit_s:g} s"
         finally:
             # Whatever happened, nothing the grader started outlives it.
             # After a normal end the child is already reaped. If processes
@@ -151,18 +207,17 @@ async def in_child(
             _kill_group(process.pid)
             if process.returncode is None:
                 await process.wait()
-        verdict = _verdict(result)
-        if verdict is None:
+        found = read(result)
+        if found is None:
             if process.returncode < 0:
                 how = f"was killed by signal {-process.returncode}"
             else:
                 how = f"exited {process.returncode}"
-            return Graded(
-                False,
+            return (
                 f"{what}: the grader's process {how} without a verdict;"
-                f" its last output: {_last_line(output)}",
+                f" its last output: {_last_line(output)}"
             )
-        return verdict
+        return found
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
@@ -188,6 +243,22 @@ def _verdict(result: Path) -> Graded | None:
     return Graded(passed, error)
 
 
+def _value(result: Path) -> dict[str, Any] | None:
+    """The child's ``{"value": object | null, "error": str | null}``, one of
+    them null, or None when the file is missing or anything else."""
+    try:
+        with result.open("rb") as f:
+            raw = f.read(VALUE_BYTES + 1)
+        found = json.loads(raw.decode("utf-8")) if len(raw) <= VALUE_BYTES else None
+    except (OSError, ValueError, RecursionError):
+        return None
+    if not isinstance(found, dict) or set(found) != {"value", "error"}:
+        return None
+    if found["error"] is None:
+        return found if isinstance(found["value"], dict) else None
+    return found if isinstance(found["error"], str) and found["value"] is None else None
+
+
 def _kill_group(pgid: int) -> None:
     with contextlib.suppress(ProcessLookupError, PermissionError):
         os.killpg(pgid, signal.SIGKILL)
@@ -204,7 +275,7 @@ def _last_line(output: Path) -> str:
     if not lines:
         return "(none)"
     last = " ".join(lines[-1].split())
-    return last if len(last) <= LAST_LINE_CHARS else last[: LAST_LINE_CHARS - 1] + "…"
+    return redact.cut(last, LAST_LINE_CHARS)
 
 
 def main(argv: list[str]) -> int:
@@ -223,11 +294,21 @@ def main(argv: list[str]) -> int:
     inprocess.ECHO = sys.stdout
     suite = SUITES[suite_name]
     directory = Path(attempt_dir)
-    if step == "finish":
+    if step in VALUE_STEPS:
+        params = json.loads((Path(result).parent / PARAMS_FILE).read_text(encoding="utf-8"))
+        try:
+            verdict: dict[str, Any] = {"value": suite.step(step, task_id, directory, params)}
+        except base.GradeError as err:
+            verdict = {"value": None, "error": str(err)}
+        except Exception as err:  # the suite's own code; say what broke
+            verdict = {"value": None, "error": f"{VALUE_STEPS[step]}: {type(err).__name__}: {err}"}
+        else:
+            verdict["error"] = None
+    elif step == "finish":
         try:
             runner.finish(suite, task_id, directory)
         except base.GradeError as err:
-            verdict: dict[str, Any] = {"passed": False, "error": runner._short(err)}
+            verdict = {"passed": False, "error": runner._short(err)}
         else:
             verdict = {"passed": False, "error": None}
     else:

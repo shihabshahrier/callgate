@@ -153,9 +153,20 @@ pub async fn checks(flag: Option<&Path>, cwd: &Path, timeout: Duration) -> Vec<C
         Config::Loaded { loaded, .. } => Some(loaded.secrets.backend.clone()),
         Config::Missing(_) => None,
     };
-    checks.push(sandbox_check(&limits, backend.as_deref()).await);
+    let mut sandbox = sandbox_check(&limits, backend.as_deref()).await;
+    // The type checker, where scripts can run (EXE-005).
+    if sandbox.status != Status::Fail {
+        note_type_checker(&mut sandbox).await;
+    }
+    checks.push(sandbox);
     match config {
         Config::Loaded { loaded } => {
+            // `serve`'s type checks paused (C1 of the review of #251; A-7
+            // of its delta read, the ruling 8043458653).
+            if let Some(pause) = type_check_pause(&loaded).await {
+                let now = crate::clock::now_ms(crate::clock::from_env().as_ref());
+                warn_type_check_pause(&mut checks[1], &pause, now);
+            }
             // Runs left suspended with nothing to resume them (Q4 on #280).
             if let Some(stranded) = stranded_runs(&loaded).await {
                 warn_stranded(&mut checks[0], stranded);
@@ -306,14 +317,21 @@ fn config_check(flag: Option<&Path>, cwd: &Path) -> (Check, Config) {
     }
 }
 
+/// Why stored script runs are stranded in passthrough with a channel: it
+/// offers neither `resume_run` nor `execute_code` (#390).
+const PASSTHROUGH_STRANDS_SCRIPTS: &str =
+    "`[expose] mode` is passthrough, which offers no `resume_run`";
+
 /// Runs suspended for approval that the config leaves no way to resume
-/// (Q4 on #280): the journal holds runs a `resume_run` could continue, and
-/// `serve` would not offer `resume_run`, because `[approvals] channels`
-/// names no channel or `[expose] mode` is passthrough. Their count and
-/// why; `None` when there are none, or when the journal does not exist yet
-/// or cannot be read, which `serve` reports itself.
+/// (Q4 on #280): the journal holds runs a resume could continue, and the
+/// config gives them none. With no channel in `[approvals] channels`,
+/// `serve` keeps no stored run, and every one is stranded. In passthrough
+/// with a channel, only script runs are: a one-call run is continued by
+/// making the same call again (#390, the architect's ruling on #396).
+/// Their count and why; `None` when there are none, or when the journal
+/// does not exist yet or cannot be read, which `serve` reports itself.
 async fn stranded_runs(loaded: &Loaded) -> Option<(u64, &'static str)> {
-    if loaded.keeps_suspended_runs() {
+    if loaded.offers_resume_run() {
         return None;
     }
     let path = loaded.journal.path.as_deref()?;
@@ -322,11 +340,16 @@ async fn stranded_runs(loaded: &Loaded) -> Option<(u64, &'static str)> {
     }
     let reader = callgate_journal::JournalReader::open(path).await.ok()?;
     let now = crate::clock::now_ms(crate::clock::from_env().as_ref());
-    let count = reader.suspended_runs(now).await.ok()?;
-    let why = if loaded.approvals.channels.is_empty() {
-        "no approval channel configured"
+    let (count, why) = if loaded.keeps_suspended_runs() {
+        (
+            reader.suspended_script_runs(now).await.ok()?,
+            PASSTHROUGH_STRANDS_SCRIPTS,
+        )
     } else {
-        "`[expose] mode` is passthrough, which offers no `resume_run`"
+        (
+            reader.suspended_runs(now).await.ok()?,
+            "no approval channel configured",
+        )
     };
     (count > 0).then_some((count, why))
 }
@@ -370,6 +393,115 @@ fn warn_interrupted(check: &mut Check, count: u64) {
     if let Value::Object(details) = &mut check.details {
         details.insert("interrupted_runs".into(), json!(count));
     }
+}
+
+/// The newest pause of `serve`'s type checks the journal records, while
+/// no script has been checked since (A-7 of the delta read of #251, the
+/// architect's ruling 8043458653). `None` otherwise, or when the journal
+/// does not exist yet or cannot be read, which `serve` reports itself.
+async fn type_check_pause(loaded: &Loaded) -> Option<callgate_journal::PauseSeen> {
+    let path = loaded.journal.path.as_deref()?;
+    if !path.exists() {
+        return None;
+    }
+    let reader = callgate_journal::JournalReader::open(path).await.ok()?;
+    reader
+        .latest_type_check_pause()
+        .await
+        .ok()?
+        .filter(|pause| !pause.checked_since)
+}
+
+/// Notes `pause` on `check`, the sandbox check, at `now_ms` by the host's
+/// clock: what the record can support and no more (the ruling
+/// 8043458653). A warning, unless it fails already, with the fix, and the
+/// pause in `details`.
+fn warn_type_check_pause(check: &mut Check, pause: &callgate_journal::PauseSeen, now_ms: u64) {
+    let until = pause
+        .until_ms
+        .and_then(|ms| crate::runs::rfc3339(ms).map(|at| (ms, at)));
+    let said = match until {
+        Some((ms, at)) if now_ms < ms => {
+            let mut said = format!("checks are paused until {at}");
+            if let Some(failures) = pause.failures {
+                let _ = write!(said, " after {failures} failures");
+            }
+            if let Some(reason) = &pause.reason {
+                let _ = write!(said, " ({reason})");
+            }
+            said
+        }
+        Some((_, at)) => format!("checks were paused until {at}; no script has been checked since"),
+        None => "checks were paused; no script has been checked since".to_owned(),
+    };
+    let _ = write!(check.message, "; serve's type check: {said}");
+    if check.status == Status::Ok {
+        check.status = Status::Warn;
+    }
+    let fix = "serve's log (its stderr) says why checks were paused: starts of the type checker \
+               that failed, with why, checks that ran out of their budget, or checkers that \
+               stopped mid-check or answered what their request cannot hold; meanwhile scripts run unchecked, and the gate still checks \
+               every call";
+    check.fix = Some(match check.fix.take() {
+        Some(earlier) => format!("{earlier}; {fix}"),
+        None => fix.to_owned(),
+    });
+    if let Value::Object(details) = &mut check.details {
+        details.insert("type_check_backoff_run".into(), json!(pause.run_id));
+        details.insert(
+            "type_check_pause".into(),
+            json!({
+                "failures": pause.failures,
+                "reason": pause.reason,
+                "until_ms": pause.until_ms,
+            }),
+        );
+    }
+}
+
+/// Starts the type checker as `serve` does and checks a trivial script
+/// with it (EXE-005), noting it on `check`, the sandbox check: its path
+/// and time in `details`, or, when it does not start, a warning with why
+/// and the fix. A checker that does not start leaves every script
+/// unchecked, which fails open (the rulings on #228), so it warns and
+/// does not fail.
+async fn note_type_checker(check: &mut Check) {
+    let path = match crate::serve::typecheck_path() {
+        Ok(path) => path,
+        Err(error) => {
+            warn_type_checker(check, &error);
+            return;
+        }
+    };
+    if let Value::Object(details) = &mut check.details {
+        details.insert("type_checker".into(), json!(path.display().to_string()));
+    }
+    let began = Instant::now();
+    let probed = crate::typecheck::TypeChecks::new(&path, 1).probe().await;
+    match probed {
+        Ok(()) => {
+            if let Value::Object(details) = &mut check.details {
+                details.insert("type_check_ms".into(), json!(millis(began.elapsed())));
+            }
+        }
+        Err(error) => warn_type_checker(check, &error),
+    }
+}
+
+fn warn_type_checker(check: &mut Check, error: &str) {
+    let _ = write!(
+        check.message,
+        "; the type checker, callgate-typecheck, did not start: {error}; scripts run unchecked \
+         (the gate still checks every call)"
+    );
+    if check.status == Status::Ok {
+        check.status = Status::Warn;
+    }
+    let fix = "check that callgate-typecheck sits next to callgate (or set CALLGATE_TYPECHECK)";
+    check.fix = Some(match check.fix.take() {
+        Some(earlier) => format!("{earlier}; {fix}"),
+        None => fix.to_owned(),
+    });
 }
 
 /// How long after a Case 1 or Case 2 event of the journal's WAL `doctor`
@@ -449,8 +581,9 @@ fn note_wal(check: &mut Check, wal: &WalState, now_ms: u64) {
         Ok(counts) => {
             let _ = write!(
                 check.message,
-                "; journal WAL {size}: {} restart writes, {} closes at {} tried ({} fell \
-                 short), {} bound checkpoints, {} reader warnings",
+                "; journal WAL {size}: {} WAL restart writes, {} WAL restarts, {} closes at {} \
+                 tried ({} fell short), {} bound checkpoints, {} reader warnings",
+                counts.restart_writes,
                 counts.restarts,
                 counts.closes,
                 mib(callgate_journal::WAL_CLOSE_AT),
@@ -531,6 +664,7 @@ fn note_wal(check: &mut Check, wal: &WalState, now_ms: u64) {
                 "close_at_bytes": callgate_journal::WAL_CLOSE_AT,
                 "totals_read": wal.counts.is_ok(),
                 "totals_error": wal.counts.as_ref().err(),
+                "restart_writes": wal.counts.as_ref().ok().map(|c| c.restart_writes),
                 "restarts": wal.counts.as_ref().ok().map(|c| c.restarts),
                 "closes": wal.counts.as_ref().ok().map(|c| c.closes),
                 "short_closes": wal.counts.as_ref().ok().map(|c| c.short_closes),
@@ -546,10 +680,17 @@ fn note_wal(check: &mut Check, wal: &WalState, now_ms: u64) {
 /// `check`, the config check, with `stranded` runs: a warning (a failure
 /// stays one), the fix, and their count in `details.suspended_runs`.
 fn warn_stranded(check: &mut Check, (count, why): (u64, &'static str)) {
-    let runs = if count == 1 {
-        "1 suspended run".to_owned()
+    // Only script runs are counted in passthrough, and the warning says so,
+    // so nobody reads the number as every waiting run (#390).
+    let kind = if why == PASSTHROUGH_STRANDS_SCRIPTS {
+        "suspended script run"
     } else {
-        format!("{count} suspended runs")
+        "suspended run"
+    };
+    let runs = if count == 1 {
+        format!("1 {kind}")
+    } else {
+        format!("{count} {kind}s")
     };
     let _ = write!(check.message, "; {runs}, and {why}");
     if check.status == Status::Ok {
@@ -1096,11 +1237,20 @@ async fn servers_check(
         match answers.remove(name) {
             Some(Ok(Ok(answer))) => {
                 let revision = answer.revision.map(|r| r.as_str().to_owned());
+                // #490: `serve` keeps no listing whose `ttlMs` is 0, unless
+                // the server's `listing_ttl_min` says how long.
+                let every_request = answer.ttl == callgate_mcp::TtlHint::Ms(0)
+                    && !loaded.listing_ttl_min.contains_key(name);
                 lines.push(format!(
-                    "{name} ({}, {}, {})",
+                    "{name} ({}, {}, {}{})",
                     revision.as_deref().unwrap_or("?"),
                     count(answer.tools, "tool"),
-                    took(answer.round_trip)
+                    took(answer.round_trip),
+                    if every_request {
+                        "; listed again on every request, `listing_ttl_min` keeps its listing"
+                    } else {
+                        ""
+                    }
                 ));
                 let usable = crate::listing::usable(name, answer.listed.clone());
                 let held: Vec<Value> = lock
@@ -1139,7 +1289,7 @@ async fn servers_check(
                 reports.push(json!({
                     "name": name, "status": "ok", "revision": revision,
                     "tools": answer.tools, "round_trip_ms": millis(answer.round_trip),
-                    "quarantined": held,
+                    "quarantined": held, "listed_on_every_request": every_request,
                 }));
             }
             Some(Ok(Err(error))) => {
@@ -1873,6 +2023,44 @@ mod tests {
         assert_eq!(check.details["interrupted_runs"], 1);
     }
 
+    /// Finding 1 of the architect's read of #396 at `178378a6`, and its
+    /// answer: a script's claimer with no worker in time ends its claim at
+    /// once, the row still taken with a lease of 0. It did not stop
+    /// mid-way, so the config check does not count it as interrupted, now
+    /// or later; a claim past its lease still is counted.
+    #[tokio::test]
+    async fn app_006_doctor_does_not_count_a_claim_ended_at_once() {
+        let dir = tempfile::tempdir().expect("dir");
+        let loaded = stranded_config(dir.path(), "[approvals]\nchannels = [\"terminal\"]\n");
+        suspend(dir.path(), "run_1").await;
+        suspend(dir.path(), "run_2").await;
+        let store = SqliteStore::open(dir.path().join("journal.db"))
+            .await
+            .expect("journal");
+        let claim = callgate_journal::Claim {
+            claimer: "srv_a".to_owned(),
+            now_ms: 10,
+        };
+        let row = store
+            .take_suspended("run_1", "apr_1", &claim)
+            .await
+            .expect("claimed")
+            .expect("a row");
+        assert!(
+            store.end_lease("run_1", &row.held()).await.expect("ended"),
+            "the claim was not ended"
+        );
+        let lease = 10 + 1_000 + callgate_journal::LEASE_GRACE_MS;
+        assert_eq!(interrupted_runs(&loaded, lease).await, None);
+        assert_eq!(interrupted_runs(&loaded, u64::MAX / 2).await, None);
+        store
+            .take_suspended("run_2", "apr_1", &claim)
+            .await
+            .expect("claimed")
+            .expect("a row");
+        assert_eq!(interrupted_runs(&loaded, lease).await, Some(1));
+    }
+
     /// Q4 on #280: runs suspended while a channel was configured, and a
     /// config that no longer has one, are named by the config check, with
     /// the fix; a config that keeps them resumable is not warned.
@@ -1936,6 +2124,276 @@ mod tests {
                 2,
                 "`[expose] mode` is passthrough, which offers no `resume_run`"
             ))
+        );
+    }
+
+    /// EXE-005 (C1 of the architect's review of #251; A-7 of its delta
+    /// read, the architect's ruling 8043458653): `doctor` reports the pause
+    /// the newest `unavailable` record holds, and no more. While its
+    /// `until_ms` is ahead of `doctor`'s clock, checks are paused until
+    /// then, after its failures, for its reason; once it has passed, they
+    /// were paused until then and no script has been checked since. It
+    /// does not say `serve` waits, nor that checks work. A later script
+    /// that was checked ends the report; one unchecked for another cause
+    /// does not; a one-call run is no script, and does not count.
+    #[tokio::test]
+    async fn exe_005_doctor_says_when_serves_type_check_backs_off() {
+        use callgate_journal::{PauseReason, PauseSeen, TypeCheckPause};
+        let dir = tempfile::tempdir().expect("dir");
+        let loaded = stranded_config(dir.path(), "");
+        // No journal yet: nothing to say.
+        assert_eq!(type_check_pause(&loaded).await, None);
+        started(
+            dir.path(),
+            callgate_journal::RunRecord::new("run_1", "python").mode("code"),
+        )
+        .await;
+        type_check_paused(
+            dir.path(),
+            "run_1",
+            TypeCheckPause {
+                failures: 3,
+                reason: PauseReason::StartFailed,
+                left_ms: 10_000,
+            },
+        )
+        .await;
+        started(
+            dir.path(),
+            callgate_journal::RunRecord::without_script("run_direct").mode("direct"),
+        )
+        .await;
+        let pause = type_check_pause(&loaded).await.expect("the pause is seen");
+        assert_eq!(pause.run_id, "run_1");
+        assert_eq!(pause.failures, Some(3));
+        assert_eq!(pause.reason.as_deref(), Some("start_failed"));
+        assert!(!pause.checked_since);
+        let until = pause.until_ms.expect("until_ms");
+        let until_text = crate::runs::rfc3339(until).expect("a time");
+
+        // Before `until_ms`: paused, with the record's failures and reason.
+        let mut check = Check::new("sandbox", Status::Ok, "a worker started in 5 ms")
+            .details(json!({"worker": "/bin/callgate-worker"}));
+        warn_type_check_pause(&mut check, &pause, until - 1);
+        assert_eq!(check.status, Status::Warn);
+        assert_eq!(
+            check.message,
+            format!(
+                "a worker started in 5 ms; serve's type check: checks are paused until \
+                 {until_text} after 3 failures (start_failed)"
+            )
+        );
+        let fix = check.fix.as_deref().expect("a fix");
+        assert!(fix.contains("serve's log"), "{fix}");
+        assert!(
+            !fix.contains("tries again") && !fix.contains("waits"),
+            "{fix}"
+        );
+        assert_eq!(check.details["type_check_backoff_run"], "run_1");
+        assert_eq!(
+            check.details["type_check_pause"],
+            json!({"failures": 3, "reason": "start_failed", "until_ms": until})
+        );
+
+        // After it: they were paused, and no script has been checked since.
+        let mut later = Check::new("sandbox", Status::Ok, "a worker started in 5 ms");
+        warn_type_check_pause(&mut later, &pause, until + 1);
+        assert_eq!(later.status, Status::Warn);
+        assert_eq!(
+            later.message,
+            format!(
+                "a worker started in 5 ms; serve's type check: checks were paused until \
+                 {until_text}; no script has been checked since"
+            )
+        );
+
+        // A record from before the pause was recorded supports less.
+        let bare = PauseSeen {
+            run_id: "run_0".into(),
+            failures: None,
+            reason: None,
+            until_ms: None,
+            checked_since: false,
+        };
+        let mut old = Check::new("sandbox", Status::Ok, "a worker started in 5 ms");
+        warn_type_check_pause(&mut old, &bare, until);
+        assert_eq!(
+            old.message,
+            "a worker started in 5 ms; serve's type check: checks were paused; no script has \
+             been checked since"
+        );
+
+        // A failure stays one.
+        let mut failed = Check::new("sandbox", Status::Fail, "no Landlock").fix("use Linux 5.13");
+        warn_type_check_pause(&mut failed, &pause, until - 1);
+        assert_eq!(failed.status, Status::Fail);
+        assert!(
+            failed
+                .fix
+                .as_deref()
+                .expect("fix")
+                .starts_with("use Linux 5.13; ")
+        );
+
+        // A script unchecked for another cause ends nothing: none has been
+        // checked since.
+        started(
+            dir.path(),
+            callgate_journal::RunRecord::new("run_2", "python").mode("code"),
+        )
+        .await;
+        type_check_skipped(dir.path(), "run_2", "timeout").await;
+        assert_eq!(
+            type_check_pause(&loaded).await.map(|pause| pause.run_id),
+            Some("run_1".to_owned())
+        );
+        // A script checked after it ends the report.
+        started(
+            dir.path(),
+            callgate_journal::RunRecord::new("run_3", "python").mode("code"),
+        )
+        .await;
+        assert_eq!(type_check_pause(&loaded).await, None);
+    }
+
+    /// D-3 of the delta read of #251: a script checked but for the
+    /// sections the checker left out was checked, so it ends the report of
+    /// a pause before it, though its run has a `type_check` record.
+    #[tokio::test]
+    async fn exe_005_a_partly_checked_script_ends_the_pause_report() {
+        let dir = tempfile::tempdir().expect("dir");
+        let loaded = stranded_config(dir.path(), "");
+        started(
+            dir.path(),
+            callgate_journal::RunRecord::new("run_1", "python").mode("code"),
+        )
+        .await;
+        type_check_paused(
+            dir.path(),
+            "run_1",
+            callgate_journal::TypeCheckPause {
+                failures: 3,
+                reason: callgate_journal::PauseReason::Budget,
+                left_ms: 10_000,
+            },
+        )
+        .await;
+        assert!(type_check_pause(&loaded).await.is_some());
+        started(
+            dir.path(),
+            callgate_journal::RunRecord::new("run_2", "python").mode("code"),
+        )
+        .await;
+        let store = SqliteStore::open(dir.path().join("journal.db"))
+            .await
+            .expect("journal");
+        let journal = callgate_journal::Journal::new(
+            std::sync::Arc::new(store),
+            callgate_journal::JournalConfig::default(),
+        );
+        journal
+            .type_check_left_out("run_2", &["json".to_owned()])
+            .await;
+        journal.flush().await.expect("flushed");
+        assert_eq!(type_check_pause(&loaded).await, None);
+    }
+
+    /// Journals that run `run_id`'s script ran unchecked while checks were
+    /// paused, with `pause`.
+    async fn type_check_paused(dir: &Path, run_id: &str, pause: callgate_journal::TypeCheckPause) {
+        let store = SqliteStore::open(dir.join("journal.db"))
+            .await
+            .expect("journal");
+        let journal = callgate_journal::Journal::new(
+            std::sync::Arc::new(store),
+            callgate_journal::JournalConfig::default(),
+        );
+        journal.type_check_paused(run_id, pause).await;
+        journal.flush().await.expect("flushed");
+    }
+
+    /// Journals that run `run_id`'s script ran unchecked, for `cause`.
+    async fn type_check_skipped(dir: &Path, run_id: &str, cause: &'static str) {
+        let store = SqliteStore::open(dir.join("journal.db"))
+            .await
+            .expect("journal");
+        let journal = callgate_journal::Journal::new(
+            std::sync::Arc::new(store),
+            callgate_journal::JournalConfig::default(),
+        );
+        journal.type_check_skipped(run_id, cause).await;
+        journal.flush().await.expect("flushed");
+    }
+
+    /// Journals run `run`'s start in the journal at `dir`, as `serve` does
+    /// before it stores a run.
+    async fn started(dir: &Path, run: callgate_journal::RunRecord) {
+        let store = SqliteStore::open(dir.join("journal.db"))
+            .await
+            .expect("journal");
+        let journal = callgate_journal::Journal::new(
+            std::sync::Arc::new(store),
+            callgate_journal::JournalConfig::default(),
+        );
+        journal.run_started(run).await;
+        journal.flush().await.expect("flushed");
+    }
+
+    /// The architect's ruling on #396 (#390): in passthrough with a
+    /// channel, a stored script run cannot be continued (no `resume_run`,
+    /// no `execute_code`), and a stored one-call run can, by making the same
+    /// call again. Only the script run is stranded: `doctor` counts it
+    /// alone and names it a script run. With no channel nothing is kept to
+    /// continue either kind, and every stored run is counted, as runs.
+    #[tokio::test]
+    async fn app_002_doctor_in_passthrough_counts_only_script_runs_as_stranded() {
+        let dir = tempfile::tempdir().expect("dir");
+        let passthrough = stranded_config(
+            dir.path(),
+            "[approvals]\nchannels = [\"terminal\"]\n\n[expose]\nmode = \"passthrough\"\n",
+        );
+        started(
+            dir.path(),
+            callgate_journal::RunRecord::new("run_script", "python").mode("code"),
+        )
+        .await;
+        started(
+            dir.path(),
+            callgate_journal::RunRecord::without_script("run_direct").mode("direct"),
+        )
+        .await;
+        started(
+            dir.path(),
+            callgate_journal::RunRecord::without_script("run_passthrough").mode("passthrough"),
+        )
+        .await;
+        for run_id in ["run_script", "run_direct", "run_passthrough"] {
+            suspend(dir.path(), run_id).await;
+        }
+
+        let stranded = stranded_runs(&passthrough).await;
+        assert_eq!(
+            stranded,
+            Some((
+                1,
+                "`[expose] mode` is passthrough, which offers no `resume_run`"
+            ))
+        );
+        let mut check = Check::new("config", Status::Ok, "./callgate.toml: 0 servers, 1 rule")
+            .details(json!({"file": "./callgate.toml"}));
+        warn_stranded(&mut check, stranded.expect("stranded"));
+        assert_eq!(check.status, Status::Warn);
+        assert_eq!(
+            check.message,
+            "./callgate.toml: 0 servers, 1 rule; 1 suspended script run, and `[expose] mode` is \
+             passthrough, which offers no `resume_run`"
+        );
+        assert_eq!(check.details["suspended_runs"], 1);
+
+        let none = stranded_config(dir.path(), "[expose]\nmode = \"passthrough\"\n");
+        assert_eq!(
+            stranded_runs(&none).await,
+            Some((3, "no approval channel configured"))
         );
     }
 

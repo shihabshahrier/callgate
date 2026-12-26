@@ -16,10 +16,13 @@
 
 pub mod clock;
 pub mod errors;
+pub mod prescan;
 pub mod python;
 pub mod schema;
 pub mod text;
 pub mod trace;
+pub mod tree;
+pub mod typecheck;
 
 use std::fmt;
 
@@ -42,6 +45,25 @@ pub const MAX_CALLS_IN_FLIGHT: u64 = 64;
 
 /// Largest payload of one frame, in bytes (after the 4-byte length).
 pub const MAX_MESSAGE_BYTES: usize = 8 * 1024 * 1024;
+
+/// Largest script `execute_code` takes, in bytes of its `code` as UTF-8
+/// (#486; the architect's ruling 8045617870 on #251): a longer one is
+/// refused with `limit_exceeded` before its plan, its check or any worker,
+/// and exactly this many is accepted. Not a setting: what the parser, the
+/// teardown and their memory are proven at. The journal stores a script
+/// of up to this many bytes whole.
+pub const MAX_SCRIPT_BYTES: usize = 1024 * 1024;
+
+/// The stack the script worker and the type checker each run on (#495,
+/// #251): one constant for both (the architect's read of #251,
+/// 8072073775). Each process grows it on its main thread with
+/// `stacker::grow` before it confines itself, since a confined process can
+/// start no thread, so what a script needs of the stack never depends on
+/// the `ulimit -s` of whoever started `serve`. It counts in each one's
+/// address space; only the pages a script touches are memory. Each crate
+/// proves its own bounds on it, and gives its measured needs where it
+/// re-exports it.
+pub const STACK_BYTES: usize = 64 * 1024 * 1024;
 
 /// Deepest nesting of arrays and objects in one message, the message object
 /// itself included.
@@ -592,7 +614,7 @@ fn nullable_limit(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
     })
 }
 
-fn encode<T: Serialize>(message: &T) -> Result<Vec<u8>, ProtocolError> {
+pub(crate) fn encode<T: Serialize>(message: &T) -> Result<Vec<u8>, ProtocolError> {
     encode_bounded(message, MAX_MESSAGE_BYTES)
 }
 
@@ -613,7 +635,7 @@ fn encode_bounded<T: Serialize>(message: &T, max: usize) -> Result<Vec<u8>, Prot
     Ok(frame)
 }
 
-fn decode<T: DeserializeOwned>(buf: &[u8]) -> Result<Option<(T, usize)>, ProtocolError> {
+pub(crate) fn decode<T: DeserializeOwned>(buf: &[u8]) -> Result<Option<(T, usize)>, ProtocolError> {
     decode_bounded(buf, MAX_MESSAGE_BYTES)
 }
 

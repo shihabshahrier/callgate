@@ -84,6 +84,21 @@ class Suite:
     # Graded by a model judge (ruling 3 on #259): the runner asks the round's
     # `[judge]` once per attempt and records the answer for `grade`.
     judged: bool = False
+    # Whether the suite's tool results may be redistributed: `bench export`
+    # cuts any other to its size and hash (#12, ruling 8010989528, point 3).
+    # A suite says so only when its terms allow it.
+    results_redistributable: bool = False
+    # The hosts a server of the suite that needs the internet may reach,
+    # by name, through the egress proxy; every other host is refused (#12,
+    # ruling 8010989528, point 5). `"public"` (containers.PUBLIC): any public
+    # host, for a suite on the harness's open-web list alone (#450).
+    egress_hosts: tuple[str, ...] | str = ()
+
+    def tool_result_problem(self, results: list[str]) -> str | None:
+        """Why the harness, not the model, is to blame for the attempt, from
+        the text of each tool result it got (``results``), or None. Such an
+        attempt is a ``harness_error``, its grade kept beside it (#12)."""
+        return None
 
     @property
     def root(self) -> Path:

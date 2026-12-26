@@ -32,6 +32,11 @@ use toml::de::{DeTable, DeValue};
 /// Largest config file accepted, in bytes (1 MiB).
 pub const MAX_CONFIG_BYTES: usize = 1024 * 1024;
 
+/// Most characters of a `[server.<name>]` name, all ASCII. It is in every
+/// tool name of the server, which a plan request repeats for each of its
+/// sites (#407).
+const MAX_SERVER_NAME: usize = 64;
+
 /// Most files a config may include.
 pub const MAX_INCLUDES: usize = 32;
 
@@ -76,6 +81,7 @@ const SERVER_KEYS: &[&str] = &[
     "trust_annotations",
     "timeout",
     "concurrency",
+    "listing_ttl_min",
 ];
 /// Bounds of `[server.<name>] concurrency` (CON-003, #18).
 const SERVER_CONCURRENCY_RANGE: (i64, i64) = (1, 256);
@@ -231,6 +237,17 @@ const LISTING_TTL_MAX: DurationRule = DurationRule {
     max_ms: 7 * 24 * 60 * 60 * 1000,
     range: "1m to 7d",
     example: "listing_ttl_max = \"24h\"",
+};
+
+/// `[server.<name>] listing_ttl_min`: 1 second to 7 days, no `ms`, and at
+/// most `[limits] listing_ttl_max` (CON-005; the ruling on #490): the
+/// shortest a server's listing is kept, whatever its `ttlMs` says.
+const LISTING_TTL_MIN: DurationRule = DurationRule {
+    millis: false,
+    min_ms: 1000,
+    max_ms: 7 * 24 * 60 * 60 * 1000,
+    range: "1s to 7d",
+    example: "listing_ttl_min = \"10m\"",
 };
 
 /// `[limits] listing_ttl_max` when it is not set.
@@ -856,6 +873,9 @@ pub struct Loaded {
     /// `listing_ttl_max` in `[limits]`: the longest a server's listing is
     /// kept, `ttlMs` or not (CON-005).
     pub listing_ttl_max: Duration,
+    /// `listing_ttl_min` of each server that sets it, by name: its listing
+    /// is kept at least that long, whatever its `ttlMs` (CON-005, #490).
+    pub listing_ttl_min: BTreeMap<String, Duration>,
     /// `result_kb` in `[limits]`: most KiB of one direct or passthrough
     /// result the client gets (DAT-002); `None` keeps the default, 64.
     pub result_kb: Option<u64>,
@@ -897,15 +917,26 @@ impl Loaded {
         self.policy.can_ask() && !self.approvals.channels.is_empty()
     }
 
-    /// Whether `serve` keeps the store of runs suspended for approval and
-    /// offers `resume_run` (APP-006): in code mode, once `[approvals]
-    /// channels` names a channel, whether or not the policy can ask now. A
-    /// run stored while the policy asked is then resumed after a change
-    /// that stops it asking, and gets the new verdict (Q4 on #280, which
-    /// amends ruling 2 on #215 for this case). Static, as
-    /// [`approvals_in_use`](Self::approvals_in_use) is.
+    /// Whether `serve` keeps the store of runs suspended for approval
+    /// (APP-006): once `[approvals] channels` names a channel, whether or
+    /// not the policy can ask now. A run stored while the policy asked is
+    /// then resumed after a change that stops it asking, and gets the new
+    /// verdict (Q4 on #280, which amends ruling 2 on #215 for this case).
+    /// In every mode: a direct or passthrough call that waits past the
+    /// short wait is stored as a one-call run, and the same call resumes it
+    /// (#390, where the architect ruled one rule for every mode). Static,
+    /// as [`approvals_in_use`](Self::approvals_in_use) is.
     pub fn keeps_suspended_runs(&self) -> bool {
-        self.expose != ExposeMode::Passthrough && !self.approvals.channels.is_empty()
+        !self.approvals.channels.is_empty()
+    }
+
+    /// Whether `serve` offers `resume_run` (APP-006): where it keeps
+    /// stored runs ([`keeps_suspended_runs`](Self::keeps_suspended_runs)),
+    /// except in passthrough, which offers no meta-tools; there the same
+    /// call resumes its one-call run (#390), and a script's run stored by
+    /// another mode cannot be resumed.
+    pub fn offers_resume_run(&self) -> bool {
+        self.expose != ExposeMode::Passthrough && self.keeps_suspended_runs()
     }
 
     /// Whether `serve` needs the approval binding key,
@@ -1315,6 +1346,7 @@ pub fn load_with(
     let mut uses_secrets = false;
     let mut servers = Vec::new();
     let mut trusted_servers = BTreeSet::new();
+    let mut listing_ttl_min = BTreeMap::new();
     if let Some(entries) = table(root, "server") {
         // A table iterates by key; the file's order is the order of the spans.
         let mut entries: Vec<_> = entries.iter().collect();
@@ -1363,6 +1395,9 @@ pub fn load_with(
             };
             if let Some(timeout) = duration(entry, "timeout") {
                 server = server.timeout(timeout);
+            }
+            if let Some(shortest) = duration(entry, "listing_ttl_min") {
+                listing_ttl_min.insert(name.clone(), shortest);
             }
             if let Some(limit) = number(entry, "concurrency").and_then(|n| usize::try_from(n).ok())
             {
@@ -1502,6 +1537,7 @@ pub fn load_with(
         listing_ttl_max: table(root, "limits")
             .and_then(|t| duration(t, "listing_ttl_max"))
             .unwrap_or(DEFAULT_LISTING_TTL_MAX),
+        listing_ttl_min,
         result_kb: size_limit("result_kb"),
         run_results_mb: size_limit("run_results_mb"),
         secrets: secrets_settings(bytes),
@@ -1968,7 +2004,7 @@ impl Checker {
             included: Vec::new(),
         };
         if let Some(servers) = root.get("server") {
-            summary.servers = self.servers(servers);
+            summary.servers = self.servers(servers, Self::listing_ttl_max(root));
         }
         if let Some(value) = root.get("expose")
             && let Some(table) = self.table(value, "`expose`")
@@ -2294,7 +2330,52 @@ impl Checker {
 
     // --- sections ------------------------------------------------------------------
 
-    fn servers(&mut self, value: &Value<'_>) -> usize {
+    /// `[server.<name>] listing_ttl_min`: in its range, and not above
+    /// `[limits] listing_ttl_max`, the default when not set (`None`: that
+    /// one is not valid, and is reported where it is).
+    fn listing_ttl_min(&mut self, value: &Value<'_>, ctx: &str, listing_ttl_max: Option<u64>) {
+        self.bounded_duration(
+            value,
+            &format!("`listing_ttl_min` in {ctx}"),
+            &LISTING_TTL_MIN,
+        );
+        let shortest = value
+            .get_ref()
+            .as_str()
+            .and_then(|text| zero_or_duration_ms(text, &LISTING_TTL_MIN))
+            .filter(|ms| (LISTING_TTL_MIN.min_ms..=LISTING_TTL_MIN.max_ms).contains(ms));
+        if let (Some(shortest), Some(longest)) = (shortest, listing_ttl_max)
+            && shortest > longest
+        {
+            self.error(
+                Some(value.span()),
+                format!(
+                    "`listing_ttl_min` in {ctx} is longer than `listing_ttl_max` in [limits], \
+                     which is {}",
+                    toml_duration(Duration::from_millis(longest))
+                ),
+                Some("lower `listing_ttl_min`, or raise `listing_ttl_max`".into()),
+            );
+        }
+    }
+
+    /// `[limits] listing_ttl_max` of `root` in milliseconds, or its default;
+    /// `None` when it is set and not valid.
+    fn listing_ttl_max(root: &DeTable<'_>) -> Option<u64> {
+        let limits = root
+            .get("limits")
+            .and_then(|limits| limits.get_ref().as_table());
+        let Some(value) = limits.and_then(|limits| limits.get("listing_ttl_max")) else {
+            return u64::try_from(DEFAULT_LISTING_TTL_MAX.as_millis()).ok();
+        };
+        value
+            .get_ref()
+            .as_str()
+            .and_then(|text| zero_or_duration_ms(text, &LISTING_TTL_MAX))
+            .filter(|ms| (LISTING_TTL_MAX.min_ms..=LISTING_TTL_MAX.max_ms).contains(ms))
+    }
+
+    fn servers(&mut self, value: &Value<'_>, listing_ttl_max: Option<u64>) -> usize {
         let Some(servers) = self.table(value, "`server`") else {
             return 0;
         };
@@ -2309,6 +2390,15 @@ impl Checker {
                     Some(name.span()),
                     format!("invalid server name `{}`", name.get_ref()),
                     Some("server names use letters, digits, `_` and `-`".into()),
+                );
+            } else if name.get_ref().len() > MAX_SERVER_NAME {
+                self.error(
+                    Some(name.span()),
+                    format!(
+                        "server name `{}` is longer than {MAX_SERVER_NAME} characters",
+                        name.get_ref()
+                    ),
+                    Some("rename the server: its name is in every tool name it has".into()),
                 );
             } else if name.get_ref().contains(PASSTHROUGH_SEPARATOR) {
                 // Passthrough names tools `<server>__<tool>` and splits at the
@@ -2384,6 +2474,9 @@ impl Checker {
             }
             if let Some(timeout) = table.get("timeout") {
                 self.bounded_duration(timeout, &format!("`timeout` in {ctx}"), &SERVER_TIMEOUT);
+            }
+            if let Some(shortest) = table.get("listing_ttl_min") {
+                self.listing_ttl_min(shortest, &ctx, listing_ttl_max);
             }
             if let Some(concurrency) = table.get("concurrency") {
                 let (min, max) = SERVER_CONCURRENCY_RANGE;

@@ -31,7 +31,8 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use callgate_proto::python::{
-    HOST_MODULE, READ_OUTPUT, READ_OUTPUT_HANDLE_BYTES, READ_OUTPUT_LIMIT, identifier,
+    DIRECT_ONLY_MARK, HOST_MODULE, QUARANTINE_MARK, READ_OUTPUT, READ_OUTPUT_HANDLE_BYTES,
+    READ_OUTPUT_LIMIT, identifier,
 };
 use callgate_proto::{
     CallErrorKind, CallOutcome, FailureKind, HostMessage, LimitKind, Limits, MAX_CALLS_IN_FLIGHT,
@@ -39,10 +40,11 @@ use callgate_proto::{
 };
 use monty::{FunctionCall, MontyRun, NameLookup, ResolveFutures, RunProgress};
 use monty_types::{
-    CallArgs, CompileOptions, DateTimeSource, ExcType, ExtFunctionResult, LIVE_MEMORY,
-    MontyException, MontyObject, MontyUuid, NameLookupResult, OsFunctionCall, OsPolicy,
-    PrintWriter, PrintWriterCallback, ProcessTime, RandomSeed, RandomStart, ResourceLimits,
-    ResourceTracker, SleepMode, memory_limit_with_headroom,
+    AssertMessageAnnotations, CallArgs, CompileOptions, DateTimeSource, ExcType, ExtFunctionResult,
+    LIVE_MEMORY, MontyException, MontyObject, MontyUuid, NameLookupResult, OsFunctionCall,
+    OsPolicy, PrintWriter, PrintWriterCallback, ProcessTime, RandomSeed, RandomStart,
+    ResourceLimits, ResourceTracker, SOURCE_SCAN_THRESHOLD, SandboxTimeZone, SleepMode,
+    memory_limit_with_headroom,
 };
 use serde_json::{Map, Value};
 
@@ -78,7 +80,7 @@ pub(crate) fn warm_up() {
         "x = [n * n for n in range(3)]\nstr(sum(x))".to_owned(),
         SCRIPT_NAME,
         Vec::new(),
-        CompileOptions::default(),
+        compile_options(),
     ) {
         let _ = run.run_no_limits(Vec::new());
     }
@@ -141,17 +143,28 @@ fn execute(
         script.code.to_owned(),
         SCRIPT_NAME,
         Vec::new(),
-        CompileOptions::default(),
+        compile_options(),
     ) {
         Ok(runner) => runner.with_os_policy(os_policy(seed, clock_ms)),
         Err(exception) => return Ok(script.failed(&exception, true)),
     };
+    // Every field is written out (no `..default()`), so a field a later
+    // Monty adds fails to compile here and a person decides its value. The
+    // tracker keeps `ResourceTracker::new`'s wall clock: monty-types'
+    // `cpu-clock` feature is compiled in, but nothing selects its clock.
     let tracker = ResourceTracker::new(ResourceLimits {
         max_feed_duration: Some(Duration::from_millis(limits.duration_ms)),
+        // A turn is the stretch between two host calls; the host's
+        // wall-time kill of the worker bounds it.
+        max_turn_duration: None,
         max_memory: Some(memory),
+        // Monty's own interval, `DEFAULT_GC_INTERVAL`.
+        gc_interval: None,
         max_recursion_depth: usize::try_from(limits.recursion_depth).unwrap_or(usize::MAX),
         max_suspensions: usize::try_from(limits.suspensions).unwrap_or(usize::MAX),
-        ..ResourceLimits::default()
+        // `SleepMode::Zero` (`os_policy`): no sleep is real, so none is
+        // counted.
+        max_total_sleep: None,
     });
     let mut progress = runner.start(
         Vec::new(),
@@ -214,10 +227,27 @@ fn os_policy(seed: u64, clock_ms: u64) -> OsPolicy {
             unix_seconds,
             microsecond,
         },
+        // UTC, never the host's zone.
+        timezone: SandboxTimeZone::utc(),
         sleep: SleepMode::Zero,
         process_time: ProcessTime::Zero,
         random_start: RandomStart::Seed(RandomSeed::Int(seed.into())),
-        ..OsPolicy::default()
+    }
+}
+
+/// How the interpreter compiles a script, every field written out (no
+/// `..default()`), so a field a later Monty adds fails to compile here and
+/// a person decides its value.
+fn compile_options() -> CompileOptions {
+    CompileOptions {
+        // Monty's default: a failed `assert` names its operands' values,
+        // each cut to 120 bytes; the message is the script's own output.
+        assert_message_annotations: AssertMessageAnnotations::MaxBytes(
+            AssertMessageAnnotations::DEFAULT_MAX_BYTES,
+        ),
+        // Monty's default: a source over this many bytes is scanned for
+        // nesting before the parser reads it.
+        source_scan_threshold: SOURCE_SCAN_THRESHOLD,
     }
 }
 
@@ -300,9 +330,20 @@ impl Script<'_> {
             _ => FailureKind::Runtime,
         };
         let _ = self.printer.flush();
+        // A name Monty found undefined, but that a module has as a tool,
+        // names the call it meant (the comments on #228): `f = list_issues`.
+        let hint = (exception.exc_type() == ExcType::NameError)
+            .then(|| {
+                message
+                    .strip_prefix("name '")
+                    .and_then(|rest| rest.strip_suffix("' is not defined"))
+                    .map(|name| self.modules.bare_name_hint(name))
+            })
+            .flatten()
+            .unwrap_or_default();
         WorkerMessage::Failed {
             kind,
-            message: bounded(&exception.summary()),
+            message: bounded(&format!("{}{hint}", exception.summary())),
             line: exception.traceback().last().map(|frame| frame.start.line),
             partial_output: String::new(),
             limit,
@@ -326,9 +367,11 @@ impl Script<'_> {
         let name = call.function_name.clone();
         let host = name == READ_OUTPUT;
         let refusal = if !host && !self.modules.is_function(&name) {
+            // A bare tool name names the call it meant (the comments on #228).
+            let hint = self.modules.bare_name_hint(&name);
             Some(MontyException::new(
                 ExcType::NameError,
-                Some(format!("`{name}` is not a tool this script may call")),
+                Some(format!("`{name}` is not a tool this script may call{hint}")),
             ))
         } else if !host && call.args.args().len() > 0 {
             Some(MontyException::new(
@@ -729,18 +772,33 @@ fn read_output_arguments(args: &CallArgs) -> Result<Map<String, Value>, MontyExc
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Modules {
     modules: BTreeMap<String, BTreeSet<String>>,
+    /// The module names, in the order the stubs declare them.
+    order: Vec<String>,
+    /// For each module, its functions a script cannot call: their `def` has
+    /// [`DIRECT_ONLY_MARK`] or [`QUARANTINE_MARK`] on the line directly
+    /// above. The hint for a bare name leaves them out, and nothing else
+    /// reads this: a call to one still goes to the host, which refuses it
+    /// (B2 of the architect's review of #251, and the ruling on it).
+    marked: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl Modules {
     /// The modules in `stubs`: each starts at a `# server: <name> · …` line,
-    /// and its functions are its top-level `def <name>(` lines.
+    /// and its functions are its top-level `def <name>(` lines. A mark counts
+    /// only as the whole line, at column 0, directly above such a line.
     fn parse(stubs: &str) -> Modules {
         let mut modules: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut marked: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut order = Vec::new();
         let mut current: Option<String> = None;
+        let mut above: Option<&str> = None;
         for line in stubs.lines() {
             if let Some(header) = line.strip_prefix("# server: ") {
                 let server = header.split(" · ").next().unwrap_or(header).trim();
                 let name = identifier(server);
+                if !modules.contains_key(&name) && name != HOST_MODULE {
+                    order.push(name.clone());
+                }
                 modules.entry(name.clone()).or_default();
                 current = Some(name);
             } else if let Some(rest) = line.strip_prefix("def ") {
@@ -753,13 +811,68 @@ impl Modules {
                         .entry(module.clone())
                         .or_default()
                         .insert(function.to_owned());
+                    if above
+                        .is_some_and(|above| above == DIRECT_ONLY_MARK || above == QUARANTINE_MARK)
+                    {
+                        marked
+                            .entry(module.clone())
+                            .or_default()
+                            .insert(function.to_owned());
+                    }
                 }
             }
+            above = Some(line);
         }
         // The name is callgate's own module (`callgate check` refuses such a
         // server); no stub takes it.
         modules.remove(HOST_MODULE);
-        Modules { modules }
+        marked.remove(HOST_MODULE);
+        Modules {
+            modules,
+            order,
+            marked,
+        }
+    }
+
+    /// What a script that called the bare name `name` meant: `; call it as
+    /// `<module>.<name>(...)``, or one of several, for every module with that
+    /// function, in stub order, up to five; empty when no module has it.
+    fn bare_name_hint(&self, name: &str) -> String {
+        match self.with_function(name).as_slice() {
+            [] => String::new(),
+            [one] => format!("; call it as `{one}.{name}(...)`"),
+            several => format!(
+                "; call it as one of {}",
+                several
+                    .iter()
+                    .map(|module| format!("`{module}.{name}(...)`"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        }
+    }
+
+    /// The modules that have a function `name` a script can call, for a
+    /// bare name a script called: in stub order, at most five; none for a
+    /// name with a module. A marked function is left out.
+    fn with_function(&self, name: &str) -> Vec<&str> {
+        if name.contains('.') {
+            return Vec::new();
+        }
+        self.order
+            .iter()
+            .filter(|module| {
+                self.modules
+                    .get(module.as_str())
+                    .is_some_and(|functions| functions.contains(name))
+                    && !self
+                        .marked
+                        .get(module.as_str())
+                        .is_some_and(|functions| functions.contains(name))
+            })
+            .take(5)
+            .map(String::as_str)
+            .collect()
     }
 
     /// Whether `name` (`module.function`) is a function of a module.
@@ -823,15 +936,23 @@ impl Modules {
     }
 
     /// What the worker answers for an operation Monty hands to the host.
+    ///
+    /// An import is answered from the host modules only, by its module name:
+    /// since Monty 1.5 it also sends a search path for a `.py` file, which the worker
+    /// never reads (scripts have no files), so any other module is not found.
     fn os_call(&self, call: &OsFunctionCall) -> ExtFunctionResult {
         match call {
-            OsFunctionCall::Import(name) if name == TOOLS_MODULE => {
+            OsFunctionCall::Import(import) if import.module == TOOLS_MODULE => {
                 ExtFunctionResult::Return(self.tools())
             }
-            OsFunctionCall::Import(name) => match self.module(name) {
+            OsFunctionCall::Import(import) => match self.module(&import.module) {
                 Some(module) => ExtFunctionResult::Return(module),
-                None => ExtFunctionResult::NotFound(name.clone()),
+                None => ExtFunctionResult::NotFound(import.module.clone()),
             },
+            // `typing.get_type_hints()` of a tool function (Monty 1.5 on): no
+            // hints, as Monty gives when a host does not handle it. A tool's
+            // types are in its stub, which `get_tool` shows.
+            OsFunctionCall::GetTypeHints(_) => ExtFunctionResult::Return(MontyObject::dict([])),
             OsFunctionCall::ImportStubs(names) => {
                 ExtFunctionResult::NotFound(names.first().cloned().unwrap_or_default())
             }
@@ -975,6 +1096,21 @@ def get_issue(
 def get_customer(*, id: str) -> Any: ...
 ";
 
+    /// The comments on #228: a bare tool name finds every module with that
+    /// function, in stub order.
+    #[test]
+    fn exe_005_a_bare_name_finds_its_modules_in_stub_order() {
+        let modules = Modules::parse(
+            "# server: zeta · 1 tool\ndef lookup(*, key: str) -> Any: ...\n\
+             # server: alpha · 2 tools\ndef lookup(*, key: str) -> Any: ...\n\
+             def other() -> Any: ...\n",
+        );
+        assert_eq!(modules.with_function("lookup"), ["zeta", "alpha"]);
+        assert_eq!(modules.with_function("other"), ["alpha"]);
+        assert!(modules.with_function("nothing").is_empty());
+        assert!(modules.with_function("alpha.lookup").is_empty());
+    }
+
     #[test]
     fn exe_002_stubs_name_the_modules_and_their_functions() {
         let modules = Modules::parse(STUBS);
@@ -1019,6 +1155,120 @@ def get_customer(*, id: str) -> Any: ...
             !tools.contains("read_output"),
             "`tools` holds the host module: {tools}"
         );
+    }
+
+    /// Monty 1.5 and later (#228 step 2): an import is answered from the host modules
+    /// by its module name, and its file search path is never read, so a
+    /// module that is not a server's, `tools` or `callgate` is not found,
+    /// even with a search path; `typing.get_type_hints()` of a tool function
+    /// is `{}`, not an error.
+    #[test]
+    fn exe_002_imports_name_host_modules_only_and_type_hints_are_empty() {
+        let modules = Modules::parse(STUBS);
+        let import = |module: &str| {
+            modules.os_call(&OsFunctionCall::Import(monty_types::ImportArgs {
+                module: module.to_owned(),
+                search_path: vec!["/".to_owned(), "/tmp".to_owned()],
+            }))
+        };
+        for found in ["repo", "my_crm", "tools", HOST_MODULE] {
+            assert!(
+                matches!(import(found), ExtFunctionResult::Return(ref module) if module.type_name() == "module"),
+                "{found}"
+            );
+        }
+        for missing in ["os", "sys", "repo.list_issues", "secrets"] {
+            assert!(
+                matches!(import(missing), ExtFunctionResult::NotFound(ref name) if name == missing),
+                "{missing}"
+            );
+        }
+        let hints = modules.os_call(&OsFunctionCall::GetTypeHints(
+            monty_types::TypeHintsTarget::Function("repo.list_issues".to_owned()),
+        ));
+        let ExtFunctionResult::Return(hints) = hints else {
+            panic!("get_type_hints: {hints:?}");
+        };
+        assert_eq!(to_json(hints.as_ref()), serde_json::json!({}));
+    }
+
+    /// S2 (i) of the architect's read of #315: a module file planted in a
+    /// directory of the search path Monty sends is never read; the import is
+    /// not found.
+    #[test]
+    fn exe_002_a_module_file_on_the_search_path_is_never_imported() {
+        let dir =
+            std::env::temp_dir().join(format!("callgate-worker-planted-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a directory");
+        std::fs::write(dir.join("planted.py"), "X = 1\n").expect("a module file");
+        let found =
+            Modules::parse(STUBS).os_call(&OsFunctionCall::Import(monty_types::ImportArgs {
+                module: "planted".to_owned(),
+                search_path: vec![dir.display().to_string()],
+            }));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            matches!(found, ExtFunctionResult::NotFound(ref name) if name == "planted"),
+            "{found:?}"
+        );
+    }
+
+    /// S2 (ii) of the architect's read of #315: `open`, and the two OS
+    /// calls Monty 1.7 added (an exclusive creation and a write at an
+    /// offset), are refused as every other OS call is, and change no file:
+    /// none is created, and one that exists keeps its bytes (the re-review
+    /// of #315: a handler that wrote and then refused would pass a check of
+    /// the answer alone).
+    #[test]
+    fn exe_002_open_and_the_os_calls_monty_1_7_added_are_refused() {
+        let modules = Modules::parse(STUBS);
+        let dir =
+            std::env::temp_dir().join(format!("callgate-worker-written-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("a directory");
+        let kept = dir.join("kept");
+        std::fs::write(&kept, b"kept\n").expect("a file");
+        let listing = || {
+            let mut names: Vec<_> = std::fs::read_dir(&dir)
+                .expect("the directory")
+                .map(|entry| entry.expect("an entry").file_name())
+                .collect();
+            names.sort();
+            names
+        };
+        let before = listing();
+        for target in [dir.join("created"), kept.clone()] {
+            let path = || monty_types::MontyPath::from(target.display().to_string());
+            for call in [
+                OsFunctionCall::Open(monty_types::OpenCallArgs {
+                    path: path(),
+                    mode: monty_types::FileMode::Write(false),
+                }),
+                OsFunctionCall::CreateExclusive(monty_types::CreateExclusiveCallArgs {
+                    path: path(),
+                    mode: monty_types::FileMode::Write(false),
+                    permissions: 0o600,
+                }),
+                OsFunctionCall::WriteBytesAt(monty_types::WriteBytesAtArgs {
+                    path: path(),
+                    offset: 1,
+                    data: b"x".to_vec(),
+                }),
+            ] {
+                let answer = modules.os_call(&call);
+                let unchanged = (listing(), std::fs::read(&kept).ok());
+                assert!(
+                    matches!(answer, ExtFunctionResult::Error(ref error) if error.exc_type() == ExcType::PermissionError),
+                    "{call:?}: {answer:?}"
+                );
+                assert_eq!(
+                    unchanged,
+                    (before.clone(), Some(b"kept\n".to_vec())),
+                    "{call:?} changed a file"
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn args(positional: Vec<MontyObject>, keywords: Vec<(&str, MontyObject)>) -> CallArgs {
@@ -1161,5 +1411,84 @@ def get_customer(*, id: str) -> Any: ...
         assert_eq!(position(code, call), Position { line: 2, column: 5 });
         assert_eq!(position(code, call + 1), Position { line: 2, column: 5 });
         assert_eq!(position(code, 10_000), Position { line: 3, column: 1 });
+    }
+
+    // --- B2 of the architect's review of #251: the stubs say it (the ruling on it)
+
+    /// Stubs with a function of each kind: two marked direct only, one
+    /// quarantined, and one owner of `lookup` that a script can call.
+    fn marked_stubs() -> String {
+        format!(
+            "# server: zeta · 3 tools\n\
+             {DIRECT_ONLY_MARK}\ndef lookup(*, key: str) -> Any: ...\n\
+             {DIRECT_ONLY_MARK}\ndef ping() -> Any: ...\n\
+             {QUARANTINE_MARK}\ndef held(**arguments) -> Any: ...\n\
+             # server: alpha · 1 tool\n\
+             def lookup(*, key: str) -> Any: ...\n"
+        )
+    }
+
+    /// Condition 2: both marks leave a function out of the hint. A bare name
+    /// whose only owners are marked gets no hint; with one marked and one
+    /// callable owner, the hint names the callable one only.
+    #[test]
+    fn exe_005_a_marked_function_is_left_out_of_the_hint() {
+        let modules = Modules::parse(&marked_stubs());
+        assert_eq!(modules.with_function("lookup"), ["alpha"]);
+        assert_eq!(
+            modules.bare_name_hint("lookup"),
+            "; call it as `alpha.lookup(...)`"
+        );
+        for only_marked in ["ping", "held"] {
+            assert!(
+                modules.with_function(only_marked).is_empty(),
+                "{only_marked}"
+            );
+            assert_eq!(modules.bare_name_hint(only_marked), "", "{only_marked}");
+        }
+    }
+
+    /// Condition 1: a mark counts only as the whole line, at column 0,
+    /// directly above a column-0 `def`; anywhere else it means nothing.
+    #[test]
+    fn exe_005_a_mark_anywhere_else_means_nothing() {
+        for mark in [DIRECT_ONLY_MARK, QUARANTINE_MARK] {
+            for above in [
+                format!("    {mark}\n"),
+                format!("{mark} \n"),
+                format!("{mark}.\n"),
+                format!("x = 1  {mark}\n"),
+                format!("{mark}\n\n"),
+                format!("{mark}\n    \"\"\"A docstring.\"\"\"\n"),
+            ] {
+                let stubs = format!(
+                    "# server: zeta · 1 tool\n{above}def lookup(*, key: str) -> Any: ...\n"
+                );
+                assert_eq!(
+                    Modules::parse(&stubs).with_function("lookup"),
+                    ["zeta"],
+                    "{above:?}"
+                );
+            }
+        }
+    }
+
+    /// Condition 3: the mark changes the hint and nothing else. A marked
+    /// function is still a function of its module, so a script's call to it
+    /// goes to the host, which refuses it (the gate is the rule); the
+    /// modules are those of the same stubs without the marks.
+    #[test]
+    fn exe_005_a_marked_function_is_still_called() {
+        let stubs = marked_stubs();
+        let modules = Modules::parse(&stubs);
+        for name in ["zeta.lookup", "zeta.ping", "zeta.held", "alpha.lookup"] {
+            assert!(modules.is_function(name), "{name}");
+        }
+        let unmarked = stubs
+            .replace(&format!("{DIRECT_ONLY_MARK}\n"), "")
+            .replace(&format!("{QUARANTINE_MARK}\n"), "");
+        let without = Modules::parse(&unmarked);
+        assert_eq!(modules.modules, without.modules);
+        assert_eq!(modules.order, without.order);
     }
 }

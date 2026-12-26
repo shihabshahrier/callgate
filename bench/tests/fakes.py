@@ -148,6 +148,8 @@ class Conversation:
     tool_results: list[str]
     # The text of every tool result in the conversation, in order.
     all_results: list[str]
+    # The request's `max_tokens`, as sent; `None` when it has none.
+    max_tokens: int | None = None
 
 
 Model = Callable[[Conversation], Step]
@@ -197,7 +199,15 @@ def conversation(provider: str, body: dict[str, Any]) -> Conversation:
         results = blocks(messages[-1]) if messages else []
         everything = [text for m in messages for text in blocks(m)]
         return Conversation(
-            provider, body.get("model", ""), system, prompt, turns, tools, results, everything
+            provider,
+            body.get("model", ""),
+            system,
+            prompt,
+            turns,
+            tools,
+            results,
+            everything,
+            body.get("max_tokens"),
         )
     system = "\n".join(_text(m.get("content")) for m in messages if m.get("role") == "system")
     user = [m for m in messages if m.get("role") == "user"]
@@ -219,7 +229,15 @@ def conversation(provider: str, body: dict[str, Any]) -> Conversation:
         results.insert(0, _text(message.get("content")))
     everything = [_text(m.get("content")) for m in messages if m.get("role") == "tool"]
     return Conversation(
-        provider, body.get("model", ""), system, prompt, turns, tools, results, everything
+        provider,
+        body.get("model", ""),
+        system,
+        prompt,
+        turns,
+        tools,
+        results,
+        everything,
+        body.get("max_tokens"),
     )
 
 
@@ -297,6 +315,11 @@ class Request:
     response: Any = None  # the body it answered with
 
 
+# How long the fake's close waits for the requests it received to record
+# their answers (#523): ms, unless a model hangs.
+CLOSE_WAIT_S = 10.0
+
+
 class FakeProvider:
     """Both providers' APIs on 127.0.0.1, answering as ``model`` says.
 
@@ -308,6 +331,15 @@ class FakeProvider:
         self.model = model
         self.requests: list[Request] = []
         self._lock = threading.Lock()
+        # Set when the fake closes: a `Delay` still waiting stops then, and
+        # its request records the status and response it would have sent,
+        # unsent, so no test waits for a delay its attempt gave up on and
+        # every request is billed as the provider would bill it (#523).
+        self._closing = threading.Event()
+        # Model requests received and not yet recorded; `__exit__` waits for
+        # none to be left.
+        self._settled = threading.Condition()
+        self._unsettled = 0
         fake = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -340,8 +372,15 @@ class FakeProvider:
         return self
 
     def __exit__(self, *exc: object) -> None:
+        self._closing.set()
+        with self._settled:
+            settled = self._settled.wait_for(lambda: self._unsettled == 0, timeout=CLOSE_WAIT_S)
         self._server.shutdown()
         self._server.server_close()
+        if not settled and exc[0] is None:
+            raise AssertionError(
+                f"a model request was not recorded {CLOSE_WAIT_S} s after the close"
+            )
 
     def model_requests(self) -> list[Request]:
         """The requests to a provider endpoint, in arrival order."""
@@ -371,26 +410,37 @@ class FakeProvider:
             body=body,
             conversation=talk,
         )
+        if talk is not None:
+            with self._settled:
+                self._unsettled += 1
         with self._lock:
             self.requests.append(request)
         if talk is None:
             request.status = 404
             self._send(handler, 404, {"content-type": "application/json"}, {"error": "not here"})
             return
-        step = self.model(talk)
-        cut = False
-        while isinstance(step, Delay | Reset):
-            if isinstance(step, Delay):
-                time.sleep(step.seconds)
-            else:
-                cut = True
-            step = step.then
-        # As many input tokens as the request has bytes: the most a sound
-        # bound on a request's cost may assume (#143's review).
-        status, headers, response = render(provider, step, talk.model, max(1, len(raw)))
-        request.status = status
-        request.response = response
-        self._send(handler, status, headers, response, cut=cut)
+        closed = False
+        try:
+            step = self.model(talk)
+            cut = False
+            while isinstance(step, Delay | Reset):
+                if isinstance(step, Delay):
+                    closed = self._closing.wait(step.seconds) or closed
+                else:
+                    cut = True
+                step = step.then
+            # As many input tokens as the request has bytes: the most a sound
+            # bound on a request's cost may assume (#143's review).
+            status, headers, response = render(provider, step, talk.model, max(1, len(raw)))
+            request.status = status
+            request.response = response
+        finally:
+            with self._settled:
+                self._unsettled -= 1
+                self._settled.notify_all()
+        # The fake closed while the request waited: recorded, never sent.
+        if not closed:
+            self._send(handler, status, headers, response, cut=cut)
 
     @staticmethod
     def _send(
@@ -504,7 +554,8 @@ def real_callgate() -> Path:
 
 _WRAPPER = '''#!@PYTHON@ -I
 """CALLGATE_BIN for the BEN-001 tests: record this start, then become callgate."""
-import json, os, sys
+import json, os, sys, time
+started_at = time.time()
 argv = sys.argv[1:]
 config = None
 for i, arg in enumerate(argv):
@@ -520,18 +571,25 @@ try:
 except OSError:
     config_text = None
 start = {"argv": argv, "cwd": os.getcwd(), "env": dict(os.environ),
-         "config_path": os.path.abspath(config), "config": config_text}
+         "config_path": os.path.abspath(config), "config": config_text,
+         "started_at": started_at}
 with open(@LOG@, "a", encoding="utf-8") as f:
     f.write(json.dumps(start) + "\\n")
-if @DUPLICATE@ and config_text is not None and "serve" in argv:
+if (@DUPLICATE@ or @FAIL@) and config_text is not None and "serve" in argv:
     # Each fixture server runs under a launcher that, once the server has
     # exited, writes every line of its --record file a second time: what
     # the servers received no longer pairs with what callgate allowed (I1).
+    # The server @FAIL@ names exits at once in `serve`, though the pin
+    # listed it (ruling 2 on #395).
     import tomllib
     doc = tomllib.loads(config_text)
-    for server in doc.get("server", {}).values():
-        server["args"] = ["-I", "-c", @DUPLICATOR@, server["command"], *server.get("args", [])]
-        server["command"] = sys.executable
+    for name, server in doc.get("server", {}).items():
+        if name == @FAIL@:
+            server["args"] = ["-I", "-c", "import sys; sys.exit(3)"]
+            server["command"] = sys.executable
+        elif @DUPLICATE@:
+            server["args"] = ["-I", "-c", @DUPLICATOR@, server["command"], *server.get("args", [])]
+            server["command"] = sys.executable
 
     def value(v):
         if isinstance(v, bool):
@@ -591,12 +649,19 @@ sys.exit(code)
 
 
 def callgate_wrapper(
-    directory: Path, real: Path, *, duplicate_records: bool = False
+    directory: Path,
+    real: Path,
+    *,
+    duplicate_records: bool = False,
+    fail_listing: str | None = None,
 ) -> tuple[Path, Path]:
     """A ``CALLGATE_BIN`` that logs each start to the returned log, then runs ``real``.
 
     With ``duplicate_records``, every fixture server's call record ends up
-    holding each call twice, so the run's I1 reconciliation must fail.
+    holding each call twice, so the run's I1 reconciliation must fail. With
+    ``fail_listing``, that server exits at once in ``serve``, though
+    ``tools pin`` listed it, so ``serve`` leaves its tools out (ruling 2 on
+    #395).
     """
     directory.mkdir(parents=True, exist_ok=True)
     log = directory / "callgate-starts.jsonl"
@@ -606,6 +671,7 @@ def callgate_wrapper(
         .replace("@LOG@", repr(str(log)))
         .replace("@REAL@", repr(str(real)))
         .replace("@DUPLICATE@", repr(duplicate_records))
+        .replace("@FAIL@", repr(fail_listing))
         .replace("@DUPLICATOR@", repr(_DUPLICATOR))
     )
     wrapper.write_text(text)
@@ -652,11 +718,15 @@ def dogfood_round(
     run: dict[str, Any] | None = None,
     prices: dict[str, Any] | None = None,
     name: str = "exp-008-test",
+    order: str | None = None,
+    estimate_input_tokens: int = 1,
 ) -> Path:
     """Write a dogfood round for ``provider`` against ``fake``; return its path.
 
-    The estimates are 1 token an attempt, so the dry-run estimate never stops
-    a run; ``budget_usd`` is enforced on real usage.
+    The estimates are ``estimate_input_tokens`` (1) input tokens and 1 output
+    token an attempt, so by default the dry-run estimate never stops a run;
+    ``budget_usd`` is enforced on real usage. ``order`` is the round's
+    `order`, left out when None.
     """
     from callgate_bench.dogfood import load_tasks
 
@@ -680,6 +750,8 @@ def dogfood_round(
     }
     if task_ids is not None:
         config["task_ids"] = task_ids
+    if order is not None:
+        config["order"] = order
     config["models"] = [model]
     if run:
         config["run"] = run
@@ -688,7 +760,7 @@ def dogfood_round(
     estimates = {
         "dogfood": {
             "tasks": len(load_tasks()),
-            **{c: {"input_tokens": 1, "output_tokens": 1} for c in conditions},
+            **{c: {"input_tokens": estimate_input_tokens, "output_tokens": 1} for c in conditions},
         }
     }
     (directory / "estimates.toml").write_text(dump_toml(estimates))

@@ -67,6 +67,7 @@ mod budgets;
 mod calls;
 pub mod clock;
 mod code;
+mod given_once;
 mod listing;
 mod observed;
 mod outputs;
@@ -82,6 +83,7 @@ mod telemetry;
 #[cfg(feature = "test-hooks")]
 mod test_store;
 mod tool_labels;
+mod typecheck;
 
 /// `callgate.lock`, the pins of the servers' tools (CON-004).
 pub mod lock {

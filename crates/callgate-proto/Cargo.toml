@@ -9,15 +9,26 @@ rust-version.workspace = true
 # Published with the facade that depends on it (decisions.md: each release
 # publishes the dependency closure of `callgate` and `callgate-cli`).
 readme = "README.md"
-include = ["src/**/*", "README.md"]
+include = ["src/**/*", "README.md", "LICENSE", "NOTICE", "licenses/*"]
 
 [dependencies]
 base64.workspace = true
 # Which characters of untrusted text a view shows raw (`text::raw_chars`):
 # General Category and Default_Ignorable_Code_Point.
 icu_properties.workspace = true
+# The lexer the token pre-scan reads (`prescan`): Python's own, at the
+# version Monty and the type checker parse with (ADR-013). A parsed script's
+# tree, measured and taken apart without recursion (`tree`, #486).
+ruff_python_ast.workspace = true
+ruff_python_parser.workspace = true
 schemars.workspace = true
 serde.workspace = true
+# Python's identifiers: `XID_Start`, then `XID_Continue`, on the raw
+# characters, for the names a type checker's answer holds (F7 of the
+# architect's read of `6b650915` on #251; item 1 of the delta read at
+# `24a8732a`). It is in the worker's and the checker's trees already
+# (ruff's lexer reads identifiers by the same rule).
+unicode-ident.workspace = true
 # Exact numbers: floats decode to the f64 they were encoded from, and
 # integers of any size keep their digits (data.md, "Canonical arguments").
 serde_json = { workspace = true, features = ["arbitrary_precision", "float_roundtrip"] }
@@ -25,6 +36,7 @@ serde_json = { workspace = true, features = ["arbitrary_precision", "float_round
 [dev-dependencies]
 insta.workspace = true
 proptest.workspace = true
+ruff_python_parser.workspace = true
 
 [lints]
 workspace = true

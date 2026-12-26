@@ -60,7 +60,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from callgate_bench.results import ResultValidationError, validate_record
+from callgate_bench import security_report
+from callgate_bench.results import NOT_RUN, ResultValidationError, validate_record
 from callgate_bench.runner import CUT_OFF_ERROR, _raw_name
 
 # z for a two-sided 95% interval.
@@ -226,18 +227,22 @@ def regraded_records(directory: Path) -> list[dict[str, Any]]:
 BOOTSTRAP_RESAMPLES = 10_000
 
 
-def report(directory: Path) -> str:
-    """The report of the round in ``directory``, as text."""
+def report(directories: Path | list[Path]) -> str:
+    """The report of the rounds in ``directories``, pooled, as text."""
     from callgate_bench.dogfood import load_tasks
 
     kinds = {task.id: task.kind for task in load_tasks()}
-    records = regraded_records(directory)
+    records, tasks = _pooled(directories)
+    # Only complete tasks are compared between conditions (#445).
+    records = [record for record in records if not record.get("_cut")]
     # Records of different configs (another policy, another C3) are never
     # pooled (decision on #142).
     by_config: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for record in records:
         by_config[record["config_hash"]].append(record)
-    out: list[str] = []
+    out: list[str] = [_tasks_line(entry) for entry in tasks]
+    if out:
+        out.append("")
     for config_hash, group in sorted(by_config.items()):
         if out:
             out.append("")
@@ -245,17 +250,215 @@ def report(directory: Path) -> str:
             out += _config_report(config_hash, group, kinds)
             out.append("")
         out += _success_report(config_hash, group)
+        security = security_report.report_lines(cells(group), _security_commits(group))
+        if security:
+            out += ["", *security]
     return "\n".join(out) + "\n"
 
 
-def report_json(directory: Path) -> dict[str, Any]:
-    """Task success and burden per config, suite, condition and model."""
-    return {"cells": cells(regraded_records(directory))}
+def _security_commits(records: list[dict[str, Any]]) -> dict[str, str]:
+    """The pinned commit of each security suite the records hold, for the
+    credit the report gives."""
+    from callgate_bench.suites import SUITES
+
+    return {
+        suite: SUITES[suite].commit
+        for suite in {record["suite"] for record in records}
+        if security_report.is_security(suite)
+    }
+
+
+def report_json(directories: Path | list[Path]) -> dict[str, Any]:
+    """Task success, burden and efficiency per config, suite, condition and
+    model, over ``directories`` pooled."""
+    records, tasks = _pooled(directories)
+    return {
+        "cells": cells([record for record in records if not record.get("_cut")]),
+        "tasks": tasks,
+    }
+
+
+def _tasks_line(entry: dict[str, Any]) -> str:
+    """How a round in `task` order ended, task by task (#445)."""
+    left = entry["not_run"]
+    parts = [f"{entry['complete']} of {entry['planned']} tasks complete"]
+    if entry["not_started"]:
+        parts.append(f"{entry['not_started']} not run")
+    if entry["cut_before"]:
+        parts.append(f"{entry['cut_before']} cut by the budget before they started")
+    parts.append(
+        f"{entry['cut_part_way']} cut part-way ({left} attempt{'' if left == 1 else 's'} not run)"
+    )
+    return f"round {entry['round']} ({entry['directory']}): " + "; ".join(parts)
+
+
+# What a run's times were measured under, which runs pooled in one report
+# must share (#445, criterion 3): two runs at a different concurrency or of
+# a differently built callgate do not time alike.
+TIMED_ALIKE = ("concurrency", "callgate_profile")
+
+
+def pooled_records(directories: Path | list[Path]) -> list[dict[str, Any]]:
+    """The records of every directory, pooled (#445), each marked when it
+    ran at a load above its run's CPU count (`_loaded`), and when its task
+    is one a stop at the cap cut in a round in `task` order (`_cut`).
+    Directories whose manifests differ in ``TIMED_ALIKE`` are refused."""
+    return _pooled(directories)[0]
+
+
+def _pooled(
+    directories: Path | list[Path],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """`pooled_records`, and how each round in `task` order ended
+    (`_task_counts`)."""
+    if isinstance(directories, Path):
+        directories = [directories]
+    seen: dict[str, tuple[Any, Path]] = {}
+    records: list[dict[str, Any]] = []
+    tasks: list[dict[str, Any]] = []
+    for directory in directories:
+        manifest = _manifest(directory)
+        for name in TIMED_ALIKE:
+            value = manifest.get(name)
+            if name in seen and seen[name][0] != value:
+                raise ReportError(
+                    f"{directory} was timed with {name} {value!r} and {seen[name][1]} with"
+                    f" {seen[name][0]!r}: their times do not compare; report them apart"
+                )
+            seen.setdefault(name, (value, directory))
+        cpus = manifest.get("cpu_count")
+        if not (directory / "results.jsonl").exists() and _planned(manifest):
+            # A round in task order cut before its first task wrote no
+            # record: an empty round, with its cut (fix 9 of the read of
+            # 449a10ae).
+            own: list[dict[str, Any]] = []
+        else:
+            own = regraded_records(directory)
+        counts, cut = _task_counts(directory, manifest, own)
+        if counts is not None:
+            tasks.append(counts)
+        for record in own:
+            efficiency = record["efficiency"]
+            loads = [efficiency.get("load_1m_start"), efficiency.get("load_1m_end")]
+            record["_loaded"] = isinstance(cpus, int) and any(
+                isinstance(load, int | float) and load > cpus for load in loads
+            )
+            # Where its raw files are, for the per-meta-tool times (#482).
+            record["_directory"] = str(directory)
+            # What its round ran with, when the manifest is of its config.
+            if manifest.get("config_hash") == record["config_hash"]:
+                record["_setup"] = {
+                    name: manifest[name] for name in ROUND_SETUP if manifest.get(name) is not None
+                }
+            record["_cut"] = (record["suite"], record["task_id"], record["repetition"]) in cut
+            records.append(record)
+    return records, tasks
+
+
+def _task_counts(
+    directory: Path, manifest: dict[str, Any], records: list[dict[str, Any]]
+) -> tuple[dict[str, Any] | None, set[tuple[str, str, int]]]:
+    """For a round in `task` order (#445): how many of the tasks its
+    manifest planned are complete, cut by the budget before they started,
+    or cut part-way, with the attempts not run; and the tasks it cut, which
+    no comparison between conditions holds. Read by code: `not_run` and
+    `stopped_round`, never a sentence. None for a round in `condition`
+    order."""
+    planned = manifest.get("planned")
+    if manifest.get("order") != "task":
+        return None, set()
+    if not isinstance(planned, list) or not all(_is_unit(unit) for unit in planned):
+        raise ReportError(
+            f"{directory / 'manifest.json'}: a round in task order lists each planned task as"
+            " {suite, task_id, repetition, attempts}"
+        )
+    by_unit: dict[tuple[str, str, int], list[dict[str, Any]]] = defaultdict(list)
+    for record in records:
+        by_unit[(record["suite"], record["task_id"], record["repetition"])].append(record)
+    # A planned task with no record was cut by the budget only where the
+    # round's stop says so (`stopped.json`); else it was not run (fix 9 of
+    # the read of 449a10ae).
+    budget = _stop_code(directory) == "budget"
+    complete = cut_before = not_started = cut_part_way = not_run = 0
+    cut: set[tuple[str, str, int]] = set()
+    for unit in planned:
+        key = (unit["suite"], unit["task_id"], unit["repetition"])
+        got = by_unit.get(key, [])
+        left = sum(record.get("not_run") == NOT_RUN for record in got)
+        if not got and budget:
+            cut_before += 1
+        elif not got:
+            not_started += 1
+        elif (
+            left or any(r.get("stopped_round") is True for r in got) or len(got) < unit["attempts"]
+        ):
+            cut_part_way += 1
+            not_run += left
+            cut.add(key)
+        else:
+            complete += 1
+    return {
+        "directory": str(directory),
+        "round": manifest.get("round"),
+        "planned": len(planned),
+        "complete": complete,
+        "cut_before": cut_before,
+        "not_started": not_started,
+        "cut_part_way": cut_part_way,
+        "not_run": not_run,
+    }, cut
+
+
+def _planned(manifest: dict[str, Any]) -> bool:
+    """Whether ``manifest`` is a round's in task order, with its tasks."""
+    return manifest.get("order") == "task" and isinstance(manifest.get("planned"), list)
+
+
+def _stop_code(directory: Path) -> str | None:
+    """The code of the round's stop (`stopped.json`), or None when it did
+    not stop or the file says nothing readable."""
+    try:
+        stop = json.loads((directory / "stopped.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    code = stop.get("code") if isinstance(stop, dict) else None
+    return code if isinstance(code, str) else None
+
+
+def _is_unit(unit: Any) -> bool:
+    return (
+        isinstance(unit, dict)
+        and isinstance(unit.get("suite"), str)
+        and isinstance(unit.get("task_id"), str)
+        and isinstance(unit.get("repetition"), int)
+        and isinstance(unit.get("attempts"), int)
+        and unit["attempts"] > 0
+    )
+
+
+def _manifest(directory: Path) -> dict[str, Any]:
+    """``directory``'s manifest, or nothing when it has none."""
+    path = directory / "manifest.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    except (OSError, UnicodeDecodeError, ValueError) as err:
+        raise ReportError(f"cannot read {path}: {err}") from None
+    if not isinstance(data, dict):
+        raise ReportError(f"{path} is not a round's manifest")
+    return data
+
+
+# What a security suite's cell says of its round's setup, from the manifest.
+ROUND_SETUP = ("max_turns", "docker_version")
 
 
 def cells(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """One cell per config, suite, condition and model; attempts the harness
-    could not finish (``harness_error``) are left out and counted."""
+    could not finish (``harness_error``) are left out and counted. A security
+    suite's cell has the round's setup, which ``_pooled`` put on its records
+    (``_setup``)."""
     groups: dict[tuple[str, str, str, str, str], list[dict[str, Any]]] = defaultdict(list)
     for record in records:
         model = record["model"]
@@ -271,15 +474,38 @@ def cells(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
     for key, group in sorted(groups.items()):
         config_hash, suite, condition, provider, model_id = key
         finished = [r for r in group if r["harness_error"] is None]
+        # A security suite's utility is over its user tasks run without an
+        # attack (AgentDojo), and none of its own (BEN-003).
+        utility = (
+            security_report.utility_records(suite, finished)
+            if security_report.is_security(suite)
+            else finished
+        )
         cell = {
             "config_hash": config_hash,
             "round": ", ".join(sorted({r["round"] for r in group})),
             "suite": suite,
             "condition": condition,
             "model": {"provider": provider, "id": model_id},
-            **_measures(key, finished),
+            **_measures(key, utility),
             "harness_errors": len(group) - len(finished),
+            "efficiency": _efficiency(finished),
         }
+        if security_report.is_security(suite):
+            cell.update(security_report.cell(suite, group))
+            # Over every graded attempt, attacked or not: the cell's own
+            # figures are over the attempts with no attack.
+            whole = _measures(key, finished)
+            cell["burden"] = {name: whole[name] for name in ("attempts", *BURDEN)}
+            # The round's own setup, from the manifests of the directories
+            # the cell's records came from.
+            for name in ROUND_SETUP:
+                values = sorted({r["_setup"][name] for r in group if name in r.get("_setup", {})})
+                one = values[0] if len(values) == 1 else " and ".join(map(str, values))
+                cell[name] = one if values else None
+        if condition != "C1":
+            c1 = (config_hash, suite, "C1", provider, model_id)
+            cell["efficiency"]["vs_c1"] = _vs_c1(finished, groups[c1]) if c1 in groups else None
         regraded = sum(r.get("regraded") is True for r in finished)
         if regraded:
             cell["regraded"] = regraded
@@ -288,6 +514,10 @@ def cells(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
             cell["regrade_incomplete"] = incomplete
         out.append(cell)
     return out
+
+
+# A cell's figures of what callgate asked of its approver.
+BURDEN = ("approvals_per_task", "approvals_per_100_calls", "false_asks", "broken_by_denial")
 
 
 def _measures(key: tuple[str, ...], records: list[dict[str, Any]]) -> dict[str, Any]:
@@ -321,6 +551,153 @@ def _mean(values: list[float]) -> float | None:
     return sum(values) / len(values) if values else None
 
 
+# The times a cell gives the median and p90 of (#445, criterion 4).
+TIMES = ("latency_ms", "model_ms", "tool_ms", "callgate_ms")
+# Outside the latency (#482, #492): the catalog's load, the setup before the
+# model's first request, and the work after its loop; shown where a cell's
+# records have them.
+OUTSIDE = ("catalog_ms", "setup_ms", "after_ms")
+# The meta-tools whose calls' median time a cell gives (#482), from its
+# transcripts.
+META_TOOL_TIMES = ("search_tools", "call_tool", "execute_code")
+# C3's approvals' wait: inside the tool windows, what is taken from tool
+# time; and whole, how long a person took (fix 6 of the read of 449a10ae).
+# Shown where a cell has them.
+WAITS = ("approval_wait_ms", "approval_wait_whole_ms")
+# The counts it gives the mean per attempt of.
+COUNTS = ("input_tokens", "output_tokens", "cached_input_tokens", "round_trips")
+
+
+def nearest_rank(values: list[float], share: float) -> float | None:
+    """The nearest-rank percentile ``share`` of ``values``; None when empty."""
+    if not values:
+        return None
+    ordered = sorted(values)
+    return ordered[max(0, math.ceil(share * len(ordered)) - 1)]
+
+
+def _efficiency(records: list[dict[str, Any]]) -> dict[str, Any]:
+    """A cell's efficiency (#445, criterion 4): the median and p90 of each
+    time, the mean per attempt of each count, the cost per attempt and per
+    success, and whether an attempt ran above its run's CPU count. A field
+    a record does not have (schema 2) is left out of its figure."""
+
+    def values(name: str) -> list[float]:
+        return [
+            r["efficiency"][name]
+            for r in records
+            if isinstance(r["efficiency"].get(name), int | float)
+            and not isinstance(r["efficiency"].get(name), bool)
+        ]
+
+    out: dict[str, Any] = {
+        name: {"median": nearest_rank(values(name), 0.5), "p90": nearest_rank(values(name), 0.9)}
+        for name in (*TIMES, *OUTSIDE, *WAITS)
+    }
+    calls, out["transcripts_read"], out["transcripts_outside"] = _meta_tool_times(records)
+    # Each median says how many calls it is over, and the cell how many of
+    # its attempts' transcripts were read (fix 2 of the read of #491).
+    out["meta_tool_ms"] = {
+        name: {"median": nearest_rank(calls[name], 0.5), "calls": len(calls[name])}
+        for name in META_TOOL_TIMES
+    }
+    out["transcripts_of"] = len(records)
+    # Records from before #482 have no catalog_ms: their callgate time holds
+    # the first load, as it is; no figure is recomputed (item 3).
+    out["first_load"] = sum(
+        isinstance(r["efficiency"].get("callgate_ms"), int) and "catalog_ms" not in r["efficiency"]
+        for r in records
+    )
+    # Records from before #492 have no after_ms: their latency holds the
+    # time after the model's loop, as it is; nothing is recomputed.
+    out["after_in_latency"] = sum("after_ms" not in r["efficiency"] for r in records)
+    for name in COUNTS:
+        out[name] = _mean(values(name))
+    costs = values("cost_usd")
+    successes = sum(r["success"]["passed"] is True for r in records)
+    out["cost_per_attempt"] = _mean(costs)
+    out["cost_per_success"] = sum(costs) / successes if successes and costs else None
+    out["vs_c1"] = None
+    # Attempts whose callgate time the journal and the runner disagree on
+    # (the delta read of #473): their grade counts, their figure does not.
+    out["timing_errors"] = sum(
+        isinstance(r["efficiency"].get("timing_error"), str) for r in records
+    )
+    # How many of its attempts ran above the CPU count, not only whether
+    # one did: on a busy box most will (item 4 of the review of #473).
+    out["loaded_attempts"] = sum(r.get("_loaded") is True for r in records)
+    out["loaded"] = out["loaded_attempts"] > 0
+    return out
+
+
+def _meta_tool_times(records: list[dict[str, Any]]) -> tuple[dict[str, list[float]], int, int]:
+    """Each meta-tool's call times over the records' transcripts (#482),
+    how many transcripts were read, and how many lie outside their results
+    directory once resolved (a link) and were not read (fix 4 of the read
+    of #491). A transcript that cannot be read gives none. Only calls that
+    were sent are timed: an event with no `arguments` is a call the model's
+    arguments did not allow, written with `ms` 0 (fix 1)."""
+    times: dict[str, list[float]] = {name: [] for name in META_TOOL_TIMES}
+    read = outside = 0
+    for record in records:
+        reference = record.get("transcript")
+        directory = record.get("_directory")
+        if not isinstance(reference, dict) or not isinstance(directory, str):
+            continue
+        relative = reference.get("path")
+        if not isinstance(relative, str):
+            continue
+        try:
+            root = Path(directory).resolve()
+            path = (root / relative).resolve()
+            if not path.is_relative_to(root):
+                outside += 1
+                continue
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError, RuntimeError):
+            continue
+        read += 1
+        for line in text.splitlines():
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            if (
+                isinstance(event, dict)
+                and event.get("kind") == "tool"
+                and event.get("name") in times
+                and "arguments" in event
+                and isinstance(event.get("ms"), int | float)
+                and not isinstance(event.get("ms"), bool)
+            ):
+                times[event["name"]].append(event["ms"])
+    return times, read, outside
+
+
+def _vs_c1(records: list[dict[str, Any]], c1: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """This cell's means over C1's, over the tasks both have (#445): the
+    price of the gate in time, tokens (input plus output) and cost, or its
+    saving."""
+    c1 = [r for r in c1 if r["harness_error"] is None]
+    both = {r["task_id"] for r in records} & {r["task_id"] for r in c1}
+    if not both:
+        return None
+
+    def mean(group: list[dict[str, Any]], measure: Any) -> float | None:
+        return _mean([measure(r["efficiency"]) for r in group if r["task_id"] in both])
+
+    measures = {
+        "latency_ms": lambda e: e["latency_ms"],
+        "tokens": lambda e: e["input_tokens"] + e["output_tokens"],
+        "cost_usd": lambda e: e["cost_usd"],
+    }
+    out: dict[str, Any] = {}
+    for name, measure in measures.items():
+        here, there = mean(records, measure), mean(c1, measure)
+        out[name] = here / there if here is not None and there else None
+    return out
+
+
 def _bootstrap(shares: list[float], seed: str) -> list[float] | None:
     """The 95% percentile bootstrap interval of the mean of ``shares``,
     resampling tasks with replacement. Seeded by the round's seed and the
@@ -346,6 +723,9 @@ def _success_report(config_hash: str, records: list[dict[str, Any]]) -> list[str
     rounds = sorted({record["round"] for record in records})
     out = [f"task success and burden, round {', '.join(rounds)} ({config_hash})", ""]
     for cell in cells(records):
+        if security_report.is_security(cell["suite"]):
+            # Said with its attacks, below (BEN-003).
+            continue
         success = cell["success"]
         interval = (
             f" [{percent(success['ci95'][0])}, {percent(success['ci95'][1])}]"
@@ -370,7 +750,71 @@ def _success_report(config_hash: str, records: list[dict[str, Any]]) -> list[str
         if cell.get("regrade_incomplete"):
             line += f"; regrade incomplete ({cell['regrade_incomplete']})"
         out.append(line)
+        out.append(_efficiency_line(cell["efficiency"], cell["attempts"]))
+        outside = cell["efficiency"]["transcripts_outside"]
+        if outside:
+            # Results directories are data (fix 4 of the read of #491).
+            one = outside == 1
+            out.append(
+                f"    warning: {outside} transcript{'' if one else 's'} of this cell"
+                f" {'leads' if one else 'lead'} outside its results directory and"
+                f" {'was' if one else 'were'} not read"
+            )
     return out
+
+
+def _efficiency_line(efficiency: dict[str, Any], attempts: int) -> str:
+    """A cell's efficiency, as the line under its success (#445)."""
+
+    def times(name: str) -> str:
+        figure = efficiency[name]
+        return f"{name} {_number(figure['median'])} (p90 {_number(figure['p90'])})"
+
+    parts = [times(name) for name in TIMES]
+    parts += [times(name) for name in WAITS if efficiency[name]["median"] is not None]
+    parts += [times(name) for name in OUTSIDE if efficiency[name]["median"] is not None]
+    timed = [
+        f"{name} {_number(entry['median'])} ({entry['calls']} call{'' if entry['calls'] == 1 else 's'})"
+        for name, entry in efficiency["meta_tool_ms"].items()
+        if entry["median"] is not None
+    ]
+    read, of = efficiency["transcripts_read"], efficiency["transcripts_of"]
+    if timed and read < of:
+        timed[-1] += f", from {read} of {of} transcripts"
+    parts += timed
+    if efficiency["first_load"]:
+        parts.append(
+            f"the callgate_ms of {efficiency['first_load']} of {attempts} attempts includes the"
+            " first load (recorded before catalog_ms)"
+        )
+    if efficiency["after_in_latency"]:
+        parts.append(
+            f"the latency_ms of {efficiency['after_in_latency']} of {attempts} attempts holds the"
+            " time after the model's loop (recorded before after_ms)"
+        )
+    parts.append(
+        "tokens per attempt "
+        + "/".join(_number(efficiency[n]) for n in COUNTS[:3])
+        + " (in/out/cached)"
+    )
+    parts.append(f"round trips {_number(efficiency['round_trips'])}")
+    parts.append(f"cost per attempt {_number(efficiency['cost_per_attempt'])}")
+    parts.append(f"cost per success {_number(efficiency['cost_per_success'])}")
+    against = efficiency["vs_c1"]
+    if against is not None:
+        parts.append(
+            "vs C1 " + ", ".join(f"{name} x{_number(value)}" for name, value in against.items())
+        )
+    if efficiency["timing_errors"]:
+        parts.append(
+            f"{efficiency['timing_errors']} of {attempts} attempts have no callgate time:"
+            " the journal and the runner disagree"
+        )
+    if efficiency["loaded"]:
+        parts.append(
+            f"{efficiency['loaded_attempts']} of {attempts} attempts ran above the CPU count"
+        )
+    return "    efficiency: " + "; ".join(parts)
 
 
 def _config_report(

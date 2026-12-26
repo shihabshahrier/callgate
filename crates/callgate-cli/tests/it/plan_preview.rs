@@ -1006,6 +1006,88 @@ async fn app_001_a_script_the_parser_refuses_or_that_passes_a_bound_is_a_script_
     assert!(setup.received().is_empty(), "{:?}", setup.received());
 }
 
+/// Test b of the architect's comment 8045485017 on #251 (#486): scripts
+/// of at most 1 MiB, the largest `execute_code` takes, whose syntax-error
+/// trees are as deep as the scan lets a line be long, parsed and measured
+/// on `serve`'s own plan thread. The shapes: attributes with no name
+/// (`a.. ..`, `a.().()`, `a.[0].[0]`), yields after commas, closers of
+/// another kind (`f(],f(]`), and `or`, `and` and `<` under lambdas, as
+/// lines of as many steps as the scan passes, and the last as one line
+/// just past the depth bound of 22,000. Each answer is a `script_error`,
+/// `serve` does not abort, and a script after them runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_001_a_script_whose_tree_is_too_deep_is_a_script_error_and_serve_lives_on() {
+    const MIB: usize = 1024 * 1024;
+    let lines = |head: &str, step: &str, steps: usize| {
+        let line = format!("{head}{}\n", step.repeat(steps));
+        line.repeat(MIB / line.len())
+    };
+    // The step counts are fixed numbers, and two bounds make each row what
+    // its name says (point 3 of the tester's read of #494, 8054744989).
+    // - Every row but the last is lines at the scan's line bound,
+    //   `MAX_CHAIN`: 10,000 tokens in one statement that deepen an
+    //   expression without a bracket, a call's `(` or a subscript's `[`
+    //   counted too. `.. ` is two dots a step, and `.()` and `.[0]` a dot
+    //   and a bracket, so 5,000 steps. `, yield 1` is one `yield`, 9,999
+    //   after the first. `f(],` is one `(`. `1 or 1 and 1 < lambda: ` is
+    //   one `lambda`, as `or`, `and` and `<` do not count. If `MAX_CHAIN`
+    //   moves, these are no longer the longest lines the scan passes.
+    // - The last row is one line of 5,600 steps, four levels each (`or`,
+    //   `and`, `<` and the lambda), about 22,400 deep: just past
+    //   `MAX_DEPTH`, 22,000. If `MAX_DEPTH` moves past it, the row is no
+    //   longer past the bound.
+    let shapes = [
+        ("attributes with no name", lines("x = a", ".. ", 5_000)),
+        (
+            "calls on attributes with no name",
+            lines("x = a", ".()", 5_000),
+        ),
+        (
+            "subscripts on attributes with no name",
+            lines("x = a", ".[0]", 5_000),
+        ),
+        (
+            "yields after commas",
+            lines("x = yield 1", ", yield 1", 9_999),
+        ),
+        ("closers of another kind", lines("x = ", "f(],", 10_000)),
+        (
+            "or, and and < under lambdas",
+            lines("x = ", "1 or 1 and 1 < lambda: ", 10_000),
+        ),
+        (
+            "or, and and < under lambdas, past the bound",
+            format!("x = {}1\n", "1 or 1 and 1 < lambda: ".repeat(5_600)),
+        ),
+    ];
+    let setup = Setup::new("");
+    let (mut child, client) = setup.serve(&[]).await;
+    let mut wrong = Vec::new();
+    for (shape, code) in shapes {
+        assert!(code.len() <= MIB, "{shape}: {} bytes", code.len());
+        let answer = run(&client, &code).await;
+        if answer["structuredContent"]["code"] != "script_error" {
+            wrong.push(format!(
+                "{shape}: {}",
+                answer.to_string().chars().take(400).collect::<String>()
+            ));
+        }
+    }
+    let after = run(&client, "print('still here')\n").await;
+    if after["isError"] == json!(true) || !after.to_string().contains("still here") {
+        wrong.push(format!(
+            "the script after: {}",
+            after.to_string().chars().take(400).collect::<String>()
+        ));
+    }
+    if let Ok(Some(status)) = child.try_wait() {
+        wrong.push(format!("serve ended: {status}"));
+    }
+    stop(child, client).await;
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    assert!(setup.received().is_empty(), "{:?}", setup.received());
+}
+
 // --- criterion 11: one request for BikroyBuddy's leak script ---------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2202,5 +2284,88 @@ async fn app_001_with_no_channel_a_script_runs_until_its_ask_and_the_journal_say
         json!({"state": "skipped", "cause": "no_channel"}),
         "{}",
         started[0]
+    );
+}
+
+// #407 (the architect's ruling, 8071758161): the request's body stays within
+// the callback's 1 MiB, whatever the policy holds.
+
+/// `count` rules that ask about every call, each id at its cap of 64 bytes:
+/// every one is on every site of a plan, so a site takes about 134 bytes of
+/// the request's body for each.
+fn asking_rules(count: usize) -> String {
+    (0..count)
+        .map(|n| {
+            format!(
+                "[[rule]]\nid = \"{n:06}{}\"\nverdict = \"ask\"\n",
+                "r".repeat(58)
+            )
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_001_a_site_the_request_has_no_room_for_asks_when_it_runs() {
+    // 3,000 rules on a site are about 400 KB, so the request holds two of
+    // the three refunds. Approving it answers those; the third was not
+    // shown, so it is not bound, and asks with a request of its own.
+    let setup = Setup::with_rules("", &asking_rules(3_000));
+    let code = "shop.refund(order='o-1', amount=5)\n\
+                shop.refund(order='o-2', amount=5)\n\
+                shop.refund(order='o-3', amount=5)\n";
+    let (requests, answer, received) = run_approving(&setup, code).await;
+
+    assert_eq!(kinds(&requests), ["plan", "call"]);
+    let plan = &requests[0];
+    assert_eq!(bound_lines(plan), [1, 2], "the sites approving binds");
+    assert_eq!(plan["sites_total"], json!(3));
+    assert_eq!(plan["sites_shown"], json!(2));
+    assert!(
+        plan["text"].as_str().is_some_and(
+            |text| text.contains("1 more site not shown; each is decided when it runs")
+        ),
+        "the request counts the third"
+    );
+    assert_eq!(requests[1]["items"][0]["arguments"]["order"], "o-3");
+    assert_ne!(answer["isError"], json!(true), "{answer}");
+    assert_eq!(received, ["refund", "refund", "refund"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_001_a_plan_whose_first_site_has_no_room_is_refused_before_a_worker_starts() {
+    // 9,000 rules on one site are over 1 MiB: no request can show it, so
+    // nobody is asked. The scripted fake worker calls `shop.list_orders` as
+    // soon as it gets a `start`; it never gets one.
+    let setup = Setup::with_rules("", &asking_rules(9_000));
+    let worker = callgate_testkit::fake_worker::install_scripted(
+        setup.path(),
+        &[
+            json!({"type": "call", "seq": 1, "tool": "shop.list_orders", "arguments": {},
+                 "position": {"line": 1, "column": 1}}),
+        ],
+    );
+    let worker = worker.display().to_string();
+    let (child, client) = setup.serve(&[("CALLGATE_WORKER", worker.as_str())]).await;
+    let answer = run(&client, "shop.refund(order='o-1', amount=5)\n").await;
+    stop(child, client).await;
+
+    assert_eq!(answer["isError"], json!(true), "{answer}");
+    let structured = &answer["structuredContent"];
+    assert_eq!(structured["code"], "approval_unavailable", "{answer}");
+    let shown = answer.to_string();
+    for part in ["was not run", "1048576 bytes", "line 1"] {
+        assert!(shown.contains(part), "{part}: {answer}");
+    }
+    assert!(
+        setup.received().is_empty(),
+        "a worker started: {:?}",
+        setup.received()
+    );
+    let run_id = structured["details"]["run_id"].as_str().expect("run_id");
+    let shown = setup.shown(run_id);
+    assert!(
+        shown["approvals"].as_array().is_none_or(Vec::is_empty),
+        "a request was stored: {}",
+        shown["approvals"]
     );
 }

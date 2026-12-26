@@ -18,6 +18,8 @@
 //!   args_hash | args_mac, decision: {verdict, code, rules, labels,
 //!   policy_hash}, result: {status, size, result_hash | result_mac,
 //!   duration_ms, error_code} | null}], "output": string | null}`.
+//!   Phase 2 adds the decision's taints and, on an allow, `allowed_by`
+//!   (cli.md, "Phase 2 adds"; #528).
 //!
 //! No other field may appear, times are UTC and ids are whole.
 
@@ -574,6 +576,10 @@ async fn jrn_002_runs_show_json_is_the_full_record() {
         // (APP-001, ruling on #213).
         "state",
         "plan",
+        // Criterion 8 of EXE-005 (E2 of the architect's review of #251): a
+        // script is `analyzing` while it is type-checked, then `running`,
+        // with no channel too, so its run has `states`.
+        "states",
     ]));
     assert_eq!(keys(run), run_fields, "exactly the run's fields: {run}");
     // Design review on #131, item 5: the JSON is the full record, so it
@@ -667,19 +673,23 @@ fn assert_call_fields(call: &Value) {
     };
     expected.insert(hash.to_owned());
     assert_eq!(found, expected, "exactly the call's fields: {call}");
-    assert_eq!(
-        keys(&call["decision"]),
-        set(&[
-            "verdict",
-            "code",
-            "rules",
-            "labels",
-            "run_taint",
-            "conversation_taint",
-            "policy_hash"
-        ]),
-        "{call}"
-    );
+    let mut decision = set(&[
+        "verdict",
+        "code",
+        "rules",
+        "labels",
+        "run_taint",
+        "conversation_taint",
+        "policy_hash",
+    ]);
+    // What allowed an allow (cli.md's Phase 2 example; data.md, "Phase 2
+    // records"; #528): no request is answered in this fixture, so the rules
+    // allowed each allowed call.
+    if call["decision"]["verdict"] == "allow" {
+        decision.insert("allowed_by".to_owned());
+        assert_eq!(call["decision"]["allowed_by"], "rule", "{call}");
+    }
+    assert_eq!(keys(&call["decision"]), decision, "{call}");
     if !call["result"].is_null() {
         let result = keys(&call["result"]);
         let hash = if result.contains("result_mac") {
@@ -687,8 +697,17 @@ fn assert_call_fields(call: &Value) {
         } else {
             "result_hash"
         };
-        // JRN-004 adds `replayed` to every result (cli.md, "Phase 2 adds").
-        let mut expected = set(&["status", "size", "duration_ms", "error_code", "replayed"]);
+        // JRN-004 adds `replayed` to every result (cli.md, "Phase 2 adds"),
+        // #445 its time, `at`, and the #445 follow-up its `cause`.
+        let mut expected = set(&[
+            "status",
+            "size",
+            "duration_ms",
+            "at",
+            "error_code",
+            "cause",
+            "replayed",
+        ]);
         expected.insert(hash.to_owned());
         assert_eq!(result, expected, "{call}");
     }
@@ -1461,15 +1480,17 @@ async fn jrn_002_runs_list_reads_only_what_it_prints() {
 async fn jrn_002_the_stored_script_is_capped_at_1_mib() {
     // Design review on #131, item 4: the journal keeps at most 1 MiB of a
     // script, with a marker, and `script_hash` stays the hash of the whole
-    // script. A 2 MiB script (a long comment, then a print) runs as usual.
+    // script. Since #486 a script past 1 MiB is refused before it runs
+    // (`limit_exceeded`), and its run is recorded with the script cut: a
+    // 2 MiB script (a long comment, then a print) is that record.
     let setup = Setup::new();
     let (child, client) = setup.serve().await;
     let before = run_ids(&setup).await;
     let code = format!("# {}\nprint('long script')\n", "x".repeat(2 * 1024 * 1024));
     let answer = call(&client, "execute_code", json!({"code": code})).await;
-    assert_ne!(
-        answer["isError"],
-        json!(true),
+    assert_eq!(
+        answer["structuredContent"]["code"],
+        json!("limit_exceeded"),
         "{}",
         &answer.to_string()[..500.min(answer.to_string().len())]
     );

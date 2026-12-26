@@ -1,0 +1,31 @@
+{
+  "calls": [],
+  "output": null,
+  "run": {
+    "calls": 0,
+    "client": "rmcp",
+    "conversation_id": "conv_1RF01DAN3V4B7K22XDW0V38WHC",
+    "denials": 0,
+    "duration_ms": null,
+    "id": "run_01MAMCZZ15AHBX0W18YQVCMRMB",
+    "language": "python",
+    "mode": "code",
+    "output_size": null,
+    "script": "print(svc.ping())\nprint(svc.refund(order='o-1'))\n",
+    "script_hash": "bc21eb649458bb5874122f5f3cb3a95ba92cff5d8c840bb9a11f0fee45f8efc0",
+    "started_at": "2026-12-24T16:08:52.569Z",
+    "state": "awaiting_plan_approval",
+    "states": [
+      {
+        "at": "2026-12-24T16:08:52.584Z",
+        "state": "analyzing"
+      },
+      {
+        "at": "2026-12-24T16:08:52.652Z",
+        "state": "awaiting_plan_approval"
+      }
+    ],
+    "status": "waiting",
+    "tier": 0
+  }
+}

@@ -625,9 +625,11 @@ impl Resolved {
     }
 
     /// The labels of a call as a plan preview sees it (APP-001), whose
-    /// arguments `dynamic` are known only when it runs: as
+    /// keyword arguments `dynamic` are known only when it runs, and which,
+    /// when `opaque`, has an argument known under no name (a position or a
+    /// `**mapping`), so that every argument is unknown: as
     /// [`uses`](Self::uses) gives them, in the same code, where an entry
-    /// whose condition reads a dynamic argument counts as holding. Its
+    /// whose condition reads an unknown argument counts as holding. Its
     /// labels are also returned on their own, sorted: added, but not known
     /// to be.
     pub fn preview_uses(
@@ -635,6 +637,7 @@ impl Resolved {
         args: &Json,
         caller: Caller,
         dynamic: &[String],
+        opaque: bool,
     ) -> (Vec<LabelUse>, Vec<String>) {
         let mut uses: Vec<LabelUse> = self
             .labels
@@ -642,7 +645,7 @@ impl Resolved {
             .map(|label| self.used(label, self.origin, self.entry.clone()))
             .collect();
         let mut unknown = BTreeSet::new();
-        for (entry, known) in self.holding_in(args, caller, Some(dynamic)) {
+        for (entry, known) in self.holding_in(args, caller, Some((dynamic, opaque))) {
             for label in &entry.add {
                 uses.push(self.used(label, Origin::When, Some(entry.shown.clone())));
                 if !known {
@@ -657,7 +660,7 @@ impl Resolved {
             .iter()
             .map(String::as_str)
             .chain(
-                self.holding_in(args, caller, Some(dynamic))
+                self.holding_in(args, caller, Some((dynamic, opaque)))
                     .into_iter()
                     .filter(|(_, known)| *known)
                     .flat_map(|(entry, _)| entry.add.iter().map(String::as_str)),
@@ -684,7 +687,7 @@ impl Resolved {
         &self,
         args: &Json,
         caller: Caller,
-        dynamic: Option<&[String]>,
+        dynamic: Option<(&[String], bool)>,
     ) -> Vec<(&Conditional, bool)> {
         if self.conditional.is_empty() {
             return Vec::new();
@@ -694,12 +697,15 @@ impl Resolved {
         self.conditional
             .iter()
             .filter_map(|entry| {
-                if let Some(dynamic) = dynamic.filter(|dynamic| !dynamic.is_empty()) {
+                if let Some((dynamic, opaque)) =
+                    dynamic.filter(|(dynamic, opaque)| *opaque || !dynamic.is_empty())
+                {
                     let reads = crate::condition_reads(entry.program.expression());
-                    // An opaque key (`**`, `#1`) leaves every argument
-                    // unknown (finding 2 of the review of #288).
+                    // An argument known under no name (a position, a
+                    // `**mapping`) leaves every argument unknown (finding 2
+                    // of the review of #288; #403).
                     if reads.all_args
-                        || (crate::every_argument_unknown(dynamic) && !reads.args.is_empty())
+                        || (opaque && !reads.args.is_empty())
                         || reads.args.iter().any(|key| dynamic.contains(key))
                     {
                         return Some((entry.as_ref(), false));
@@ -737,13 +743,17 @@ mod tests {
             names.dedup();
             names
         };
-        let (uses, unknown) =
-            resolved.preview_uses(&json!({"text": "hi"}), Caller::Code, &["to".to_owned()]);
+        let (uses, unknown) = resolved.preview_uses(
+            &json!({"text": "hi"}),
+            Caller::Code,
+            &["to".to_owned()],
+            false,
+        );
         assert_eq!(names(&uses), ["egress", "public"]);
         assert_eq!(unknown, ["public"]);
         for (to, public) in [("c-1", false), ("everyone", true)] {
             let args = json!({"to": to});
-            let (uses, unknown) = resolved.preview_uses(&args, Caller::Code, &[]);
+            let (uses, unknown) = resolved.preview_uses(&args, Caller::Code, &[], false);
             assert!(unknown.is_empty());
             assert_eq!(uses, resolved.uses(&args, Caller::Code), "{to}");
             assert_eq!(names(&uses).contains(&"public".to_owned()), public, "{to}");

@@ -43,7 +43,7 @@ Each decision records the context, the choice, the alternatives considered, and 
 
 **Status:** Accepted
 
-- **Decision:** Monty 1.4 (`monty`, `monty-type-checking`; MIT) as the Tier 0 Python interpreter, inside our OS-sandboxed worker.
+- **Decision:** Monty 1.7 (`monty`, `monty-type-checking`; MIT, and Python-2.0.1 for the three CPython stdlib modules `monty` 1.7 embeds; 1.4 until #228, 1.7 by the ruling of 2026-11-25 on #228, see ADR-013) as the Tier 0 Python interpreter, inside our OS-sandboxed worker.
 - **Why:** pauses at every host call, serializable state, resource limits, type checking against our stubs via `ty`, microsecond-to-millisecond start, active development.
 - **Risks:** a Python subset (no inheritance, generators, several stdlib modules); a garbage-collector escape was found in its first bounty; snapshots are unauthenticated. Mitigations: OS sandbox, sealed snapshots, Tier 1 escalation, decision D2.
 
@@ -83,7 +83,7 @@ Each decision records the context, the choice, the alternatives considered, and 
 
 ## ADR-010: license and contributions
 
-**Status:** Proposed
+**Status:** Accepted for the license (O1, the owner, 2026-12-26, on #1): the repository carries the Apache-2.0 text as `LICENSE`. The contribution part (DCO, no CLA) is as CI checks it today.
 
 - **Decision:** Apache-2.0 for all code, the policy format, the conformance suite and the benchmark harness. Developer Certificate of Origin (`Signed-off-by`) checked in CI, no CLA.
 - **Why:** permissive licensing dominates agent infrastructure and is expected for foundation projects; DCO is lighter than a CLA.
@@ -108,7 +108,9 @@ Each decision records the context, the choice, the alternatives considered, and 
 
 **Status:** Accepted
 
-- **Python:** `ruff_python_parser` pinned to the same version Monty uses (0.0.14), so parsing behaviour matches the interpreter. It is an internal Astral crate with frequent breaking releases; we upgrade together with Monty.
+- **Python:** `ruff_python_parser` pinned to the same version Monty uses (0.0.21 since Monty 1.7.0; it was 0.0.14), so parsing behaviour matches the interpreter. It is an internal Astral crate with frequent breaking releases; we upgrade together with Monty.
+
+**Addendum, 2026-11-25 (the ruling on #228):** Monty moves to 1.7.0 and the ruff pins to `=0.0.21`, for the worker and for EXE-005's type checker together. The checker is `monty-type-checking`, which must match the interpreter's version. Version 1.5.0 builds only against `salsa` 0.28.2, which has RUSTSEC-2026-0308, a use-after-free reachable from the text it parses. Its tree also carried 8 `zip` advisories (RUSTSEC-2026-0367, 0368, 0369, 0429, 0545, 0546, 0547, 0548) and RUSTSEC-2026-0403 (`zstd-safe`). 1.7.0's checker builds against `salsa` 0.28.5, the first release without RUSTSEC-2026-0308 (its `ty` 0.0.21 does not build against 0.28.6, so the checker pins `=0.28.5`), and takes `zip` 9.8 and `zstd-safe` 8.4, which clear the rest. We don't ship a known use-after-free in the process that parses the model's text, even confined, so waiving the advisories on 1.5.0 was refused.
 - **JavaScript/TypeScript:** `oxc_parser` 0.156 (also used to strip TypeScript types before QuickJS).
 
 ## ADR-014: Tier 0 JavaScript = rquickjs
@@ -159,6 +161,27 @@ Each decision records the context, the choice, the alternatives considered, and 
 - **Cost:** one framed round trip over a pipe per check (p50 about 65 µs, p99 about 200 µs for a typical schema, measured warm), and the schema is compiled once per worker. Every mode needs the worker binary: `serve` refuses to start without one, and `doctor` checks it.
 - **Not chosen:** a deadline on a thread (the thread and its memory go on); a bound on `$ref` counts or depth (blind bounds that stop the bad shapes stop real recursive schemas too); inlining references ourselves (a second reading of what the library reads, ruled out on #334); a JSON Schema evaluator of our own with a step count.
 
+## ADR-020: three more licenses for Monty 1.7 and its type checker
+
+**Status:** Accepted (O21, the owner, 2026-12-24, on #1; #228)
+
+- **Context:** callgate is Apache-2.0 (ADR-010), and `deny.toml` allows only permissive licenses the owner approved. Monty 1.7 and its type checker (EXE-005, #228; ADR-005, ADR-013) bring in three more, and none can be dropped by a feature flag.
+- **Decision:** allow all three, each only where it is needed, with a `NOTICE` file at the repository root:
+  - **Python-2.0.1** (the PSF License Agreement, permissive), everywhere. `monty` 1.7 is `MIT AND Python-2.0.1`: it embeds three CPython standard modules (`colorsys`, `keyword`, `stat`) as Python source. It ships in `callgate-worker` only.
+  - **BSD-2-Clause** (permissive), everywhere. `zstd-sys`, through the type checker, at build time only, so nothing callgate ships contains it.
+  - **MPL-2.0** (file-level copyleft), for the crate `colored` only, which the type checker binary links through `ty_site_packages`. It is a `[[licenses.exceptions]]` entry in `deny.toml`, not an `allow`, so any other MPL-2.0 crate still fails `cargo deny check`.
+- **What each license asks of us:**
+  - **Python-2.0.1:** the PSF License Agreement and PSF's copyright line ("Copyright (c) 2001 Python Software Foundation; All Rights Reserved") stay with every copy, in source or binary form (clause 2), and a derivative work includes a brief summary of the changes made to Python (clause 3). `NOTICE` gives the copyright line, the three modules and what Monty changed in two of them, and the source. `licenses/Python-2.0.1.txt` is the agreement, as Monty ships it. The agreement grants no right to PSF's trademarks or name.
+  - **BSD-2-Clause:** source copies keep the copyright notice, the two conditions and the disclaimer, and binary copies reproduce them in their documentation. Nothing callgate ships contains `zstd-sys`, so nothing is asked of our artifacts. A shipped binary that links it would need a `NOTICE` entry first.
+  - **MPL-2.0:** whoever distributes `colored` in executable form must say how to get its Source Code Form, and modified MPL-2.0 files stay under the MPL-2.0. The rest of the binary keeps its own license, because the copyleft is per file. callgate uses `colored` unmodified. Its `NOTICE` entry names its version and where its source is, and `licenses/MPL-2.0.txt` is the license text. Both come with the type checker (#251), which brings `colored` into `Cargo.lock`.
+- **The rule:** every published artifact carries `NOTICE` and every license text `NOTICE` points to (`licenses/`), as copies of the repository's own, and `LICENSE` (O1; in the repository since 2026-12-26).
+- **How it stays true:**
+  - `cargo deny check` fails on any license beyond these.
+  - `exe_005_notice_names_each_crate_at_its_locked_version` (`xtask`) fails when `NOTICE` names a crate at another version than `Cargo.lock`, or leaves out `monty` or `colored` when the lock has them.
+  - `cargo xtask package --check` fails on a crate package, the wheel, the sdist or an npm package (the root one and this machine's platform one, as `npm pack --dry-run --json` lists them) that lacks `NOTICE` or a license text `NOTICE` names. It also fails on one without `LICENSE` once the repository root has that file (O1). Phase 3's archives and images take the same check when they are built.
+  - `exe_005_each_published_crate_holds_the_root_license_files` keeps the copies in each published crate and in the root npm package equal to the root's files; `cargo xtask npm-platform` copies them into a platform package.
+- **Not allowed without the owner:** a fourth license, or MPL-2.0 for another crate. Either is a new owner item, not an entry in `deny.toml`.
+
 ## Crate stack (2026-11-01)
 
 | Purpose | Crate | Version | License |
@@ -166,10 +189,10 @@ Each decision records the context, the choice, the alternatives considered, and 
 | Async runtime | tokio | latest 1.x | MIT |
 | MCP client and server | rmcp | 3.8 | Apache-2.0 |
 | HTTP server | axum (with rmcp `StreamableHttpService`) | latest | MIT |
-| Python Tier 0 | monty, monty-type-checking | 1.4 | MIT |
+| Python Tier 0 | monty, monty-type-checking | 1.7 | MIT; Python-2.0.1 for the three CPython modules `monty` embeds (ADR-020) |
 | JS Tier 0 | rquickjs | 0.14 | MIT |
 | TS strip, JS parse | oxc | 0.156 | MIT |
-| Python parse | ruff_python_parser | 0.0.14 (Monty's pin) | MIT |
+| Python parse | ruff_python_parser | 0.0.21 (Monty's pin) | MIT |
 | Policy conditions | cel | 0.15 | MIT |
 | Linux sandbox | landlock, seccompiler | 0.4.7, 0.5.0 | MIT OR Apache-2.0; Apache-2.0 OR BSD-3 |
 | Windows sandbox | rappct, win32job | 0.13, 2.0 | MIT; MIT OR Apache-2.0 |

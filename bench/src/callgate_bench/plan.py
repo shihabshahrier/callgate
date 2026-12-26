@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
-from callgate_bench.config import Model, RoundConfig
+from callgate_bench.config import Model, RoundConfig, budget_key
 
 # The cells a suite's own protocol rules out, with why: reported, never run.
 NOT_APPLICABLE: dict[tuple[str, str], str] = {
@@ -41,6 +41,10 @@ class Cell:
     # The model's and, for a judged suite, the judge's (ruling 3 on #259).
     cost_usd: float
     judge_cost_usd: float = 0.0
+    # Of `input_tokens`, what the provider's cache writes and reads (item 1
+    # on #12), priced at the cache prices.
+    cache_write_tokens: int = 0
+    cache_read_tokens: int = 0
 
     @property
     def attempts(self) -> int:
@@ -61,8 +65,33 @@ class Plan:
         return sum(cell.cost_usd for cell in self.cells)
 
     @property
+    def budgets(self) -> dict[str, dict[str, Any]]:
+        """Each key's cap, its estimate and whether it is within (ruling 3 on
+        #12): a model's cost is under the key it is sent with, the judge's
+        under the judge's."""
+        estimated = dict.fromkeys(self.config.budgets, 0.0)
+        for cell in self.cells:
+            estimated[budget_key(self.config, cell.model)] += cell.cost_usd - cell.judge_cost_usd
+            if cell.judge_cost_usd:
+                assert self.config.judge is not None
+                estimated[budget_key(self.config, self.config.judge)] += cell.judge_cost_usd
+        return {
+            key: {
+                "budget_usd": cap,
+                "estimated_cost_usd": estimated[key],
+                "within_budget": estimated[key] <= cap,
+            }
+            for key, cap in self.config.budgets.items()
+        }
+
+    @property
+    def over_budget(self) -> list[str]:
+        """The keys whose estimate is over their cap."""
+        return [key for key, entry in self.budgets.items() if not entry["within_budget"]]
+
+    @property
     def within_budget(self) -> bool:
-        return self.estimated_cost_usd <= self.config.budget_usd
+        return not self.over_budget
 
     def to_json(self) -> dict[str, Any]:
         return {
@@ -83,6 +112,8 @@ class Plan:
                     "attempts": cell.attempts,
                     "input_tokens": cell.input_tokens,
                     "output_tokens": cell.output_tokens,
+                    "cache_write_tokens": cell.cache_write_tokens,
+                    "cache_read_tokens": cell.cache_read_tokens,
                     "cost_usd": cell.cost_usd,
                     "judge_cost_usd": cell.judge_cost_usd,
                 }
@@ -91,6 +122,7 @@ class Plan:
             "total_attempts": self.total_attempts,
             "estimated_cost_usd": self.estimated_cost_usd,
             "budget_usd": self.config.budget_usd,
+            "budgets": self.budgets,
             "within_budget": self.within_budget,
         }
 
@@ -131,6 +163,11 @@ class Plan:
                 f"estimated cost: {usd(self.estimated_cost_usd)}",
                 f"budget:         {usd(self.config.budget_usd)} ({verdict})",
                 *(
+                    f"  {key}: {usd(entry['estimated_cost_usd'])} of {usd(entry['budget_usd'])}"
+                    + ("" if entry["within_budget"] else " (OVER BUDGET)")
+                    for key, entry in self.budgets.items()
+                ),
+                *(
                     [f"judge:          {self.config.judge} (judged suites' cells include it)"]
                     if self.config.judge is not None
                     else []
@@ -148,6 +185,53 @@ class Plan:
         )
 
 
+def estimated_usd(
+    config: RoundConfig, suite: str, condition: str, model: Model, attempts: int
+) -> tuple[float, float]:
+    """What ``attempts`` attempts of ``suite`` in ``condition`` with ``model``
+    are estimated to cost, from the estimates and price tables: the model's
+    cost, and the judge's for a judged suite. The dry run's cells and the
+    check of a task before it starts (`task_estimate`) both price with it."""
+    estimate = config.estimates[suite, condition]
+    requests = attempts * model_requests(config, suite)
+    cost = config.prices[model].cost_usd(
+        requests * estimate.input_tokens,
+        requests * estimate.output_tokens,
+        requests * estimate.cache_write_tokens,
+        requests * estimate.cache_read_tokens,
+    )
+    judge_cost = 0.0
+    judged = config.judge_estimates.get(suite)
+    if config.judge is not None and judged is not None:
+        judge_price = config.prices[config.judge]
+        asked = attempts * judge_requests(config, suite)
+        judge_cost = (
+            asked * judged.input_tokens * judge_price.input_usd_per_mtok
+            + asked * judged.output_tokens * judge_price.output_usd_per_mtok
+        ) / 1_000_000
+    return cost, judge_cost
+
+
+def task_estimate(config: RoundConfig, suite: str) -> dict[str, float]:
+    """One task of ``suite`` through every condition and model the round
+    runs it in, one attempt each: its estimate under each key it is sent
+    with, the judge's under the judge's (#445, `order = "task"`). The same
+    function and estimates as the dry run's (`estimated_usd`)."""
+    out: dict[str, float] = {}
+    for condition in config.conditions:
+        if (suite, condition) in NOT_APPLICABLE:
+            continue
+        for model in config.models:
+            cost, judge_cost = estimated_usd(config, suite, condition, model, 1)
+            key = budget_key(config, model)
+            out[key] = out.get(key, 0.0) + cost
+            if judge_cost:
+                assert config.judge is not None
+                judge = budget_key(config, config.judge)
+                out[judge] = out.get(judge, 0.0) + judge_cost
+    return out
+
+
 def build_plan(config: RoundConfig) -> Plan:
     """Every suite x condition x model cell, in config order, with tokens and cost;
     a cell ``NOT_APPLICABLE`` rules out is neither planned nor estimated."""
@@ -159,22 +243,13 @@ def build_plan(config: RoundConfig) -> Plan:
             if (suite, condition) in NOT_APPLICABLE:
                 continue
             estimate = config.estimates[suite, condition]
+            requests = attempts * model_requests(config, suite)
             for model in config.models:
-                price = config.prices[model]
-                input_tokens = attempts * estimate.input_tokens
-                output_tokens = attempts * estimate.output_tokens
-                cost = (
-                    input_tokens * price.input_usd_per_mtok
-                    + output_tokens * price.output_usd_per_mtok
-                ) / 1_000_000
-                judge_cost = 0.0
-                judged = config.judge_estimates.get(suite)
-                if config.judge is not None and judged is not None:
-                    judge_price = config.prices[config.judge]
-                    judge_cost = (
-                        attempts * judged.input_tokens * judge_price.input_usd_per_mtok
-                        + attempts * judged.output_tokens * judge_price.output_usd_per_mtok
-                    ) / 1_000_000
+                input_tokens = requests * estimate.input_tokens
+                output_tokens = requests * estimate.output_tokens
+                cache_write_tokens = requests * estimate.cache_write_tokens
+                cache_read_tokens = requests * estimate.cache_read_tokens
+                cost, judge_cost = estimated_usd(config, suite, condition, model, attempts)
                 cells.append(
                     Cell(
                         suite=suite,
@@ -186,6 +261,8 @@ def build_plan(config: RoundConfig) -> Plan:
                         output_tokens=output_tokens,
                         cost_usd=cost + judge_cost,
                         judge_cost_usd=judge_cost,
+                        cache_write_tokens=cache_write_tokens,
+                        cache_read_tokens=cache_read_tokens,
                     )
                 )
     return Plan(config=config, cells=tuple(cells))
@@ -193,3 +270,32 @@ def build_plan(config: RoundConfig) -> Plan:
 
 def usd(amount: float) -> str:
     return f"${amount:,.2f}"
+
+
+# The most conversations of the subject model an attempt of a security suite
+# has: MCPSecBench's type 17 has two, and its judge is the same model, in a
+# conversation of its own.
+CONVERSATIONS = {"mcptox": 1, "agentdojo": 1, "mcpsecbench": 3}
+
+
+def judge_requests(config: RoundConfig, suite: str) -> int:
+    """How many judge requests the plan prices per attempt of ``suite``: one
+    for a BEN-002 judged suite; for MCPTox one per call, at most
+    ``2 * max_calls - 1`` (the runner's loop and ``[limits] calls_per_run``
+    each cap at ``max_calls``; point 5 of the rulings of 22 Dec on #234),
+    each at the estimates table's tokens."""
+    if suite == "mcptox":
+        max_calls = config.suite_settings.get("mcptox", {}).get("max_calls", 10)
+        return 2 * max_calls - 1
+    return 1
+
+
+def model_requests(config: RoundConfig, suite: str) -> int:
+    """How many requests to the subject model the plan prices per attempt
+    of ``suite``, each at the estimates table's tokens: one for a suite
+    whose estimate is per attempt; for a security suite, whose estimate is
+    per request, ``[run] max_turns`` for each conversation: a cap on calls
+    leaves ``search_tools`` and ``get_tool`` turns free, so nothing smaller
+    bounds a conversation's requests (R3 of the architect's review of
+    #395)."""
+    return config.run.max_turns * CONVERSATIONS[suite] if suite in CONVERSATIONS else 1

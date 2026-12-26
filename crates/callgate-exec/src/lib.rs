@@ -31,7 +31,7 @@ pub use executor::{
 #[cfg(unix)]
 pub use pool::{MAX_IN_FLIGHT, MAX_RUNS, PoolMetrics, PoolOptions, PooledWorker, WorkerPool};
 #[cfg(unix)]
-pub use sandbox::{Probe, ProbeReport, ProbeResult, Sandbox};
+pub use sandbox::{Probe, ProbeReport, ProbeResult, ProgramDir, Sandbox};
 #[cfg(unix)]
 pub use schema_pool::{
     CHECK_CPU, CHECK_WALL, COMPILE_CPU, COMPILE_WALL, MAX_SCHEMA_WORKERS, SCHEMA_MEMORY_MIB,

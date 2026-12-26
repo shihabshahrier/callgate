@@ -87,6 +87,11 @@ pub enum Status {
     /// to be ended by `serve` when it next sees it (APP-006; Q6 on #280).
     /// Derived when the journal is read.
     Expired,
+    /// A stored run one of whose requests is closed, not yet ended: another
+    /// of its requests is missing from the store, and a claimer that began
+    /// to end it stopped (#462). The next claimer ends it. Derived when the
+    /// journal is read.
+    Closed,
     /// A stored run that went on after its approval (live, or resumed),
     /// past its claim's lease with no end: callgate stopped mid-way, and
     /// `resume_run` continues it (APP-006; A2 of the review of #280).
@@ -105,10 +110,11 @@ impl Status {
         Status::Abandoned,
         Status::Interrupted,
         Status::Expired,
+        Status::Closed,
     ];
 
     /// `ok`, `error`, `denied`, `waiting`, `running`, `abandoned`,
-    /// `interrupted` or `expired`.
+    /// `interrupted`, `expired` or `closed`.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Ok => "ok",
@@ -119,6 +125,7 @@ impl Status {
             Self::Abandoned => "abandoned",
             Self::Interrupted => "interrupted",
             Self::Expired => "expired",
+            Self::Closed => "closed",
         }
     }
 
@@ -359,9 +366,14 @@ pub struct Detail {
     /// Grant rows its calls read that failed their seal (R7 of the
     /// re-check of #289): each `grant_invalid` record, its time as RFC 3339.
     pub grants_invalid: Vec<Value>,
+    /// Its `type_check` record, its time as RFC 3339, when its script ran
+    /// without its type check (EXE-005): `{"state": "unchecked", "cause"}`.
+    pub type_check: Option<Value>,
     /// Its changes of state (APP-001, APP-006): each `run_state` record,
-    /// its time as RFC 3339. None for a run that never asked and had no
-    /// plan preview.
+    /// its time as RFC 3339. A script run's start with `analyzing`, its
+    /// plan and type check, with an approval channel or none (E2 of the
+    /// architect's review of #251); a one-call run that never asked has
+    /// none.
     pub states: Vec<Value>,
     /// The resubmissions that joined it while it waited (#341, criterion
     /// 7): each `{"at_ms", "conversation"}`, the conversation as the store
@@ -417,6 +429,77 @@ pub struct DecisionView {
     /// Every budget that applied, as the decision recorded it (GAT-007):
     /// `[{"id", "limit", "count", "resets_at"?}]`; `None` when none did.
     pub budgets: Option<Value>,
+    /// What allowed it, on an allow: `rule`, `plan`, `approval` or `grant`
+    /// (APP-002, APP-005; #528).
+    pub allowed_by: Option<String>,
+    /// The approval request its record names (#528, the architect's
+    /// 8082030586 and 8083442223): the request or the run's plan that
+    /// allowed it; the request that denied it or let it expire; one whose
+    /// approval did not fit the call (`approval_unavailable`); or one whose
+    /// approval a spent budget overruled (`budget_exceeded`).
+    pub approval_id: Option<String>,
+    /// The grant that allowed it (APP-004).
+    pub grant_id: Option<String>,
+    /// On an ask in a run whose approved plan did not answer it: the plan
+    /// request and why it did not (APP-001).
+    pub plan: Option<PlanMissView>,
+    /// The ask this decision answered: the last `ask` entry before it
+    /// (cli.md, #238 item 2; #528). `None` on an ask, and on a call that
+    /// never asked.
+    pub asked: Option<AskedView>,
+    /// The decision entry's own id: shown only as `asked`'s.
+    pub decision_id: Option<String>,
+}
+
+/// An ask that a later decision answered, as its own entry records it
+/// (#528).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AskedView {
+    /// The ask's own decision record's id.
+    pub decision_id: Option<String>,
+    /// Its matching rules.
+    pub rules: Vec<String>,
+    /// Its code, if any.
+    pub code: Option<String>,
+    /// The run's approved plan that did not answer it, and why.
+    pub plan: Option<PlanMissView>,
+}
+
+/// The run's approved plan, on an ask it did not answer (data.md, "Phase 2
+/// records"; APP-001).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanMissView {
+    /// The plan request's id.
+    pub approval_id: Option<String>,
+    /// Why the plan did not answer the ask (`expired`, `unbound`, …).
+    pub state: Option<String>,
+}
+
+impl PlanMissView {
+    fn of(value: &Value) -> Option<Self> {
+        value.is_object().then(|| Self {
+            approval_id: text(&value["approval_id"]),
+            state: text(&value["state"]),
+        })
+    }
+
+    fn json(&self) -> Value {
+        json!({"approval_id": self.approval_id, "state": self.state})
+    }
+}
+
+impl AskedView {
+    fn json(&self) -> Value {
+        let mut asked = json!({
+            "decision_id": self.decision_id,
+            "rules": self.rules,
+            "code": self.code,
+        });
+        if let Some(plan) = &self.plan {
+            asked["plan"] = plan.json();
+        }
+        asked
+    }
 }
 
 /// One of a call's labels, as its decision records it (data.md, "Phase 2
@@ -445,8 +528,17 @@ pub struct ResultView {
     pub hash_key: (&'static str, Value),
     /// How long it took.
     pub duration_ms: Option<u64>,
+    /// When the journal recorded it, RFC 3339 in UTC to the millisecond: the
+    /// call's end, so with `duration_ms` it gives the call's time on the
+    /// wall (#445).
+    pub at: Option<String>,
     /// The model-facing code of a call that did not succeed.
     pub error_code: Option<String>,
+    /// Why a `server_unavailable` call was not made, as the result entry
+    /// holds it: one of the causes callgate names
+    /// ([`callgate_journal::SERVER_UNAVAILABLE_CAUSES`]; `stopping`: nothing
+    /// was sent), or `None` (#445 follow-up).
+    pub cause: Option<String>,
     /// How many times a resume served it from the recorded results
     /// (`replayed` records; JRN-004).
     pub replayed: u64,
@@ -474,6 +566,10 @@ impl Detail {
             }
             if let Some(plan) = &self.plan {
                 fields.insert("plan".into(), plan.clone());
+            }
+            // EXE-005: a script that ran without its type check says why.
+            if let Some(type_check) = &self.type_check {
+                fields.insert("type_check".into(), type_check.clone());
             }
             // EXE-003, #409: the limit that stopped it, as the text view's
             // ` (limit: …)` names it; no field when none did.
@@ -550,6 +646,23 @@ impl CallView {
                 if let Some(budgets) = &d.budgets {
                     decision["budgets"] = budgets.clone();
                 }
+                // Who or what decided it, as its entry records it, and the
+                // ask it answered (#528): no field where there is none.
+                if let Some(allowed_by) = &d.allowed_by {
+                    decision["allowed_by"] = json!(allowed_by);
+                }
+                if let Some(approval_id) = &d.approval_id {
+                    decision["approval_id"] = json!(approval_id);
+                }
+                if let Some(grant_id) = &d.grant_id {
+                    decision["grant_id"] = json!(grant_id);
+                }
+                if let Some(plan) = &d.plan {
+                    decision["plan"] = plan.json();
+                }
+                if let Some(asked) = &d.asked {
+                    decision["asked"] = asked.json();
+                }
                 decision
             }),
         );
@@ -561,7 +674,9 @@ impl CallView {
                 result.insert("size".into(), json!(r.size));
                 result.insert(r.hash_key.0.into(), r.hash_key.1.clone());
                 result.insert("duration_ms".into(), json!(r.duration_ms));
+                result.insert("at".into(), json!(r.at));
                 result.insert("error_code".into(), json!(r.error_code));
+                result.insert("cause".into(), json!(r.cause));
                 result.insert("replayed".into(), json!(r.replayed));
                 if let Some(truncated) = &r.truncated {
                     result.insert("truncated".into(), truncated.clone());
@@ -584,7 +699,14 @@ pub async fn show(
     let Some((row, found)) = reader.run(id, now_ms).await? else {
         return Ok(None);
     };
+    let given_back = row.given_back;
     let mut detail = detail(Summary::new(row), &found.entries, found.unknown);
+    // A run its claimer gave back waits for a resume, as before the claim
+    // (ruling 1 of the architect's read of #396 at `e838de3c`); its states
+    // stay the journal's, the claimer's `running` included.
+    if given_back {
+        "suspended".clone_into(&mut detail.state);
+    }
     // Kept beside the run's chain, which has one writer (#341).
     detail.joined = reader
         .suspended_joins(id)
@@ -669,6 +791,7 @@ fn detail(summary: Summary, entries: &[Entry], unknown: usize) -> Detail {
     let mut approvals_invalid = Vec::new();
     let mut grants_invalid = Vec::new();
     let mut grants = Vec::new();
+    let mut type_check = None;
     let mut states = Vec::new();
     for entry in entries {
         let data = &entry.data;
@@ -680,7 +803,7 @@ fn detail(summary: Summary, entries: &[Entry], unknown: usize) -> Detail {
                 calls.insert(seq, call_view(seq, data));
             }
             EntryKind::Decision => {
-                let decision = DecisionView {
+                let mut decision = DecisionView {
                     verdict: text(&data["verdict"]).unwrap_or_default(),
                     code: text(&data["code"]),
                     rules: strings(&data["rules"]),
@@ -689,6 +812,12 @@ fn detail(summary: Summary, entries: &[Entry], unknown: usize) -> Detail {
                     conversation_taint: strings(&data["conversation_taint"]),
                     policy_hash: text(&data["policy_hash"]),
                     budgets: data.get("budgets").and_then(budgets_view),
+                    allowed_by: text(&data["allowed_by"]),
+                    approval_id: text(&data["approval_id"]),
+                    grant_id: text(&data["grant_id"]),
+                    plan: PlanMissView::of(&data["plan"]),
+                    asked: None,
+                    decision_id: text(&data["decision_id"]),
                 };
                 // By the call's sequence; an entry without one decides the
                 // earliest undecided call of its tool.
@@ -701,6 +830,23 @@ fn detail(summary: Summary, entries: &[Entry], unknown: usize) -> Detail {
                         .map(|c| c.seq)
                 });
                 if let Some(call) = seq.and_then(|seq| calls.get_mut(&seq)) {
+                    // The last ask before this entry is the ask it answered
+                    // (#528): kept as `asked`, unless this is an ask too.
+                    let before = call.decision.take();
+                    if decision.verdict != "ask" {
+                        decision.asked = before.and_then(|before| {
+                            if before.verdict == "ask" {
+                                Some(AskedView {
+                                    decision_id: before.decision_id,
+                                    rules: before.rules,
+                                    code: before.code,
+                                    plan: before.plan,
+                                })
+                            } else {
+                                before.asked
+                            }
+                        });
+                    }
                     call.decision = Some(decision);
                 }
             }
@@ -726,6 +872,7 @@ fn detail(summary: Summary, entries: &[Entry], unknown: usize) -> Detail {
             EntryKind::ApprovalInvalid => approvals_invalid.push(with_times(data)),
             EntryKind::Grant => grants.push(with_times(data)),
             EntryKind::GrantInvalid => grants_invalid.push(with_times(data)),
+            EntryKind::TypeCheck => type_check = Some(with_times(data)),
             EntryKind::RunState => states.push(with_times(data)),
             EntryKind::RunStarted
             | EntryKind::RunFinished
@@ -768,6 +915,7 @@ fn detail(summary: Summary, entries: &[Entry], unknown: usize) -> Detail {
         approvals_invalid,
         grants,
         grants_invalid,
+        type_check,
         states,
         joined: Vec::new(),
         state,
@@ -777,7 +925,7 @@ fn detail(summary: Summary, entries: &[Entry], unknown: usize) -> Detail {
 
 /// A record's data with each `<name>_ms` time as an RFC 3339 `<name>`, as
 /// `runs show` shows times: `at_ms` as `at`, `expires_at_ms` as
-/// `expires_at`.
+/// `expires_at`, and a type check pause's `until_ms` as `until`.
 fn with_times(data: &Value) -> Value {
     let Value::Object(fields) = data else {
         return data.clone();
@@ -785,7 +933,9 @@ fn with_times(data: &Value) -> Value {
     let mut shown = Map::new();
     for (key, value) in fields {
         match (key.strip_suffix("_ms"), value.as_u64()) {
-            (Some(name), Some(ms)) if matches!(name, "at" | "expires_at") => {
+            // `until_ms`: when a type check pause was to end (A-7 of the
+            // delta read of #251, the ruling 8043458653).
+            (Some(name), Some(ms)) if matches!(name, "at" | "expires_at" | "until") => {
                 shown.insert(name.to_owned(), json!(rfc3339(ms)));
             }
             // A run grant has no expiry: it ends with its run (APP-004).
@@ -824,7 +974,9 @@ fn call_view(seq: u64, data: &Value) -> CallView {
             size: None,
             hash_key: ("result_hash", Value::Null),
             duration_ms: None,
+            at: data["at_ms"].as_u64().and_then(rfc3339),
             error_code: text(&data["code"]),
+            cause: None,
             replayed: 0,
             truncated: None,
         }),
@@ -843,7 +995,12 @@ fn result_view(data: &Value) -> ResultView {
         size: data["size"].as_u64(),
         hash_key,
         duration_ms: data["duration_ms"].as_u64(),
+        at: data["at_ms"].as_u64().and_then(rfc3339),
         error_code: text(&data["error_code"]),
+        // Only a cause callgate names (fix 7 of the read of #480 at
+        // `449a10ae`): a journal written elsewhere may hold any text.
+        cause: text(&data["cause"])
+            .filter(|cause| callgate_journal::SERVER_UNAVAILABLE_CAUSES.contains(&cause.as_str())),
         replayed: 0,
         truncated: data.get("truncated").filter(|t| t.is_object()).cloned(),
     }
@@ -872,6 +1029,71 @@ fn budgets_view(budgets: &Value) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Ruling 1 of the architect's read of #396 at `e838de3c`: `runs show`
+    /// of a run its claimer gave back (`taken = 1`, lease 0) says `waiting`,
+    /// with the run's state `suspended`, read from its row, at once and
+    /// after its wall time plus 30 s. Its states stay the journal's, the
+    /// claimer's `running` included.
+    #[tokio::test]
+    async fn app_006_runs_show_reads_a_given_back_run_as_suspended() {
+        use callgate_journal::{
+            Claim, Journal, JournalConfig, RunRecord, RunStateKind, SqliteStore, SuspendedRow,
+            SuspendedStore as _,
+        };
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("journal.db");
+        let store = std::sync::Arc::new(SqliteStore::open(&path).await.expect("store"));
+        let journal = Journal::new(store.clone(), JournalConfig::default());
+        let run_id = "run_01JDA8Z0J5V3Q2F6K9M4N7P1R8";
+        journal
+            .run_started(RunRecord::new(run_id, "python").wall_ms(1_000))
+            .await;
+        journal.run_state(run_id, RunStateKind::Suspended).await;
+        store
+            .put_suspended(&SuspendedRow {
+                run_id: run_id.to_owned(),
+                user: "local".to_owned(),
+                approval_id: "apr_1".to_owned(),
+                sequence: 1,
+                taken: false,
+                wall_ms: 61_000,
+                claimer: None,
+                lease_until_ms: 0,
+                live_until_ms: 0,
+                sealed: vec![1],
+                answer: None,
+                also: Vec::new(),
+            })
+            .await
+            .expect("stored");
+        let now = crate::clock::now_ms(crate::clock::from_env().as_ref());
+        let taken = store
+            .take_suspended(
+                run_id,
+                "apr_1",
+                &Claim {
+                    claimer: "srv_a".to_owned(),
+                    now_ms: now,
+                },
+            )
+            .await
+            .expect("take")
+            .expect("taken");
+        journal.run_state(run_id, RunStateKind::Running).await;
+        assert!(store.end_lease(run_id, &taken.held()).await.expect("ended"));
+        journal.flush().await.expect("flush");
+        let reader = callgate_journal::JournalReader::open(&path)
+            .await
+            .expect("reader");
+        for at in [now, now + 1_000 + 30_000 + 1, taken.lease_until_ms] {
+            let detail = show(&reader, run_id, at).await.expect("show").expect("run");
+            assert_eq!(detail.summary.status, Status::Waiting, "at {at}");
+            assert_eq!(detail.state, "suspended", "at {at}");
+            let states: Vec<&Value> = detail.states.iter().map(|s| &s["state"]).collect();
+            assert_eq!(states, [&json!("suspended"), &json!("running")], "at {at}");
+        }
+    }
 
     #[test]
     fn jrn_002_short_ids_tell_every_run_apart() {
@@ -1000,6 +1222,284 @@ mod tests {
         assert_eq!(calls[1]["result"]["size"], Value::Null);
     }
 
+    /// JRN-002 (#473): `runs show --json` gives each call's result the time
+    /// the journal recorded it, its entry's `at_ms` as `at` in RFC 3339 with
+    /// milliseconds, the form approvals and grants have theirs in. It is the
+    /// result's own time: a later replay of it does not move it. A call
+    /// with no result has no time. The bench takes a call's interval as
+    /// `[at - duration_ms, at]`.
+    #[test]
+    fn jrn_002_runs_show_json_gives_each_result_its_time_as_at() {
+        let call = |index, seq| {
+            entry(
+                index,
+                EntryKind::Call,
+                json!({"sequence": seq, "tool": "a.b", "caller": "code",
+                "arguments": {}, "args_hash": "ah", "at_ms": 1_798_113_600_000_u64}),
+            )
+        };
+        let entries = [
+            entry(
+                0,
+                EntryKind::RunStarted,
+                json!({"mode": "code", "at_ms": 1_798_113_600_000_u64}),
+            ),
+            call(1, 1),
+            call(2, 2),
+            entry(
+                3,
+                EntryKind::Result,
+                json!({"sequence": 1, "status": "ok", "size": 2, "result_hash": "rh",
+                "duration_ms": 300, "at_ms": 1_798_113_600_305_u64}),
+            ),
+            entry(
+                4,
+                EntryKind::Result,
+                json!({"sequence": 2, "status": "ok", "size": 2, "result_hash": "rh",
+                "duration_ms": 300, "at_ms": 1_798_113_600_310_u64}),
+            ),
+            entry(
+                5,
+                EntryKind::Replayed,
+                json!({"sequence": 1, "idempotency_key": "k", "result_hash": "rh",
+                "at_ms": 1_798_113_660_000_u64}),
+            ),
+            call(6, 3),
+            entry(
+                7,
+                EntryKind::Result,
+                json!({"sequence": 3, "status": "unknown", "error_code": "unknown_outcome",
+                "at_ms": 1_798_113_661_007_u64}),
+            ),
+            call(8, 4),
+        ];
+        let json = detail(summary(Status::Error), &entries, 0).json();
+        let calls = json["calls"].as_array().expect("calls");
+        assert_eq!(calls.len(), 4, "{json:#}");
+        assert_eq!(calls[0]["result"]["at"], "2026-12-24T12:00:00.305Z");
+        assert_eq!(calls[0]["result"]["duration_ms"], 300);
+        assert_eq!(calls[0]["result"]["replayed"], 1);
+        assert_eq!(calls[1]["result"]["at"], "2026-12-24T12:00:00.310Z");
+        assert_eq!(calls[2]["result"]["at"], "2026-12-24T12:01:01.007Z");
+        assert_eq!(calls[2]["result"]["duration_ms"], Value::Null);
+        assert_eq!(calls[3]["result"], Value::Null);
+    }
+
+    /// Fix 7 of the architect's read of #480 at `449a10ae`: a result's
+    /// `cause` is shown only when it is one callgate names
+    /// ([`callgate_journal::SERVER_UNAVAILABLE_CAUSES`]); any other text in
+    /// the entry (a journal file written elsewhere) shows as no cause.
+    #[test]
+    fn jrn_002_runs_show_json_shows_no_cause_callgate_does_not_name() {
+        let entries = [
+            entry(
+                0,
+                EntryKind::RunStarted,
+                json!({"mode": "code", "at_ms": 1_798_113_600_000_u64}),
+            ),
+            entry(
+                1,
+                EntryKind::Call,
+                json!({"sequence": 1, "tool": "a.b", "caller": "code",
+                "arguments": {}, "args_hash": "ah", "at_ms": 1_798_113_600_000_u64}),
+            ),
+            entry(
+                2,
+                EntryKind::Result,
+                json!({"sequence": 1, "status": "failed", "error_code": "server_unavailable",
+                "cause": "the server said so", "at_ms": 1_798_113_600_001_u64}),
+            ),
+        ];
+        let json = detail(summary(Status::Error), &entries, 0).json();
+        let result = &json["calls"][0]["result"];
+        assert_eq!(result["error_code"], "server_unavailable", "{json:#}");
+        assert_eq!(result["cause"], Value::Null, "{json:#}");
+    }
+
+    /// #445 follow-up (item 2; the architect's answer 8039576742): each
+    /// result gives the `cause` its entry holds, the reason callgate names
+    /// for a `server_unavailable` (`stopping`: nothing was sent), and null
+    /// when the entry has none. A call refused before the gate has no result
+    /// entry, so no cause.
+    #[test]
+    fn jrn_002_runs_show_json_gives_each_result_its_cause() {
+        let call = |index, seq| {
+            entry(
+                index,
+                EntryKind::Call,
+                json!({"sequence": seq, "tool": "a.b", "caller": "code",
+                "arguments": {}, "args_hash": "ah", "at_ms": 1_798_113_600_000_u64}),
+            )
+        };
+        let entries = [
+            entry(
+                0,
+                EntryKind::RunStarted,
+                json!({"mode": "code", "at_ms": 1_798_113_600_000_u64}),
+            ),
+            call(1, 1),
+            entry(
+                2,
+                EntryKind::Result,
+                json!({"sequence": 1, "status": "failed", "error_code": "server_unavailable",
+                "cause": "stopping", "at_ms": 1_798_113_600_001_u64}),
+            ),
+            call(3, 2),
+            entry(
+                4,
+                EntryKind::Result,
+                json!({"sequence": 2, "status": "failed", "error_code": "server_unavailable",
+                "at_ms": 1_798_113_600_002_u64}),
+            ),
+            call(5, 3),
+            entry(
+                6,
+                EntryKind::Result,
+                json!({"sequence": 3, "status": "ok", "size": 2, "result_hash": "rh",
+                "duration_ms": 1, "at_ms": 1_798_113_600_004_u64}),
+            ),
+            entry(
+                7,
+                EntryKind::Call,
+                json!({"sequence": 4, "tool": "a.c", "caller": "code", "arguments": {},
+                "args_hash": "ah", "status": "rejected", "code": "unknown_tool",
+                "at_ms": 1_798_113_600_005_u64}),
+            ),
+        ];
+        let json = detail(summary(Status::Error), &entries, 0).json();
+        let calls = json["calls"].as_array().expect("calls");
+        assert_eq!(calls.len(), 4, "{json:#}");
+        assert_eq!(calls[0]["result"]["cause"], "stopping", "{json:#}");
+        assert_eq!(calls[0]["result"]["error_code"], "server_unavailable");
+        for (index, call) in calls.iter().enumerate().skip(1) {
+            let result = call["result"].as_object().expect("a result");
+            assert_eq!(
+                result.get("cause"),
+                Some(&Value::Null),
+                "call {index}: {call}"
+            );
+        }
+    }
+
+    /// #528 (the architect's ruling 8082030586): a call's decision keeps
+    /// everything its last entry records about who or what decided it, and
+    /// `asked` is the last ask before that entry, whatever came between,
+    /// with the ask's own `plan`. A call whose last entry is an ask shows
+    /// that ask, its `plan` with it, and no `asked`.
+    #[test]
+    fn jrn_002_a_decision_keeps_its_deciders_and_the_last_ask_before_it() {
+        let call = |index, seq, tool: &str| {
+            entry(
+                index,
+                EntryKind::Call,
+                json!({"sequence": seq, "tool": tool, "caller": "code",
+                "arguments": {}, "args_hash": "ah", "at_ms": 1001}),
+            )
+        };
+        let decided = |index, seq, id: &str, more: Value| {
+            let mut data = json!({"sequence": seq, "decision_id": id, "verdict": "ask",
+                "code": null, "rules": ["refunds"], "policy_hash": "ph", "at_ms": 1002});
+            for (key, value) in more.as_object().expect("an object") {
+                data[key] = value.clone();
+            }
+            entry(index, EntryKind::Decision, data)
+        };
+        let plan = |state: &str| json!({"approval_id": "apr_P", "state": state});
+        let entries = [
+            // Two asks, then an approval: `asked` is the second ask.
+            call(1, 1, "svc.refund"),
+            decided(2, 1, "dec_1", json!({"plan": plan("expired")})),
+            decided(
+                3,
+                1,
+                "dec_2",
+                json!({"rules": ["second"], "plan": plan("unbound")}),
+            ),
+            decided(
+                4,
+                1,
+                "dec_3",
+                json!({"verdict": "allow", "allowed_by": "approval", "approval_id": "apr_2"}),
+            ),
+            // Still waiting: the ask, with its plan, and no `asked`.
+            call(5, 2, "svc.refund"),
+            decided(6, 2, "dec_4", json!({"plan": plan("unbound")})),
+            // Denied by its request: the request's id, no `allowed_by`.
+            call(7, 3, "svc.refund"),
+            decided(8, 3, "dec_5", json!({})),
+            decided(
+                9,
+                3,
+                "dec_6",
+                json!({"verdict": "deny", "code": "approval_denied", "approval_id": "apr_3"}),
+            ),
+            // An ask, its approval, then a decision again (a resume): the
+            // ask is still the one the call answered.
+            call(10, 4, "svc.refund"),
+            decided(11, 4, "dec_7", json!({})),
+            decided(
+                12,
+                4,
+                "dec_8",
+                json!({"verdict": "allow", "allowed_by": "approval", "approval_id": "apr_4"}),
+            ),
+            decided(
+                13,
+                4,
+                "dec_9",
+                json!({"verdict": "allow", "allowed_by": "grant", "grant_id": "grt_1"}),
+            ),
+            // Allowed by rule, never asked.
+            call(14, 5, "svc.ping"),
+            decided(
+                15,
+                5,
+                "dec_10",
+                json!({"verdict": "allow", "rules": ["ping"], "allowed_by": "rule"}),
+            ),
+        ];
+        let json = detail(summary(Status::Ok), &entries, 0).json();
+        let calls = json["calls"].as_array().expect("calls");
+        let decision = |n: usize| &calls[n]["decision"];
+        let absent = |n: usize, keys: &[&str]| {
+            for key in keys {
+                assert!(decision(n).get(*key).is_none(), "{key} on {}", decision(n));
+            }
+        };
+
+        assert_eq!(decision(0)["verdict"], "allow");
+        assert_eq!(decision(0)["allowed_by"], "approval");
+        assert_eq!(decision(0)["approval_id"], "apr_2");
+        assert_eq!(
+            decision(0)["asked"],
+            json!({"decision_id": "dec_2", "rules": ["second"], "code": null,
+                "plan": {"approval_id": "apr_P", "state": "unbound"}}),
+            "the last ask, with its own plan"
+        );
+        absent(0, &["grant_id", "plan", "decision_id"]);
+
+        assert_eq!(decision(1)["verdict"], "ask");
+        assert_eq!(
+            decision(1)["plan"],
+            json!({"approval_id": "apr_P", "state": "unbound"})
+        );
+        absent(1, &["asked", "allowed_by", "approval_id", "grant_id"]);
+
+        assert_eq!(decision(2)["verdict"], "deny");
+        assert_eq!(decision(2)["code"], "approval_denied");
+        assert_eq!(decision(2)["approval_id"], "apr_3");
+        assert_eq!(decision(2)["asked"]["decision_id"], "dec_5");
+        absent(2, &["allowed_by", "grant_id", "plan"]);
+
+        assert_eq!(decision(3)["allowed_by"], "grant");
+        assert_eq!(decision(3)["grant_id"], "grt_1");
+        assert_eq!(decision(3)["asked"]["decision_id"], "dec_7");
+        absent(3, &["approval_id", "plan"]);
+
+        assert_eq!(decision(4)["allowed_by"], "rule");
+        absent(4, &["asked", "approval_id", "grant_id", "plan"]);
+    }
+
     #[test]
     fn jrn_002_a_run_in_full_pairs_calls_decisions_and_results() {
         let entries = [
@@ -1071,6 +1571,10 @@ mod tests {
         assert_eq!(calls[2]["decision"], Value::Null, "refused before the gate");
         assert_eq!(calls[2]["result"]["status"], "rejected");
         assert_eq!(calls[2]["result"]["error_code"], "unknown_tool");
+        assert_eq!(
+            calls[2]["result"]["at"], "1970-01-01T00:00:01.006Z",
+            "a call refused before the gate has its time too (#445)"
+        );
         assert_eq!(json["output"], "printed\n");
         assert_eq!(json["run"]["output_size"], 77);
         assert_eq!(json["run"]["started_at"], "1970-01-01T00:00:01.000Z");

@@ -1032,6 +1032,124 @@ async fn app_006_a_policy_that_now_denies_wins_at_resume() {
     );
 }
 
+/// Ten minutes after [`T2`], past the lease of a claim taken at `T2`, and
+/// still within the approvals' `timeout` of an hour from `T1`.
+const T3: &str = "2031-05-06T07:28:09Z";
+
+/// Item 3 of the architect's read of #396 at `0507dcb3`: a script's call
+/// refused because callgate was stopping, whose result record (`failed`,
+/// `server_unavailable`, cause `stopping`) is stored but whose outcome the
+/// script saw is not (`serve` killed between the two), is replayed as not
+/// sent, since nothing was written to the server, where it used to stop
+/// with `unknown_outcome`. The gate decides it again. Asked again, the
+/// request's one item is spent (a script's call never gives its spend
+/// back), so the resume gets `approval_unavailable` and nothing is sent;
+/// allowed by a rule now, it is sent once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_002_i2_a_scripts_call_refused_stopping_with_no_outcome_is_decided_again() {
+    for allowed_now in [false, true] {
+        let what = if allowed_now {
+            "allowed by a rule"
+        } else {
+            "asked"
+        };
+        let setup = Setup::new("0s", false, "");
+        let (child, client) = setup.serve(&[]).await;
+        let _ = planned(&setup, &client, SCRIPT).await;
+        let (approval, run_id) = setup.one_pending().await;
+        stop(child, client).await;
+        setup.approve(&approval);
+
+        // The resume: `ping` is served from its record, and the refund,
+        // listed and decided (`ask`), is held before it takes the request's
+        // answer (`call_asking`). `serve` gets SIGTERM, and once its
+        // dispatcher has stopped the refund goes on: allowed by the request
+        // (its item spent), its send is refused with `stopping`. (Held any
+        // earlier, it would be refused at its listing, before the gate.)
+        // `serve` is killed once that result is stored, before the refusal
+        // the script saw is recorded.
+        setup.set_clock(T2);
+        let hold = setup.path().join("hold");
+        let log = setup.path().join("serve-2.log");
+        let hook = holding("call_asking,script_refused_stopping", &hold);
+        let (mut child, client) = setup
+            .serve_logged(&[("CALLGATE_TEST_STORE", &hook)], &log)
+            .await;
+        let peer = client.peer().clone();
+        let id = run_id.clone();
+        let resumed = tokio::spawn(async move {
+            peer.call_tool(
+                CallToolRequestParams::new("resume_run")
+                    .with_arguments(object(json!({"run_id": id}))),
+            )
+            .await
+        });
+        held(&hold, "call_asking").await;
+        sigterm(&child);
+        wait_for("the server stopped", || {
+            std::fs::read_to_string(&log).is_ok_and(|text| text.contains("the server stopped"))
+        })
+        .await;
+        release(&hold, "call_asking");
+        held(&hold, "script_refused_stopping").await;
+        let deadline = Instant::now() + LIMIT;
+        loop {
+            let results =
+                entries_of(setup.path(), &run_id, callgate_journal::EntryKind::Result).await;
+            if results.iter().any(|result| {
+                result["status"] == "failed"
+                    && result["error_code"] == "server_unavailable"
+                    && result["cause"] == "stopping"
+            }) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{what}: the refused send's result was not stored: {results:#?}\nserve's log:\n{}",
+                std::fs::read_to_string(&log).unwrap_or_default()
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+        resumed.abort();
+        drop(client);
+        assert_eq!(
+            setup.received("refund"),
+            0,
+            "{what}: a refused send reached the server"
+        );
+
+        // The next `serve`, past the killed claim's lease.
+        setup.set_clock(T3);
+        if allowed_now {
+            setup.write_config("0s", false, "", "allow");
+        }
+        let (child, client) = setup.serve(&[]).await;
+        let again = resume(&client, &run_id).await;
+        stop(child, client).await;
+        if allowed_now {
+            assert_ne!(again["isError"], json!(true), "{what}: {again}");
+            assert_eq!(setup.received("refund"), 1, "{what}: the refund");
+            assert_eq!(setup.received("fetch"), 1, "{what}: the fetch");
+        } else {
+            assert!(
+                again.to_string().contains("approval_unavailable"),
+                "{what}: the spent item was not refused: {again}"
+            );
+            assert_eq!(setup.received("refund"), 0, "{what}: the refund was sent");
+            assert_eq!(setup.received("fetch"), 0, "{what}: the fetch was sent");
+        }
+        assert_eq!(setup.received("ping"), 1, "{what}: ping was sent again");
+        let unknown = entries_of(setup.path(), &run_id, callgate_journal::EntryKind::Result)
+            .await
+            .into_iter()
+            .filter(|result| result["error_code"] == "unknown_outcome")
+            .count();
+        assert_eq!(unknown, 0, "{what}: the refused call was read as sent");
+    }
+}
+
 // --- forward notes 2 and 3: no re-recording, and the chain first ---------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2054,7 +2172,7 @@ fn release(dir: &Path, stage: &str) {
 }
 
 /// Sends `serve` SIGTERM, a stop in order.
-fn sigterm(child: &Child) {
+pub(crate) fn sigterm(child: &Child) {
     let pid = child.id().expect("pid");
     let _ = std::process::Command::new("kill")
         .args(["-TERM", &pid.to_string()])
@@ -2063,7 +2181,7 @@ fn sigterm(child: &Child) {
 
 /// Waits for `serve`, stopped in order, to exit by itself with 0 within
 /// 30 s: it is never killed. How long it took.
-async fn exited_in_order(child: &mut Child, what: &str) -> Duration {
+pub(crate) async fn exited_in_order(child: &mut Child, what: &str) -> Duration {
     let started = Instant::now();
     let status = tokio::time::timeout(Duration::from_secs(30), child.wait())
         .await
@@ -2240,7 +2358,7 @@ async fn app_006_a_run_held_past_the_stop_bound_keeps_its_lease_and_is_named_onc
 const STOP_BEGUN: &str = "serve is stopping: from now on no run starts or resumes";
 
 /// Waits up to 10 s for `serve`'s `log` to say its stop has begun.
-async fn stop_begun(log: &Path) {
+pub(crate) async fn stop_begun(log: &Path) {
     let deadline = Instant::now() + Duration::from_secs(10);
     while !std::fs::read_to_string(log).is_ok_and(|text| text.contains(STOP_BEGUN)) {
         assert!(
@@ -2271,7 +2389,7 @@ fn assert_stopping(answer: &Value, what: &str) {
 
 /// Stored run `run_id`'s row: whether it is taken, and whether it keeps an
 /// answer; `None` with no row.
-async fn row_of(dir: &Path, run_id: &str) -> Option<(i64, bool)> {
+pub(crate) async fn row_of(dir: &Path, run_id: &str) -> Option<(i64, bool)> {
     let pool = sqlx::sqlite::SqlitePoolOptions::new()
         .max_connections(1)
         .connect_with(
@@ -2292,7 +2410,7 @@ async fn row_of(dir: &Path, run_id: &str) -> Option<(i64, bool)> {
 }
 
 /// Request `approval_id`'s state in the store.
-async fn request_state(dir: &Path, approval_id: &str) -> String {
+pub(crate) async fn request_state(dir: &Path, approval_id: &str) -> String {
     let pool = sqlx::sqlite::SqlitePoolOptions::new()
         .max_connections(1)
         .connect_with(
@@ -2882,10 +3000,11 @@ async fn app_006_a_divergence_is_journaled_with_its_cause_and_sequence() {
 async fn app_006_a_kill_during_the_replay_is_resumed_after_the_claims_lease() {
     // A2: callgate is killed during the replay, with the approved refund
     // sent and not answered. Within the claim's lease (the claim time plus
-    // the run's wall time plus 30 s), a resume gets the retryable answer and
-    // sends nothing. Past it, `runs list` shows the run `interrupted`,
-    // `doctor` counts it, and a resume claims the run again: the refund is
-    // `unknown_outcome` (JRN-004), never sent twice.
+    // 60 s to start the run, plus the run's wall time, plus 30 s), a resume
+    // gets the retryable answer and sends nothing. Past it, `runs list`
+    // shows the run `interrupted`, `doctor` counts it, and a resume claims
+    // the run again: the refund is `unknown_outcome` (JRN-004), never sent
+    // twice.
     let setup = Setup::with_scenario(&slow_refund(20_000), "0s");
     let (approval, run_id) = suspended(&setup).await;
     setup.approve(&approval);
@@ -5110,6 +5229,80 @@ async fn exe_006_a_removed_row_with_the_first_request_denied() {
     assert!(refunded(&setup).is_empty());
 }
 
+/// #462, criterion 6: a run stored waiting on two requests, one of
+/// which has no approval row, ends with `journal_error`, cause
+/// `request_missing`, at the sequence of that request's call, whatever
+/// the other request's state (pending, approved, denied or expired) and
+/// whichever of the two is gone. Nothing goes out, and the run is ended
+/// once, by the sweep of `serve`'s start or by the resume, which gets
+/// that end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_request_with_no_approval_row_beside_each_other_state_ends_the_run() {
+    for gone in [0, 1] {
+        for other in ["pending", "approved", "denied", "expired"] {
+            let case = format!("request {gone} gone, the other {other}");
+            let setup = Setup::new("0s", false, "");
+            let (_, run_id, open) = k4_two_asks_stored(&setup).await;
+            let kept = &open[1 - gone].0;
+            match other {
+                "approved" => setup.approve(kept),
+                "denied" => deny(&setup, kept),
+                _ => {}
+            }
+            let pool = k4_store(setup.path()).await;
+            if other == "expired" {
+                // The store reads a request from `data`; the column is
+                // the index (#466: the column alone left it pending).
+                sqlx::query(
+                    "UPDATE approvals SET state = 'expired', \
+                     data = json_set(data, '$.state', 'expired') WHERE approval_id = ?1",
+                )
+                .bind(kept)
+                .execute(&pool)
+                .await
+                .expect("expire the other request");
+            }
+            let removed = sqlx::query("DELETE FROM approvals WHERE approval_id = ?1")
+                .bind(&open[gone].0)
+                .execute(&pool)
+                .await
+                .expect("remove the request")
+                .rows_affected();
+            pool.close().await;
+            assert_eq!(removed, 1, "{case}");
+            let (child, client) = setup.serve(&[]).await;
+            let resumed = resume(&client, &run_id).await;
+            stop(child, client).await;
+            assert_eq!(
+                resumed["structuredContent"]["code"], "journal_error",
+                "{case}: {resumed}"
+            );
+            assert_eq!(
+                resumed["structuredContent"]["details"]["cause"], "request_missing",
+                "{case}: {resumed}"
+            );
+            assert!(refunded(&setup).is_empty(), "{case}: a refund went out");
+            let finished = entries_of(
+                setup.path(),
+                &run_id,
+                callgate_journal::EntryKind::RunFinished,
+            )
+            .await;
+            assert_eq!(finished.len(), 1, "{case}: {finished:?}");
+            assert_eq!(finished[0]["code"], "journal_error", "{case}: {finished:?}");
+            assert_eq!(
+                finished[0]["cause"], "request_missing",
+                "{case}: {finished:?}"
+            );
+            assert_eq!(
+                finished[0]["sequence"],
+                json!(open[gone].1),
+                "{case}: the end names the call whose request is gone: {finished:?}"
+            );
+        }
+    }
+}
+
 /// K4 (an old journal): a store written before `suspended_requests`
 /// existed (the table dropped, one run stored waiting for one request).
 /// `runs list`, `approvals list` and `doctor` read it; a `serve` start
@@ -6267,4 +6460,502 @@ fn plan_state_for(state: &str, run_id: &str) -> String {
     .expect("a key ring");
     let token = sign_for(&ring, "mcp_plan_state", &claims);
     format!("{}.{token}", URL_SAFE_NO_PAD.encode(claims))
+}
+
+/// P of the architect's review of #396 at `721a8899`: a live start whose
+/// plan a 2026-07-28 client's retry answered on another `serve`
+/// (`PlanAnswer::Elsewhere`) lets go of what this process keeps for the
+/// run (its claim, conversations, span and writer state), as every
+/// claimer that stops does (rule 3 of C). Serve A asks; serve B takes the
+/// retry and runs the script. A's wait sees the answer and leaves the run
+/// to B; A's next `tools/call` then reports nothing kept for the run.
+/// Before, all of it stayed until A stopped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_001_p_a_start_whose_plan_went_on_elsewhere_keeps_nothing_here() {
+    let code = "print(svc.ping())\nprint(svc.refund(order='o-1'))\nprint(svc.fetch())\n";
+    let setup = Setup::with_channels(MCP, "5m", false, "");
+    let holds = setup.path().join("holds");
+    std::fs::create_dir(&holds).expect("the holds directory");
+    // No stage holds; the hook only writes `held.json`.
+    let hook = format!("hold:none:{}", holds.display());
+    let (child_a, client_a) = setup
+        .serve_as(answering_client(), &[("CALLGATE_TEST_STORE", &hook)])
+        .await;
+    let plan = input_required(once(&client_a, execute(code)).await);
+    let (message, state) = the_request(&plan);
+    assert!(message.contains("Plan approval needed"), "{message}");
+    let (_, run_id) = setup.one_pending().await;
+
+    let (child_b, client_b) = setup.serve_as(answering_client(), &[]).await;
+    let ran = complete(once(&client_b, retry(execute(code), &state, approve())).await);
+    let ran = serde_json::to_value(ran).expect("json");
+    assert!(output(&ran).contains("refunded"), "{ran}");
+    stop(child_b, client_b).await;
+
+    // A's wait sees the answer within its poll; each call on A after that
+    // reports what A keeps.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let kept = loop {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let _ = once(&client_a, execute("print(1)\n")).await;
+        let kept = crate::direct_waits::held_for(&holds, &run_id);
+        if kept.is_empty() || Instant::now() > deadline {
+            break kept;
+        }
+    };
+    stop(child_a, client_a).await;
+    assert!(kept.is_empty(), "serve A keeps {kept:?} for run {run_id}");
+    assert_eq!(
+        setup.calls(),
+        ["ping", "refund", "fetch"],
+        "the downstream log"
+    );
+}
+
+// --- #427: a resumed run that ends before its call is decided again ---------------------------
+
+/// How the resumed run of [`SCRIPT`] ends, or goes on, before its refund,
+/// approved while the run waited, is decided again with that approval
+/// (#427, criterion 3).
+#[derive(Clone, Copy, Debug)]
+enum EndsFirst {
+    /// The replay sends another tool where the refund asked:
+    /// `replay_diverged`.
+    Diverges,
+    /// The server no longer lists `svc.refund`.
+    Unlisted,
+    /// A rule now allows the refund: it is sent with no ask.
+    NowAllowed,
+    /// A rule now denies the refund.
+    NowDenied,
+}
+
+/// Who resumes the run in the end (#427, criterion 3).
+#[derive(Clone, Copy, Debug)]
+enum Resumer {
+    /// The first claimer.
+    First,
+    /// The next claimer after one that stopped once it claimed the row,
+    /// with nothing journaled: the row as such a claimer leaves it.
+    AfterStoppedUnjournaled,
+    /// The next claimer after one that stopped once the request's
+    /// `approval` record was stored: the test stage `approval_journaled`
+    /// (#419), where the first `serve` is killed.
+    AfterStoppedJournaled,
+}
+
+/// Makes the change `ends` names, after the refund was approved: the
+/// environment every later `serve` takes, and the server it uses when it
+/// is not `setup`'s (kept alive here).
+fn ends_first(setup: &Setup, ends: EndsFirst) -> (Vec<(String, String)>, Option<StdioMock>) {
+    match ends {
+        EndsFirst::Diverges => {
+            let fake = callgate_testkit::fake_worker::install_scripted(
+                setup.path(),
+                &[
+                    json!({"type": "call", "seq": 1, "tool": "svc.ping", "arguments": {},
+                           "position": {"line": 1, "column": 1}}),
+                    json!({"type": "call", "seq": 2, "tool": "svc.fetch", "arguments": {},
+                           "position": {"line": 2, "column": 1}}),
+                ],
+            );
+            (
+                vec![("CALLGATE_WORKER".to_owned(), fake.display().to_string())],
+                None,
+            )
+        }
+        EndsFirst::Unlisted => {
+            let tool = |name: &str| {
+                json!({"name": name, "description": format!("The {name} tool."),
+                       "inputSchema": {"type": "object"}})
+            };
+            let unlisted = StdioMock::new(
+                &Scenario::from_json(
+                    &json!({
+                        "name": "svc",
+                        "tools": [tool("ping"), tool("fetch")],
+                        "responses": {"ping": {"text": "pong"}, "fetch": {"json": {"n": 7}}}
+                    })
+                    .to_string(),
+                )
+                .expect("a valid scenario"),
+            );
+            let config =
+                std::fs::read_to_string(setup.path().join("callgate.toml")).expect("config");
+            let moved = config
+                .replace(
+                    &format!("command = {:?}", setup.svc.program().display().to_string()),
+                    &format!("command = {:?}", unlisted.program().display().to_string()),
+                )
+                .replace(
+                    &format!("args = {:?}", setup.svc.args()),
+                    &format!("args = {:?}", unlisted.args()),
+                );
+            assert_ne!(moved, config, "the config did not move to the server");
+            std::fs::write(setup.path().join("callgate.toml"), moved).expect("config");
+            (Vec::new(), Some(unlisted))
+        }
+        EndsFirst::NowAllowed => {
+            setup.write_config("0s", false, "", "allow");
+            (Vec::new(), None)
+        }
+        EndsFirst::NowDenied => {
+            setup.write_config("0s", false, "", "deny");
+            (Vec::new(), None)
+        }
+    }
+}
+
+/// Runs `sql` with `run_id` bound as `?1` against `dir`'s store: the rows
+/// it changed.
+async fn edit_rows(dir: &Path, sql: &'static str, run_id: &str) -> u64 {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(dir.join("journal.db")))
+        .await
+        .expect("open the store");
+    let changed = sqlx::query(sql)
+        .bind(run_id)
+        .execute(&pool)
+        .await
+        .expect("edit the store")
+        .rows_affected();
+    pool.close().await;
+    changed
+}
+
+/// The items of request `approval_id` that a permit spent.
+async fn spends_of_request(dir: &Path, approval_id: &str) -> i64 {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(dir.join("journal.db"))
+                .read_only(true),
+        )
+        .await
+        .expect("open the store");
+    let (spent,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM approval_spends WHERE approval_id = ?1")
+            .bind(approval_id)
+            .fetch_one(&pool)
+            .await
+            .expect("count");
+    pool.close().await;
+    spent
+}
+
+/// Run `run_id`'s chain: each entry's kind and data, in order.
+async fn chain_of(dir: &Path, run_id: &str) -> Vec<(callgate_journal::EntryKind, Value)> {
+    journal_entries(dir)
+        .await
+        .into_iter()
+        .filter(|entry| entry.run_id == run_id)
+        .map(|entry| (entry.kind, entry.data))
+        .collect()
+}
+
+/// #427: a stored script run whose refund a person approved, resumed, ends
+/// (or goes on without asking) before the refund is decided again with the
+/// approval. However it ends, the request's `approval` record is in the
+/// run's chain once, saying `approved`, before `run_finished`; the approval
+/// authorized nothing, so it stays unspent. The same when the run is
+/// claimed again after a claimer that stopped before its record was stored
+/// and after (`approval_journaled`, #419).
+///
+/// Before the fix a resume journals the person's answer only where the
+/// pending call is decided again (`refused_before`, `act`), so each of
+/// these runs ends with no `approval` record.
+#[rstest::rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_resumed_run_that_ends_before_its_call_is_decided_again_journals_its_approval_once(
+    #[values(
+        EndsFirst::Diverges,
+        EndsFirst::Unlisted,
+        EndsFirst::NowAllowed,
+        EndsFirst::NowDenied
+    )]
+    ends: EndsFirst,
+    #[values(
+        Resumer::First,
+        Resumer::AfterStoppedUnjournaled,
+        Resumer::AfterStoppedJournaled
+    )]
+    resumer: Resumer,
+) {
+    let what = format!("{ends:?}, {resumer:?}");
+    let setup = Setup::new("0s", false, "");
+    let (approval, run_id) = suspended(&setup).await;
+    setup.approve(&approval);
+    let (env, _server) = ends_first(&setup, ends);
+    let extra: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    match resumer {
+        Resumer::First => {}
+        Resumer::AfterStoppedUnjournaled => {
+            let taken = edit_rows(
+                setup.path(),
+                "UPDATE suspended SET taken = 1, claimer = 'stopped', lease_until_ms = 1 \
+                 WHERE run_id = ?1",
+                &run_id,
+            )
+            .await;
+            assert_eq!(taken, 1, "{what}: no row for the run");
+        }
+        Resumer::AfterStoppedJournaled => {
+            let stages = setup.path().join("stages");
+            std::fs::create_dir_all(&stages).expect("the stages' directory");
+            let hold = format!("hold:approval_journaled:{}", stages.display());
+            let mut holding = extra.clone();
+            holding.push(("CALLGATE_TEST_STORE", hold.as_str()));
+            let (child, client) = setup.serve(&holding).await;
+            let held = stages.join("approval_journaled-held");
+            {
+                let resuming = resume(&client, &run_id);
+                tokio::pin!(resuming);
+                let deadline = Instant::now() + LIMIT;
+                while !held.exists() {
+                    tokio::select! {
+                        answer = &mut resuming => panic!(
+                            "{what}: the first claimer answered with no `approval` record \
+                             journaled (`approval_journaled` never held): {answer}"
+                        ),
+                        () = tokio::time::sleep(Duration::from_millis(20)) => {}
+                    }
+                    assert!(
+                        Instant::now() < deadline,
+                        "{what}: `approval_journaled` never held"
+                    );
+                }
+            }
+            kill(child, client).await;
+            let records = chain_of(setup.path(), &run_id)
+                .await
+                .iter()
+                .filter(|(kind, data)| {
+                    *kind == callgate_journal::EntryKind::Approval
+                        && data["approval_id"] == json!(approval)
+                })
+                .count();
+            assert_eq!(
+                records, 1,
+                "{what}: at `approval_journaled`, the record is not stored once"
+            );
+            // Past the killed claim's lease, within the approval's hour.
+            setup.set_clock(T3);
+        }
+    }
+    let (child, client) = setup.serve(&extra).await;
+    let resumed = resume(&client, &run_id).await;
+    stop(child, client).await;
+
+    let chain = chain_of(setup.path(), &run_id).await;
+    let ends_at: Vec<usize> = chain
+        .iter()
+        .enumerate()
+        .filter(|(_, (kind, _))| *kind == callgate_journal::EntryKind::RunFinished)
+        .map(|(at, _)| at)
+        .collect();
+    let records: Vec<usize> = chain
+        .iter()
+        .enumerate()
+        .filter(|(_, (kind, data))| {
+            *kind == callgate_journal::EntryKind::Approval && data["approval_id"] == json!(approval)
+        })
+        .map(|(at, _)| at)
+        .collect();
+    let refunds = setup.received("refund");
+    let spent = spends_of_request(setup.path(), &approval).await;
+    // What is true before the fix too: how the run ends.
+    match ends {
+        EndsFirst::NowAllowed => {
+            assert!(output(&resumed).contains("refunded"), "{what}: {resumed}");
+            assert_eq!(refunds, 1, "{what}: the refund, allowed by the rule");
+        }
+        _ => assert_eq!(refunds, 0, "{what}: the refund was sent: {resumed}"),
+    }
+    assert_eq!(ends_at.len(), 1, "{what}: not one end: {chain:?}");
+    assert_eq!(
+        spent, 0,
+        "{what}: the approval authorized nothing, yet it was spent: {resumed}"
+    );
+    // The rule (#427, criteria 1 and 2).
+    assert_eq!(
+        records.len(),
+        1,
+        "{what}: not one `approval` record for {approval}: {chain:?}\nresumed: {resumed}"
+    );
+    assert_eq!(
+        chain[records[0]].1["response"], "approved",
+        "{what}: {chain:?}"
+    );
+    assert!(
+        records[0] < ends_at[0],
+        "{what}: the `approval` record comes after `run_finished`: {chain:?}"
+    );
+}
+
+// --- The architect's review of #466 at `77acdbb1` (tester's part) ------------------------------
+
+/// The review of #466, "one of several requests missing ended by a
+/// claimer": a run waiting on two requests, one of them pending or
+/// approved, loses the other's approval row while `serve` runs, after its
+/// start's sweep, so `resume_run` is the claimer that finds it. A request
+/// with no row is read before an open one (`before_claim`): the run ends
+/// with `journal_error`, cause `request_missing`, at the gone request's
+/// sequence, nothing sent, rather than waiting on the open request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_resume_ends_a_run_with_one_request_gone_and_the_other_open() {
+    for gone in [0, 1] {
+        for other in ["pending", "approved"] {
+            let case = format!("request {gone} gone while serve runs, the other {other}");
+            let setup = Setup::new("0s", false, "");
+            let (_, run_id, open) = k4_two_asks_stored(&setup).await;
+            if other == "approved" {
+                setup.approve(&open[1 - gone].0);
+            }
+            let (child, client) = setup.serve(&[]).await;
+            let pool = k4_store(setup.path()).await;
+            let removed = sqlx::query("DELETE FROM approvals WHERE approval_id = ?1")
+                .bind(&open[gone].0)
+                .execute(&pool)
+                .await
+                .expect("remove the request")
+                .rows_affected();
+            pool.close().await;
+            let resumed = resume(&client, &run_id).await;
+            stop(child, client).await;
+            assert_eq!(removed, 1, "{case}");
+            assert_eq!(
+                resumed["structuredContent"]["code"], "journal_error",
+                "{case}: {resumed}"
+            );
+            assert_eq!(
+                resumed["structuredContent"]["details"]["cause"], "request_missing",
+                "{case}: {resumed}"
+            );
+            assert!(refunded(&setup).is_empty(), "{case}: a refund went out");
+            let finished = entries_of(
+                setup.path(),
+                &run_id,
+                callgate_journal::EntryKind::RunFinished,
+            )
+            .await;
+            assert_eq!(finished.len(), 1, "{case}: {finished:?}");
+            assert_eq!(
+                finished[0]["sequence"],
+                json!(open[gone].1),
+                "{case}: {finished:?}"
+            );
+        }
+    }
+}
+
+/// Item 5 of the review of #466: a run that ends because one of its
+/// requests has no approval row has its other pending requests closed
+/// under the claim: the other request is stored `closed`, so `approvals list` shows nobody a request that can
+/// do nothing, and approving it afterwards is refused and sends nothing.
+/// No `approval` record is journaled for it: the run did not end by a
+/// decision.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_the_other_requests_of_a_run_ended_for_a_missing_request_are_closed() {
+    let setup = Setup::new("0s", false, "");
+    let (_, run_id, open) = k4_two_asks_stored(&setup).await;
+    let (child, client) = setup.serve(&[]).await;
+    let pool = k4_store(setup.path()).await;
+    sqlx::query("DELETE FROM approvals WHERE approval_id = ?1")
+        .bind(&open[0].0)
+        .execute(&pool)
+        .await
+        .expect("remove the request");
+    let resumed = resume(&client, &run_id).await;
+    stop(child, client).await;
+    let (state, column): (String, String) = sqlx::query_as(
+        "SELECT json_extract(data, '$.state'), state FROM approvals WHERE approval_id = ?1",
+    )
+    .bind(&open[1].0)
+    .fetch_one(&pool)
+    .await
+    .expect("the other request");
+    pool.close().await;
+    assert_eq!(
+        resumed["structuredContent"]["details"]["cause"], "request_missing",
+        "{resumed}"
+    );
+    assert_eq!(
+        (state.as_str(), column.as_str()),
+        ("closed", "closed"),
+        "the other request of the ended run"
+    );
+    let listed = setup.callgate(&["approvals", "list"]);
+    assert!(
+        !listed.stdout.contains(&open[1].0),
+        "approvals list shows a request of an ended run: {}",
+        listed.stdout
+    );
+    let approved = setup.callgate(&["approvals", "approve", &open[1].0]);
+    assert_ne!(
+        approved.code,
+        Some(0),
+        "a request of an ended run was approved: {}",
+        approved.stdout
+    );
+    assert!(refunded(&setup).is_empty(), "a refund went out");
+    let approvals: Vec<Value> =
+        entries_of(setup.path(), &run_id, callgate_journal::EntryKind::Approval)
+            .await
+            .into_iter()
+            .filter(|record| record["approval_id"] == open[1].0)
+            .collect();
+    assert!(
+        approvals.is_empty(),
+        "an approval record for the request no decision closed: {approvals:?}"
+    );
+    let finished = entries_of(
+        setup.path(),
+        &run_id,
+        callgate_journal::EntryKind::RunFinished,
+    )
+    .await;
+    assert_eq!(finished.len(), 1, "{finished:?}");
+}
+
+/// Criterion 5 of #462 (bullet 3 of the review of #466's tests): a stored
+/// run whose request's row is gone reads as open, so `doctor` counts it
+/// among the suspended runs nothing can resume while no sweep has passed
+/// (#459). `serve`'s sweep at its start ends it: `doctor` then counts
+/// none, and `runs list` shows it `error`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_doctor_stops_counting_a_run_whose_request_has_no_approval_row_after_the_sweep() {
+    let count = |setup: &Setup| {
+        stranded_warning(setup).map_or(0, |warning| {
+            warning["details"]["suspended_runs"]
+                .as_u64()
+                .unwrap_or_else(|| panic!("no count: {warning}"))
+        })
+    };
+    let setup = Setup::new("0s", false, "");
+    let (child, client) = setup.serve(&[]).await;
+    let _ = planned(&setup, &client, SCRIPT).await;
+    let (id, run_id) = setup.one_pending().await;
+    stop(child, client).await;
+    let pool = k4_store(setup.path()).await;
+    let removed = sqlx::query("DELETE FROM approvals WHERE approval_id = ?1")
+        .bind(&id)
+        .execute(&pool)
+        .await
+        .expect("remove the request")
+        .rows_affected();
+    pool.close().await;
+    assert_eq!(removed, 1, "no request {id}");
+    setup.write_config_with(None, "0s", false, "", "ask");
+    let before = count(&setup);
+    let listed_before = setup.listed(&run_id)["status"].clone();
+    setup.write_config("0s", false, "", "ask");
+    let (child, client) = setup.serve(&[]).await;
+    stop(child, client).await;
+    setup.write_config_with(None, "0s", false, "", "ask");
+    let after = count(&setup);
+    let listed_after = setup.listed(&run_id)["status"].clone();
+    assert_eq!(before, 1, "before the sweep: the run reads as open");
+    assert_eq!(listed_before, "waiting", "before the sweep");
+    assert_eq!(after, 0, "after the sweep: the run ended");
+    assert_eq!(listed_after, "error", "after the sweep");
 }

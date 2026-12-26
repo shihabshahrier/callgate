@@ -77,6 +77,8 @@ commands:
   version                                print the workspace version
   worker-deps                            check that callgate-worker depends only on the
                                          allowlist in xtask/data/worker-dependencies.txt
+  typecheck-deps                         check that callgate-typecheck depends only on the
+                                         allowlist in xtask/data/typecheck-dependencies.txt
   schema-deps                            check that neither callgate nor callgate-cli links
                                          jsonschema: only the schema worker does (ADR-019)
   bench-ab-build <dir>                   build this checkout's bench binaries and workers in
@@ -84,7 +86,7 @@ commands:
   bench-ab <base-dir> <head-dir>         alternate two bench-ab-build directories, three
                                          rounds under load 4: a checked call's added cost
   install-check                          cargo install callgate-cli and callgate-schema into a
-                                         temporary root, check the three binaries are there
+                                         temporary root, check the four binaries are there
                                          and execute_code runs";
 
 fn main() -> ExitCode {
@@ -126,6 +128,7 @@ fn main() -> ExitCode {
         ["protected-diff-gate"] => protected_diff::gate(),
         ["reconcile", rest @ ..] => reconcile::run(rest),
         ["worker-deps"] => worker::deps(&workspace_root()),
+        ["typecheck-deps"] => worker::closure_deps(&workspace_root(), &worker::TYPECHECK),
         ["schema-deps"] => schema_deps::run(&workspace_root()),
         ["bench-ab-build", out] => bench_ab::build(&workspace_root(), Path::new(out)),
         ["bench-ab", base, head] => bench_ab::run(Path::new(base), Path::new(head)),
@@ -135,7 +138,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         ["npm-platform", name, binary, out] => {
-            package::npm_platform(name, Path::new(binary), Path::new(out))
+            package::npm_platform(&workspace_root(), name, Path::new(binary), Path::new(out))
         }
         _ => {
             eprintln!("{USAGE}");
