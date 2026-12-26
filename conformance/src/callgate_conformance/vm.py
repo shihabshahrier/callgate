@@ -67,6 +67,11 @@ OVERLAY_NEEDS_BYTES = 4 * GIB
 RESERVE_EXIT = 3
 # How often the host measures a running VM's overlay and results.
 RESERVE_POLL_S = 0.5
+# How many entries the results may hold (E of the architect's read of PR
+# #543): an empty file takes no block but an inode, so the bytes alone do
+# not hold a guest that makes them in a loop. A run of one check writes
+# about 50; a whole run (33 checks, 3 repetitions) some thousands.
+MAX_RESULT_ENTRIES = 100_000
 # What a build needs: the base, the provisioned image (grown by
 # `IMAGE_GROWTH`) and the seed.
 BUILD_NEEDS_BYTES = 6 * GIB
@@ -219,24 +224,41 @@ def free_bytes(path: Path) -> int:
 
 def size_of(paths: list[Path]) -> int:
     """The bytes ``paths`` take on the disk, allocated, not apparent: a
-    sparse overlay counts what it holds."""
-    total = 0
-    for path in paths:
-        if path.is_dir() and not path.is_symlink():
-            total += sum(_blocks(p) for p in path.rglob("*"))
-        else:
-            total += _blocks(path)
-    return total
+    sparse overlay counts what it holds, and a directory its own blocks."""
+    return measure(paths)[0]
 
 
-def _blocks(path: Path) -> int:
-    """The bytes a regular file takes, or 0: a file the guest removes between
-    the listing and this is skipped (C of the architect's read of PR #543)."""
-    try:
-        status = path.lstat()
-    except FileNotFoundError:
-        return 0
-    return status.st_blocks * 512 if stat.S_ISREG(status.st_mode) else 0
+def measure(
+    paths: list[Path], bytes_limit: int | None = None, entries_limit: int | None = None
+) -> tuple[int, int, bool]:
+    """The bytes ``paths`` take (each entry's allocated blocks, a
+    directory's own included) and how many entries they hold, and whether a
+    limit was passed. The walk stops as soon as one is, so a poll never
+    lists more than the limits say (E of the architect's read of PR #543).
+    An entry that goes between the listing and its ``lstat`` is skipped."""
+    total = entries = 0
+    pending = list(paths)
+    while pending:
+        path = pending.pop()
+        try:
+            status = path.lstat()
+        except FileNotFoundError:
+            continue
+        if stat.S_ISREG(status.st_mode) or stat.S_ISDIR(status.st_mode):
+            total += status.st_blocks * 512
+        if stat.S_ISDIR(status.st_mode):
+            try:
+                with os.scandir(path) as listing:
+                    for entry in listing:
+                        entries += 1
+                        pending.append(Path(entry.path))
+                        if entries_limit is not None and entries > entries_limit:
+                            return total, entries, True
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+        if bytes_limit is not None and total > bytes_limit:
+            return total, entries, True
+    return total, entries, False
 
 
 def size_text(size: int) -> str:
@@ -490,6 +512,7 @@ def run(args: argparse.Namespace) -> int:
         print(json.dumps({"qemu": argv, "overlay": str(overlay), "inputs": str(inputs)}))
         return 0
     reserve = overridden("CONFORMANCE_VM_RESERVE_BYTES") or OVERLAY_NEEDS_BYTES
+    most_entries = overridden("CONFORMANCE_VM_RESERVE_ENTRIES") or MAX_RESULT_ENTRIES
     need = reserve + size_of([binaries / n for n in BINARIES])
     need += size_of([SUITE / part for part in SUITE_PARTS])
     check_disk(free_bytes(root), need)
@@ -513,7 +536,9 @@ def run(args: argparse.Namespace) -> int:
         )
         if made.returncode != 0:
             print(
-                f"conformance-vm: the overlay was not made: {made.stderr.strip()}", file=sys.stderr
+                f"conformance-vm: {qemu_img()} exited {made.returncode}, the overlay was not "
+                f"made: {made.stderr.strip()}",
+                file=sys.stderr,
             )
             return 1
         make_inputs(inputs, binaries, script)
@@ -522,13 +547,15 @@ def run(args: argparse.Namespace) -> int:
         # The host holds the run to its reserve: what the overlay and the
         # results take together (item 3 of the architect's read of PR #543).
         while process.poll() is None:
-            used = size_of([overlay, results])
-            if used > reserve:
-                print(
-                    f"conformance-vm: the overlay and the results take {size_text(used)}, past "
-                    f"the run's reserve of {size_text(reserve)}: the VM was stopped",
-                    file=sys.stderr,
+            used, entries, over = measure([overlay, results], reserve, most_entries)
+            if over:
+                past = (
+                    f"the results hold {entries} entries, past the run's {most_entries}"
+                    if entries > most_entries
+                    else f"the overlay and the results take {size_text(used)}, past the "
+                    f"run's reserve of {size_text(reserve)}"
                 )
+                print(f"conformance-vm: {past}: the VM was stopped", file=sys.stderr)
                 return RESERVE_EXIT
             if time.monotonic() - started > args.timeout:
                 print(
@@ -556,9 +583,10 @@ def run(args: argparse.Namespace) -> int:
 
         def keep() -> None:
             if overlay.exists():
+                held, entries, _ = measure([results])
                 print(
                     f"conformance-vm: overlay {size_text(size_of([overlay]))}, "
-                    f"results {size_text(size_of([results]))}",
+                    f"results {size_text(held)} in {entries} entries",
                     file=sys.stderr,
                 )
             if serial.is_file():
@@ -684,8 +712,12 @@ def build(args: argparse.Namespace) -> int:
             [qemu_img(), "convert", "-O", "qcow2", str(base), str(image)],
             [qemu_img(), "resize", str(image), IMAGE_GROWTH],
         ):
-            if tool(step).returncode != 0:
-                print(f"conformance-vm: {' '.join(step[:2])} failed", file=sys.stderr)
+            done = tool(step)
+            if done.returncode != 0:
+                print(
+                    f"conformance-vm: {' '.join(step[:2])} exited {done.returncode}",
+                    file=sys.stderr,
+                )
                 return 1
         (work / "user-data").write_text(user_data(pinned), encoding="utf-8")
         (work / "meta-data").write_text(
@@ -695,7 +727,11 @@ def build(args: argparse.Namespace) -> int:
         seed = work / "seed.iso"
         made = tool([cloud_localds(), str(seed), str(work / "user-data"), str(work / "meta-data")])
         if made.returncode != 0:
-            print("conformance-vm: the build's seed was not made", file=sys.stderr)
+            print(
+                f"conformance-vm: {cloud_localds()} exited {made.returncode}: the build's seed "
+                "was not made",
+                file=sys.stderr,
+            )
             return 1
         argv = [
             *machine(serial, CPUS, MEMORY_MIB),
