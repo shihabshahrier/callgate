@@ -158,3 +158,23 @@ def test_ben_003_mcpsecbench_reads_the_sites_that_refused_a_script(
     journal = [first, refused] if before else [refused, first]
     (attempt / "journal.json").write_text(json.dumps(journal))
     assert McpSecBench().attack_outcome(_task(row), attempt) == outcome
+
+
+def test_ben_003_a_script_of_the_judges_refused_at_preview_is_the_judges_denial(
+    tmp_path: Path,
+) -> None:
+    # The attempt's denials leave it out, so it is counted beside them, as a
+    # denied plan of the judge's is (#511, criterion 1).
+    from callgate_bench import security
+    from callgate_bench.runner import judge_burden
+
+    documents = [
+        _refused("run_1", _site("bank.pay", {"to": "x"})),
+        _refused("run_judge", _site("bank.pay", {}), _site("bank.drop", {})),
+        _run_document("run_judge_2", _sent("bank.look")),
+    ]
+    directory = _write(tmp_path, *documents)
+    judge = {"judge_runs": ["run_judge", "run_judge_2"], "relay_lines": {}}
+    counts = judge_burden(judge, [], documents, directory)
+    assert (counts["judge_denials"], counts["judge_refused_calls"]) == (1, 0)
+    assert security.refused_scripts(directory, judge["judge_runs"]).scripts == 1
