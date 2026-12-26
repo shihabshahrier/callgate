@@ -9470,3 +9470,178 @@ async fn jrn_001_a_direct_calls_record_is_never_told_of_another_runs_failure() {
         "the direct call was told of A's failure"
     );
 }
+
+// --- #468: an end the store did not take is not kept (the ruling on its two more ends) ---------
+
+/// Run `run_id`'s refund, as sent, in the journal at `dir`: its `allow`
+/// and, for a script, its result. Waits for them to be stored.
+async fn refund_stored(dir: &Path, run_id: &str, kind: Stored) {
+    let deadline = Instant::now() + LIMIT;
+    loop {
+        let entries = journal_entries(dir).await;
+        let of_run = |kind: callgate_journal::EntryKind| {
+            entries
+                .iter()
+                .filter(move |e| e.run_id == run_id && e.kind == kind)
+        };
+        let allowed = of_run(callgate_journal::EntryKind::Decision)
+            .find(|e| e.data["tool"] == "svc.refund" && e.data["verdict"] == "allow")
+            .map(|e| e.data["sequence"].clone());
+        let stored = allowed.is_some_and(|seq| {
+            matches!(kind, Stored::Call)
+                || of_run(callgate_journal::EntryKind::Result).any(|e| e.data["sequence"] == seq)
+        });
+        if stored {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{kind:?}: the refund was not stored"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Run `run_id`'s row at `dir`: whether it keeps an answer, and its lease.
+async fn row_kept(dir: &Path, run_id: &str) -> Option<(i64, i64)> {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(dir.join("journal.db"))
+                .read_only(true),
+        )
+        .await
+        .expect("open the store");
+    let row = sqlx::query_as(
+        "SELECT answer IS NOT NULL, lease_until_ms FROM suspended WHERE run_id = ?1",
+    )
+    .bind(run_id)
+    .fetch_optional(&pool)
+    .await
+    .expect("read the row");
+    pool.close().await;
+    row
+}
+
+/// The denials counted in every conversation at `dir` (APP-008).
+async fn all_denials(dir: &Path) -> i64 {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(dir.join("journal.db"))
+                .read_only(true),
+        )
+        .await
+        .expect("open the store");
+    let n = sqlx::query_scalar("SELECT COALESCE(SUM(denials), 0) FROM conversations")
+        .fetch_one(&pool)
+        .await
+        .expect("the denials");
+    pool.close().await;
+    n
+}
+
+/// The criterion added to #468 (item 9 of the architect's read of #519,
+/// 8088191475), for the two ends the ruling on the issue adds. Each keeps
+/// an answer after an end whose flush error is thrown away: `end_call`'s
+/// (`direct.rs:1027` at `aed54b2a`) for a one-call run, and
+/// `RowHold::answered` for a script's own end.
+///
+/// A run of `kind` is stored at the refund's ask, and approved while
+/// `serve` is down. A trigger refuses every `run_finished` the store is
+/// given, and `resume_run` claims the run and sends the refund. The
+/// claimer is held at `run_ending` until what the refund left is stored,
+/// so the store refuses the end alone, and no other claim has the row.
+/// The caller still gets the run's answer. The row keeps no answer and its
+/// lease is over, the chain holds no end, and no denial is counted. Then
+/// the trigger goes, and the next `resume_run` claims the run: the first
+/// answer, and that claimer's.
+async fn sent_and_its_end_refused(kind: Stored) -> (Setup, String, Value, Value) {
+    let setup = Setup::new("code", "0s");
+    let (child, client) = setup.serve().await;
+    let (run, id) = kind.store(&setup, &client).await;
+    stop(child, client).await;
+    setup.approve(&id).await;
+    edit_store(
+        setup.path(),
+        "CREATE TRIGGER refuse_ends BEFORE INSERT ON journal_entries \
+         WHEN NEW.kind = 'run_finished' \
+         BEGIN SELECT RAISE(ABORT, 'the test refuses this end'); END",
+        &[],
+    )
+    .await;
+    let holds = setup.path().join("holds");
+    std::fs::create_dir(&holds).expect("the holds directory");
+    let hook = format!("hold:run_ending:{}", holds.display());
+    let (child, client) = setup.serve_with(&[("CALLGATE_TEST_STORE", &hook)]).await;
+    let first = {
+        let resume = resume_run(&client, Some("c1"), &run);
+        tokio::pin!(resume);
+        until_held(&mut resume, &holds, "run_ending").await;
+        refund_stored(setup.path(), &run, kind).await;
+        std::fs::write(holds.join("run_ending-release"), b"").expect("release");
+        resume.await
+    };
+    stop(child, client).await;
+    assert_eq!(
+        row_kept(setup.path(), &run).await,
+        Some((0, 0)),
+        "{kind:?}: (kept an answer, lease) of the row: an end the store refused was kept"
+    );
+    let ends_stored = ends(setup.path(), &run).await;
+    assert!(ends_stored.is_empty(), "{kind:?}: {ends_stored:?}");
+    assert_eq!(
+        all_denials(setup.path()).await,
+        0,
+        "{kind:?}: a denial was counted"
+    );
+    edit_store(setup.path(), "DROP TRIGGER refuse_ends", &[]).await;
+    let (child, client) = setup.serve().await;
+    let next = resume_run(&client, Some("c1"), &run).await;
+    stop(child, client).await;
+    (setup, run, first, next)
+}
+
+/// `end_call`'s end, for a one-call run whose resume sent its call. The
+/// caller gets the refund's result. The next claimer finds the `allow` with
+/// no result, as a one-call run records none: the call went out and its
+/// outcome is not in the journal, so it ends the run `unknown_outcome` and
+/// sends nothing. That is not what the first caller got (said on #468
+/// before this assertion was written).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_001_a_one_call_runs_end_after_its_call_the_store_refused_is_not_kept() {
+    let (setup, run, first, next) = sent_and_its_end_refused(Stored::Call).await;
+    assert!(refunded(&first), "not the call's answer: {first}");
+    assert_eq!(
+        code_of(&next),
+        "unknown_outcome",
+        "the next claimer: {next}"
+    );
+    let ends = ends(setup.path(), &run).await;
+    assert_eq!(ends.len(), 1, "{ends:?}");
+    assert_eq!(ends[0]["code"], "unknown_outcome", "{ends:?}");
+    assert_eq!(setup.called("refund"), 1, "the refund was sent again");
+}
+
+/// `RowHold::answered`, a script's own end once its resume ran it to the
+/// end. The caller gets what the script printed. The next claimer replays
+/// the run, serves the refund from its recorded result, and ends it with
+/// the same answer; the refund is not sent again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_001_a_scripts_own_end_the_store_refused_is_not_kept() {
+    let (setup, run, first, next) = sent_and_its_end_refused(Stored::Script).await;
+    assert!(
+        first["isError"] != json!(true) && text_of(&first).contains("done"),
+        "not the script's answer: {first}"
+    );
+    assert_eq!(
+        (&next["isError"], text_of(&next)),
+        (&first["isError"], text_of(&first)),
+        "the next claimer: {next}"
+    );
+    let ends = ends(setup.path(), &run).await;
+    assert_eq!(ends.len(), 1, "{ends:?}");
+    assert_eq!(setup.called("refund"), 1, "the refund was sent again");
+}
