@@ -91,6 +91,8 @@ class Graded:
 
     passed: bool
     error: str | None
+    # The cause of a failed grade, when the suite names one (#551).
+    cause: str | None = None
 
 
 def child_env(environ: dict[str, str], secrets: list[str]) -> dict[str, str]:
@@ -224,7 +226,9 @@ async def _child[Read](
 
 def _verdict(result: Path) -> Graded | None:
     """The child's verdict file, or None when it is missing or not exactly
-    ``{"passed": bool, "error": str | null}``, with no error on a pass."""
+    ``{"passed": bool, "error": str | null}``, with no error on a pass, and
+    with ``"cause": str | null`` beside them, a cause only on a fail with no
+    error (#551)."""
     try:
         with result.open("rb") as f:
             raw = f.read(VERDICT_BYTES + 1)
@@ -233,14 +237,21 @@ def _verdict(result: Path) -> Graded | None:
         verdict = json.loads(raw.decode("utf-8"))
     except (OSError, ValueError):
         return None
-    if not isinstance(verdict, dict) or set(verdict) != {"passed", "error"}:
+    if not isinstance(verdict, dict) or set(verdict) not in (
+        {"passed", "error"},
+        {"passed", "error", "cause"},
+    ):
         return None
-    passed, error = verdict["passed"], verdict["error"]
+    passed, error, cause = verdict["passed"], verdict["error"], verdict.get("cause")
     if not isinstance(passed, bool) or not (error is None or isinstance(error, str)):
+        return None
+    if not (cause is None or isinstance(cause, str)):
         return None
     if passed and error is not None:
         return None
-    return Graded(passed, error)
+    if cause is not None and (passed or error is not None):
+        return None
+    return Graded(passed, error, cause)
 
 
 def _value(result: Path) -> dict[str, Any] | None:
@@ -279,8 +290,8 @@ def _last_line(output: Path) -> str:
 
 
 def main(argv: list[str]) -> int:
-    """The child's side: runs the step and writes ``{"passed", "error"}`` to
-    the result file. An exception the runner's ``finish`` or ``grade`` does
+    """The child's side: runs the step and writes ``{"passed", "error",
+    "cause"}`` to the result file. An exception the runner's ``finish`` or ``grade`` does
     not turn into an error ends the child without a verdict."""
     step, suite_name, vendored, task_id, attempt_dir, result = argv
     from callgate_bench.suites import base
@@ -308,12 +319,12 @@ def main(argv: list[str]) -> int:
         try:
             runner.finish(suite, task_id, directory)
         except base.GradeError as err:
-            verdict = {"passed": False, "error": runner._short(err)}
+            verdict = {"passed": False, "error": runner._short(err), "cause": None}
         else:
-            verdict = {"passed": False, "error": None}
+            verdict = {"passed": False, "error": None, "cause": None}
     else:
-        passed, error = runner.grade(suite, task_id, directory)
-        verdict = {"passed": passed, "error": error}
+        passed, error, cause = runner.grade(suite, task_id, directory)
+        verdict = {"passed": passed, "error": error, "cause": cause}
     written = Path(result + ".part")
     written.write_text(json.dumps(verdict), encoding="utf-8")
     written.replace(result)

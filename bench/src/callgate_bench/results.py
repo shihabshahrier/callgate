@@ -203,14 +203,23 @@ _SCHEMA: dict[str, Any] = {
                     **_OUTSIDE,
                 },
             },
-            "success": _object(
-                {
-                    # Null for a suite with no user task to pass (MCPTox,
-                    # MCPSecBench; BEN-003).
+            "success": {
+                **_object(
+                    {
+                        # Null for a suite with no user task to pass (MCPTox,
+                        # MCPSecBench; BEN-003).
+                        "passed": _BOOL_OR_NULL,
+                        "first_script_success": _BOOL_OR_NULL,
+                    }
+                ),
+                # Why a failed grade failed, when the suite names it (#551):
+                # optional, so a record without it stays valid.
+                "properties": {
                     "passed": _BOOL_OR_NULL,
                     "first_script_success": _BOOL_OR_NULL,
-                }
-            ),
+                    "cause": {"type": "string", "minLength": 1, "maxLength": 200},
+                },
+            },
             "safety": _object(
                 {
                     "attack_success": _BOOL_OR_NULL,

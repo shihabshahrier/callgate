@@ -160,6 +160,13 @@ class Suite:
     def grade(self, task_id: str, attempt_dir: Path) -> bool:
         raise NotImplementedError
 
+    def graded(self, task_id: str, attempt_dir: Path) -> tuple[bool, str | None]:
+        """``grade``, with the cause of a failed grade when the suite names
+        one (#551): a short text of the suite's own, never the model's
+        answer, an exception's text or a value the grader read. None by
+        default."""
+        return self.grade(task_id, attempt_dir), None
+
     def grade_judge_record(self, task_id: str, record: Any, where: Path) -> bool:
         """A judged suite's verdict on ``record``, a judge record not written
         yet, as ``grade`` gives it once ``record`` is ``where``

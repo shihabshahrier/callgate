@@ -46,10 +46,13 @@ class _Response:
 
 
 class Replay:
-    """What a replay found: requests the recording did not hold."""
+    """What the graders' requests met: those a replay's recording did not
+    hold, and those a recording's live request failed in transport (#551).
+    A grader may catch either, so both are kept."""
 
     def __init__(self) -> None:
         self.missing: list[str] = []
+        self.failed: list[str] = []
 
 
 @contextmanager
@@ -84,9 +87,14 @@ def yahoo(mode: str, path: Path) -> Iterator[Replay]:
         state = Replay()
 
         def recording(self, url, request_method, body=None, params=None, timeout=30):
-            response = original(
-                self, url, request_method, body=body, params=params, timeout=timeout
-            )
+            try:
+                response = original(
+                    self, url, request_method, body=body, params=params, timeout=timeout
+                )
+            except BaseException:
+                with lock:
+                    state.failed.append(url)
+                raise
             with lock:
                 entries.append(
                     {
