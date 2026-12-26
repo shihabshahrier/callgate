@@ -345,3 +345,26 @@ def test_ben_005_env_the_readme_says_how_to_build_and_run() -> None:
     for needle in ("build", "run", "disk", "minutes"):
         assert needle in readme.lower(), needle
     assert "lands with the callgate adapter" not in (ROOT / "README.md").read_text()
+
+
+# ---- the suite's commit in the VM --------------------------------------------------------
+
+
+def test_ben_005_env_a_copy_of_the_suite_takes_its_commit_from_the_host(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from callgate_conformance.adapters import git_commit, suite_commit
+
+    # The VM gets a copy of the suite, no checkout: its commit is the one
+    # the host copied it from, given in CONFORMANCE_SUITE_COMMIT.
+    copy = tmp_path / "suite"
+    copy.mkdir()
+    given = "0123456789abcdef0123456789abcdef01234567"
+    monkeypatch.setenv("CONFORMANCE_SUITE_COMMIT", given)
+    assert suite_commit(copy) == given
+    for bad in ("", "HEAD", given[:39], given.upper(), given + "0"):
+        monkeypatch.setenv("CONFORMANCE_SUITE_COMMIT", bad)
+        assert suite_commit(copy) is None, bad
+    # In a checkout, the checkout's HEAD, whatever the variable says.
+    monkeypatch.setenv("CONFORMANCE_SUITE_COMMIT", given)
+    assert suite_commit(ROOT) == git_commit(ROOT) != given
