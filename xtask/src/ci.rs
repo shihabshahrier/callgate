@@ -278,6 +278,8 @@ fn steps(base: &str, head: &str, xtask: &str, bench: bool, zizmor_online: bool) 
                 "--bin",
                 "callgate-schema-worker",
                 "--bin",
+                "callgate-typecheck",
+                "--bin",
                 "mock-mcp-server",
                 "--bin",
                 "fake-worker",
@@ -871,7 +873,7 @@ mod tests {
     const SPLIT_ONLY: &[&str] = &[
         "cargo nextest archive --workspace --locked --profile ci --archive-file nextest-archive.tar.zst",
         "cargo test --doc --workspace --locked",
-        "tar -cf callgate-binaries.tar -C target/debug callgate callgate-worker callgate-schema-worker",
+        "tar -cf callgate-binaries.tar -C target/debug callgate callgate-worker callgate-schema-worker callgate-typecheck",
         "python3 -I .github/scripts/nextest-shard-config.py .config/nextest.toml \"$RUNNER_TEMP/nextest-shard.toml\"",
         "cargo-nextest nextest run --archive-file nextest-archive.tar.zst --workspace-remap . --extract-to . --extract-overwrite --config-file \"$RUNNER_TEMP/nextest-shard.toml\" --profile ci --partition \"hash:$SHARD\"",
         "touch \"$RUNNER_TEMP/insta-references\"",

@@ -99,14 +99,14 @@ jobs:
       # What nextest's setup scripts build for the tests, and what the harness
       # tests start (#142). The archive carries the first ([profile.ci.archive]).
       - name: Build the binaries the tests start
-        run: cargo build --locked -p callgate-cli -p callgate-schema -p callgate-testkit --bin callgate --bin callgate-worker --bin callgate-schema-worker --bin mock-mcp-server --bin fake-worker --bin outside-group
+        run: cargo build --locked -p callgate-cli -p callgate-schema -p callgate-testkit --bin callgate --bin callgate-worker --bin callgate-schema-worker --bin callgate-typecheck --bin mock-mcp-server --bin fake-worker --bin outside-group
       - name: Archive the tests
         run: cargo nextest archive --workspace --locked --profile ci --archive-file nextest-archive.tar.zst
       - name: Doctests
         run: cargo test --doc --workspace --locked
       # A tar keeps the binaries' mode, which an artifact does not.
       - name: Pack the binaries the harness tests start
-        run: tar -cf callgate-binaries.tar -C target/debug callgate callgate-worker callgate-schema-worker
+        run: tar -cf callgate-binaries.tar -C target/debug callgate callgate-worker callgate-schema-worker callgate-typecheck
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: nextest-archive
