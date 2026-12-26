@@ -2210,10 +2210,28 @@ impl Calls {
 
     /// Records call `seq` of stored run `run_id` as the one whose refusal,
     /// `error`, ended the run ([`crate::recorded::ending_value`]): a replay
-    /// ends there (F4 of the design review of #291).
+    /// ends there (F4 of the design review of #291). Never over a result the
+    /// store holds for `seq`, nor when the store cannot say (#435, criterion
+    /// 14): the store keeps one, and refuses the whole group a second is
+    /// in, the run's end with it.
     pub(crate) async fn record_refused_end(&self, run_id: &str, seq: u64, error: &ModelError) {
         if !self.recording {
             return;
+        }
+        match self.journal.recorded_outcome(run_id, seq).await {
+            Ok(None) => {}
+            Ok(Some(_)) => {
+                tracing::warn!(
+                    run_id,
+                    seq,
+                    "a refused call has a recorded result already; it keeps it"
+                );
+                return;
+            }
+            Err(error) => {
+                tracing::warn!(run_id, seq, error = %error, "a refused call's recorded result cannot be read; none is added");
+                return;
+            }
         }
         self.journal
             .record_outcome(run_id, seq, crate::recorded::ending_value(error))
@@ -3837,12 +3855,12 @@ impl Calls {
     /// APP-004) only when the retry names it too: a minted id is returned
     /// to nobody, so a run whose id was minted has none here, and its
     /// conversation grants are not made (R8 of the re-check of #289).
-    /// `Err` when its start cannot be read, so its conversation's taint is
-    /// unknown: the retry is refused, failing closed.
+    /// `chain` is the run's, as its retry read it once
+    /// ([`read_chain`](crate::recorded::read_chain); #435, part 4), so it
+    /// verifies and holds no end.
     ///
-    /// `Ok` with the claim it took on what this process keeps for the run
-    /// (C of the architect's review of #396 at `d3c445c1`), or `Ok(None)`
-    /// when a claim of this process holds the run already: another retry
+    /// The claim it took on what this process keeps for the run (C of the
+    /// architect's review of #396 at `d3c445c1`), or `None` when a claim of this process holds the run already: another retry
     /// of it runs here, and this one joins nothing. A run with no stored
     /// row has no lease that passes, so the first claim here keeps it: one
     /// retry claims the plan and runs it, and a newer claim never makes the
@@ -3850,19 +3868,18 @@ impl Calls {
     pub(crate) async fn join_planned(
         &self,
         run_id: &str,
+        chain: &crate::recorded::Chain,
         from: &CallContext,
-    ) -> Result<Option<ClaimToken>, ()> {
-        let entries = self.journal.entries(run_id).await.map_err(|error| {
-            tracing::warn!(run_id = %run_id, error = %error, "a planned run's start cannot be read");
-        })?;
-        let started_in = entries
+    ) -> Option<ClaimToken> {
+        let started_in = chain
+            .entries()
             .iter()
             .find(|entry| entry.kind == callgate_journal::EntryKind::RunStarted)
             .and_then(|entry| entry.data["conversation_id"].as_str().map(str::to_owned));
         let claim = {
             let mut claims = lock(&self.claims);
             if claims.contains_key(run_id) {
-                return Ok(None);
+                return None;
             }
             let claim = self
                 .next_claim
@@ -3887,7 +3904,7 @@ impl Calls {
             }
         }
         self.mark_resumed(run_id, claim);
-        Ok(Some(claim))
+        Some(claim)
     }
 
     /// Whether `from` names, as its own, the conversation keyed `key`: a
@@ -8272,6 +8289,14 @@ mod tests {
         assert_eq!(held(2).await, Some(crate::recorded::ending_value(&error)));
     }
 
+    /// Run `run_id`'s chain, which holds no end, as a plan's retry reads it.
+    async fn open_chain(calls: &Calls, run_id: &str) -> crate::recorded::Chain {
+        match crate::recorded::read_chain(calls.journal(), run_id).await {
+            crate::recorded::ChainRead::Open(chain) => chain,
+            other => panic!("not an open chain: {other:?}"),
+        }
+    }
+
     /// F4 of the review of #289 at `ad454994`: a plan's retry whose run's
     /// start names no conversation has no conversation of its own, so it
     /// keys no `conversation` grant, whatever the retry names: a record
@@ -8282,7 +8307,11 @@ mod tests {
         let named =
             CallContext::new().with_conversation(Conversation::named("chat-f4").expect("an id"));
         // No `run_started` for the run: its start names no conversation.
-        calls.join_planned("run_f4", &named).await.expect("joined");
+        let chain = open_chain(&calls, "run_f4").await;
+        calls
+            .join_planned("run_f4", &chain, &named)
+            .await
+            .expect("joined");
         assert_eq!(calls.grant_scopes("run_f4"), ["run"]);
     }
 
@@ -8308,7 +8337,11 @@ mod tests {
             // its claim included (#396).
             lock(&calls.run_conversations).remove(&run);
             lock(&calls.claims).remove(&run);
-            calls.join_planned(&run, &from).await.expect("joined");
+            let chain = open_chain(&calls, &run).await;
+            calls
+                .join_planned(&run, &chain, &from)
+                .await
+                .expect("joined");
             assert_eq!(calls.grant_scopes(&run), scopes, "a request naming {case}");
         }
     }

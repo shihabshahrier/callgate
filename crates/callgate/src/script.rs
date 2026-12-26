@@ -911,8 +911,14 @@ impl Scripts {
     /// the script is analyzed again: it runs only if it is the script the
     /// request was made for (its MAC) and its plan is the request's, and
     /// only if this retry claims the plan first. A denied or expired plan
-    /// ends the run here instead. A plan whose run ended already was
-    /// claimed by whoever ended it: the retry gets `approval_decided`.
+    /// ends the run here instead.
+    ///
+    /// The run's chain is read once ([`read_chain`]), before the plan is
+    /// claimed and before anything is counted or journaled (#435, part 4),
+    /// and decides as it does for a claimed row ([`claimed_chain`]): a run
+    /// that ended is answered by its end ([`end_says`]), one whose chain
+    /// cannot be read changes nothing (`store_unavailable`), and one whose
+    /// chain does not verify runs nothing.
     #[allow(clippy::too_many_arguments)]
     async fn run_planned(
         &self,
@@ -939,6 +945,26 @@ impl Scripts {
         if row.state == ApprovalState::Pending {
             return error_result(&not_the_plan(run_id, approval_id));
         }
+        // What this process queued for the run is stored first, as for a
+        // claimed run.
+        if let Err(error) = calls.journal().flush_run(run_id).await {
+            tracing::warn!(run_id, error = %error, "a record of a planned run was not stored");
+        }
+        let chain = match read_chain(calls.journal(), run_id).await {
+            ChainRead::Open(chain) => chain,
+            ChainRead::Ended(entries) => {
+                return end_says(run_id, approval_id, &entries)
+                    .unwrap_or_else(|| error_result(&plan_claimed(run_id, approval_id)));
+            }
+            ChainRead::Unread(error) => {
+                tracing::warn!(run_id, error = %error, "a planned run's journal cannot be read");
+                return error_result(&store_unavailable(run_id));
+            }
+            ChainRead::Broken { error, .. } => {
+                tracing::warn!(run_id, error = %error, "a planned run's journal does not verify");
+                return error_result(&crate::recorded::unresumable(run_id));
+            }
+        };
         // Its run ended elsewhere, with no decision on it.
         if row.state == ApprovalState::Closed {
             return error_result(&plan_claimed(run_id, approval_id));
@@ -956,12 +982,10 @@ impl Scripts {
         // GAT-005: the run started on another `serve`, in the conversation
         // its start names; it goes on here for the retry's too, as a resume
         // does, before it is analyzed again with their taint.
-        let token = match calls.join_planned(run_id, from).await {
-            Ok(Some(token)) => token,
+        let Some(token) = calls.join_planned(run_id, &chain, from).await else {
             // Another retry of the run goes on with it in this process (C of
             // the architect's review of #396 at `d3c445c1`).
-            Ok(None) => return error_result(&plan_claimed(run_id, approval_id)),
-            Err(()) => return error_result(&plan_refused(run_id, &PlanAnswer::Unavailable)),
+            return error_result(&plan_claimed(run_id, approval_id));
         };
         let claim = Some(token);
         // The same script, analyzed again with the catalog and policy now,
@@ -4440,14 +4464,7 @@ fn ended_unkept(
     named: Option<&str>,
 ) -> Option<ModelError> {
     let (&seq, _) = crate::recorded::let_out(entries).first_key_value()?;
-    let tool = entries
-        .iter()
-        .find(|entry| {
-            entry.kind == callgate_journal::EntryKind::Call
-                && entry.data["sequence"].as_u64() == Some(seq)
-        })
-        .and_then(|entry| entry.data["tool"].as_str())
-        .unwrap_or("the tool");
+    let tool = tool_of(entries, seq);
     let one_call = entries.iter().any(|entry| {
         entry.kind == callgate_journal::EntryKind::RunStarted
             && matches!(entry.data["mode"].as_str(), Some("direct" | "passthrough"))
@@ -4467,7 +4484,19 @@ fn ended_unkept(
         .as_str()
         .or_else(|| finished.data["state"].as_str())
         .unwrap_or("done");
-    Some(ended_after_sending(run_id, how, seq, tool))
+    Some(ended_after_sending(run_id, how, (seq, true), tool))
+}
+
+/// The tool of call `seq` in chain `entries`.
+fn tool_of(entries: &[callgate_journal::Entry], seq: u64) -> &str {
+    entries
+        .iter()
+        .find(|entry| {
+            entry.kind == callgate_journal::EntryKind::Call
+                && entry.data["sequence"].as_u64() == Some(seq)
+        })
+        .and_then(|entry| entry.data["tool"].as_str())
+        .unwrap_or("the tool")
 }
 
 /// `unknown_outcome`: script run `run_id` ended, as `how` (its end's code,
@@ -4475,11 +4504,20 @@ fn ended_unkept(
 /// `tool` the lowest of them, and its answer was not kept (the architect's
 /// ruling on #466 at `30ecad76`, question 2). Its calls' results may all
 /// be recorded, so it says the run ended, not that a result is unknown.
-fn ended_after_sending(run_id: &str, how: &str, seq: u64, tool: &str) -> ModelError {
+/// `first`: whether call `seq` is the lowest it let out; an [`end_refused`]
+/// names the call its request was for, which may not be (#435, criterion
+/// 14).
+fn ended_after_sending(
+    run_id: &str,
+    how: &str,
+    (seq, first): (u64, bool),
+    tool: &str,
+) -> ModelError {
+    let which = if first { "the first" } else { "one" };
     ModelError::new(
         ErrorCode::UnknownOutcome,
         format!(
-            "The script's run {run_id} ended (`{how}`) after it sent calls, the first of them \
+            "The script's run {run_id} ended (`{how}`) after it sent calls, {which} of them \
              `{tool}` (call #{seq}), and its answer was not kept, so it is not given again."
         ),
         "callgate never sends a call twice, so the run is not run again.",
@@ -4725,15 +4763,7 @@ fn unsettled_error(
     if let Some(call) = stored.and_then(|stored| stored.snapshot.call.as_ref()) {
         return crate::calls::sent_before(run_id, &call.name, &call.full_name());
     }
-    let tool = entries
-        .iter()
-        .find(|entry| {
-            entry.kind == callgate_journal::EntryKind::Call
-                && entry.data["sequence"].as_u64() == Some(seq)
-        })
-        .and_then(|entry| entry.data["tool"].as_str())
-        .unwrap_or("the tool");
-    crate::recorded::unknown_outcome(run_id, seq, tool)
+    crate::recorded::unknown_outcome(run_id, seq, tool_of(entries, seq))
 }
 
 /// How a claimer ends a stored run it does not run ([`finish_claimed`]).
@@ -5008,8 +5038,9 @@ async fn end_missing(
 ///
 /// A run that waited for its plan has its plan claimed before the plan's
 /// answer is journaled (A of the review of #419): a later `requestState`
-/// retry with the plan's state, once the row is gone, finds it claimed
-/// and gets `approval_decided`, so nothing is journaled or ended twice.
+/// retry with the plan's state, once the row is gone, finds the run's end
+/// in its chain and is answered by it ([`end_says`]; #435, part 4), so
+/// nothing is journaled or ended twice.
 /// A plan another process claimed first was ended there: the row goes,
 /// and nothing is journaled here. A plan claimed by this row's earlier
 /// claimer, which stopped before it ended the run (the row was taken, and
@@ -5029,6 +5060,12 @@ async fn end_missing(
 /// ([`crate::recorded::first_unsettled`]) ends `unknown_outcome` at that
 /// call instead (#478), kept on the row for every asker, its requests'
 /// answers journaled and its denials counted all the same.
+///
+/// A script's run whose chain holds the result of a call one of its
+/// requests is for ends `unknown_outcome` too, naming that call
+/// ([`ended_after_sending`]; #435, criterion 14): its claimer stopped after
+/// the result and before the run went on. Nothing is journaled of that call
+/// or its request, and it counts no denial.
 ///
 /// Each request it ends that a person denied, or that expired with nobody
 /// answering, counts one denial in the conversation the run started in
@@ -5112,6 +5149,14 @@ async fn end_refused(
         .as_ref()
         .and_then(|stored| stored.snapshot.conversation.clone());
     let mut refused_tools = Vec::new();
+    // The calls it let out whose results its chain holds: an earlier claimer
+    // sent the call that asked, and stopped before the run went on (#435,
+    // criterion 14).
+    let answered: BTreeSet<u64> = crate::recorded::let_out(chain.entries())
+        .into_iter()
+        .filter(|(_, answered)| *answered == crate::recorded::Answered::Known)
+        .map(|(seq, _)| seq)
+        .collect();
     if let Some(approver) = calls.approver() {
         let engine = approver.engine();
         let now = suspensions.now_ms();
@@ -5125,10 +5170,16 @@ async fn end_refused(
         let recorded = chain.approvals();
         let holds = |id: &str| recorded.contains(id);
         for Waits {
-            approval_id: id, ..
+            approval_id: id,
+            sequence,
         } in waits
         {
             let id = id.as_str();
+            // Its call was sent and answered: nothing is journaled of it
+            // and no denial counted (#435, criterion 14).
+            if !plan && answered.contains(sequence) {
+                continue;
+            }
             // The tool a call's refusal counts one denial of, once the run's
             // end is recorded. A plan's counts at its record, of the plan's
             // first site that asks ([`count_plan_answer`]; ruling 3 on the
@@ -5317,6 +5368,37 @@ async fn end_refused(
         calls.release(run_id, claim);
         return answer;
     }
+    // The call a request of the run is for was sent, and its result is in
+    // the chain: the request was answered, so a refusal, which says the call
+    // was not made, would be false. The run sent a call and its answer was
+    // never given (the architect's ruling on #435, criterion 14).
+    if let Some(wait) = waits
+        .iter()
+        .find(|wait| !plan && answered.contains(&wait.sequence))
+    {
+        let seq = wait.sequence;
+        tracing::warn!(
+            run_id,
+            seq,
+            "a stored run whose request is refused holds its call's result; it ends unknown_outcome"
+        );
+        crate::approvals::terminal::hold_if_asked("run_ending").await;
+        let first = answered.first() == Some(&seq);
+        let tool = tool_of(chain.entries(), seq);
+        let code = ErrorCode::UnknownOutcome;
+        let end = ClaimedEnd {
+            error: ended_after_sending(run_id, code.as_str(), (seq, first), tool),
+            code,
+            at: (seq, None),
+            unsettled: None,
+            refused_tools,
+            conversation,
+            again: None,
+        };
+        let answer = finish_claimed(calls, suspensions, &taken, claim, end, answering).await;
+        calls.release(run_id, claim);
+        return answer;
+    }
     let waited_for = if plan {
         WaitedFor::Plan
     } else if is_call_row(suspensions, row) {
@@ -5345,7 +5427,18 @@ async fn end_refused(
     // whose refusal ends the run ends it there, and the batch's other
     // waiting calls were never answered. A run that waited for its plan
     // made no call, so it records none (#397).
-    for wait in waits.iter().filter(|_| !plan) {
+    // One an earlier claimer of this end journaled gets no second result.
+    let entries = chain.entries();
+    let has_result = |seq: u64| {
+        entries.iter().any(|entry| {
+            entry.kind == callgate_journal::EntryKind::Result
+                && entry.data["sequence"].as_u64() == Some(seq)
+        })
+    };
+    for wait in waits
+        .iter()
+        .filter(|wait| !plan && !has_result(wait.sequence))
+    {
         if wait.approval_id == approval_id {
             calls
                 .record_refused_end(run_id, wait.sequence, refused.error())
@@ -5820,13 +5913,67 @@ async fn retry_kept(
     Some(answer_kept(calls, suspensions, row, &CallContext::new()).await)
 }
 
-/// [`Resume::unknown_end`]: the answer of run `run_id`, which waited on
-/// request `approval_id`, kept on its row, when it is `unknown_outcome`. A
-/// row that cannot be read is no such answer: the retry is told how its
-/// request was decided.
+/// What the end of run `run_id`, whose verified chain is `entries`, says to
+/// a retry that answered its request `approval_id` (#435, part 4): the
+/// refusal the journal can give again ([`ended_answer_in`]), `unknown_outcome`
+/// for one that let a call out ([`ended_unkept`]), or `unknown_run`, as the
+/// claimer that found the end answered ([`claimed_chain`]). `None` for a run
+/// that went on with the request's decision, which its chain records, and
+/// then ended as it did: how the request was decided is the retry's answer.
+fn end_says(
+    run_id: &str,
+    approval_id: &str,
+    entries: &[callgate_journal::Entry],
+) -> Option<CallToolResult> {
+    if let Some(refused) = ended_answer_in(run_id, entries) {
+        return Some(refused.answer());
+    }
+    if went_on(approval_id, entries) {
+        return None;
+    }
+    Some(error_result(
+        &ended_unkept(run_id, entries, None).unwrap_or_else(unknown_run),
+    ))
+}
+
+/// Whether the run whose chain is `entries` went on with how request
+/// `approval_id` was decided, so that is what a later retry is told: the
+/// run took the answer (its `approval` record) and
 ///
-/// [`Resume::unknown_end`]: crate::approvals::Resume::unknown_end
-pub(crate) async fn unknown_end(
+/// - the request was its plan's, whose approval runs the script;
+/// - a call was decided under it: that `decision` names it; or
+/// - it ended the run, which its `run_finished` names.
+///
+/// The record alone does not say so for a call's request: a resumed run
+/// journals each answer before it replays (#427), and may then end before
+/// the call that asked, as one that diverged does.
+fn went_on(approval_id: &str, entries: &[callgate_journal::Entry]) -> bool {
+    use callgate_journal::EntryKind;
+    let of_it = |entry: &&callgate_journal::Entry| entry.data["approval_id"] == approval_id;
+    let Some(answer) = entries
+        .iter()
+        .filter(|entry| entry.kind == EntryKind::Approval)
+        .find(of_it)
+    else {
+        return false;
+    };
+    answer.data["kind"] == "plan"
+        || entries
+            .iter()
+            .filter(|entry| matches!(entry.kind, EntryKind::Decision | EntryKind::RunFinished))
+            .any(|entry| of_it(&entry))
+}
+
+/// [`Resume::own_end`]: the answer run `run_id`, which waited on request
+/// `approval_id`, keeps on its row for every asker, when it is not how the
+/// request was decided that ended it: `unknown_outcome` (#478), or an end
+/// before the run took the request's decision, such as
+/// `approval_unavailable` (#435, part 4). A row that cannot be read is no
+/// such answer: the retry is told how its request was decided. A journal
+/// that cannot be read or does not verify answers as for any ended run.
+///
+/// [`Resume::own_end`]: crate::approvals::Resume::own_end
+pub(crate) async fn own_end(
     calls: &Calls,
     run_id: &str,
     approval_id: &str,
@@ -5843,9 +5990,29 @@ pub(crate) async fn unknown_end(
         .ok()??;
     retried(suspensions, &row, approval_id)?;
     let kept = suspensions.answer_of(&row)?;
-    let code = kept.answer.structured_content.as_ref()?["code"].as_str()?;
-    if code != ErrorCode::UnknownOutcome.as_str() {
-        return None;
+    let code = kept
+        .answer
+        .structured_content
+        .as_ref()
+        .and_then(|content| content["code"].as_str());
+    if code != Some(ErrorCode::UnknownOutcome.as_str()) {
+        // A refusal kept for its first asker says how the request was
+        // decided, and is given where the run is claimed.
+        if kept.given_once_until().is_some() {
+            return None;
+        }
+        match read_end(calls.journal(), run_id).await {
+            EndRead::Ended(entries) if !went_on(approval_id, &entries) => {}
+            EndRead::Ended(_) | EndRead::None => return None,
+            EndRead::Unread(error) => {
+                tracing::warn!(run_id, error = %error, "a run's journal cannot be read");
+                return Some(error_result(&store_unavailable(run_id)));
+            }
+            EndRead::Broken { .. } => {
+                tracing::warn!(run_id, "a run's journal does not verify");
+                return Some(error_result(&crate::recorded::unresumable(run_id)));
+            }
+        }
     }
     Some(answer_kept(calls, suspensions, &row, from).await)
 }
@@ -8393,10 +8560,47 @@ mod tests {
     /// The architect's ruling on #466 at `30ecad76`, question 2: a script's
     /// run that ended after it sent calls, in its own words, as errors.md
     /// shows it, with the details `unknown_outcome` has everywhere.
+    /// #435, part 4, over #427: an answer a resumed run journaled before it
+    /// replayed is no call that went on. A run that ended before the call
+    /// that asked answers a retry with its own end, not `approval_decided`.
+    #[test]
+    fn app_006_an_answer_alone_is_no_call_that_went_on() {
+        use callgate_journal::{Entry, EntryKind};
+        let entry = |kind, data| Entry {
+            run_id: "run_1".to_owned(),
+            index: 0,
+            kind,
+            data,
+            prev_hash: None,
+            hash: String::new(),
+        };
+        let answer = |kind: &str| {
+            let data = json!({"approval_id": "apr_1", "kind": kind, "response": "approved"});
+            entry(EntryKind::Approval, data)
+        };
+        let decision = |id: &str| {
+            let data = json!({"sequence": 1, "verdict": "allow", "approval_id": id});
+            entry(EntryKind::Decision, data)
+        };
+        let ended = |data| entry(EntryKind::RunFinished, data);
+        let diverged = || ended(json!({"state": "failed", "code": "replay_diverged"}));
+
+        assert!(!went_on("apr_1", &[answer("call"), diverged()]));
+        assert!(!went_on(
+            "apr_1",
+            &[answer("call"), decision("apr_2"), diverged()]
+        ));
+        assert!(!went_on("apr_1", &[diverged()]), "no answer was taken");
+        assert!(went_on("apr_1", &[answer("call"), decision("apr_1")]));
+        assert!(went_on("apr_1", &[answer("plan"), diverged()]));
+        let refused = json!({"state": "denied", "code": "approval_denied", "approval_id": "apr_1"});
+        assert!(went_on("apr_1", &[answer("call"), ended(refused)]));
+    }
+
     #[test]
     fn app_006_ended_after_sending_is_errors_md_golden() {
         const RUN: &str = "run_01JDA8Z0J5V3Q2F6K9M4N7P1R8";
-        let error = ended_after_sending(RUN, "done", 4, "shop.refunds_issue");
+        let error = ended_after_sending(RUN, "done", (4, true), "shop.refunds_issue");
         assert_eq!(
             error.text(),
             crate::suspend::errors_md_example("unknown_outcome", 3)

@@ -9,3 +9,9 @@
   `run_resuming`, or with the run's end once it has one.
 - **A resume that was taken over no longer marks the newer one's stored run as run by no
   process** (APP-006, #435), which let a sweep end a run while it ran.
+- **A stored run whose resume stopped after its approved call was answered ends**
+  (APP-006, #435). Past the request's expiry it was ended as if the call had not been made,
+  the store refused that second result, and the run could stay `run_resuming`. It now ends
+  with `unknown_outcome` and names the call, and every caller gets that answer.
+- **A plan's retry on a run that has ended neither runs the script nor ends the run again**
+  (APP-001, APP-006, #435), and gets what the run's end says instead of `approval_decided`.

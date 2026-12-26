@@ -138,7 +138,8 @@ const READ_OUTPUT: &str = "callgate.read_output";
 /// The chain of a run a claimer holds: read once under its claim, verified,
 /// with no end in it. Its entries are private, and [`read_chain`] is the
 /// only one that makes one, which only `script::claimed_chain` calls (A of
-/// the architect's delta read of #466 at `30ecad76`): a claimer that has
+/// the architect's delta read of #466 at `30ecad76`), and a plan's retry of
+/// a run with no row, before it claims the plan (#435, part 4): a claimer that has
 /// one knows its run has not ended, and one that has none has been answered.
 /// So no code that replays, sends or ends a claimed run asks again.
 #[derive(Debug)]
@@ -180,7 +181,8 @@ pub(crate) enum ChainRead {
 
 /// Reads run `run_id`'s chain, once, and says which of the four it is.
 /// Journals nothing. Only for the claimer of the run
-/// (`script::claimed_chain`).
+/// (`script::claimed_chain`), or, for a run with no row to claim, the plan's
+/// retry that goes on to claim its plan (`Scripts::run_planned`).
 pub(crate) async fn read_chain(journal: &Journal, run_id: &str) -> ChainRead {
     let (entries, broken) = match verdict(journal, run_id).await {
         Ok(read) => read,

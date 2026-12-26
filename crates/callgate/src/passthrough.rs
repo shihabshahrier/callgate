@@ -174,13 +174,13 @@ impl Resume for Passthrough {
         None
     }
 
-    async fn unknown_end(
+    async fn own_end(
         &self,
         run_id: &str,
         approval_id: &str,
         from: &CallContext,
     ) -> Option<CallToolResult> {
-        let answer = crate::script::unknown_end(&self.calls, run_id, approval_id, from).await?;
+        let answer = crate::script::own_end(&self.calls, run_id, approval_id, from).await?;
         Some(self.calls.secrets().result(answer))
     }
 
