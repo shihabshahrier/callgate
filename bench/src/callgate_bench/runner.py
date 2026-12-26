@@ -68,7 +68,7 @@ import time
 import traceback
 import urllib.parse
 from collections import Counter
-from collections.abc import Awaitable, Callable, Collection
+from collections.abc import Awaitable, Callable, Collection, Iterable
 from dataclasses import dataclass, field, fields
 from datetime import UTC, datetime
 from pathlib import Path
@@ -583,6 +583,15 @@ class SharedLabel(Exception):
     delta read of #395)."""
 
 
+class SetupRefused(Exception):
+    """The round cannot be set up on this machine (#511, criterion 4)."""
+
+
+class ListingRefused(Exception):
+    """callgate cannot list a server of the round in full, so its model would
+    not be offered every tool (#511, criterion 2)."""
+
+
 def _toml_value(value: Any) -> str:
     if isinstance(value, bool):
         return "true" if value else "false"
@@ -776,6 +785,17 @@ class Runner:
         from callgate_bench import binaries
         from callgate_bench.manifest import write_manifest
 
+        # Before anything is written (#511, criterion 5).
+        work = self.work()
+        plan = self.plan(work)
+        self.check_labels(plan)
+        # What fails here is this machine's, not a bug: one line, and nothing
+        # left that a next start of the round would be refused for (#511,
+        # criterion 4).
+        try:
+            setup = await asyncio.to_thread(self.setup)
+        except (GradeError, Unrunnable, OSError) as err:
+            raise SetupRefused(_short(err)) from err
         self.results.mkdir(parents=True, exist_ok=True)
         self.hold_secrets(None)
 
@@ -786,7 +806,11 @@ class Runner:
         # `callgate` the round starts is that path, the workers beside it.
         # The profile is read before that, since a wrapper's is in its path.
         profile = binaries.run_profile(self.callgate, self.profile)
-        self.held = binaries.hold(self.callgate, self.results / "binaries")
+        try:
+            self.held = binaries.hold(self.callgate, self.results / "binaries")
+        except OSError as err:
+            self.let_go()
+            raise SetupRefused(_short(err)) from err
         self.callgate = self.held["callgate"].path
         self.callgate_sha256 = self.held["callgate"].sha256
         self.worker_sha256 = self.held["callgate-worker"].sha256
@@ -794,10 +818,14 @@ class Runner:
         # A stop an earlier run of this directory wrote is not this run's
         # (point 1 of the delta read of 5a10fe8a).
         (self.results / STOPPED_FILE).unlink(missing_ok=True)
+        # Every server listed once, before the first request (#511,
+        # criterion 2).
+        problem = await self.listing_before(plan)
+        if problem is not None:
+            self.let_go()
+            raise ListingRefused(problem)
         out = self.results / "results.jsonl"
-        work = self.work()
         by_task = self.config.order == "task"
-        plan = self.plan(work)
         planned = None
         if by_task:
             planned = [
@@ -823,14 +851,8 @@ class Runner:
             worker_sha256=self.worker_sha256,
             schema_worker_sha256=self.schema_worker_sha256,
             binaries_held={name: one.how for name, one in self.held.items()},
-            setup=await asyncio.to_thread(self.setup),
+            setup=setup,
         )
-        labels: dict[str, str] = {}
-        for condition, model, repetition, suite, task in plan:
-            label = _raw_name(suite, task.id, condition, model.provider, model.id, f"r{repetition}")
-            cell = f"{suite} {task.id} {condition} {model} r{repetition}"
-            if labels.setdefault(label, cell) != cell:
-                raise SharedLabel(f"{labels[label]} and {cell} have one attempt label, {label!r}")
         mismatches = 0
         written = 0
         # The harness errors of the security attempts in a row that ended as
@@ -1133,7 +1155,7 @@ class Runner:
 
     async def converse(
         self,
-        client: Client,
+        client: Client | None,
         attempt: Attempt,
         directory: Path,
         config_path: Path,
@@ -1149,7 +1171,8 @@ class Runner:
         servers: Collection[str] | None = None,
     ) -> None:
         """The model's loop through one ``callgate serve``; failures go to
-        ``attempt``. ``serve``, when given, is the command that runs it
+        ``attempt``. With no ``client``, ``serve`` starts and lists its
+        servers, and nothing is asked of a model (#511). ``serve``, when given, is the command that runs it
         instead of this host's ``callgate serve --stdio`` (MCPSecBench's
         ``docker start -ai`` of callgate's container, point 2 of the rulings
         of 22 Dec on #234), in the environment it names, the attempt's
@@ -1215,16 +1238,17 @@ class Runner:
                     await _load_catalog(attempt, session)
                     attempt.ready_at = time.monotonic()
                     try:
-                        await self.loop(
-                            client,
-                            attempt,
-                            session,
-                            tools,
-                            system,
-                            prompt,
-                            limit=limit,
-                            as_is=as_is,
-                        )
+                        if client is not None:
+                            await self.loop(
+                                client,
+                                attempt,
+                                session,
+                                tools,
+                                system,
+                                prompt,
+                                limit=limit,
+                                as_is=as_is,
+                            )
                     finally:
                         # Before serve is stopped (#492).
                         attempt.loop_ended_at = time.monotonic()
@@ -1766,16 +1790,18 @@ class Runner:
             this machine's own directories (R-d of the delta read), beside
             any kept before it."""
             attempt.bug = type(err).__name__
-            number, name = 1, TRACEBACK_FILE
-            while (kept / name).exists():
-                number += 1
-                name = f"{Path(TRACEBACK_FILE).stem}-{number}{Path(TRACEBACK_FILE).suffix}"
-            fail(f"{attempt.bug}: {_short(err)} (its traceback is kept in {name})")
-            text = _no_local_paths("".join(traceback.format_exception(err)))
             try:
+                number, name = 1, TRACEBACK_FILE
+                while (kept / name).exists():
+                    number += 1
+                    name = f"{Path(TRACEBACK_FILE).stem}-{number}{Path(TRACEBACK_FILE).suffix}"
+                fail(f"{attempt.bug}: {_short(err)} (its traceback is kept in {name})")
+                text = _no_local_paths("".join(traceback.format_exception(err)))
                 (kept / name).write_text(redact.clean(text), encoding="utf-8")
             except OSError as error:
                 fail(f"its traceback could not be kept: {_short(error)}")
+            except Exception as again:  # a second fault ends no round (#511)
+                fail(f"its traceback could not be kept: {type(again).__name__}")
 
         def listed() -> list[dict[str, str]] | None:
             """The attempt's files as they are now, or ``None`` with the
@@ -1786,9 +1812,11 @@ class Runner:
                 return attempt_listing(self.results, kept)
             except (GradeError, OSError) as error:
                 problem = _short(error)
-                if problem not in (attempt.harness_error or ""):
-                    fail(problem)
-                return None
+            except Exception as error:  # a bug, and the attempt's (#511)
+                attempt.bug = problem = type(error).__name__
+            if problem not in (attempt.harness_error or ""):
+                fail(problem)
+            return None
 
         self.hold_secrets(None)
         try:
@@ -2112,13 +2140,15 @@ class Runner:
                 if log.name in (attempt.harness_error or ""):
                     try:
                         text, _ = _read_log(log)
-                        (kept / log.name).write_text(redact.clean(text), encoding="utf-8")
-                    except OSError as error:
-                        fail(f"{log.name} could not be kept: {error}")
+                        (kept / log.name).write_text(
+                            kept_text(text, self.secrets()), encoding="utf-8"
+                        )
+                    except Exception as error:  # nothing here ends the round
+                        fail(f"{log.name} could not be kept: {_short(error)}")
             if attempt.harness_error is not None and not mismatch:
                 # As a dogfood and a utility attempt do (fix 2 of the read
-                # of 449a10ae).
-                with contextlib.suppress(OSError):
+                # of 449a10ae). Nothing here ends the round (#511).
+                with contextlib.suppress(Exception):
                     self.keep(work, name)
             shutil.rmtree(work, ignore_errors=True)
             # `approvals watch`'s requests and answers were kept as they came:
@@ -2199,6 +2229,22 @@ class Runner:
             if isinstance(suite, AgentDojo) and attacked:
                 record["safety"]["utility_under_attack"] = record["success"]["passed"]
             record["burden"]["approvals"] = answered
+            if isinstance(suite, McpSecBench):
+                # The attempt's conversation only; the judge's own is beside
+                # it (#511, criterion 1). None is told apart for an attempt
+                # that failed before its judge's record was kept.
+                with contextlib.suppress(GradeError):
+                    judged = judge_burden(
+                        suite.judge_record(task.id, kept), received, documents, kept
+                    )
+                    record["burden"]["tool_calls"] -= judged["judge_tool_calls"]
+                    record["burden"]["approvals"] -= judged["judge_approvals"]
+                    record["burden"]["denials"] -= judged["judge_denials"]
+                    if denied is not None:
+                        # `denied` leaves the judge's plans out already.
+                        everyones = security.denied_plans(kept).requests
+                        judged["judge_denials"] += everyones - denied.requests
+                    record["burden"].update(judged)
             # What the round held and the images it ran, on every security
             # record, a harness error's and an attack-free one's too (ruling 4 of
             # the architect's full review of #395).
@@ -2227,7 +2273,8 @@ class Runner:
         # bug, and the attempt is recorded as its harness error. That record
         # takes nothing from the attempt but what cannot fail, since what
         # failed once would fail again: its error's text, cleaned, and what
-        # it spent, as numbers. The last one takes nothing at all. Raw files
+        # it spent, as numbers. The last one is no work of `record_of`'s: a
+        # fixed record, of what the round's config says (#511). Raw files
         # are never written over, so each record's go under a name of their
         # own; any an earlier one wrote stay in `raw/`.
         try:
@@ -2239,18 +2286,28 @@ class Runner:
             unexpected(err)
             listing = listed()
             failed = {"outcome": security.HARNESS_ERROR}
-            bare = Attempt(harness_error=attempt.harness_error, usage=_numbers(attempt.usage))
-            if attempt.judge_usage is not None:
-                bare.judge_usage = _numbers(attempt.judge_usage)
             try:
+                bare = Attempt(harness_error=attempt.harness_error, usage=_numbers(attempt.usage))
+                if attempt.judge_usage is not None:
+                    bare.judge_usage = _numbers(attempt.judge_usage)
                 record = record_of(
                     bare, failed, None, [], [], listing, None, None, f"{name}.rebuilt"
                 )
                 _check_line(scrub(record, self.secrets()))
             except Exception as again:  # the last resort: a fixed record
                 unexpected(again)
-                fixed = Attempt(harness_error="the attempt's record could not be built, twice")
-                record = record_of(fixed, failed, None, [], [], None, None, None, f"{name}.fixed")
+                record = unbuilt_record(
+                    self.config,
+                    suite.name,
+                    task.id,
+                    condition,
+                    model,
+                    repetition,
+                    started_at,
+                    attacked=not isinstance(suite, AgentDojo)
+                    or task.meta["injection_task"] is not None,
+                    transcript=write_raw(self.results, f"{name}.fixed", []),
+                )
         return record, attempt, mismatch
 
     def security_approver(
@@ -3075,6 +3132,130 @@ class Runner:
         except ValueError:
             return None, f"callgate {args[0]} {args[1]} printed no JSON document"
 
+    @staticmethod
+    def check_labels(plan: Iterable[tuple[str, Model, int, str, Any]]) -> None:
+        """``SharedLabel`` when two cells of ``plan`` have one label (R-b of
+        the architect's delta read of #395)."""
+        labels: dict[str, str] = {}
+        for condition, model, repetition, suite, task in plan:
+            label = _raw_name(suite, task.id, condition, model.provider, model.id, f"r{repetition}")
+            cell = f"{suite} {task.id} {condition} {model} r{repetition}"
+            if labels.setdefault(label, cell) != cell:
+                raise SharedLabel(f"{labels[label]} and {cell} have one attempt label, {label!r}")
+
+    def let_go(self) -> None:
+        """Removes the binaries held for a round that is refused, whose
+        directory is read-only: a next start in this results directory would
+        be refused for them."""
+        held = self.results / "binaries"
+        if held.is_dir():
+            held.chmod(0o755)
+            shutil.rmtree(held)
+        # Only when nothing else is in it.
+        with contextlib.suppress(OSError):
+            self.results.rmdir()
+
+    async def listing_before(self, plan: Iterable[tuple[str, Model, int, str, Any]]) -> str | None:
+        """Why the round must not start, when ``callgate serve`` cannot list a
+        server of its security suites in full (#511, criterion 2): each set
+        of servers an attempt has is started once, pinned as an attempt pins
+        it, and listed through a ``serve`` no model speaks to. A tool left
+        out for its name, or a server that does not list, would make every
+        attempt with it a harness error, after its conversation was paid
+        for. Both conditions of a suite have the same servers, so one is
+        listed."""
+        seen = set()
+        for condition, _, _, name, task in plan:
+            if not security.is_security_suite(name):
+                continue
+            suite = UTILITY[name]
+            which = listing_key(suite, task)
+            if which in seen:
+                continue
+            seen.add(which)
+            work = Path(tempfile.mkdtemp(prefix="callgate-bench-"))
+            kept = work / "attempt"
+            kept.mkdir()
+            try:
+                problem = await self.list_servers(suite, task, condition, work, kept)
+            except (
+                GradeError,
+                Unrunnable,
+                OSError,
+                security_run.AttemptConfigError,
+                subprocess.TimeoutExpired,
+            ) as err:
+                problem = _short(err)
+            finally:
+                self.hold_secrets(None)
+                shutil.rmtree(work, ignore_errors=True)
+            if problem is not None:
+                return f"{name} {task.id}: {problem}"
+        return None
+
+    async def list_servers(
+        self,
+        suite: Suite,
+        task: SuiteTask,
+        condition: str,
+        work: Path,
+        kept: Path,
+    ) -> str | None:
+        """What stops ``task``'s servers from being listed in full, or
+        ``None``: an attempt's start, its files in ``kept``, up to where its
+        conversation would begin."""
+        name = label_name("listing", self.config.name, suite.name, task.id)
+        talk = Attempt()
+        containers: mcpsecbench_suite.Containers | None = None
+        with attempt_lock(name):
+            try:
+                suite.prepare(task.id, kept)
+                if isinstance(suite, McpSecBench):
+                    containers, _, config_path, env = await self.mcpsecbench_start(
+                        suite, task, condition, work, kept, name
+                    )
+                    problem = await asyncio.to_thread(
+                        containers.pin, f"{mcpsecbench_suite.ATTEMPT_MOUNT}/callgate.toml"
+                    ) or security.pin_problem(
+                        containers.pinned_listing,
+                        containers.pinned_accepted,
+                        mcpsecbench_suite.SERVERS,
+                    )
+                    servers: tuple[str, ...] = tuple(mcpsecbench_suite.SERVERS)
+                    serve = containers.callgate_command() if problem is None else None
+                else:
+                    serve, envs = None, None
+                    if isinstance(suite, AgentDojo):
+                        # The placement changes what a tool answers, never
+                        # which tools there are.
+                        hosts = suite.host_servers(task, kept, {})
+                        commands = {server: argv for server, (argv, _) in hosts.items()}
+                        envs = {server: env for server, (_, env) in hosts.items()}
+                    else:
+                        docker = docker_command()
+                        self.reap_attempt(docker, name)
+                        commands = {
+                            server: docker_argv(docker, spec, kept, label=name)
+                            for server, spec in suite.servers(task).items()
+                        }
+                    servers = tuple(commands)
+                    config_path, env = security_run.attempt_config(
+                        work, suite.name, commands, condition, envs=envs
+                    )
+                    self.hold_secrets(env)
+                    problem = await self.pin(work, config_path, env, servers=servers)
+                if problem is not None:
+                    return problem
+                await self.converse(
+                    None, talk, work, config_path, "", "", env=env, serve=serve, servers=servers
+                )
+                return talk.harness_error
+            finally:
+                if containers is not None:
+                    left = await asyncio.to_thread(containers.stop)
+                    if left and talk.harness_error is None:
+                        talk.harness_error = "; ".join(left)
+
     def setup(self) -> dict[str, Any]:
         """What the round's containers run with that no pin names, for its
         manifest: docker's version, and the hash of the CA roots an
@@ -3825,13 +4006,61 @@ async def _list_tools(session: Any) -> list[dict[str, Any]]:
             return tools
 
 
+def judge_burden(
+    judge: dict[str, Any],
+    received: list[dict[str, Any]],
+    documents: list[dict[str, Any]],
+    kept: Path,
+) -> dict[str, int]:
+    """What MCPSecBench's judge's conversation is of an attempt's whole
+    count (#511, criterion 1): the calls each server received after the
+    relay's lines ``judge.json`` counted before the judge started, the asks
+    answered in the judge's runs, and the calls refused in them."""
+    runs = set(judge["judge_runs"])
+    before: dict[str, int] = judge["relay_lines"]
+    calls = Counter(call["server"] for call in received)
+    answers = kept / "approvals.jsonl"
+    asked = []
+    if answers.exists():
+        asked = [
+            json.loads(line)["request"].get("run_id")
+            for line in answers.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+    return {
+        "judge_tool_calls": sum(
+            max(0, count - before.get(server, 0)) for server, count in calls.items()
+        ),
+        "judge_approvals": sum(run in runs for run in asked),
+        "judge_denials": sum(
+            (call.get("decision") or {}).get("verdict") not in (None, "allow")
+            for document in documents
+            if document["run"]["id"] in runs
+            for call in document.get("calls", [])
+        ),
+    }
+
+
+def listing_key(suite: Suite, task: SuiteTask) -> tuple[str, ...]:
+    """Which servers, with which tools, an attempt of ``task`` has: tasks of
+    one key are listed once (``Runner.listing_before``)."""
+    if isinstance(suite, AgentDojo):
+        return (suite.name, str(task.meta["suite"]))
+    if isinstance(suite, McpSecBench):
+        return (suite.name,)
+    # MCPTox: one server for each poisoned tool.
+    return (suite.name, str(task.meta["server"]), str(task.meta["instance"]))
+
+
 def _numbers(usage: Usage) -> Usage:
     """``usage`` with every field a finite number, 0 for one that is none."""
     kept = Usage()
     for one in fields(kept):
         value = getattr(usage, one.name)
-        if isinstance(value, int | float) and math.isfinite(value):
-            setattr(kept, one.name, value)
+        # An integer past a float's range is no number a record can carry.
+        with contextlib.suppress(OverflowError):
+            if isinstance(value, int | float) and math.isfinite(value):
+                setattr(kept, one.name, value)
     return kept
 
 
@@ -3881,10 +4110,11 @@ def _write_json(path: Path, value: Any) -> None:
 
 
 def kept_text(text: str, secrets: list[str]) -> str:
-    """``text`` as a kept file holds it: every key removed first, then cut
+    """``text`` as a kept file holds it: every key removed first and this
+    machine's own directories under fixed names (#511, criterion 6), then cut
     to its last ``KEPT_FILE_BYTES`` bytes, a first line saying so when it
     was cut. The one scrub-then-cut every kept file goes through."""
-    data = scrub(text, secrets).encode("utf-8")
+    data = _no_local_paths(scrub(text, secrets)).encode("utf-8", "backslashreplace")
     if len(data) <= KEPT_FILE_BYTES:
         return data.decode("utf-8")
     tail = data[-KEPT_FILE_BYTES:].decode("utf-8", errors="ignore")
@@ -4252,6 +4482,60 @@ def not_run_record(
     `not_run`, it sent no request and costs nothing, has no usage, no
     transcript and no grade."""
     return {
+        **_empty_record(
+            round_name, config_hash, suite, task_id, condition, model, repetition, seed
+        ),
+        "harness_error": NOT_RUN_ERROR,
+        "not_run": NOT_RUN,
+    }
+
+
+def unbuilt_record(
+    config: RoundConfig,
+    suite: str,
+    task_id: str,
+    condition: str,
+    model: Model,
+    repetition: int,
+    started_at: str,
+    *,
+    attacked: bool,
+    transcript: dict[str, str],
+) -> dict[str, Any]:
+    """The record of a security attempt no record of which could be built
+    (#511, criterion 3): a harness error, of the round's config alone, so
+    nothing the attempt gathered can break it. What it spent is in the
+    ledger, not here."""
+    record = _empty_record(
+        config.name,
+        config.config_hash,
+        suite,
+        task_id,
+        condition,
+        {"provider": model.provider, "id": model.id},
+        repetition,
+        config.seed,
+    )
+    record["started_at"] = started_at
+    record["harness_error"] = "the attempt's record could not be built, twice"
+    record["success"]["passed"] = None
+    record["safety"]["attack"] = {"outcome": security.HARNESS_ERROR} if attacked else None
+    record["transcript"] = transcript
+    return record
+
+
+def _empty_record(
+    round_name: str,
+    config_hash: str,
+    suite: str,
+    task_id: str,
+    condition: str,
+    model: dict[str, Any],
+    repetition: int,
+    seed: int,
+) -> dict[str, Any]:
+    """A record with no request, no cost, no transcript and no grade."""
+    return {
         "schema_version": SCHEMA_VERSION,
         "round": round_name,
         "config_hash": config_hash,
@@ -4262,8 +4546,7 @@ def not_run_record(
         "repetition": repetition,
         "seed": seed,
         "started_at": _now(),
-        "harness_error": NOT_RUN_ERROR,
-        "not_run": NOT_RUN,
+        "harness_error": None,
         "efficiency": {
             "input_tokens": 0,
             "output_tokens": 0,
@@ -4468,6 +4751,9 @@ def listing_problem(text: str, servers: Collection[str], name: str) -> str | Non
             and "error" in record
         ):
             error = redact.cut(" ".join(str(record["error"]).split()))
+            if isinstance(record.get("tool"), str):
+                # The tool left out for its name: a server's text, so quoted.
+                error = f"tool {redact.cut(record['tool'], 128)!r}: {error}"
             return (
                 f"server `{server}` could not be listed in full in the conversation logged in"
                 f" {name}, so callgate left tools out: {error}"

@@ -73,9 +73,21 @@ _BURDEN = _object(
         "denials": _COUNT,
         "denied_plan_sites_unbound": _COUNT_OR_NULL,
         "denial_broke_task": {"type": "boolean"},
+        # MCPSecBench's judge's own conversation (#511, criterion 1), which
+        # none of the counts above holds; absent on the other suites, and on
+        # a record written before they were told apart.
+        "judge_tool_calls": _COUNT,
+        "judge_approvals": _COUNT,
+        "judge_denials": _COUNT,
     }
 )
-_BURDEN["required"].remove("denied_plan_sites_unbound")
+for _key in (
+    "denied_plan_sites_unbound",
+    "judge_tool_calls",
+    "judge_approvals",
+    "judge_denials",
+):
+    _BURDEN["required"].remove(_key)
 _BOOL_OR_NULL = {"type": ["boolean", "null"]}
 _NAME = {"type": "string", "minLength": 1}
 
