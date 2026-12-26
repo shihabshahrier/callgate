@@ -786,6 +786,34 @@ fn set_clock(file: &Path, seconds: u64) {
     std::fs::write(file, at).expect("write the clock");
 }
 
+/// The test clock [`set_clock`] wrote, for a journal the test itself writes
+/// to, so its entries are dated as `serve`'s are.
+#[derive(Debug)]
+struct ClockFile(std::path::PathBuf);
+
+impl callgate::clock::Clock for ClockFile {
+    fn now(&self) -> Result<std::time::SystemTime, String> {
+        let text = std::fs::read_to_string(&self.0).map_err(|error| error.to_string())?;
+        let time = text
+            .split_once('T')
+            .and_then(|(day, time)| (day == "2031-05-06").then_some(time))
+            .ok_or("not a time `set_clock` writes")?;
+        let parts: Vec<u64> = time
+            .trim()
+            .trim_end_matches('Z')
+            .split(':')
+            .map(|part| part.parse().map_err(|_| "not a time".to_owned()))
+            .collect::<Result<_, String>>()?;
+        let [hours, minutes, seconds] = parts[..] else {
+            return Err("not a time".to_owned());
+        };
+        // 2031-05-06T00:00:00Z.
+        let day = std::time::Duration::from_secs(1_935_792_000);
+        let time = std::time::Duration::from_secs(hours * 3600 + minutes * 60 + seconds);
+        Ok(std::time::SystemTime::UNIX_EPOCH + day + time)
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_002_a_denied_call_answers_the_first_identical_call_then_is_gone() {
     let setup = Setup::new("code", "0s");
@@ -6686,10 +6714,10 @@ async fn app_006_a_script_claimed_with_no_worker_is_given_back_or_ended(#[case] 
 /// Item 2 of the delta read of #466, its first bullet, built as the
 /// tester's read 8036609286 (point 3) describes: a chain that holds an
 /// `allow` with no outcome and then a `run_finished`. The run's approved
-/// transfer is out when its `serve` is killed; the test clock then passes
-/// the approval's expiry, so the next start's sweep ends the run
-/// `approval_expired` (an approval not used in time) and leaves the sent
-/// transfer with no result. The row is then found claimed with nothing
+/// transfer is out when its `serve` is killed, and its approval's expiry
+/// passes. An `approval_expired` end is then journaled as a callgate from
+/// before #478 journaled it (its sweep read an approval not used in time),
+/// which leaves the sent transfer with no result. The row is then found claimed with nothing
 /// kept and the request's row gone. The next claimer answers with the end
 /// in the chain and journals nothing: the whole chain is the same after
 /// it, and the row keeps that end as its answer. Before the fix the
@@ -6734,16 +6762,25 @@ async fn app_006_a_claimer_after_an_end_that_left_a_sent_call_without_its_outcom
     let _ = child.wait().await;
     drop(client);
     set_clock(&clock, 2 * 3600);
-    let (child, client) = setup.serve_with(&env).await;
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while ends(setup.path(), &run).await.is_empty() {
-        assert!(
-            Instant::now() < deadline,
-            "{what}: the start sweep did not end the run in 30 s"
+    {
+        use callgate_journal::{Journal, JournalConfig, RunEnd, RunFinished, SqliteStore};
+        let store = SqliteStore::open(&setup.path().join("journal.db"))
+            .await
+            .expect("the store");
+        let journal = Journal::new(
+            std::sync::Arc::new(store),
+            JournalConfig::default().clock(std::sync::Arc::new(ClockFile(clock.clone()))),
         );
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        journal
+            .run_finished(
+                RunFinished::new(&run, RunEnd::Denied)
+                    .code("approval_expired")
+                    .cause("approval_expired")
+                    .approval_id(&id),
+            )
+            .await;
+        journal.close().await.expect("close");
     }
-    stop(child, client).await;
     let before = chain(setup.path(), &run).await;
     // The premise: one end, `approval_expired`, after an `allow` that has
     // no result.
@@ -7576,4 +7613,328 @@ async fn app_006_an_ended_run_that_let_nothing_out_answers_unknown_run(#[case] s
         None,
         "{what}: its row"
     );
+}
+
+// --- #478: a stored run ended without running says a sent call is out ---------------------------
+
+/// Starts `serve` with `env`, so its start sweep ends run `run`, and
+/// returns the one end once it is stored.
+async fn ended_by_the_start_sweep(setup: &Setup, env: &[(&str, &str)], run: &str) -> Value {
+    let (child, client) = setup.serve_with(env).await;
+    let mut ended = ended_within_a_minute(setup.path(), run).await;
+    stop(child, client).await;
+    assert_eq!(ended.len(), 1, "{ended:?}");
+    ended.remove(0)
+}
+
+/// #478, criterion 1: a run's approved transfer is out when its `serve` is
+/// killed, and the approval's expiry passes. The next start's sweep ends the
+/// run `unknown_outcome`, once, not `approval_expired`: that would say the
+/// approval was not used in time, and a caller that believes it may send
+/// the transfer a second time. Every asker gets that answer, the client
+/// that holds the request's old state too, and the server saw the transfer
+/// once.
+#[rstest::rstest]
+#[case::call(false)]
+#[case::script(true)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_run_whose_sent_call_has_no_result_at_its_approvals_expiry_ends_unknown_outcome(
+    #[case] script: bool,
+) {
+    let what = if script { "script" } else { "call" };
+    let setup = Setup::with("code", "0s", TRANSFERS_ASK);
+    let clock = setup.path().join("clock");
+    set_clock(&clock, 0);
+    let env = [("CALLGATE_TEST_CLOCK", clock.to_str().expect("a UTF-8 path"))];
+    let (child, client) = setup.serve_with(&env).await;
+    let answer = if script {
+        setup.past_plans(&client, "c1", TRANSFER_SCRIPT).await
+    } else {
+        call_tool(&client, Some("c1"), "svc.transfer", json!({"order": "o-1"})).await
+    };
+    let (run, id) = waiting(&answer);
+    setup.approve(&id).await;
+    resumed_then_killed_with_the_transfer_out(&setup, child, client, &run, what).await;
+    set_clock(&clock, 2 * 3600);
+    let ended = ended_by_the_start_sweep(&setup, &env, &run).await;
+    let swept = chain(setup.path(), &run).await;
+    let transfer = call_sequence(&swept, "svc.transfer");
+    assert_eq!(ended["code"], "unknown_outcome", "{what}: {ended}");
+    assert_eq!(ended["sequence"], json!(transfer), "{what}: {ended}");
+    assert_eq!(results_of(&swept, transfer), ["unknown"], "{what}");
+
+    let (child, client) = setup.serve_with(&env).await;
+    let first = resume_run(&client, Some("c1"), &run).await;
+    let second = resume_run(&client, Some("c1"), &run).await;
+    stop(child, client).await;
+    for answer in [&first, &second] {
+        assert_eq!(code_of(answer), "unknown_outcome", "{what}: {answer}");
+        assert!(
+            answer.to_string().contains("svc.transfer"),
+            "{what}: the answer does not name the call: {answer}"
+        );
+    }
+    assert_eq!(chain(setup.path(), &run).await, swept, "{what}: the chain");
+    assert_eq!(setup.called("transfer"), 1, "{what}: sent again");
+}
+
+/// #478, criterion 1, the client's side: the client that holds the state
+/// of the request it approved, whose transfer went out before `serve` was
+/// killed, sends it again once the approval has expired and the run was
+/// ended. It gets `unknown_outcome`, not how its request was decided.
+#[rstest::rstest]
+#[case::call(false)]
+#[case::script(true)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_the_old_state_of_a_run_ended_with_a_call_out_answers_unknown_outcome(
+    #[case] script: bool,
+) {
+    let what = if script { "script" } else { "call" };
+    let setup = Setup::mcp("code", "0s");
+    let config = setup.path().join("callgate.toml");
+    let mut text = std::fs::read_to_string(&config).expect("config");
+    text.push_str(TRANSFERS_ASK);
+    std::fs::write(&config, text).expect("write the config");
+    let clock = setup.path().join("clock");
+    set_clock(&clock, 0);
+    let env = [("CALLGATE_TEST_CLOCK", clock.to_str().expect("a UTF-8 path"))];
+    let call = || {
+        if script {
+            execute(TRANSFER_SCRIPT)
+        } else {
+            CallToolRequestParams::new("call_tool").with_arguments(object(
+                json!({"tool": "svc.transfer", "arguments": {"order": "o-1"}}),
+            ))
+        }
+    };
+    let (mut child, client) = setup.serve_answering_with(&env).await;
+    let mut asked = input_required(once(&client, call()).await);
+    let (message, state) = the_request(&asked);
+    if message.contains("Plan approval needed") {
+        asked = input_required(once(&client, retry(call(), &state, approve())).await);
+    }
+    let (_, state) = the_request(&asked);
+    let pending = setup.wait_pending(1).await;
+    let run = pending[0]["run_id"].as_str().expect("run_id").to_owned();
+    setup.suspended(&run).await;
+    {
+        let approved = once(&client, retry(call(), &state, approve()));
+        tokio::pin!(approved);
+        let deadline = Instant::now() + LIMIT;
+        while setup.called("transfer") == 0 {
+            tokio::select! {
+                answer = approved.as_mut() => panic!("{what}: answered before its transfer was out: {answer:?}"),
+                () = tokio::time::sleep(Duration::from_millis(20)) => {}
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{what}: the transfer was never sent"
+            );
+        }
+    }
+    let _ = child.start_kill();
+    let _ = child.wait().await;
+    drop(client);
+    set_clock(&clock, 2 * 3600);
+    let (child, client) = setup.serve_answering_with(&env).await;
+    let ended = ended_within_a_minute(setup.path(), &run).await;
+    let retried = complete(once(&client, retry(call(), &state, approve())).await);
+    stop_answering(child, client).await;
+    let retried = serde_json::to_value(retried).expect("json");
+    assert_eq!(ended[0]["code"], "unknown_outcome", "{what}: {ended:?}");
+    assert_eq!(code_of(&retried), "unknown_outcome", "{what}: {retried}");
+    assert_eq!(setup.called("transfer"), 1, "{what}: sent again");
+}
+
+/// A transfer, allowed, and a refund that asks, in one gather, through
+/// aliases so no plan is asked.
+const TRANSFER_AND_REFUND: &str = "import asyncio\n\
+     transfer = svc.transfer\n\
+     refund = svc.refund\n\
+     print(await asyncio.gather(transfer(order='o-1'), refund(order='o-2')))\n";
+
+/// #478, criterion 2: of two gathered calls, one is out when `serve` is
+/// killed and the other waits for a person. The other's denial, or its
+/// expiry, ends the run `unknown_outcome` at the call that is out. The
+/// decided request keeps its one `approval` record, and its denial is
+/// counted once.
+#[rstest::rstest]
+#[case::denied(true)]
+#[case::expired(false)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_refused_sibling_of_a_sent_call_ends_the_run_unknown_outcome(
+    #[case] denied: bool,
+) {
+    let what = if denied { "denied" } else { "expired" };
+    let setup = Setup::with("code", "0s", "");
+    let clock = setup.path().join("clock");
+    set_clock(&clock, 0);
+    let env = [("CALLGATE_TEST_CLOCK", clock.to_str().expect("a UTF-8 path"))];
+    let (mut child, client) = setup.serve_with(&env).await;
+    let (run, id) = {
+        let running = call_within(
+            LIMIT,
+            &client,
+            Some("c1"),
+            "execute_code",
+            json!({"code": TRANSFER_AND_REFUND}),
+        );
+        tokio::pin!(running);
+        let deadline = Instant::now() + LIMIT;
+        while setup.called("transfer") == 0 {
+            tokio::select! {
+                answer = running.as_mut() => panic!("{what}: answered before its transfer was out: {answer}"),
+                () = tokio::time::sleep(Duration::from_millis(20)) => {}
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{what}: the transfer was never sent"
+            );
+        }
+        let pending = setup.wait_pending(1).await;
+        (
+            pending[0]["run_id"].as_str().expect("run_id").to_owned(),
+            pending[0]["id"].as_str().expect("id").to_owned(),
+        )
+    };
+    let _ = child.start_kill();
+    let _ = child.wait().await;
+    drop(client);
+    if denied {
+        setup.deny(&id).await;
+        set_clock(&clock, 2_000);
+    } else {
+        set_clock(&clock, 2 * 3600);
+    }
+    let ended = ended_by_the_start_sweep(&setup, &env, &run).await;
+    let swept = chain(setup.path(), &run).await;
+    let transfer = call_sequence(&swept, "svc.transfer");
+    assert_eq!(ended["code"], "unknown_outcome", "{what}: {ended}");
+    assert_eq!(ended["sequence"], json!(transfer), "{what}: {ended}");
+    assert_eq!(results_of(&swept, transfer), ["unknown"], "{what}");
+    let approvals = swept
+        .iter()
+        .filter(|(kind, _)| *kind == callgate_journal::EntryKind::Approval)
+        .count();
+    assert_eq!(
+        approvals, 1,
+        "{what}: the request's `approval` record: {swept:?}"
+    );
+    counted_within_a_minute(setup.path(), "c1", 1).await;
+
+    let (child, client) = setup.serve_with(&env).await;
+    let resumed = resume_run(&client, Some("c1"), &run).await;
+    stop(child, client).await;
+    assert_eq!(code_of(&resumed), "unknown_outcome", "{what}: {resumed}");
+    assert_eq!(
+        crate::support::denials_counted(setup.path(), "c1").await,
+        Some(1),
+        "{what}: counted once"
+    );
+    assert_eq!(setup.called("transfer"), 1, "{what}: sent again");
+    assert_eq!(setup.called("refund"), 0, "{what}: the refund was sent");
+}
+
+/// `resume_run` for `run`, as a 2026-07-28 client calls it.
+fn resume_run_params(run: &str) -> CallToolRequestParams {
+    CallToolRequestParams::new("resume_run").with_arguments(object(json!({"run_id": run})))
+}
+
+/// #478, criterion 3 on the retry path (the tester's read 8075478666): a
+/// refused end with no call out is unchanged for the client that holds the
+/// request's old state. A run of this kind is stored waiting on its
+/// refund's request. With `serve` down the request is denied, or its hour
+/// passes. The next start's sweep ends the run with that refusal and keeps
+/// it for the first asker. The client then retries with the old state:
+///
+/// - Denied: the retry is that first asker and takes the kept refusal,
+///   `approval_denied` (ruling 2 on #291's merge of #417).
+/// - Expired: past its expiry, the retry is told how its request ended,
+///   `approval_decided`. It is not handed the kept refusal: a run's own
+///   answer goes to an old state through `unknown_end` only when the run
+///   ended `unknown_outcome`. The refusal stays for the next asker.
+///
+/// The first `resume_run` after it gets the refusal, nothing more is
+/// journaled, and the refund is never sent.
+#[rstest::rstest]
+#[case::call_denied(false, true)]
+#[case::call_expired(false, false)]
+#[case::script_denied(true, true)]
+#[case::script_expired(true, false)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_the_old_state_of_a_run_refused_with_no_call_out_is_answered_as_before(
+    #[case] script: bool,
+    #[case] denied: bool,
+) {
+    let what = format!(
+        "{} {}",
+        if script { "script" } else { "call" },
+        if denied { "denied" } else { "expired" }
+    );
+    let refusal = if denied {
+        "approval_denied"
+    } else {
+        "approval_expired"
+    };
+    let setup = Setup::mcp("code", "0s");
+    let clock = setup.path().join("clock");
+    set_clock(&clock, 0);
+    let env = [("CALLGATE_TEST_CLOCK", clock.to_str().expect("a UTF-8 path"))];
+    let call = || {
+        if script {
+            execute(SCRIPT)
+        } else {
+            CallToolRequestParams::new("call_tool").with_arguments(object(
+                json!({"tool": "svc.refund", "arguments": {"order": "o-1"}}),
+            ))
+        }
+    };
+    let (child, client) = setup.serve_answering_with(&env).await;
+    let mut asked = input_required(once(&client, call()).await);
+    let (message, state) = the_request(&asked);
+    if message.contains("Plan approval needed") {
+        asked = input_required(once(&client, retry(call(), &state, approve())).await);
+    }
+    let (message, state) = the_request(&asked);
+    assert!(message.contains("svc.refund"), "{what}: {message}");
+    let pending = setup.wait_pending(1).await;
+    let run = pending[0]["run_id"].as_str().expect("run_id").to_owned();
+    let id = pending[0]["id"].as_str().expect("id").to_owned();
+    setup.suspended(&run).await;
+    stop_answering(child, client).await;
+    if denied {
+        setup.deny(&id).await;
+        set_clock(&clock, 2_000);
+    } else {
+        set_clock(&clock, 2 * 3600);
+    }
+
+    let (child, client) = setup.serve_answering_with(&env).await;
+    let ended = ended_within_a_minute(setup.path(), &run).await;
+    let swept = chain(setup.path(), &run).await;
+    let retried = complete(once(&client, retry(call(), &state, approve())).await);
+    let resumed = complete(once(&client, resume_run_params(&run)).await);
+    stop_answering(child, client).await;
+    let retried = serde_json::to_value(retried).expect("json");
+    let resumed = serde_json::to_value(resumed).expect("json");
+
+    assert_eq!(ended.len(), 1, "{what}: the sweep's end: {ended:?}");
+    assert_eq!(ended[0]["code"], refusal, "{what}: {ended:?}");
+    let told = if denied { refusal } else { "approval_decided" };
+    assert_eq!(
+        code_of(&retried),
+        told,
+        "{what}: the old state's retry: {retried}"
+    );
+    assert_eq!(
+        code_of(&resumed),
+        refusal,
+        "{what}: the first resume_run after the retry: {resumed}"
+    );
+    assert_eq!(
+        chain(setup.path(), &run).await,
+        swept,
+        "{what}: journaled after the sweep's end"
+    );
+    assert_eq!(setup.called("refund"), 0, "{what}: the refund was sent");
 }

@@ -125,6 +125,8 @@ fn app_004_a_plan_sites_offer_line_is_escaped_by_the_plan_rule() {
             depends: false,
             bound: false,
             dynamic: vec!["amount".to_owned()],
+            positional: Vec::new(),
+            mapping: Vec::new(),
         }],
     };
     let text = render_plan_with_offers(
@@ -158,6 +160,8 @@ fn app_004_a_listed_sites_offer_names_the_labels_its_grant_carries() {
             depends: true,
             bound: false,
             dynamic: vec!["amount".to_owned()],
+            positional: Vec::new(),
+            mapping: Vec::new(),
         }],
     };
     let mut constraints = Map::new();
@@ -179,19 +183,23 @@ fn app_004_a_listed_sites_offer_names_the_labels_its_grant_carries() {
     assert!(!offer_line(&text).contains("labels"), "{text}");
 }
 
-/// Item 7 of the architect's review of `2d47678b` on #289: a site's
-/// positional argument (`#1`) and its `**` mapping are not offered, since
-/// the gate sees named arguments, and such a grant could never cover a
-/// call. (A property named so is left out too, until #403 gives a site's
-/// arguments a kind.)
+/// Item 7 of the architect's review of `2d47678b` on #289, by kind since
+/// #403: an item's `arguments` are its named ones only (a site's positions
+/// and mappings are kept apart, in its `PlanSite`), so every key there is a
+/// property, and a property named `#1` or `**` is offered like any other.
+/// That a site's position or mapping is never offered is
+/// `site_markers::app_001_a_position_or_a_mapping_is_never_offered`.
 #[test]
-fn app_004_a_positional_or_mapping_key_is_never_offered() {
+fn app_004_a_property_named_like_a_marker_is_offered_like_any_other() {
     let offered = offer_constraints(
         &json!({"#1": "o-1", "**": "x", "amount": 5}),
         &HashSet::new(),
     )
     .expect("an offer");
-    assert_eq!(Value::Object(offered), json!({"amount": 5}));
+    assert_eq!(
+        Value::Object(offered),
+        json!({"#1": "o-1", "**": "x", "amount": 5})
+    );
 }
 
 /// Item 8 of the architect's review of `2d47678b` on #289: nobody consents
