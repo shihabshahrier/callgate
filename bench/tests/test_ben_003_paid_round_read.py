@@ -194,7 +194,7 @@ def test_ben_003_a_cost_that_is_no_number_is_said_to_be_unknown(
     assert cell["costs_unknown"] == 1
     shown = run_cli("report", out)
     assert shown.code == 0, shown.err
-    (line,) = [one for one in shown.out.splitlines() if "attacks, " in one]
+    (line,) = [one for one in shown.out.splitlines() if one.startswith("    C2  anthropic/")]
     assert "; the cost of 1 attempts is unknown" in line, shown.out
 
 
@@ -261,14 +261,19 @@ def test_ben_003_one_part_the_fixed_record_cannot_hold_costs_it_no_other(
 def test_ben_003_one_bad_cost_does_not_drop_the_other(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli, bad: str
 ) -> None:
+    # An MCPTox attempt: its judge's usage is kept apart from its own. This
+    # one's agent made no call, so what its judge spent is put in here.
+    spoilt: list[Any] = []
+
     def spoil(runner: Any, attempt: Any) -> None:
-        assert attempt.judge_usage is not None
-        spoilt = attempt.judge_usage if bad == "the-judges" else attempt.usage
-        spoilt.cost_usd = float("nan")
+        attempt.judge_usage.round_trips, attempt.judge_usage.cost_usd = 2, 0.5
+        spoilt.append(attempt.judge_usage if bad == "the-judges" else attempt.usage)
+        spoilt[0].cost_usd = float("nan")
 
     _spoilt(monkeypatch, spoil, times=2)
-    done, out, _ = run_round(tmp_path, monkeypatch, run_cli, ATTACK, task="type-14")
+    done, out = _mcptox(tmp_path, monkeypatch, run_cli)
     assert done.code == 0, done.err
+    assert spoilt, "the attempt had no judge"
     (record,) = results(out)
     own, judges = record["efficiency"], record["judge_usage"]
     assert own["cost_unknown"] is True
