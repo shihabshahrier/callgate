@@ -246,9 +246,15 @@ pub(crate) async fn analyze(calls: &Calls, run_id: &str, code: &str) -> Result<D
         let sites = decided
             .into_iter()
             .filter(certain)
-            .map(|d| RefusingSite {
-                protected: d.protected,
-                item: item(d, &why, &policy_hash, &[]),
+            .map(|d| {
+                // Its positions and mappings are redacted as a request's
+                // are (#512).
+                let names = position_names(&d.site, positions.get(&d.site.tool));
+                let table = parameters.get(&d.site.tool).cloned().unwrap_or_default();
+                RefusingSite {
+                    protected: d.protected,
+                    item: item(d, names, table, &why, &policy_hash, &[]),
+                }
             })
             .collect();
         return Ok(Decided::Rejected { error, sites });

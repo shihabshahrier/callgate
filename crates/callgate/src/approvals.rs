@@ -391,18 +391,8 @@ pub(crate) fn refused_sites(
         .into_iter()
         .take(MAX_LISTED_SITES)
         .map(|refusing| {
-            let PlanItem {
-                asked,
-                site,
-                literal,
-                dynamic,
-            } = refusing.item;
-            let mut parts = [PlanItemSite {
-                site,
-                literal,
-                dynamic,
-            }];
-            let items = [asked];
+            let (asked, part) = PlanItemSite::of(refusing.item);
+            let (items, mut parts) = ([asked], [part]);
             // Arguments with anything to redact and no MAC key to bind them
             // by. `serve` never gets here (condition 4 of the read of #526):
             // `[journal] redact` or a server's secret makes
@@ -431,7 +421,7 @@ pub(crate) fn refused_sites(
                 run_id: run_id.to_owned(),
                 tool: asked.tool,
                 arguments,
-                args: args.filter(|_| literal),
+                args: args.filter(|_| part.literal),
                 code: if refusing.protected {
                     "protected_path"
                 } else {
@@ -448,9 +438,10 @@ pub(crate) fn refused_sites(
                     depends: part.site.depends,
                     bound: part.site.bound,
                     dynamic: part.dynamic,
-                    literal,
+                    literal: part.literal,
                     positional: array_of(&unnamed_json(&part.site.positional)),
                     mapping: array_of(&unnamed_json(&part.site.mapping)),
+                    redacted: part.redacted,
                 },
                 more: None,
             }
