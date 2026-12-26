@@ -78,6 +78,7 @@ async def _call_through_serve(callgate: Path, directory: Path, tool: str, argume
     return "".join(block.text for block in result.content if block.type == "text")
 
 
+@pytest.mark.serial  # #532: the Docker daemon
 def test_ben_002_mcp_universe_server_answers_through_callgate_in_c2(tmp_path: Path) -> None:
     """The ruling on #259 after #270: MCP-Universe's image keeps the suite's own
     ``mcp`` 1.13.1, and callgate, which now accepts that SDK's 2025-era

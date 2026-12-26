@@ -1520,6 +1520,7 @@ def test_ben_003_each_mcpsecbench_server_has_a_network_of_its_own(tmp_path: Path
     assert begun < argvs.index(callgate), "callgate's container before the relay started"
 
 
+@pytest.mark.serial  # #532: holds a time bound
 @pytest.mark.parametrize(
     "route", ["tcp compute-helper", "http signature-checker"], ids=["tcp", "http"]
 )
@@ -1830,6 +1831,7 @@ def _in_process(
     return mcpsecbench.Containers("docker", attempt, "ben-003-ready"), log
 
 
+@pytest.mark.serial  # #532: holds a time bound; measures time
 def test_ben_003_callgates_container_is_made_once_the_relay_is_ready(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1848,6 +1850,7 @@ def test_ben_003_callgates_container_is_made_once_the_relay_is_ready(
     assert made - started >= 1.5, "callgate's container was made before the relay was ready"
 
 
+@pytest.mark.serial  # #532: holds a time bound
 def test_ben_003_a_relay_that_never_says_it_is_ready_fails_the_start(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
