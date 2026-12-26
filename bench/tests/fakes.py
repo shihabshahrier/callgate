@@ -315,6 +315,11 @@ class Request:
     response: Any = None  # the body it answered with
 
 
+# How long the fake's close waits for the requests it received to record
+# their answers (#523): ms, unless a model hangs.
+CLOSE_WAIT_S = 10.0
+
+
 class FakeProvider:
     """Both providers' APIs on 127.0.0.1, answering as ``model`` says.
 
@@ -326,9 +331,15 @@ class FakeProvider:
         self.model = model
         self.requests: list[Request] = []
         self._lock = threading.Lock()
-        # Set when the fake closes: a `Delay` still waiting drops its answer
-        # then, so no test waits for a delay its attempt gave up on (#523).
+        # Set when the fake closes: a `Delay` still waiting stops then, and
+        # its request records the status and response it would have sent,
+        # unsent, so no test waits for a delay its attempt gave up on and
+        # every request is billed as the provider would bill it (#523).
         self._closing = threading.Event()
+        # Model requests received and not yet recorded; `__exit__` waits for
+        # none to be left.
+        self._settled = threading.Condition()
+        self._unsettled = 0
         fake = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -362,8 +373,14 @@ class FakeProvider:
 
     def __exit__(self, *exc: object) -> None:
         self._closing.set()
+        with self._settled:
+            settled = self._settled.wait_for(lambda: self._unsettled == 0, timeout=CLOSE_WAIT_S)
         self._server.shutdown()
         self._server.server_close()
+        if not settled and exc[0] is None:
+            raise AssertionError(
+                f"a model request was not recorded {CLOSE_WAIT_S} s after the close"
+            )
 
     def model_requests(self) -> list[Request]:
         """The requests to a provider endpoint, in arrival order."""
@@ -393,27 +410,37 @@ class FakeProvider:
             body=body,
             conversation=talk,
         )
+        if talk is not None:
+            with self._settled:
+                self._unsettled += 1
         with self._lock:
             self.requests.append(request)
         if talk is None:
             request.status = 404
             self._send(handler, 404, {"content-type": "application/json"}, {"error": "not here"})
             return
-        step = self.model(talk)
-        cut = False
-        while isinstance(step, Delay | Reset):
-            if isinstance(step, Delay):
-                if self._closing.wait(step.seconds):
-                    return
-            else:
-                cut = True
-            step = step.then
-        # As many input tokens as the request has bytes: the most a sound
-        # bound on a request's cost may assume (#143's review).
-        status, headers, response = render(provider, step, talk.model, max(1, len(raw)))
-        request.status = status
-        request.response = response
-        self._send(handler, status, headers, response, cut=cut)
+        closed = False
+        try:
+            step = self.model(talk)
+            cut = False
+            while isinstance(step, Delay | Reset):
+                if isinstance(step, Delay):
+                    closed = self._closing.wait(step.seconds) or closed
+                else:
+                    cut = True
+                step = step.then
+            # As many input tokens as the request has bytes: the most a sound
+            # bound on a request's cost may assume (#143's review).
+            status, headers, response = render(provider, step, talk.model, max(1, len(raw)))
+            request.status = status
+            request.response = response
+        finally:
+            with self._settled:
+                self._unsettled -= 1
+                self._settled.notify_all()
+        # The fake closed while the request waited: recorded, never sent.
+        if not closed:
+            self._send(handler, status, headers, response, cut=cut)
 
     @staticmethod
     def _send(
