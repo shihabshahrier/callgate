@@ -268,13 +268,15 @@ fn steps(base: &str, head: &str, xtask: &str, bench: bool, zizmor_online: bool) 
             None,
             &[],
         ));
-        // The real-run tests start `callgate serve` (EXE-003, #422).
+        // The real-run tests start `callgate serve` (EXE-003, #422). The
+        // script runs the tests not marked `serial` on several workers, then
+        // the `serial` ones on one (#532), as ci.yml's step does.
         let mut harness = command(
             "bench: harness tests",
             minutes(60),
-            "uv",
-            &["run", "--locked", "pytest", "-q"],
-            Some("bench"),
+            "bash",
+            &[".github/scripts/bench-harness-tests.sh"],
+            None,
             // The callgate the real-run tests drive (#142).
             &[("CALLGATE_BIN", "<target>/debug/callgate")],
         );
@@ -994,9 +996,9 @@ jobs:
         let steps = steps("<base>", "<head>", "xtask", true, true);
         let commands = ci_yml_commands();
         assert!(commands.len() >= 14, "found only {commands:#?} in ci.yml");
-        // A command two jobs run (`uv run --locked pytest -q`, in bench and
-        // in conformance) is paired in order: the nth in ci.yml with the nth
-        // step that runs it, so each is held to its own job's timeout.
+        // A command more than one job runs is paired in order: the nth in
+        // ci.yml with the nth step that runs it, so each is held to its own
+        // job's timeout.
         let mut paired = std::collections::BTreeSet::new();
         for ci in &commands {
             if RUNNER_SETUP.contains(&ci.command.as_str()) {
