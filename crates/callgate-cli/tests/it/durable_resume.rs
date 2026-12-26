@@ -1548,18 +1548,6 @@ async fn app_006_a_request_state_retry_resumes_the_stored_run_after_a_kill() {
         let asked = past_the_plan(&client, SEEDED).await;
         let (_, state) = the_request(&asked);
         let (_, run_id) = setup.one_pending().await;
-        if short_wait == "0s" {
-            // The answer comes on the short wait's timer, before the run's
-            // task has freed the row (#291's stress run; #405 removes this
-            // wait). With `5m` the run waits live and the kill within it is
-            // what the test is about, so it does not wait.
-            crate::approval_mcp::wait_until_stored_and_free(
-                &setup.path().join("journal.db"),
-                &run_id,
-                &asked,
-            )
-            .await;
-        }
         kill(child, client).await;
         assert_eq!(
             setup.received("refund"),
@@ -2074,16 +2062,7 @@ async fn app_006_a_tampered_or_reused_resume_state_is_refused() {
     let (child, client) = setup.serve_as(answering_client(), &[]).await;
     let asked = past_the_plan(&client, SEEDED).await;
     let (_, state) = the_request(&asked);
-    let (_, run_id) = setup.one_pending().await;
-    // The answer comes on the short wait's timer, before the run's task has
-    // freed the row; a stop then can close the journal first (#291's stress
-    // run, pass 86; #405 removes this wait).
-    crate::approval_mcp::wait_until_stored_and_free(
-        &setup.path().join("journal.db"),
-        &run_id,
-        &asked,
-    )
-    .await;
+    let _ = setup.one_pending().await;
     stop(child, client).await;
 
     let (child, client) = setup.serve_as(answering_client(), &[]).await;
@@ -2502,12 +2481,6 @@ async fn app_006_a_retry_as_serve_stops_keeps_its_answer_and_the_next_serve_repl
     }
     let (_, state) = the_request(&asked);
     let (approval, run_id) = setup.one_pending().await;
-    crate::approval_mcp::wait_until_stored_and_free(
-        &setup.path().join("journal.db"),
-        &run_id,
-        &asked,
-    )
-    .await;
     let peer = client.peer().clone();
     let approving = retry(execute(SEEDED), &state, approve());
     let retrying = tokio::spawn(async move { peer.call_tool_once(approving).await });
@@ -3399,14 +3372,6 @@ async fn app_006_a_request_state_retry_within_the_lease_is_told_to_retry_later()
     let asked = past_the_plan(&client, SEEDED).await;
     let (_, state) = the_request(&asked);
     let (_, run_id) = setup.one_pending().await;
-    // The answer comes on the short wait's timer, before the run's task has
-    // freed the row (#291's stress run; #405 removes this wait).
-    crate::approval_mcp::wait_until_stored_and_free(
-        &setup.path().join("journal.db"),
-        &run_id,
-        &asked,
-    )
-    .await;
     kill(child, client).await;
 
     let (child, client) = setup.serve_as(answering_client(), &[]).await;
@@ -5606,27 +5571,8 @@ async fn exe_006_a_2026_client_answers_two_requests_one_at_a_time() {
         let asked = past_the_plan(&client, TWO_ASKS).await;
         let (message_1, state_1) = the_request(&asked);
         assert_eq!(setup.pending().len(), 2, "{short_wait}");
-        let run_id = setup.pending()[0]["run_id"]
-            .as_str()
-            .expect("run_id")
-            .to_owned();
-        // With `0s` each answer comes on the short wait's timer, before the
-        // run's task has freed the row (#291's stress run; #405 removes
-        // these waits). With `5m` the run waits live, by design.
-        let free = |last: &rmcp::model::InputRequiredResult| {
-            let journal = setup.path().join("journal.db");
-            let run_id = run_id.clone();
-            let last = format!("{last:?}");
-            async move {
-                if short_wait == "0s" {
-                    crate::approval_mcp::wait_until_stored_and_free(&journal, &run_id, &last).await;
-                }
-            }
-        };
-        free(&asked).await;
         let second =
             input_required(once(&client, retry(execute(TWO_ASKS), &state_1, approve())).await);
-        free(&second).await;
         let (message_2, state_2) = the_request(&second);
         assert_ne!(state_1, state_2, "{short_wait}: the same request again");
         assert_ne!(message_1, message_2, "{short_wait}: the same request again");
@@ -5647,10 +5593,7 @@ async fn exe_006_a_2026_client_answers_two_requests_one_at_a_time() {
             "{short_wait}: a refund went out"
         );
         let state_2 = match again {
-            rmcp::model::CallToolResponse::InputRequired(asked) => {
-                free(&asked).await;
-                the_request(&asked).1
-            }
+            rmcp::model::CallToolResponse::InputRequired(asked) => the_request(&asked).1,
             _ => state_2,
         };
         let done = complete(once(&client, retry(execute(TWO_ASKS), &state_2, approve())).await);
@@ -5685,32 +5628,8 @@ async fn exe_006_a_2026_client_declines_one_and_approves_the_other() {
         } else {
             "a"
         };
-        let run_id = setup.pending()[0]["run_id"]
-            .as_str()
-            .expect("run_id")
-            .to_owned();
-        if short_wait == "0s" {
-            // The stopped call ends once its run is stored and free. The
-            // journal's `suspended` is written in `conclude`, before the
-            // row is freed, so it is not enough (#291's stress run; #405
-            // removes this wait).
-            crate::approval_mcp::wait_until_stored_and_free(
-                &setup.path().join("journal.db"),
-                &run_id,
-                &asked,
-            )
-            .await;
-        }
         let next = once(&client, retry(execute(TWO_ASKS), &state_1, k4_decline())).await;
         let second = input_required(next);
-        if short_wait == "0s" {
-            crate::approval_mcp::wait_until_stored_and_free(
-                &setup.path().join("journal.db"),
-                &run_id,
-                &second,
-            )
-            .await;
-        }
         let (_, state_2) = the_request(&second);
         assert!(refunded(&setup).is_empty(), "{short_wait}");
         let done = complete(once(&client, retry(execute(TWO_ASKS), &state_2, approve())).await);
@@ -7120,12 +7039,16 @@ async fn app_006_a_teardown_past_its_bound_answers_the_client_and_is_counted() {
         "the row lost its lease while its teardown was held: {held_lease:?}"
     );
     release_stage(&holds, "run_teardown");
-    crate::approval_mcp::wait_until_stored_and_free(
-        &setup.path().join("journal.db"),
-        &run_id,
-        &asked,
-    )
-    .await;
+    // Told before the row was free, by design here: the retry waits for the
+    // released teardown to free it, or it is told `run_resuming`.
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while live_until(setup.path(), &run_id).await != Some(0) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the row was not freed in 20 s after the teardown was released"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     let (_, state) = the_request(&asked);
     let resumed = complete(once(&client, retry(execute(SEEDED), &state, approve())).await);
     stop(child, client).await;

@@ -4385,12 +4385,6 @@ async fn app_002_i2_a_one_call_resume_landing_after_the_stop_began_claims_nothin
         let id = pending[0]["id"].as_str().expect("an id").to_owned();
         let run = pending[0]["run_id"].as_str().expect("a run id").to_owned();
         setup.suspended(&run).await;
-        crate::approval_mcp::wait_until_stored_and_free(
-            &setup.path().join("journal.db"),
-            &run,
-            &asked,
-        )
-        .await;
         let peer = client.peer().clone();
         let approving = retry(direct_refund("o-1"), &state, approve());
         let landing = tokio::spawn(async move { peer.call_tool_once(approving).await });

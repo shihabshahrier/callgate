@@ -378,12 +378,6 @@ impl Setup {
             tokio::time::sleep(Duration::from_millis(20)).await;
         };
         pool.close().await;
-        crate::approval_mcp::wait_until_stored_and_free(
-            &self.path().join("journal.db"),
-            &run_id,
-            &message,
-        )
-        .await;
         (run_id, approval_id, state)
     }
 
