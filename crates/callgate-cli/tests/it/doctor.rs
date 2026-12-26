@@ -2218,3 +2218,195 @@ async fn gat_006_doctor_takes_a_preset_without_a_warning() {
         "the preset is not named: {policy}"
     );
 }
+
+/// EXE-005 (C1 of the architect's review of #251): `doctor` starts the
+/// type checker as `serve` starts it and checks a trivial script with it,
+/// in the sandbox check. Its path and the time it took are in the
+/// details. One that does not start leaves every script unchecked (they
+/// still run, and the gate still checks every call), so the sandbox check
+/// warns, naming why, with the fix.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exe_005_doctor_starts_the_type_checker_as_serve_does() {
+    let setup = Setup::new().await;
+    setup.healthy();
+    setup.wired();
+    let (run, checks) = setup.report(&[]);
+    assert_eq!(run.code, Some(0), "{}\n{}", run.stdout, run.stderr);
+    let sandbox = check(&checks, "sandbox");
+    assert_eq!(sandbox["status"], "ok", "{sandbox}");
+    assert!(
+        sandbox["details"]["type_checker"]
+            .as_str()
+            .is_some_and(|path| path.ends_with("callgate-typecheck")),
+        "the type checker's path is not in the details: {sandbox}"
+    );
+    assert!(
+        sandbox["details"]["type_check_ms"].is_u64(),
+        "the type check's time is not in the details: {sandbox}"
+    );
+
+    // One that exits at once: a warning, with why and the fix.
+    let broken = setup.project.path().join("broken-typecheck");
+    std::fs::write(&broken, "#!/bin/sh\nexit 1\n").expect("script");
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&broken, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+    let (run, checks) = setup.report(&[("CALLGATE_TYPECHECK", &broken.display().to_string())]);
+    assert_eq!(run.code, Some(0), "a warning fails nothing: {}", run.stderr);
+    let sandbox = check(&checks, "sandbox");
+    assert_eq!(sandbox["status"], "warn", "{sandbox}");
+    let message = sandbox["message"].as_str().expect("message");
+    assert!(
+        message.contains("the type checker, callgate-typecheck, did not start")
+            && message.contains("scripts run unchecked"),
+        "{message}"
+    );
+    assert!(
+        sandbox["fix"]
+            .as_str()
+            .is_some_and(|fix| fix.contains("CALLGATE_TYPECHECK")),
+        "{sandbox}"
+    );
+}
+
+/// #490 (the ruling's `doctor` line): a stdio mock named `name` with one
+/// tool, `ping`, and `extra` scenario fields (`list_result`, `revision`).
+fn listed_mock(name: &str, extra: Value) -> StdioMock {
+    let mut definition = json!({
+        "name": name,
+        "tools": [{"name": "ping", "description": "Answers pong.",
+                   "inputSchema": {"type": "object"}}],
+        "responses": {"ping": {"text": "pong"}}
+    });
+    if let (Some(base), Value::Object(more)) = (definition.as_object_mut(), extra) {
+        base.extend(more);
+    }
+    StdioMock::new(&Scenario::from_json(&definition.to_string()).expect("a scenario"))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dx_005_doctor_notes_a_server_listed_on_every_request() {
+    // The ruling on #490: in the `servers` check, a server whose listing
+    // came with `ttlMs: 0`, sent (`zeroed`) or filled by rmcp on 2026-07-28
+    // (`filled`), and that has no `listing_ttl_min`, gets a note on its
+    // line: it is listed again on every request, and `listing_ttl_min`
+    // keeps its listing. The check's status is unchanged. No note for a
+    // server with the key (`keyed`), with a `ttlMs` above 0 (`hinted`), or
+    // with none on 2025-11-25, which is kept to the cap (`legacy`).
+    //
+    // In `--json` the note is a field of the server's entry; the proposed
+    // name is `listed_on_every_request`, `true` on a noted entry. The test
+    // takes a missing field or `false` as no note.
+    let setup = Setup::new().await;
+    let servers = [
+        (
+            "zeroed",
+            listed_mock("zeroed", json!({"list_result": {"ttlMs": 0}})),
+            "",
+        ),
+        ("filled", listed_mock("filled", json!({})), ""),
+        (
+            "keyed",
+            listed_mock("keyed", json!({"list_result": {"ttlMs": 0}})),
+            "listing_ttl_min = \"10m\"\n",
+        ),
+        (
+            "hinted",
+            listed_mock("hinted", json!({"list_result": {"ttlMs": 600_000}})),
+            "",
+        ),
+        (
+            "legacy",
+            listed_mock("legacy", json!({"revision": "2025-11-25"})),
+            "",
+        ),
+    ];
+    let entries: String = servers
+        .iter()
+        .map(|(name, mock, keys)| {
+            let args: Vec<String> = mock.args().iter().map(|a| format!("{a:?}")).collect();
+            format!(
+                "[server.{name}]\ncommand = {:?}\nargs    = [{}]\n{keys}\n",
+                mock.program().display().to_string(),
+                args.join(", ")
+            )
+        })
+        .collect();
+    let tools: Vec<String> = servers
+        .iter()
+        .map(|(name, _, _)| format!("\"{name}.ping\""))
+        .collect();
+    let path = setup.home.path().join(".config/callgate/callgate.toml");
+    std::fs::create_dir_all(path.parent().expect("a directory")).expect("the directory");
+    setup.config_at(
+        &path,
+        &entries,
+        &format!(
+            "[[rule]]\nid      = \"reads\"\ntools   = [{}]\nverdict = \"allow\"\n",
+            tools.join(", ")
+        ),
+    );
+    let noted = ["zeroed", "filled"];
+
+    // `--json`: the field on each answering server's entry.
+    let (_run, checks) = setup.report(&[]);
+    let check = check(&checks, "servers").clone();
+    assert_eq!(
+        check["status"], "ok",
+        "the note changed the status: {check:#}"
+    );
+    for (name, _, _) in &servers {
+        let entry = check["details"]["servers"]
+            .as_array()
+            .and_then(|all| all.iter().find(|e| e["name"] == *name))
+            .unwrap_or_else(|| panic!("no entry for {name}: {check:#}"));
+        assert_eq!(entry["status"], "ok", "{name}: {entry}");
+        let field = &entry["listed_on_every_request"];
+        if noted.contains(name) {
+            assert_eq!(field, &json!(true), "{name} is not noted: {entry}");
+        } else {
+            assert!(
+                field.is_null() || field == &json!(false),
+                "{name} is noted: {entry}"
+            );
+        }
+    }
+
+    // Text: the note is on the server's part of the `servers` line, the
+    // part from its name to the next server's.
+    let run = setup.doctor(&["--timeout", "2s"], &[]);
+    let line = run
+        .stdout
+        .lines()
+        .find(|line| line.split_whitespace().nth(1) == Some("servers"))
+        .unwrap_or_else(|| panic!("no servers line: {}", run.stdout))
+        .to_owned();
+    assert!(line.starts_with("ok "), "{line}");
+    let mut starts: Vec<(usize, &str)> = servers
+        .iter()
+        .map(|(name, _, _)| {
+            let at = line
+                .find(&format!("{name} ("))
+                .unwrap_or_else(|| panic!("{name} is not on the servers line: {line}"));
+            (at, *name)
+        })
+        .collect();
+    starts.sort_unstable();
+    for (index, (at, name)) in starts.iter().enumerate() {
+        let end = starts.get(index + 1).map_or(line.len(), |(next, _)| *next);
+        let part = &line[*at..end];
+        if noted.contains(name) {
+            assert!(
+                part.contains("listing_ttl_min") && part.contains("every request"),
+                "{name} has no note: {part:?}\n{line}"
+            );
+        } else {
+            assert!(
+                !part.contains("listing_ttl_min") && !part.contains("every request"),
+                "{name} is noted: {part:?}\n{line}"
+            );
+        }
+    }
+}

@@ -87,6 +87,11 @@ pub enum Status {
     /// to be ended by `serve` when it next sees it (APP-006; Q6 on #280).
     /// Derived when the journal is read.
     Expired,
+    /// A stored run one of whose requests is closed, not yet ended: another
+    /// of its requests is missing from the store, and a claimer that began
+    /// to end it stopped (#462). The next claimer ends it. Derived when the
+    /// journal is read.
+    Closed,
     /// A stored run that went on after its approval (live, or resumed),
     /// past its claim's lease with no end: callgate stopped mid-way, and
     /// `resume_run` continues it (APP-006; A2 of the review of #280).
@@ -105,10 +110,11 @@ impl Status {
         Status::Abandoned,
         Status::Interrupted,
         Status::Expired,
+        Status::Closed,
     ];
 
     /// `ok`, `error`, `denied`, `waiting`, `running`, `abandoned`,
-    /// `interrupted` or `expired`.
+    /// `interrupted`, `expired` or `closed`.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Ok => "ok",
@@ -119,6 +125,7 @@ impl Status {
             Self::Abandoned => "abandoned",
             Self::Interrupted => "interrupted",
             Self::Expired => "expired",
+            Self::Closed => "closed",
         }
     }
 
@@ -359,9 +366,14 @@ pub struct Detail {
     /// Grant rows its calls read that failed their seal (R7 of the
     /// re-check of #289): each `grant_invalid` record, its time as RFC 3339.
     pub grants_invalid: Vec<Value>,
+    /// Its `type_check` record, its time as RFC 3339, when its script ran
+    /// without its type check (EXE-005): `{"state": "unchecked", "cause"}`.
+    pub type_check: Option<Value>,
     /// Its changes of state (APP-001, APP-006): each `run_state` record,
-    /// its time as RFC 3339. None for a run that never asked and had no
-    /// plan preview.
+    /// its time as RFC 3339. A script run's start with `analyzing`, its
+    /// plan and type check, with an approval channel or none (E2 of the
+    /// architect's review of #251); a one-call run that never asked has
+    /// none.
     pub states: Vec<Value>,
     /// The resubmissions that joined it while it waited (#341, criterion
     /// 7): each `{"at_ms", "conversation"}`, the conversation as the store
@@ -483,6 +495,10 @@ impl Detail {
             }
             if let Some(plan) = &self.plan {
                 fields.insert("plan".into(), plan.clone());
+            }
+            // EXE-005: a script that ran without its type check says why.
+            if let Some(type_check) = &self.type_check {
+                fields.insert("type_check".into(), type_check.clone());
             }
             // EXE-003, #409: the limit that stopped it, as the text view's
             // ` (limit: …)` names it; no field when none did.
@@ -687,6 +703,7 @@ fn detail(summary: Summary, entries: &[Entry], unknown: usize) -> Detail {
     let mut approvals_invalid = Vec::new();
     let mut grants_invalid = Vec::new();
     let mut grants = Vec::new();
+    let mut type_check = None;
     let mut states = Vec::new();
     for entry in entries {
         let data = &entry.data;
@@ -744,6 +761,7 @@ fn detail(summary: Summary, entries: &[Entry], unknown: usize) -> Detail {
             EntryKind::ApprovalInvalid => approvals_invalid.push(with_times(data)),
             EntryKind::Grant => grants.push(with_times(data)),
             EntryKind::GrantInvalid => grants_invalid.push(with_times(data)),
+            EntryKind::TypeCheck => type_check = Some(with_times(data)),
             EntryKind::RunState => states.push(with_times(data)),
             EntryKind::RunStarted
             | EntryKind::RunFinished
@@ -786,6 +804,7 @@ fn detail(summary: Summary, entries: &[Entry], unknown: usize) -> Detail {
         approvals_invalid,
         grants,
         grants_invalid,
+        type_check,
         states,
         joined: Vec::new(),
         state,
@@ -795,7 +814,7 @@ fn detail(summary: Summary, entries: &[Entry], unknown: usize) -> Detail {
 
 /// A record's data with each `<name>_ms` time as an RFC 3339 `<name>`, as
 /// `runs show` shows times: `at_ms` as `at`, `expires_at_ms` as
-/// `expires_at`.
+/// `expires_at`, and a type check pause's `until_ms` as `until`.
 fn with_times(data: &Value) -> Value {
     let Value::Object(fields) = data else {
         return data.clone();
@@ -803,7 +822,9 @@ fn with_times(data: &Value) -> Value {
     let mut shown = Map::new();
     for (key, value) in fields {
         match (key.strip_suffix("_ms"), value.as_u64()) {
-            (Some(name), Some(ms)) if matches!(name, "at" | "expires_at") => {
+            // `until_ms`: when a type check pause was to end (A-7 of the
+            // delta read of #251, the ruling 8043458653).
+            (Some(name), Some(ms)) if matches!(name, "at" | "expires_at" | "until") => {
                 shown.insert(name.to_owned(), json!(rfc3339(ms)));
             }
             // A run grant has no expiry: it ends with its run (APP-004).

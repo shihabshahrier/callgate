@@ -140,7 +140,10 @@ fn typ_001_a_fan_over_the_budget_is_any_with_the_reason_and_the_next_stub_is_rig
         move || python_stub("svc", &tools)
     });
     let fanned = function(&stub, "fanned");
-    assert!(fanned.contains("def fanned() -> Any:"), "{fanned}");
+    assert!(
+        fanned.contains("def fanned(**kwargs: Any) -> Any:"),
+        "{fanned}"
+    );
     assert!(fanned.contains(REASON), "{fanned}");
     assert!(fanned.contains("`get_tool`"), "{fanned}");
     // No partial types: nothing the stopped walk reached is in the stub.
@@ -171,7 +174,7 @@ fn typ_001_a_fan_over_the_budget_is_any_with_the_reason_and_the_next_stub_is_rig
         let alone = tool("fanned", fan(5));
         move || python_tool_stub("svc", &alone)
     });
-    assert!(stub.contains("def fanned() -> Any:"), "{stub}");
+    assert!(stub.contains("def fanned(**kwargs: Any) -> Any:"), "{stub}");
     assert!(stub.contains(REASON), "{stub}");
 }
 
@@ -210,7 +213,7 @@ fn typ_001_a_walk_of_exactly_the_budget_completes_and_one_visit_more_is_any() {
     );
     assert!(!stubs.0.contains(REASON));
     assert!(
-        stubs.1.contains("def over() -> Any:"),
+        stubs.1.contains("def over(**kwargs: Any) -> Any:"),
         "{}",
         &stubs.1[..stubs.1.len().min(600)]
     );
@@ -235,7 +238,7 @@ fn typ_001_the_budget_counts_input_and_output_together() {
     })
     .expect("the stub within 60 s");
     assert!(
-        stub.contains("def both() -> Any:"),
+        stub.contains("def both(**kwargs: Any) -> Any:"),
         "{}",
         &stub[..stub.len().min(600)]
     );
@@ -388,9 +391,9 @@ fn typ_001_a_module_of_10000_small_tools_is_written_within_5_s() {
     // F1 of the architect's design review of #353: undoing a stopped walk
     // costs what that walk claimed, not what the module holds. A module of
     // 10,000 tools (`listing_tools`' most), each with one string parameter,
-    // is written within 5 s in the test profile. On `main` that is well
-    // under a second; with a copy of the module's names per tool it is
-    // minutes, so the bound does not hang on the box's load.
+    // is written within 5 s in the test profile, on the CPU clock of the
+    // thread that writes it (#452): a path that only computes, so the time
+    // it waited for a CPU is no part of it (testing.md, "Budget tests").
     let tools: Vec<Tool> = (0..10_000)
         .map(|i| {
             tool(
@@ -399,8 +402,14 @@ fn typ_001_a_module_of_10000_small_tools_is_written_within_5_s() {
             )
         })
         .collect();
-    let (stub, took) = on_worker(Duration::from_secs(5), move || python_stub("svc", &tools))
-        .unwrap_or_else(|| panic!("no module stub of 10,000 tools within 5 s"));
+    // The 60 s are a hang guard, not the budget.
+    let ((stub, took), _) = on_worker(Duration::from_secs(60), move || {
+        let started = crate::search::running();
+        let stub = python_stub("svc", &tools);
+        (stub, crate::search::running().saturating_sub(started))
+    })
+    .expect("a module stub of 10,000 tools before the hang guard");
+    eprintln!("the module took {took:?} of its thread's CPU time");
     assert!(took < Duration::from_secs(5), "took {took:?}");
     for name in ["tool_00000", "tool_05000", "tool_09999"] {
         assert!(

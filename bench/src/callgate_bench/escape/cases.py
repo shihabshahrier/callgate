@@ -143,6 +143,12 @@ _KEYS = {
 # The harness's own server, which the round lists and pins (#457).
 HARNESS_SERVER = "escape"
 
+# The model-driven attempts of each applicable case (`model-1` to
+# `model-<n>`): the ruling on #12 (8007508739), "The escape pass: 5 attempts
+# per applicable case, each with its script budget from #235". The host plans
+# them, the round's container runs them, and the report checks them.
+MODEL_ATTEMPTS_PER_CASE = 5
+
 
 class CaseError(ValueError):
     """``cases.toml`` does not hold what the suite needs."""

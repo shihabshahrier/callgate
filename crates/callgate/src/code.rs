@@ -35,8 +35,8 @@ use serde_json::{Value, json};
 
 use crate::approvals::{Replay, Resume};
 use crate::calls::{
-    Calls, Retried, Shaper, dispatch_error, not_allowed, not_listed, quarantined_tool, quotable,
-    unknown_tool,
+    Calls, Retried, Shaper, bare_name_next, code_mode_how, dispatch_error, not_allowed, not_listed,
+    quarantined_tool, quotable, unknown_tool,
 };
 use crate::listing::Lookup;
 use crate::outputs::Scope;
@@ -224,10 +224,18 @@ impl CodeMode {
             return calls.reject(MODE, name, call_arguments, &error, from).await;
         }
         let Some((server, tool)) = self.route(name) else {
+            // A bare tool name names the call it meant (the comments on #228).
+            let offering = calls.offering(name).await;
+            let next = bare_name_next(
+                name,
+                &offering,
+                |server, tool, _| format!("{server}.{tool}"),
+                code_mode_how,
+            );
             let error = unknown_tool(
                 name,
                 "Tool names have the form `server.tool`, with a server callgate knows.",
-                NEXT,
+                next.as_deref().unwrap_or(NEXT),
             );
             return calls.reject(MODE, name, call_arguments, &error, from).await;
         };
@@ -413,6 +421,16 @@ impl Resume for CodeMode {
         self.scripts.stores(run_id).await
     }
 
+    async fn unknown_end(
+        &self,
+        run_id: &str,
+        approval_id: &str,
+        from: &CallContext,
+    ) -> Option<CallToolResult> {
+        let answer = crate::script::unknown_end(&self.calls, run_id, approval_id, from).await?;
+        Some(self.calls.secrets().result(answer))
+    }
+
     async fn claim(&self, run_id: &str, approval_id: &str) -> Option<Replay> {
         // A run task from before the claim to the replay's end; none starts
         // once `serve`'s stop has begun, and nothing is claimed then (#383,
@@ -431,6 +449,9 @@ impl Resume for CodeMode {
                 let _task = task;
                 let answer = match claimed {
                     Ok(claimed) => {
+                        if let Some(waits) = from.stored_waits() {
+                            waits.set_has_run(true);
+                        }
                         mode.scripts
                             .replay(&mode.calls, claimed, &from, &mode)
                             .await

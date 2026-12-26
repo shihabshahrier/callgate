@@ -157,6 +157,23 @@ fn charge_rows(
     (states, Some(rows))
 }
 
+/// A pause of `serve`'s type checks, as the newest `unavailable` record
+/// shows it ([`JournalReader::latest_type_check_pause`]). A record from
+/// before the pause was recorded has none of its fields.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PauseSeen {
+    /// The run whose script was refused a check.
+    pub run_id: String,
+    /// Failures in a row when it was refused.
+    pub failures: Option<u64>,
+    /// Why checks were paused: `start_failed`, `budget` or `crash`.
+    pub reason: Option<String>,
+    /// When the pause was to end, by the host's clock.
+    pub until_ms: Option<u64>,
+    /// Whether a script run started after the record was checked.
+    pub checked_since: bool,
+}
+
 /// A store failed to read or write.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoreError {
@@ -759,6 +776,8 @@ impl SqliteStore {
         crate::conversations::add_columns(&pool, "suspended", crate::suspended::ADDED).await?;
         crate::conversations::add_columns(&pool, "approval_spends", crate::approvals::ADDED)
             .await?;
+        crate::conversations::add_columns(&pool, "approvals", crate::approvals::APPROVALS_ADDED)
+            .await?;
         crate::conversations::add_columns(&pool, "wal_restart", crate::checkpoint::ADDED).await?;
         let shared = if serving {
             Some(Arc::new(Shared::open(wal_path(path), &options).await?))
@@ -948,7 +967,13 @@ macro_rules! suspended_count {
                                           WHERE run_id = s.run_id) AS r
                  LEFT JOIN approvals AS a ON a.approval_id = r.approval_id
                  WHERE a.approval_id IS NULL
-                    OR (a.state IN ('pending', 'approved') AND a.expires_at_ms > ?1))",
+                    OR (a.state IN ('pending', 'approved') AND a.expires_at_ms > ?1))
+               AND NOT EXISTS (
+                 SELECT 1 FROM (SELECT approval_id FROM suspended WHERE run_id = s.run_id
+                                UNION ALL SELECT approval_id FROM suspended_requests
+                                          WHERE run_id = s.run_id) AS r
+                 JOIN approvals AS a ON a.approval_id = r.approval_id
+                 WHERE a.state = 'closed')",
             run_not_ended!()
             $(, $and)?
         )
@@ -1130,6 +1155,7 @@ macro_rules! runs_query {
         -- last claimer journaled, and reads as its requests stand.
         WHEN row_open AND row_claimed AND row_lease <= ?1 THEN 'interrupted'
         WHEN row_open AND row_claimed THEN 'running'
+        WHEN row_open AND request_state = 'closed' THEN 'closed'
         WHEN row_open AND request_state = 'denied' THEN 'denied'
         WHEN row_open
             AND (request_state = 'expired'
@@ -1139,6 +1165,9 @@ macro_rules! runs_query {
         -- sees it; until then it is shown as it will end, derived from the
         -- request in the same file (Q6 on #280). A run stored while it
         -- waits for its plan is one (#397): it has a stored row.
+        WHEN (run_state IN ('awaiting_call_approval', 'suspended')
+              OR (run_state = 'awaiting_plan_approval' AND request_state IS NOT NULL))
+            AND request_state = 'closed' THEN 'closed'
         WHEN (run_state IN ('awaiting_call_approval', 'suspended')
               OR (run_state = 'awaiting_plan_approval' AND request_state IS NOT NULL))
             AND request_state = 'denied' THEN 'denied'
@@ -1203,7 +1232,8 @@ async fn pause_between_reads() {
 
 /// Each stored run's requests, from the `suspended`, `suspended_requests`
 /// and `approvals` tables, as one state (Q6 on #280; K4 of the review of
-/// #285): `pending` while any is open at `?1`; else `approved` when any
+/// #285): `closed` when any is, since the run then ends whatever the others
+/// say (#462); else `pending` while any is open at `?1`; else `approved` when any
 /// approval can still be used at `?1`, since a resume replays the run; else
 /// `denied` when any was; else `expired`, an approval past its expiry
 /// included (F3 of the re-check of #285). A run with one request reads as
@@ -1214,6 +1244,7 @@ macro_rules! stored_requests {
     () => {
         "LEFT JOIN (SELECT r.run_id,
                 CASE
+                    WHEN SUM(a.state = 'closed') > 0 THEN 'closed'
                     WHEN SUM(a.approval_id IS NULL
                              OR (a.state = 'pending' AND a.expires_at_ms > ?1)) > 0 THEN 'pending'
                     WHEN SUM(a.state = 'approved' AND a.expires_at_ms > ?1) > 0 THEN 'approved'
@@ -1629,6 +1660,55 @@ impl JournalReader {
     /// not one. A journal from before the store of suspended runs has none.
     pub async fn suspended_runs(&self, now_ms: u64) -> Result<u64, StoreError> {
         self.count_suspended(now_ms, false).await
+    }
+
+    /// The newest `type_check` record of a script refused while `serve`'s
+    /// checks were paused (`unavailable`), with the pause it carries, and
+    /// whether a script run started after it was checked: one whose run
+    /// has no `type_check` record of an unchecked script, so a partly
+    /// checked one counts (D-3) (A-7 of the delta read of #251, the
+    /// architect's ruling 8043458653), which a script refused before its
+    /// check (by its plan) is too, so the report errs towards ending. A
+    /// one-call run is no script run.
+    /// `None` when the journal holds no such record.
+    pub async fn latest_type_check_pause(&self) -> Result<Option<PauseSeen>, StoreError> {
+        // The record's run, its failures, reason and end of the pause, and
+        // whether a script run after it was checked.
+        type PauseRow = (String, Option<i64>, Option<String>, Option<i64>, i64);
+        let row: Option<PauseRow> = sqlx::query_as(
+            "SELECT t.run_id,
+                        json_extract(t.data, '$.failures'),
+                        json_extract(t.data, '$.reason'),
+                        json_extract(t.data, '$.until_ms'),
+                        EXISTS (SELECT 1 FROM journal_entries AS r
+                                WHERE r.kind = 'run_started' AND r.rowid > t.rowid
+                                  AND COALESCE(json_extract(r.data, '$.mode'), '')
+                                      NOT IN ('direct', 'passthrough')
+                                  AND NOT EXISTS (SELECT 1 FROM journal_entries AS u
+                                                  WHERE u.run_id = r.run_id
+                                                    AND u.kind = 'type_check'
+                                                    AND json_extract(u.data, '$.state')
+                                                        = 'unchecked'))
+                 FROM journal_entries AS t
+                 WHERE t.kind = 'type_check'
+                   AND json_extract(t.data, '$.cause') = 'unavailable'
+                 ORDER BY t.rowid DESC LIMIT 1",
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(sql)?;
+        Ok(
+            row.map(|(run_id, failures, reason, until_ms, checked)| PauseSeen {
+                run_id,
+                failures: failures.and_then(|n| u64::try_from(n).ok()),
+                // A closed list: anything else is not shown.
+                reason: reason.filter(|reason| {
+                    matches!(reason.as_str(), "start_failed" | "budget" | "crash")
+                }),
+                until_ms: until_ms.and_then(|n| u64::try_from(n).ok()),
+                checked_since: checked != 0,
+            }),
+        )
     }
 
     /// [`suspended_runs`](Self::suspended_runs), counting only script runs

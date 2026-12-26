@@ -14,8 +14,8 @@ use serde_json::Value;
 use crate::approvals::{Replay, Resume};
 use crate::calling::CallingMode;
 use crate::calls::{
-    Calls, Retried, Shaper, dispatch_error, not_allowed, not_listed, quarantined_tool, quotable,
-    unknown_tool,
+    Calls, Retried, Shaper, Ways, bare_name_next, code_mode_how, dispatch_error, not_allowed,
+    not_listed, quarantined_tool, quotable, unknown_tool,
 };
 use crate::listing::Lookup;
 use crate::outputs::{Outputs, Scope};
@@ -174,6 +174,16 @@ impl Resume for Passthrough {
         None
     }
 
+    async fn unknown_end(
+        &self,
+        run_id: &str,
+        approval_id: &str,
+        from: &CallContext,
+    ) -> Option<CallToolResult> {
+        let answer = crate::script::unknown_end(&self.calls, run_id, approval_id, from).await?;
+        Some(self.calls.secrets().result(answer))
+    }
+
     async fn claim(&self, run_id: &str, approval_id: &str) -> Option<Replay> {
         let suspensions = Arc::clone(self.calls.suspensions()?);
         // A run task from before the claim to the call's end, as a script's
@@ -191,6 +201,9 @@ impl Resume for Passthrough {
                 let _task = task;
                 let answer = match claimed {
                     Ok(row) => {
+                        if let Some(waits) = from.stored_waits() {
+                            waits.set_has_run(true);
+                        }
                         direct
                             .calls
                             .send_claimed(&suspensions, row, &from, None, &direct)
@@ -204,7 +217,42 @@ impl Resume for Passthrough {
     }
 }
 
+/// How a direct tool's bare-name hint names a tool (A-1 of the delta read
+/// of #251): a hint names only a way that works from where it is given.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Hint {
+    /// By its direct name, `server__tool`: a tool that can be called
+    /// directly, and in `hybrid` one `[expose] direct` lists.
+    Direct,
+    /// As code mode names it, `server.tool`, with `call_tool`, from a
+    /// script or either: in `hybrid` only, which offers both, a tool with
+    /// no direct name there.
+    CodeMode(Ways),
+}
+
 impl Passthrough {
+    /// How each of `offering`'s servers' tool `bare` is hinted, in order:
+    /// by its direct name where that name works, else, in `hybrid`, as
+    /// code mode names it. Passthrough offers no scripts, so its offering
+    /// holds only tools that can be called directly, each by its name.
+    fn hints(&self, offering: Vec<(String, Ways)>, bare: &str) -> Vec<(String, Hint)> {
+        let modes = self.calls.modes();
+        offering
+            .into_iter()
+            .filter_map(|(server, ways)| {
+                let named = !self.hybrid || modes.named_direct(&format!("{server}.{bare}"));
+                let hint = if ways.direct && named {
+                    Hint::Direct
+                } else if self.hybrid {
+                    Hint::CodeMode(ways)
+                } else {
+                    return None;
+                };
+                Some((server, hint))
+            })
+            .collect()
+    }
+
     /// The answer to one call, before redaction.
     async fn answer(&self, request: CallToolRequestParams, from: &CallContext) -> CallToolResult {
         let name = request.name.as_ref();
@@ -214,10 +262,26 @@ impl Passthrough {
             .split_once(SEPARATOR)
             .filter(|(server, tool)| !server.is_empty() && !tool.is_empty())
         else {
+            // A bare tool name names the call it meant (the comments on
+            // #228), by a way that works from here only (A-1 of the delta
+            // read of #251).
+            let hints = self.hints(calls.offering(name).await, name);
+            let next = bare_name_next(
+                name,
+                &hints,
+                |server, tool, hint| match hint {
+                    Hint::Direct => format!("{server}{SEPARATOR}{tool}"),
+                    Hint::CodeMode(_) => format!("{server}.{tool}"),
+                },
+                |hint| match hint {
+                    Hint::Direct => "",
+                    Hint::CodeMode(ways) => code_mode_how(ways),
+                },
+            );
             let error = unknown_tool(
                 name,
                 "Passthrough tool names have the form `<server>__<tool>`.",
-                NEXT,
+                next.as_deref().unwrap_or(NEXT),
             );
             return calls.reject(MODE, name, arguments, &error, from).await;
         };

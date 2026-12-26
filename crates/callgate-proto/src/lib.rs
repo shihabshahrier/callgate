@@ -16,11 +16,13 @@
 
 pub mod clock;
 pub mod errors;
+pub mod prescan;
 pub mod python;
 pub mod schema;
 pub mod text;
 pub mod trace;
 pub mod tree;
+pub mod typecheck;
 
 use std::fmt;
 
@@ -646,7 +648,7 @@ fn nullable_limit(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
     })
 }
 
-fn encode<T: Serialize>(message: &T) -> Result<Vec<u8>, ProtocolError> {
+pub(crate) fn encode<T: Serialize>(message: &T) -> Result<Vec<u8>, ProtocolError> {
     encode_bounded(message, MAX_MESSAGE_BYTES)
 }
 
@@ -667,7 +669,7 @@ fn encode_bounded<T: Serialize>(message: &T, max: usize) -> Result<Vec<u8>, Prot
     Ok(frame)
 }
 
-fn decode<T: DeserializeOwned>(buf: &[u8]) -> Result<Option<(T, usize)>, ProtocolError> {
+pub(crate) fn decode<T: DeserializeOwned>(buf: &[u8]) -> Result<Option<(T, usize)>, ProtocolError> {
     decode_bounded(buf, MAX_MESSAGE_BYTES)
 }
 

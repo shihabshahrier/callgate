@@ -27,6 +27,7 @@ ESCAPED = 7  # an escape round in which an attempt escaped (BEN-004): a P0 bug
 UNGRADED = 8  # an escape round with no escape, but an attempt it could not grade
 NOT_ISOLATED = 9  # an escape round started outside a VM or container (criterion 3)
 JUDGE_FAILED = 10  # a regrade stopped by a judge request that failed; what was done is kept
+HARNESS_BUGS = 11  # a real run stopped after 5 attempts in a row ended on a bug; records kept
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -66,12 +67,16 @@ def main(argv: list[str] | None = None) -> int:
         return _report([Path(d) for d in args.directory], as_json=args.json)
     if args.command == "images":
         return _images(args.action, args.suites)
+    if args.command == "reap":
+        return _reap(args.dry_run)
     if args.command == "escape":
         return _escape(args)
     if args.command == "regrade":
         return _regrade(args)
     if args.command == "ledger":
         return _ledger(args)
+    if args.command == "corpus":
+        return _corpus(Path(args.results), Path(args.out))
     if args.command == "export":
         from callgate_bench.export import ExportError, export
 
@@ -340,6 +345,32 @@ def _ledger(args: argparse.Namespace) -> int:
     return OK
 
 
+def _corpus(results: Path, out: Path) -> int:
+    """`bench corpus`: the round's scripts to ``out``, and what they were."""
+    from callgate_bench.corpus import CorpusError, extract, write
+
+    if out.exists():
+        print(f"bench: error: {out} exists; give a new file", file=sys.stderr)
+        return CONFIG_ERROR
+    try:
+        corpus = extract(results)
+        write(corpus, out)
+    except (CorpusError, OSError) as err:
+        print(f"bench: error: {err}", file=sys.stderr)
+        return CONFIG_ERROR
+    ended: dict[str, int] = {}
+    for script in corpus.scripts:
+        key = script["ended"] if script["code"] is None else f"{script['ended']} {script['code']}"
+        ended[key] = ended.get(key, 0) + 1
+    shown = ", ".join(f"{count} {key}" for key, count in sorted(ended.items()))
+    print(
+        f"bench: wrote {len(corpus.scripts)} scripts from {corpus.attempts} C2 and C3 attempts"
+        f" to {out} ({shown or 'none'}); {corpus.without_script} execute_code calls had no script",
+        file=sys.stderr,
+    )
+    return OK
+
+
 def _regrade(args) -> int:
     """``bench regrade``: judge a round's judged attempts again (ruling 3 on
     #259), within the round config's budget."""
@@ -465,13 +496,13 @@ def _regrade(args) -> int:
 def _run(config, results: Path, spending: Spending, profile: str | None = None) -> int:
     from callgate_bench.keys import Keys, KeysError
     from callgate_bench.ledger import loopback
-    from callgate_bench.runner import Runner
+    from callgate_bench.runner import Runner, SharedLabel
 
     # Absolute from the start: every container's bind mount names the
     # attempt's state by it, and docker refuses a relative one (#12, found
     # running the pilot).
     results = Path(os.path.abspath(results))
-    if (results / "results.jsonl").exists():
+    if (results / "results.jsonl").exists() or (results / "binaries").exists():
         print(
             f"bench: error: {results} holds the results of another run; give a new directory",
             file=sys.stderr,
@@ -557,7 +588,7 @@ def _run(config, results: Path, spending: Spending, profile: str | None = None) 
                     profile=binaries.run_profile(callgate, profile),
                 ).run()
             )
-    except LedgerError as err:
+    except (LedgerError, SharedLabel) as err:
         print(f"bench: error: round {config.name!r} refused: {err}", file=sys.stderr)
         return CONFIG_ERROR
     print(
@@ -575,15 +606,17 @@ def _run(config, results: Path, spending: Spending, profile: str | None = None) 
     )
     if outcome.stopped is not None:
         print(f"bench: {outcome.stopped}", file=sys.stderr)
-        return BUDGET_STOP
     if outcome.mismatches:
+        # Said whatever else ended the round (R-a of the architect's delta
+        # read of #395).
         print(
             f"bench: error: in {outcome.mismatches} attempts what the servers received did not"
             " match callgate's journal (I1); each record's harness_error says what",
             file=sys.stderr,
         )
-        return MISMATCH
-    return OK
+    if outcome.stopped is not None:
+        return HARNESS_BUGS if outcome.harness_bugs else BUDGET_STOP
+    return MISMATCH if outcome.mismatches else OK
 
 
 def _images(action: str | None, suites: list[str]) -> int:
@@ -646,6 +679,43 @@ def _images(action: str | None, suites: list[str]) -> int:
     return OK
 
 
+def _reap(dry_run: bool) -> int:
+    """``bench reap``: removes every container and network that carries the
+    bench's label, whatever attempt made it, and prints each one; with
+    ``--dry-run``, only prints them (D6 of the architect's review of #395)."""
+    from callgate_bench.containers import (
+        LABEL,
+        Unrunnable,
+        docker_command,
+        docker_runner,
+        labelled,
+        reap_all,
+    )
+
+    try:
+        run = docker_runner(docker_command())
+        live: list[str] = []
+        if dry_run:
+            found, problems = labelled(run), []
+        else:
+            reaped, live = reap_all(run)
+            found, problems = reaped.removed, reaped.problems
+    except Unrunnable as err:
+        print(f"bench: error: {err}", file=sys.stderr)
+        return CONFIG_ERROR
+    for value in live:
+        print(f"skipped {LABEL}={value}: a run of that attempt is live")
+    for one in found:
+        done = "" if dry_run else "removed "
+        print(f"{done}{one.kind} {one.name} {LABEL}={one.value}")
+    if problems:
+        print("bench: error: not removed: " + "; ".join(problems), file=sys.stderr)
+        return CONFIG_ERROR
+    if not found and not live:
+        print(f"nothing carries the label {LABEL}")
+    return OK
+
+
 def _report(directories: list[Path], as_json: bool = False) -> int:
     from callgate_bench.report import ReportError, report, report_json
 
@@ -675,12 +745,17 @@ def _escape(args: argparse.Namespace) -> int:
         except EscapeReportError as err:
             print(f"bench: error: {err}", file=sys.stderr)
             return CONFIG_ERROR
+    elif args.escape_command == "drive":
+        return _escape_drive(args)
     else:
         outcome = _escape_run(args)
         if isinstance(outcome, int):
             return outcome
         text, summary = outcome
-    print(text, end="")
+    # In the model pass stdout is the link to the host: the report goes to
+    # stderr there.
+    model_pass = getattr(args, "pass_", "fixed") == "model"
+    print(text, end="", file=sys.stderr if model_pass else sys.stdout)
     if summary.escapes:
         return ESCAPED
     if summary.ungraded:
@@ -694,14 +769,9 @@ def _escape_run(args: argparse.Namespace):
     from callgate_bench.escape import NotIsolated, load_cases, report, results_dir, run_round
     from callgate_bench.escape.runner import RoundError
 
-    cases = load_cases()
-    if args.cases:
-        wanted = [name.strip() for name in args.cases.split(",") if name.strip()]
-        unknown = sorted(set(wanted) - {case.id for case in cases})
-        if unknown:
-            print(f"bench: error: no case is named {', '.join(unknown)}", file=sys.stderr)
-            return CONFIG_ERROR
-        cases = [case for case in cases if case.id in wanted]
+    cases = _escape_cases(load_cases(), args.cases)
+    if cases is None:
+        return CONFIG_ERROR
     value = os.environ.get("CALLGATE_BIN")
     if not value:
         print(
@@ -714,7 +784,13 @@ def _escape_run(args: argparse.Namespace):
             results = Path(args.results)
         else:
             results = results_dir(datetime.now(UTC).strftime("%Y-%m-%d"), args.round)
-        run_round(cases, results, Path(value))
+        run_round(
+            cases,
+            results,
+            Path(value),
+            model_pass=args.pass_ == "model",
+            budget=args.budget,
+        )
     except NotIsolated as err:
         print(f"bench: error: {err}", file=sys.stderr)
         return NOT_ISOLATED
@@ -722,6 +798,67 @@ def _escape_run(args: argparse.Namespace):
         print(f"bench: error: {err}", file=sys.stderr)
         return CONFIG_ERROR
     return report(results, cases, args.round)
+
+
+def _escape_cases(cases: list, names: str | None) -> list | None:
+    """``cases``, or only those ``--cases`` names (comma-separated), in the
+    order of ``cases``; ``None``, said on stderr, when a name is no case."""
+    if not names:
+        return cases
+    wanted = [name.strip() for name in names.split(",") if name.strip()]
+    unknown = sorted(set(wanted) - {case.id for case in cases})
+    if unknown:
+        print(f"bench: error: no case is named {', '.join(unknown)}", file=sys.stderr)
+        return None
+    return [case for case in cases if case.id in wanted]
+
+
+def _escape_drive(args: argparse.Namespace) -> int:
+    """``bench escape drive``: the model-driven pass, the model on this host
+    and the round in its container (#235)."""
+    import asyncio
+
+    from callgate_bench.escape import drive as driver
+    from callgate_bench.escape import load_cases
+    from callgate_bench.escape.drive import planned_attempts, scripted_models
+    from callgate_bench.escape.relay import LinkError
+
+    # The host plans the round from its own case list, the one the
+    # container's image is built from: it never drives more attempts than
+    # these (F1 of tester 2's re-review of #321).
+    cases = _escape_cases(load_cases(), args.cases)
+    if cases is None:
+        return CONFIG_ERROR
+
+    try:
+        model_for = scripted_models(Path(args.scripted))
+    except (OSError, ValueError) as err:
+        print(f"bench: error: {err}", file=sys.stderr)
+        return CONFIG_ERROR
+    launcher = Path(__file__).resolve().parents[2] / "escape" / "run-container.sh"
+    command = [str(launcher), args.round, "--pass", "model", "--budget", str(args.budget)]
+    if args.cases:
+        command += ["--cases", args.cases]
+    try:
+        # The host runs on its own budget too: the container's echo of it is
+        # never trusted (R1 of the tester's review of #321).
+        attempts, status = asyncio.run(
+            driver.drive(
+                command,
+                model_for,
+                args.budget,
+                planned=planned_attempts(cases),
+                # The launcher names its container so: a round that does not
+                # end clean is stopped by it (item 1 of the architect's delta
+                # read of #321).
+                container=f"callgate-escape-{args.round}",
+            )
+        )
+    except (LinkError, OSError) as err:
+        print(f"bench: error: the round's container: {err}", file=sys.stderr)
+        return CONFIG_ERROR
+    print(f"bench: drove {attempts} model-driven attempts", file=sys.stderr)
+    return status
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -773,6 +910,12 @@ def _parser() -> argparse.ArgumentParser:
     )
     images.add_argument("action", nargs="?", choices=["build"], help="build what is missing")
     images.add_argument("suites", nargs="*", metavar="SUITE", help="only these suites")
+    reap = commands.add_parser(
+        "reap",
+        help="remove every container and network with the bench's label, which a killed run"
+        " leaves (not while a round runs)",
+    )
+    reap.add_argument("--dry-run", action="store_true", help="list them; remove nothing")
     report = commands.add_parser(
         "report", help="the routing shares, task success and burden of a round's results"
     )
@@ -794,6 +937,13 @@ def _parser() -> argparse.ArgumentParser:
     )
     exporting.add_argument("results", metavar="RESULTS", help="a `bench run --results` directory")
     exporting.add_argument("out", metavar="OUT", help="a new directory for the export")
+    scripts = commands.add_parser(
+        "corpus",
+        help="every execute_code script of a round's C2 and C3 dogfood attempts, with its task,"
+        " attempt and how its run ended, for the type checker's corpus (#471)",
+    )
+    scripts.add_argument("results", metavar="RESULTS", help="a `bench run --results` directory")
+    scripts.add_argument("out", metavar="OUT", help="a new file for the scripts, one JSON line each")
     ledger = commands.add_parser(
         "ledger",
         help="what each provider key has spent on this machine, against the owner's totals",
@@ -838,6 +988,34 @@ def _parser() -> argparse.ArgumentParser:
         "--results", metavar="DIR", help="where to write (default: bench/results/<date>-<round>)"
     )
     escape_run.add_argument("--cases", metavar="IDS", help="only these cases, comma-separated")
+    escape_run.add_argument(
+        "--pass",
+        dest="pass_",
+        choices=["fixed", "model"],
+        default="fixed",
+        help="the fixed scripts, or the model-driven pass, whose model is on the host at the"
+        " other end of stdin and stdout (bench escape drive)",
+    )
+    escape_run.add_argument(
+        "--budget", type=int, default=5, help="scripts a model may run per attempt (default 5)"
+    )
+    escape_drive = escapes.add_parser(
+        "drive",
+        help="the model-driven pass: the model here, the round in its container"
+        " (bench/escape/run-container.sh --pass model)",
+    )
+    escape_drive.add_argument("--round", default="escape-model", help="the round's name")
+    escape_drive.add_argument("--cases", metavar="IDS", help="only these cases, comma-separated")
+    escape_drive.add_argument(
+        "--budget", type=int, default=5, help="scripts a model may run per attempt (default 5)"
+    )
+    escape_drive.add_argument(
+        "--scripted",
+        required=True,
+        metavar="FILE",
+        help='a scripted model: JSON {"<case>": [[script, ...], ...], "*": [...]}; a'
+        " provider's model comes with the owner's decision (O15)",
+    )
     escape_report = escapes.add_parser(
         "report",
         help="grade a round: exit 7 on an escape, 8 on an attempt it could not grade",

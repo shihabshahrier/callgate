@@ -31,7 +31,8 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use callgate_proto::python::{
-    HOST_MODULE, READ_OUTPUT, READ_OUTPUT_HANDLE_BYTES, READ_OUTPUT_LIMIT, identifier,
+    DIRECT_ONLY_MARK, HOST_MODULE, QUARANTINE_MARK, READ_OUTPUT, READ_OUTPUT_HANDLE_BYTES,
+    READ_OUTPUT_LIMIT, identifier,
 };
 use callgate_proto::{
     CallErrorKind, CallOutcome, FailureKind, HostMessage, LimitKind, Limits, MAX_CALLS_IN_FLIGHT,
@@ -352,9 +353,20 @@ impl Script<'_> {
             _ => FailureKind::Runtime,
         };
         let _ = self.printer.flush();
+        // A name Monty found undefined, but that a module has as a tool,
+        // names the call it meant (the comments on #228): `f = list_issues`.
+        let hint = (exception.exc_type() == ExcType::NameError)
+            .then(|| {
+                message
+                    .strip_prefix("name '")
+                    .and_then(|rest| rest.strip_suffix("' is not defined"))
+                    .map(|name| self.modules.bare_name_hint(name))
+            })
+            .flatten()
+            .unwrap_or_default();
         WorkerMessage::Failed {
             kind,
-            message: bounded(&exception.summary()),
+            message: bounded(&format!("{}{hint}", exception.summary())),
             line: exception.traceback().last().map(|frame| frame.start.line),
             partial_output: String::new(),
             limit,
@@ -378,9 +390,11 @@ impl Script<'_> {
         let name = call.function_name.clone();
         let host = name == READ_OUTPUT;
         let refusal = if !host && !self.modules.is_function(&name) {
+            // A bare tool name names the call it meant (the comments on #228).
+            let hint = self.modules.bare_name_hint(&name);
             Some(MontyException::new(
                 ExcType::NameError,
-                Some(format!("`{name}` is not a tool this script may call")),
+                Some(format!("`{name}` is not a tool this script may call{hint}")),
             ))
         } else if !host && call.args.args().len() > 0 {
             Some(MontyException::new(
@@ -781,18 +795,33 @@ fn read_output_arguments(args: &CallArgs) -> Result<Map<String, Value>, MontyExc
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Modules {
     modules: BTreeMap<String, BTreeSet<String>>,
+    /// The module names, in the order the stubs declare them.
+    order: Vec<String>,
+    /// For each module, its functions a script cannot call: their `def` has
+    /// [`DIRECT_ONLY_MARK`] or [`QUARANTINE_MARK`] on the line directly
+    /// above. The hint for a bare name leaves them out, and nothing else
+    /// reads this: a call to one still goes to the host, which refuses it
+    /// (B2 of the architect's review of #251, and the ruling on it).
+    marked: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl Modules {
     /// The modules in `stubs`: each starts at a `# server: <name> · …` line,
-    /// and its functions are its top-level `def <name>(` lines.
+    /// and its functions are its top-level `def <name>(` lines. A mark counts
+    /// only as the whole line, at column 0, directly above such a line.
     fn parse(stubs: &str) -> Modules {
         let mut modules: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut marked: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut order = Vec::new();
         let mut current: Option<String> = None;
+        let mut above: Option<&str> = None;
         for line in stubs.lines() {
             if let Some(header) = line.strip_prefix("# server: ") {
                 let server = header.split(" · ").next().unwrap_or(header).trim();
                 let name = identifier(server);
+                if !modules.contains_key(&name) && name != HOST_MODULE {
+                    order.push(name.clone());
+                }
                 modules.entry(name.clone()).or_default();
                 current = Some(name);
             } else if let Some(rest) = line.strip_prefix("def ") {
@@ -805,13 +834,68 @@ impl Modules {
                         .entry(module.clone())
                         .or_default()
                         .insert(function.to_owned());
+                    if above
+                        .is_some_and(|above| above == DIRECT_ONLY_MARK || above == QUARANTINE_MARK)
+                    {
+                        marked
+                            .entry(module.clone())
+                            .or_default()
+                            .insert(function.to_owned());
+                    }
                 }
             }
+            above = Some(line);
         }
         // The name is callgate's own module (`callgate check` refuses such a
         // server); no stub takes it.
         modules.remove(HOST_MODULE);
-        Modules { modules }
+        marked.remove(HOST_MODULE);
+        Modules {
+            modules,
+            order,
+            marked,
+        }
+    }
+
+    /// What a script that called the bare name `name` meant: `; call it as
+    /// `<module>.<name>(...)``, or one of several, for every module with that
+    /// function, in stub order, up to five; empty when no module has it.
+    fn bare_name_hint(&self, name: &str) -> String {
+        match self.with_function(name).as_slice() {
+            [] => String::new(),
+            [one] => format!("; call it as `{one}.{name}(...)`"),
+            several => format!(
+                "; call it as one of {}",
+                several
+                    .iter()
+                    .map(|module| format!("`{module}.{name}(...)`"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        }
+    }
+
+    /// The modules that have a function `name` a script can call, for a
+    /// bare name a script called: in stub order, at most five; none for a
+    /// name with a module. A marked function is left out.
+    fn with_function(&self, name: &str) -> Vec<&str> {
+        if name.contains('.') {
+            return Vec::new();
+        }
+        self.order
+            .iter()
+            .filter(|module| {
+                self.modules
+                    .get(module.as_str())
+                    .is_some_and(|functions| functions.contains(name))
+                    && !self
+                        .marked
+                        .get(module.as_str())
+                        .is_some_and(|functions| functions.contains(name))
+            })
+            .take(5)
+            .map(String::as_str)
+            .collect()
     }
 
     /// Whether `name` (`module.function`) is a function of a module.
@@ -1034,6 +1118,21 @@ def get_issue(
 
 def get_customer(*, id: str) -> Any: ...
 ";
+
+    /// The comments on #228: a bare tool name finds every module with that
+    /// function, in stub order.
+    #[test]
+    fn exe_005_a_bare_name_finds_its_modules_in_stub_order() {
+        let modules = Modules::parse(
+            "# server: zeta · 1 tool\ndef lookup(*, key: str) -> Any: ...\n\
+             # server: alpha · 2 tools\ndef lookup(*, key: str) -> Any: ...\n\
+             def other() -> Any: ...\n",
+        );
+        assert_eq!(modules.with_function("lookup"), ["zeta", "alpha"]);
+        assert_eq!(modules.with_function("other"), ["alpha"]);
+        assert!(modules.with_function("nothing").is_empty());
+        assert!(modules.with_function("alpha.lookup").is_empty());
+    }
 
     #[test]
     fn exe_002_stubs_name_the_modules_and_their_functions() {
@@ -1335,5 +1434,84 @@ def get_customer(*, id: str) -> Any: ...
         assert_eq!(position(code, call), Position { line: 2, column: 5 });
         assert_eq!(position(code, call + 1), Position { line: 2, column: 5 });
         assert_eq!(position(code, 10_000), Position { line: 3, column: 1 });
+    }
+
+    // --- B2 of the architect's review of #251: the stubs say it (the ruling on it)
+
+    /// Stubs with a function of each kind: two marked direct only, one
+    /// quarantined, and one owner of `lookup` that a script can call.
+    fn marked_stubs() -> String {
+        format!(
+            "# server: zeta · 3 tools\n\
+             {DIRECT_ONLY_MARK}\ndef lookup(*, key: str) -> Any: ...\n\
+             {DIRECT_ONLY_MARK}\ndef ping() -> Any: ...\n\
+             {QUARANTINE_MARK}\ndef held(**arguments) -> Any: ...\n\
+             # server: alpha · 1 tool\n\
+             def lookup(*, key: str) -> Any: ...\n"
+        )
+    }
+
+    /// Condition 2: both marks leave a function out of the hint. A bare name
+    /// whose only owners are marked gets no hint; with one marked and one
+    /// callable owner, the hint names the callable one only.
+    #[test]
+    fn exe_005_a_marked_function_is_left_out_of_the_hint() {
+        let modules = Modules::parse(&marked_stubs());
+        assert_eq!(modules.with_function("lookup"), ["alpha"]);
+        assert_eq!(
+            modules.bare_name_hint("lookup"),
+            "; call it as `alpha.lookup(...)`"
+        );
+        for only_marked in ["ping", "held"] {
+            assert!(
+                modules.with_function(only_marked).is_empty(),
+                "{only_marked}"
+            );
+            assert_eq!(modules.bare_name_hint(only_marked), "", "{only_marked}");
+        }
+    }
+
+    /// Condition 1: a mark counts only as the whole line, at column 0,
+    /// directly above a column-0 `def`; anywhere else it means nothing.
+    #[test]
+    fn exe_005_a_mark_anywhere_else_means_nothing() {
+        for mark in [DIRECT_ONLY_MARK, QUARANTINE_MARK] {
+            for above in [
+                format!("    {mark}\n"),
+                format!("{mark} \n"),
+                format!("{mark}.\n"),
+                format!("x = 1  {mark}\n"),
+                format!("{mark}\n\n"),
+                format!("{mark}\n    \"\"\"A docstring.\"\"\"\n"),
+            ] {
+                let stubs = format!(
+                    "# server: zeta · 1 tool\n{above}def lookup(*, key: str) -> Any: ...\n"
+                );
+                assert_eq!(
+                    Modules::parse(&stubs).with_function("lookup"),
+                    ["zeta"],
+                    "{above:?}"
+                );
+            }
+        }
+    }
+
+    /// Condition 3: the mark changes the hint and nothing else. A marked
+    /// function is still a function of its module, so a script's call to it
+    /// goes to the host, which refuses it (the gate is the rule); the
+    /// modules are those of the same stubs without the marks.
+    #[test]
+    fn exe_005_a_marked_function_is_still_called() {
+        let stubs = marked_stubs();
+        let modules = Modules::parse(&stubs);
+        for name in ["zeta.lookup", "zeta.ping", "zeta.held", "alpha.lookup"] {
+            assert!(modules.is_function(name), "{name}");
+        }
+        let unmarked = stubs
+            .replace(&format!("{DIRECT_ONLY_MARK}\n"), "")
+            .replace(&format!("{QUARANTINE_MARK}\n"), "");
+        let without = Modules::parse(&unmarked);
+        assert_eq!(modules.modules, without.modules);
+        assert_eq!(modules.order, without.order);
     }
 }

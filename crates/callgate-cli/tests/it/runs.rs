@@ -574,6 +574,10 @@ async fn jrn_002_runs_show_json_is_the_full_record() {
         // (APP-001, ruling on #213).
         "state",
         "plan",
+        // Criterion 8 of EXE-005 (E2 of the architect's review of #251): a
+        // script is `analyzing` while it is type-checked, then `running`,
+        // with no channel too, so its run has `states`.
+        "states",
     ]));
     assert_eq!(keys(run), run_fields, "exactly the run's fields: {run}");
     // Design review on #131, item 5: the JSON is the full record, so it

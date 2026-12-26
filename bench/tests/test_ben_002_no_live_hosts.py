@@ -179,6 +179,11 @@ def names_in(path: Path) -> list[tuple[int, str, str]]:
             if literal:
                 found.append((number, literal, line))
         for match in URL.finditer(line):
+            # A `unix://` URL (`DOCKER_HOST`) names a socket on this box's
+            # file system, never a host on a network.
+            # Only before a path, or a value put there.
+            if re.match(r"unix://[/{]", match.group(0), re.IGNORECASE):
+                continue
             host = _host_of(match.group(0))
             # A name with no dot (`proxy`, `postgres`) is a name on the
             # attempt's own network or the box, which no outside resolver
