@@ -462,3 +462,33 @@ def test_ben_002_a_live_grade_with_a_failed_request_is_a_harness_error_even_if_n
     (directory / "grader-http.jsonl").unlink()
     with pytest.raises(GradeError):
         universe().record(TASK, directory)
+
+
+def test_ben_002_a_replay_of_a_failed_status_is_a_harness_error_even_if_nothing_raises(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, network_guard
+) -> None:
+    # E3, replayed: the recording a live run with a 503 left behind holds
+    # that status; its replay is the harness's, though the comparison
+    # returned False without raising.
+    from callgate_bench.suites.base import GradeError
+
+    async def reads_then_fails(x: Any, *args: Any, **kwargs: Any) -> tuple[bool, str]:
+        from mcpuniverse.evaluator.yfinance.functions import yfinance__calculate_portfolio_return
+
+        try:
+            yfinance__calculate_portfolio_return(
+                ["MSFT"], "2023-01-09", "2025-01-08", 25000.0, [1.0]
+            )
+        except Exception:  # the data's own failure is not what is tested
+            pass
+        return False, ""
+
+    _, comparisons, _ = universe()._functions()
+    monkeypatch.setitem(comparisons, OP, reads_then_fails)
+    yahoo_answers(monkeypatch, 503)
+    directory = attempt(tmp_path / "attempt", "212.10")
+    (directory / "grader-http.jsonl").unlink()
+    with pytest.raises(GradeError):
+        universe().record(TASK, directory)
+    with pytest.raises(GradeError, match="failed"):
+        universe().graded(TASK, directory)
