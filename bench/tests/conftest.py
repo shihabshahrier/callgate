@@ -131,3 +131,17 @@ def run_cli(capsys: pytest.CaptureFixture[str]):
         return CliResult(code, out, err)
 
     return run
+
+
+@pytest.fixture
+def no_listing_before(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The round's own listing of its servers (#511, criterion 2) left out:
+    for a test of one attempt that counts the commands it starts, breaks
+    something the listing would meet first, or reads every key docker was
+    given. Every other test of a security round runs it."""
+    from callgate_bench.runner import Runner
+
+    async def nothing(self: object, plan: object) -> None:
+        return None
+
+    monkeypatch.setattr(Runner, "listing_before", nothing)
