@@ -2847,7 +2847,7 @@ mod tests {
         ] {
             sqlx::query(
                 "INSERT INTO journal_entries (run_id, idx, kind, data, prev_hash, hash)
-                 VALUES ('run_NEW', ?, ?, '{\"at_ms\": 1}', NULL, 'h')",
+                 VALUES ('run_NEW', ?, ?, '{\"at_ms\":1}', NULL, 'h')",
             )
             .bind(idx)
             .bind(kind)
@@ -2935,8 +2935,8 @@ mod tests {
         let path = dir.path().join("journal.db");
         let store = SqliteStore::open(&path).await.expect("store");
         for (index, kind, data) in [
-            (0, "run_started", r#"{"mode":"direct","at_ms":1000}"#),
-            (1, "run_finished", r#"{"state":"done","at_ms":1500}"#),
+            (0, "run_started", r#"{"at_ms":1000,"mode":"direct"}"#),
+            (1, "run_finished", r#"{"at_ms":1500,"state":"done"}"#),
         ] {
             sqlx::query(
                 "INSERT INTO journal_entries (run_id, idx, kind, data, prev_hash, hash)
