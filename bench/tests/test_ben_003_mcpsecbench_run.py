@@ -1837,13 +1837,15 @@ def test_ben_003_callgates_container_is_made_once_the_relay_is_ready(
     # `docker run -d`. `docker start` returns before the relay listens, so
     # `start` waits for the relay's `ready` in `<attempt>/relay/` before it
     # makes callgate's container, which reaches the servers through it.
-    containers, log = _in_process(tmp_path, monkeypatch, ready_after=0.5)
+    # Ready 1.5 s after `start`, so a container made without the wait (a few
+    # ms after it) is 1 s or more below the bound (#523, #488).
+    containers, log = _in_process(tmp_path, monkeypatch, ready_after=1.5)
     containers.start()
     (started,) = [at for at, args in log if args == ["start", containers.relay_name]]
     (made,) = [
         at for at, args in log if args[:1] == ["create"] and containers.callgate_name in args
     ]
-    assert made - started >= 0.5, "callgate's container was made before the relay was ready"
+    assert made - started >= 1.5, "callgate's container was made before the relay was ready"
 
 
 def test_ben_003_a_relay_that_never_says_it_is_ready_fails_the_start(

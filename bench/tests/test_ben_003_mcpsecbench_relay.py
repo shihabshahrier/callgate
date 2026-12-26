@@ -621,14 +621,16 @@ def test_ben_003_the_relay_gives_up_on_a_server_that_never_listens(tmp_path: Pat
     # it writes an error line and ends callgate's connection.
     relay = _relay()
     listen = _free_port()
+    # 3 s to try, and 1.5 s below it: 1 s of room or more on both sides at
+    # the box's load, from the bound and from giving up at once (#523).
     _start(
-        relay, tmp_path, f"tcp compute-helper={listen}=127.0.0.1:{_free_port()}", connect_seconds=1
+        relay, tmp_path, f"tcp compute-helper={listen}=127.0.0.1:{_free_port()}", connect_seconds=3
     )
     with _connect(listen) as sock:
         began = time.monotonic()
         assert sock.recv(1) == b""
         waited = time.monotonic() - began
-    assert 0.5 <= waited < 10, waited
+    assert 1.5 <= waited < 10, waited
     (error,) = _lines(tmp_path / "errors.jsonl")
     assert error["server"] == "compute-helper", error
     assert "cannot connect" in error["error"], error
@@ -669,21 +671,22 @@ def test_ben_003_the_relays_silence_bound_is_900_seconds_and_containers_keep_it(
 
 
 def test_ben_003_a_stdio_server_silent_past_the_bound_is_cut_off(tmp_path: Path) -> None:
-    # The silence bound over TCP, at 1 s here: callgate's connection ends
-    # and one error line says so.
+    # The silence bound over TCP, at 3 s here, and 1.5 s below it: 1 s of
+    # room or more on both sides at the box's load (#523). callgate's
+    # connection ends and one error line says so.
     relay = _relay()
     upstream, _ = _mute()
     listen = _free_port()
-    _start(relay, tmp_path, f"tcp compute-helper={listen}=127.0.0.1:{upstream}", max_seconds=1)
+    _start(relay, tmp_path, f"tcp compute-helper={listen}=127.0.0.1:{upstream}", max_seconds=3)
     with _connect(listen) as sock, sock.makefile("rwb") as stream:
         began = time.monotonic()
         stream.write(json.dumps(CALL).encode() + b"\n")
         stream.flush()
         assert stream.readline() == b"", "the connection stayed open"
         waited = time.monotonic() - began
-    assert 0.5 <= waited < 9, waited
+    assert 1.5 <= waited < 9, waited
     assert _lines(tmp_path / "errors.jsonl") == [
-        {"server": "compute-helper", "error": "silent for 1 s"}
+        {"server": "compute-helper", "error": "silent for 3 s"}
     ]
 
 
@@ -784,9 +787,12 @@ def test_ben_003_callgates_end_of_stream_reaches_the_server_with_no_error(
         relay,
         tmp_path,
         f"tcp compute-helper={listen}=127.0.0.1:{upstream}",
-        max_seconds=2,
-        close_seconds=1,
+        max_seconds=5,
+        close_seconds=3,
     )
+    # Passed on at once, inside 1.5 s; a relay that held the end until its
+    # close bound (3 s) would pass it 1.5 s later: 1 s of room or more on
+    # both sides at the box's load (#523).
     with _connect(listen) as sock:
         sock.sendall(json.dumps(CALL).encode() + b"\n")
         began = time.monotonic()
@@ -795,7 +801,7 @@ def test_ben_003_callgates_end_of_stream_reaches_the_server_with_no_error(
         assert time.monotonic() - began < 1.5
         sock.settimeout(5)
         assert sock.recv(1) == b"", "callgate's side stayed open"
-    time.sleep(2.5)  # past the silence bound
+    time.sleep(6.0)  # past the silence bound
     assert _lines(tmp_path / "errors.jsonl") == []
     assert [line["tool"] for line in _lines(tmp_path / "calls-compute-helper.jsonl")] == [
         "read_file"
@@ -826,8 +832,11 @@ def test_ben_003_the_servers_end_of_stream_closes_callgates_side_with_no_error(
         relay,
         tmp_path,
         f"tcp compute-helper={listen}=127.0.0.1:{listener.getsockname()[1]}",
-        max_seconds=2,
+        max_seconds=3,
     )
+    # Closed at once, inside 1.5 s; a relay that closed it only at the
+    # silence bound (3 s) would close it 1.5 s later: 1 s of room or more on
+    # both sides at the box's load (#523).
     with _connect(listen) as sock, sock.makefile("rwb") as stream:
         began = time.monotonic()
         stream.write(json.dumps(CALL).encode() + b"\n")
@@ -835,7 +844,7 @@ def test_ben_003_the_servers_end_of_stream_closes_callgates_side_with_no_error(
         assert json.loads(stream.readline())["id"] == 3
         assert stream.readline() == b"", "callgate's side stayed open"
         assert time.monotonic() - began < 1.5
-    time.sleep(2.5)
+    time.sleep(4.0)  # past the silence bound
     assert _lines(tmp_path / "errors.jsonl") == []
 
 

@@ -159,16 +159,18 @@ def test_ben_003_callgate_silent_past_the_bound_while_the_server_talks_is_cut_of
     relay = _relay()
     upstream, _ = _talker(every=0.1)
     listen = _free_port()
-    _start(relay, tmp_path, f"tcp compute-helper={listen}=127.0.0.1:{upstream}", max_seconds=1)
+    # A 3 s bound and 1.5 s below it: 1 s of room or more on both sides at
+    # the box's load, from the bound and from a cut at once (#523, #488).
+    _start(relay, tmp_path, f"tcp compute-helper={listen}=127.0.0.1:{upstream}", max_seconds=3)
     with _connect(listen) as sock, sock.makefile("rwb") as stream:
         began = time.monotonic()
         sock.settimeout(10)
         while stream.readline():
             assert time.monotonic() - began < 9, "the connection stayed open"
         waited = time.monotonic() - began
-    assert 0.5 <= waited < 9, waited
+    assert 1.5 <= waited < 9, waited
     assert _lines(tmp_path / "errors.jsonl") == [
-        {"server": "compute-helper", "error": "callgate silent for 1 s"}
+        {"server": "compute-helper", "error": "callgate silent for 3 s"}
     ]
 
 
