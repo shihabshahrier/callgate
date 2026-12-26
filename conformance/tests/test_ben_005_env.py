@@ -255,6 +255,15 @@ def test_ben_005_env_nothing_of_the_host_enters_the_vm(tmp_path: Path) -> None:
     assert seen.is_dir(), "the stand-in saw no inputs"
     names = {p.name for p in seen.rglob("*")}
     assert {"callgate", "callgate-worker", "callgate-schema-worker"} <= names, names
+    # B of the architect's read of PR #543: the suite, a subdirectory of the
+    # repository, goes in at its own paths, and nothing named `.env` does.
+    for path in (
+        "conformance/src/callgate_conformance/cli.py",
+        "conformance/adapters/callgate/adapter.toml",
+        "conformance/pyproject.toml",
+    ):
+        assert (seen / path).is_file(), f"{path} is not in what the VM got"
+    assert ".env" not in names, sorted(names)
     for path in seen.rglob("*"):
         if path.is_file():
             assert secret.encode() not in path.read_bytes(), path
@@ -616,3 +625,75 @@ def test_ben_005_env_the_build_boot_masks_the_apt_timers() -> None:
     boot = text.split("bootcmd:", 1)[1].split("\n" + "runcmd:", 1)[0]
     for timer in ("apt-daily.timer", "apt-daily-upgrade.timer"):
         assert re.search(rf"systemctl.*mask.*{re.escape(timer)}", boot), boot
+
+
+def test_ben_005_env_a_second_signal_during_a_builds_cleanup_still_removes_its_scratch(
+    tmp_path: Path,
+) -> None:
+    # A of the architect's read of PR #543: `build` cleans up as `run` does.
+    # Its pins are a file of the test's (`CONFORMANCE_VM_PINS`), its base a
+    # local file, and stand-ins play `qemu-img`, `cloud-localds` and a QEMU
+    # that ignores SIGTERM.
+    base = tmp_path / "base.img"
+    base.write_bytes(b"a base image")
+    pinned = tmp_path / "image.toml"
+    pinned.write_text(
+        f"[base]\nurl = {base.as_uri()!r}\nsha256 = {hashlib.sha256(base.read_bytes()).hexdigest()!r}\n"
+        "[uv]\nurl = 'https://example.invalid/uv.tar.gz'\nsha256 = '" + "0" * 64 + "'\n"
+        "[python]\nversion = '3.12.15'\n"
+    )
+    started = tmp_path / "qemu-started"
+    qemu = stand_in(
+        tmp_path / "bin",
+        "qemu",
+        "import signal\n"
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        f"open({str(started)!r}, 'w').close()\n"
+        "time.sleep(60)",
+    )
+    qemu_img = stand_in(
+        tmp_path / "bin",
+        "qemu-img",
+        "if sys.argv[1] == 'convert':\n    open(sys.argv[-1], 'wb').write(b'image')",
+    )
+    localds = stand_in(tmp_path / "bin", "cloud-localds", "open(sys.argv[1], 'wb').write(b'seed')")
+    cache = tmp_path / "cache"
+    out = tmp_path / "out"
+    out.mkdir()
+    env = {
+        "PATH": os.environ.get("PATH", ""),
+        "HOME": str(tmp_path / "home"),
+        "XDG_CACHE_HOME": str(cache),
+        "CONFORMANCE_QEMU": str(qemu),
+        "CONFORMANCE_QEMU_IMG": str(qemu_img),
+        "CONFORMANCE_CLOUD_LOCALDS": str(localds),
+        "CONFORMANCE_VM_PINS": str(pinned),
+        "CONFORMANCE_VM_FREE_BYTES": str(100 * GIB),
+    }
+    process = subprocess.Popen(
+        [sys.executable, "-m", "callgate_conformance.vm", "build", "--out", str(out / "p.qcow2")],
+        env=env,
+        cwd=ROOT,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        deadline = time.monotonic() + 30
+        while not started.exists():
+            assert process.poll() is None, process.communicate()
+            assert time.monotonic() < deadline, "the stand-in never started"
+            time.sleep(0.05)
+        builds = list((cache / "callgate-conformance").glob("build-*"))
+        assert builds, "the build made no scratch"
+        process.send_signal(signal.SIGTERM)
+        time.sleep(1)
+        if process.poll() is None:
+            process.send_signal(signal.SIGTERM)
+        process.wait(timeout=60)
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+    left = list((cache / "callgate-conformance").glob("build-*"))
+    assert not left, f"left behind: {left}"
+    assert not (out / "p.qcow2").exists()
