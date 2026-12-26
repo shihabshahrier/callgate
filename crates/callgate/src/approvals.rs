@@ -6170,4 +6170,276 @@ mod tests {
             );
         }
     }
+
+    // --- #571: a redact path below a dynamic argument ----------------------------------------
+
+    /// The literal a path points at inside a dynamic argument's text.
+    const LITERAL_571: &str = "hunter2-571";
+
+    /// What `[journal] redact` puts in place of a value.
+    const REDACTED: &str = callgate_journal::REDACTED;
+
+    /// A site whose keyword `user` is dynamic, with `text` as its
+    /// expression, beside a literal `order`.
+    fn dynamic_user(text: &str) -> PlanItem {
+        plan_item(
+            1,
+            json!({"order": "o-1", "user": format!("dynamic({text})")}),
+            "once",
+            false,
+            &["user"],
+        )
+    }
+
+    /// The dict display of case 2 of #571: a dynamic `id` beside the
+    /// literal a path points at.
+    fn a_dict() -> String {
+        format!("{{'id': n, 'password': '{LITERAL_571}'}}")
+    }
+
+    /// The request `item` makes under `config`, from each fixture.
+    async fn planned(config: JournalConfig, item: &PlanItem) -> Vec<(&'static str, Pending)> {
+        let mut out = Vec::new();
+        for (name, fixture) in fixtures_with(config).await {
+            let pending = fixture
+                .engine
+                .request_plan(
+                    "run_1",
+                    vec![item.clone()],
+                    SUMMARY,
+                    "auth.login()\n",
+                    NOW_MS,
+                )
+                .await
+                .expect("requested");
+            out.push((name, pending));
+        }
+        out
+    }
+
+    /// Criterion 4 of #571: a keyword redacted this way binds the item by
+    /// MAC, is listed as redacted in its record, and leaves the literal
+    /// nowhere in the detail, the text or the body.
+    #[tokio::test]
+    async fn app_001_a_dynamic_keyword_a_path_reaches_below_binds_by_mac() {
+        let config = JournalConfig::default()
+            .redact(["args.user.password"])
+            .mac_key([5; 32]);
+        for (name, pending) in planned(config, &dynamic_user(&a_dict())).await {
+            let item = &pending.row.items[0];
+            assert!(
+                item.args.starts_with("mac "),
+                "{name}: bound by {}",
+                item.args
+            );
+            assert_eq!(
+                item.detail["arguments"]["user"], REDACTED,
+                "{name}: {}",
+                item.detail
+            );
+            assert_eq!(item.detail["arguments"]["order"], "o-1", "{name}");
+            assert_eq!(
+                item.detail["redacted"],
+                json!(["user"]),
+                "{name}: {}",
+                item.detail
+            );
+            let body = body::request_body(&pending.row).to_string();
+            for (what, shown) in [
+                ("detail", &item.detail.to_string()),
+                ("text", &pending.text),
+                ("body", &body),
+            ] {
+                assert!(
+                    !shown.contains(LITERAL_571),
+                    "{name}: in the {what}: {shown}"
+                );
+            }
+        }
+    }
+
+    /// Criterion 4 of #571: with no MAC key, such an item cannot be bound,
+    /// so no request is made, as for any redacted item.
+    #[tokio::test]
+    async fn app_001_a_dynamic_keyword_a_path_reaches_below_needs_the_mac_key() {
+        let config = JournalConfig::default().redact(["args.user.password"]);
+        for (name, fixture) in fixtures_with(config).await {
+            let made = fixture
+                .engine
+                .request_plan(
+                    "run_1",
+                    vec![dynamic_user(&a_dict())],
+                    SUMMARY,
+                    "auth.login()\n",
+                    NOW_MS,
+                )
+                .await;
+            assert_eq!(
+                made.map(|_| ()),
+                Err(RequestError::Unbound(NoMacKey)),
+                "{name}"
+            );
+        }
+    }
+
+    /// Criterion 4 of #571: a dynamic `**` mapping redacted this way sets
+    /// `unkeyed_redacted`, as #512 has it.
+    #[tokio::test]
+    async fn jrn_001_a_dynamic_mapping_a_path_reaches_below_is_marked_redacted() {
+        let config = JournalConfig::default()
+            .redact(["args.password"])
+            .mac_key([5; 32]);
+        let mut item = plan_item(1, json!({}), "once", false, &[]);
+        item.literal = false;
+        item.site.mapping = vec![Unnamed {
+            value: json!(format!(
+                "dynamic({{'user': name, 'password': '{LITERAL_571}'}})"
+            )),
+            dynamic: true,
+        }];
+        for (name, pending) in planned(config, &item).await {
+            let detail = &pending.row.items[0].detail;
+            assert_eq!(detail["mapping"][0]["value"], REDACTED, "{name}: {detail}");
+            assert_eq!(detail["unkeyed_redacted"], true, "{name}: {detail}");
+            assert!(
+                !pending.text.contains(LITERAL_571),
+                "{name}: {}",
+                pending.text
+            );
+        }
+    }
+
+    /// #571's rule for a position the stub names (#512): it is redacted as
+    /// that property's keyword, so a path below the property reaches below
+    /// it too.
+    #[tokio::test]
+    async fn app_001_a_dynamic_named_position_a_path_reaches_below_is_redacted() {
+        let config = JournalConfig::default()
+            .redact(["args.user.password"])
+            .mac_key([5; 32]);
+        let mut item = plan_item(1, json!({}), "once", false, &[]);
+        item.literal = false;
+        item.position_names = vec![Some("user".to_owned())];
+        item.site.positional = vec![Unnamed {
+            value: json!(format!("dynamic({})", a_dict())),
+            dynamic: true,
+        }];
+        for (name, pending) in planned(config, &item).await {
+            let detail = &pending.row.items[0].detail;
+            assert_eq!(
+                detail["positional"][0]["value"], REDACTED,
+                "{name}: {detail}"
+            );
+            assert_eq!(detail["unkeyed_redacted"], true, "{name}: {detail}");
+        }
+    }
+
+    /// Criteria 2 and 5 of #571: what a dynamic keyword shows by the paths
+    /// configured. A name holds no literal, so a path below it leaves its
+    /// text; a path that names the argument redacts it, a name included; a
+    /// path to another argument, or none, leaves any text.
+    #[tokio::test]
+    async fn app_001_a_dynamic_keyword_shows_by_the_paths_configured() {
+        let dict = "{'id': n, 'password': 'x'}";
+        let as_text = format!("dynamic({dict})");
+        let cases: [(&str, &str, &[&str], &str); 6] = [
+            (
+                "a name under a path below",
+                "u",
+                &["args.user.password"],
+                "dynamic(u)",
+            ),
+            ("no path", dict, &[], &as_text),
+            ("a path naming it", dict, &["args.user"], REDACTED),
+            ("a path naming a name", "u", &["args.user"], REDACTED),
+            ("a path to another", dict, &["args.password"], &as_text),
+            (
+                "a path below another",
+                dict,
+                &["args.order.password"],
+                &as_text,
+            ),
+        ];
+        for (case, text, paths, shown) in cases {
+            let config = JournalConfig::default()
+                .redact(paths.iter().copied())
+                .mac_key([5; 32]);
+            for (name, pending) in planned(config, &dynamic_user(text)).await {
+                let detail = &pending.row.items[0].detail;
+                assert_eq!(
+                    detail["arguments"]["user"], shown,
+                    "{case}, {name}: {detail}"
+                );
+            }
+        }
+    }
+
+    /// Criterion 2 of #571 for a `**` mapping: one that is a name keeps its
+    /// text under any path (#512's criterion 3).
+    #[tokio::test]
+    async fn app_001_a_dynamic_mapping_that_is_a_name_keeps_its_text() {
+        let config = JournalConfig::default()
+            .redact(["args.password"])
+            .mac_key([5; 32]);
+        let mut item = plan_item(1, json!({}), "once", false, &[]);
+        item.literal = false;
+        item.site.mapping = vec![Unnamed {
+            value: json!("dynamic(m)"),
+            dynamic: true,
+        }];
+        for (name, pending) in planned(config, &item).await {
+            let detail = &pending.row.items[0].detail;
+            assert_eq!(
+                detail["mapping"][0]["value"], "dynamic(m)",
+                "{name}: {detail}"
+            );
+        }
+    }
+
+    /// The rule reads the site's own list of dynamic arguments, never the
+    /// look of a string: a literal that reads `dynamic(…)` is a literal, so
+    /// a path below it finds a string and redacts nothing.
+    #[tokio::test]
+    async fn app_001_a_literal_that_reads_dynamic_is_a_literal() {
+        let config = JournalConfig::default()
+            .redact(["args.user.password"])
+            .mac_key([5; 32]);
+        let item = plan_item(1, json!({"user": "dynamic({'a': 1})"}), "once", false, &[]);
+        for (name, pending) in planned(config, &item).await {
+            let detail = &pending.row.items[0].detail;
+            assert_eq!(
+                detail["arguments"]["user"], "dynamic({'a': 1})",
+                "{name}: {detail}"
+            );
+        }
+    }
+
+    /// The decision reads the extractor's whole text, never the shown cut:
+    /// a name longer than the shown cut, then a literal, is not one name.
+    #[tokio::test]
+    async fn app_001_a_long_name_and_a_literal_is_not_one_name() {
+        let config = JournalConfig::default()
+            .redact(["args.user.password"])
+            .mac_key([5; 32]);
+        let long = "n".repeat(MAX_DYNAMIC_CHARS + 50);
+        let text = format!("{{'id': {long}, 'password': '{LITERAL_571}'}}");
+        for (name, pending) in planned(config, &dynamic_user(&text)).await {
+            let detail = &pending.row.items[0].detail;
+            assert_eq!(detail["arguments"]["user"], REDACTED, "{name}: {detail}");
+        }
+    }
+
+    /// An extractor's cut text ends with `…`, so it is never one name, even
+    /// when what is left of it reads as one.
+    #[tokio::test]
+    async fn app_001_a_cut_text_is_never_one_name() {
+        let config = JournalConfig::default()
+            .redact(["args.user.password"])
+            .mac_key([5; 32]);
+        let text = format!("{}{}", "n".repeat(40), callgate_catalog::plan::CUT_MARK);
+        for (name, pending) in planned(config, &dynamic_user(&text)).await {
+            let detail = &pending.row.items[0].detail;
+            assert_eq!(detail["arguments"]["user"], REDACTED, "{name}: {detail}");
+        }
+    }
 }
