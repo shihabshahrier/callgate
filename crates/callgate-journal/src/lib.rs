@@ -5205,7 +5205,17 @@ mod tests {
             )
             .await;
         journal.flush().await.expect("flush");
-        store.delete_suspended("run_E").await.expect("removed");
+        let claim = Claim {
+            claimer: "srv_a".to_owned(),
+            now_ms: NOW_MS,
+        };
+        assert!(store.claim_to_end("run_E", &claim).await.expect("claimed"));
+        let held = Held {
+            claimer: claim.claimer,
+            lease_until_ms: NOW_MS + LEASE_GRACE_MS,
+        };
+        let removed = store.delete_suspended("run_E", &held).await;
+        assert!(removed.expect("removed"), "the row stayed");
         assert_eq!(status("run_E").await, "expired");
 
         // A journal from before the store of suspended runs lists as before.
@@ -6197,6 +6207,125 @@ mod tests {
             );
             assert_eq!(count(EntryKind::RunState), 0, "{step}: the claimer's own");
         }
+    }
+
+    /// Item 1 of the same read, the held records themselves: while a
+    /// claimer lets go of its run, a decision does not return, so no call is
+    /// sent on it, and a flush of the run waits, while another run's records
+    /// are stored. The store's answer then settles both: written in order,
+    /// or dropped with the decision refused, and every queue slot is free
+    /// again. A process that claimed the run anew meanwhile writes at once.
+    #[tokio::test]
+    async fn app_006_records_held_while_a_claimer_lets_go_are_settled_once() {
+        for how in [LetGo::Released, LetGo::Lost, LetGo::Kept] {
+            let store = Arc::new(MemoryStore::new());
+            let journal = Arc::new(Journal::new(store.clone(), JournalConfig::default()));
+            let slots = journal.shared.slots.available_permits();
+            let run = "run_1";
+            let mut row = SuspendedRow {
+                run_id: run.to_owned(),
+                user: "local".to_owned(),
+                approval_id: "apr_1".to_owned(),
+                sequence: 1,
+                taken: false,
+                wall_ms: 0,
+                claimer: None,
+                lease_until_ms: 0,
+                live_until_ms: 0,
+                sealed: vec![1],
+                answer: None,
+                also: Vec::new(),
+            };
+            assert!(store.put_suspended(&row).await.expect("put"));
+            let claim = Claim {
+                claimer: "srv_a".to_owned(),
+                now_ms: 0,
+            };
+            row = store
+                .take_suspended(run, "apr_1", &claim)
+                .await
+                .expect("claim")
+                .expect("the row");
+            let held = row.held();
+            journal.under_claim(run, &held);
+            journal.run_started(RunRecord::new(run, "python")).await;
+            assert!(journal.leave_claim(run, &held), "{how:?}");
+            journal.wait_leaving().await;
+
+            let args = json!({"n": 1});
+            journal
+                .call(CallRecord::new(run, 1, "svc.fetch", args.clone()))
+                .await;
+            let policy = Policy::new(vec![Rule::new("all", Verdict::Allow)]).expect("policy");
+            let gate = Gate::new(policy, journal.clone());
+            let (call, state) = (Call::new("svc.fetch", args).sequence(1), RunState::new(run));
+            let mut decided = Box::pin(gate.check(&call, &state));
+            let mut flushed = Box::pin(journal.flush_run(run));
+            let short = Duration::from_millis(50);
+            assert!(
+                tokio::time::timeout(short, &mut decided).await.is_err(),
+                "{how:?}: a call was decided while its claimer let go"
+            );
+            assert!(
+                tokio::time::timeout(short, &mut flushed).await.is_err(),
+                "{how:?}: a flush did not wait for the run's held records"
+            );
+            journal.run_started(RunRecord::new("run_2", "python")).await;
+            journal.flush_run("run_2").await.expect("another run");
+            assert_eq!(journal.entries("run_2").await.expect("entries").len(), 1);
+            assert_eq!(journal.entries(run).await.expect("entries").len(), 1);
+
+            journal.settle_claim(run, &held, how);
+            let lost = how == LetGo::Lost;
+            let decided = decided.await;
+            assert_eq!(matches!(decided, Outcome::Allowed(_)), !lost, "{how:?}");
+            assert_eq!(flushed.await.is_err(), lost, "{how:?}");
+            let entries = journal.entries(run).await.expect("entries");
+            assert_eq!(
+                entries.len(),
+                if lost { 1 } else { 3 },
+                "{how:?}: {entries:?}"
+            );
+            verify_chain(&entries).expect("the chain verifies");
+            assert_eq!(journal.shared.slots.available_permits(), slots, "{how:?}");
+            let claims = lock(&journal.shared.claims);
+            assert!(claims.leaving.is_empty(), "{how:?}");
+            let under = claims.under.get(run).map(|claim| claim.lost);
+            let want = match how {
+                LetGo::Released => None,
+                LetGo::Lost => Some(true),
+                LetGo::Kept => Some(false),
+            };
+            assert_eq!(under, want, "{how:?}: the run's claim");
+        }
+    }
+
+    /// Item 4 of the same read: the lost claims a process remembers are
+    /// bounded, the oldest forgotten first. A run it claims again is no
+    /// lost one, and one lost twice counts once.
+    #[tokio::test]
+    async fn app_006_the_lost_claims_a_process_remembers_are_bounded() {
+        let journal = Journal::new(Arc::new(MemoryStore::new()), JournalConfig::default());
+        let held = |lease_until_ms| Held {
+            claimer: "srv_a".to_owned(),
+            lease_until_ms,
+        };
+        for n in 0..MAX_LOST_CLAIMS {
+            journal.settle_claim(&format!("run_{n}"), &held(1), LetGo::Lost);
+        }
+        journal.settle_claim("run_1", &held(1), LetGo::Lost);
+        journal.under_claim("run_2", &held(2));
+        assert!(!journal.claim_lost("run_2"), "claimed again");
+        for n in 0..3 {
+            journal.settle_claim(&format!("run_new_{n}"), &held(1), LetGo::Lost);
+        }
+        let lost = |run: &str| journal.claim_lost(run);
+        assert!(!lost("run_0") && !lost("run_1"), "the oldest stayed");
+        assert!(lost("run_3") && lost("run_new_2"), "a recent one went");
+        let claims = lock(&journal.shared.claims);
+        assert_eq!(claims.lost.len(), MAX_LOST_CLAIMS);
+        // The lost ones, and the one held.
+        assert_eq!(claims.under.len(), MAX_LOST_CLAIMS + 1);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

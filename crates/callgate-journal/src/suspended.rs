@@ -2797,7 +2797,9 @@ mod tests {
             .expect("list");
         assert_eq!(two.len(), 2);
 
-        store.delete_suspended("run_1").await.expect("delete");
+        let held = end_claim(store, "run_1").await;
+        let removed = store.delete_suspended("run_1", &held).await;
+        assert!(removed.expect("delete"), "the row stayed");
         let found = store
             .waiting_scripts("local", "c1", "m1")
             .await
@@ -3050,7 +3052,7 @@ mod tests {
                 .await
                 .expect("answer")
         );
-        store.delete_suspended("run_3").await.expect("delete");
+        assert!(store.take_kept("run_3", b"no").await.expect("take"));
         assert!(store.take_kept("run_1", b"no").await.expect("take"));
         assert_eq!(
             store.refusals_due(u64::MAX, 10).await.expect("due"),
@@ -3424,7 +3426,7 @@ mod tests {
             let _held = store.write_turn().await.expect("the turn");
             let begun = std::time::Instant::now();
             assert!(
-                store.not_running("run_1", "apr_1").await.is_err(),
+                store.not_running("run_1", "apr_1", 5_000).await.is_err(),
                 "the row was marked while the store's writer held the turn"
             );
             let took = begun.elapsed();
@@ -3437,7 +3439,7 @@ mod tests {
         let row = store.suspended("run_1").await.expect("peek");
         assert_eq!(row, Some(live.clone()), "the refused mark wrote");
         store
-            .not_running("run_1", "apr_1")
+            .not_running("run_1", "apr_1", 5_000)
             .await
             .expect("the turn is free");
         let row = store.suspended("run_1").await.expect("peek");
@@ -3471,6 +3473,13 @@ mod tests {
             sequence,
             ..row("run_1", approval_id)
         };
+        // Both ways to store a row say that they stored nothing.
+        let stores_nothing = async |row: &SuspendedRow, why: &str| {
+            let stored = store.store_waiting(row, None, &[]).await;
+            assert!(!stored.expect("store"), "store_waiting: {why}");
+            let stored = store.put_suspended(row).await;
+            assert!(!stored.expect("store"), "put_suspended: {why}");
+        };
 
         // The first store.
         store
@@ -3479,6 +3488,10 @@ mod tests {
             .expect("the first store");
         let first = store.suspended("run_1").await.expect("peek").expect("row");
         assert_eq!(first, waiting_on("apr_1", 2), "the first store");
+        // Another first store finds a row, unanswered, and leaves it.
+        stores_nothing(&waiting_on("apr_9", 9), "a first store over a row").await;
+        let kept = store.suspended("run_1").await.expect("peek");
+        assert_eq!(kept, Some(first), "a first store wrote over a row");
 
         // A claims it and stores it again under its claim, still held.
         let a = store
@@ -3514,9 +3527,15 @@ mod tests {
             .expect("taken by B once A's lease passed")
             .held();
         assert_ne!(a, b);
+        // B's own name under another lease is an older claim of B's.
+        let older = Held {
+            lease_until_ms: b.lease_until_ms - 1,
+            ..b.clone()
+        };
+        let older = holding(waiting_on("apr_3", 4), &older);
+        stores_nothing(&older, "the claim differs in its lease only").await;
         let lost = holding(waiting_on("apr_3", 4), &a);
-        let _ = store.store_waiting(&lost, None, &[]).await;
-        let _ = store.put_suspended(&lost).await;
+        stores_nothing(&lost, "the claim is B's").await;
         let held_by_b = store.suspended("run_1").await.expect("peek").expect("row");
         assert_eq!(
             (held_by_b.approval_id.as_str(), held_by_b.sequence),
@@ -3538,8 +3557,7 @@ mod tests {
                 .expect("answer"),
             "B's answer was not kept"
         );
-        let _ = store.store_waiting(&lost, None, &[]).await;
-        let _ = store.put_suspended(&lost).await;
+        stores_nothing(&lost, "the claim is B's").await;
         let ended = store.suspended("run_1").await.expect("peek").expect("row");
         assert_eq!(
             ended.answer.as_deref(),
@@ -3607,7 +3625,7 @@ mod tests {
             "not stored"
         );
         store
-            .not_running("run_1", "apr_1")
+            .not_running("run_1", "apr_1", 5_000)
             .await
             .expect("the stale mark");
         assert_eq!(
@@ -3615,8 +3633,19 @@ mod tests {
             Some(newer.clone()),
             "a mark under another request freed the newer claimer's row"
         );
+        // Stored again on the same request, it is live until another time
+        // (item 2 of the architect's 8083933200 on #519).
         store
-            .not_running("run_1", "apr_2")
+            .not_running("run_1", "apr_2", 4_999)
+            .await
+            .expect("a mark of an earlier store");
+        assert_eq!(
+            store.suspended("run_1").await.expect("peek"),
+            Some(newer.clone()),
+            "a mark of an earlier store freed the newer claimer's row"
+        );
+        store
+            .not_running("run_1", "apr_2", 5_000)
             .await
             .expect("the row's own mark");
         assert_eq!(
@@ -3627,6 +3656,71 @@ mod tests {
                 .map(|row| row.live_until_ms),
             Some(0)
         );
+    }
+
+    /// Item 3 of the architect's read of #519 (8083933200), in the store: a
+    /// row is removed only under the claim that holds it, and never once it
+    /// keeps an answer. An older claim, another claimer of the same lease
+    /// and one of the same name under another lease remove nothing.
+    async fn removes_a_row_only_under_its_claim(store: &dyn SuspendedStore) {
+        assert!(
+            store
+                .put_suspended(&row("run_1", "apr_1"))
+                .await
+                .expect("put")
+        );
+        let held = end_claim(store, "run_1").await;
+        let others = [
+            Held {
+                claimer: "srv_other".to_owned(),
+                ..held.clone()
+            },
+            Held {
+                lease_until_ms: held.lease_until_ms + 1,
+                ..held.clone()
+            },
+        ];
+        for other in &others {
+            let removed = store.delete_suspended("run_1", other).await;
+            assert!(!removed.expect("delete"), "removed under {other:?}");
+        }
+        assert!(store.suspended("run_1").await.expect("peek").is_some());
+        assert!(
+            store
+                .put_answer("run_1", b"done", &held)
+                .await
+                .expect("answer")
+        );
+        let removed = store.delete_suspended("run_1", &held).await;
+        assert!(!removed.expect("delete"), "a kept answer was removed");
+        assert!(store.suspended("run_1").await.expect("peek").is_some());
+
+        assert!(
+            store
+                .put_suspended(&row("run_2", "apr_1"))
+                .await
+                .expect("put")
+        );
+        let held = end_claim(store, "run_2").await;
+        let removed = store.delete_suspended("run_2", &held).await;
+        assert!(removed.expect("delete"), "not removed under its claim");
+        assert_eq!(store.suspended("run_2").await.expect("peek"), None);
+        let removed = store.delete_suspended("run_2", &held).await;
+        assert!(!removed.expect("delete"), "a row that is gone was removed");
+    }
+
+    #[tokio::test]
+    async fn app_006_a_row_is_removed_only_under_its_claim_in_memory() {
+        removes_a_row_only_under_its_claim(&MemoryStore::new()).await;
+    }
+
+    #[tokio::test]
+    async fn app_006_a_row_is_removed_only_under_its_claim_in_sqlite() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = SqliteStore::open(dir.path().join("journal.db"))
+            .await
+            .expect("store");
+        removes_a_row_only_under_its_claim(&store).await;
     }
 
     #[tokio::test]

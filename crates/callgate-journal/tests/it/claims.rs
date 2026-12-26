@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use callgate_gate::{Call, Gate, Outcome, RunState};
 use callgate_journal::{
-    CallRecord, CallStatus, Claim, EntryKind, Held, Journal, JournalConfig, LEASE_GRACE_MS,
+    CallRecord, CallStatus, Claim, EntryKind, Held, Journal, JournalConfig, LEASE_GRACE_MS, LetGo,
     MemoryStore, ResultRecord, RunEnd, RunFinished, RunRecord, RunStateKind, SqliteStore, Store,
     SuspendedRow, SuspendedStore, verify_chain,
 };
@@ -211,13 +211,14 @@ async fn keeps_its_own_records(store: Arc<impl Both>) {
     let let_go = async |held: &Held, sequence| {
         a.call(stray(sequence)).await;
         a.leave_claim("run_1", held);
-        a.flush_run("run_1").await.expect("under its claim");
+        a.flush_leaving().await.expect("under its claim");
     };
     stored_run(&*store, &a, "run_1").await;
     // Stored again.
     let taken = claim(&*store, &a, "run_1", "a", 0).await;
     let_go(&taken.held(), 1).await;
     assert!(store.put_suspended(&taken).await.expect("again"));
+    a.settle_claim("run_1", &taken.held(), LetGo::Released);
     a.call(stray(2)).await;
     // Its answer kept.
     let taken = claim(&*store, &a, "run_1", "a", 0).await;
@@ -229,11 +230,11 @@ async fn keeps_its_own_records(store: Arc<impl Both>) {
             .await
             .expect("answer")
     );
+    a.settle_claim("run_1", &held, LetGo::Released);
     a.call(stray(4)).await;
     a.flush_run("run_1").await.expect("after its answer");
     // Its row removed.
-    store.delete_suspended("run_1").await.expect("delete");
-    a.leave_run("run_1");
+    assert!(store.take_kept("run_1", b"ANSWER").await.expect("delete"));
     a.call(stray(5)).await;
     a.flush_run("run_1").await.expect("after its row went");
     let entries = store.entries("run_1").await.expect("entries");
@@ -258,6 +259,37 @@ async fn app_006_a_claimer_that_let_go_loses_no_record_in_sqlite() {
         .await
         .expect("open");
     keeps_its_own_records(Arc::new(store)).await;
+}
+
+/// A claimed run whose row is gone has no claim that holds: its claimer's
+/// records are dropped, as when another claim has the row.
+async fn drops_records_of_a_row_that_is_gone(store: Arc<impl Both>) {
+    let a = journal(&store);
+    stored_run(&*store, &a, "run_1").await;
+    let held = claim(&*store, &a, "run_1", "a", 0).await.held();
+    let removed = store.delete_suspended("run_1", &held).await;
+    assert!(removed.expect("delete"), "the row stayed");
+    let before = store.entries("run_1").await.expect("entries");
+    a.call(CallRecord::new("run_1", 1, "svc.ping", json!({})))
+        .await;
+    a.flush().await.expect("a lost claim is no store failure");
+    assert!(a.claim_lost("run_1"));
+    let entries = store.entries("run_1").await.expect("entries");
+    assert_eq!(entries, before, "stored with no row");
+}
+
+#[tokio::test]
+async fn app_006_a_claim_whose_row_is_gone_stores_nothing_in_memory() {
+    drops_records_of_a_row_that_is_gone(Arc::new(MemoryStore::new())).await;
+}
+
+#[tokio::test]
+async fn app_006_a_claim_whose_row_is_gone_stores_nothing_in_sqlite() {
+    let dir = tempfile::tempdir().expect("dir");
+    let store = SqliteStore::open(&dir.path().join("journal.db"))
+        .await
+        .expect("open");
+    drops_records_of_a_row_that_is_gone(Arc::new(store)).await;
 }
 
 /// A new claimer forgets what an older one of its process kept for the run
@@ -290,7 +322,7 @@ async fn app_006_an_older_claimer_does_not_put_its_claim_over_a_newer_ones() {
     let old = claim(&*store, &a, "run_1", "a", 0).await.held();
     let new = claim(&*store, &a, "run_1", "a", AFTER).await.held();
     assert!(!a.leave_claim("run_1", &old), "the older claim was in use");
-    a.keep_claim("run_1", &old);
+    a.settle_claim("run_1", &old, LetGo::Lost);
     a.call(CallRecord::new("run_1", 1, "svc.ping", json!({})))
         .await;
     a.flush_run("run_1").await.expect("under the newer claim");

@@ -3445,7 +3445,8 @@ mod tests {
         assert!(matches!(suspensions.at_stop(run).await, AtStop::Waiting));
         assert_eq!(suspend.claim("apr_1").await, Ok(true));
         assert!(matches!(suspensions.at_stop(run).await, AtStop::Claimed(_)));
-        suspensions.remove(run).await;
+        let held = stored.held().expect("the claim");
+        assert!(suspensions.remove(run, &held).await, "the row stayed");
         journal
             .run_finished(RunFinished::new(run, RunEnd::Denied))
             .await;
@@ -3797,12 +3798,19 @@ mod tests {
             self.rows.unclaimed(now_ms, after, limit).await
         }
 
-        async fn delete_suspended(&self, run_id: &str) -> Result<(), StoreError> {
-            self.rows.delete_suspended(run_id).await
+        async fn delete_suspended(&self, run_id: &str, held: &Held) -> Result<bool, StoreError> {
+            self.rows.delete_suspended(run_id, held).await
         }
 
-        async fn not_running(&self, run_id: &str, approval_id: &str) -> Result<(), StoreError> {
-            self.rows.not_running(run_id, approval_id).await
+        async fn not_running(
+            &self,
+            run_id: &str,
+            approval_id: &str,
+            live_until_ms: u64,
+        ) -> Result<(), StoreError> {
+            self.rows
+                .not_running(run_id, approval_id, live_until_ms)
+                .await
         }
 
         async fn claim_suspended(

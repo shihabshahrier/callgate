@@ -8905,17 +8905,22 @@ mod tests {
             self.0.unclaimed(now_ms, after, limit).await
         }
 
-        async fn delete_suspended(&self, run_id: &str) -> Result<(), callgate_journal::StoreError> {
+        async fn delete_suspended(
+            &self,
+            run_id: &str,
+            held: &callgate_journal::Held,
+        ) -> Result<bool, callgate_journal::StoreError> {
             self.first(FailOnce::Removal, "delete_suspended")?;
-            self.0.delete_suspended(run_id).await
+            self.0.delete_suspended(run_id, held).await
         }
 
         async fn not_running(
             &self,
             run_id: &str,
             approval_id: &str,
+            live_until_ms: u64,
         ) -> Result<(), callgate_journal::StoreError> {
-            self.0.not_running(run_id, approval_id).await
+            self.0.not_running(run_id, approval_id, live_until_ms).await
         }
 
         async fn claim_suspended(
@@ -10477,7 +10482,8 @@ mod tests {
             )
             .await
             .expect("stored");
-            suspensions.not_running(run_id, approval_id).await;
+            let as_stored = stored.stored_here().expect("stored here");
+            suspensions.not_running(run_id, &as_stored).await;
             let row = suspensions.peek(run_id).await.expect("peek").expect("row");
             assert_eq!(row.live_until_ms, 0, "runs_here {runs_here}: still live");
             assert!(!row.taken, "runs_here {runs_here}: the row is taken");
@@ -10825,7 +10831,8 @@ mod tests {
         .store(&gone.approval_id, 1, &gone.row)
         .await
         .expect("stored");
-        suspensions.not_running(run_id, &gone.approval_id).await;
+        let as_stored = stored.stored_here().expect("stored here");
+        suspensions.not_running(run_id, &as_stored).await;
         // B: denied by a person.
         let denied_id = refund_requested(&calls, run_id).await;
         let mut denied = engine.row(&denied_id).await.expect("read").expect("B");
@@ -11208,7 +11215,7 @@ mod tests {
             .expect("stored");
             serve
                 .suspensions
-                .not_running(&run_id, &waits[0].approval_id)
+                .not_running(&run_id, &stored.stored_here().expect("stored here"))
                 .await;
             serve.calls.journal().flush().await.expect("flushed");
             Self {
@@ -11224,6 +11231,19 @@ mod tests {
         /// A `serve` started now, which kept nothing of the run.
         fn serve(&self) -> Serve {
             serve_over(&self.chain, &self.approvals, &self.rows, &self.clock)
+        }
+
+        /// Its row goes, with nothing journaled.
+        async fn row_goes(&self) {
+            let suspensions = self.serve().suspensions;
+            let row = suspensions.peek(&self.run_id).await.expect("peek");
+            let first = row.expect("the row").approval_id;
+            let taken = suspensions.take(&self.run_id, &first).await;
+            let held = taken.expect("claim").expect("the row is free").held();
+            assert!(
+                suspensions.remove(&self.run_id, &held).await,
+                "the row stayed"
+            );
         }
 
         /// Moves the clock past the expiry of its requests.
@@ -11691,7 +11711,7 @@ mod tests {
     async fn app_006_a_stop_that_cannot_read_the_journal_is_not_taken_as_waiting() {
         let run = refusable(Why::Denied).await;
         let serve = run.serve();
-        serve.suspensions.remove(&run.run_id).await;
+        run.row_goes().await;
         let before = run.chain.stored(&run.run_id).await;
         run.chain.reads(Read::Fails);
         let stop = serve.suspensions.at_stop(&run.run_id).await;
@@ -11713,7 +11733,7 @@ mod tests {
     async fn app_006_a_stop_whose_journal_does_not_verify_is_not_taken_as_waiting() {
         let run = refusable(Why::Denied).await;
         let serve = run.serve();
-        serve.suspensions.remove(&run.run_id).await;
+        run.row_goes().await;
         let before = run.chain.stored(&run.run_id).await;
         run.chain.reads(Read::Broken);
         let stop = serve.suspensions.at_stop(&run.run_id).await;
@@ -12104,6 +12124,63 @@ mod tests {
         serve.calls.journal().wait_stored().await;
         let ends = run.of(callgate_journal::EntryKind::RunFinished).await;
         assert!(ends.is_empty(), "an end of a lost claim: {ends:?}");
+    }
+
+    /// Item 9 of the same read, criterion 14's own end: the chain holds the
+    /// result of the call the request is for, and the store refuses the
+    /// group of the run's end. The asker gets `unknown_outcome` all the
+    /// same, nothing is journaled or kept, and the next claimer ends the
+    /// run once with the same answer: at once after a `resume_run`, which
+    /// ends its lease, and past the lease after a sweep.
+    #[tokio::test]
+    async fn app_006_a_sent_calls_end_that_is_not_stored_is_given_again() {
+        use callgate_journal::{CallStatus, EntryKind, ResultRecord};
+        for by_resume in [true, false] {
+            let run = refusable(Why::Unused).await;
+            let suspensions = run.serve().suspensions;
+            let peek = async || {
+                let row = suspensions.peek(&run.run_id).await;
+                row.expect("peek").expect("the row")
+            };
+            let seq = peek().await.sequence;
+            run.let_out(seq).await;
+            let journal = run.serve().calls.journal().clone();
+            let result = ResultRecord::new(&run.run_id, seq, CallStatus::Ok, json!("sent"));
+            journal.result(result).await;
+            journal.flush().await.expect("the result");
+            run.expires();
+
+            run.chain
+                .appends_fail
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            let first = claims_it(&run.serve(), &run.run_id, by_resume).await;
+            run.chain
+                .appends_fail
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            let row = peek().await;
+            assert_eq!(row.answer, None, "by_resume {by_resume}: an end was kept");
+            assert_eq!(
+                row.lease_until_ms == 0,
+                by_resume,
+                "by_resume {by_resume}: {row:?}"
+            );
+            let ends = run.of(EntryKind::RunFinished).await;
+            assert!(ends.is_empty(), "by_resume {by_resume}: {ends:?}");
+
+            if !by_resume {
+                run.passes(Duration::from_secs(3_600));
+            }
+            let next = claims_it(&run.serve(), &run.run_id, true)
+                .await
+                .expect("an answer");
+            assert_eq!(code_in(&next), "unknown_outcome", "{next:?}");
+            if let Some(first) = first {
+                assert_eq!(first.structured_content, next.structured_content);
+            }
+            assert!(peek().await.answer.is_some(), "the end was not kept");
+            let ends = run.of(EntryKind::RunFinished).await;
+            assert_eq!(ends.len(), 1, "by_resume {by_resume}: {ends:?}");
+        }
     }
 
     /// What happens between two claimers' `settle_others`, right after the
