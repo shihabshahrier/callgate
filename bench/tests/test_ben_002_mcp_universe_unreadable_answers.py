@@ -417,7 +417,7 @@ def test_ben_002_a_comparison_mcp_universe_does_not_have_is_a_harness_error(
     task = SuiteTask(real.id, real.prompt, {**real.meta, "evaluators": evaluators})
     monkeypatch.setattr(type(suite), "task", lambda self, task_id: task)
     directory = attempt(tmp_path / "attempt", "212.10")
-    with pytest.raises(GradeError, match="no_such_comparison"):
+    with pytest.raises(GradeError, match=r"does not have: 'yfinance\.no_such_comparison'"):
         suite.graded(TASK, directory)
 
 
@@ -433,7 +433,7 @@ def test_ben_002_a_comparison_that_returns_no_pair_is_a_harness_error(
     _, comparisons, _ = universe()._functions()
     monkeypatch.setitem(comparisons, OP, says_yes)
     directory = attempt(tmp_path / "attempt", "212.10")
-    with pytest.raises(GradeError):
+    with pytest.raises(GradeError, match=r"gave no \(passed, reason\) pair"):
         universe().graded(TASK, directory)
 
 
