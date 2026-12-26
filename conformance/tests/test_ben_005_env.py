@@ -1176,11 +1176,20 @@ def test_ben_005_env_the_kill_loop_kills_every_process_of_conformance_until_none
     tmp_path: Path,
 ) -> None:
     assert vm().KILLS in vm().BOOT_SCRIPT
-    done, calls, _ = kill_loop(tmp_path, found=2)
+    # Found twice, then none: a kill before each look (A1 of the
+    # architect's read at 1ecf47b3), so one kill more than pgrep found.
+    done, calls, console = kill_loop(tmp_path / "twice", found=2)
     assert done.returncode == 0, done.stderr
     assert calls["pgrep"] == [["-u", "conformance"]] * 3, calls
-    assert calls["runuser"] == [KILL] * 2, calls
+    assert calls["runuser"] == [KILL] * 3, calls
     assert "systemctl" not in calls, calls
+    assert "after 3 kill rounds" in console.read_text()
+    # Found never: one round still runs, for what pgrep -u cannot see.
+    done, calls, console = kill_loop(tmp_path / "never", found=0)
+    assert done.returncode == 0, done.stderr
+    assert calls["pgrep"] == [["-u", "conformance"]], calls
+    assert calls["runuser"] == [KILL], calls
+    assert "after 1 kill rounds" in console.read_text()
 
 
 def test_ben_005_env_the_kill_loops_kill_is_a_form_the_real_kill_takes(tmp_path: Path) -> None:
@@ -1188,6 +1197,9 @@ def test_ben_005_env_the_kill_loops_kill_is_a_form_the_real_kill_takes(tmp_path:
     # its usage, and kills nothing: the real run at d2000932 showed it. The
     # loop's own command, with signal 0 in place of KILL, run by this host's
     # `kill` as the test's user, must be taken.
+    version = subprocess.run(["kill", "--version"], capture_output=True, text=True, timeout=30)
+    if "procps" not in version.stdout + version.stderr:
+        pytest.skip("this host's `kill` is not procps', the image's: its forms differ")
     _, calls, _ = kill_loop(tmp_path, found=1)
     command = calls["runuser"][0][calls["runuser"][0].index("--") + 1 :]
     assert command[:2] == ["kill", "-KILL"], command

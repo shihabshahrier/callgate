@@ -104,7 +104,9 @@ Every top-level name in the results directory is root's alone:
 What the processes under test can reach of them:
 - When the suite ends, every process of `conformance` is killed: each
   round kills all of them at once (`kill -1` as that user), until none is
-  left. If any outlives 20 rounds, the VM powers off with no result, and
+  left. The first round runs before anything is looked for, so it also
+  reaches a process whose effective user is another (one started from a
+  set-user-ID program), which `pgrep -u` does not see. If any outlives 20 rounds, the VM powers off with no result, and
   the run fails. Cron is masked in the image, so no job of that user
   starts after the kill.
 - Root then moves the home's `out` to a directory of its own
@@ -155,7 +157,7 @@ is set, the run says so. A gate run sets none of them.
 
 `--dry-run` prints the QEMU command line as JSON and makes nothing.
 
-One check with one repetition (`--check CONF-01 --repetitions 1`) took 43 to 61 s,
+One check with one repetition (`--check CONF-01 --repetitions 1`) took 43 to 69 s,
 from boot to power-off, most of it the boot, and passed. Its overlay ended at
 224 MB, and its results at 564 to 644 KB. A whole run (33 checks, 3 repetitions) is
 timed at the Phase 2 gate run (#236).

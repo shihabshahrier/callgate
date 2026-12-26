@@ -712,18 +712,23 @@ def run(args: argparse.Namespace) -> int:
 # at once (kill -1 as that user), until none is left. Past 20 rounds the VM
 # powers off with no result. Its variable: `console`, where it says so.
 # procps' `kill` takes pid -1 only as `-KILL -- -1`: it refuses
-# `-s KILL -- -1` with its usage, and kills nothing.
+# `-s KILL -- -1` with its usage, and kills nothing. The first round runs
+# before anything is looked for (A1 of the architect's read at 1ecf47b3):
+# `pgrep -u` matches the effective user, and `kill -1` as that user also
+# reaches a process whose real user is `conformance` and whose effective
+# one is not (one started from a set-user-ID program).
 KILLS = """\
 tries=0
-while pgrep -u conformance > /dev/null; do
+while :; do
+    runuser -u conformance -- kill -KILL -- -1
+    tries=$((tries + 1))
+    sleep 0.5
+    pgrep -u conformance > /dev/null || break
     if [ "$tries" -ge 20 ]; then
         echo "callgate-conformance: processes of conformance outlived 20 kills" > "$console"
         systemctl poweroff
         exit 1
     fi
-    runuser -u conformance -- kill -KILL -- -1
-    tries=$((tries + 1))
-    sleep 0.5
 done
 echo "callgate-conformance: nothing of conformance runs, after $tries kill rounds" > "$console"
 """
