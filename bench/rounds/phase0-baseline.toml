@@ -6,9 +6,9 @@
 # (same suites, tasks, seed and repetitions), and #12's report reads them from
 # that round's results directory (ruling 1 on #12, 8007998876).
 #
-# C4 is Anthropic's programmatic tool calling (ruling on #12). Its runner is
-# #442: until it exists a real run refuses this round (exit 4), and the
-# estimate prices C4 with C2's tokens. Nothing is run before the owner
+# C4 is Anthropic's programmatic tool calling (ruling on #12), run by #442's
+# runner. The estimate prices C4 with C1's measured tokens until a recorded C4
+# run measures it (rounds/estimates.toml). Nothing is run before the owner
 # confirms the cost on #12.
 name = "phase0-baseline"
 seed = 7

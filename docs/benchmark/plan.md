@@ -23,7 +23,7 @@ Good pieces exist; nothing measures what matters here.
 | C1 | Direct | The model calls MCP tools one per turn (tool search on where the model supports it) |
 | C2 | Code mode | `search_tools` + `execute_code` with no policy (callgate with an allow-all policy, so the runtime is held constant) |
 | C3 | Code mode + gate | Same as C2 with the default `no-trifecta` policy and an automated approver that follows a fixed script. Until presets (GAT-006) and approvals (APP) exist, a Phase 1 round's C3 is a policy that allows the suite's tools by name (#142); its hash is in the round's `config_hash` |
-| C4 | Reference runtime | Where feasible, a vendor or framework code mode (Anthropic or OpenAI programmatic tool calling, Pydantic AI CodeMode) for comparison |
+| C4 | Reference runtime | A vendor code mode for comparison: Anthropic's programmatic tool calling, on MCPMark and MCP-Universe (#442; below, "C4 beside C2"). Other vendors' or frameworks' (OpenAI's, Pydantic AI CodeMode) are not built |
 
 #### C4 beside C2: what differs besides the gate
 
