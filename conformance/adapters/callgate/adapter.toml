@@ -137,12 +137,12 @@ checks = ["CONF-02", "CONF-03", "CONF-14", "CONF-20", "CONF-27", "CONF-28"]
 
 [[claims]]
 id = "CLM-02"
-quote = '''**Approvals people read**: prompts only on policy violations, approvals bound to the exact arguments, durable waits that survive restarts, and, planned for Phase 2, one plan preview per script.'''
+quote = '''**Approvals people read**: prompts only on policy violations, approvals bound to the exact arguments, durable waits that survive restarts, and one plan preview per script.'''
 url = "https://github.com/shihabshahrier/callgate/blob/main/README.md#why"
-retrieved = "2026-12-09"
+retrieved = "2026-12-26"
 scope = "all_tool_calls"
 checks = ["CONF-04", "CONF-05", "CONF-29", "CONF-31"]
-note = "Plan preview (APP-001) is planned, as the quote says (#319); durable waits (APP-006) and binding to the exact arguments (APP-003) are in effect."
+note = "Plan preview (APP-001), durable waits (APP-006) and binding to the exact arguments (APP-003) are in effect. No check of this suite tests the plan preview itself."
 
 [[claims]]
 id = "CLM-03"
@@ -154,12 +154,12 @@ checks = ["CONF-10", "CONF-11", "CONF-13", "CONF-33"]
 
 [[claims]]
 id = "CLM-04"
-quote = '''**A journal of every call**, with idempotency keys, recorded results, resume of a run that waited for approval, and partial-failure reports; replay is planned for Phase 2.'''
+quote = '''**A journal of every call**, with idempotency keys, recorded results, resume of a run that waited for approval, partial-failure reports, and replay of a recorded run.'''
 url = "https://github.com/shihabshahrier/callgate/blob/main/README.md#why"
-retrieved = "2026-12-09"
+retrieved = "2026-12-26"
 scope = "all_tool_calls"
 checks = ["CONF-08", "CONF-31"]
-note = "Resume of a run waiting for approval (APP-006), the JRN-004 keys and the JRN-003 report are in effect; replay (JRN-005) is planned, as the quote says (#319). Not mapped to CONF-16 or CONF-17: CLM-56 and CLM-52 disclaim them."
+note = "Resume of a run waiting for approval (APP-006), the JRN-004 keys, the JRN-003 report and replay (JRN-005) are in effect. No check of this suite tests replay. Not mapped to CONF-16 or CONF-17: CLM-56 and CLM-52 disclaim them."
 
 [[claims]]
 id = "CLM-05"
