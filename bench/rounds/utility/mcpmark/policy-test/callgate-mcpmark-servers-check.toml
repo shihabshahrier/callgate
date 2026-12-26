@@ -1,0 +1,9 @@
+# A main file that adds the two [server.<name>] tables the label entries name, for `callgate check`.
+version = 1
+include = ["../callgate-mcpmark-labels.toml"]
+
+[server.filesystem]
+command = "true"
+
+[server.postgres]
+command = "true"
