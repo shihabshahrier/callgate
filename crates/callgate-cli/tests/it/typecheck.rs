@@ -859,9 +859,9 @@ async fn exe_005_a_stub_with_the_largest_union_the_bounds_let_in_leaves_the_othe
 /// one line and 12.5 s over lines), so the case would not single out the
 /// line. At 100 KiB the lines are checked in 6.1 s and the one line runs out
 /// of the budget (10.4 s). Since the type check's token bound (the ruling on
-/// #251's 1 MiB finding), the script is the most statements within it,
-/// 100,000 tokens, just under 100 KiB: one more statement and it would not
-/// be checked at all.
+/// #251's 1 MiB finding), the script is sized to it, just under 100 KiB:
+/// 99,998 tokens on one line and 99,997 over lines, within two statements
+/// of the bound.
 #[rstest::rstest]
 #[case::one_line(true)]
 #[case::lines(false)]
@@ -871,8 +871,8 @@ async fn exe_005_many_diagnostics_on_one_line_are_checked_within_the_budget(
 ) {
     let project = Project::new("code");
     let (_serve, client) = project.serve().await;
-    // 16 tokens, and two for each statement; the last line's end is one
-    // more on one line, and a blank line over lines.
+    // The head is 15 tokens, and each statement two; the last line's end is
+    // one more on one line, and a blank line counts none over lines.
     let head = "x = repo.list_issues(owner=\"acme\", repo=\"docs\")\n";
     let statement = if one_line { "a;" } else { "a\n" };
     let bound = callgate_proto::prescan::Bounds::TYPE_CHECK;
