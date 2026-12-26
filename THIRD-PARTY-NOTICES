@@ -12,7 +12,9 @@ repository at the commit the crate was published from. Never edit this file by
 hand: change about.toml or Cargo.lock, and run the command again.
 
 Where a crate offers a choice of licenses, it is taken under the one named
-below.
+below. A crate whose package holds only the text of a license it offers and we
+do not take may be taken under Apache-2.0, named in about.toml: it points to an
+Apache-2.0 text below, which is the same for every project.
 
 Crates
 ------
@@ -111,7 +113,7 @@ digest 0.10.7, under MIT
 digest 0.11.3, under MIT
 displaydoc 0.2.7, under MIT
 drop_bomb 0.1.5, under MIT
-dunce 1.0.5, under CC0-1.0
+dunce 1.0.5, under Apache-2.0 (offered as CC0-1.0 OR MIT-0 OR Apache-2.0)
 dyn-clone 1.0.20, under MIT
 either 1.19.0, under MIT
 email_address 0.2.9, under MIT
@@ -466,7 +468,7 @@ zvariant_utils 4.2.0, under MIT
 Texts
 -----
 
-==== text 1 of 206 (MIT) ====
+==== text 1 of 205 (MIT) ====
   aead 0.6.1: LICENSE-MIT in its package
 ====
 
@@ -497,7 +499,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-==== text 2 of 206 (MIT) ====
+==== text 2 of 205 (MIT) ====
   aes 0.9.3: LICENSE-MIT in its package
 ====
 
@@ -528,7 +530,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-==== text 3 of 206 (MIT) ====
+==== text 3 of 205 (MIT) ====
   ahash 0.8.12: LICENSE-MIT in its package
 ====
 
@@ -558,7 +560,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-==== text 4 of 206 (MIT) ====
+==== text 4 of 205 (MIT) ====
   aho-corasick 1.1.5: LICENSE-MIT in its package
   byteorder 1.5.0: LICENSE-MIT in its package
   jiff 1.0.3: LICENSE-MIT in its package
@@ -588,7 +590,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
-==== text 5 of 206 (MIT) ====
+==== text 5 of 205 (MIT) ====
   allocator-api2 0.2.21: LICENSE-MIT in its package
 ====
 
@@ -616,7 +618,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-==== text 6 of 206 (MIT) ====
+==== text 6 of 205 (MIT) ====
   anstream 1.0.0: LICENSE-MIT in its package
   anstyle 1.0.14: LICENSE-MIT in its package
   anstyle-parse 1.0.0: LICENSE-MIT in its package
@@ -657,7 +659,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-==== text 7 of 206 (BSD-3-Clause) ====
+==== text 7 of 205 (BSD-3-Clause) ====
   antlr4rust 0.6.0: LICENSE.txt in its package, named in about.toml
 ====
 
@@ -688,7 +690,7 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF
 THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-==== text 8 of 206 (MIT) ====
+==== text 8 of 205 (MIT) ====
   anyhow 1.0.104: LICENSE-MIT in its package
   async-channel 2.5.0: LICENSE-MIT in its package
   async-executor 1.14.1: LICENSE-MIT in its package
@@ -781,7 +783,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-==== text 9 of 206 (MIT) ====
+==== text 9 of 205 (MIT) ====
   apple-native-keyring-store 1.0.2: LICENSE-MIT in its package
   keyring-core 1.0.1: LICENSE-MIT in its package
   zbus-secret-service-keyring-store 1.0.1: LICENSE-MIT in its package
@@ -813,7 +815,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-==== text 10 of 206 (MIT) ====
+==== text 10 of 205 (MIT) ====
   arc-swap 1.9.5: LICENSE-MIT in its package
 ====
 
@@ -843,7 +845,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-==== text 11 of 206 (MIT) ====
+==== text 11 of 205 (MIT) ====
   arrayvec 0.7.8: LICENSE-MIT in its package
 ====
 
@@ -873,7 +875,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-==== text 12 of 206 (MIT) ====
+==== text 12 of 205 (MIT) ====
   async-broadcast 0.7.2: LICENSE-MIT in its package
 ====
 
@@ -899,7 +901,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-==== text 13 of 206 (MIT) ====
+==== text 13 of 205 (MIT) ====
   async-recursion 1.2.0: LICENSE-MIT in its package
 ====
 
@@ -927,7 +929,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-==== text 14 of 206 (MIT) ====
+==== text 14 of 205 (MIT) ====
   atoi 2.0.0: LICENSE in its package
 ====
 
@@ -953,7 +955,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-==== text 15 of 206 (MIT) ====
+==== text 15 of 205 (MIT) ====
   atomic-waker 1.1.2: LICENSE-THIRD-PARTY in its package
   futures-lite 2.6.1: LICENSE-THIRD-PARTY in its package
 ====
@@ -1004,7 +1006,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-==== text 16 of 206 (MIT) ====
+==== text 16 of 205 (MIT) ====
   attribute-derive 0.11.0: LICENSE-MIT in its package
 ====
 
@@ -1030,7 +1032,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-==== text 17 of 206 (MIT) ====
+==== text 17 of 205 (MIT) ====
   attribute-derive-macro 0.11.0: LICENSE in its package
   manyhow-macros 0.14.1: LICENSE in its package
 ====
@@ -1057,7 +1059,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-==== text 18 of 206 (ISC) ====
+==== text 18 of 205 (ISC) ====
   aws-lc-rs 1.19.0: LICENSE in its package, named in about.toml
 ====
 
@@ -1264,7 +1266,7 @@ WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
 ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
 OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
-==== text 19 of 206 (Apache-2.0, BSD-3-Clause, ISC, MIT) ====
+==== text 19 of 205 (Apache-2.0, BSD-3-Clause, ISC, MIT) ====
   aws-lc-sys 0.47.0: LICENSE in its package, named in about.toml
 ====
 
@@ -1585,7 +1587,7 @@ Permission is hereby granted, free of charge, to any person obtaining a copy of 
 
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
-==== text 20 of 206 (MIT) ====
+==== text 20 of 205 (MIT) ====
   axum 0.8.9: LICENSE in its package
 ====
 
@@ -1615,7 +1617,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-==== text 21 of 206 (MIT) ====
+==== text 21 of 205 (MIT) ====
   axum-core 0.5.6: LICENSE in its package
 ====
 
@@ -1647,7 +1649,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-==== text 22 of 206 (MIT) ====
+==== text 22 of 205 (MIT) ====
   base64 0.22.1: LICENSE-MIT in its package
 ====
 
@@ -1673,7 +1675,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
-==== text 23 of 206 (MIT) ====
+==== text 23 of 205 (MIT) ====
   base64 0.23.1: LICENSE-MIT in its package
 ====
 
@@ -1699,7 +1701,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
-==== text 24 of 206 (MIT) ====
+==== text 24 of 205 (MIT) ====
   bit-set 0.11.1: LICENSE-MIT in its package
   bit-set 0.8.0: LICENSE-MIT in its package
   bit-vec 0.10.1: LICENSE-MIT in its package
@@ -1732,7 +1734,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-==== text 25 of 206 (MIT) ====
+==== text 25 of 205 (MIT) ====
   bitflags 2.13.2: LICENSE-MIT in its package
   fraction 0.17.0: LICENSE-MIT in its package
   log 0.4.35: LICENSE-MIT in its package
@@ -1774,7 +1776,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-==== text 26 of 206 (MIT) ====
+==== text 26 of 205 (MIT) ====
   bitvec 1.1.1: LICENSE.txt in its package
   wyz 0.5.1: LICENSE.txt in its package
 ====
@@ -1801,7 +1803,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-==== text 27 of 206 (MIT) ====
+==== text 27 of 205 (MIT) ====
   block-buffer 0.10.4: LICENSE-MIT in its package
 ====
 
@@ -1831,7 +1833,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-==== text 28 of 206 (MIT) ====
+==== text 28 of 205 (MIT) ====
   block-buffer 0.12.1: LICENSE-MIT in its package
   block-padding 0.4.2: LICENSE-MIT in its package
 ====
@@ -1862,7 +1864,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-==== text 29 of 206 (MIT-0) ====
+==== text 29 of 205 (MIT-0) ====
   borrow-or-share 0.2.4: LICENSE in its package
 ====
 
@@ -1885,7 +1887,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-==== text 30 of 206 (MIT) ====
+==== text 30 of 205 (MIT) ====
   boxcar 0.2.14: LICENSE in its package
 ====
 
@@ -1909,7 +1911,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-==== text 31 of 206 (MIT) ====
+==== text 31 of 205 (MIT) ====
   bstr 1.13.1: LICENSE-MIT in its package
 ====
 
@@ -1935,7 +1937,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
-==== text 32 of 206 (MIT) ====
+==== text 32 of 205 (MIT) ====
   bytecount 0.6.9: LICENSE.MIT in its package
 ====
 
@@ -1959,7 +1961,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-==== text 33 of 206 (MIT) ====
+==== text 33 of 205 (MIT) ====
   bytemuck 1.25.2: LICENSE-MIT in its package
 ====
 
@@ -1973,7 +1975,7 @@ The above copyright notice and this permission notice (including the next paragr
 
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
-==== text 34 of 206 (MIT) ====
+==== text 34 of 205 (MIT) ====
   bytes 1.12.1: LICENSE in its package
 ====
 
@@ -2003,7 +2005,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-==== text 35 of 206 (MIT) ====
+==== text 35 of 205 (MIT) ====
   castaway 0.2.4: LICENSE in its package
 ====
 
@@ -2029,7 +2031,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-==== text 36 of 206 (MIT) ====
+==== text 36 of 205 (MIT) ====
   cbc 0.2.1: LICENSE-MIT in its package
 ====
 
@@ -2060,7 +2062,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-==== text 37 of 206 (MIT) ====
+==== text 37 of 205 (MIT) ====
   cel 0.15.0: its package holds no license file; this is LICENSE of https://github.com/cel-rust/cel-rust at commit 57b2a7e9b835425be0a7320e6bc0461380843f2d
 ====
 
@@ -2084,7 +2086,7 @@ DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR
 OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE
 OR OTHER DEALINGS IN THE SOFTWARE.
 
-==== text 38 of 206 (MIT) ====
+==== text 38 of 205 (MIT) ====
   cfg-if 1.0.5: LICENSE-MIT in its package
   filetime 0.2.30: LICENSE-MIT in its package
   openssl-probe 0.2.2: LICENSE-MIT in its package
@@ -2118,7 +2120,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-==== text 39 of 206 (MIT) ====
+==== text 39 of 205 (MIT) ====
   chacha20 0.10.2: LICENSE-MIT in its package
   chacha20poly1305 0.11.0: LICENSE-MIT in its package
   zeroize_derive 1.5.0: LICENSE-MIT in its package
@@ -2150,7 +2152,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-==== text 40 of 206 (MIT) ====
+==== text 40 of 205 (MIT) ====
   char_str 0.0.4: LICENSE in its package
 ====
 
@@ -2176,7 +2178,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-==== text 41 of 206 (MIT) ====
+==== text 41 of 205 (MIT) ====
   chrono 0.4.45: LICENSE.txt in its package, named in about.toml
 ====
 
@@ -2421,7 +2423,7 @@ limitations under the License.
 ~~~~
 
 
-==== text 42 of 206 (MIT) ====
+==== text 42 of 205 (MIT) ====
   cipher 0.5.2: LICENSE-MIT in its package
 ====
 
@@ -2451,7 +2453,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-==== text 43 of 206 (MIT) ====
+==== text 43 of 205 (MIT) ====
   cmov 0.5.4: LICENSE-MIT in its package
   hybrid-array 0.4.15: LICENSE-MIT in its package
 ====
@@ -2482,7 +2484,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-==== text 44 of 206 (MIT) ====
+==== text 44 of 205 (MIT) ====
   collection_literals 1.0.3: LICENSE in its package
 ====
 
@@ -2512,7 +2514,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-==== text 45 of 206 (MPL-2.0) ====
+==== text 45 of 205 (MPL-2.0) ====
   colored 3.1.1: LICENSE in its package
 ====
 
@@ -2890,7 +2892,7 @@ Exhibit B - "Incompatible With Secondary Licenses" Notice
   This Source Code Form is "Incompatible With Secondary Licenses", as
   defined by the Mozilla Public License, v. 2.0.
 
-==== text 46 of 206 (MIT) ====
+==== text 46 of 205 (MIT) ====
   compact_str 0.10.0: LICENSE in its package
 ====
 
@@ -2916,7 +2918,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-==== text 47 of 206 (MIT) ====
+==== text 47 of 205 (MIT) ====
   const-oid 0.10.2: LICENSE-MIT in its package
   cpufeatures 0.3.1: LICENSE-MIT in its package
 ====
@@ -2947,7 +2949,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-==== text 48 of 206 (Apache-2.0) ====
+==== text 48 of 205 (Apache-2.0) ====
   constant_time_eq 0.6.2: LICENSE-APACHE in its package, named in about.toml
   ryu 1.0.23: LICENSE-APACHE in its package, named in about.toml
 ====
@@ -3129,7 +3131,7 @@ TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
 
 END OF TERMS AND CONDITIONS
 
-==== text 49 of 206 (MIT) ====
+==== text 49 of 205 (MIT) ====
   core-foundation 0.10.1: LICENSE-MIT in its package
   core-foundation-sys 0.8.7: LICENSE-MIT in its package
 ====
@@ -3160,7 +3162,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-==== text 50 of 206 (MIT) ====
+==== text 50 of 205 (MIT) ====
   cpubits 0.1.1: LICENSE-MIT in its package
 ====
 
@@ -3190,7 +3192,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-==== text 51 of 206 (MIT) ====
+==== text 51 of 205 (MIT) ====
   cpufeatures 0.2.17: LICENSE-MIT in its package
 ====
 
@@ -3220,7 +3222,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-==== text 52 of 206 (MIT) ====
+==== text 52 of 205 (MIT) ====
   crc 3.4.0: LICENSE-MIT in its package
 ====
 
@@ -3246,7 +3248,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-==== text 53 of 206 (MIT) ====
+==== text 53 of 205 (MIT) ====
   crc-catalog 2.5.0: LICENSES/MIT.txt in its package
 ====
 
@@ -3272,7 +3274,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-==== text 54 of 206 (MIT) ====
+==== text 54 of 205 (MIT) ====
   crc32fast 1.5.6: LICENSE-MIT in its package
 ====
 
@@ -3298,7 +3300,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-==== text 55 of 206 (MIT) ====
+==== text 55 of 205 (MIT) ====
   crossbeam-deque 0.8.8: LICENSE-MIT in its package
   crossbeam-epoch 0.9.21: LICENSE-MIT in its package
   crossbeam-queue 0.3.14: LICENSE-MIT in its package
@@ -3333,7 +3335,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-==== text 56 of 206 (MIT) ====
+==== text 56 of 205 (MIT) ====
   crypto-common 0.1.7: LICENSE-MIT in its package
 ====
 
@@ -3363,7 +3365,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-==== text 57 of 206 (MIT) ====
+==== text 57 of 205 (MIT) ====
   crypto-common 0.2.2: LICENSE-MIT in its package
 ====
 
@@ -3393,7 +3395,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-==== text 58 of 206 (MIT) ====
+==== text 58 of 205 (MIT) ====
   ctutils 0.4.7: LICENSE-MIT in its package
 ====
 
@@ -3423,7 +3425,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-==== text 59 of 206 (MIT) ====
+==== text 59 of 205 (MIT) ====
   dashmap 6.2.1: LICENSE in its package
 ====
 
@@ -3449,7 +3451,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-==== text 60 of 206 (MIT) ====
+==== text 60 of 205 (MIT) ====
   data-encoding 2.11.1: LICENSE in its package
 ====
 
@@ -3476,7 +3478,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-==== text 61 of 206 (MIT) ====
+==== text 61 of 205 (MIT) ====
   digest 0.10.7: LICENSE-MIT in its package
   hmac 0.13.0: LICENSE-MIT in its package
 ====
@@ -3507,7 +3509,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-==== text 62 of 206 (MIT) ====
+==== text 62 of 205 (MIT) ====
   digest 0.11.3: LICENSE-MIT in its package
 ====
 
@@ -3538,133 +3540,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-==== text 63 of 206 (CC0-1.0) ====
-  dunce 1.0.5: LICENSE in its package, named in about.toml
-====
-
-Creative Commons Legal Code
-
-CC0 1.0 Universal
-
-    CREATIVE COMMONS CORPORATION IS NOT A LAW FIRM AND DOES NOT PROVIDE
-    LEGAL SERVICES. DISTRIBUTION OF THIS DOCUMENT DOES NOT CREATE AN
-    ATTORNEY-CLIENT RELATIONSHIP. CREATIVE COMMONS PROVIDES THIS
-    INFORMATION ON AN "AS-IS" BASIS. CREATIVE COMMONS MAKES NO WARRANTIES
-    REGARDING THE USE OF THIS DOCUMENT OR THE INFORMATION OR WORKS
-    PROVIDED HEREUNDER, AND DISCLAIMS LIABILITY FOR DAMAGES RESULTING FROM
-    THE USE OF THIS DOCUMENT OR THE INFORMATION OR WORKS PROVIDED
-    HEREUNDER.
-
-Statement of Purpose
-
-The laws of most jurisdictions throughout the world automatically confer
-exclusive Copyright and Related Rights (defined below) upon the creator
-and subsequent owner(s) (each and all, an "owner") of an original work of
-authorship and/or a database (each, a "Work").
-
-Certain owners wish to permanently relinquish those rights to a Work for
-the purpose of contributing to a commons of creative, cultural and
-scientific works ("Commons") that the public can reliably and without fear
-of later claims of infringement build upon, modify, incorporate in other
-works, reuse and redistribute as freely as possible in any form whatsoever
-and for any purposes, including without limitation commercial purposes.
-These owners may contribute to the Commons to promote the ideal of a free
-culture and the further production of creative, cultural and scientific
-works, or to gain reputation or greater distribution for their Work in
-part through the use and efforts of others.
-
-For these and/or other purposes and motivations, and without any
-expectation of additional consideration or compensation, the person
-associating CC0 with a Work (the "Affirmer"), to the extent that he or she
-is an owner of Copyright and Related Rights in the Work, voluntarily
-elects to apply CC0 to the Work and publicly distribute the Work under its
-terms, with knowledge of his or her Copyright and Related Rights in the
-Work and the meaning and intended legal effect of CC0 on those rights.
-
-1. Copyright and Related Rights. A Work made available under CC0 may be
-protected by copyright and related or neighboring rights ("Copyright and
-Related Rights"). Copyright and Related Rights include, but are not
-limited to, the following:
-
-  i. the right to reproduce, adapt, distribute, perform, display,
-     communicate, and translate a Work;
- ii. moral rights retained by the original author(s) and/or performer(s);
-iii. publicity and privacy rights pertaining to a person's image or
-     likeness depicted in a Work;
- iv. rights protecting against unfair competition in regards to a Work,
-     subject to the limitations in paragraph 4(a), below;
-  v. rights protecting the extraction, dissemination, use and reuse of data
-     in a Work;
- vi. database rights (such as those arising under Directive 96/9/EC of the
-     European Parliament and of the Council of 11 March 1996 on the legal
-     protection of databases, and under any national implementation
-     thereof, including any amended or successor version of such
-     directive); and
-vii. other similar, equivalent or corresponding rights throughout the
-     world based on applicable law or treaty, and any national
-     implementations thereof.
-
-2. Waiver. To the greatest extent permitted by, but not in contravention
-of, applicable law, Affirmer hereby overtly, fully, permanently,
-irrevocably and unconditionally waives, abandons, and surrenders all of
-Affirmer's Copyright and Related Rights and associated claims and causes
-of action, whether now known or unknown (including existing as well as
-future claims and causes of action), in the Work (i) in all territories
-worldwide, (ii) for the maximum duration provided by applicable law or
-treaty (including future time extensions), (iii) in any current or future
-medium and for any number of copies, and (iv) for any purpose whatsoever,
-including without limitation commercial, advertising or promotional
-purposes (the "Waiver"). Affirmer makes the Waiver for the benefit of each
-member of the public at large and to the detriment of Affirmer's heirs and
-successors, fully intending that such Waiver shall not be subject to
-revocation, rescission, cancellation, termination, or any other legal or
-equitable action to disrupt the quiet enjoyment of the Work by the public
-as contemplated by Affirmer's express Statement of Purpose.
-
-3. Public License Fallback. Should any part of the Waiver for any reason
-be judged legally invalid or ineffective under applicable law, then the
-Waiver shall be preserved to the maximum extent permitted taking into
-account Affirmer's express Statement of Purpose. In addition, to the
-extent the Waiver is so judged Affirmer hereby grants to each affected
-person a royalty-free, non transferable, non sublicensable, non exclusive,
-irrevocable and unconditional license to exercise Affirmer's Copyright and
-Related Rights in the Work (i) in all territories worldwide, (ii) for the
-maximum duration provided by applicable law or treaty (including future
-time extensions), (iii) in any current or future medium and for any number
-of copies, and (iv) for any purpose whatsoever, including without
-limitation commercial, advertising or promotional purposes (the
-"License"). The License shall be deemed effective as of the date CC0 was
-applied by Affirmer to the Work. Should any part of the License for any
-reason be judged legally invalid or ineffective under applicable law, such
-partial invalidity or ineffectiveness shall not invalidate the remainder
-of the License, and in such case Affirmer hereby affirms that he or she
-will not (i) exercise any of his or her remaining Copyright and Related
-Rights in the Work or (ii) assert any associated claims and causes of
-action with respect to the Work, in either case contrary to Affirmer's
-express Statement of Purpose.
-
-4. Limitations and Disclaimers.
-
- a. No trademark or patent rights held by Affirmer are waived, abandoned,
-    surrendered, licensed or otherwise affected by this document.
- b. Affirmer offers the Work as-is and makes no representations or
-    warranties of any kind concerning the Work, express, implied,
-    statutory or otherwise, including without limitation warranties of
-    title, merchantability, fitness for a particular purpose, non
-    infringement, or the absence of latent or other defects, accuracy, or
-    the present or absence of errors, whether or not discoverable, all to
-    the greatest extent permissible under applicable law.
- c. Affirmer disclaims responsibility for clearing rights of other persons
-    that may apply to the Work or any use thereof, including without
-    limitation any person's Copyright and Related Rights in the Work.
-    Further, Affirmer disclaims responsibility for obtaining any necessary
-    consents, permissions or other rights required for any use of the
-    Work.
- d. Affirmer understands and acknowledges that Creative Commons is not a
-    party to this document and has no duty or obligation with respect to
-    this CC0 or use of the Work.
-
-==== text 64 of 206 (MIT) ====
+==== text 63 of 205 (MIT) ====
   either 1.19.0: LICENSE-MIT in its package
   itertools 0.14.0: LICENSE-MIT in its package
   itertools 0.15.0: LICENSE-MIT in its package
@@ -3696,7 +3572,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-==== text 65 of 206 (MIT) ====
+==== text 64 of 205 (MIT) ====
   email_address 0.2.9: LICENSE in its package
 ====
 
@@ -3722,7 +3598,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-==== text 66 of 206 (MIT) ====
+==== text 65 of 205 (MIT) ====
   enumflags2 0.7.12: LICENSE-MIT in its package
 ====
 
@@ -3752,7 +3628,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-==== text 67 of 206 (MIT) ====
+==== text 66 of 205 (MIT) ====
   enumflags2_derive 0.7.12: LICENSE-MIT in its package
 ====
 
@@ -3782,7 +3658,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-==== text 68 of 206 (MIT) ====
+==== text 67 of 205 (MIT) ====
   equivalent 1.0.3: LICENSE-MIT in its package
 ====
 
@@ -3812,7 +3688,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-==== text 69 of 206 (MIT) ====
+==== text 68 of 205 (MIT) ====
   errno 0.3.14: LICENSE-MIT in its package
 ====
 
@@ -3842,7 +3718,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-==== text 70 of 206 (MIT) ====
+==== text 69 of 205 (MIT) ====
   fancy-regex 0.20.2: LICENSE in its package
 ====
 
@@ -3868,7 +3744,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
-==== text 71 of 206 (MIT) ====
+==== text 70 of 205 (MIT) ====
   fluent-uri 0.4.1: LICENSE in its package
 ====
 
@@ -3894,7 +3770,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-==== text 72 of 206 (MIT) ====
+==== text 71 of 205 (MIT) ====
   flume 0.12.0: LICENSE-MIT in its package
   rustc-hash 2.1.3: LICENSE-MIT in its package
 ====
@@ -3923,7 +3799,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-==== text 73 of 206 (Zlib) ====
+==== text 72 of 205 (Zlib) ====
   foldhash 0.2.0: LICENSE in its package
 ====
 
@@ -3947,7 +3823,7 @@ the following restrictions:
 
 3. This notice may not be removed or altered from any source distribution.
 
-==== text 74 of 206 (MIT) ====
+==== text 73 of 205 (MIT) ====
   form_urlencoded 1.2.3: LICENSE-MIT in its package
 ====
 
@@ -3977,7 +3853,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-==== text 75 of 206 (MIT) ====
+==== text 74 of 205 (MIT) ====
   funty 2.0.0: LICENSE.txt in its package
 ====
 
@@ -4003,7 +3879,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-==== text 76 of 206 (MIT) ====
+==== text 75 of 205 (MIT) ====
   futures 0.3.34: LICENSE-MIT in its package
   futures-channel 0.3.34: LICENSE-MIT in its package
   futures-core 0.3.34: LICENSE-MIT in its package
@@ -4042,7 +3918,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-==== text 77 of 206 (MIT) ====
+==== text 76 of 205 (MIT) ====
   futures-intrusive 0.5.0: LICENSE-MIT in its package
 ====
 
@@ -4072,7 +3948,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-==== text 78 of 206 (MIT) ====
+==== text 77 of 205 (MIT) ====
   generic-array 0.14.7: LICENSE in its package
 ====
 
@@ -4098,7 +3974,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-==== text 79 of 206 (MIT) ====
+==== text 78 of 205 (MIT) ====
   get-size-derive2 0.11.1: LICENSE in its package
 ====
 
@@ -4124,7 +4000,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-==== text 80 of 206 (MIT) ====
+==== text 79 of 205 (MIT) ====
   get-size2 0.11.1: LICENSE in its package
 ====
 
@@ -4150,7 +4026,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-==== text 81 of 206 (MIT) ====
+==== text 80 of 205 (MIT) ====
   getrandom 0.3.4: LICENSE-MIT in its package
 ====
 
@@ -4181,7 +4057,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-==== text 82 of 206 (MIT) ====
+==== text 81 of 205 (MIT) ====
   getrandom 0.4.3: LICENSE-MIT in its package
 ====
 
@@ -4212,7 +4088,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-==== text 83 of 206 (MIT) ====
+==== text 82 of 205 (MIT) ====
   hashbrown 0.14.5: LICENSE-MIT in its package
   hashbrown 0.16.1: LICENSE-MIT in its package
   hashbrown 0.17.1: LICENSE-MIT in its package
@@ -4245,7 +4121,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-==== text 84 of 206 (MIT) ====
+==== text 83 of 205 (MIT) ====
   hashlink 0.11.1: LICENSE-MIT in its package
   hashlink 0.12.2: LICENSE-MIT in its package
 ====
@@ -4277,7 +4153,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-==== text 85 of 206 (MIT) ====
+==== text 84 of 205 (MIT) ====
   heck 0.5.0: LICENSE-MIT in its package
   unicode-normalization 0.1.26: LICENSE-MIT in its package
   unicode-width 0.2.3: LICENSE-MIT in its package
@@ -4309,7 +4185,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-==== text 86 of 206 (MIT) ====
+==== text 85 of 205 (MIT) ====
   hex 0.4.3: LICENSE-MIT in its package
 ====
 
@@ -4334,7 +4210,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-==== text 87 of 206 (MIT) ====
+==== text 86 of 205 (MIT) ====
   hkdf 0.13.0: LICENSE-MIT in its package
 ====
 
@@ -4365,7 +4241,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-==== text 88 of 206 (MIT) ====
+==== text 87 of 205 (MIT) ====
   http 1.5.0: LICENSE-MIT in its package
 ====
 
@@ -4395,7 +4271,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-==== text 89 of 206 (MIT) ====
+==== text 88 of 205 (MIT) ====
   http-body 1.1.0: LICENSE in its package
   http-body-util 0.1.5: LICENSE in its package
 ====
@@ -4426,7 +4302,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-==== text 90 of 206 (MIT) ====
+==== text 89 of 205 (MIT) ====
   httparse 1.10.1: LICENSE-MIT in its package
 ====
 
@@ -4451,7 +4327,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
 
-==== text 91 of 206 (MIT) ====
+==== text 90 of 205 (MIT) ====
   httpdate 1.0.3: LICENSE-MIT in its package
 ====
 
@@ -4475,7 +4351,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
-==== text 92 of 206 (MIT) ====
+==== text 91 of 205 (MIT) ====
   hyper 1.12.0: LICENSE in its package
 ====
 
@@ -4499,7 +4375,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
-==== text 93 of 206 (MIT) ====
+==== text 92 of 205 (MIT) ====
   hyper-rustls 0.27.10: LICENSE-MIT in its package
   rustls 0.23.46: LICENSE-MIT in its package
   rustls-native-certs 0.8.5: LICENSE-MIT in its package
@@ -4531,7 +4407,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-==== text 94 of 206 (MIT) ====
+==== text 93 of 205 (MIT) ====
   hyper-util 0.1.21: LICENSE in its package
 ====
 
@@ -4555,7 +4431,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
-==== text 95 of 206 (Unicode-3.0) ====
+==== text 94 of 205 (Unicode-3.0) ====
   icu_collections 2.4.0: LICENSE in its package
   icu_locale_core 2.4.0: LICENSE in its package
   icu_normalizer 2.4.0: LICENSE in its package
@@ -4623,7 +4499,7 @@ SPDX-License-Identifier: Unicode-3.0
 Portions of ICU4X may have been adapted from ICU4C and/or ICU4J.
 ICU 1.8.1 to ICU 57.1 © 1995-2016 International Business Machines Corporation and others.
 
-==== text 96 of 206 (MIT) ====
+==== text 95 of 205 (MIT) ====
   idna 1.1.0: LICENSE-MIT in its package
   percent-encoding 2.3.2: LICENSE-MIT in its package
   url 2.5.9: LICENSE-MIT in its package
@@ -4655,7 +4531,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-==== text 97 of 206 (MIT) ====
+==== text 96 of 205 (MIT) ====
   idna_adapter 1.2.2: LICENSE-MIT in its package
 ====
 
@@ -4685,7 +4561,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-==== text 98 of 206 (MIT) ====
+==== text 97 of 205 (MIT) ====
   indexmap 2.14.2: LICENSE-MIT in its package
   ordermap 1.2.2: LICENSE-MIT in its package
 ====
@@ -4716,7 +4592,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-==== text 99 of 206 (MIT) ====
+==== text 98 of 205 (MIT) ====
   inout 0.2.5: LICENSE-MIT in its package
 ====
 
@@ -4747,7 +4623,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-==== text 100 of 206 (MIT) ====
+==== text 99 of 205 (MIT) ====
   interpolator 0.5.0: LICENSE-MIT in its package
   manyhow 0.14.1: LICENSE-MIT in its package
   proc-macro-utils 0.10.0: LICENSE-MIT in its package
@@ -4775,7 +4651,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-==== text 101 of 206 (MIT) ====
+==== text 100 of 205 (MIT) ====
   ipnet 2.12.2: LICENSE-MIT in its package
 ====
 
@@ -4787,7 +4663,7 @@ The above copyright notice and this permission notice shall be included in all c
 
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
-==== text 102 of 206 (Apache-2.0) ====
+==== text 101 of 205 (Apache-2.0) ====
   is-macro 0.3.8: LICENSE in its package
 ====
 
@@ -4994,7 +4870,7 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
    See the License for the specific language governing permissions and
    limitations under the License.
 
-==== text 103 of 206 (MIT) ====
+==== text 102 of 205 (MIT) ====
   jiter 0.19.0: LICENSE in its package
 ====
 
@@ -5020,7 +4896,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-==== text 104 of 206 (MIT) ====
+==== text 103 of 205 (MIT) ====
   jsonschema 0.65.0: LICENSE in its package
   jsonschema-graph 0.65.0: its package holds no license file; this is LICENSE of https://github.com/Stranger6667/jsonschema at commit 37f9b146aef84fc790b8482a0d24fbeadfe12933
   jsonschema-regex 0.65.0: its package holds no license file; this is LICENSE of https://github.com/Stranger6667/jsonschema at commit 37f9b146aef84fc790b8482a0d24fbeadfe12933
@@ -5050,7 +4926,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-==== text 105 of 206 (MIT) ====
+==== text 104 of 205 (MIT) ====
   landlock 0.4.7: LICENSE-MIT in its package
 ====
 
@@ -5082,7 +4958,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-==== text 106 of 206 (MIT) ====
+==== text 105 of 205 (MIT) ====
   lexical-parse-float 1.0.6: LICENSE.md in its package
   lexical-parse-integer 1.0.6: LICENSE.md in its package
 ====
@@ -5425,7 +5301,7 @@ LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
 OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
 WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
-==== text 107 of 206 (MIT) ====
+==== text 106 of 205 (MIT) ====
   libc 0.2.191: LICENSE-MIT in its package
 ====
 
@@ -5455,7 +5331,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-==== text 108 of 206 (MIT) ====
+==== text 107 of 205 (MIT) ====
   libm 0.2.16: LICENSE.txt in its package, named in about.toml
 ====
 
@@ -5718,7 +5594,7 @@ have been licensed under extremely permissive terms.
 
 Copyright notices are retained in src/* files where relevant.
 
-==== text 109 of 206 (MIT) ====
+==== text 108 of 205 (MIT) ====
   libsqlite3-sys 0.37.0: LICENSE in its package
 ====
 
@@ -5742,7 +5618,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
-==== text 110 of 206 (MIT) ====
+==== text 109 of 205 (MIT) ====
   lock_api 0.4.14: LICENSE-MIT in its package
   parking_lot 0.12.5: LICENSE-MIT in its package
   parking_lot_core 0.9.12: LICENSE-MIT in its package
@@ -5775,7 +5651,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-==== text 111 of 206 (MIT) ====
+==== text 110 of 205 (MIT) ====
   matchers 0.2.0: LICENSE in its package
 ====
 
@@ -5799,7 +5675,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-==== text 112 of 206 (MIT) ====
+==== text 111 of 205 (MIT) ====
   matchit 0.8.4: LICENSE in its package
 ====
 
@@ -5825,7 +5701,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-==== text 113 of 206 (BSD-3-Clause) ====
+==== text 112 of 205 (BSD-3-Clause) ====
   matchit 0.8.4: LICENSE.httprouter in its package
   matchit 0.9.2: LICENSE.httprouter in its package
 ====
@@ -5860,7 +5736,7 @@ CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
 OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-==== text 114 of 206 (MIT) ====
+==== text 113 of 205 (MIT) ====
   matchit 0.9.2: LICENSE in its package
 ====
 
@@ -5886,7 +5762,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-==== text 115 of 206 (MIT) ====
+==== text 114 of 205 (MIT) ====
   memoffset 0.9.1: LICENSE in its package
 ====
 
@@ -5910,7 +5786,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-==== text 116 of 206 (MIT) ====
+==== text 115 of 205 (MIT) ====
   micromap 0.3.0: LICENSE.txt in its package
   micromap 0.3.0: LICENSES/MIT.txt in its package
 ====
@@ -5935,7 +5811,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-==== text 117 of 206 (MIT) ====
+==== text 116 of 205 (MIT) ====
   mime 0.3.17: LICENSE-MIT in its package
 ====
 
@@ -5960,7 +5836,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
 
-==== text 118 of 206 (BlueOak-1.0.0) ====
+==== text 117 of 205 (BlueOak-1.0.0) ====
   minicbor 2.3.1: LICENSE.md in its package
   minicbor-serde 0.7.2: LICENSE.md in its package
 ====
@@ -6022,7 +5898,7 @@ will be liable to anyone for any damages related to this
 software or this license, under any kind of legal claim.***
 
 
-==== text 119 of 206 (MIT) ====
+==== text 118 of 205 (MIT) ====
   mio 1.2.4: LICENSE in its package
 ====
 
@@ -6046,7 +5922,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
-==== text 120 of 206 (MIT) ====
+==== text 119 of 205 (MIT) ====
   monty 1.7.0: LICENSE in its package
   monty-alloc 1.7.0: its package holds no license file; this is LICENSE of https://github.com/pydantic/monty at commit 46a2daa8a6273216bd3969d23576bfcfa998b460
   monty-macros 1.7.0: its package holds no license file; this is LICENSE of https://github.com/pydantic/monty at commit 46a2daa8a6273216bd3969d23576bfcfa998b460
@@ -6077,7 +5953,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-==== text 121 of 206 (Python-2.0.1) ====
+==== text 120 of 205 (Python-2.0.1) ====
   monty 1.7.0: stdlib/LICENSE in its package
 ====
 
@@ -6359,7 +6235,7 @@ LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR
 OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR
 PERFORMANCE OF THIS SOFTWARE.
 
-==== text 122 of 206 (Apache-2.0) ====
+==== text 121 of 205 (Apache-2.0) ====
   monty-typeshed 1.7.0: vendor/typeshed/LICENSE in its package
 ====
 
@@ -6601,7 +6477,7 @@ DEALINGS IN THE SOFTWARE.
 
 = = = = =
 
-==== text 123 of 206 (MIT) ====
+==== text 122 of 205 (MIT) ====
   murmur3 0.4.1: LICENSE-MIT in its package
 ====
 
@@ -6631,7 +6507,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-==== text 124 of 206 (MIT) ====
+==== text 123 of 205 (MIT) ====
   nix 0.31.3: LICENSE in its package
 ====
 
@@ -6657,7 +6533,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
-==== text 125 of 206 (MIT) ====
+==== text 124 of 205 (MIT) ====
   nom 7.1.3: LICENSE in its package
 ====
 
@@ -6682,7 +6558,7 @@ LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
 OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
 WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
-==== text 126 of 206 (MIT) ====
+==== text 125 of 205 (MIT) ====
   nu-ansi-term 0.50.3: LICENSE in its package
 ====
 
@@ -6709,7 +6585,8 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-==== text 127 of 206 (Apache-2.0) ====
+==== text 126 of 205 (Apache-2.0) ====
+  dunce 1.0.5: its package holds no Apache-2.0 text; it offers CC0-1.0 OR MIT-0 OR Apache-2.0 and is taken under Apache-2.0, named in about.toml
   opentelemetry 0.33.1: its package holds no license file; this is LICENSE of https://github.com/open-telemetry/opentelemetry-rust at commit 372ebbc74d4dba71bb9820732f57f7316b4e7a1e
   opentelemetry-proto 0.33.1: src/proto/opentelemetry-proto/LICENSE in its package
   opentelemetry_sdk 0.33.1: its package holds no license file; this is LICENSE of https://github.com/open-telemetry/opentelemetry-rust at commit 372ebbc74d4dba71bb9820732f57f7316b4e7a1e
@@ -6917,7 +6794,7 @@ SOFTWARE.
    See the License for the specific language governing permissions and
    limitations under the License.
 
-==== text 128 of 206 (MIT) ====
+==== text 127 of 205 (MIT) ====
   outref 0.5.2: LICENSE in its package
 ====
 
@@ -6943,7 +6820,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-==== text 129 of 206 (MIT) ====
+==== text 128 of 205 (MIT) ====
   path-slash 0.2.1: LICENSE.txt in its package
 ====
 
@@ -6969,7 +6846,7 @@ TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR
 THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 
-==== text 130 of 206 (MIT) ====
+==== text 129 of 205 (MIT) ====
   phf 0.11.3: LICENSE in its package
   phf 0.13.1: LICENSE in its package
   phf 0.14.0: LICENSE in its package
@@ -7001,7 +6878,7 @@ COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
 IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
 CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
-==== text 131 of 206 (MIT) ====
+==== text 130 of 205 (MIT) ====
   poly1305 0.9.1: LICENSE-MIT in its package
 ====
 
@@ -7031,7 +6908,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-==== text 132 of 206 (MIT) ====
+==== text 131 of 205 (MIT) ====
   ppv-lite86 0.2.21: LICENSE-MIT in its package
 ====
 
@@ -7061,7 +6938,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-==== text 133 of 206 (Apache-2.0) ====
+==== text 132 of 205 (Apache-2.0) ====
   prost 0.14.4: LICENSE in its package
   prost-derive 0.14.4: LICENSE in its package
   similar 3.2.1: LICENSE in its package
@@ -7269,7 +7146,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 
-==== text 134 of 206 (MIT) ====
+==== text 133 of 205 (MIT) ====
   psm 0.1.32: LICENSE-MIT in its package
 ====
 
@@ -7290,7 +7167,7 @@ NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FO
 DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT
 OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
-==== text 135 of 206 (MIT) ====
+==== text 134 of 205 (MIT) ====
   quote-use 0.9.0: LICENSE in its package
   quote-use-macros 0.9.0: LICENSE in its package
 ====
@@ -7321,7 +7198,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-==== text 136 of 206 (MIT) ====
+==== text 135 of 205 (MIT) ====
   radium 0.7.0: LICENSE.txt in its package
 ====
 
@@ -7347,7 +7224,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-==== text 137 of 206 (MIT) ====
+==== text 136 of 205 (MIT) ====
   rand 0.10.3: LICENSE-MIT in its package
   rand 0.9.5: LICENSE-MIT in its package
   rand_chacha 0.9.0: LICENSE-MIT in its package
@@ -7381,7 +7258,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-==== text 138 of 206 (MIT) ====
+==== text 137 of 205 (MIT) ====
   rand_core 0.10.1: LICENSE-MIT in its package
 ====
 
@@ -7411,7 +7288,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-==== text 139 of 206 (MIT) ====
+==== text 138 of 205 (MIT) ====
   rayon 1.12.0: LICENSE-MIT in its package
   rayon-core 1.13.0: LICENSE-MIT in its package
 ====
@@ -7442,7 +7319,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-==== text 140 of 206 (MIT) ====
+==== text 139 of 205 (MIT) ====
   reqwest 0.13.5: LICENSE-MIT in its package
 ====
 
@@ -7467,7 +7344,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
 
-==== text 141 of 206 (Apache-2.0) ====
+==== text 140 of 205 (Apache-2.0) ====
   rmcp 3.9.0: LICENSE in its package, named in about.toml
 ====
 
@@ -7688,7 +7565,7 @@ Documentation in this project (excluding specifications) is licensed under
 CC-BY-4.0. See https://creativecommons.org/licenses/by/4.0/legalcode for
 the full license text.
 
-==== text 142 of 206 (Apache-2.0) ====
+==== text 141 of 205 (Apache-2.0) ====
   rpassword 7.5.4: LICENSE-APACHE in its package, named in about.toml
   rtoolbox 0.0.6: LICENSE-APACHE in its package, named in about.toml
 ====
@@ -7870,7 +7747,7 @@ the full license text.
 
    END OF TERMS AND CONDITIONS
 
-==== text 143 of 206 (MIT) ====
+==== text 142 of 205 (MIT) ====
   ruff_db 0.0.21: its package holds no license file; this is LICENSE of https://github.com/astral-sh/ruff at commit 05cdc36a45a29e078c2af9358969d0f576408bef
   ruff_diagnostics 0.0.21: its package holds no license file; this is LICENSE of https://github.com/astral-sh/ruff at commit 05cdc36a45a29e078c2af9358969d0f576408bef
   ruff_index 0.0.21: its package holds no license file; this is LICENSE of https://github.com/astral-sh/ruff at commit 05cdc36a45a29e078c2af9358969d0f576408bef
@@ -8328,7 +8205,7 @@ are:
     DEALINGS IN THE SOFTWARE.
   """
 
-==== text 144 of 206 (MIT) ====
+==== text 143 of 205 (MIT) ====
   ruff_unicode_names2 0.0.21: LICENSE-MIT in its package, named in about.toml
   unicode_names2 4.0.0: LICENSE-MIT in its package, named in about.toml
 ====
@@ -8359,7 +8236,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-==== text 145 of 206 (Unicode-3.0) ====
+==== text 144 of 205 (Unicode-3.0) ====
   ruff_unicode_names2 0.0.21: data/LICENSE-UNICODE in its package, named in about.toml
   unicode_names2 4.0.0: data/LICENSE-UNICODE in its package, named in about.toml
 ====
@@ -8402,7 +8279,7 @@ not be used in advertising or otherwise to promote the sale, use or other
 dealings in these Data Files or Software without prior written
 authorization of the copyright holder.
 
-==== text 146 of 206 (MIT) ====
+==== text 145 of 205 (MIT) ====
   rustls-pki-types 1.15.1: LICENSE-MIT in its package
 ====
 
@@ -8432,7 +8309,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-==== text 147 of 206 (MIT) ====
+==== text 146 of 205 (MIT) ====
   rustls-platform-verifier 0.7.1: LICENSE-MIT in its package
 ====
 
@@ -8458,7 +8335,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-==== text 148 of 206 (ISC) ====
+==== text 147 of 205 (ISC) ====
   rustls-webpki 0.103.16: LICENSE in its package
 ====
 
@@ -8482,7 +8359,7 @@ OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 The files under third-party/chromium are licensed as described in
 third-party/chromium/LICENSE.
 
-==== text 149 of 206 (MIT) ====
+==== text 148 of 205 (MIT) ====
   safe_arch 1.2.0: LICENSE-MIT.md in its package
 ====
 
@@ -8496,7 +8373,7 @@ The above copyright notice and this permission notice (including the next paragr
 
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
-==== text 150 of 206 (MIT) ====
+==== text 149 of 205 (MIT) ====
   schannel 0.1.30: LICENSE.md in its package
 ====
 
@@ -8508,7 +8385,7 @@ The above copyright notice and this permission notice shall be included in all c
 
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
-==== text 151 of 206 (MIT) ====
+==== text 150 of 205 (MIT) ====
   schemars 1.2.3: LICENSE in its package
   schemars_derive 1.2.3: LICENSE in its package
 ====
@@ -8535,7 +8412,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-==== text 152 of 206 (MIT) ====
+==== text 151 of 205 (MIT) ====
   scopeguard 1.2.0: LICENSE-MIT in its package
 ====
 
@@ -8565,7 +8442,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-==== text 153 of 206 (Apache-2.0) ====
+==== text 152 of 205 (Apache-2.0) ====
   seccompiler 0.5.0: LICENSE-APACHE in its package
 ====
 
@@ -8772,7 +8649,7 @@ DEALINGS IN THE SOFTWARE.
    See the License for the specific language governing permissions and
    limitations under the License.
 
-==== text 154 of 206 (MIT) ====
+==== text 153 of 205 (MIT) ====
   secrecy 0.10.3: LICENSE-MIT in its package
 ====
 
@@ -8798,7 +8675,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-==== text 155 of 206 (MIT) ====
+==== text 154 of 205 (MIT) ====
   secret-service 5.2.0: LICENSE-MIT in its package
 ====
 
@@ -8828,7 +8705,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-==== text 156 of 206 (MIT) ====
+==== text 155 of 205 (MIT) ====
   security-framework 3.7.0: LICENSE-MIT in its package
   security-framework-sys 2.17.0: LICENSE-MIT in its package
 ====
@@ -8854,7 +8731,7 @@ COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER
 IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
 CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
-==== text 157 of 206 (MIT) ====
+==== text 156 of 205 (MIT) ====
   sha1 0.11.0: LICENSE-MIT in its package
   sha2 0.11.1: LICENSE-MIT in its package
 ====
@@ -8888,7 +8765,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-==== text 158 of 206 (MIT) ====
+==== text 157 of 205 (MIT) ====
   sha2 0.10.9: LICENSE-MIT in its package
 ====
 
@@ -8920,7 +8797,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-==== text 159 of 206 (MIT) ====
+==== text 158 of 205 (MIT) ====
   sharded-slab 0.1.7: LICENSE in its package
 ====
 
@@ -8944,7 +8821,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
-==== text 160 of 206 (MIT) ====
+==== text 159 of 205 (MIT) ====
   signal-hook-registry 1.4.8: LICENSE-MIT in its package
 ====
 
@@ -8974,7 +8851,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-==== text 161 of 206 (MIT) ====
+==== text 160 of 205 (MIT) ====
   siphasher 1.0.4: LICENSE-MIT in its package
 ====
 
@@ -8996,7 +8873,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-==== text 162 of 206 (MIT) ====
+==== text 161 of 205 (MIT) ====
   slab 0.4.12: LICENSE in its package
 ====
 
@@ -9026,7 +8903,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-==== text 163 of 206 (MIT) ====
+==== text 162 of 205 (MIT) ====
   smallvec 1.16.4: LICENSE-MIT in its package
 ====
 
@@ -9056,7 +8933,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-==== text 164 of 206 (MIT) ====
+==== text 163 of 205 (MIT) ====
   speedate 0.18.0: LICENSE in its package
 ====
 
@@ -9082,7 +8959,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-==== text 165 of 206 (MIT) ====
+==== text 164 of 205 (MIT) ====
   spin 0.9.9: LICENSE in its package
 ====
 
@@ -9108,7 +8985,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-==== text 166 of 206 (MIT) ====
+==== text 165 of 205 (MIT) ====
   sqlx 0.9.0: LICENSE-MIT in its package
   sqlx-core 0.9.0: its package holds no license file; this is LICENSE-MIT of https://github.com/launchbadge/sqlx at commit 003b698e99e024f3621b8043a2426fde5b741171
   sqlx-sqlite 0.9.0: its package holds no license file; this is LICENSE-MIT of https://github.com/launchbadge/sqlx at commit 003b698e99e024f3621b8043a2426fde5b741171
@@ -9141,7 +9018,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-==== text 167 of 206 (MIT) ====
+==== text 166 of 205 (MIT) ====
   sse-stream 0.2.6: LICENSE-MIT in its package
 ====
 
@@ -9167,7 +9044,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-==== text 168 of 206 (MIT) ====
+==== text 167 of 205 (MIT) ====
   stable_deref_trait 1.2.1: LICENSE-MIT in its package
 ====
 
@@ -9197,7 +9074,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-==== text 169 of 206 (MIT) ====
+==== text 168 of 205 (MIT) ====
   static_assertions 1.1.0: LICENSE-MIT in its package
 ====
 
@@ -9223,7 +9100,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-==== text 170 of 206 (MIT) ====
+==== text 169 of 205 (MIT) ====
   strsim 0.11.1: LICENSE in its package
 ====
 
@@ -9251,7 +9128,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-==== text 171 of 206 (MIT) ====
+==== text 170 of 205 (MIT) ====
   strum 0.28.0: LICENSE in its package
   strum_macros 0.28.0: LICENSE in its package
 ====
@@ -9278,7 +9155,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-==== text 172 of 206 (BSD-3-Clause) ====
+==== text 171 of 205 (BSD-3-Clause) ====
   subtle 2.6.1: LICENSE in its package
 ====
 
@@ -9312,7 +9189,7 @@ LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
 NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
 SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE. 
 
-==== text 173 of 206 (Apache-2.0) ====
+==== text 172 of 205 (Apache-2.0) ====
   supports-hyperlinks 3.2.0: LICENSE in its package
 ====
 
@@ -9546,7 +9423,7 @@ governing permissions and
 
 limitations under the License.
 
-==== text 174 of 206 (Apache-2.0) ====
+==== text 173 of 205 (Apache-2.0) ====
   sync_wrapper 1.0.2: LICENSE in its package, named in about.toml
 ====
 
@@ -9728,7 +9605,7 @@ limitations under the License.
 
    END OF TERMS AND CONDITIONS
 
-==== text 175 of 206 (MIT) ====
+==== text 174 of 205 (MIT) ====
   synstructure 0.14.0: LICENSE in its package
 ====
 
@@ -9740,7 +9617,7 @@ The above copyright notice and this permission notice shall be included in all c
 
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
-==== text 176 of 206 (MIT) ====
+==== text 175 of 205 (MIT) ====
   tap 1.0.1: LICENSE.txt in its package
 ====
 
@@ -9766,7 +9643,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-==== text 177 of 206 (MIT) ====
+==== text 176 of 205 (MIT) ====
   tempfile 3.27.0: LICENSE-MIT in its package
 ====
 
@@ -9796,7 +9673,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-==== text 178 of 206 (MIT) ====
+==== text 177 of 205 (MIT) ====
   tinyvec 1.13.3: LICENSE-MIT.md in its package
 ====
 
@@ -9806,7 +9683,7 @@ The above copyright notice and this permission notice shall be included in all c
 
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
-==== text 179 of 206 (MIT) ====
+==== text 178 of 205 (MIT) ====
   tokio 1.54.1: LICENSE in its package
   tokio-stream 0.1.19: LICENSE in its package
   tokio-util 0.7.20: LICENSE in its package
@@ -9834,7 +9711,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-==== text 180 of 206 (MIT) ====
+==== text 179 of 205 (MIT) ====
   tokio-macros 2.7.2: LICENSE in its package
 ====
 
@@ -9861,7 +9738,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-==== text 181 of 206 (MIT) ====
+==== text 180 of 205 (MIT) ====
   tokio-rustls 0.26.6: LICENSE-MIT in its package
 ====
 
@@ -9891,7 +9768,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-==== text 182 of 206 (MIT) ====
+==== text 181 of 205 (MIT) ====
   tower 0.5.3: LICENSE in its package
   tower-layer 0.3.3: LICENSE in its package
   tower-service 0.3.3: LICENSE in its package
@@ -9923,7 +9800,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-==== text 183 of 206 (MIT) ====
+==== text 182 of 205 (MIT) ====
   tower-http 0.6.11: LICENSE in its package
 ====
 
@@ -9953,7 +9830,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-==== text 184 of 206 (MIT) ====
+==== text 183 of 205 (MIT) ====
   tracing 0.1.44: LICENSE in its package
   tracing-attributes 0.1.31: LICENSE in its package
   tracing-core 0.1.36: LICENSE in its package
@@ -9986,7 +9863,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-==== text 185 of 206 (MIT) ====
+==== text 184 of 205 (MIT) ====
   try-lock 0.2.5: LICENSE in its package
 ====
 
@@ -10012,7 +9889,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
 
-==== text 186 of 206 (MIT) ====
+==== text 185 of 205 (MIT) ====
   typed-arena 2.0.2: LICENSE in its package
 ====
 
@@ -10038,7 +9915,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-==== text 187 of 206 (MIT) ====
+==== text 186 of 205 (MIT) ====
   typenum 1.20.1: LICENSE-MIT in its package
 ====
 
@@ -10064,7 +9941,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-==== text 188 of 206 (MIT) ====
+==== text 187 of 205 (MIT) ====
   uds_windows 1.2.1: LICENSE in its package
 ====
 
@@ -10090,7 +9967,7 @@ SOFTWARE.
     OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
     SOFTWARE
 
-==== text 189 of 206 (Apache-2.0) ====
+==== text 188 of 205 (Apache-2.0) ====
   unicode-general-category 1.1.0: LICENSE in its package
 ====
 
@@ -10296,7 +10173,7 @@ SOFTWARE.
    See the License for the specific language governing permissions and
    limitations under the License.
 
-==== text 190 of 206 (Unicode-3.0) ====
+==== text 189 of 205 (Unicode-3.0) ====
   unicode-ident 1.0.27: LICENSE-UNICODE in its package
   unicode-normalization 0.1.26: LICENSE-UNICODE in its package
 ====
@@ -10341,7 +10218,7 @@ not be used in advertising or otherwise to promote the sale, use or other
 dealings in these Data Files or Software without prior written
 authorization of the copyright holder.
 
-==== text 191 of 206 (MIT) ====
+==== text 190 of 205 (MIT) ====
   universal-hash 0.6.1: LICENSE-MIT in its package
 ====
 
@@ -10371,7 +10248,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-==== text 192 of 206 (ISC) ====
+==== text 191 of 205 (ISC) ====
   untrusted 0.9.0: LICENSE.txt in its package
 ====
 
@@ -10389,7 +10266,7 @@ DEALINGS IN THE SOFTWARE.
 // ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
 // OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 
-==== text 193 of 206 (MIT) ====
+==== text 192 of 205 (MIT) ====
   utf8_iter 1.1.0: LICENSE-MIT in its package
   utf_types 1.0.0: LICENSE-MIT in its package
 ====
@@ -10420,7 +10297,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-==== text 194 of 206 (MIT) ====
+==== text 193 of 205 (MIT) ====
   utf8parse 0.2.2: LICENSE-MIT in its package
 ====
 
@@ -10450,7 +10327,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-==== text 195 of 206 (MIT) ====
+==== text 194 of 205 (MIT) ====
   uuid 1.29.0: LICENSE-MIT in its package
 ====
 
@@ -10481,7 +10358,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-==== text 196 of 206 (MIT) ====
+==== text 195 of 205 (MIT) ====
   uuid-simd 0.8.0: its package holds no license file; this is LICENSE of https://github.com/Nugine/simd at commit d74c030d9dc4f3cae02146d1f497ff62726ef09a
   vsimd 0.8.0: its package holds no license file; this is LICENSE of https://github.com/Nugine/simd at commit d74c030d9dc4f3cae02146d1f497ff62726ef09a
 ====
@@ -10508,7 +10385,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-==== text 197 of 206 (MIT) ====
+==== text 196 of 205 (MIT) ====
   want 0.3.2: LICENSE in its package
 ====
 
@@ -10533,7 +10410,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 
 
-==== text 198 of 206 (MIT) ====
+==== text 197 of 205 (MIT) ====
   wide 1.7.1: LICENSE-MIT.txt in its package
 ====
 
@@ -10559,7 +10436,7 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-==== text 199 of 206 (MIT) ====
+==== text 198 of 205 (MIT) ====
   windows 0.62.2: license-mit in its package, named in about.toml
   windows-collections 0.3.2: license-mit in its package, named in about.toml
   windows-core 0.62.2: license-mit in its package, named in about.toml
@@ -10596,7 +10473,7 @@ SOFTWARE.
     OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
     SOFTWARE
 
-==== text 200 of 206 (MIT) ====
+==== text 199 of 205 (MIT) ====
   windows-native-keyring-store 1.1.0: LICENSE-MIT in its package
 ====
 
@@ -10626,7 +10503,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-==== text 201 of 206 (MIT) ====
+==== text 200 of 205 (MIT) ====
   winnow 1.0.4: LICENSE-MIT in its package
 ====
 
@@ -10649,7 +10526,7 @@ LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
 OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
 WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
-==== text 202 of 206 (MIT) ====
+==== text 201 of 205 (MIT) ====
   zbus 5.19.0: LICENSE in its package
   zbus_macros 5.19.0: LICENSE in its package
   zbus_names 4.3.5: LICENSE in its package
@@ -10683,7 +10560,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-==== text 203 of 206 (MIT) ====
+==== text 202 of 205 (MIT) ====
   zcheapstr 1.2.0: LICENSE in its package
 ====
 
@@ -10713,7 +10590,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-==== text 204 of 206 (MIT) ====
+==== text 203 of 205 (MIT) ====
   zerocopy 0.8.63: LICENSE-MIT in its package
 ====
 
@@ -10744,7 +10621,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
 
-==== text 205 of 206 (MIT) ====
+==== text 204 of 205 (MIT) ====
   zeroize 1.9.1: LICENSE-MIT in its package
 ====
 
@@ -10774,7 +10651,7 @@ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
 IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 
-==== text 206 of 206 (MIT) ====
+==== text 205 of 205 (MIT) ====
   zip 9.8.2: LICENSE in its package
 ====
 

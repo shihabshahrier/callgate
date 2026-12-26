@@ -36,20 +36,15 @@ targets = [
 ignore-build-dependencies = true
 ignore-dev-dependencies = true
 
-# deny.toml's two exceptions.
+# deny.toml's one exception.
 [colored]
 accepted = ["MPL-2.0"]
-
-# dunce 1.0.5 offers "CC0-1.0 OR MIT-0 OR Apache-2.0" and its package holds the text of one
-# of them, CC0-1.0's (LICENSE), so it is taken under that one, for dunce alone (#451); its
-# clarification below narrows the expression to it and pins the file.
-[dunce]
-accepted = ["CC0-1.0"]
 
 # --- Clarifications -------------------------------------------------------------------------
 # Each names a license file the crate's own package holds that cargo-about does not match
 # with enough confidence, and pins it by its sha256. The generator takes a clarified
-# crate's texts from these files only.
+# crate's texts from these files only. A file that holds no license text (a relative path,
+# or under 256 bytes) cannot be named.
 
 [antlr4rust.clarify]
 license = "BSD-3-Clause"
@@ -85,13 +80,6 @@ license = "CC0-1.0 OR MIT-0 OR Apache-2.0"
 path = "LICENSE-APACHE"
 license = "Apache-2.0"
 checksum = "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a"
-
-[dunce.clarify]
-license = "CC0-1.0"
-[[dunce.clarify.files]]
-path = "LICENSE"
-license = "CC0-1.0"
-checksum = "a2010f343487d3f7618affe54f789f5487602331c0a8d03f49e9a7c547cf0499"
 
 [libm.clarify]
 license = "MIT"
@@ -637,3 +625,20 @@ from = ".cargo_vcs_info.json"
 path = "LICENSE-MIT"
 license = "MIT"
 sha256 = "5abbdd842310c8f1650fcde3a5a51a3e09412b9e5a6eea87519e0db9e32b339d"
+
+# --- Taken under Apache-2.0 with no text of its own ------------------------------------------
+# xtask reads these, and cargo-about is not given them (it refuses a clarification that names
+# no file). An entry is for one crate at one version, so a version bump fails the generation
+# until it is renewed. The generator allows it only when the crate offers Apache-2.0, its
+# package holds no NOTICE and no Apache-2.0 text, and another crate ships an Apache-2.0 text
+# for THIRD-PARTY-NOTICES to point it to (the architect's answer 8098896493 on #451).
+#
+# dunce 1.0.5 offers "CC0-1.0 OR MIT-0 OR Apache-2.0" and packages the text of one of them,
+# CC0-1.0's (LICENSE), which we do not take. Neither its package nor its repository at the
+# published commit holds an Apache-2.0 text, and it packages no NOTICE. It is taken under
+# Apache-2.0, which is allowed and which `accepted` picks: that text is the same file for
+# every project and holds no copyright line, so no text is fetched for it. deny.toml needs
+# nothing for it.
+[[apache-without-text]]
+crate = "dunce"
+version = "1.0.5"

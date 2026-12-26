@@ -13,6 +13,11 @@
 //! - for a choice, one order (`about.toml`'s `accepted`) decides for every
 //!   crate, and the file says which license each crate is taken under;
 //! - the generator accepts what `deny.toml` allows.
+//!
+//! The answer 8098896493 on #451 adds: a file that holds no license text
+//! never counts as one, and a crate named in `about.toml` may be taken under
+//! Apache-2.0 with no text of its own (dunce), pointed to the Apache-2.0 text
+//! the file prints for the other crates.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -392,10 +397,9 @@ fn own_license_files(crate_dir: &Path) -> Vec<PathBuf> {
         } else if path.is_dir()
             && ["license", "licenses", "licence", "licences"]
                 .contains(&name.to_ascii_lowercase().as_str())
+            && let Ok(inner) = fs::read_dir(&path)
         {
-            if let Ok(inner) = fs::read_dir(&path) {
-                files.extend(inner.flatten().map(|e| e.path()).filter(|p| p.is_file()));
-            }
+            files.extend(inner.flatten().map(|e| e.path()).filter(|p| p.is_file()));
         }
     }
     files.sort();
@@ -484,7 +488,17 @@ pub(crate) struct About {
     pub clarify: BTreeMap<String, Clarification>,
     /// `[[upstream]]`: the texts of crates whose package holds none.
     pub upstream: Vec<Upstream>,
+    /// `[[apache-without-text]]`: the crates, by name and version, taken
+    /// under [`UNWRITTEN_LICENSE`] with no text of their own (8098896493
+    /// on #451).
+    pub apache_without_text: BTreeSet<(String, String)>,
 }
+
+/// The table that names a crate taken under [`UNWRITTEN_LICENSE`] with no
+/// text of its own. Like `[[upstream]]`, it is xtask's, below the part of
+/// about.toml cargo-about is given: cargo-about refuses a clarification
+/// that names no file.
+const APACHE_WITHOUT_TEXT: &str = "apache-without-text";
 
 /// One `[[upstream]]` entry of `about.toml` (#451, 8091232157): the text
 /// of a crate whose package holds no license file, from its repository at
@@ -606,15 +620,20 @@ fn read_upstream(table: &DeTable<'_>) -> Result<Upstream, String> {
 }
 
 /// The part of `text`, an `about.toml`, that cargo-about reads: all of it
-/// up to its first `[[upstream]]` line. cargo-about takes every table it
-/// does not know for a crate's, and refuses keys it does not know, so the
-/// upstream entries come last and are cut off. Refused when the cut
-/// changes what the rest says, or leaves an entry in it.
+/// up to its first `[[upstream]]` or `[[apache-without-text]]` line.
+/// cargo-about takes every table it does not know for a crate's, and
+/// refuses keys it does not know, so xtask's own entries come last and are
+/// cut off. Refused when the cut changes what the rest says, or leaves one
+/// of xtask's entries in it.
 pub(crate) fn cargo_about_part(text: &str) -> Result<&str, String> {
+    let ours = [
+        "[[upstream]]".to_owned(),
+        format!("[[{APACHE_WITHOUT_TEXT}]]"),
+    ];
     let mut at = 0;
     let mut cut = text.len();
     for line in text.split_inclusive('\n') {
-        if line.trim_end() == "[[upstream]]" {
+        if ours.iter().any(|table| line.trim_end() == table) {
             cut = at;
             break;
         }
@@ -624,17 +643,39 @@ pub(crate) fn cargo_about_part(text: &str) -> Result<&str, String> {
     let whole = read_about(text)?;
     let part = read_about(head)?;
     if !part.upstream.is_empty()
+        || !part.apache_without_text.is_empty()
         || part.accepted != whole.accepted
         || part.crate_accepted != whole.crate_accepted
         || part.clarify != whole.clarify
     {
-        return Err(
-            "about.toml: keep every table above the first `[[upstream]]` line, and the \
-             upstream entries below it"
-                .to_owned(),
-        );
+        return Err(format!(
+            "about.toml: keep every table above the first `[[upstream]]` or \
+             `[[{APACHE_WITHOUT_TEXT}]]` line, and those entries below it"
+        ));
     }
     Ok(head)
+}
+
+/// Reads one `[[apache-without-text]]` table: `crate` and `version`, no
+/// more.
+fn read_apache_without_text(table: &DeTable<'_>) -> Result<(String, String), String> {
+    const KEYS: [&str; 2] = ["crate", "version"];
+    for (key, _) in table {
+        if !KEYS.contains(&key.get_ref().as_ref()) {
+            return Err(format!(
+                "about.toml: an [[{APACHE_WITHOUT_TEXT}]] entry has the key `{}`, which is not \
+                 one of {}",
+                key.get_ref(),
+                KEYS.join(", ")
+            ));
+        }
+    }
+    match (string(table, "crate"), string(table, "version")) {
+        (Some(krate), Some(version)) => Ok((krate, version)),
+        _ => Err(format!(
+            "about.toml: an [[{APACHE_WITHOUT_TEXT}]] entry needs a `crate` and a `version`"
+        )),
+    }
 }
 
 fn strings(value: &DeValue<'_>) -> Option<Vec<String>> {
@@ -680,6 +721,24 @@ pub(crate) fn read_about(text: &str) -> Result<About, String> {
                 return Err("about.toml's `upstream` holds a non-table".to_owned());
             };
             about.upstream.push(read_upstream(entry)?);
+        }
+    }
+    if let Some(entries) = table.get(APACHE_WITHOUT_TEXT) {
+        let DeValue::Array(entries) = entries.get_ref() else {
+            return Err(format!(
+                "about.toml's `{APACHE_WITHOUT_TEXT}` is not a list of [[{APACHE_WITHOUT_TEXT}]] \
+                 tables"
+            ));
+        };
+        for entry in entries {
+            let DeValue::Table(entry) = entry.get_ref() else {
+                return Err(format!(
+                    "about.toml's `{APACHE_WITHOUT_TEXT}` holds a non-table"
+                ));
+            };
+            about
+                .apache_without_text
+                .insert(read_apache_without_text(entry)?);
         }
     }
     for (key, value) in table {
@@ -780,6 +839,11 @@ enum Origin {
         commit: String,
         path: String,
     },
+    /// No text of its own: a crate about.toml takes under
+    /// [`UNWRITTEN_LICENSE`] by name and version, which `offered` that license among
+    /// others (its `Cargo.toml`'s `license`). Its text is empty; the file
+    /// points it to an Apache-2.0 text another crate ships.
+    Unwritten { offered: String },
 }
 
 /// One text a crate ships under: the license, where the text comes from,
@@ -807,12 +871,128 @@ fn read_text(path: &Path, shown: &str, id: &str) -> Result<String, String> {
     String::from_utf8(bytes).map_err(|_| format!("{id}: {shown} is not UTF-8 text"))
 }
 
+/// The fewest bytes a license file may hold and still hold a license's
+/// text: the shortest texts the closure takes (MIT-0, ISC, Zlib) are three
+/// times as long.
+const LEAST_TEXT_BYTES: usize = 256;
+
+/// Why a license file of a package, `bytes`, holds no license text, or
+/// `None` (8091877346 on #451): its whole content is a relative path, a
+/// link written out as text (sqlx-core 0.9.0's `LICENSE-APACHE` is
+/// `../../LICENSE-APACHE`), or it is shorter than [`LEAST_TEXT_BYTES`].
+fn no_license_text(bytes: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(bytes);
+    let whole = text.trim();
+    let path_like = !whole.is_empty()
+        && !whole.starts_with('/')
+        && !whole.contains("://")
+        && whole
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._-+/".contains(c));
+    if path_like {
+        let shown: String = whole.chars().take(60).collect();
+        let more = if whole.chars().count() > 60 {
+            "..."
+        } else {
+            ""
+        };
+        Some(format!(
+            "its whole content is the relative path `{shown}{more}`, a link written out as text"
+        ))
+    } else if bytes.len() < LEAST_TEXT_BYTES {
+        Some(format!(
+            "it is {} bytes, under {LEAST_TEXT_BYTES}",
+            bytes.len()
+        ))
+    } else {
+        None
+    }
+}
+
 /// Whether `texts` already hold a text of `license` from a top-level file
 /// of the package (one with no `/` in its path).
 fn top_held(texts: &[Text], license: &str) -> bool {
     texts.iter().any(|t| {
         t.license == license
             && matches!(&t.origin, Origin::Own { path, clarified: false } if !path.contains('/'))
+    })
+}
+
+/// The one license a crate may be taken under with no text of its own, and
+/// only when about.toml names it in an `[[apache-without-text]]` entry
+/// (8098896493 on #451). Its text is the same file for every
+/// project and holds no copyright line, so THIRD-PARTY-NOTICES points such
+/// a crate to the Apache-2.0 text it prints for the other crates. dunce
+/// 1.0.5 is the one case: it offers `CC0-1.0 OR MIT-0 OR Apache-2.0` and
+/// packages the text of CC0-1.0 alone, a license we do not take.
+const UNWRITTEN_LICENSE: &str = "Apache-2.0";
+
+/// Why the crate in `crate_dir`, which about.toml takes under
+/// [`UNWRITTEN_LICENSE`] with no text of its own, cannot be: it does not
+/// offer that license, its package holds a `NOTICE` file (Apache-2.0, 4 (d),
+/// asks for it to go with the work, so its text is the crate's own after
+/// all), or a file of its package holds the license's text (then the
+/// clarification names that file). Each problem names the crate.
+fn unwritten_problems(
+    crate_dir: &Path,
+    id: &str,
+    expression: &str,
+    package: &Package,
+) -> Vec<String> {
+    let mut problems = Vec::new();
+    let offered = package.license.as_deref().unwrap_or("");
+    let offers = parse(offered).is_ok_and(|parsed| {
+        take(&parsed, &[UNWRITTEN_LICENSE]).is_ok_and(|(taken, _)| taken == [UNWRITTEN_LICENSE])
+    });
+    if !offers {
+        problems.push(format!(
+            "{id}: about.toml takes it under {expression} with no text of its own, and its \
+             Cargo.toml offers `{offered}`"
+        ));
+    }
+    if let Ok(entries) = fs::read_dir(crate_dir) {
+        let mut notices: Vec<String> = entries
+            .flatten()
+            .filter(|e| e.path().is_file())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|f| f.to_ascii_lowercase().starts_with("notice"))
+            .collect();
+        notices.sort();
+        for notice in notices {
+            problems.push(format!(
+                "{id}: about.toml takes it under {expression} with no text of its own, and its \
+                 package holds {notice}: clarify its license files instead"
+            ));
+        }
+    }
+    let top = own_license_files(crate_dir);
+    let deep = deep_license_files(crate_dir);
+    for file in top.iter().chain(deep.iter()) {
+        let Ok(bytes) = fs::read(file) else { continue };
+        if no_license_text(&bytes).is_none()
+            && texts_in(&String::from_utf8_lossy(&bytes)).contains(UNWRITTEN_LICENSE)
+        {
+            let shown = file.strip_prefix(crate_dir).unwrap_or(file).display();
+            problems.push(format!(
+                "{id}: about.toml takes it under {expression} with no text of its own, and its \
+                 {shown} holds that text: name the file in its clarification"
+            ));
+        }
+    }
+    problems
+}
+
+/// Whether `text` is a `NOTICE` file's, which goes with a crate's
+/// Apache-2.0 text and is not one.
+fn notice(text: &Text) -> bool {
+    let path = match &text.origin {
+        Origin::Own { path, .. } | Origin::Upstream { path, .. } => path,
+        Origin::Unwritten { .. } => return false,
+    };
+    Path::new(path).file_name().is_some_and(|f| {
+        f.to_string_lossy()
+            .to_ascii_lowercase()
+            .starts_with("notice")
     })
 }
 
@@ -838,12 +1018,17 @@ fn vcs_commit(crate_dir: &Path) -> Option<Result<String, String>> {
 /// - a crate with `[[upstream]]` entries for its name: those entries,
 ///   which must be for its version, its repository and the commit of its
 ///   `.cargo_vcs_info.json`, each file kept below `root` with its sha256;
+/// - a crate named as taken under [`UNWRITTEN_LICENSE`] with no text of its
+///   own (an `[[apache-without-text]]` entry for its name and version):
+///   none, and [`unwritten_problems`] says why it cannot be so taken;
 /// - any other crate: its own license files ([`own_license_files`]) that
 ///   hold that license's text ([`texts_in`]).
 ///
-/// A crate taken under Apache-2.0 also ships the `NOTICE` files at its
-/// package's root. No text is ever filled in from elsewhere. Each problem
-/// names the crate and version.
+/// A file that holds no license text ([`no_license_text`]) never counts as
+/// one, and a clarification may not name it. A crate taken under
+/// Apache-2.0 also ships the `NOTICE` files at its package's root, which
+/// do not count as its text either. No text is ever filled in from
+/// elsewhere. Each problem names the crate and version.
 fn crate_texts(root: &Path, crate_dir: &Path, about: &About) -> Result<CrateTexts, Vec<String>> {
     let package =
         package_of(crate_dir).map_err(|e| vec![format!("{}: {e}", crate_dir.display())])?;
@@ -885,7 +1070,29 @@ fn crate_texts(root: &Path, crate_dir: &Path, about: &About) -> Result<CrateText
     let wanted = licenses_of(&taken);
     let mut problems = Vec::new();
     let mut texts: Vec<Text> = Vec::new();
-    if let Some(clarification) = clarification {
+    // The license files of the package that hold no license text, with
+    // why: none of them ever counts as a text (8098896493 on #451).
+    let mut no_text: Vec<(String, String)> = Vec::new();
+    // A crate named in about.toml as taken under Apache-2.0 with no text of
+    // its own: an [[apache-without-text]] entry for its name and version.
+    let unwritten = about
+        .apache_without_text
+        .contains(&(name.clone(), version.clone()));
+    if unwritten && (clarification.is_some() || !upstream.is_empty()) {
+        problems.push(format!(
+            "{id}: about.toml names it as taken under {UNWRITTEN_LICENSE} with no text of its \
+             own, and gives it texts too; keep one"
+        ));
+    } else if unwritten {
+        problems.extend(unwritten_problems(crate_dir, &id, &expression, &package));
+        texts.push(Text {
+            license: UNWRITTEN_LICENSE.to_owned(),
+            origin: Origin::Unwritten {
+                offered: package.license.clone().unwrap_or_default(),
+            },
+            text: String::new(),
+        });
+    } else if let Some(clarification) = clarification {
         for file in &clarification.files {
             let path = crate_dir.join(&file.path);
             match sha256_hex(&path) {
@@ -906,6 +1113,15 @@ fn crate_texts(root: &Path, crate_dir: &Path, about: &About) -> Result<CrateText
                             continue;
                         }
                     };
+                    // Pinned, it would print a path or a line as a license.
+                    if let Some(why) = no_license_text(text.as_bytes()) {
+                        problems.push(format!(
+                            "{id}: about.toml's clarification names {}, which holds no license \
+                             text ({why})",
+                            file.path
+                        ));
+                        continue;
+                    }
                     for license in licenses_of(&of) {
                         if wanted.contains(&license) {
                             texts.push(Text {
@@ -1017,6 +1233,10 @@ fn crate_texts(root: &Path, crate_dir: &Path, about: &About) -> Result<CrateText
                 .display()
                 .to_string();
             let Ok(bytes) = fs::read(file) else { continue };
+            if let Some(why) = no_license_text(&bytes) {
+                no_text.push((shown, why));
+                continue;
+            }
             let found = texts_in(&String::from_utf8_lossy(&bytes));
             let held: Vec<&str> = wanted
                 .iter()
@@ -1041,43 +1261,54 @@ fn crate_texts(root: &Path, crate_dir: &Path, about: &About) -> Result<CrateText
         }
     }
     // Apache-2.0, section 4 (d): a NOTICE file goes with the work.
-    if let Some(apache) = wanted.iter().find(|l| l.starts_with("Apache-2.0")) {
-        if let Ok(entries) = fs::read_dir(crate_dir) {
-            let mut notices: Vec<PathBuf> = entries
-                .flatten()
-                .map(|e| e.path())
-                .filter(|p| {
-                    p.is_file()
-                        && p.file_name().is_some_and(|f| {
-                            f.to_string_lossy()
-                                .to_ascii_lowercase()
-                                .starts_with("notice")
-                        })
-                })
-                .collect();
-            notices.sort();
-            for file in notices {
-                let shown = file
-                    .strip_prefix(crate_dir)
-                    .unwrap_or(&file)
-                    .display()
-                    .to_string();
-                match read_text(&file, &shown, &id) {
-                    Ok(text) => texts.push(Text {
-                        license: (*apache).to_owned(),
-                        origin: Origin::Own {
-                            path: shown,
-                            clarified: false,
-                        },
-                        text,
-                    }),
-                    Err(problem) => problems.push(problem),
-                }
+    if let Some(apache) = wanted.iter().find(|l| l.starts_with("Apache-2.0"))
+        && let Ok(entries) = fs::read_dir(crate_dir)
+    {
+        let mut notices: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_file()
+                    && p.file_name().is_some_and(|f| {
+                        f.to_string_lossy()
+                            .to_ascii_lowercase()
+                            .starts_with("notice")
+                    })
+            })
+            .collect();
+        notices.sort();
+        for file in notices {
+            let shown = file
+                .strip_prefix(crate_dir)
+                .unwrap_or(&file)
+                .display()
+                .to_string();
+            match read_text(&file, &shown, &id) {
+                Ok(text) => texts.push(Text {
+                    license: (*apache).to_owned(),
+                    origin: Origin::Own {
+                        path: shown,
+                        clarified: false,
+                    },
+                    text,
+                }),
+                Err(problem) => problems.push(problem),
             }
         }
     }
+    // A NOTICE goes with a text; it is not one.
+    let texts_of = |license: &str| texts.iter().any(|t| t.license == license && !notice(t));
     for license in &wanted {
-        if !texts.iter().any(|t| t.license == *license) {
+        if !texts_of(license) && !no_text.is_empty() {
+            let files: Vec<String> = no_text
+                .iter()
+                .map(|(shown, why)| format!("{shown} holds no license text ({why})"))
+                .collect();
+            problems.push(format!(
+                "{id}: taken under {taken}, and no text of {license} is in its own files: {}",
+                files.join("; ")
+            ));
+        } else if !texts_of(license) {
             let files: Vec<String> = own_license_files(crate_dir)
                 .iter()
                 .filter_map(|f| f.strip_prefix(crate_dir).ok())
@@ -1296,7 +1527,9 @@ repository at the commit the crate was published from. Never edit this file by
 hand: change about.toml or Cargo.lock, and run the command again.
 
 Where a crate offers a choice of licenses, it is taken under the one named
-below.
+below. A crate whose package holds only the text of a license it offers and we
+do not take may be taken under Apache-2.0, named in about.toml: it points to an
+Apache-2.0 text below, which is the same for every project.
 ";
 
 /// The line that opens text block `k` of `n`, for the licenses `ids`.
@@ -1318,18 +1551,53 @@ fn render(crates: &[CrateTexts]) -> String {
     let mut out = String::from(HEADER);
     out.push_str("\nCrates\n------\n\n");
     for krate in &sorted {
-        out.push_str(&index_line(&krate.name, &krate.version, &krate.taken));
+        let offered = krate.texts.iter().find_map(|t| match &t.origin {
+            Origin::Unwritten { offered } => Some(offered),
+            _ => None,
+        });
+        let license = match offered {
+            Some(offered) => format!("{} (offered as {offered})", krate.taken),
+            None => krate.taken.clone(),
+        };
+        out.push_str(&index_line(&krate.name, &krate.version, &license));
         out.push('\n');
     }
     // Each distinct text, with its users in index order.
     let mut blocks: Vec<(&str, Vec<(&CrateTexts, &Text)>)> = Vec::new();
+    let mut unwritten: Vec<(&CrateTexts, &Text)> = Vec::new();
     for krate in &sorted {
         for text in &krate.texts {
+            if matches!(text.origin, Origin::Unwritten { .. }) {
+                unwritten.push((krate, text));
+                continue;
+            }
             match blocks.iter_mut().find(|(t, _)| *t == text.text) {
                 Some((_, users)) => users.push((krate, text)),
                 None => blocks.push((&text.text, vec![(krate, text)])),
             }
         }
+    }
+    // A crate taken under Apache-2.0 with no text of its own goes below the
+    // Apache-2.0 text that the most crates ship ([`generate`] makes sure
+    // there is one).
+    if let Some((_, users)) = blocks
+        .iter_mut()
+        .enumerate()
+        .filter(|(_, (text, users))| {
+            users.iter().any(|(_, t)| t.license == UNWRITTEN_LICENSE)
+                && texts_in(text).contains(UNWRITTEN_LICENSE)
+        })
+        .max_by_key(|(k, (_, users))| {
+            let crates: BTreeSet<(&str, &str)> = users
+                .iter()
+                .map(|(c, _)| (c.name.as_str(), c.version.as_str()))
+                .collect();
+            (crates.len(), std::cmp::Reverse(*k))
+        })
+        .map(|(_, block)| block)
+    {
+        users.extend(unwritten);
+        users.sort_by(|(a, _), (b, _)| (&a.name, &a.version).cmp(&(&b.name, &b.version)));
     }
     out.push_str("\nTexts\n-----\n");
     let n = blocks.len();
@@ -1346,6 +1614,10 @@ fn render(crates: &[CrateTexts]) -> String {
             .iter()
             .map(|(krate, t)| {
                 let from = match &t.origin {
+                    Origin::Unwritten { offered } => format!(
+                        "its package holds no {UNWRITTEN_LICENSE} text; it offers {offered} and is \
+                         taken under {UNWRITTEN_LICENSE}, named in about.toml"
+                    ),
                     Origin::Own {
                         path,
                         clarified: false,
@@ -1471,7 +1743,12 @@ fn generate(root: &Path) -> Result<String, Vec<String>> {
             .upstream
             .iter()
             .any(|u| u.krate == *name && u.version == *version);
-        if entry.filled_in && !mapped && !about.clarify.contains_key(name) {
+        // cargo-about fills in the Apache-2.0 text for a crate named as taken
+        // under it with no text of its own; the notices print none for it.
+        let unwritten = about
+            .apache_without_text
+            .contains(&(name.clone(), version.clone()));
+        if entry.filled_in && !mapped && !unwritten && !about.clarify.contains_key(name) {
             problems.push(format!(
                 "{id}: cargo-about found none of its license texts in its files and filled one \
                  in; name the file in a clarification in about.toml, or give its upstream text"
@@ -1505,12 +1782,39 @@ fn generate(root: &Path) -> Result<String, Vec<String>> {
             Err(found) => problems.extend(found),
         }
     }
+    for (krate, version) in &about.apache_without_text {
+        if !listed.contains_key(&(krate.clone(), version.clone())) {
+            problems.push(format!(
+                "about.toml names {krate} {version} as taken under {UNWRITTEN_LICENSE} with no \
+                 text of its own, and no shipped binary contains it: remove the entry, or renew \
+                 it for the version the lock has"
+            ));
+        }
+    }
     for entry in &about.upstream {
         if !listed.contains_key(&(entry.krate.clone(), entry.version.clone())) {
             problems.push(format!(
                 "about.toml has an upstream text for {} {}, which no shipped binary contains: \
                  remove the entry, and its file if nothing else uses it",
                 entry.krate, entry.version
+            ));
+        }
+    }
+    let apache_text = crates
+        .iter()
+        .flat_map(|c| &c.texts)
+        .any(|t| t.license == UNWRITTEN_LICENSE && texts_in(&t.text).contains(UNWRITTEN_LICENSE));
+    let unwritten = crates.iter().filter(|c| {
+        c.texts
+            .iter()
+            .any(|t| matches!(t.origin, Origin::Unwritten { .. }))
+    });
+    for krate in unwritten {
+        if !apache_text {
+            problems.push(format!(
+                "{} {}: taken under {UNWRITTEN_LICENSE} with no text of its own, and no other \
+                 crate ships an {UNWRITTEN_LICENSE} text to point it to",
+                krate.name, krate.version
             ));
         }
     }
