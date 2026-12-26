@@ -30,6 +30,12 @@ def _write(path: Path, value: object) -> Path:
             {"passed": False, "error": "grading: no final state"},
             graders.Graded(False, "grading: no final state"),
         ),
+        # A failed grade's cause, when the suite names one (#551).
+        (
+            {"passed": False, "error": None, "cause": "x raised TypeError"},
+            graders.Graded(False, None, "x raised TypeError"),
+        ),
+        ({"passed": True, "error": None, "cause": None}, graders.Graded(True, None, None)),
     ],
 )
 def test_ben_002_a_well_formed_verdict_is_taken_as_written(
@@ -47,6 +53,10 @@ def test_ben_002_a_well_formed_verdict_is_taken_as_written(
         {"passed": True, "error": None, "extra": 1},
         {"passed": True, "error": "a pass with an error"},
         {"passed": False, "error": 7},
+        # A cause is a string, and only on a fail with no error (#551).
+        {"passed": False, "error": None, "cause": 7},
+        {"passed": True, "error": None, "cause": "x raised TypeError"},
+        {"passed": False, "error": "grading: no final state", "cause": "x raised TypeError"},
         [True, None],
         None,
     ],

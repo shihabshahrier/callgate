@@ -245,4 +245,6 @@ def test_ben_002_the_record_of_an_unreadable_answer_names_its_cause(tmp_path: Pa
     assert record["harness_error"] is None, record["harness_error"]
     assert record["success"]["passed"] is False
     assert record["success"]["cause"] == CAUSE, record["success"]
-    assert "551" not in json.dumps(record), "the exception's text is in the record"
+    assert "cannot read the answer" not in json.dumps(record), (
+        "the exception's text is in the record"
+    )
