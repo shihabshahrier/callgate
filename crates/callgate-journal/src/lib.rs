@@ -6138,6 +6138,67 @@ mod tests {
         }
     }
 
+    /// Item 4 of the architect's read of #519 (8083933200): a lost claim
+    /// drops its own claimer's records, and no other's. `approval_invalid`
+    /// (the tamper record) and `approval_delivery_failed` are written by
+    /// whoever checks an answer or delivers a request, which holds no claim:
+    /// both are stored in the process whose claimer lost the run, during its
+    /// claim, once it is lost and once it let go. Its own record is not.
+    #[tokio::test]
+    async fn app_006_a_lost_claim_drops_no_record_of_a_path_that_holds_no_claim() {
+        let store = Arc::new(MemoryStore::new());
+        let journal = Journal::new(store, JournalConfig::default());
+        let run = "run_lost";
+        journal.run_started(RunRecord::new(run, "python")).await;
+        journal.flush().await.expect("stored");
+        // No row holds this claim.
+        let held = Held {
+            claimer: "srv_a".to_owned(),
+            lease_until_ms: 1,
+        };
+        journal.under_claim(run, &held);
+        for (step, after) in ["claimed", "lost", "let go"].into_iter().zip(1..) {
+            match step {
+                "claimed" => {}
+                "lost" => {
+                    journal.run_state(run, RunStateKind::Running).await;
+                    journal.flush_run(run).await.expect_err("the claim is lost");
+                }
+                _ => journal.let_go(run),
+            }
+            journal
+                .approval_invalid(ApprovalInvalid {
+                    run_id: run.to_owned(),
+                    approval_id: "apr_1".to_owned(),
+                    reason: "wrong_binding".to_owned(),
+                })
+                .await;
+            journal
+                .approval_delivery_failed(DeliveryFailed {
+                    run_id: run.to_owned(),
+                    approval_id: "apr_1".to_owned(),
+                    channel: "terminal".to_owned(),
+                    error: "status 500".to_owned(),
+                    capped: false,
+                })
+                .await;
+            journal.wait_stored().await;
+            let entries = journal.entries(run).await.expect("entries");
+            let count = |kind| entries.iter().filter(|entry| entry.kind == kind).count();
+            assert_eq!(
+                count(EntryKind::ApprovalInvalid),
+                after,
+                "{step}: {entries:?}"
+            );
+            assert_eq!(
+                count(EntryKind::ApprovalDeliveryFailed),
+                after,
+                "{step}: {entries:?}"
+            );
+            assert_eq!(count(EntryKind::RunState), 0, "{step}: the claimer's own");
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn jrn_001_a_run_that_lost_its_claim_keeps_no_state_once_forgotten() {
         // The architect's item 1 on #394: a live run whose answer came, and

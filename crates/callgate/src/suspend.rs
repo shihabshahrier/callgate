@@ -3746,4 +3746,291 @@ mod tests {
             "a run that ended is claimed again, to be replayed"
         );
     }
+
+    /// A store of runs that holds a claimer in each way it lets go of its
+    /// run, right before the store compares its claim: from
+    /// [`armed`](Self::armed) on, each says `entered`, then waits for `go`.
+    #[derive(Default)]
+    struct Pauses {
+        rows: Arc<MemoryStore>,
+        armed: std::sync::atomic::AtomicBool,
+        entered: tokio::sync::Notify,
+        go: tokio::sync::Notify,
+        /// The store cannot be read or written: a claim to end a run and a
+        /// read of its row fail.
+        down: std::sync::atomic::AtomicBool,
+    }
+
+    impl Pauses {
+        async fn pause(&self) {
+            if self.armed.load(std::sync::atomic::Ordering::SeqCst) {
+                self.entered.notify_one();
+                self.go.notified().await;
+            }
+        }
+
+        fn up(&self) -> Result<(), StoreError> {
+            if self.down.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(StoreError::new("the store is down (the test's)"));
+            }
+            Ok(())
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl SuspendedStore for Pauses {
+        async fn put_suspended(&self, row: &SuspendedRow) -> Result<bool, StoreError> {
+            self.rows.put_suspended(row).await
+        }
+
+        async fn suspended(&self, run_id: &str) -> Result<Option<SuspendedRow>, StoreError> {
+            self.up()?;
+            self.rows.suspended(run_id).await
+        }
+
+        async fn unclaimed(
+            &self,
+            now_ms: u64,
+            after: &str,
+            limit: u32,
+        ) -> Result<Vec<SuspendedRow>, StoreError> {
+            self.rows.unclaimed(now_ms, after, limit).await
+        }
+
+        async fn delete_suspended(&self, run_id: &str) -> Result<(), StoreError> {
+            self.rows.delete_suspended(run_id).await
+        }
+
+        async fn not_running(&self, run_id: &str, approval_id: &str) -> Result<(), StoreError> {
+            self.rows.not_running(run_id, approval_id).await
+        }
+
+        async fn claim_suspended(
+            &self,
+            run_id: &str,
+            approval_id: &str,
+            claim: &Claim,
+        ) -> Result<Option<(SuspendedRow, bool)>, StoreError> {
+            self.rows.claim_suspended(run_id, approval_id, claim).await
+        }
+
+        async fn give_back(&self, run_id: &str, held: &Held) -> Result<bool, StoreError> {
+            self.pause().await;
+            self.rows.give_back(run_id, held).await
+        }
+
+        async fn end_lease(&self, run_id: &str, held: &Held) -> Result<bool, StoreError> {
+            self.pause().await;
+            self.rows.end_lease(run_id, held).await
+        }
+
+        async fn widen_claim(
+            &self,
+            run_id: &str,
+            held: &Held,
+            wall_ms: u64,
+            lease_until_ms: u64,
+        ) -> Result<bool, StoreError> {
+            self.rows
+                .widen_claim(run_id, held, wall_ms, lease_until_ms)
+                .await
+        }
+
+        async fn put_answer(
+            &self,
+            run_id: &str,
+            sealed: &[u8],
+            held: &Held,
+        ) -> Result<bool, StoreError> {
+            self.rows.put_answer(run_id, sealed, held).await
+        }
+
+        async fn store_waiting(
+            &self,
+            row: &SuspendedRow,
+            script: Option<&SuspendedScript>,
+            approvals: &[ApprovalRow],
+        ) -> Result<bool, StoreError> {
+            self.pause().await;
+            self.rows.store_waiting(row, script, approvals).await
+        }
+
+        async fn claim_to_end(&self, run_id: &str, claim: &Claim) -> Result<bool, StoreError> {
+            self.up()?;
+            self.rows.claim_to_end(run_id, claim).await
+        }
+
+        async fn claim_to_end_unless_live(
+            &self,
+            run_id: &str,
+            claim: &Claim,
+        ) -> Result<bool, StoreError> {
+            self.rows.claim_to_end_unless_live(run_id, claim).await
+        }
+
+        async fn put_script(&self, script: &SuspendedScript) -> Result<(), StoreError> {
+            self.rows.put_script(script).await
+        }
+
+        async fn waiting_scripts(
+            &self,
+            user: &str,
+            conversation: &str,
+            script_mac: &str,
+        ) -> Result<Vec<String>, StoreError> {
+            self.rows
+                .waiting_scripts(user, conversation, script_mac)
+                .await
+        }
+
+        async fn refused_scripts(
+            &self,
+            user: &str,
+            conversation: &str,
+            script_mac: &str,
+        ) -> Result<Vec<String>, StoreError> {
+            self.rows
+                .refused_scripts(user, conversation, script_mac)
+                .await
+        }
+
+        async fn take_kept(&self, run_id: &str, answer: &[u8]) -> Result<bool, StoreError> {
+            self.rows.take_kept(run_id, answer).await
+        }
+
+        async fn put_refusal(
+            &self,
+            run_id: &str,
+            sealed: &[u8],
+            until_ms: u64,
+            held: &Held,
+        ) -> Result<bool, StoreError> {
+            self.rows.put_refusal(run_id, sealed, until_ms, held).await
+        }
+
+        async fn refusals_due(&self, now_ms: u64, limit: u32) -> Result<Vec<String>, StoreError> {
+            self.rows.refusals_due(now_ms, limit).await
+        }
+
+        async fn set_refusal_end(
+            &self,
+            run_id: &str,
+            until_ms: Option<u64>,
+        ) -> Result<(), StoreError> {
+            self.rows.set_refusal_end(run_id, until_ms).await
+        }
+
+        async fn conversation_runs(
+            &self,
+            user: &str,
+            conversation: &str,
+            limit: u32,
+        ) -> Result<Vec<ConversationRun>, StoreError> {
+            self.rows.conversation_runs(user, conversation, limit).await
+        }
+
+        async fn put_join(&self, join: &SuspendedJoin) -> Result<(), StoreError> {
+            self.rows.put_join(join).await
+        }
+
+        async fn joins(&self, run_id: &str) -> Result<Vec<SuspendedJoin>, StoreError> {
+            self.rows.joins(run_id).await
+        }
+    }
+
+    /// Item 1 of the architect's read of #519 (8083933200): from the moment
+    /// a claimer starts to let go of its run until the store answers, the
+    /// run's new records are held. It stores the run again, gives its row
+    /// back or ends its lease; a call it sent beside the ask answers
+    /// meanwhile, and is journaled. The store lets go: the record is stored,
+    /// under no claim. Another claim had the row: the record is dropped, and
+    /// the claim is marked lost, so nothing of a stale claimer is stored
+    /// behind the newer one's records.
+    #[tokio::test]
+    async fn app_006_a_record_of_a_run_being_let_go_waits_for_the_stores_answer() {
+        #[derive(Clone, Copy, Debug)]
+        enum LetsGo {
+            StoresAgain,
+            GivesBack,
+            EndsLease,
+        }
+        for how in [LetsGo::StoresAgain, LetsGo::GivesBack, LetsGo::EndsLease] {
+            for lost in [false, true] {
+                let what = format!("{how:?}, lost: {lost}");
+                let clock = Arc::new(SetClock::default());
+                clock.at(1_000_000);
+                let store = Arc::new(Pauses::default());
+                let journal = Arc::new(Journal::new(store.rows.clone(), JournalConfig::default()));
+                let suspensions = Suspensions::new(
+                    store.clone(),
+                    Arc::new(ResultKey::new([3; 32])),
+                    journal.clone(),
+                    Duration::ZERO,
+                )
+                .clocked(clock.clone());
+                let snapshot = snapshot();
+                let run = snapshot.run_id.as_str();
+                let stored = RowHold::new();
+                let suspend = Suspend {
+                    suspensions: &suspensions,
+                    snapshot: &snapshot,
+                    stored: &stored,
+                    waited: &[],
+                    floor: &[],
+                    resume_run: true,
+                };
+                suspend
+                    .store("apr_1", 1, &request("apr_1", run))
+                    .await
+                    .expect("stored");
+                assert_eq!(suspend.claim("apr_1").await, Ok(true), "{what}");
+                let held = stored.held().expect("the claim");
+
+                store.armed.store(true, std::sync::atomic::Ordering::SeqCst);
+                let lets_go = async {
+                    match how {
+                        LetsGo::StoresAgain => {
+                            suspend.store_again("apr_1", 1).await.expect("a store")
+                        }
+                        LetsGo::GivesBack => suspensions.give_back(run, &held).await,
+                        LetsGo::EndsLease => suspensions.end_lease(run, &held).await,
+                    }
+                };
+                let meanwhile = async {
+                    store.entered.notified().await;
+                    journal
+                        .rejected(callgate_journal::RejectedCall::new(
+                            run,
+                            2,
+                            "svc.ping",
+                            json!({}),
+                            "invalid_arguments",
+                        ))
+                        .await;
+                    if lost {
+                        let later = Claim {
+                            claimer: "srv_newer".to_owned(),
+                            now_ms: held.lease_until_ms,
+                        };
+                        store
+                            .rows
+                            .take_suspended(run, "apr_1", &later)
+                            .await
+                            .expect("claim")
+                            .expect("the lease passed");
+                    }
+                    store.go.notify_one();
+                };
+                let (gone, ()) = tokio::join!(lets_go, meanwhile);
+                assert_eq!(gone, !lost, "{what}: whether the store let go");
+                let _ = journal.flush().await;
+                assert_eq!(
+                    journal.entries(run).await.expect("entries").len(),
+                    usize::from(!lost),
+                    "{what}: the record queued meanwhile"
+                );
+                assert_eq!(journal.claim_lost(run), lost, "{what}: the claim's mark");
+            }
+        }
+    }
 }

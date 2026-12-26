@@ -11694,6 +11694,113 @@ mod tests {
         }
     }
 
+    /// Item 2 of the architect's read of #519 (8083933200), criterion 12: a
+    /// runner frees only the row as it stored it. Runner A stores its run
+    /// waiting on request R, then stalls before it says that it stopped. B
+    /// claims the run, finds R still open and stores it again, waiting on R
+    /// too, and runs on. A's late word changes nothing, even when B stored
+    /// the run in the same millisecond; B's own frees the row.
+    #[tokio::test]
+    async fn app_006_a_late_runner_does_not_free_a_run_stored_again_on_its_request() {
+        for apart in [Duration::ZERO, Duration::from_millis(5)] {
+            let run = refusable(Why::Expired).await;
+            let code = "print(svc.refund(order='o-1'))\n";
+            let request = callgate_exec::RunRequest::new(
+                run.run_id.clone(),
+                callgate_proto::Language::Python,
+                code,
+            );
+            let snapshot = Snapshot::of(&request, LOCAL_USER, Some(REFUSABLE_CONVERSATION));
+            let (a, b) = (run.serve(), run.serve());
+            let (a_stored, b_stored) = (RowHold::new(), RowHold::new());
+            for (serve, stored) in [(&a, &a_stored), (&b, &b_stored)] {
+                let suspend = Suspend {
+                    suspensions: &serve.suspensions,
+                    snapshot: &snapshot,
+                    stored,
+                    waited: &[],
+                    floor: &[],
+                    resume_run: true,
+                };
+                assert_eq!(suspend.claim(&run.request).await, Ok(true), "{apart:?}");
+                assert_eq!(
+                    suspend.store_again(&run.request, 2).await,
+                    Ok(true),
+                    "{apart:?}"
+                );
+                run.passes(apart);
+            }
+            let live = || async {
+                let row = b.suspensions.peek(&run.run_id).await.expect("peek");
+                row.expect("the row").live_until_ms
+            };
+            let before = live().await;
+            assert_ne!(before, 0, "{apart:?}: B's run is not live");
+            a.scripts
+                .stopped_running(&a.calls, &run.run_id, &a_stored, None)
+                .await;
+            assert_eq!(live().await, before, "{apart:?}: A freed B's row");
+            b.scripts
+                .stopped_running(&b.calls, &run.run_id, &b_stored, None)
+                .await;
+            assert_eq!(live().await, 0, "{apart:?}: B did not free its own row");
+        }
+    }
+
+    /// Item 3 of the same read: a claimer removes a row only under its own
+    /// claim, and never one that keeps an answer it did not write. A claimed
+    /// a run that had ended with nothing sent, and stalled before it read
+    /// the chain; past its lease, B claimed it and kept the run's answer. A
+    /// then reads the end, for which it would remove the row: B's answer
+    /// stays, and A answers as a claimer that lost its claim. The same while
+    /// B holds the row and has kept nothing yet.
+    #[tokio::test]
+    async fn app_006_a_claimer_that_lost_its_claim_removes_no_row() {
+        for kept in [true, false] {
+            let run = refusable(Why::Denied).await;
+            run.ended().await;
+            let (a, b) = (run.serve(), run.serve());
+            let take = |serve: &Serve| {
+                let suspensions = serve.suspensions.clone();
+                let (run_id, request) = (run.run_id.clone(), run.request.clone());
+                async move {
+                    let row = suspensions.take(&run_id, &request).await;
+                    row.expect("claim").expect("the row is free")
+                }
+            };
+            let a_row = take(&a).await;
+            run.passes(Duration::from_secs(24 * 3_600));
+            let b_row = take(&b).await;
+            if kept {
+                let answer = Kept::own(error_result(&store_unavailable(&run.run_id)), Vec::new());
+                assert!(
+                    b.suspensions
+                        .keep_answer(&run.run_id, LOCAL_USER, &b_row.held(), &answer)
+                        .await,
+                    "B kept nothing"
+                );
+            }
+            let before = b.suspensions.peek(&run.run_id).await.expect("peek");
+            let read = claimed_chain(
+                &a.calls,
+                &a.suspensions,
+                HeldRun::of(&a_row),
+                None,
+                KeptFor::Every,
+            )
+            .await;
+            assert_eq!(
+                b.suspensions.peek(&run.run_id).await.expect("peek"),
+                before,
+                "kept {kept}: A changed or removed B's row"
+            );
+            assert!(
+                matches!(read, Err(None)),
+                "kept {kept}: A answered for B's run"
+            );
+        }
+    }
+
     /// What happens between two claimers' `settle_others`, right after the
     /// first one closed a request.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
