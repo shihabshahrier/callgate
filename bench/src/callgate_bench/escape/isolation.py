@@ -1,8 +1,8 @@
 """Where the escape suite may run (BEN-004 criterion 3): only inside a VM or
 container, never on the box host.
 
-The box host is itself a cloud VM (an EC2 guest), so a hypervisor flag, a
-DMI vendor or ``/sys/hypervisor`` proves nothing. What counts is a
+The box host is itself a cloud VM, so a hypervisor flag, a DMI vendor or
+``/sys/hypervisor`` proves nothing. What counts is a
 container's own marker (``/.dockerenv``, which Docker writes, or
 ``/run/.containerenv``, which Podman writes), or the marker the suite's VM
 image writes, ``/etc/callgate-bench-isolated``. An environment variable
