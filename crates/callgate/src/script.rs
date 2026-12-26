@@ -68,8 +68,9 @@ use crate::redaction::LoadedSecrets;
 use crate::sizes::json_len;
 use crate::suspend::{
     AtStop, Kept, KeptFor, Open, REQUEST_MISSING, RowHold, Snapshot, Stored, StoredCall, Suspend,
-    Suspensions, Unopened, Waits, pending_call, plan_waiting, record_unstored, request_missing,
-    resuming, resuming_call, state_unreadable, store_unavailable, unknown_run, waiting_all,
+    Suspensions, Taken, Unopened, Waits, pending_call, plan_waiting, record_unstored,
+    request_missing, resuming, resuming_call, state_unreadable, store_unavailable, unknown_run,
+    waiting_all,
 };
 use crate::typecheck::{Cause, Checked, TypeCheck, TypeChecks, type_error};
 
@@ -596,6 +597,7 @@ impl Scripts {
             stubs,
             names,
             parameters,
+            positions: _,
             listing,
             ..
         } = tools;
@@ -780,11 +782,11 @@ impl Scripts {
         let Some(suspensions) = self.suspensions.as_deref() else {
             return;
         };
-        if !stored.stored_here() {
+        let Some(stored) = stored.stored_here() else {
             return;
-        }
+        };
         match calls.journal().flush_run(run_id).await {
-            Ok(()) => suspensions.not_running(run_id).await,
+            Ok(()) => suspensions.not_running(run_id, &stored).await,
             Err(error) => tracing::warn!(
                 run_id,
                 error = %error,
@@ -947,8 +949,14 @@ impl Scripts {
     /// the script is analyzed again: it runs only if it is the script the
     /// request was made for (its MAC) and its plan is the request's, and
     /// only if this retry claims the plan first. A denied or expired plan
-    /// ends the run here instead. A plan whose run ended already was
-    /// claimed by whoever ended it: the retry gets `approval_decided`.
+    /// ends the run here instead.
+    ///
+    /// The run's chain is read once ([`read_chain`]), before the plan is
+    /// claimed and before anything is counted or journaled (#435, part 4),
+    /// and decides as it does for a claimed row ([`claimed_chain`]): a run
+    /// that ended is answered by its end ([`end_says`]), one whose chain
+    /// cannot be read changes nothing (`store_unavailable`), and one whose
+    /// chain does not verify runs nothing.
     #[allow(clippy::too_many_arguments)]
     async fn run_planned(
         &self,
@@ -975,6 +983,26 @@ impl Scripts {
         if row.state == ApprovalState::Pending {
             return error_result(&not_the_plan(run_id, approval_id));
         }
+        // What this process queued for the run is stored first, as for a
+        // claimed run.
+        if let Err(error) = calls.journal().flush_run(run_id).await {
+            tracing::warn!(run_id, error = %error, "a record of a planned run was not stored");
+        }
+        let chain = match read_chain(calls.journal(), run_id).await {
+            ChainRead::Open(chain) => chain,
+            ChainRead::Ended(entries) => {
+                return end_says(run_id, approval_id, &entries)
+                    .unwrap_or_else(|| error_result(&plan_claimed(run_id, approval_id)));
+            }
+            ChainRead::Unread(error) => {
+                tracing::warn!(run_id, error = %error, "a planned run's journal cannot be read");
+                return error_result(&store_unavailable(run_id));
+            }
+            ChainRead::Broken { error, .. } => {
+                tracing::warn!(run_id, error = %error, "a planned run's journal does not verify");
+                return error_result(&crate::recorded::unresumable(run_id));
+            }
+        };
         // Its run ended elsewhere, with no decision on it.
         if row.state == ApprovalState::Closed {
             return error_result(&plan_claimed(run_id, approval_id));
@@ -992,12 +1020,10 @@ impl Scripts {
         // GAT-005: the run started on another `serve`, in the conversation
         // its start names; it goes on here for the retry's too, as a resume
         // does, before it is analyzed again with their taint.
-        let token = match calls.join_planned(run_id, from).await {
-            Ok(Some(token)) => token,
+        let Some(token) = calls.join_planned(run_id, &chain, from).await else {
             // Another retry of the run goes on with it in this process (C of
             // the architect's review of #396 at `d3c445c1`).
-            Ok(None) => return error_result(&plan_claimed(run_id, approval_id)),
-            Err(()) => return error_result(&plan_refused(run_id, &PlanAnswer::Unavailable)),
+            return error_result(&plan_claimed(run_id, approval_id));
         };
         let claim = Some(token);
         // The same script, analyzed again with the catalog and policy now,
@@ -1189,8 +1215,12 @@ impl Scripts {
             let ended = calls
                 .refuse_script_kept(run_id, stored.claim(), end, &answer)
                 .await;
-            if let Some(suspend) = keeps {
-                suspend.answered(&ended.kept).await;
+            if let Some(suspend) = keeps
+                && !suspend.answered(&ended.kept).await
+            {
+                return Err(
+                    lost_claim(calls, suspend.suspensions, run_id, stored.claim(), from).await,
+                );
             }
             Err::<Option<String>, CallToolResult>(ended.answer)
         };
@@ -1432,10 +1462,12 @@ impl Scripts {
         // A one-call run needs no worker (#390).
         if one_call {
             return match take(calls, suspensions, &row, from).await {
-                Ok((row, _)) => {
-                    calls
+                Ok(Taken { row, claimer, .. }) => {
+                    let answer = calls
                         .send_claimed(suspensions, row, from, None, shaper)
-                        .await
+                        .await;
+                    drop(claimer);
+                    answer
                 }
                 Err(answer) => answer,
             };
@@ -1451,11 +1483,11 @@ impl Scripts {
         // replay runs. Whether it was claimed before is what the claim
         // read, not the row read before it (item 3 of the architect's read
         // of #396 at `e838de3c`).
-        let (row, again) = match take(calls, suspensions, &row, from).await {
+        let taken = match take(calls, suspensions, &row, from).await {
             Ok(taken) => taken,
             Err(answer) => return answer,
         };
-        self.replay(calls, Claimed::Script { row, pool, again }, from, shaper)
+        self.replay(calls, Claimed::Script { taken, pool }, from, shaper)
             .await
     }
 
@@ -1553,7 +1585,7 @@ impl Scripts {
             return Some(
                 take_retried(calls, suspensions, &row, approval_id)
                     .await?
-                    .map(|(row, _)| Claimed::Call(row)),
+                    .map(Claimed::Call),
             );
         }
         // A script's run is claimed only where it can run, or where it
@@ -1566,7 +1598,7 @@ impl Scripts {
         Some(
             take_retried(calls, suspensions, &row, approval_id)
                 .await?
-                .map(|(row, again)| Claimed::Script { row, pool, again }),
+                .map(|taken| Claimed::Script { taken, pool }),
         )
     }
 
@@ -1642,16 +1674,25 @@ impl Scripts {
         let Some(suspensions) = self.suspensions.as_deref() else {
             return error_result(&unknown_run());
         };
-        let (row, pool, again) = match claimed {
+        let (taken, pool) = match claimed {
             // A one-call run (#390), claimed by a `requestState` retry: its
             // call is decided again and sent, with no worker.
-            Claimed::Call(row) => {
-                return calls
+            Claimed::Call(Taken { row, claimer, .. }) => {
+                let answer = calls
                     .send_claimed(suspensions, row, from, None, shaper)
                     .await;
+                drop(claimer);
+                return answer;
             }
-            Claimed::Script { row, pool, again } => (row, pool, again),
+            Claimed::Script { taken, pool } => (taken, pool),
         };
+        // `claimer` is dropped as this returns: nothing is journaled for the
+        // run then.
+        let Taken {
+            row,
+            again,
+            claimer,
+        } = taken;
         let run_id = row.run_id.clone();
         let run_id = run_id.as_str();
         // What this process keeps for the run is this claimer's from now on,
@@ -1686,6 +1727,9 @@ impl Scripts {
                         None,
                     )
                     .await;
+                if suspensions.end_lost(run_id).await {
+                    return lost_claim(calls, suspensions, run_id, claim, from).await;
+                }
                 suspensions
                     .keep_answer(run_id, &row.user, &row.held(), &ended.kept)
                     .await;
@@ -1750,7 +1794,7 @@ impl Scripts {
         // chain is read (finding 4 of the architect's read of #396 at
         // `178378a6`).
         let row = suspensions
-            .with_window(row, stored.snapshot.limits.duration_ms)
+            .with_window(row, &claimer, stored.snapshot.limits.duration_ms)
             .await;
         // A run stored while it waited for its plan starts under it, once
         // the plan still holds (#397).
@@ -2005,6 +2049,9 @@ impl Scripts {
             let ended = calls
                 .refuse_script_kept(run_id, claim, RunEnd::Denied, &answer)
                 .await;
+            if suspensions.end_lost(run_id).await {
+                return lost_claim(calls, suspensions, run_id, claim, from).await;
+            }
             suspensions
                 .keep_answer(run_id, &row.user, &row.held(), &ended.kept)
                 .await;
@@ -2378,8 +2425,10 @@ impl Scripts {
                     Some((seq, Some("replay_diverged".to_owned()))),
                 )
                 .await;
-            if let Some(suspend) = suspend {
-                suspend.answered(&ended.kept).await;
+            if let Some(suspend) = suspend
+                && !suspend.answered(&ended.kept).await
+            {
+                return lost_claim(calls, suspend.suspensions, &run_id, claim, client).await;
             }
             return ended.answer;
         }
@@ -2493,8 +2542,11 @@ impl Scripts {
                             None,
                         )
                         .await;
-                    if let Some(suspend) = suspend {
-                        suspend.answered(&ended.kept).await;
+                    if let Some(suspend) = suspend
+                        && !suspend.answered(&ended.kept).await
+                    {
+                        return lost_claim(calls, suspend.suspensions, &run_id, claim, client)
+                            .await;
                     }
                     return ended.answer;
                 }
@@ -2543,8 +2595,10 @@ impl Scripts {
                         Some(error.code().as_str()),
                     )
                     .await;
-                if let Some(suspend) = suspend {
-                    suspend.answered(&ended.kept).await;
+                if let Some(suspend) = suspend
+                    && !suspend.answered(&ended.kept).await
+                {
+                    return lost_claim(calls, suspend.suspensions, &run_id, claim, client).await;
                 }
                 return ended.answer;
             }
@@ -2644,8 +2698,11 @@ impl Scripts {
                             Some((seq, cause)),
                         )
                         .await;
-                    if let Some(suspend) = suspend {
-                        suspend.answered(&ended.kept).await;
+                    if let Some(suspend) = suspend
+                        && !suspend.answered(&ended.kept).await
+                    {
+                        return lost_claim(calls, suspend.suspensions, &run_id, claim, client)
+                            .await;
                     }
                     return ended.answer;
                 }
@@ -2697,8 +2754,10 @@ impl Scripts {
                 None,
             )
             .await;
-        if let Some(suspend) = suspend {
-            suspend.answered(&ended.kept).await;
+        if let Some(suspend) = suspend
+            && !suspend.answered(&ended.kept).await
+        {
+            return lost_claim(calls, suspend.suspensions, &run_id, claim, client).await;
         }
         ended.answer
     }
@@ -2855,6 +2914,10 @@ fn panic_once_if_asked() {}
 ///   has claimed the plan and made the grants its approval carries, before
 ///   the script runs, so a test can stop the claimer there (F1 of the
 ///   review of #289 at `ad454994`).
+/// - `ending_chain_read`: a claimer that ends a stored run it does not run
+///   ([`end_refused`], [`end_claimed_missing`]), once its chain is read and
+///   before it writes anything of the run or its requests, so a test can
+///   let another claimer settle them there (#435, part 3).
 /// - `expiry_read`: [`end_refused`], a request read pending past its
 ///   expiry, before it expires it, so a test can decide the request in
 ///   between (item 4 of the delta read of #444 at `4d07f52c`).
@@ -3230,7 +3293,7 @@ pub(crate) async fn kept_refusal(
         // Past its sealed end, the refusal goes now, not at the next
         // start's sweep (the re-check of #368 at `4cf7ae16`).
         if kept.given_once_until().is_some_and(|until| until <= now) {
-            suspensions.remove(&run_id).await;
+            suspensions.remove_kept(&run_id, &answer).await;
             continue;
         }
         if !matched || kept.given_once_until().is_none() {
@@ -3564,7 +3627,7 @@ pub(crate) async fn take_retried(
     suspensions: &Suspensions,
     row: &SuspendedRow,
     approval_id: &str,
-) -> Option<Result<(SuspendedRow, bool), CallToolResult>> {
+) -> Option<Result<Taken, CallToolResult>> {
     let run_id = row.run_id.as_str();
     hold_if_asked("claim_take").await;
     match suspensions.take_seen(run_id, &row.approval_id).await {
@@ -3718,7 +3781,7 @@ pub(crate) async fn take(
     suspensions: &Suspensions,
     row: &SuspendedRow,
     from: &CallContext,
-) -> Result<(SuspendedRow, bool), CallToolResult> {
+) -> Result<Taken, CallToolResult> {
     let run_id = row.run_id.as_str();
     match suspensions.take_seen(run_id, &row.approval_id).await {
         Ok(Some(taken)) => Ok(taken),
@@ -3984,8 +4047,8 @@ async fn unjoinable(
     // at `4cf7ae16`): a run ended here can never be claimed and replayed
     // after its end. One that another caller holds, or that ended already,
     // is not ended again.
-    let held = match suspensions.claim_to_end(run_id, true).await {
-        Ok(Some(held)) => held,
+    let (held, _claimer) = match suspensions.claim_to_end(run_id, true).await {
+        Ok(Some(claimed)) => claimed,
         Ok(None) => return error_result(&join_unavailable(one_call)),
         Err(error) => {
             tracing::warn!(run_id, error = %error, "a stored run could not be claimed to end it");
@@ -4027,6 +4090,9 @@ async fn unjoinable(
             None,
         )
         .await;
+    if suspensions.end_lost(run_id).await {
+        return error_result(&join_unavailable(one_call));
+    }
     suspensions
         .keep_answer(run_id, LOCAL_USER, &held, &ended.kept)
         .await;
@@ -4452,6 +4518,12 @@ pub(crate) async fn claimed_chain(
                     return Err(None);
                 }
                 Recorded::refuse(calls.journal(), run_id).await;
+                // Another claim took the run while its end was written: the
+                // store took none of it, and the run and its grants are that
+                // claimer's (B of the architect's 8085417356 on #519).
+                if suspensions.end_lost(run_id).await {
+                    return Err(None);
+                }
                 calls.release(run_id, claim);
                 calls.end_run_grants(run_id).await;
             }
@@ -4463,8 +4535,14 @@ pub(crate) async fn claimed_chain(
     };
     // Nothing ran: the answer carries no output, and no taint.
     let Some(kept) = found else {
-        suspensions.remove(run_id).await;
-        return Err(Some(error_result(&unknown_run())));
+        // Under this claim alone: a newer claimer may have kept the run's
+        // answer on the row meanwhile.
+        return Err(match suspensions.remove(run_id, &held.claimed).await {
+            Ok(true) => Some(error_result(&unknown_run())),
+            Ok(false) => None,
+            // The row is there: the next claimer finds the same end.
+            Err(_) => Some(error_result(&store_unavailable(run_id))),
+        });
     };
     let user = held.row.map_or(LOCAL_USER, |row| row.user.as_str());
     suspensions
@@ -4518,7 +4596,9 @@ fn swept(calls: &Calls, suspensions: &Suspensions) -> KeptFor {
 
 /// The answer of run `run_id`, whose chain, `entries`, holds an end that
 /// was not kept and that the journal cannot give again: `unknown_outcome`
-/// at the lowest call the run let out, in a one-call run's own words
+/// at the call its `run_finished` names, as the claimer that ended it said
+/// (condition 3 of criterion 14 of #435), or, when that names none the run
+/// let out, at the lowest call it did, in a one-call run's own words
 /// ([`sent_before`](crate::calls::sent_before); `named`, its call as the
 /// model named it) or a script's ([`ended_after_sending`]); `None` when it
 /// let none out.
@@ -4527,15 +4607,17 @@ fn ended_unkept(
     entries: &[callgate_journal::Entry],
     named: Option<&str>,
 ) -> Option<ModelError> {
-    let (&seq, _) = crate::recorded::let_out(entries).first_key_value()?;
-    let tool = entries
+    let let_out = crate::recorded::let_out(entries);
+    let (&lowest, _) = let_out.first_key_value()?;
+    let finished = entries
         .iter()
-        .find(|entry| {
-            entry.kind == callgate_journal::EntryKind::Call
-                && entry.data["sequence"].as_u64() == Some(seq)
-        })
-        .and_then(|entry| entry.data["tool"].as_str())
-        .unwrap_or("the tool");
+        .rev()
+        .find(|entry| entry.kind == callgate_journal::EntryKind::RunFinished)?;
+    let seq = finished.data["sequence"]
+        .as_u64()
+        .filter(|seq| let_out.contains_key(seq))
+        .unwrap_or(lowest);
+    let tool = tool_of(entries, seq);
     let one_call = entries.iter().any(|entry| {
         entry.kind == callgate_journal::EntryKind::RunStarted
             && matches!(entry.data["mode"].as_str(), Some("direct" | "passthrough"))
@@ -4547,15 +4629,23 @@ fn ended_unkept(
             tool,
         ));
     }
-    let finished = entries
-        .iter()
-        .rev()
-        .find(|entry| entry.kind == callgate_journal::EntryKind::RunFinished)?;
     let how = finished.data["code"]
         .as_str()
         .or_else(|| finished.data["state"].as_str())
         .unwrap_or("done");
-    Some(ended_after_sending(run_id, how, seq, tool))
+    Some(ended_after_sending(run_id, how, (seq, seq == lowest), tool))
+}
+
+/// The tool of call `seq` in chain `entries`.
+fn tool_of(entries: &[callgate_journal::Entry], seq: u64) -> &str {
+    entries
+        .iter()
+        .find(|entry| {
+            entry.kind == callgate_journal::EntryKind::Call
+                && entry.data["sequence"].as_u64() == Some(seq)
+        })
+        .and_then(|entry| entry.data["tool"].as_str())
+        .unwrap_or("the tool")
 }
 
 /// `unknown_outcome`: script run `run_id` ended, as `how` (its end's code,
@@ -4563,11 +4653,20 @@ fn ended_unkept(
 /// `tool` the lowest of them, and its answer was not kept (the architect's
 /// ruling on #466 at `30ecad76`, question 2). Its calls' results may all
 /// be recorded, so it says the run ended, not that a result is unknown.
-fn ended_after_sending(run_id: &str, how: &str, seq: u64, tool: &str) -> ModelError {
+/// `first`: whether call `seq` is the lowest it let out; an [`end_refused`]
+/// names the call its request was for, which may not be (#435, criterion
+/// 14).
+fn ended_after_sending(
+    run_id: &str,
+    how: &str,
+    (seq, first): (u64, bool),
+    tool: &str,
+) -> ModelError {
+    let which = if first { "the first" } else { "one" };
     ModelError::new(
         ErrorCode::UnknownOutcome,
         format!(
-            "The script's run {run_id} ended (`{how}`) after it sent calls, the first of them \
+            "The script's run {run_id} ended (`{how}`) after it sent calls, {which} of them \
              `{tool}` (call #{seq}), and its answer was not kept, so it is not given again."
         ),
         "callgate never sends a call twice, so the run is not run again.",
@@ -4722,6 +4821,8 @@ pub(crate) async fn end_claimed_missing(
     retry_now: bool,
 ) -> Option<CallToolResult> {
     let run_id = row.run_id.as_str();
+    let held = row.held();
+    hold_if_asked("ending_chain_read").await;
     // A newer claim of this process runs the run: this claimer writes
     // nothing, not even the other requests' answers (C of the delta read
     // of #466 at `30ecad76`). Another process's claim is asked about right
@@ -4732,6 +4833,15 @@ pub(crate) async fn end_claimed_missing(
             "a newer claim runs this run here; this claimer ends nothing"
         );
         return Some(error_result(&crate::calls::stale_claim(run_id)));
+    }
+    // Nor does a claimer whose claim another process took since it read the
+    // chain (#435, part 3): not a closed request, nor an `approval` record.
+    if !suspensions.still_holds(run_id, &held).await {
+        tracing::warn!(
+            run_id,
+            "another claim took the run before its end; it is not ended here"
+        );
+        return None;
     }
     let entries = chain.entries();
     let stored = suspensions.open(row).ok();
@@ -4802,15 +4912,7 @@ fn unsettled_error(
     if let Some(call) = stored.and_then(|stored| stored.snapshot.call.as_ref()) {
         return crate::calls::sent_before(run_id, &call.name, &call.full_name());
     }
-    let tool = entries
-        .iter()
-        .find(|entry| {
-            entry.kind == callgate_journal::EntryKind::Call
-                && entry.data["sequence"].as_u64() == Some(seq)
-        })
-        .and_then(|entry| entry.data["tool"].as_str())
-        .unwrap_or("the tool");
-    crate::recorded::unknown_outcome(run_id, seq, tool)
+    crate::recorded::unknown_outcome(run_id, seq, tool_of(entries, seq))
 }
 
 /// How a claimer ends a stored run it does not run ([`finish_claimed`]).
@@ -4877,6 +4979,11 @@ async fn finish_claimed(
         // at `b757a8dd`).
         Err(withheld) => return Some(withheld.answer),
     };
+    // Another claim took the run while its end was written: the store took
+    // none of it.
+    if suspensions.end_lost(run_id).await {
+        return None;
+    }
     if let Err(error) = calls.journal().flush_run(run_id).await {
         tracing::warn!(
             run_id,
@@ -5003,8 +5110,8 @@ async fn end_missing(
     // Marked before its claim, so a resume that finds the claim waits for
     // this end, as for `end_refused`'s.
     let _ending = suspensions.ending_here(run_id);
-    let taken = match suspensions.take_seen(run_id, &row.approval_id).await {
-        Ok(Some((taken, _))) => taken,
+    let (taken, _claimer) = match suspensions.take_seen(run_id, &row.approval_id).await {
+        Ok(Some(taken)) => (taken.row, taken.claimer),
         Ok(None) => return,
         Err(error) => {
             tracing::warn!(run_id, error = %error, "a stored run could not be claimed");
@@ -5080,8 +5187,9 @@ async fn end_missing(
 ///
 /// A run that waited for its plan has its plan claimed before the plan's
 /// answer is journaled (A of the review of #419): a later `requestState`
-/// retry with the plan's state, once the row is gone, finds it claimed
-/// and gets `approval_decided`, so nothing is journaled or ended twice.
+/// retry with the plan's state, once the row is gone, finds the run's end
+/// in its chain and is answered by it ([`end_says`]; #435, part 4), so
+/// nothing is journaled or ended twice.
 /// A plan another process claimed first was ended there: the row goes,
 /// and nothing is journaled here. A plan claimed by this row's earlier
 /// claimer, which stopped before it ended the run (the row was taken, and
@@ -5101,6 +5209,12 @@ async fn end_missing(
 /// ([`crate::recorded::first_unsettled`]) ends `unknown_outcome` at that
 /// call instead (#478), kept on the row for every asker, its requests'
 /// answers journaled and its denials counted all the same.
+///
+/// A script's run whose chain holds the result of a call one of its
+/// requests is for ends `unknown_outcome` too, naming that call
+/// ([`ended_after_sending`]; #435, criterion 14): its claimer stopped after
+/// the result and before the run went on. Nothing is journaled of that call
+/// or its request, and it counts no denial.
 ///
 /// Each request it ends that a person denied, or that expired with nobody
 /// answering, counts one denial in the conversation the run started in
@@ -5134,7 +5248,11 @@ async fn end_refused(
     // Its end is kept under this claim (rule 3 of B of the review of #396),
     // with whether the row was claimed before, as the claim read it (item 3
     // of the architect's read of #396 at `e838de3c`).
-    let (taken, again) = match suspensions.take_seen(run_id, &row.approval_id).await {
+    let Taken {
+        row: taken,
+        again,
+        claimer: _claimer,
+    } = match suspensions.take_seen(run_id, &row.approval_id).await {
         Ok(taken) => taken?,
         Err(error) => {
             tracing::warn!(run_id, error = %error, "a stored run could not be claimed");
@@ -5162,7 +5280,19 @@ async fn end_refused(
             return None;
         }
     };
+    hold_if_asked("ending_chain_read").await;
     let held = taken.held();
+    // Its claim is checked before anything is written for the run (#435,
+    // part 3): a request is expired, a plan claimed and an answer journaled
+    // only by the claimer that holds the row.
+    if !suspensions.still_holds(run_id, &held).await {
+        tracing::warn!(
+            run_id,
+            "another claim took the run before its end; it is not ended here"
+        );
+        calls.release(run_id, claim);
+        return None;
+    }
     // The conversation the run started in, as its stored run names it (F2),
     // and whether it waited for its plan: such a run ran nothing, and its
     // refusal says the script was not run (#397).
@@ -5172,6 +5302,14 @@ async fn end_refused(
         .as_ref()
         .and_then(|stored| stored.snapshot.conversation.clone());
     let mut refused_tools = Vec::new();
+    // The calls it let out whose results its chain holds: an earlier claimer
+    // sent the call that asked, and stopped before the run went on (#435,
+    // criterion 14).
+    let answered: BTreeSet<u64> = crate::recorded::let_out(chain.entries())
+        .into_iter()
+        .filter(|(_, answered)| *answered == crate::recorded::Answered::Known)
+        .map(|(seq, _)| seq)
+        .collect();
     if let Some(approver) = calls.approver() {
         let engine = approver.engine();
         let now = suspensions.now_ms();
@@ -5185,10 +5323,16 @@ async fn end_refused(
         let recorded = chain.approvals();
         let holds = |id: &str| recorded.contains(id);
         for Waits {
-            approval_id: id, ..
+            approval_id: id,
+            sequence,
         } in waits
         {
             let id = id.as_str();
+            // Its call was sent and answered: nothing is journaled of it
+            // and no denial counted (#435, criterion 14).
+            if !plan && answered.contains(sequence) {
+                continue;
+            }
             // The tool a call's refusal counts one denial of, once the run's
             // end is recorded. A plan's counts at its record, of the plan's
             // first site that asks ([`count_plan_answer`]; ruling 3 on the
@@ -5301,9 +5445,22 @@ async fn end_refused(
                                 journal_decided_once(engine, &request, now, holds(id)).await;
                             }
                             Ok(_) => {
-                                suspensions.remove(run_id).await;
+                                let removed = suspensions.remove(run_id, &held).await;
+                                if removed.is_err() {
+                                    // The row is there, and its plan's run
+                                    // is another's: untaken again, so the
+                                    // next claimer comes here too and never
+                                    // ends that run as one it claims again
+                                    // (item 7 of the architect's 8088191475
+                                    // on #519).
+                                    suspensions.give_back(run_id, &held).await;
+                                }
                                 calls.release(run_id, claim);
-                                return Some(error_result(&plan_claimed(run_id, id)));
+                                return match removed {
+                                    Ok(true) => Some(error_result(&plan_claimed(run_id, id))),
+                                    Ok(false) => None,
+                                    Err(_) => Some(error_result(&store_unavailable(run_id))),
+                                };
                             }
                             Err(error) => {
                                 tracing::warn!(run_id, error = %error, "a plan could not be claimed");
@@ -5377,6 +5534,37 @@ async fn end_refused(
         calls.release(run_id, claim);
         return answer;
     }
+    // The call a request of the run is for was sent, and its result is in
+    // the chain: the request was answered, so a refusal, which says the call
+    // was not made, would be false. The run sent a call and its answer was
+    // never given (the architect's ruling on #435, criterion 14).
+    if let Some(wait) = waits
+        .iter()
+        .find(|wait| !plan && answered.contains(&wait.sequence))
+    {
+        let seq = wait.sequence;
+        tracing::warn!(
+            run_id,
+            seq,
+            "a stored run whose request is refused holds its call's result; it ends unknown_outcome"
+        );
+        crate::approvals::terminal::hold_if_asked("run_ending").await;
+        let first = answered.first() == Some(&seq);
+        let tool = tool_of(chain.entries(), seq);
+        let code = ErrorCode::UnknownOutcome;
+        let end = ClaimedEnd {
+            error: ended_after_sending(run_id, code.as_str(), (seq, first), tool),
+            code,
+            at: (seq, None),
+            unsettled: None,
+            refused_tools,
+            conversation,
+            again: None,
+        };
+        let answer = finish_claimed(calls, suspensions, &taken, claim, end, answering).await;
+        calls.release(run_id, claim);
+        return answer;
+    }
     let waited_for = if plan {
         WaitedFor::Plan
     } else if is_call_row(suspensions, row) {
@@ -5405,7 +5593,18 @@ async fn end_refused(
     // whose refusal ends the run ends it there, and the batch's other
     // waiting calls were never answered. A run that waited for its plan
     // made no call, so it records none (#397).
-    for wait in waits.iter().filter(|_| !plan) {
+    // One an earlier claimer of this end journaled gets no second result.
+    let entries = chain.entries();
+    let has_result = |seq: u64| {
+        entries.iter().any(|entry| {
+            entry.kind == callgate_journal::EntryKind::Result
+                && entry.data["sequence"].as_u64() == Some(seq)
+        })
+    };
+    for wait in waits
+        .iter()
+        .filter(|wait| !plan && !has_result(wait.sequence))
+    {
         if wait.approval_id == approval_id {
             calls
                 .record_refused_end(run_id, wait.sequence, refused.error())
@@ -5426,9 +5625,20 @@ async fn end_refused(
                 .approval_id(approval_id),
         )
         .await;
+    // Another claim took the run while its end was written: the store took
+    // none of it.
+    let lost = suspensions.end_lost(run_id).await;
     calls.release(run_id, claim);
-    if let Err(error) = calls.journal().flush().await {
+    if lost {
+        return None;
+    }
+    if let Err(error) = calls.journal().flush_run(run_id).await {
         tracing::warn!(run_id, error = %error, "an ended run could not be recorded");
+        // As `finish_claimed`: the next claimer of an answered caller ends
+        // the run at once; a sweep's row waits for its lease.
+        if answering {
+            suspensions.end_lease(run_id, &held).await;
+        }
         return Some(answer);
     }
     for tool in &refused_tools {
@@ -5437,7 +5647,8 @@ async fn end_refused(
             .await;
     }
     if answering {
-        suspensions.remove(run_id).await;
+        // A row that stays is found ended by its next claimer.
+        let _ = suspensions.remove(run_id, &held).await;
     } else {
         // Nobody was answered (a sweep): the refusal is kept, sealed, for
         // the first caller answered with it, the script's resubmission
@@ -5582,17 +5793,16 @@ pub(crate) fn plan_wait_refused(run_id: &str, approval_id: &str, refusal: Refusa
 /// and the pool it replays in.
 pub(crate) enum Claimed {
     /// A one-call run's row (#390): its call is sent with no worker.
-    Call(SuspendedRow),
+    Call(Taken),
     /// A script's run, with the pool its replay runs in: an error when
     /// none could be had, for a run claimed only to end it because one of
     /// its requests has no approval row (item 9 of the review of #466).
     Script {
-        row: SuspendedRow,
+        /// [`Taken::again`]: whether it was claimed before, and that
+        /// claim's lease passed with no answer, so its claimer stopped
+        /// mid-way (A2 of the review of #280).
+        taken: Taken,
         pool: Result<WorkerPool, ModelError>,
-        /// Whether it was claimed before, and that claim's lease passed
-        /// with no answer: its claimer stopped mid-way (A2 of the review of
-        /// #280).
-        again: bool,
     },
 }
 
@@ -5732,9 +5942,14 @@ pub(crate) async fn lost_claim(
     let_go(calls, run_id, claim);
     match suspensions.peek(run_id).await {
         Ok(Some(row)) => claimed(calls, suspensions, &row, suspensions.now_ms(), from).await,
-        Ok(None) | Err(_) => ended_answer(calls, run_id)
+        Ok(None) => ended_answer(calls, run_id)
             .await
             .unwrap_or_else(|| error_result(&unknown_run())),
+        // The run is there, for all this process knows.
+        Err(error) => {
+            tracing::warn!(run_id, error = %error, "a stored run cannot be read");
+            error_result(&store_unavailable(run_id))
+        }
     }
 }
 
@@ -5874,13 +6089,80 @@ async fn retry_kept(
     Some(answer_kept(calls, suspensions, row, &CallContext::new()).await)
 }
 
-/// [`Resume::unknown_end`]: the answer of run `run_id`, which waited on
-/// request `approval_id`, kept on its row, when it is `unknown_outcome`. A
-/// row that cannot be read is no such answer: the retry is told how its
-/// request was decided.
+/// What the end of run `run_id`, whose verified chain is `entries`, says to
+/// a retry that answered its request `approval_id` (#435, part 4). `None`
+/// for a run that went on with the request's decision ([`went_on`]): how the
+/// request was decided is the retry's answer, whatever ended the run later,
+/// asked first here as with the run's row (C of the architect's 8085417356
+/// on #519). Else the refusal the journal can give again
+/// ([`ended_answer_in`]), `unknown_outcome` for one that let a call out
+/// ([`ended_unkept`]), or `unknown_run`, as the claimer that found the end
+/// answered ([`claimed_chain`]).
+fn end_says(
+    run_id: &str,
+    approval_id: &str,
+    entries: &[callgate_journal::Entry],
+) -> Option<CallToolResult> {
+    if went_on(approval_id, entries) {
+        return None;
+    }
+    if let Some(refused) = ended_answer_in(run_id, entries) {
+        return Some(refused.answer());
+    }
+    Some(error_result(
+        &ended_unkept(run_id, entries, None).unwrap_or_else(unknown_run),
+    ))
+}
+
+/// Whether the run whose chain is `entries` went on with how request
+/// `approval_id` was decided, so that is what a later retry is told: the
+/// run took the answer (its `approval` record) and
 ///
-/// [`Resume::unknown_end`]: crate::approvals::Resume::unknown_end
-pub(crate) async fn unknown_end(
+/// - the request was its plan's, and the script ran under it: a `running`
+///   state follows the record; or
+/// - a call was decided under it: that `decision` names it.
+///
+/// Not for a request that ended the run, which its `run_finished` names:
+/// the end is what a retry is told. The record alone does not say that the
+/// run went on. A resumed run journals each answer before it replays
+/// (#427), and may then end before the call that asked, as one that
+/// diverged does; a plan's is journaled before the checks that end the run
+/// with nothing run, as for a plan that changed (8083933200 and 8083969774
+/// on #519).
+fn went_on(approval_id: &str, entries: &[callgate_journal::Entry]) -> bool {
+    use callgate_journal::EntryKind;
+    let of_it = |kind: EntryKind| {
+        entries
+            .iter()
+            .position(|entry| entry.kind == kind && entry.data["approval_id"] == approval_id)
+    };
+    let Some(at) = of_it(EntryKind::Approval) else {
+        return false;
+    };
+    if of_it(EntryKind::RunFinished).is_some() {
+        return false;
+    }
+    let ran = entries[at].data["kind"] == "plan"
+        && entries[at..].iter().any(|entry| {
+            entry.kind == EntryKind::RunState
+                && entry.data["state"] == RunStateKind::Running.as_str()
+        });
+    ran || of_it(EntryKind::Decision).is_some()
+}
+
+/// [`Resume::own_end`]: what the end of run `run_id`, which waited on
+/// request `approval_id`, says to a retry on that request, when it is not
+/// how the request was decided (#435, part 4; item 5 of 8083933200 on
+/// #519): the answer the run keeps on its row for every asker, or, with no
+/// row or none such, what its chain says ([`end_says`]). A refusal kept for
+/// its first asker is read from the chain too, and stays on the row for
+/// that asker. `None` for a run that went on with the decision ([`went_on`]),
+/// that has not ended, or that is not the caller's, and when the row cannot
+/// be read: the retry is told how its request was decided. A journal that
+/// cannot be read or does not verify answers as for any ended run.
+///
+/// [`Resume::own_end`]: crate::approvals::Resume::own_end
+pub(crate) async fn own_end(
     calls: &Calls,
     run_id: &str,
     approval_id: &str,
@@ -5894,14 +6176,41 @@ pub(crate) async fn unknown_end(
         .peek(run_id)
         .await
         .map_err(|error| tracing::warn!(run_id, error = %error, "a stored run cannot be read"))
-        .ok()??;
-    retried(suspensions, &row, approval_id)?;
-    let kept = suspensions.answer_of(&row)?;
-    let code = kept.answer.structured_content.as_ref()?["code"].as_str()?;
-    if code != ErrorCode::UnknownOutcome.as_str() {
-        return None;
+        .ok()?;
+    let mut own = None;
+    if let Some(row) = row {
+        retried(suspensions, &row, approval_id)?;
+        let kept = suspensions
+            .answer_of(&row)
+            .filter(|kept| kept.given_once_until().is_none());
+        if let Some(kept) = kept {
+            let code = kept
+                .answer
+                .structured_content
+                .as_ref()
+                .and_then(|content| content["code"].as_str());
+            if code == Some(ErrorCode::UnknownOutcome.as_str()) {
+                return Some(answer_kept(calls, suspensions, &row, from).await);
+            }
+            own = Some(row);
+        }
     }
-    Some(answer_kept(calls, suspensions, &row, from).await)
+    match read_end(calls.journal(), run_id).await {
+        EndRead::Ended(entries) => match own {
+            Some(_) if went_on(approval_id, &entries) => None,
+            Some(row) => Some(answer_kept(calls, suspensions, &row, from).await),
+            None => end_says(run_id, approval_id, &entries),
+        },
+        EndRead::None => None,
+        EndRead::Unread(error) => {
+            tracing::warn!(run_id, error = %error, "a run's journal cannot be read");
+            Some(error_result(&store_unavailable(run_id)))
+        }
+        EndRead::Broken { .. } => {
+            tracing::warn!(run_id, "a run's journal does not verify");
+            Some(error_result(&crate::recorded::unresumable(run_id)))
+        }
+    }
 }
 
 /// The answer run `row` keeps, to a caller answered with it: `from`'s
@@ -6924,6 +7233,10 @@ impl Host<'_> {
     /// is a replay and the call has one; `None` for a call to send.
     async fn served(&self, call: &BatchCall) -> Option<ToolOutcome> {
         let replay = self.replay.as_ref()?;
+        // A claimer whose run another claim took serves nothing more.
+        if self.calls.journal().claim_lost(self.run_id) {
+            return Some(self.stop_with(Stop::Failed(crate::calls::stale_claim(self.run_id))));
+        }
         replay.came(call.seq);
         let args = Value::Object(call.arguments.clone());
         match replay
@@ -7077,6 +7390,7 @@ impl Host<'_> {
                 .iter()
                 .map(|_| Waited::Failed(error.clone()))
                 .collect(),
+            EachWaited::Lost => together.iter().map(|_| Waited::Lost).collect(),
         }
     }
 
@@ -7262,6 +7576,13 @@ impl Host<'_> {
     /// normalized and redacted, or an error, and the call's summary line.
     fn outcome(&self, seq: u64, tool: &str, end: CallEnd) -> ToolOutcome {
         let calls = self.calls;
+        // Another claim took the run, as a refused record of it said (#435,
+        // part 3): the run stops at this call, whatever it ended with.
+        let end = if calls.journal().claim_lost(self.run_id) {
+            CallEnd::Lost
+        } else {
+            end
+        };
         match end {
             // A tool's message is redacted before it is cut (#146).
             CallEnd::Answered(result, size) => {
@@ -7344,9 +7665,8 @@ impl Host<'_> {
                 self.record(seq, tool, "failed", Some(&error));
                 self.stop_with(Stop::Failed(error))
             }
-            // Only a one-call run's send checks its claim before its result
-            // is journaled (W of the review at `d3c445c1`); a script's run
-            // never gets here.
+            // A script's run stops here once the store refused a record of
+            // it; its end then answers as `lost_claim` does.
             CallEnd::Lost => {
                 let error = crate::calls::stale_claim(self.run_id);
                 self.record(seq, tool, "failed", Some(&error));
@@ -8434,10 +8754,164 @@ mod tests {
     /// The architect's ruling on #466 at `30ecad76`, question 2: a script's
     /// run that ended after it sent calls, in its own words, as errors.md
     /// shows it, with the details `unknown_outcome` has everywhere.
+    /// #435, part 4, over #427: an answer a resumed run journaled before it
+    /// replayed is no call that went on. A run that ended before the call
+    /// that asked answers a retry with its own end, not `approval_decided`.
+    #[test]
+    fn app_006_an_answer_alone_is_no_call_that_went_on() {
+        use callgate_journal::{Entry, EntryKind};
+        let entry = |kind, data| Entry {
+            run_id: "run_1".to_owned(),
+            index: 0,
+            kind,
+            data,
+            prev_hash: None,
+            hash: String::new(),
+        };
+        let answer = |kind: &str| {
+            let data = json!({"approval_id": "apr_1", "kind": kind, "response": "approved"});
+            entry(EntryKind::Approval, data)
+        };
+        let decision = |id: &str| {
+            let data = json!({"sequence": 1, "verdict": "allow", "approval_id": id});
+            entry(EntryKind::Decision, data)
+        };
+        let ended = |data| entry(EntryKind::RunFinished, data);
+        let diverged = || ended(json!({"state": "failed", "code": "replay_diverged"}));
+
+        assert!(!went_on("apr_1", &[answer("call"), diverged()]));
+        assert!(!went_on(
+            "apr_1",
+            &[answer("call"), decision("apr_2"), diverged()]
+        ));
+        assert!(!went_on("apr_1", &[diverged()]), "no answer was taken");
+        assert!(went_on("apr_1", &[answer("call"), decision("apr_1")]));
+        // A plan's answer is journaled before the checks that can end the run
+        // without running its script (item 5 of 8083933200 on #519): only a
+        // `running` state after it says that the script ran.
+        let changed = || ended(json!({"state": "denied", "code": "invalid_answer"}));
+        assert!(!went_on("apr_1", &[answer("plan"), changed()]));
+        let state = |state: &str| entry(EntryKind::RunState, json!({"state": state}));
+        assert!(!went_on(
+            "apr_1",
+            &[state("running"), answer("plan"), changed()]
+        ));
+        assert!(went_on(
+            "apr_1",
+            &[answer("plan"), state("running"), diverged()]
+        ));
+        let refused = json!({"state": "denied", "code": "approval_denied", "approval_id": "apr_1"});
+        assert!(!went_on("apr_1", &[answer("call"), ended(refused)]));
+    }
+
+    /// C of the architect's 8085417356: one order, `went_on` first. A run
+    /// went on with request R1, whose call was sent, then asked R2, was
+    /// refused and ended. With its row gone, R1's retry is told that its
+    /// call went on (`approval_decided`, `None` here), and R2's gets the
+    /// refusal that ended the run.
+    #[test]
+    fn app_006_a_request_whose_call_was_sent_is_not_told_a_later_refusal() {
+        use callgate_journal::{Entry, EntryKind};
+        const RUN: &str = "run_01JDA8Z0J5V3Q2F6K9M4N7P1R8";
+        let entry = |kind, data| Entry {
+            run_id: RUN.to_owned(),
+            index: 0,
+            kind,
+            data,
+            prev_hash: None,
+            hash: String::new(),
+        };
+        let answered = |id: &str, response: &str| {
+            let data = json!({"approval_id": id, "kind": "call", "response": response});
+            entry(EntryKind::Approval, data)
+        };
+        let call = |seq: u64| {
+            let data = json!({"sequence": seq, "tool": "svc.refund"});
+            entry(EntryKind::Call, data)
+        };
+        for (response, code) in [
+            ("denied", "approval_denied"),
+            ("expired", "approval_expired"),
+        ] {
+            let allow = json!({"sequence": 1, "tool": "svc.refund", "verdict": "allow",
+                "approval_id": "apr_1"});
+            let refused = json!({"state": "denied", "code": code, "cause": code,
+                "approval_id": "apr_2"});
+            let entries = [
+                entry(
+                    EntryKind::RunStarted,
+                    json!({"mode": "code", "user": LOCAL_USER}),
+                ),
+                call(1),
+                answered("apr_1", "approved"),
+                entry(EntryKind::Decision, allow),
+                entry(EntryKind::Result, json!({"sequence": 1, "status": "ok"})),
+                call(2),
+                answered("apr_2", response),
+                entry(EntryKind::RunFinished, refused),
+            ];
+            assert_eq!(
+                end_says(RUN, "apr_1", &entries),
+                None,
+                "{code}: R1's call was sent"
+            );
+            let told = end_says(RUN, "apr_2", &entries).expect("the refusal");
+            assert_eq!(code_in(&told), code, "{told:?}");
+        }
+    }
+
+    /// Item 8 of the architect's read of #519 (8083933200), criterion 14's
+    /// condition 3: an end that was journaled and not kept is built again
+    /// naming the call its `run_finished` names, so the claimer that ended
+    /// the run and every later one say the same. Calls 1 and 2 were let out
+    /// by rule and answered, and the run ended at call 3. An end that names
+    /// no call that was let out names the lowest one that was.
+    #[test]
+    fn app_006_a_rebuilt_end_names_the_call_the_stored_end_names() {
+        use callgate_journal::{Entry, EntryKind};
+        const RUN: &str = "run_01JDA8Z0J5V3Q2F6K9M4N7P1R8";
+        let entry = |kind, data| Entry {
+            run_id: RUN.to_owned(),
+            index: 0,
+            kind,
+            data,
+            prev_hash: None,
+            hash: String::new(),
+        };
+        let chain = |sequence: Value| {
+            let mut entries = vec![entry(EntryKind::RunStarted, json!({"mode": "code"}))];
+            for seq in 1..=3_u64 {
+                let tool = format!("svc.call_{seq}");
+                let call = json!({"sequence": seq, "tool": tool});
+                entries.push(entry(EntryKind::Call, call));
+                let allow = json!({"sequence": seq, "tool": tool, "verdict": "allow"});
+                entries.push(entry(EntryKind::Decision, allow));
+                let result = json!({"sequence": seq, "status": "ok"});
+                entries.push(entry(EntryKind::Result, result));
+            }
+            let mut end = json!({"state": "failed", "code": "unknown_outcome"});
+            end["sequence"] = sequence;
+            entries.push(entry(EntryKind::RunFinished, end));
+            entries
+        };
+        for (named, at, tool) in [
+            (json!(3), (3, false), "svc.call_3"),
+            (json!(1), (1, true), "svc.call_1"),
+            (json!(9), (1, true), "svc.call_1"),
+            (Value::Null, (1, true), "svc.call_1"),
+        ] {
+            assert_eq!(
+                ended_unkept(RUN, &chain(named.clone()), None),
+                Some(ended_after_sending(RUN, "unknown_outcome", at, tool)),
+                "the end names {named}"
+            );
+        }
+    }
+
     #[test]
     fn app_006_ended_after_sending_is_errors_md_golden() {
         const RUN: &str = "run_01JDA8Z0J5V3Q2F6K9M4N7P1R8";
-        let error = ended_after_sending(RUN, "done", 4, "shop.refunds_issue");
+        let error = ended_after_sending(RUN, "done", (4, true), "shop.refunds_issue");
         assert_eq!(
             error.text(),
             crate::suspend::errors_md_example("unknown_outcome", 3)
@@ -8661,7 +9135,7 @@ mod tests {
         async fn put_suspended(
             &self,
             row: &callgate_journal::SuspendedRow,
-        ) -> Result<(), callgate_journal::StoreError> {
+        ) -> Result<bool, callgate_journal::StoreError> {
             self.0.put_suspended(row).await
         }
 
@@ -8681,13 +9155,22 @@ mod tests {
             self.0.unclaimed(now_ms, after, limit).await
         }
 
-        async fn delete_suspended(&self, run_id: &str) -> Result<(), callgate_journal::StoreError> {
+        async fn delete_suspended(
+            &self,
+            run_id: &str,
+            held: &callgate_journal::Held,
+        ) -> Result<bool, callgate_journal::StoreError> {
             self.first(FailOnce::Removal, "delete_suspended")?;
-            self.0.delete_suspended(run_id).await
+            self.0.delete_suspended(run_id, held).await
         }
 
-        async fn not_running(&self, run_id: &str) -> Result<(), callgate_journal::StoreError> {
-            self.0.not_running(run_id).await
+        async fn not_running(
+            &self,
+            run_id: &str,
+            approval_id: &str,
+            mark: &[u8],
+        ) -> Result<(), callgate_journal::StoreError> {
+            self.0.not_running(run_id, approval_id, mark).await
         }
 
         async fn claim_suspended(
@@ -8743,7 +9226,7 @@ mod tests {
             row: &callgate_journal::SuspendedRow,
             script: Option<&callgate_journal::SuspendedScript>,
             approvals: &[callgate_journal::ApprovalRow],
-        ) -> Result<(), callgate_journal::StoreError> {
+        ) -> Result<bool, callgate_journal::StoreError> {
             self.0.store_waiting(row, script, approvals).await
         }
 
@@ -10020,11 +10503,17 @@ mod tests {
     fn calls_over(
         store: std::sync::Arc<dyn callgate_journal::Store>,
     ) -> (Calls, std::sync::Arc<callgate_journal::Journal>) {
+        calls_journaling(store, callgate_journal::JournalConfig::default())
+    }
+
+    /// [`calls_over`], the journal's settings `config`.
+    fn calls_journaling(
+        store: std::sync::Arc<dyn callgate_journal::Store>,
+        config: callgate_journal::JournalConfig,
+    ) -> (Calls, std::sync::Arc<callgate_journal::Journal>) {
         use std::sync::Arc;
 
-        use callgate_journal::{Journal, JournalConfig};
-
-        let journal = Arc::new(Journal::new(store, JournalConfig::default()));
+        let journal = Arc::new(callgate_journal::Journal::new(store, config));
         let policy = callgate_policy::Policy::new(Vec::new()).expect("policy");
         let gate = callgate_gate::Gate::new(policy, journal.clone());
         let dispatcher = Arc::new(callgate_mcp::Dispatcher::new(Vec::new()).expect("dispatcher"));
@@ -10050,6 +10539,136 @@ mod tests {
         (calls, journal)
     }
 
+    /// #435, part 3, the architect's condition 3: a resumed run whose claim
+    /// another claimer took serves its script nothing from the run's record
+    /// once a record of its own was refused. The run stops at that call,
+    /// with the answer a stale claimer gives. Before, the same call gets
+    /// what the run recorded, so the claim is what decides. A unit test: a
+    /// replay serves what it recorded before it writes, so end to end no
+    /// record is refused that early.
+    #[tokio::test]
+    async fn app_006_a_claimer_that_lost_its_claim_serves_no_recorded_result() {
+        use std::sync::Arc;
+
+        use callgate_journal::{Claim, MemoryStore, RejectedCall, RunRecord, SuspendedStore as _};
+
+        const RUN: &str = "run_01JDA8Z0J5V3Q2F6K9M4N7P1R8";
+        let store = Arc::new(MemoryStore::new());
+        let key = callgate_journal::ResultKey::new([5; 32]);
+        let config = callgate_journal::JournalConfig::default().result_key(key);
+        let (calls, journal) = calls_journaling(store.clone(), config);
+        let arguments = json!({"id": 1});
+        let refused = ToolOutcome::Error(ModelError::new(
+            ErrorCode::InvalidArguments,
+            "What.",
+            "Why.",
+            "Next.",
+        ));
+        journal.run_started(RunRecord::new(RUN, "python")).await;
+        journal
+            .rejected(RejectedCall::new(
+                RUN,
+                1,
+                "svc.ping",
+                arguments.clone(),
+                "invalid_arguments",
+            ))
+            .await;
+        let kept = crate::recorded::outcome_value(&refused).expect("recordable");
+        journal.record_outcome(RUN, 1, kept).await;
+        journal.flush().await.expect("stored");
+        let row = SuspendedRow {
+            run_id: RUN.to_owned(),
+            user: LOCAL_USER.to_owned(),
+            approval_id: "apr_1".to_owned(),
+            sequence: 2,
+            taken: false,
+            wall_ms: 1_000,
+            claimer: None,
+            lease_until_ms: 0,
+            live_until_ms: 0,
+            sealed: vec![1],
+            answer: None,
+            also: Vec::new(),
+        };
+        assert!(store.put_suspended(&row).await.expect("put"), "not stored");
+        let claim = |claimer: &str, now_ms| Claim {
+            claimer: claimer.to_owned(),
+            now_ms,
+        };
+        let ours = store
+            .take_suspended(RUN, "apr_1", &claim("a", 0))
+            .await
+            .expect("claim")
+            .expect("the row is free");
+        let claimer = journal.claimer(RUN);
+        journal.under_claim(&claimer, &ours.held());
+
+        let outputs = Outputs::default();
+        let from = CallContext::new();
+        let scope = Scope::of(&from);
+        let host = Host {
+            calls: &calls,
+            run_id: RUN,
+            listing: calls.script_tools_named().await.listing,
+            summary: Mutex::new(Vec::new()),
+            in_flight: Mutex::new(BTreeMap::new()),
+            sent: Mutex::new(BTreeSet::new()),
+            outputs: &outputs,
+            scope: &scope,
+            pause: PauseClock::default(),
+            client: &from,
+            denials: Denials::new(None),
+            settled: Mutex::new(BTreeSet::new()),
+            settling: tokio::sync::Notify::new(),
+            suspend: None,
+            replay: Some(Replay {
+                recorded: Recorded::read(&journal, RUN).await.expect("read"),
+                pending: BTreeMap::from([(2, "apr_1".to_owned())]),
+                reached: AtomicBool::new(false),
+                later: Mutex::new(Vec::new()),
+            }),
+            stop: Mutex::new(None),
+            results: Results::new(8),
+        };
+        let call = BatchCall::new(
+            1,
+            "svc.ping".to_owned(),
+            arguments.as_object().expect("an object").clone(),
+            callgate_proto::Position { line: 1, column: 1 },
+        );
+        let outcome = host.served(&call).await;
+        assert!(
+            matches!(&outcome, Some(served) if *served == refused),
+            "the claimer was not served what the run recorded: {outcome:?}"
+        );
+
+        // Past the lease, another claimer takes the row; the next record of
+        // this one is refused.
+        store
+            .take_suspended(RUN, "apr_1", &claim("b", 10_000_000))
+            .await
+            .expect("claim")
+            .expect("the lease passed");
+        journal
+            .run_state(RUN, callgate_journal::RunStateKind::Running)
+            .await;
+        journal
+            .flush_run(RUN)
+            .await
+            .expect_err("a stale claimer's record was stored");
+        let outcome = host.served(&call).await;
+        assert!(
+            matches!(outcome, Some(ToolOutcome::Halt)),
+            "a claimer that lost its claim was served: {outcome:?}"
+        );
+        let stop = host.stop.lock().expect("the stop").take();
+        assert!(
+            matches!(&stop, Some(Stop::Failed(error)) if *error == crate::calls::stale_claim(RUN)),
+            "{stop:?}"
+        );
+    }
+
     /// Item 6 of the review of #466 (the architect's delta read at
     /// `d3c35851`), `unjoinable`'s `runs_here` branch: a stored run whose
     /// row a resubmission cannot decode, marked run by no process
@@ -10066,9 +10685,10 @@ mod tests {
         use callgate_journal::{EntryKind, MemoryStore, ResultKey};
 
         for runs_here in [true, false] {
-            let (calls, journal) = calls();
+            let store = Arc::new(MemoryStore::new());
+            let (calls, journal) = calls_over(store.clone());
             let suspensions = Suspensions::new(
-                Arc::new(MemoryStore::new()),
+                store,
                 Arc::new(ResultKey::new([3; 32])),
                 journal.clone(),
                 Duration::from_secs(30),
@@ -10113,7 +10733,8 @@ mod tests {
             )
             .await
             .expect("stored");
-            suspensions.not_running(run_id).await;
+            let as_stored = stored.stored_here().expect("stored here");
+            suspensions.not_running(run_id, &as_stored).await;
             let row = suspensions.peek(run_id).await.expect("peek").expect("row");
             assert_eq!(row.live_until_ms, 0, "runs_here {runs_here}: still live");
             assert!(!row.taken, "runs_here {runs_here}: the row is taken");
@@ -10158,11 +10779,22 @@ mod tests {
     fn approving(
         approvals: std::sync::Arc<dyn callgate_journal::ApprovalStore>,
     ) -> (Calls, std::sync::Arc<callgate_journal::Journal>) {
+        approving_over(
+            approvals,
+            std::sync::Arc::new(callgate_journal::MemoryStore::new()),
+        )
+    }
+
+    /// [`approving`], journaling to `store`.
+    fn approving_over(
+        approvals: std::sync::Arc<dyn callgate_journal::ApprovalStore>,
+        store: std::sync::Arc<dyn callgate_journal::Store>,
+    ) -> (Calls, std::sync::Arc<callgate_journal::Journal>) {
         use std::sync::Arc;
 
         use base64::Engine as _;
 
-        let (calls, journal) = calls();
+        let (calls, journal) = calls_over(store);
         let ring = crate::approvals::parse_key_ring(
             &base64::engine::general_purpose::STANDARD.encode([7u8; 32]),
         )
@@ -10408,11 +11040,12 @@ mod tests {
 
         let approvals = Arc::new(MemoryStore::new());
         let conversations = Arc::new(MemoryStore::new());
-        let (calls, journal) = approving(approvals.clone());
+        let rows = Arc::new(MemoryStore::new());
+        let (calls, journal) = approving_over(approvals.clone(), rows.clone());
         let calls = calls.conversations(conversations.clone(), Duration::from_secs(3600), None);
         let engine = calls.approver().expect("an approver").engine().clone();
         let suspensions = Suspensions::new(
-            Arc::new(MemoryStore::new()),
+            rows,
             Arc::new(ResultKey::new([3; 32])),
             journal.clone(),
             Duration::from_secs(30),
@@ -10449,7 +11082,8 @@ mod tests {
         .store(&gone.approval_id, 1, &gone.row)
         .await
         .expect("stored");
-        suspensions.not_running(run_id).await;
+        let as_stored = stored.stored_here().expect("stored here");
+        suspensions.not_running(run_id, &as_stored).await;
         // B: denied by a person.
         let denied_id = refund_requested(&calls, run_id).await;
         let mut denied = engine.row(&denied_id).await.expect("read").expect("B");
@@ -10476,7 +11110,11 @@ mod tests {
             },
         ];
         let missing = waits[0].clone();
-        let (row, _) = suspensions
+        let Taken {
+            row,
+            claimer: _claimer,
+            ..
+        } = suspensions
             .take_seen(run_id, &gone.approval_id)
             .await
             .expect("claim")
@@ -10585,14 +11223,33 @@ mod tests {
     /// A journal store whose reads go as [`Read`] says, and whose appends
     /// fail once `appends_fail` is set.
     struct Chain {
-        inner: callgate_journal::MemoryStore,
+        /// The runs' rows too, as `serve` keeps both in one store: a claimed
+        /// run's records are stored only while its claim holds the row.
+        inner: std::sync::Arc<callgate_journal::MemoryStore>,
         read: std::sync::Mutex<Read>,
         appends_fail: AtomicBool,
         /// How long each append waits first, in ms: a slow store.
         append_ms: std::sync::atomic::AtomicU64,
+        /// The next append of a claimed run's records waits here, once.
+        pause: std::sync::Mutex<Option<std::sync::Arc<Pause>>>,
+    }
+
+    /// Where an append waits: it says that it is there, then goes on once
+    /// it is told to.
+    #[derive(Default)]
+    struct Pause {
+        there: tokio::sync::Notify,
+        go: tokio::sync::Notify,
     }
 
     impl Chain {
+        /// Holds the next append of a claimed run's records.
+        fn pauses(&self) -> std::sync::Arc<Pause> {
+            let pause = std::sync::Arc::<Pause>::default();
+            *self.pause.lock().expect("the pause") = Some(pause.clone());
+            pause
+        }
+
         fn reads(&self, read: Read) {
             *self.read.lock().expect("the read") = read;
         }
@@ -10620,6 +11277,28 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(wait)).await;
             }
             self.inner.append(entries).await
+        }
+
+        async fn append_held(
+            &self,
+            run_id: &str,
+            entries: &[callgate_journal::Entry],
+            results: &[callgate_journal::SealedResult],
+            held: &callgate_journal::Held,
+        ) -> Result<bool, callgate_journal::StoreError> {
+            if self.appends_fail.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(callgate_journal::StoreError::new("appends fail here"));
+            }
+            let pause = self.pause.lock().expect("the pause").take();
+            if let Some(pause) = pause {
+                pause.there.notify_one();
+                pause.go.notified().await;
+            }
+            let wait = self.append_ms.load(std::sync::atomic::Ordering::SeqCst);
+            if wait > 0 {
+                tokio::time::sleep(Duration::from_millis(wait)).await;
+            }
+            self.inner.append_held(run_id, entries, results, held).await
         }
 
         async fn entries(
@@ -10739,12 +11418,13 @@ mod tests {
             use std::sync::Arc;
 
             let chain = Arc::new(Chain {
-                inner: callgate_journal::MemoryStore::new(),
+                inner: Arc::default(),
                 read: std::sync::Mutex::new(Read::Whole),
                 appends_fail: AtomicBool::new(false),
                 append_ms: std::sync::atomic::AtomicU64::new(0),
+                pause: std::sync::Mutex::new(None),
             });
-            let rows = Arc::new(callgate_journal::MemoryStore::new());
+            let rows = chain.inner.clone();
             let clock = Arc::new(SetClock::default());
             clock
                 .0
@@ -10811,7 +11491,10 @@ mod tests {
             .store_all(&waits, &[])
             .await
             .expect("stored");
-            serve.suspensions.not_running(&run_id).await;
+            serve
+                .suspensions
+                .not_running(&run_id, &stored.stored_here().expect("stored here"))
+                .await;
             serve.calls.journal().flush().await.expect("flushed");
             Self {
                 chain,
@@ -10826,6 +11509,19 @@ mod tests {
         /// A `serve` started now, which kept nothing of the run.
         fn serve(&self) -> Serve {
             serve_over(&self.chain, &self.approvals, &self.rows, &self.clock)
+        }
+
+        /// Its row goes, with nothing journaled.
+        async fn row_goes(&self) {
+            let suspensions = self.serve().suspensions;
+            let row = suspensions.peek(&self.run_id).await.expect("peek");
+            let first = row.expect("the row").approval_id;
+            let taken = suspensions.take(&self.run_id, &first).await;
+            let (row, _claimer) = taken.expect("claim").expect("the row is free");
+            assert_eq!(
+                suspensions.remove(&self.run_id, &row.held()).await,
+                Ok(true)
+            );
         }
 
         /// Moves the clock past the expiry of its requests.
@@ -10864,6 +11560,38 @@ mod tests {
                 .await;
             assert!(matches!(decided, callgate_gate::Outcome::Allowed(_)));
             journal.flush().await.expect("flushed");
+        }
+
+        /// Journals the call that asked, and the gate's decision on it with
+        /// the person's denial, which names the request.
+        async fn decided_as_denied(&self, journal: &std::sync::Arc<callgate_journal::Journal>) {
+            use callgate_policy::{Policy, Rule, Verdict};
+
+            let arguments = json!({"order": "o-1"});
+            journal
+                .call(callgate_journal::CallRecord::new(
+                    &self.run_id,
+                    2,
+                    "svc.refund",
+                    arguments.clone(),
+                ))
+                .await;
+            let policy = Policy::new(vec![Rule::new("refunds", Verdict::Ask)]).expect("policy");
+            let gate = callgate_gate::Gate::new(policy, journal.clone()).approvals(true);
+            let asked = gate
+                .check(
+                    &callgate_gate::Call::new("svc.refund", arguments).sequence(2),
+                    &callgate_gate::RunState::new(&self.run_id).calls(1),
+                )
+                .await;
+            let callgate_gate::Outcome::NeedsApproval(ticket) = asked else {
+                panic!("the call does not ask: {asked:?}");
+            };
+            let denied = callgate_gate::Answered::Denied {
+                approval_id: self.request.clone(),
+            };
+            let decided = gate.answer(ticket, denied).await;
+            assert!(matches!(decided, callgate_gate::Outcome::Denied(_)));
         }
 
         /// Journals an end of the run, `done`, whose claimer stopped before
@@ -11293,7 +12021,7 @@ mod tests {
     async fn app_006_a_stop_that_cannot_read_the_journal_is_not_taken_as_waiting() {
         let run = refusable(Why::Denied).await;
         let serve = run.serve();
-        serve.suspensions.remove(&run.run_id).await;
+        run.row_goes().await;
         let before = run.chain.stored(&run.run_id).await;
         run.chain.reads(Read::Fails);
         let stop = serve.suspensions.at_stop(&run.run_id).await;
@@ -11315,7 +12043,7 @@ mod tests {
     async fn app_006_a_stop_whose_journal_does_not_verify_is_not_taken_as_waiting() {
         let run = refusable(Why::Denied).await;
         let serve = run.serve();
-        serve.suspensions.remove(&run.run_id).await;
+        run.row_goes().await;
         let before = run.chain.stored(&run.run_id).await;
         run.chain.reads(Read::Broken);
         let stop = serve.suspensions.at_stop(&run.run_id).await;
@@ -11355,6 +12083,686 @@ mod tests {
                 assert_eq!(run.denials(&serve).await, 0, "{what}: a denial");
             }
         }
+    }
+
+    /// Item 2 of the architect's read of #519 (8083933200), criterion 12: a
+    /// runner frees only the row as it stored it. Runner A stores its run
+    /// waiting on request R, then stalls before it says that it stopped. B
+    /// claims the run, finds R still open and stores it again, waiting on R
+    /// too, and runs on. A's late word changes nothing, even when B stored
+    /// the run in the same millisecond; B's own frees the row.
+    #[tokio::test]
+    async fn app_006_a_late_runner_does_not_free_a_run_stored_again_on_its_request() {
+        for apart in [Duration::ZERO, Duration::from_millis(5)] {
+            let run = refusable(Why::Expired).await;
+            let code = "print(svc.refund(order='o-1'))\n";
+            let request = callgate_exec::RunRequest::new(
+                run.run_id.clone(),
+                callgate_proto::Language::Python,
+                code,
+            );
+            let snapshot = Snapshot::of(&request, LOCAL_USER, Some(REFUSABLE_CONVERSATION));
+            let (a, b) = (run.serve(), run.serve());
+            let (a_stored, b_stored) = (RowHold::new(), RowHold::new());
+            for (serve, stored) in [(&a, &a_stored), (&b, &b_stored)] {
+                let suspend = Suspend {
+                    suspensions: &serve.suspensions,
+                    snapshot: &snapshot,
+                    stored,
+                    waited: &[],
+                    floor: &[],
+                    resume_run: true,
+                };
+                assert_eq!(suspend.claim(&run.request).await, Ok(true), "{apart:?}");
+                assert_eq!(
+                    suspend.store_again(&run.request, 2).await,
+                    Ok(true),
+                    "{apart:?}"
+                );
+                run.passes(apart);
+            }
+            let live = || async {
+                let row = b.suspensions.peek(&run.run_id).await.expect("peek");
+                row.expect("the row").live_until_ms
+            };
+            let before = live().await;
+            assert_ne!(before, 0, "{apart:?}: B's run is not live");
+            a.scripts
+                .stopped_running(&a.calls, &run.run_id, &a_stored, None)
+                .await;
+            assert_eq!(live().await, before, "{apart:?}: A freed B's row");
+            b.scripts
+                .stopped_running(&b.calls, &run.run_id, &b_stored, None)
+                .await;
+            assert_eq!(live().await, 0, "{apart:?}: B did not free its own row");
+        }
+    }
+
+    /// F of the architect's 8085417356: the same when the row was freed in
+    /// between. A stores the run and stalls; B stores it again and frees it,
+    /// and C stores it once more, all in one millisecond. A's late word is
+    /// about A's row, and C's stays live.
+    #[tokio::test]
+    async fn app_006_a_late_runner_does_not_free_a_run_freed_and_stored_again() {
+        let run = refusable(Why::Expired).await;
+        let request = callgate_exec::RunRequest::new(
+            run.run_id.clone(),
+            callgate_proto::Language::Python,
+            "print(svc.refund(order='o-1'))\n",
+        );
+        let snapshot = Snapshot::of(&request, LOCAL_USER, Some(REFUSABLE_CONVERSATION));
+        let serves = [run.serve(), run.serve(), run.serve()];
+        let holds = [RowHold::new(), RowHold::new(), RowHold::new()];
+        let frees = async |at: usize| {
+            serves[at]
+                .scripts
+                .stopped_running(&serves[at].calls, &run.run_id, &holds[at], None)
+                .await;
+        };
+        for at in 0..3 {
+            let suspend = Suspend {
+                suspensions: &serves[at].suspensions,
+                snapshot: &snapshot,
+                stored: &holds[at],
+                waited: &[],
+                floor: &[],
+                resume_run: true,
+            };
+            assert_eq!(suspend.claim(&run.request).await, Ok(true), "{at}");
+            assert_eq!(suspend.store_again(&run.request, 2).await, Ok(true), "{at}");
+            if at == 1 {
+                frees(at).await;
+            }
+        }
+        let live = async || {
+            let row = run.serve().suspensions.peek(&run.run_id).await;
+            row.expect("peek").expect("the row").live_until_ms
+        };
+        let before = live().await;
+        assert_ne!(before, 0, "C's run is not live");
+        frees(0).await;
+        assert_eq!(live().await, before, "A freed C's row");
+        frees(2).await;
+        assert_eq!(live().await, 0, "C did not free its own row");
+    }
+
+    /// Item 3 of the same read: a claimer removes a row only under its own
+    /// claim, and never one that keeps an answer it did not write. A claimed
+    /// a run that had ended with nothing sent, and stalled before it read
+    /// the chain; past its lease, B claimed it and kept the run's answer. A
+    /// then reads the end, for which it would remove the row: B's answer
+    /// stays, and A answers as a claimer that lost its claim. The same while
+    /// B holds the row and has kept nothing yet.
+    #[tokio::test]
+    async fn app_006_a_claimer_that_lost_its_claim_removes_no_row() {
+        for kept in [true, false] {
+            let run = refusable(Why::Denied).await;
+            run.ended().await;
+            let (a, b) = (run.serve(), run.serve());
+            let take = |serve: &Serve| {
+                let suspensions = serve.suspensions.clone();
+                let (run_id, request) = (run.run_id.clone(), run.request.clone());
+                async move {
+                    let row = suspensions.take(&run_id, &request).await;
+                    row.expect("claim").expect("the row is free")
+                }
+            };
+            let (a_row, _a) = take(&a).await;
+            run.passes(Duration::from_secs(24 * 3_600));
+            let (b_row, _b) = take(&b).await;
+            if kept {
+                let answer = Kept::own(error_result(&store_unavailable(&run.run_id)), Vec::new());
+                assert!(
+                    b.suspensions
+                        .keep_answer(&run.run_id, LOCAL_USER, &b_row.held(), &answer)
+                        .await,
+                    "B kept nothing"
+                );
+            }
+            let before = b.suspensions.peek(&run.run_id).await.expect("peek");
+            let read = claimed_chain(
+                &a.calls,
+                &a.suspensions,
+                HeldRun::of(&a_row),
+                None,
+                KeptFor::Every,
+            )
+            .await;
+            assert_eq!(
+                b.suspensions.peek(&run.run_id).await.expect("peek"),
+                before,
+                "kept {kept}: A changed or removed B's row"
+            );
+            assert!(
+                matches!(read, Err(None)),
+                "kept {kept}: A answered for B's run"
+            );
+        }
+    }
+
+    /// Item 5 of the same read, and item 2 of 8088191475: every retry on a
+    /// run whose chain holds its end is told what the end says, with no row
+    /// as with one, and `approval_decided` (`None` here) only when the run
+    /// went on with the request's decision. A resumed run took the answer
+    /// and its row went:
+    ///
+    /// - it diverged before the call that asked: `unknown_run`, as its first
+    ///   retry got;
+    /// - the call was decided under the answer, and the run diverged later:
+    ///   it went on;
+    /// - the denial ended the run, whose end names the request: that
+    ///   refusal, also when a decision names the request too.
+    #[tokio::test]
+    async fn app_006_a_retry_on_an_ended_run_with_no_row_is_told_its_end() {
+        for (decided, refused, want) in [
+            (false, false, Some("unknown_run")),
+            (true, false, None),
+            (false, true, Some("approval_denied")),
+            (true, true, Some("approval_denied")),
+        ] {
+            let what = format!("decided: {decided}, refused: {refused}");
+            let run = refusable(Why::Denied).await;
+            let serve = run.serve();
+            let calls = serve.calls.storing(serve.suspensions.clone());
+            let engine = calls.approver().expect("an approver").engine();
+            let request = engine.row(&run.request).await.expect("read").expect("row");
+            engine.journal_decided(&request, engine.now_ms()).await;
+            if decided {
+                run.decided_as_denied(calls.journal()).await;
+            }
+            let end = if refused {
+                RunFinished::new(&run.run_id, RunEnd::Denied)
+                    .code("approval_denied")
+                    .cause("approval_denied")
+                    .approval_id(&run.request)
+            } else {
+                RunFinished::new(&run.run_id, RunEnd::Failed).code("replay_diverged")
+            };
+            calls.journal().run_finished(end).await;
+            calls.journal().flush().await.expect("flushed");
+            // Its row goes.
+            {
+                use callgate_journal::SuspendedStore as _;
+                let claim = callgate_journal::Claim {
+                    claimer: "srv_ended".to_owned(),
+                    now_ms: 0,
+                };
+                let row = run.rows.take_suspended(&run.run_id, &run.request, &claim);
+                let held = row.await.expect("claim").expect("the row").held();
+                let kept = run.rows.put_answer(&run.run_id, b"gone", &held);
+                assert!(kept.await.expect("kept"));
+                let taken = run.rows.take_kept(&run.run_id, b"gone");
+                assert!(taken.await.expect("taken"));
+            }
+            let named = run.of(callgate_journal::EntryKind::Decision).await;
+            let named = named
+                .iter()
+                .filter(|data| data["approval_id"] == run.request.as_str());
+            assert_eq!(named.count(), usize::from(decided), "{what}");
+            let told = own_end(&calls, &run.run_id, &run.request, &CallContext::new()).await;
+            let code = told.as_ref().map(code_in);
+            assert_eq!(code.as_deref(), want, "{what}: {told:?}");
+        }
+    }
+
+    /// The same rule for a run that keeps its end for the first asker: it
+    /// ended because another of its requests had no approval row, and its
+    /// sibling request was never decided on. A retry on the sibling is told
+    /// that end, not that its call went on, and leaves the kept answer.
+    #[tokio::test]
+    async fn app_006_a_retry_on_a_sibling_request_is_told_the_runs_end() {
+        let run = refusable(Why::Missing).await;
+        let sweeper = run.serve();
+        claims_it(&sweeper, &run.run_id, false).await;
+        sweeper.calls.journal().flush().await.expect("flushed");
+        let serve = run.serve();
+        let calls = serve.calls.storing(serve.suspensions.clone());
+        let before = serve.suspensions.peek(&run.run_id).await.expect("peek");
+        assert!(
+            before.as_ref().is_some_and(|row| row.answer.is_some()),
+            "the sweep kept no answer: {before:?}"
+        );
+        let told = own_end(&calls, &run.run_id, &run.request, &CallContext::new())
+            .await
+            .expect("told that its call went on");
+        assert_eq!(code_in(&told), "journal_error", "{told:?}");
+        assert_eq!(
+            serve.suspensions.peek(&run.run_id).await.expect("peek"),
+            before,
+            "the retry took the answer kept for the script's next caller"
+        );
+    }
+
+    /// Item 6 of the same read: a claimer that lost its claim stores no new
+    /// request, and never says that its run waits on it. A claimed the run,
+    /// and past its lease B claimed it and stored it again. A's next call
+    /// asks, alone, in a batch or by replay: its store is refused, the ask
+    /// is not a stored wait, the claim is marked lost, and A answers from the row,
+    /// naming no request.
+    #[tokio::test]
+    async fn app_006_a_refused_store_is_not_a_wait_on_the_request_it_did_not_store() {
+        use callgate_policy::{Policy, Rule, Verdict};
+
+        /// How A's next call asks.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Asks {
+            Alone,
+            InABatch,
+            /// By replay, for the request it asked before, still open
+            /// (H of 8085417356): the run is to be stored again.
+            Again,
+        }
+        for how in [Asks::Alone, Asks::InABatch, Asks::Again] {
+            let run = refusable(Why::Expired).await;
+            let code = "print(svc.refund(order='o-1'))\n";
+            let snapshot = Snapshot::of(
+                &callgate_exec::RunRequest::new(
+                    run.run_id.clone(),
+                    callgate_proto::Language::Python,
+                    code,
+                ),
+                LOCAL_USER,
+                Some(REFUSABLE_CONVERSATION),
+            );
+            let (a, b) = (run.serve(), run.serve());
+            let (a_stored, b_stored) = (RowHold::new(), RowHold::new());
+            let of = |serve, stored| Suspend {
+                suspensions: serve,
+                snapshot: &snapshot,
+                stored,
+                waited: &[],
+                floor: &[],
+                resume_run: true,
+            };
+            let a_suspend = of(&a.suspensions, &a_stored);
+            let b_suspend = of(&b.suspensions, &b_stored);
+            assert_eq!(a_suspend.claim(&run.request).await, Ok(true));
+            run.passes(Duration::from_secs(24 * 3_600));
+            assert_eq!(b_suspend.claim(&run.request).await, Ok(true));
+            assert_eq!(b_suspend.store_again(&run.request, 2).await, Ok(true));
+
+            let journal = a.calls.journal().clone();
+            let arguments = json!({"order": "o-2"});
+            let policy = Policy::new(vec![Rule::new("refunds", Verdict::Ask)]).expect("policy");
+            // Decided over a journal of its own: the run's says nothing here.
+            let other = std::sync::Arc::new(callgate_journal::Journal::new(
+                std::sync::Arc::new(callgate_journal::MemoryStore::new()),
+                callgate_journal::JournalConfig::default(),
+            ));
+            other
+                .call(callgate_journal::CallRecord::new(
+                    &run.run_id,
+                    3,
+                    "svc.refund",
+                    arguments.clone(),
+                ))
+                .await;
+            let asked = callgate_gate::Gate::new(policy, other)
+                .approvals(true)
+                .check(
+                    &callgate_gate::Call::new("svc.refund", arguments.clone()).sequence(3),
+                    &callgate_gate::RunState::new(&run.run_id).calls(2),
+                )
+                .await;
+            let callgate_gate::Outcome::NeedsApproval(ticket) = asked else {
+                panic!("the call does not ask: {asked:?}");
+            };
+            let ask = crate::approvals::Ask {
+                run_id: &run.run_id,
+                seq: 3,
+                tool: "svc.refund",
+                arguments: &arguments,
+                decision: ticket.decision(),
+                asking: vec!["refunds".to_owned()],
+                scopes: vec!["run".to_owned()],
+                policy_hash: "policy",
+                tool_hash: "tool",
+                why: Vec::new(),
+                pause: None,
+                client: None,
+                suspend: Some(a_suspend),
+                resume: (how == Asks::Again).then_some(run.request.as_str()),
+            };
+            let approver = a.calls.approver().expect("an approver");
+            let lost = if how == Asks::InABatch {
+                let each = approver.ask_each(vec![ask], a_suspend).await;
+                matches!(each, crate::approvals::EachWaited::Lost)
+            } else {
+                let one = approver.ask(ask).await;
+                matches!(one, crate::approvals::Waited::Lost)
+            };
+            assert!(lost, "{how:?}: a wait on a run that was not stored");
+            assert!(
+                journal.claim_lost(&run.run_id),
+                "{how:?}: the refused store did not mark the claim lost"
+            );
+            let answer = lost_claim(
+                &a.calls,
+                &a.suspensions,
+                &run.run_id,
+                None,
+                &CallContext::new(),
+            )
+            .await;
+            assert_eq!(code_in(&answer), "run_resuming", "{how:?}: {answer:?}");
+            assert!(!format!("{answer:?}").contains("apr_"), "{answer:?}");
+        }
+    }
+
+    /// Item 7 of the same read, and B of the architect's 8085417356: every
+    /// end asks whether the store took it before it answers and before it
+    /// ends the run's grants. A claimer ends a run with `journal_error`,
+    /// because its stored state does not open or its chain does not verify.
+    /// While that end is on its way to the store, another claimer takes the
+    /// row, so nothing of it is stored. The answer is then the row's,
+    /// `run_resuming`, and no end is in the chain. A broken chain's end
+    /// leaves the newer claimer's grants.
+    #[tokio::test]
+    async fn app_006_an_end_the_store_refused_is_not_the_answer() {
+        use callgate_journal::{GrantStore as _, SuspendedStore as _};
+        for broken in [false, true] {
+            let what = if broken {
+                "a broken chain"
+            } else {
+                "a state that does not open"
+            };
+            let run = refusable(Why::Unused).await;
+            let mut serve = run.serve();
+            // Another result key: the row's state does not open.
+            serve.suspensions = std::sync::Arc::new(
+                Suspensions::new(
+                    run.rows.clone(),
+                    std::sync::Arc::new(callgate_journal::ResultKey::new([4; 32])),
+                    serve.calls.journal().clone(),
+                    Duration::ZERO,
+                )
+                .clocked(run.clock.clone()),
+            );
+            if broken {
+                run.chain.reads(Read::Broken);
+            }
+            assert_eq!(
+                run.rows.insert_grant(&run_grant(&run.run_id)).await,
+                Ok(true)
+            );
+            let taken = serve
+                .suspensions
+                .take_seen(&run.run_id, &run.request)
+                .await
+                .expect("claim")
+                .expect("the row");
+            let lease_until_ms = taken.row.lease_until_ms;
+            let pause = run.chain.pauses();
+            let claimed = Claimed::Script {
+                taken,
+                // Its end needs no worker.
+                pool: Err(store_unavailable(&run.run_id)),
+            };
+            let scripts = serve.scripts.suspending(serve.suspensions.clone());
+            let from = CallContext::new();
+            let ends = scripts.replay(&serve.calls, claimed, &from, &Unshaped);
+            let newer = callgate_journal::Claim {
+                claimer: "srv_newer".to_owned(),
+                now_ms: lease_until_ms,
+            };
+            let takes = async {
+                pause.there.notified().await;
+                let taken = run
+                    .rows
+                    .take_suspended(&run.run_id, &run.request, &newer)
+                    .await;
+                pause.go.notify_one();
+                taken.expect("claim").is_some()
+            };
+            let (answer, taken) = tokio::join!(ends, takes);
+            assert!(
+                taken,
+                "{what}: the end was kept on the row before the store took it"
+            );
+            assert_eq!(code_in(&answer), "run_resuming", "{what}: {answer:?}");
+            serve.calls.journal().wait_stored().await;
+            let ends = run.of(callgate_journal::EntryKind::RunFinished).await;
+            assert!(ends.is_empty(), "{what}: an end of a lost claim: {ends:?}");
+            // The other end goes through `stop_script`, which ends the
+            // grants first; the newer claimer then asks again (data.md).
+            if broken {
+                let ended = run.rows.end_run_grants(&run.run_id).await;
+                assert_eq!(ended.expect("grants").len(), 1, "{what}: its grants ended");
+            }
+        }
+    }
+
+    /// A run grant of run `run_id`.
+    fn run_grant(run_id: &str) -> callgate_journal::GrantRow {
+        callgate_journal::GrantRow {
+            grant_id: "grt_1_1".to_owned(),
+            approval_id: "apr_00001".to_owned(),
+            item: 1,
+            run_id: run_id.to_owned(),
+            tool: "svc.refund".to_owned(),
+            constraints: serde_json::Map::new(),
+            rules: vec!["refunds".to_owned()],
+            labels: Vec::new(),
+            scope: "run".to_owned(),
+            keys: vec![run_id.to_owned()],
+            expires_at_ms: None,
+            approver: LOCAL_USER.to_owned(),
+            channel: "terminal".to_owned(),
+            created_ms: 1_000,
+            revoked_ms: None,
+            revoker: None,
+            policy_hash: "p".to_owned(),
+            tool_hash: "t".to_owned(),
+            mac: "m".to_owned(),
+        }
+    }
+
+    /// Item 9 of the same read, criterion 14's own end: the chain holds the
+    /// result of the call the request is for, and the store refuses the
+    /// group of the run's end. The asker gets `unknown_outcome` all the
+    /// same, nothing is journaled or kept, and the next claimer ends the
+    /// run once with the same answer: at once after a `resume_run`, which
+    /// ends its lease, and past the lease after a sweep.
+    #[tokio::test]
+    async fn app_006_a_sent_calls_end_that_is_not_stored_is_given_again() {
+        use callgate_journal::{CallStatus, EntryKind, ResultRecord};
+        for by_resume in [true, false] {
+            let run = refusable(Why::Unused).await;
+            let suspensions = run.serve().suspensions;
+            let peek = async || {
+                let row = suspensions.peek(&run.run_id).await;
+                row.expect("peek").expect("the row")
+            };
+            let seq = peek().await.sequence;
+            run.let_out(seq).await;
+            let journal = run.serve().calls.journal().clone();
+            let result = ResultRecord::new(&run.run_id, seq, CallStatus::Ok, json!("sent"));
+            journal.result(result).await;
+            journal.flush().await.expect("the result");
+            run.expires();
+
+            run.chain
+                .appends_fail
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            let first = claims_it(&run.serve(), &run.run_id, by_resume).await;
+            run.chain
+                .appends_fail
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            let row = peek().await;
+            assert_eq!(row.answer, None, "by_resume {by_resume}: an end was kept");
+            assert_eq!(
+                row.lease_until_ms == 0,
+                by_resume,
+                "by_resume {by_resume}: {row:?}"
+            );
+            let ends = run.of(EntryKind::RunFinished).await;
+            assert!(ends.is_empty(), "by_resume {by_resume}: {ends:?}");
+
+            if !by_resume {
+                run.passes(Duration::from_secs(3_600));
+            }
+            let next = claims_it(&run.serve(), &run.run_id, true)
+                .await
+                .expect("an answer");
+            assert_eq!(code_in(&next), "unknown_outcome", "{next:?}");
+            if let Some(first) = first {
+                assert_eq!(first.structured_content, next.structured_content);
+            }
+            assert!(peek().await.answer.is_some(), "the end was not kept");
+            let ends = run.of(EntryKind::RunFinished).await;
+            assert_eq!(ends.len(), 1, "by_resume {by_resume}: {ends:?}");
+        }
+    }
+
+    /// I of the architect's 8085417356: a refusal's own end that the store
+    /// did not take, for a caller that was answered, ends the lease as every
+    /// such end does. The caller gets the refusal, nothing is journaled,
+    /// kept or counted, and the next claimer ends the run at once, once.
+    #[tokio::test]
+    async fn app_006_a_refusals_end_that_is_not_stored_ends_its_lease() {
+        let run = refusable(Why::Denied).await;
+        let fails = |fails| {
+            run.chain
+                .appends_fail
+                .store(fails, std::sync::atomic::Ordering::SeqCst);
+        };
+        fails(true);
+        let serve = run.serve();
+        let first = claims_it(&serve, &run.run_id, true).await.expect("first");
+        fails(false);
+        assert_eq!(code_in(&first), "approval_denied", "{first:?}");
+        let row = serve.suspensions.peek(&run.run_id).await.expect("peek");
+        let row = row.expect("the row");
+        assert_eq!((row.taken, row.lease_until_ms), (true, 0), "{row:?}");
+        assert_eq!(row.answer, None);
+        assert_eq!(run.denials(&serve).await, 0, "a denial of an unstored end");
+
+        let next = run.serve();
+        let second = claims_it(&next, &run.run_id, true).await.expect("second");
+        assert_eq!(first.structured_content, second.structured_content);
+        let ends = run.of(callgate_journal::EntryKind::RunFinished).await;
+        assert_eq!(ends.len(), 1, "{ends:?}");
+        assert_eq!(run.denials(&next).await, 1);
+    }
+
+    /// G of the same comment: a run found ended with nothing sent, whose row
+    /// could not be removed, is not "no run": the row is still there. The
+    /// asker is told that the store failed, and the next one finds the same
+    /// end and removes the row.
+    #[tokio::test]
+    async fn app_006_an_ended_run_whose_row_could_not_be_removed_is_not_no_run() {
+        let run = refusable(Why::Denied).await;
+        run.ended().await;
+        let mut serve = run.serve();
+        serve.suspensions = std::sync::Arc::new(
+            Suspensions::new(
+                std::sync::Arc::new(FailsOnce(
+                    run.rows.clone(),
+                    FailOnce::Removal,
+                    AtomicBool::new(false),
+                )),
+                std::sync::Arc::new(callgate_journal::ResultKey::new([3; 32])),
+                serve.calls.journal().clone(),
+                Duration::ZERO,
+            )
+            .clocked(run.clock.clone()),
+        );
+        for (says, stays) in [("journal_error", true), ("unknown_run", false)] {
+            let taken = serve
+                .suspensions
+                .take_seen(&run.run_id, &run.request)
+                .await
+                .expect("claim")
+                .expect("the row");
+            let read = claimed_chain(
+                &serve.calls,
+                &serve.suspensions,
+                HeldRun::of(&taken.row),
+                None,
+                KeptFor::Every,
+            )
+            .await;
+            let Err(Some(answer)) = read else {
+                panic!("the run goes on");
+            };
+            assert_eq!(code_in(&answer), says, "{answer:?}");
+            let row = serve.suspensions.peek(&run.run_id).await.expect("peek");
+            assert_eq!(row.is_some(), stays, "{says}");
+            run.passes(Duration::from_secs(24 * 3_600));
+        }
+    }
+
+    /// Item 7 of the architect's 8088191475 on #519: G's rule for a run that
+    /// waited for its plan, and whose plan another claimer took. A row that
+    /// could not be removed is a store failure, not an answer about the
+    /// plan. It is given back untaken, so the next claimer finds the plan
+    /// taken elsewhere too, and removes the row. Neither ends the run.
+    #[tokio::test]
+    async fn app_006_a_plan_taken_elsewhere_whose_row_could_not_be_removed_is_not_answered() {
+        let run = refusable(Why::Denied).await;
+        let mut serve = run.serve();
+        serve.suspensions = std::sync::Arc::new(
+            Suspensions::new(
+                std::sync::Arc::new(FailsOnce(
+                    run.rows.clone(),
+                    FailOnce::Removal,
+                    AtomicBool::new(false),
+                )),
+                std::sync::Arc::new(callgate_journal::ResultKey::new([3; 32])),
+                serve.calls.journal().clone(),
+                Duration::ZERO,
+            )
+            .clocked(run.clock.clone()),
+        );
+        let engine = serve.calls.approver().expect("an approver").engine();
+        let request = engine.row(&run.request).await.expect("read").expect("row");
+        // Its run waits for a plan, whose request this is.
+        let script = callgate_exec::RunRequest::new(
+            run.run_id.clone(),
+            callgate_proto::Language::Python,
+            "print(svc.refund(order='o-1'))\n",
+        );
+        let snapshot = Snapshot::of(&script, LOCAL_USER, Some(REFUSABLE_CONVERSATION));
+        let stored = RowHold::new();
+        let suspend = Suspend {
+            suspensions: &serve.suspensions,
+            snapshot: &snapshot,
+            stored: &stored,
+            waited: &[],
+            floor: &[],
+            resume_run: true,
+        };
+        assert_eq!(suspend.claim(&run.request).await, Ok(true));
+        assert_eq!(suspend.store_plan(&request).await, Ok(true));
+        assert_eq!(engine.claim_plan(&run.request).await, Ok(true), "elsewhere");
+        let before = run.chain.stored(&run.run_id).await;
+
+        for (says, stays) in [("journal_error", true), ("approval_decided", false)] {
+            let row = serve.suspensions.peek(&run.run_id).await.expect("peek");
+            let row = row.expect("the row");
+            let waits = [Waits {
+                approval_id: run.request.clone(),
+                sequence: row.sequence,
+            }];
+            let answer = end_refused(
+                &serve.calls,
+                &serve.suspensions,
+                &row,
+                &waits,
+                &run.request,
+                Refusal::Denied,
+                true,
+            )
+            .await
+            .expect("an answer");
+            assert_eq!(code_in(&answer), says, "{answer:?}");
+            let row = serve.suspensions.peek(&run.run_id).await.expect("peek");
+            let taken = row.map(|row| row.taken);
+            assert_eq!(taken, stays.then_some(false), "{says}: the row");
+        }
+        serve.calls.journal().flush().await.expect("flushed");
+        let after = run.chain.stored(&run.run_id).await;
+        assert_eq!(after.len(), before.len(), "the run was ended: {after:?}");
     }
 
     /// What happens between two claimers' `settle_others`, right after the

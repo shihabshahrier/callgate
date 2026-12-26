@@ -163,6 +163,30 @@ struct PlanItemSite {
     site: PlanSite,
     literal: bool,
     dynamic: Vec<String>,
+    /// The property each of its positions is ([`PlanItem::position_names`]).
+    position_names: Vec<Option<String>>,
+    /// Its tool's stub table ([`PlanItem::parameters`]).
+    parameters: Vec<(String, String)>,
+    /// Whether the request shows one of its positions or mappings redacted
+    /// (#512), set with them by [`shown_plan_arguments`].
+    redacted: bool,
+}
+
+impl PlanItemSite {
+    /// `item`'s site, its call apart.
+    fn of(item: PlanItem) -> (Asked, PlanItemSite) {
+        (
+            item.asked,
+            PlanItemSite {
+                site: item.site,
+                literal: item.literal,
+                dynamic: item.dynamic,
+                position_names: item.position_names,
+                parameters: item.parameters,
+                redacted: false,
+            },
+        )
+    }
 }
 
 /// The name each top-level key of a call's arguments has among them as a
@@ -219,39 +243,126 @@ fn shown_plan_arguments(
                 *text = format!("dynamic({cut})");
             }
         }
-        // Its positions and mappings (#403), redacted as its keywords are,
-        // a dynamic one's expression cut only once it is redacted.
-        for unnamed in site
-            .site
-            .positional
-            .iter_mut()
-            .chain(site.site.mapping.iter_mut())
-        {
-            unnamed.value = shown_unnamed(journal, &unnamed.value, unnamed.dynamic)?;
+        // Its positions and mappings (#403), redacted as its keywords are
+        // (#512), a dynamic one's expression cut only once it is redacted.
+        let mut redacted = false;
+        for (index, unnamed) in site.site.positional.iter_mut().enumerate() {
+            let name = site.position_names.get(index).cloned().flatten();
+            let how = name.as_deref().map_or(Unkeyed::Unnamed, Unkeyed::Named);
+            let (value, touched) = shown_unkeyed(journal, &unnamed.value, unnamed.dynamic, how);
+            unnamed.value = value;
+            redacted |= touched;
         }
+        for unnamed in &mut site.site.mapping {
+            let how = Unkeyed::Mapping(&site.parameters);
+            let (value, touched) = shown_unkeyed(journal, &unnamed.value, unnamed.dynamic, how);
+            unnamed.value = value;
+            redacted |= touched;
+        }
+        site.redacted = redacted;
     }
     Ok(bound)
 }
 
-/// A plan site's argument that has no name (a position or a `**mapping`,
-/// #403), as the request shows it: a literal redacted as a call's arguments
-/// are ([`Journal::bind_arguments`]), and a dynamic one's
-/// `dynamic(<expression text>)` with the expression redacted, then cut, as
-/// a keyword's is.
-fn shown_unnamed(journal: &Journal, value: &Value, dynamic: bool) -> Result<Value, NoMacKey> {
+/// What a plan site's argument with no keyword is to the paths of
+/// `[journal] redact`, which name a call's arguments (#512).
+#[derive(Debug, Clone, Copy)]
+enum Unkeyed<'a> {
+    /// A position the stub's table names: the property it fills.
+    Named(&'a str),
+    /// A position with no name ([`crate::plan`]'s `position_names`).
+    Unnamed,
+    /// A `**mapping`: its keys are the arguments' own names, and each is
+    /// also the property the stub's table maps it to (the executor's
+    /// lookup, #401; the ruling on #535): the table given, empty when the
+    /// tool renames nothing or has none.
+    Mapping(&'a [(String, String)]),
+}
+
+/// `value` as the request shows the argument `property`: redacted by the
+/// paths and the loaded secret values as if it were written by that
+/// keyword, and whether anything in it was (#512).
+fn shown_as(journal: &Journal, property: &str, value: &Value) -> (Value, bool) {
+    let alone = Value::Object(serde_json::Map::from_iter([(
+        property.to_owned(),
+        value.clone(),
+    )]));
+    let (shown, redacted, keys) = journal.shown_arguments_keyed(&alone);
+    let key = keys.get(property).map_or(property, String::as_str);
+    (shown.get(key).cloned().unwrap_or(Value::Null), redacted)
+}
+
+/// A plan site's argument that has no keyword (a position or a
+/// `**mapping`, #403), as the request shows it, and whether anything in it
+/// was redacted (#512). The paths apply as to a call's arguments, never
+/// with the argument's own value as their root:
+///
+/// - a position the stub names is redacted as that property's keyword;
+/// - a position with no name is shown as [`callgate_journal::REDACTED`]
+///   when any path is configured, since none names a tool and so each could
+///   apply to it, and otherwise has only the loaded secret values redacted;
+/// - a mapping is redacted with its keys as the arguments' names.
+///
+/// A dynamic one's `dynamic(<expression text>)` is redacted as a keyword's
+/// is, then its expression cut. Nothing binds such an argument (a site
+/// with one is never bound), so no MAC key is needed.
+fn shown_unkeyed(
+    journal: &Journal,
+    value: &Value,
+    dynamic: bool,
+    how: Unkeyed<'_>,
+) -> (Value, bool) {
+    let (shown, redacted) = match how {
+        Unkeyed::Named(property) => shown_as(journal, property, value),
+        Unkeyed::Unnamed if journal.redacts_paths() => (json!(callgate_journal::REDACTED), true),
+        // A literal mapping's value is redacted when a path names it under
+        // its key as written or under the property its key maps to: each
+        // value goes through the paths as that property first, then the
+        // whole mapping as the arguments' own names, its keys as written.
+        // Two keys of one property are each redacted, neither merged.
+        Unkeyed::Mapping(table) => {
+            let mut as_property = false;
+            let value = match value {
+                Value::Object(map) if !table.is_empty() => Value::Object(
+                    map.iter()
+                        .map(|(key, item)| {
+                            let property = callgate_proto::python::property_of(table, key);
+                            if property == key {
+                                return (key.clone(), item.clone());
+                            }
+                            let (shown, redacted) = shown_as(journal, property, item);
+                            as_property |= redacted;
+                            (key.clone(), shown)
+                        })
+                        .collect(),
+                ),
+                other => other.clone(),
+            };
+            let (shown, redacted, _) = journal.shown_arguments_keyed(&value);
+            (shown, redacted || as_property)
+        }
+        // With no path, only the loaded secret values apply, wherever the
+        // root is.
+        Unkeyed::Unnamed => {
+            let (shown, redacted, _) = journal.shown_arguments_keyed(value);
+            (shown, redacted)
+        }
+    };
     if dynamic
-        && let Some(expression) = value
+        && let Some(expression) = shown
             .as_str()
             .and_then(|text| text.strip_prefix("dynamic("))
             .and_then(|rest| rest.strip_suffix(')'))
     {
+        // Cut by the extractor before it was redacted: its end is a cut
+        // too, whatever its length now (R2 of the re-check of #288).
         let cut = match callgate_catalog::plan::cut_text(expression) {
             Some(uncut) => journal.shown_cut_text(uncut, MAX_DYNAMIC_CHARS),
             None => journal.shown_text(expression, MAX_DYNAMIC_CHARS),
         };
-        return Ok(Value::String(format!("dynamic({cut})")));
+        return (Value::String(format!("dynamic({cut})")), redacted);
     }
-    journal.bind_arguments(value).map(|(shown, _)| shown)
+    (shown, redacted)
 }
 
 /// A plan site's arguments that have no name, as its sealed detail holds
@@ -308,6 +419,15 @@ pub(crate) struct PlanItem {
     /// The arguments known only when the call runs: never offered as a
     /// grant's constraint.
     pub(crate) dynamic: Vec<String>,
+    /// The property each of its positions is, in order, by its tool's stub
+    /// (#512): `None` for one with no name. Only the request's redaction
+    /// reads it; the site records each as a position (#403).
+    pub(crate) position_names: Vec<Option<String>>,
+    /// Its tool's stub table, each parameter's name in the stub and the
+    /// property it is, as the executor maps a call's keywords by it
+    /// (#399, #401): empty when the tool renames nothing. A `**` literal's
+    /// key is redacted as that property too (the ruling on #535).
+    pub(crate) parameters: Vec<(String, String)>,
 }
 
 /// One call a request asks about, as the host built it from the call and
@@ -1170,16 +1290,8 @@ impl Approvals {
         now_ms: u64,
         resumable: bool,
     ) -> Result<Pending, RequestError> {
-        let mut asked = Vec::with_capacity(items.len());
-        let mut sites = Vec::with_capacity(items.len());
-        for item in items {
-            asked.push(item.asked);
-            sites.push(PlanItemSite {
-                site: item.site,
-                literal: item.literal,
-                dynamic: item.dynamic,
-            });
-        }
+        let (asked, sites): (Vec<Asked>, Vec<PlanItemSite>) =
+            items.into_iter().map(PlanItemSite::of).unzip();
         let plan = PlanParts {
             sites,
             summary,
@@ -1304,6 +1416,9 @@ impl Approvals {
                         site,
                         literal,
                         dynamic,
+                        position_names: _,
+                        parameters: _,
+                        redacted,
                     }) = plan.sites.get(index)
                 {
                     let summary = &plan.summary;
@@ -1321,6 +1436,11 @@ impl Approvals {
                     // without them is one from before #403.
                     fields.insert("positional".into(), unnamed_json(&site.positional));
                     fields.insert("mapping".into(), unnamed_json(&site.mapping));
+                    // Whether one of them is shown redacted, which its
+                    // record says (#512); only when one is.
+                    if *redacted {
+                        fields.insert("unkeyed_redacted".into(), json!(true));
+                    }
                     fields.insert(
                         "plan".into(),
                         json!({
@@ -1863,15 +1983,8 @@ impl Approvals {
         let Some(first) = row.items.first() else {
             return false;
         };
-        let asked: Vec<Asked> = items.iter().map(|item| item.asked.clone()).collect();
-        let mut sites: Vec<PlanItemSite> = items
-            .iter()
-            .map(|item| PlanItemSite {
-                site: item.site.clone(),
-                literal: item.literal,
-                dynamic: item.dynamic.clone(),
-            })
-            .collect();
+        let (asked, mut sites): (Vec<Asked>, Vec<PlanItemSite>) =
+            items.iter().cloned().map(PlanItemSite::of).unzip();
         let Ok(shown) = shown_plan_arguments(journal, &asked, &mut sites) else {
             return false;
         };
@@ -2424,6 +2537,7 @@ fn site_record(detail: &Value) -> SiteRecord {
         literal: detail["literal"].as_bool().unwrap_or(false),
         positional: array_of(&detail["positional"]),
         mapping: array_of(&detail["mapping"]),
+        redacted: detail["unkeyed_redacted"] == json!(true),
     }
 }
 
@@ -3767,6 +3881,8 @@ mod tests {
             },
             literal: dynamic.is_empty(),
             dynamic: dynamic.iter().map(|key| (*key).to_owned()).collect(),
+            position_names: Vec::new(),
+            parameters: Vec::new(),
         }
     }
 
@@ -4253,6 +4369,9 @@ mod tests {
                 site: item.site,
                 literal: item.literal,
                 dynamic: item.dynamic,
+                position_names: Vec::new(),
+                parameters: Vec::new(),
+                redacted: false,
             });
         }
         let plan = PlanParts {
@@ -5141,6 +5260,8 @@ mod tests {
             },
             literal: bound,
             dynamic: Vec::new(),
+            position_names: Vec::new(),
+            parameters: Vec::new(),
         };
         let bindable = MAX_BOUND_SITES + 4;
         let listed = MAX_LISTED_SITES + 10;
