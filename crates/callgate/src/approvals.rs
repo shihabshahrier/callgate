@@ -3847,6 +3847,7 @@ mod tests {
             literal: dynamic.is_empty(),
             dynamic: dynamic.iter().map(|key| (*key).to_owned()).collect(),
             position_names: Vec::new(),
+            parameters: Vec::new(),
         }
     }
 
@@ -4334,6 +4335,7 @@ mod tests {
                 literal: item.literal,
                 dynamic: item.dynamic,
                 position_names: Vec::new(),
+                parameters: Vec::new(),
                 redacted: false,
             });
         }
@@ -5224,6 +5226,7 @@ mod tests {
             literal: bound,
             dynamic: Vec::new(),
             position_names: Vec::new(),
+            parameters: Vec::new(),
         };
         let bindable = MAX_BOUND_SITES + 4;
         let listed = MAX_LISTED_SITES + 10;

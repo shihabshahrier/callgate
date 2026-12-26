@@ -2935,6 +2935,7 @@ mod tests {
             literal: true,
             dynamic: Vec::new(),
             position_names: Vec::new(),
+            parameters: Vec::new(),
         }
     }
 
