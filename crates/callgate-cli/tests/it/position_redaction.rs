@@ -29,6 +29,13 @@
 //! The issue's surface `approvals show` is no command: `approvals list`
 //! (text and `--json`) is the one that shows a pending request. Criterion 7
 //! (docs) has no test here.
+//!
+//! The last section is the `**` rule of the ruling on #535 (comment
+//! 8087256533): a value in a literal `**` mapping is redacted when a path
+//! names it under its key as written or under the property the executor
+//! maps that key to (#401). Before it, `auth.rotate(**{'old_secret': …})`
+//! with `redact = ["args.old-secret"]` shows the value in clear, though the
+//! call itself is redacted.
 
 use std::path::Path;
 use std::process::Stdio;
@@ -626,6 +633,246 @@ async fn jrn_001_a_journal_item_whose_position_was_redacted_says_so(
 ) {
     let setup = Setup::terminal(redact);
     setup.asked(&by_position()).await;
+    let records = setup.approval_records().await;
+    assert_eq!(records.len(), 1, "{records:?}");
+    let items = records[0]["items"].as_array().expect("items");
+    assert_eq!(items.len(), 1, "{}", records[0]);
+    let redacted = items[0].get("redacted").and_then(Value::as_bool);
+    assert_eq!(
+        redacted.filter(|redacted| *redacted),
+        expected,
+        "{}",
+        items[0]
+    );
+}
+
+// --- the `**` rule (#535, ruling 8087256533): a mapping key the stub renames ------------------
+
+/// The script of the `**` rule: the secret in a literal mapping under the
+/// key `old_secret`, which the executor maps to `rotate`'s property
+/// `old-secret` (#401), beside a key that no path names.
+fn by_renamed_key() -> String {
+    format!("auth.rotate(**{{'old_secret': '{SECRET_IN_SCRIPT}', 'user': 'alice'}})\n")
+}
+
+/// A value in a literal `**` mapping is redacted when a path names it under
+/// the property its key maps to, and still when a path names the key as
+/// written. The key is shown as written. Two keys that are one property
+/// are each redacted, neither dropped nor merged. A key no path names, and
+/// a dynamic mapping's expression, are shown as they are today.
+#[rstest::rstest]
+#[case::renamed_key(
+    &["args.old-secret"],
+    by_renamed_key(),
+    as_shown(json!({"old_secret": REDACTED, "user": "alice"}))
+)]
+#[case::both_spellings_of_one_property(
+    &["args.old-secret"],
+    format!("auth.rotate(**{{'old_secret': '{SECRET_IN_SCRIPT}', 'old-secret': 'second-secret'}})\n"),
+    as_shown(json!({"old-secret": REDACTED, "old_secret": REDACTED}))
+)]
+#[case::key_no_path_names(
+    &["args.old-secret"],
+    "auth.rotate(**{'user': 'alice'})\n".to_owned(),
+    as_shown(json!({"user": "alice"}))
+)]
+#[case::path_names_the_key_as_written(
+    &["args.old_secret"],
+    format!("auth.rotate(**{{'old_secret': '{SECRET_IN_SCRIPT}'}})\n"),
+    as_shown(json!({"old_secret": REDACTED}))
+)]
+#[case::dynamic(
+    &["args.old-secret"],
+    format!("m = dict(old_secret='{SECRET_IN_SCRIPT}')\nauth.rotate(**m)\n"),
+    json!("dynamic(m)")
+)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_001_a_mapping_key_the_stub_renames_is_redacted_as_its_property(
+    #[case] redact: &[&str],
+    #[case] code: String,
+    #[case] expected: Value,
+) {
+    let setup = Setup::terminal(redact);
+    let asked = setup.asked(&code).await;
+    let item = item(&asked.request);
+    assert_eq!(values(item, "mapping"), [expected], "{item}");
+    no_secret("the request", &asked.request.to_string());
+}
+
+/// Where a plan request's shown arguments go: to a person, or to a store
+/// that every channel and a restart read again.
+#[derive(Clone, Copy, Debug)]
+enum Surface {
+    ApprovalText,
+    CallbackBody,
+    McpForm,
+    ApprovalsList,
+    RunsShow,
+    StoredRequest,
+    ApprovalRecord,
+}
+
+/// What `surface` shows of the one plan request `code` makes, with
+/// `[journal] redact = redact`, read as criterion 5's test of that surface
+/// reads it. Each surface must show the site (`alice`, or for `approvals
+/// list` the tool's name), so one that shows nothing of it cannot pass.
+async fn shown_on(surface: Surface, redact: &[&str], code: &str) -> String {
+    match surface {
+        Surface::CallbackBody => {
+            let receiver = receiver(0).await;
+            let listen = format!("127.0.0.1:{}", free_port());
+            let setup = Setup::new(
+                redact,
+                "channels = [\"callback\"]\ntimeout = \"60s\"",
+                &format!(
+                    "[approvals.callback]\nurl = {:?}\nlisten = {listen:?}\n\
+                     secret = \"secret:approvals-callback\"\n",
+                    receiver.url
+                ),
+            );
+            let (child, client) = setup.serve_with((), Revision::V2026_07_28).await;
+            let script = script_in_background(&client, code);
+            let body = receiver.delivery(1).await.body;
+            script.abort();
+            stop(child, client).await;
+            assert_scripts_ran_unchecked(setup.path()).await;
+            let body = String::from_utf8(body).expect("a UTF-8 body");
+            let request: Value = serde_json::from_str(&body).expect("a JSON body");
+            assert_eq!(request["kind"], "plan", "{request}");
+            assert!(body.contains("alice"), "not the site's request: {body}");
+            body
+        }
+        Surface::McpForm => {
+            let setup = Setup::new(redact, "channels = [\"mcp\"]\ntimeout = \"60s\"", "");
+            let (child, client) = setup
+                .serve_with(answering_client(), Revision::V2026_07_28)
+                .await;
+            let execute = CallToolRequestParams::new("execute_code")
+                .with_arguments(object(json!({"code": code})));
+            let asked = input_required(once(&client, execute).await);
+            stop(child, client).await;
+            assert_scripts_ran_unchecked(setup.path()).await;
+            let form = serde_json::to_string(&asked).expect("json");
+            assert!(
+                form.contains("requestedSchema") && form.contains("alice"),
+                "not the site's form: {form}"
+            );
+            form
+        }
+        Surface::ApprovalText
+        | Surface::ApprovalsList
+        | Surface::RunsShow
+        | Surface::StoredRequest
+        | Surface::ApprovalRecord => {
+            let setup = Setup::terminal(redact);
+            let asked = setup.asked(code).await;
+            let shown = match surface {
+                Surface::ApprovalText => asked.request["text"]
+                    .as_str()
+                    .expect("the request's text")
+                    .to_owned(),
+                Surface::ApprovalsList => {
+                    assert!(
+                        asked.listed.contains("auth.rotate"),
+                        "the request is not listed: {}",
+                        asked.listed
+                    );
+                    return asked.listed;
+                }
+                Surface::RunsShow => {
+                    let run_id = asked.request["run_id"]
+                        .as_str()
+                        .unwrap_or_else(|| panic!("no run id: {}", asked.request))
+                        .to_owned();
+                    let mut shown = String::new();
+                    for args in [
+                        &["runs", "show", run_id.as_str()][..],
+                        &["runs", "show", run_id.as_str(), "--json"],
+                    ] {
+                        let run = setup.callgate(args);
+                        assert_eq!(run.code, Some(0), "{args:?}: {}", run.stderr);
+                        shown.push_str(&run.stdout);
+                    }
+                    assert!(
+                        shown.contains(SECRET_IN_SCRIPT),
+                        "not the run's script: {shown}"
+                    );
+                    let json: Value = serde_json::from_str(
+                        &setup
+                            .callgate(&["runs", "show", run_id.as_str(), "--json"])
+                            .stdout,
+                    )
+                    .expect("runs show --json");
+                    assert!(
+                        json["approvals"].to_string().contains("alice"),
+                        "the run's `approval` record is not shown: {json}"
+                    );
+                    shown
+                }
+                Surface::StoredRequest => {
+                    let stored = setup.stored_requests().await;
+                    assert_eq!(stored.len(), 1, "{stored:?}");
+                    stored[0].clone()
+                }
+                Surface::ApprovalRecord => {
+                    let records = setup.approval_records().await;
+                    assert_eq!(records.len(), 1, "{records:?}");
+                    records[0].to_string()
+                }
+                Surface::CallbackBody | Surface::McpForm => unreachable!("read above"),
+            };
+            assert!(
+                shown.contains("alice"),
+                "{surface:?} does not show the site: {shown}"
+            );
+            shown
+        }
+    }
+}
+
+/// The secret under a mapping key the stub renames reaches no surface a
+/// person reads. `approvals list` prints no site's arguments, so its case
+/// passes before the rule too: it keeps the fix from adding them in clear.
+#[rstest::rstest]
+#[case::approval_text(Surface::ApprovalText)]
+#[case::callback_body(Surface::CallbackBody)]
+#[case::mcp_form(Surface::McpForm)]
+#[case::approvals_list(Surface::ApprovalsList)]
+#[case::runs_show(Surface::RunsShow)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_001_a_secret_under_a_mapping_key_the_stub_renames_is_not_shown(
+    #[case] surface: Surface,
+) {
+    let shown = shown_on(surface, &["args.old-secret"], &by_renamed_key()).await;
+    no_secret(&format!("{surface:?}"), &shown);
+}
+
+/// The secret under a mapping key the stub renames is in neither the stored
+/// request nor the journal's `approval` record.
+#[rstest::rstest]
+#[case::stored_request(Surface::StoredRequest)]
+#[case::approval_record(Surface::ApprovalRecord)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_001_a_secret_under_a_mapping_key_the_stub_renames_is_not_stored(
+    #[case] surface: Surface,
+) {
+    let shown = shown_on(surface, &["args.old-secret"], &by_renamed_key()).await;
+    no_secret(&format!("{surface:?}"), &shown);
+}
+
+/// A plan item whose mapping value a path redacted under the property its
+/// key maps to has `"redacted": true` in the journal's `approval` record;
+/// one where no path names any key does not.
+#[rstest::rstest]
+#[case::renamed_key(by_renamed_key(), Some(true))]
+#[case::key_no_path_names("auth.rotate(**{'user': 'alice'})\n".to_owned(), None)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_001_a_journal_item_whose_mapping_key_was_redacted_as_its_property_says_so(
+    #[case] code: String,
+    #[case] expected: Option<bool>,
+) {
+    let setup = Setup::terminal(&["args.old-secret"]);
+    setup.asked(&code).await;
     let records = setup.approval_records().await;
     assert_eq!(records.len(), 1, "{records:?}");
     let items = records[0]["items"].as_array().expect("items");
