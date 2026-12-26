@@ -83,9 +83,13 @@ from fakes import (
 from test_ben_002_run import _DOCKER, TESTS, suite_round
 
 REPO = Path(__file__).resolve().parents[2]
-# How long the fake provider waits before each answer: 1 s, so a model time
-# that left the wait out (0) is 1 s or more below the bound (#523, #488).
-DELAY_S = 1.0
+# How long the fake provider waits before each answer: 2 s, against bounds
+# of 1,000 ms per answer (#565), so the right model time (2,000 ms or more
+# per answer) and one that left the wait out (0) are each 1 s or more from
+# them (#523, #488).
+DELAY_S = 2.0
+# What each answer's model time is held to.
+MODEL_FLOOR_MS = 1000
 # How long the stand-in's `list_directory` sleeps.
 SLOW_TOOL_S = 1.5
 # The provider's cache reads on the final answer of the transcript test.
@@ -151,7 +155,7 @@ def test_ben_001_timing_an_attempts_parts_add_up_to_its_wall_time(tmp_path: Path
         efficiency = record["efficiency"]
         _adds_up(efficiency)
         # Every answer came after DELAY_S, and each task made one call.
-        assert efficiency["model_ms"] >= DELAY_S * 1000 * efficiency["round_trips"], efficiency
+        assert efficiency["model_ms"] >= MODEL_FLOOR_MS * efficiency["round_trips"], efficiency
         assert efficiency["tool_ms"] > 0, efficiency
 
 
@@ -178,7 +182,7 @@ def test_ben_001_timing_each_request_and_tool_call_is_timed_in_the_transcript(
     tools = [e for e in entries if e["kind"] == "tool"]
     assert len(responses) == efficiency["round_trips"] == 2, entries
     for entry in responses:
-        assert isinstance(entry["ms"], int) and entry["ms"] >= DELAY_S * 1000, entry
+        assert isinstance(entry["ms"], int) and entry["ms"] >= MODEL_FLOOR_MS, entry
         for key in ("input_tokens", "output_tokens", "cached_input_tokens"):
             assert isinstance(entry[key], int) and entry[key] >= 0, (key, entry)
         assert entry["ttfb_ms"] is None, "the fake does not stream"

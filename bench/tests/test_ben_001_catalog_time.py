@@ -551,11 +551,12 @@ def test_ben_001_the_catalog_load_has_its_own_time_limit(monkeypatch: Any) -> No
 
     monkeypatch.setattr(runner, "TOOL_TIMEOUT_S", 0.05)
 
-    # A 1.5 s load, so a `catalog_ms` that left the load out (0) is 1 s or
-    # more below the bound (#523, #488).
+    # A 2.5 s load against the bound of 1,500 ms (#565): the right
+    # `catalog_ms` (2,500 or more) and one that left the load out (0) are
+    # each 1 s or more from the bound (#523, #488).
     class Session:
         async def call_tool(self, name: str, arguments: dict[str, Any]) -> CallToolResult:
-            await asyncio.sleep(1.5)
+            await asyncio.sleep(2.5)
             return CallToolResult(content=[TextContent(type="text", text="catalog.x")])
 
     attempt = runner.Attempt()

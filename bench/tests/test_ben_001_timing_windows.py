@@ -252,9 +252,10 @@ def test_ben_001_timing_any_end_of_a_tool_call_keeps_its_window(error: BaseExcep
     call = ToolCall("1", "call_tool", {"tool": "notes.list_notes", "arguments": {}})
 
     async def go() -> None:
-        # The call takes 1 s, so its window is 1 s or more from one closed
-        # at once (#523, #488).
-        await runner.Runner.call(None, attempt, _Session(error, 1.0), call)  # type: ignore[arg-type]
+        # The call takes 2 s against the bound of 1,000 ms (#565): its
+        # window (2,000 ms or more) and one closed at once (0) are each 1 s
+        # or more from the bound (#523, #488).
+        await runner.Runner.call(None, attempt, _Session(error, 2.0), call)  # type: ignore[arg-type]
 
     with pytest.raises(type(error)):
         asyncio.run(go())

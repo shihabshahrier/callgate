@@ -340,9 +340,10 @@ def test_ben_001_an_attempt_that_never_got_ready_has_no_after_ms(
     read = runner.Runner.journal
 
     async def journal(self: Any, directory: Path) -> Any:
-        # 2 s, so the latency below is 1 s or more from a latency that
-        # stopped at the failed pin (#523, #488).
-        await asyncio.sleep(2.0)
+        # 3 s against the bound of 2,000 ms (#565): the right latency (3 s
+        # or more) and one that stopped at the failed pin (about 0) are each
+        # 1 s or more from the bound (#523, #488).
+        await asyncio.sleep(3.0)
         return await read(self, directory)
 
     monkeypatch.setattr(runner.Runner, "pin", pin)

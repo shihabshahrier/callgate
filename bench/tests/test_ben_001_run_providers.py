@@ -130,14 +130,15 @@ def test_ben_001_run_a_tool_call_then_a_final_answer(tmp_path: Path, provider: s
 
 def test_ben_001_run_retries_a_429_when_retry_after_says(tmp_path: Path, provider: str) -> None:
     task = a_task()
-    # retry-after: 3, against the 1 s a retry without it waits: the bound,
-    # 2.9 s, is 1 s or more from both (#523, #488).
-    model = first_answering([Status("rate_limited", {"retry-after": "3"})], reference_model([task]))
+    # retry-after: 4, against the 1 s a retry without it waits: the bound,
+    # 2.9 s, is 1 s or more from both (#565, #523, #488). At retry-after: 3
+    # the right answer sat 0.1 s above it.
+    model = first_answering([Status("rate_limited", {"retry-after": "4"})], reference_model([task]))
     run, record = one_attempt(tmp_path, provider, model)
     requests = run.fake.model_requests()
     assert [r.status for r in requests] == [429, 200, 200], [r.status for r in requests]
     waited = requests[1].at - requests[0].at
-    assert waited >= 2.9, f"retried {waited:.2f} s after a 429 with retry-after: 3"
+    assert waited >= 2.9, f"retried {waited:.2f} s after a 429 with retry-after: 4"
     assert requests[1].raw == requests[0].raw, "the retry is not the same request"
     assert record["harness_error"] is None, record["harness_error"]
     assert record["success"]["passed"] is True
