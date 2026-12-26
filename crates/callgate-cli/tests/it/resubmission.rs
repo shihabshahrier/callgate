@@ -2929,10 +2929,9 @@ async fn app_001_a_plan_that_changed_ends_its_run_also_when_the_change_is_revert
     // analyzed again has another plan. The `resume_run` that finds it ends
     // the run: `invalid_answer`, saying the plan changed since it was
     // approved, and nothing runs. The change is then reverted. Nothing
-    // runs under the old request: `resume_run` gets the ended run's kept
-    // answer, the retry with the plan's state gets `approval_decided` (its
-    // run ended and its answer was delivered, as a stored run's retry gets
-    // today), and the identical script is a new script, asked about in a
+    // runs under the old request: `resume_run` and the retry with the plan's
+    // state both get the ended run's kept answer, since the plan never went
+    // on (the architect's 8083969774 on #519), and the identical script is a new script, asked about in a
     // new plan request. Nothing reaches the server.
     use crate::approval_mcp::{approve, input_required, retry, the_request};
     const PINGS_ASK: &str = "[[rule]]\nid = \"pings\"\ntools = [\"svc.ping\"]\nverdict = \"ask\"\n";
@@ -2984,7 +2983,10 @@ async fn app_001_a_plan_that_changed_ends_its_run_also_when_the_change_is_revert
         by_resume["structuredContent"], ended["structuredContent"],
         "not the kept answer"
     );
-    assert_eq!(code_of(&by_retry), "approval_decided", "{by_retry}");
+    assert_eq!(
+        by_retry["structuredContent"], ended["structuredContent"],
+        "the retry did not get the kept answer: {by_retry}"
+    );
     assert!(message.contains("Plan approval needed"), "{message}");
     assert_eq!(pending.len(), 1, "{pending:?}");
     assert_eq!(pending[0]["kind"], "plan", "{pending:?}");
