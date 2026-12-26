@@ -9,7 +9,7 @@ Status: draft v0.1 · 2026-11-01
 | Homebrew | `brew install shahriar-labs/tap/callgate` | Signed release binaries | 3 |
 | Shell installer (macOS, Linux) | `curl -LsSf <release URL>/callgate-installer.sh \| sh` | Signed release binaries | 3 |
 | PowerShell installer (Windows) | `irm <release URL>/callgate-installer.ps1 \| iex` | Signed release binaries | 3 |
-| PyPI launcher | `uvx callgate` / `pip install callgate` (if PyPI refuses the name: `uvx --from callgate-mcp callgate`) | Binary wheels | 3 |
+| PyPI launcher | `uvx --from callgate-mcp callgate` / `pip install callgate-mcp` (PyPI refuses `callgate` beside `call-gate`) | Binary wheels | 3 |
 | npm launcher | `npx callgate` | Root package plus `@shahriar-labs/*` platform packages | 3 |
 | crates.io | `cargo install callgate-cli` (binary); `callgate` (library crate) | Source | 3 |
 | Docker | `docker run ghcr.io/shahriar-labs/callgate` | Signed image | 3 |

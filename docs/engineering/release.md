@@ -10,7 +10,7 @@ callgate holds credentials for every connected service, so a compromised release
 |---|---|---|---|
 | `callgate` binary | macOS arm64, macOS x86_64, Linux x86_64 and arm64 (glibc and musl), Windows x86_64 | cargo, `dist` 0.33 | GitHub Release (immutable) |
 | Installers | shell, PowerShell, Homebrew formula | `dist` | GitHub Release, `Shahriar-Labs/homebrew-tap` |
-| Python package | abi3 wheels (CPython 3.10+) for the same targets, plus sdist | maturin 1.16, PyO3 0.30 | PyPI (`callgate`, or `callgate-mcp` if the name is refused) |
+| Python package | abi3 wheels (CPython 3.10+) for the same targets, plus sdist | maturin 1.16, PyO3 0.30 | PyPI (`callgate-mcp`; the command is `callgate`) |
 | npm package | `callgate` (root, with a `bin` shim) and one package per platform under `@shahriar-labs/` | napi-rs 3.16, @napi-rs/cli 3.10 | npm |
 | Rust crates | `callgate-cli` (the binary, installed with `cargo install callgate-cli`), `callgate` (library facade) and the crates they depend on | cargo | crates.io |
 | Container image | linux/amd64, linux/arm64 | Docker Buildx | `ghcr.io/shahriar-labs/callgate` |
@@ -59,7 +59,7 @@ No long-lived registry tokens anywhere.
 | Registry | Status (2026-11-01) | Setup |
 |---|---|---|
 | crates.io | GitHub trusted publishing available; a crate's first publish needs a token | First publish with a one-day, crate-scoped token; then configure trusted publishing for `Shahriar-Labs/callgate`, workflow `release.yml`, environment `release`; turn on "trusted publishing only" |
-| PyPI | A "pending publisher" can create the project (it does not reserve the name) | Configure the pending publisher with the same repository, workflow and environment |
+| PyPI | A "pending publisher" can create the project (it does not reserve the name) | Configure the pending publisher for the project `callgate-mcp`, with the same repository, workflow and environment |
 | npm | Trusted publishing needs the package to exist first; each napi platform package needs its own configuration; new configurations default to staged publishing with 2FA approval | First publish with an interactive `npm login` session; then trusted publishing on every package; "require 2FA and disallow tokens" |
 
 Trusted publishing is bound to the exact repository, workflow file and environment, so a lookalike repository cannot publish.
@@ -82,7 +82,7 @@ What ships:
 | Registry | Packages |
 |---|---|
 | crates.io | `callgate` (the library), `callgate-cli` (the binaries `callgate` and `callgate-worker`) and `callgate-schema` (the binary `callgate-schema-worker`, #347), with the workspace crates they depend on: today `callgate-proto`, `callgate-confine`, `callgate-policy`, `callgate-gate`, `callgate-journal`, `callgate-catalog`, `callgate-exec`, `callgate-mcp`, `callgate-secrets` and `callgate-worker` (decisions.md: each release publishes the dependency closure). A crates.io install takes two crates, `cargo install callgate-cli callgate-schema`, at the same version: `callgate-cli` must not link `jsonschema` (`cargo xtask schema-deps`, ADR-019), so the schema worker cannot be its binary, and `serve` refuses a schema worker of another version. The npm packages and the wheel carry all three binaries side by side (decision on #112). The others have `publish = false` until the facade depends on them. `cargo xtask package --check` packages exactly this set (`PUBLISHED_CRATES` in `xtask/src/package.rs`). |
-| PyPI | `callgate`: maturin `bin` wheels for five targets, each with both binaries, plus the sdist. Fallback name `callgate-mcp` (change `[project].name` in `crates/callgate-cli/pyproject.toml`). |
+| PyPI | `callgate-mcp` (`[project].name` in `crates/callgate-cli/pyproject.toml`): maturin `bin` wheels for five targets, each with both binaries, plus the sdist. PyPI compares names with their separators removed, so it refuses `callgate` beside the existing `call-gate`. The command the wheel installs is still `callgate` (`uvx --from callgate-mcp callgate`). |
 | npm | `callgate`, a launcher in `packaging/npm/callgate`, plus one `@shahriar-labs/callgate-<platform>` package per target with both binaries in its `bin/`. The targets are `linux-x64`, `linux-arm64` (static musl), `darwin-arm64`, `darwin-x64` and `win32-x64`. |
 
 Steps:
@@ -92,7 +92,7 @@ Steps:
 3. Download the artifacts: `crates`, `wheel-*`, `sdist`, `binary-*` (platform `.tgz` files) and `npm-callgate`.
 4. Publish, in this order:
    1. `cargo publish` with a `-p` for each crate in `PUBLISHED_CRATES` (cargo publishes them in dependency order), with a one-day token scoped to those crates. Each crate's first publish creates its name on crates.io.
-   2. Upload the wheels and the sdist to PyPI (`uv publish` or `twine upload`).
+   2. Upload the wheels and the sdist to PyPI (`uv publish` or `twine upload`). Their project is `callgate-mcp`; the first upload creates it.
    3. `npm publish` for each platform `.tgz`.
    4. `npm publish` for `callgate-0.0.1.tgz` last, because it depends on the platform packages.
 5. Then set up trusted publishing for later releases, as described above.

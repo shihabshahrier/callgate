@@ -1,12 +1,15 @@
 # PyPI package for the `callgate` binary (#6): a maturin `bin` wheel, as ruff
-# does, so `uvx callgate` and `pip install callgate` install the native tool.
-# If PyPI refuses the name, publish as `callgate-mcp` (docs/architecture/decisions.md, ADR-011).
+# does, so `uvx --from callgate-mcp callgate` and `pip install callgate-mcp`
+# install the native tool. It is `callgate-mcp` because PyPI compares names
+# with their separators removed and refuses `callgate` beside the existing
+# `call-gate`; the command stays `callgate` (docs/architecture/decisions.md,
+# ADR-011; #451).
 [build-system]
 requires = ["maturin>=1.16,<2.0"]
 build-backend = "maturin"
 
 [project]
-name = "callgate"
+name = "callgate-mcp"
 description = "callgate: code mode with one gate for every MCP tool call (pre-alpha: config check only)"
 readme = "README.md"
 license = "Apache-2.0"
