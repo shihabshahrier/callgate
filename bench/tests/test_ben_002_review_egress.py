@@ -140,6 +140,7 @@ def _on_the_network(
     )
 
 
+@pytest.mark.serial  # #532: the Docker daemon
 def test_ben_002_an_ip_literal_host_is_refused_in_allow_list_mode(egress) -> None:
     docker, image, network = egress
     connect = (
@@ -151,6 +152,7 @@ def test_ben_002_an_ip_literal_host_is_refused_in_allow_list_mode(egress) -> Non
     assert " 403 " in done.stdout, (done.stdout, done.stderr)
 
 
+@pytest.mark.serial  # #532: the Docker daemon
 def test_ben_002_an_attempts_container_resolves_no_outside_name(egress) -> None:
     docker, image, network = egress
     outside = _on_the_network(docker, image, network, "getent hosts example.org")
@@ -237,6 +239,7 @@ def _connect(docker: str, image: str, network: str, target: str, wait_s: int = 2
     return _on_the_network(docker, image, network, script).stdout.strip()
 
 
+@pytest.mark.serial  # #532: holds a time bound; the Docker daemon
 @pytest.mark.parametrize(
     "target",
     [
@@ -257,6 +260,7 @@ def test_ben_002_the_real_proxy_refuses_unspecified_and_mapped_private_addresses
     assert " 403 " in f" {status} ", (target, status)
 
 
+@pytest.mark.serial  # #532: holds a time bound; measures time; the Docker daemon
 def test_ben_002_a_public_ipv4_address_passes_the_proxys_refusals(public_egress) -> None:
     """T4's other half (#465, criterion 1): refusing the unspecified and
     mapped ranges must not refuse a public IPv4 address. The address is

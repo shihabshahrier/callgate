@@ -3,4 +3,6 @@
 # A run's raw transcripts and callgate's stderr stay out of git until the
 # suites' licences for their task text are read (#12).
 results/*/raw/
+# And callgate's logs of a listing that refused a round (#511).
+results/*/listing/
 results/*-side/stderr.log

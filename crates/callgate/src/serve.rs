@@ -559,7 +559,7 @@ pub(crate) async fn open(
     // The WAL's Case 2 and Case 1 events are dated on the same clock (#378).
     store.date_wal_events(clock.clone());
     let observations = Observations::start(store.clone(), secrets_loaded.clone());
-    let journal = Arc::new(Journal::new(slowed(store.clone()), config));
+    let journal = Arc::new(Journal::new(reads_fail(slowed(store.clone())), config));
     // APP-005: asks wait for a person, through the store the journal is in,
     // and go to the local callback when `channels` lists it.
     let callback = match (&secrets, &loaded.approvals.callback, approvals) {
@@ -1196,6 +1196,103 @@ fn slowed(store: Arc<SqliteStore>) -> Arc<dyn callgate_journal::Store> {
     store
 }
 
+/// `CALLGATE_TEST_READS_FAIL=<file>` (test-hooks builds only; #498): the
+/// journal store's entry reads fail while `<file>` exists, and its writes
+/// go on. A store that cannot be read, apart from an entry that does not
+/// decode, which is a chain that cannot be trusted.
+#[cfg(feature = "test-hooks")]
+fn reads_fail(store: Arc<dyn callgate_journal::Store>) -> Arc<dyn callgate_journal::Store> {
+    match std::env::var_os("CALLGATE_TEST_READS_FAIL") {
+        Some(path) => Arc::new(ReadsFail {
+            inner: store,
+            path: path.into(),
+        }),
+        None => store,
+    }
+}
+
+#[cfg(not(feature = "test-hooks"))]
+fn reads_fail(store: Arc<dyn callgate_journal::Store>) -> Arc<dyn callgate_journal::Store> {
+    store
+}
+
+/// A journal store whose entry reads fail while `path` exists (test-hooks
+/// builds only).
+#[cfg(feature = "test-hooks")]
+struct ReadsFail {
+    inner: Arc<dyn callgate_journal::Store>,
+    path: std::path::PathBuf,
+}
+
+#[cfg(feature = "test-hooks")]
+impl ReadsFail {
+    fn check(&self) -> Result<(), callgate_journal::StoreError> {
+        if self.path.exists() {
+            return Err(callgate_journal::StoreError::new(
+                "the journal cannot be read (CALLGATE_TEST_READS_FAIL)",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "test-hooks")]
+#[async_trait::async_trait]
+impl callgate_journal::Store for ReadsFail {
+    async fn append(
+        &self,
+        entries: &[callgate_journal::Entry],
+    ) -> Result<(), callgate_journal::StoreError> {
+        self.inner.append(entries).await
+    }
+
+    async fn entries(
+        &self,
+        run_id: &str,
+    ) -> Result<Vec<callgate_journal::Entry>, callgate_journal::StoreError> {
+        self.check()?;
+        self.inner.entries(run_id).await
+    }
+
+    async fn entries_decoded(
+        &self,
+        run_id: &str,
+    ) -> Result<callgate_journal::DecodedEntries, callgate_journal::StoreError> {
+        self.check()?;
+        self.inner.entries_decoded(run_id).await
+    }
+
+    async fn append_with_results(
+        &self,
+        entries: &[callgate_journal::Entry],
+        results: &[callgate_journal::SealedResult],
+    ) -> Result<(), callgate_journal::StoreError> {
+        self.inner.append_with_results(entries, results).await
+    }
+
+    async fn append_held(
+        &self,
+        run_id: &str,
+        entries: &[callgate_journal::Entry],
+        results: &[callgate_journal::SealedResult],
+        held: &callgate_journal::Held,
+    ) -> Result<bool, callgate_journal::StoreError> {
+        self.inner.append_held(run_id, entries, results, held).await
+    }
+
+    async fn sealed_result(
+        &self,
+        run_id: &str,
+        sequence: u64,
+    ) -> Result<Option<Vec<u8>>, callgate_journal::StoreError> {
+        self.inner.sealed_result(run_id, sequence).await
+    }
+
+    async fn close(&self) {
+        self.inner.close().await;
+    }
+}
+
 /// A journal store whose every write waits 2 s first (test-hooks builds
 /// only).
 #[cfg(feature = "test-hooks")]
@@ -1219,6 +1316,13 @@ impl callgate_journal::Store for SlowJournal {
         self.0.entries(run_id).await
     }
 
+    async fn entries_decoded(
+        &self,
+        run_id: &str,
+    ) -> Result<callgate_journal::DecodedEntries, callgate_journal::StoreError> {
+        self.0.entries_decoded(run_id).await
+    }
+
     async fn append_with_results(
         &self,
         entries: &[callgate_journal::Entry],
@@ -1226,6 +1330,17 @@ impl callgate_journal::Store for SlowJournal {
     ) -> Result<(), callgate_journal::StoreError> {
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
         self.0.append_with_results(entries, results).await
+    }
+
+    async fn append_held(
+        &self,
+        run_id: &str,
+        entries: &[callgate_journal::Entry],
+        results: &[callgate_journal::SealedResult],
+        held: &callgate_journal::Held,
+    ) -> Result<bool, callgate_journal::StoreError> {
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        self.0.append_held(run_id, entries, results, held).await
     }
 
     async fn sealed_result(

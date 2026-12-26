@@ -30,8 +30,8 @@ from .adapters import (
     Timing,
     TurnOutcome,
     files_digest,
-    git_commit,
     load_adapter,
+    suite_commit,
 )
 from .approver import Approver
 from .checks import CHECKS, SPLIT_CHECKS, get
@@ -150,9 +150,12 @@ class Runner:
                 "not implemented yet, so only scripted runs are possible"
             )
         checks = [get(c) for c in (options.checks or [c.id for c in CHECKS])]
-        commit = git_commit(SUITE_ROOT)
+        commit = suite_commit(SUITE_ROOT)
         if commit is None:
-            raise Refused("the suite's git commit is unknown (run from a git checkout)")
+            raise Refused(
+                "the suite's git commit is unknown (run from a git checkout, or from the copy "
+                "conformance/env/ gives the VM)"
+            )
         self.out.mkdir(parents=True, exist_ok=False)
         started_at, started = now_rfc3339(), time.monotonic()
         services = self._services()

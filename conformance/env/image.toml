@@ -1,0 +1,19 @@
+# The pinned inputs of the disposable VM a conformance run happens in
+# (SPEC.md section 7.4; criterion 8 of #236). `callgate_conformance.vm`
+# fetches each by its URL, checks it against its SHA-256 and refuses it on
+# a mismatch. Nothing fetched is committed.
+
+# Ubuntu 24.04 x86_64, the cloud image of one dated release.
+[base]
+url = "https://cloud-images.ubuntu.com/releases/noble/release-20261213/ubuntu-24.04-server-cloudimg-amd64.img"
+sha256 = "ce8aacfc51dca2628edf87901336f21d0443bb9961d8523e727f33d76c2c77e2"
+
+# uv, installed into the image while it is built (the only boot with a
+# network), with the Python below.
+[uv]
+url = "https://github.com/astral-sh/uv/releases/download/0.13.0/uv-x86_64-unknown-linux-gnu.tar.gz"
+sha256 = "1468ebd5a5541121837c5a2817b9972ba6090fa6caa3d142620850a47fb75154"
+
+# The Python the suite runs on in the VM, as `uv python install` names it.
+[python]
+version = "3.12.15"
