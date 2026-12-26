@@ -1758,13 +1758,14 @@ mod tests {
 
     const MIT_OR_APACHE: &str = "accepted = [\"MIT\", \"Apache-2.0\"]\n";
 
-    /// A packaged license file that holds no license text counts as none,
-    /// and fails the generation by crate name (the architect's answer
-    /// 8091877346 on #451): here a file whose whole content is a relative
-    /// path, a link written out as text (sqlx-core 0.9.0's LICENSE-APACHE is
-    /// `../../LICENSE-APACHE`). The path is longer than 256 bytes, so the
-    /// length rule does not decide it; the crate's MIT text, the one it is
-    /// taken under, is whole.
+    /// A packaged license file that holds no license text never counts as
+    /// a text (the architect's answers 8091877346 and 8098896493 on #451).
+    /// Here it is the crate's only file for the license it is taken under,
+    /// so the generation fails, naming the crate, the license and the file:
+    /// a file whose whole content is a relative path, a link written out as
+    /// text (sqlx-core 0.9.0's LICENSE-APACHE is `../../LICENSE-APACHE`).
+    /// The path is longer than 256 bytes, so the length rule does not decide
+    /// it.
     #[test]
     fn exe_005_a_license_file_that_is_a_relative_path_holds_no_text() {
         let dir = tempfile::tempdir().expect("a crates directory");
@@ -1783,12 +1784,13 @@ mod tests {
         let linked = made_up_crate(
             dir.path(),
             "linked",
-            "MIT OR Apache-2.0",
-            &[("LICENSE-MIT", MIT_TEXT), ("LICENSE-APACHE", &link)],
+            "Apache-2.0",
+            &[("LICENSE-APACHE", &link)],
         );
         let problems = crate_license_problems(&linked, MIT_OR_APACHE);
         assert!(
             problems.iter().any(|p| p.starts_with("linked 0.1.0: ")
+                && p.contains("no text of Apache-2.0")
                 && p.contains("LICENSE-APACHE")
                 && p.contains("relative path")),
             "{problems:?}"
@@ -1796,23 +1798,23 @@ mod tests {
     }
 
     /// The same rule's other shape: a license file shorter than 256 bytes
-    /// holds no license text, whatever words it has.
+    /// holds no license text, whatever words it has. Here the words are
+    /// MIT-0's grant, which would otherwise be read as that license's
+    /// text, and the file is the crate's only one for MIT-0, the license
+    /// it is taken under.
     #[test]
     fn exe_005_a_license_file_under_256_bytes_holds_no_text() {
         let dir = tempfile::tempdir().expect("a crates directory");
-        let short = "Licensed under the Apache License, Version 2.0: see \
-                     https://www.apache.org/licenses/LICENSE-2.0 for its text.\n";
+        let short = "Permission is hereby granted, free of charge, to any person obtaining a \
+                     copy of this software, to deal in it without restriction.\n";
         assert!(short.len() < 256);
-        let crate_dir = made_up_crate(
-            dir.path(),
-            "short",
-            "MIT OR Apache-2.0",
-            &[("LICENSE-MIT", MIT_TEXT), ("LICENSE-APACHE", short)],
-        );
-        let problems = crate_license_problems(&crate_dir, MIT_OR_APACHE);
+        assert!(texts_in(short).contains("MIT-0"), "the words are MIT-0's");
+        let crate_dir = made_up_crate(dir.path(), "short", "MIT-0", &[("LICENSE", short)]);
+        let problems = crate_license_problems(&crate_dir, "accepted = [\"MIT-0\"]\n");
         assert!(
             problems.iter().any(|p| p.starts_with("short 0.1.0: ")
-                && p.contains("LICENSE-APACHE")
+                && p.contains("no text of MIT-0")
+                && p.contains("LICENSE")
                 && p.contains(&format!("{} bytes", short.len()))),
             "{problems:?}"
         );
