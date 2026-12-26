@@ -9537,3 +9537,87 @@ async fn app_006_the_old_state_of_a_run_refused_with_no_call_out_is_answered_as_
     );
     assert_eq!(setup.called("refund"), 0, "{what}: the refund was sent");
 }
+
+// --- #425: an entry's stored text is covered byte for byte ------------------------------------
+
+/// Adds a space after the text of run `run_id`'s last journal entry, its
+/// trigger dropped first: the entry reads as the same value, and every hash
+/// of the chain still holds.
+async fn pad_last_entry(dir: &Path, run_id: &str) {
+    edit_store(dir, "DROP TRIGGER IF EXISTS journal_entries_no_update", &[]).await;
+    let changed = edit_store(
+        dir,
+        "UPDATE journal_entries SET data = data || ' ' WHERE run_id = ?1 \
+         AND idx = (SELECT MAX(idx) FROM journal_entries WHERE run_id = ?1)",
+        &[run_id],
+    )
+    .await;
+    assert_eq!(changed, 1, "run {run_id} has no entry");
+}
+
+/// #425: a stored run one of whose entries is no longer the text callgate
+/// wrote is not resumed, though its value and its hashes are the same. Its
+/// claimer ends it once with `journal_error`, the next one gets the same
+/// answer, and nothing is sent.
+#[rstest::rstest]
+#[case::script(Stored::Script)]
+#[case::plan(Stored::Plan)]
+#[case::call(Stored::Call)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_001_a_resume_over_an_entry_whose_text_was_changed_ends_the_run_once(
+    #[case] kind: Stored,
+) {
+    let what = format!("{kind:?}");
+    let setup = Setup::new("code", "0s");
+    let (child, client) = setup.serve().await;
+    let (run, id) = kind.store(&setup, &client).await;
+    stop(child, client).await;
+    setup.approve(&id).await;
+    verified_chain(setup.path(), &run).await;
+    pad_last_entry(setup.path(), &run).await;
+    let (child, client) = setup.serve().await;
+    let next = resume_run(&client, Some("c1"), &run).await;
+    let second = resume_run(&client, Some("c1"), &run).await;
+    stop(child, client).await;
+    assert_eq!(code_of(&next), "journal_error", "{what}: {next}");
+    assert_eq!(
+        second["structuredContent"], next["structuredContent"],
+        "{what}: the second asker's answer"
+    );
+    let ends = ends(setup.path(), &run).await;
+    assert_eq!(ends.len(), 1, "{what}: {ends:?}");
+    assert_eq!(ends[0]["code"], "journal_error", "{what}: {ends:?}");
+    assert_eq!(setup.called("refund"), 0, "{what}: the call was sent");
+}
+
+/// #425, the first condition of its ruling: what goes downstream does not
+/// change. A number a double cannot hold, and one with a last zero, reach
+/// the server as the client wrote them, though the journal records the
+/// canonical form: live, and once the call waited, was stored, was approved
+/// with `serve` down and was resumed by another `serve`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_001_a_calls_numbers_go_downstream_as_they_were_written() {
+    const GIVEN: &str = r#"{"order":"o-1","rate":1.50,"units":9007199254740993.0}"#;
+    let given = || serde_json::from_str::<Value>(GIVEN).expect("arguments");
+    let setup = Setup::new("code", "0s");
+    let (child, client) = setup.serve().await;
+    let sent = call_tool(&client, Some("c1"), "svc.send", given()).await;
+    assert_ne!(sent["isError"], json!(true), "{sent}");
+    let (run, id) = waiting(&call_tool(&client, Some("c1"), "svc.refund", given()).await);
+    stop(child, client).await;
+    setup.approve(&id).await;
+    let (child, client) = setup.serve().await;
+    let resumed = call_tool(&client, Some("c1"), "svc.refund", given()).await;
+    stop(child, client).await;
+    assert_ne!(resumed["isError"], json!(true), "{run}: {resumed}");
+    for tool in ["send", "refund"] {
+        let received: Vec<String> = setup
+            .svc
+            .requests()
+            .iter()
+            .filter(|r| r.method == "tools/call" && r.tool.as_deref() == Some(tool))
+            .map(|r| r.arguments.as_ref().expect("arguments").to_string())
+            .collect();
+        assert_eq!(received, [GIVEN], "{tool}");
+    }
+}

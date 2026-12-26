@@ -2424,6 +2424,141 @@ mod tests {
         assert!(!error.is_undecodable(), "a store failure: {error}");
     }
 
+    /// The text SQLite holds for each entry of run `run_id`, in order.
+    async fn texts(store: &SqliteStore, run_id: &str) -> Vec<String> {
+        sqlx::query_scalar("SELECT data FROM journal_entries WHERE run_id = ? ORDER BY idx")
+            .bind(run_id)
+            .fetch_all(&store.pool)
+            .await
+            .expect("the stored text")
+    }
+
+    /// A run with one call of `arguments`, given as JSON text, journaled
+    /// over a new store: the call's entry has index 1.
+    async fn journaled(path: &Path, arguments: &str) -> std::sync::Arc<SqliteStore> {
+        let store = std::sync::Arc::new(SqliteStore::open(path).await.expect("store"));
+        let journal = crate::Journal::new(store.clone(), crate::JournalConfig::default());
+        journal
+            .run_started(crate::RunRecord::without_script("run_A").mode("code"))
+            .await;
+        let arguments = serde_json::from_str(arguments).expect("arguments");
+        journal
+            .call(crate::CallRecord::new("run_A", 1, "svc.pay", arguments))
+            .await;
+        journal.flush().await.expect("flush");
+        store
+    }
+
+    /// #425: an entry's stored text is covered byte for byte. A change to
+    /// the text that parses to the same value leaves every hash right, so
+    /// `verify_chain` alone passes it; the read refuses it, as an entry the
+    /// chain cannot be trusted over, says why in words of its own, and
+    /// names the entry's place and nothing it holds. `callgate replay` and
+    /// `runs show` read through the second reader.
+    #[tokio::test]
+    async fn jrn_001_an_entry_whose_text_was_changed_to_the_same_value_is_refused() {
+        type Edit = fn(&str) -> String;
+        let edits: [(&str, Edit); 7] = [
+            ("appended whitespace", |text| format!("{text} ")),
+            ("a repeated key before the real one", |text| {
+                text.replacen('{', r#"{"tool":"svc.zzz","#, 1)
+            }),
+            ("a repeated key in the arguments", |text| {
+                text.replace(r#""memo":"abc""#, r#""memo":"zzz","memo":"abc""#)
+            }),
+            ("a reordered object", |text| {
+                text.replace(r#""memo":"abc","sum":1"#, r#""sum":1,"memo":"abc""#)
+            }),
+            ("1.0 for 1", |text| {
+                text.replace(r#""sum":1"#, r#""sum":1.0"#)
+            }),
+            ("1e0 for 1", |text| {
+                text.replace(r#""sum":1"#, r#""sum":1e0"#)
+            }),
+            ("an escaped character", |text| {
+                text.replace("abc", "\\u0061bc")
+            }),
+        ];
+        for (case, edit) in edits {
+            let dir = tempfile::tempdir().expect("dir");
+            let store =
+                journaled(&dir.path().join("journal.db"), r#"{"memo":"abc","sum":1}"#).await;
+            assert_eq!(
+                store
+                    .entries_decoded("run_A")
+                    .await
+                    .expect("read")
+                    .undecodable,
+                0
+            );
+            let text = texts(&store, "run_A").await.remove(1);
+            let changed = edit(&text);
+            assert_ne!(changed, text, "{case}: nothing was changed");
+            let value: serde_json::Value = serde_json::from_str(&changed).expect(case);
+            assert_eq!(
+                callgate_gate::canonical_json(&value),
+                text,
+                "{case}: not the same value"
+            );
+            sqlx::query("DROP TRIGGER journal_entries_no_update")
+                .execute(&store.pool)
+                .await
+                .expect("drop the trigger");
+            sqlx::query("UPDATE journal_entries SET data = ? WHERE idx = 1")
+                .bind(&changed)
+                .execute(&store.pool)
+                .await
+                .expect("change the text");
+            let read = store.entries_decoded("run_A").await.expect("read");
+            assert_eq!(read.undecodable, 1, "{case}: {read:?}");
+            assert_eq!(read.head.map(|(index, _)| index), Some(1), "{case}");
+            let reader = JournalReader::open(&dir.path().join("journal.db"))
+                .await
+                .expect("reader");
+            for error in [
+                Store::entries(store.as_ref(), "run_A")
+                    .await
+                    .expect_err(case),
+                reader.entries("run_A").await.expect_err(case),
+            ] {
+                assert!(error.is_undecodable(), "{case}: {error}");
+                let said = error.to_string();
+                assert!(
+                    said.contains("entry 1") && said.contains("not the text callgate writes"),
+                    "{case}: {said}"
+                );
+                for held in ["svc.", "memo", "bc", "sum"] {
+                    assert!(!said.contains(held), "{case}: it says {held}: {said}");
+                }
+            }
+        }
+    }
+
+    /// #425, its ruling 3 and the condition "one writer of the text": an
+    /// entry is stored as the canonical JSON its hash covers, whatever form
+    /// its numbers came in and wherever its keys sort. Keys past U+FFFF
+    /// sort by UTF-16 unit there, before U+FFFD, and after it by UTF-8
+    /// byte. The entry is read back and verifies.
+    #[tokio::test]
+    async fn jrn_001_an_entry_is_stored_as_the_text_its_hash_covers() {
+        let dir = tempfile::tempdir().expect("dir");
+        let given = "{\"\u{fffd}\":1,\"\u{1f600}\":2,\"a\":1.50,\"b\":1e3,\
+                     \"c\":9007199254740993.0,\"d\":9007199254740993}";
+        let store = journaled(&dir.path().join("journal.db"), given).await;
+        let stored = texts(&store, "run_A").await;
+        assert_eq!(stored.len(), 2, "{stored:?}");
+        for text in &stored {
+            let value: serde_json::Value = serde_json::from_str(text).expect("JSON");
+            assert_eq!(*text, callgate_gate::canonical_json(&value));
+        }
+        let arguments = "{\"a\":1.5,\"b\":1000,\"c\":9007199254740992,\
+                         \"d\":9007199254740993,\"\u{1f600}\":2,\"\u{fffd}\":1}";
+        assert!(stored[1].contains(arguments), "{}", stored[1]);
+        let entries = Store::entries(store.as_ref(), "run_A").await.expect("read");
+        assert_eq!(entries.len(), 2, "{entries:?}");
+        crate::verify_chain(&entries).expect("the chain verifies");
+    }
+
     /// Condition 2 of the architect's read of #530 (8084980942), and its
     /// head rule (8085005356): SQLite keeps a BLOB in a `TEXT` column, and
     /// text or a BLOB in an `INTEGER` one. A row SQLite returns that does
