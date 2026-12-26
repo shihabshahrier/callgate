@@ -17,7 +17,9 @@ marker, `/etc/callgate-conformance-vm`.
 - Linux x86_64 with KVM: `/dev/kvm`, with your user in the `kvm` group.
 - QEMU (`qemu-system-x86_64`, `qemu-img`) and `cloud-localds` (Ubuntu:
   `qemu-system-x86 qemu-utils cloud-image-utils`).
-  `CONFORMANCE_QEMU` and `CONFORMANCE_QEMU_IMG` name other binaries.
+  `CONFORMANCE_QEMU`, `CONFORMANCE_QEMU_IMG` and `CONFORMANCE_CLOUD_LOCALDS`
+  name other binaries, and `CONFORMANCE_VM_PINS` another pins file (said on
+  stderr when set). The tests set them; a gate run sets none of them.
 - uv, which runs the module on Python 3.12; the suite needs nothing else.
 - A network for the build only. A run has none.
 
@@ -90,12 +92,16 @@ key) reaches the VM. A tracked symlink is refused.
 
 **Disk.** A run reserves 4 GiB for its overlay and results together and
 holds them to it: the host measures both every half second and stops the
-VM past it, with exit 3 and the numbers. A run refuses to start when that
-reserve and its inputs would leave less than 8 GB free. It says the
-overlay's and the results' final sizes before the overlay is deleted.
-`CONFORMANCE_VM_FREE_BYTES` and `CONFORMANCE_VM_RESERVE_BYTES` set these
-figures for the tests; when either is set, the run says so. A gate run sets
-neither.
+VM past it, with exit 3 and the numbers. A directory's own blocks count, as
+a file's do. The results are also held to 100,000 entries, since an empty
+file takes no block but an inode. One check's run wrote 25 entries (26 with the console's copy); a
+whole run writes some thousands. Each measure stops its walk as soon as
+either limit is passed. A run refuses to start when that reserve and its
+inputs would leave less than 8 GB free. It says the overlay's and the
+results' final sizes, and the results' entries, before the overlay is
+deleted. `CONFORMANCE_VM_FREE_BYTES`, `CONFORMANCE_VM_RESERVE_BYTES` and
+`CONFORMANCE_VM_RESERVE_ENTRIES` set these figures for the tests; when one
+is set, the run says so. A gate run sets none of them.
 
 `--dry-run` prints the QEMU command line as JSON and makes nothing.
 
