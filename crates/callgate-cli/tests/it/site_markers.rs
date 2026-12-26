@@ -1135,3 +1135,43 @@ async fn app_001_a_property_named_like_a_position_with_a_cut_literal_makes_a_pla
         "the site with `#1` cut offers what the site with `to` cut does not:\n{item}\n{control}"
     );
 }
+
+// --- EXE-005: the checked path refuses a position first ------------------------------------
+
+/// EXE-005, the checked path (the architect's ruling 8083816106 on #251):
+/// the position script of `app_001_a_position_or_a_mapping_is_never_offered`,
+/// with the checker present, is refused `type_error` before anything runs.
+/// No approval request is made, nothing is sent and no `approval` record is
+/// written. The journal has no `type_check` record, since the script was
+/// checked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exe_005_a_position_is_refused_before_the_plan_preview() {
+    let setup = Setup::new(ASK_EVERY_MARK);
+    let (requests, answer) = setup.requests("svc.mark('k', to='c')\n", &[]).await;
+    assert!(
+        requests.is_empty(),
+        "a request was made: {requests:?}\n{answer}"
+    );
+    let result: rmcp::model::CallToolResult =
+        serde_json::from_value(answer.clone()).expect("a tool result");
+    let answer = callgate_testkit::model::Answer::Result(result);
+    assert_eq!(
+        answer.error_code().as_deref(),
+        Some("type_error"),
+        "{answer:?}"
+    );
+    assert!(
+        answer.text().contains("takes keyword arguments only"),
+        "{}",
+        answer.text()
+    );
+    assert!(setup.received().is_empty(), "{:?}", setup.received());
+    assert!(setup.approval_records().await.is_empty());
+    let entries = journal_entries(setup.path()).await;
+    assert!(
+        !entries
+            .iter()
+            .any(|e| e.kind == callgate_journal::EntryKind::TypeCheck),
+        "the script was checked, so no type_check record: {entries:?}"
+    );
+}
