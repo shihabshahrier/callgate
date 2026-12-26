@@ -7,7 +7,7 @@ callgate sits between AI agents and the tools they call, and it holds the creden
 Do not open a public issue, pull request or discussion for it. Report it privately, one of two ways:
 
 - **GitHub private vulnerability reporting** (preferred): the repository's **Security** tab, then **Report a vulnerability**.
-- **Email:** hey@shahriarlabs.com, with "callgate security" in the subject.
+- **Email:** shihab@shahriarlabs.com, with "callgate security" in the subject.
 
 Please include the commit or version, your operating system, the config with secrets removed, the steps or a proof of concept, and what an attacker gains.
 

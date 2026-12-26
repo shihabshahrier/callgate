@@ -86,7 +86,7 @@ Under D8, this phase ends with the public launch of v0.1. The repository itself 
 
 **Work**
 
-- **Decision D4:** transfer the repository to the `Shahriar-Labs` organization. Making it public is D9, which comes first; when the transfer happens is the owner's to say.
+- **Decision D4:** the repository stays under the owner's account, under the Shahriar Labs name (owner, 2026-12-26). It is not transferred to the `Shahriar-Labs` organization at the switch (D9) or at v0.1; a transfer may follow later, and is the owner's to call. Until then trusted publishing and attestations name `shihabshahrier/callgate` (release.md is brought in line by #538).
 - **Before the repository is made public** (both were due after Phase 5 under D7; under D9 they are due before the switch, with the rest of the checklist on #533):
   - the self-hosted CI runner is removed or restricted to non-fork events, so a fork's pull request cannot run code on the dev box ([testing.md](engineering/testing.md); owner checklist #1);
   - crash issues move to private security advisories, because they carry reproducers for the parsers of untrusted input ([testing.md](engineering/testing.md)).
@@ -155,7 +155,7 @@ Under D8, this phase ends with the public launch of v0.1. The repository itself 
 | D1 | Lead message: governance first or runtime first | End of Phase 0 | Open |
 | D2 | Pull Tier 1 forward if Tier 0 fallback rate > 15% | End of Phase 1 | Open |
 | D3 | Policy language confirmed | End of Phase 2 | Open (proposal in [gate.md](architecture/gate.md)) |
-| D4 | Move to `Shahriar-Labs` (going public is D9) | By the end of Phase 3; the owner says when | Open |
+| D4 | Move to `Shahriar-Labs` | 2026-12-26 | Not now (owner): the repository stays under the owner's account, under the Shahriar Labs name; a transfer may follow later |
 | D5 | Agentic AI Foundation application | Phase 5 | Open |
 | D6 | Finish callgate first, then test it inside BikroyBuddy; gates from Phase 2 on run against the test kit | 2026-11-10 | Decided (owner) |
 | D7 | Build everything to 1.0 before going public; outside-party gate items follow the launch | 2026-11-24 | Replaced by D8 |
