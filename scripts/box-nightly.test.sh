@@ -347,23 +347,26 @@ for setting in BOX_NIGHTLY_FUZZ_SECONDS=abc BOX_NIGHTLY_JOBS=0 BOX_NIGHTLY_MIN_F
     check "$setting is refused with exit 2" is "$status" 2
 done
 
-# The installer's arguments (#540): the repository, then the tracking issue.
+# The installer's arguments (#540, F1 of the architect's read at a9156d86):
+# the reports' repository, the tracking issue, then the source repository.
 # Only the argument check is run here: past it, the installer needs root and
 # the box's users, so it is run only as a user that is not root.
 installer=$scripts/box-nightly-install.sh
 if [ "$(id -u)" = 0 ]; then
     echo "skip the installer's argument check: these tests do not run the installer as root"
 else
-    for args in "" "7" "o/r" "7 o/r" "o 7" "o/r/x 7" "o/r 7x" "o/r 0" "o/r 7 8"; do
+    for args in "" "7" "o/r" "7 o/r" "o 7" "o/r/x 7" "o/r 7x" "o/r 0" "o/r 7 8" "o/r 7" \
+        "o/r 7 s" "o/r 7 s/r/x" "o/r 0 s/r" "o/r 7x s/r" "o 7 s/r" "7 o/r s/r" "o/r 7 s/r x"; do
         read -ra given <<< "$args"
         status=0
         bash "$installer" "${given[@]}" > "$t/install.log" 2>&1 || status=$?
         check "the installer refuses the arguments '$args' with exit 2" is "$status" 2
-        check "and says what it takes ('$args')" has "$t/install.log" "<owner>/<name> <tracking issue number>"
+        check "and says what it takes ('$args')" has "$t/install.log" \
+            "<reports owner>/<name> <tracking issue number> <source owner>/<name>"
     done
     status=0
-    bash "$installer" o/r 7 > "$t/install.log" 2>&1 || status=$?
-    check "the installer takes a repository and an issue, then asks for root" is "$status" 1
+    bash "$installer" o/r 7 s/r > "$t/install.log" 2>&1 || status=$?
+    check "the installer takes the reports' repository, an issue and the source, then asks for root" is "$status" 1
     check "and says so" has "$t/install.log" "run it as root"
 fi
 
