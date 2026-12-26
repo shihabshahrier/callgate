@@ -17,17 +17,23 @@
 # mirror is readable but not writable, and enables the timer. Run it from a
 # checkout of main, and again whenever these files change on main:
 #
-#   sudo scripts/box-nightly-install.sh <tracking issue number>
+#   sudo scripts/box-nightly-install.sh <owner>/<name> <tracking issue number>
+#
+# The report posts crash reproducers, so the repository must be private
+# (#540): before it installs anything, this asks it with ubuntu's gh, as the
+# report does, and refuses any answer but PRIVATE.
 set -euo pipefail
 
 die() {
     echo "box-nightly-install: error: $*" >&2
     exit 1
 }
-if [ $# != 1 ] || ! [[ $1 =~ ^[1-9][0-9]*$ ]]; then
-    echo "usage: sudo $0 <tracking issue number>" >&2
+if [ $# != 2 ] || ! [[ $1 =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || ! [[ $2 =~ ^[1-9][0-9]*$ ]]; then
+    echo "usage: sudo $0 <owner>/<name> <tracking issue number>" >&2
     exit 2
 fi
+gh_repo=$1
+issue=$2
 [ "$(id -u)" = 0 ] || die "run it as root (sudo)"
 [ "$(getent passwd ghrunner | cut -d: -f6)" = /home/ghrunner ] ||
     die "there is no ghrunner user with the home /home/ghrunner (the nightly's user)"
@@ -40,6 +46,10 @@ for tool in git jq python3 gh flock curl sha256sum; do
 done
 runuser -u ubuntu -- gh auth status > /dev/null 2>&1 ||
     die "ubuntu's gh is not logged in, so the report could not post"
+visibility=$(runuser -u ubuntu -- timeout 120 gh repo view "$gh_repo" --json visibility --jq .visibility 2> /dev/null) ||
+    visibility=""
+[ "$visibility" = PRIVATE ] ||
+    die "$gh_repo is not a private repository, or gh did not say it is; the report posts only to a private one"
 source=$(cd "$(dirname "$0")" && pwd)
 as_ghrunner() {
     runuser -u ghrunner -- env -i HOME=/home/ghrunner PATH=/usr/local/bin:/usr/bin:/bin \
@@ -49,7 +59,7 @@ as_ghrunner() {
 install -d -m 755 /usr/local/libexec/callgate-nightly /etc/callgate-nightly
 install -m 755 "$source/box-nightly.sh" /usr/local/libexec/callgate-nightly/box-nightly.sh
 install -m 644 "$source/box-nightly-report.py" /usr/local/libexec/callgate-nightly/box-nightly-report.py
-printf 'BOX_NIGHTLY_ISSUE=%s\n' "$1" > /etc/callgate-nightly/env.new
+printf 'BOX_NIGHTLY_ISSUE=%s\nBOX_NIGHTLY_GH_REPO=%s\n' "$issue" "$gh_repo" > /etc/callgate-nightly/env.new
 chmod 644 /etc/callgate-nightly/env.new
 mv /etc/callgate-nightly/env.new /etc/callgate-nightly/env
 
@@ -108,7 +118,7 @@ if [ ! -d /srv/git/callgate.git ]; then
     install -d -m 755 /srv/git
     install -d -o ubuntu -g ubuntu -m 755 /srv/git/callgate.git
     runuser -u ubuntu -- env HOME=/home/ubuntu GIT_TERMINAL_PROMPT=0 \
-        git clone --quiet --bare https://github.com/shihabshahrier/callgate.git /srv/git/callgate.git
+        git clone --quiet --bare "https://github.com/$gh_repo.git" /srv/git/callgate.git
 fi
 
 install -m 644 "$source"/systemd/callgate-nightly.service "$source"/systemd/callgate-nightly-mirror.service \
@@ -127,4 +137,4 @@ echo "checked: as ghrunner, gh is not logged in, ubuntu's login is unreadable, a
 
 systemctl enable --now callgate-nightly.timer
 systemctl list-timers callgate-nightly.timer --no-pager
-echo "A run now: sudo systemctl start --no-block callgate-nightly.service (its summary follows on #$1)"
+echo "A run now: sudo systemctl start --no-block callgate-nightly.service (its summary follows on $gh_repo#$issue)"
