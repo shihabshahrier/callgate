@@ -76,7 +76,8 @@ impl Setup {
                                    "properties": {"to": {"type": "string"},
                                                   "card": {"type": "string"},
                                                   "note": {"type": "string"},
-                                                  "path": {"type": "string"}}}})
+                                                  "path": {"type": "string"},
+                                                  "pin-code": {"type": "string"}}}})
         };
         let tools: Vec<Value> = [
             "look",
@@ -110,7 +111,7 @@ impl Setup {
         );
         let config = format!(
             "version = 1\n\n[expose]\nmode = \"code\"\n\n\
-             [journal]\nstore = {journal:?}\nredact = [\"args.card\"]\n\n\
+             [journal]\nstore = {journal:?}\nredact = [\"args.card\", \"args.pin-code\"]\n\n\
              [secrets]\nbackend = \"file\"\nfile = {secrets:?}\n\n\
              [approvals]\nchannels = [\"terminal\"]\n\n\
              [server.bank]\ncommand = {command:?}\nargs = {args:?}\n{POLICY}",
@@ -652,29 +653,56 @@ async fn jrn_001_a_refused_sites_record_holds_no_secret() {
 
 /// Criterion 6 for arguments that have no name (#403): a position and a
 /// `**mapping` are recorded apart from the keywords, each redacted as they
-/// are, and a site with one is never literal.
+/// are, and a site with one is never literal. By #512's rule a position is
+/// redacted as the property its tool's stub names for its place, and a
+/// mapping's key also as the property the stub renames: `pay`'s first
+/// parameter is `card`, and `pin_code` is `pin-code`. The script escapes
+/// each secret's first character, so its own text, which the journal keeps,
+/// holds neither: no entry of the run does.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn jrn_001_a_refused_sites_positions_hold_no_secret() {
     let setup = Setup::new();
-    let card = "4111-2222-3333-4444";
+    let (card, pin) = ("hunter-in-a-position", "hunter-by-a-key");
     setup
         .run(&format!(
-            "bank.pay('key {APPROVAL_KEY}', {{'card': '{card}'}}, to='mallory', \
-             **{{'card': '{card}'}})\n"
+            "bank.pay('\\x68{}', 'key {APPROVAL_KEY}', to='mallory', \
+             **{{'pin_code': '\\x68{}', 'memo': 'rent'}})\n",
+            &card[1..],
+            &pin[1..],
         ))
         .await;
     let (_, entries) = the_run(&setup).await;
     let sites = refused_sites(&entries);
     assert_eq!(sites.len(), 1, "{sites:?}");
     let text = sites[0].to_string();
-    assert!(!text.contains(card), "the card: {text}");
     for (kind, data) in &entries {
         let data = data.to_string();
-        assert!(!data.contains(APPROVAL_KEY), "a loaded secret in {kind}");
+        for (what, secret) in [
+            ("a loaded secret", APPROVAL_KEY),
+            ("the card, a position", card),
+            ("the pin, under a mapping's key", pin),
+        ] {
+            assert!(!data.contains(secret), "{what} in {kind}: {data}");
+        }
     }
-    let count = |key: &str| sites[0][key].as_array().map(Vec::len);
-    assert_eq!(count("positional"), Some(2), "{text}");
-    assert_eq!(count("mapping"), Some(1), "{text}");
+    let shown = |key: &str| {
+        let entries = sites[0][key].as_array().expect("entries");
+        let values: Vec<Value> = entries.iter().map(|entry| entry["value"].clone()).collect();
+        values
+    };
+    assert_eq!(
+        shown("positional"),
+        [
+            json!("[redacted]"),
+            json!("key [REDACTED:callgate.approval-key]")
+        ],
+        "{text}"
+    );
+    assert_eq!(
+        shown("mapping"),
+        [json!({"memo": "rent", "pin_code": "[redacted]"})],
+        "{text}"
+    );
     assert_eq!(sites[0]["arguments"]["to"], "mallory", "{text}");
     assert_eq!(sites[0]["literal"], false, "{text}");
     assert_eq!(sites[0]["redacted"], true, "{text}");
