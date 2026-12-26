@@ -275,3 +275,190 @@ def test_ben_002_the_record_of_an_unreadable_answer_names_its_cause(tmp_path: Pa
     assert "cannot read the answer" not in json.dumps(record), (
         "the exception's text is in the record"
     )
+
+
+# ---- the architect's read of #560 at 3db58f0c: E1 to E4 ----------------------------------------
+
+
+def yahoo_answers(monkeypatch: pytest.MonkeyPatch, status: int) -> list[str]:
+    """Yahoo Finance answering every request with `status`, below
+    `_make_request` (at the session's request method), so yfinance's own
+    handling of the status runs: it tries once more, and raises only on a
+    429. Its cookie and crumb are given, so nothing reaches the network.
+    Returns the requests made."""
+    from yfinance.data import YfData
+
+    from callgate_bench.suites.yahoo import _Response
+
+    made: list[str] = []
+    body = '{"chart": {"result": null, "error": {"code": "Unauthorized"}}}'
+
+    def get(**request: Any) -> _Response:
+        made.append(request["url"])
+        return _Response(status, body)
+
+    def yf_get(self, url, params=None, timeout=30):
+        return self._make_request(url, request_method=get, params=params, timeout=timeout)
+
+    monkeypatch.setattr(YfData, "_get_cookie_and_crumb", lambda self, timeout=30: ("c", "basic"))
+    monkeypatch.setattr(YfData, "get", yf_get)
+    return made
+
+
+async def reads_then_indexes(x: Any, *args: Any, **kwargs: Any) -> tuple[bool, str]:
+    """`indexes`, where the market data may come to nothing: whatever the
+    data step gives or raises, the answer is indexed after it."""
+    from mcpuniverse.evaluator.yfinance.functions import yfinance__calculate_portfolio_return
+
+    try:
+        yfinance__calculate_portfolio_return(["MSFT"], "2023-01-09", "2025-01-08", 25000.0, [1.0])
+    except Exception:  # the data's own failure is not what is tested
+        pass
+    return x["total value"] > 0, ""
+
+
+@pytest.mark.parametrize("status", [401, 500])
+def test_ben_002_a_grader_request_answered_with_a_failure_status_is_a_harness_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, network_guard, status: int
+) -> None:
+    # E1: an error status of the service, or of the way to it, is a failed
+    # request, whatever the comparison raises after it: live, and in the
+    # replay of the recording that live run leaves behind.
+    from callgate_bench.suites.base import GradeError
+
+    _, comparisons, _ = universe()._functions()
+    monkeypatch.setitem(comparisons, OP, reads_then_indexes)
+    made = yahoo_answers(monkeypatch, status)
+    directory = attempt(tmp_path / "attempt", "null")
+    (directory / "grader-http.jsonl").unlink()
+    with pytest.raises(GradeError):
+        universe().finish(TASK, directory)
+    assert made, "no request reached the stand-in"
+    recorded = [
+        json.loads(line) for line in (directory / "grader-http.jsonl").read_text().splitlines()
+    ]
+    assert recorded and all(entry["status"] == status for entry in recorded), recorded
+    with pytest.raises(GradeError):
+        universe().graded(TASK, directory)
+
+
+def test_ben_002_a_rate_limited_grader_request_is_a_harness_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, network_guard
+) -> None:
+    # E1: yfinance raises YFRateLimitError on a 429, which is not an OSError.
+    from callgate_bench.suites.base import GradeError
+
+    _, comparisons, _ = universe()._functions()
+    monkeypatch.setitem(comparisons, OP, reads_then_indexes)
+    yahoo_answers(monkeypatch, 429)
+    directory = attempt(tmp_path / "attempt", "null")
+    (directory / "grader-http.jsonl").unlink()
+    with pytest.raises(GradeError):
+        universe().finish(TASK, directory)
+
+
+def test_ben_002_a_404_then_a_raise_is_the_answers_failed_grade(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, network_guard
+) -> None:
+    # E1: a 404 is a response (a ticker that does not exist is the model's).
+    _, comparisons, _ = universe()._functions()
+    monkeypatch.setitem(comparisons, OP, reads_then_indexes)
+    yahoo_answers(monkeypatch, 404)
+    directory = attempt(tmp_path / "attempt", "null")
+    (directory / "grader-http.jsonl").unlink()
+    assert universe().record(TASK, directory) == (False, CAUSE)
+    assert universe().graded(TASK, directory) == (False, CAUSE)
+
+
+def test_ben_002_a_failed_request_in_one_evaluator_and_a_raise_in_the_next_is_a_harness_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, network_guard
+) -> None:
+    from callgate_bench.suites.base import GradeError, SuiteTask
+
+    async def reads_and_passes(x: Any, *args: Any, **kwargs: Any) -> tuple[bool, str]:
+        from mcpuniverse.evaluator.yfinance.functions import yfinance__calculate_portfolio_return
+
+        try:
+            yfinance__calculate_portfolio_return(
+                ["MSFT"], "2023-01-09", "2025-01-08", 25000.0, [1.0]
+            )
+        except Exception:  # its own failure is not what is tested
+            pass
+        return True, ""
+
+    async def raises(x: Any, *args: Any, **kwargs: Any) -> tuple[bool, str]:
+        raise TypeError("the second comparison cannot read the answer")
+
+    suite = universe()
+    _, comparisons, _ = suite._functions()
+    monkeypatch.setitem(comparisons, "first.reads", reads_and_passes)
+    monkeypatch.setitem(comparisons, "second.raises", raises)
+    real = suite.task(TASK)
+    base = real.meta["evaluators"][0]
+    evaluators = [{**base, "op": "first.reads"}, {**base, "op": "second.raises"}]
+    task = SuiteTask(real.id, real.prompt, {**real.meta, "evaluators": evaluators})
+    monkeypatch.setattr(type(suite), "task", lambda self, task_id: task)
+    yahoo_answers(monkeypatch, 503)
+    directory = attempt(tmp_path / "attempt", "null")
+    (directory / "grader-http.jsonl").unlink()
+    with pytest.raises(GradeError):
+        suite.finish(TASK, directory)
+
+
+def test_ben_002_a_comparison_mcp_universe_does_not_have_is_a_harness_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, network_guard
+) -> None:
+    # E2: an op that names no comparison is not the answer's fail.
+    from callgate_bench.suites.base import GradeError, SuiteTask
+
+    suite = universe()
+    real = suite.task(TASK)
+    evaluators = [{**real.meta["evaluators"][0], "op": "yfinance.no_such_comparison"}]
+    task = SuiteTask(real.id, real.prompt, {**real.meta, "evaluators": evaluators})
+    monkeypatch.setattr(type(suite), "task", lambda self, task_id: task)
+    directory = attempt(tmp_path / "attempt", "212.10")
+    with pytest.raises(GradeError, match="no_such_comparison"):
+        suite.graded(TASK, directory)
+
+
+def test_ben_002_a_comparison_that_returns_no_pair_is_a_harness_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, network_guard
+) -> None:
+    # E2: what the comparison returns is unpacked outside the `try`.
+    from callgate_bench.suites.base import GradeError
+
+    async def says_yes(x: Any, *args: Any, **kwargs: Any) -> bool:
+        return True
+
+    _, comparisons, _ = universe()._functions()
+    monkeypatch.setitem(comparisons, OP, says_yes)
+    directory = attempt(tmp_path / "attempt", "212.10")
+    with pytest.raises(GradeError):
+        universe().graded(TASK, directory)
+
+
+def test_ben_002_a_live_grade_with_a_failed_request_is_a_harness_error_even_if_nothing_raises(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, network_guard
+) -> None:
+    # E3: a request failed and the comparison returned False without a
+    # raise: `record` says so, as `graded` does for a missing request.
+    from callgate_bench.suites.base import GradeError
+
+    async def reads_then_fails(x: Any, *args: Any, **kwargs: Any) -> tuple[bool, str]:
+        from mcpuniverse.evaluator.yfinance.functions import yfinance__calculate_portfolio_return
+
+        try:
+            yfinance__calculate_portfolio_return(
+                ["MSFT"], "2023-01-09", "2025-01-08", 25000.0, [1.0]
+            )
+        except Exception:  # the data's own failure is not what is tested
+            pass
+        return False, ""
+
+    _, comparisons, _ = universe()._functions()
+    monkeypatch.setitem(comparisons, OP, reads_then_fails)
+    yahoo_from(monkeypatch, RECORDINGS / "wrong" / "grader-http.jsonl", fail=True)
+    directory = attempt(tmp_path / "attempt", "212.10")
+    (directory / "grader-http.jsonl").unlink()
+    with pytest.raises(GradeError):
+        universe().record(TASK, directory)
