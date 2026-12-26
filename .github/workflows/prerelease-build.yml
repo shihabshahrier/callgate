@@ -39,6 +39,10 @@ jobs:
       # (xtask/src/package.rs) into target/package-check/cargo/package.
       - name: cargo xtask package --check
         run: cargo xtask package --check
+      # #451: every archive a job uploads is verified first, with the
+      # predicate `package --check` uses.
+      - name: Verify the crate packages
+        run: cargo xtask package verify target/package-check/cargo/package/*.crate
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: crates
@@ -121,6 +125,10 @@ jobs:
           npm install --no-audit --no-fund --offline
           npx --offline callgate --version
           npx --offline callgate check ../smoke.toml
+      # The bare binary stays inside the workflow (#451, ruling 5); the
+      # tarballs are what is published.
+      - name: Verify the npm packages
+        run: cargo xtask package verify dist/shahriar-labs-callgate-*.tgz dist/callgate-*.tgz
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: binary-${{ matrix.platform }}
@@ -172,6 +180,10 @@ jobs:
         run: |
           rustup target add "$TARGET"
           .github/scripts/stage-schema-worker.sh "$TARGET"
+      # pyproject.toml's license-files names it (#451, ruling 4); the
+      # container sees the checkout, so one copy serves every platform.
+      - name: Stage THIRD-PARTY-NOTICES for the wheel
+        run: cp THIRD-PARTY-NOTICES crates/callgate-cli/THIRD-PARTY-NOTICES
       # Linux wheels build in the manylinux container, so pip on older glibc accepts them.
       - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
@@ -195,6 +207,10 @@ jobs:
           done
           printf 'version = 1\n\n[server.echo]\ncommand = "echo-mcp-server"\n' > smoke.toml
           $RUN "$bin/callgate" check smoke.toml
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - name: Verify the wheel
+        run: cargo xtask package verify dist/*.whl
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: wheel-${{ matrix.platform }}
@@ -211,6 +227,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # pyproject.toml's license-files names it (#451), so a wheel built
+      # from the sdist carries it too.
+      - name: Stage THIRD-PARTY-NOTICES for the sdist
+        run: cp THIRD-PARTY-NOTICES crates/callgate-cli/THIRD-PARTY-NOTICES
       - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
         with:
           maturin-version: "1.16.0"
@@ -223,6 +243,8 @@ jobs:
           python3 -m venv venv
           venv/bin/python -m pip install dist/*.tar.gz
           venv/bin/callgate --version
+      - name: Verify the sdist
+        run: cargo xtask package verify dist/*.tar.gz
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sdist

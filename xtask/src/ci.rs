@@ -209,7 +209,7 @@ fn steps(base: &str, head: &str, xtask: &str, bench: bool, zizmor_online: bool) 
         // Advisories are their own job (#343).
         command(
             "cargo-deny",
-            minutes(10),
+            minutes(20),
             "cargo",
             &["deny", "--locked", "check", "bans", "licenses", "sources"],
             None,
@@ -217,7 +217,7 @@ fn steps(base: &str, head: &str, xtask: &str, bench: bool, zizmor_online: bool) 
         ),
         command(
             "cargo-deny: the worker's dependency allowlist",
-            minutes(10),
+            minutes(20),
             "cargo",
             &["xtask", "worker-deps"],
             None,
@@ -225,7 +225,7 @@ fn steps(base: &str, head: &str, xtask: &str, bench: bool, zizmor_online: bool) 
         ),
         command(
             "cargo-deny: the type checker's dependency allowlist",
-            minutes(10),
+            minutes(20),
             "cargo",
             &["xtask", "typecheck-deps"],
             None,
@@ -233,9 +233,19 @@ fn steps(base: &str, head: &str, xtask: &str, bench: bool, zizmor_online: bool) 
         ),
         command(
             "cargo-deny: no jsonschema outside the schema worker",
-            minutes(10),
+            minutes(20),
             "cargo",
             &["xtask", "schema-deps"],
+            None,
+            &[],
+        ),
+        // #451: needs cargo-about 0.9.3 on the PATH (RUNNER_SETUP installs it
+        // on a runner).
+        command(
+            "cargo-deny: THIRD-PARTY-NOTICES is current",
+            minutes(20),
+            "cargo",
+            &["xtask", "package", "notices", "--check"],
             None,
             &[],
         ),
@@ -847,6 +857,8 @@ mod tests {
         ".github/scripts/ci-target.sh",
         "rustup toolchain install nightly-2026-10-31 --profile minimal",
         "cargo +nightly-2026-10-31 install --locked cargo-fuzz@0.13.2",
+        "cargo install --locked cargo-about --version 0.9.3",
+        "cargo fetch --locked",
     ];
 
     /// The shell block of `ci.yml`'s pending-snapshot step, which

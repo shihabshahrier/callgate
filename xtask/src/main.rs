@@ -13,6 +13,7 @@ mod check_fuzz;
 mod ci;
 mod conformance;
 mod join_errors;
+mod notices;
 mod oracle;
 mod package;
 mod protected_diff;
@@ -66,6 +67,14 @@ commands:
                                          export-calls) with callgate's allow decisions (I1)
   package --check                        build and validate the crates.io, PyPI and npm
                                          packages without publishing anything
+  package verify <artifact>...           check that each built artifact (.crate, wheel,
+                                         sdist, npm tarball) holds the license files its
+                                         kind keeps, and THIRD-PARTY-NOTICES where a binary
+                                         is (#451)
+  package notices [--check]              write THIRD-PARTY-NOTICES with cargo-about from
+                                         Cargo.lock and about.toml; --check compares it
+                                         with the committed file and names the crates
+                                         that differ (#451)
   npm-platform <name> <binary> <out-dir> write the npm platform package for <name>
                                          (for example linux-x64) with <binary> and the
                                          callgate-worker beside it in it
@@ -111,6 +120,11 @@ fn main() -> ExitCode {
         ["mcp-conformance"] => conformance::run(&workspace_root()),
         ["oracle-diff", cases, out] => oracle::run(&workspace_root(), cases, out),
         ["package", "--check"] => package::check(&workspace_root()),
+        ["package", "verify", artifacts @ ..] if !artifacts.is_empty() => {
+            package::verify(&workspace_root(), artifacts)
+        }
+        ["package", "notices"] => notices::run(&workspace_root(), false),
+        ["package", "notices", "--check"] => notices::run(&workspace_root(), true),
         ["protected-diff"] => protected_diff::run(
             &workspace_root(),
             protected_diff::CASES,

@@ -150,7 +150,7 @@ impl NpmPlatform {
             "os": [self.os],
             "cpu": [self.cpu],
             // npm adds LICENSE by itself, once there is one (O1).
-            "files": ["bin/", "README.md", "NOTICE", "licenses/"],
+            "files": ["bin/", "README.md", "NOTICE", "licenses/", THIRD_PARTY_NOTICES],
             "preferUnplugged": true,
             "publishConfig": { "access": "public" },
         })
@@ -239,9 +239,10 @@ pub fn npm_platform(root: &Path, name: &str, binary: &Path, out: &Path) -> ExitC
 }
 
 /// Writes `platform`'s package into `out` with the license files of the
-/// repository at `root` (ADR-020): `binary` as its `callgate`, and
-/// the `callgate-worker` and `callgate-schema-worker` beside `binary` as its
-/// workers, and the `callgate-typecheck` beside it, all in `bin/`.
+/// repository at `root` (ADR-020) and its `THIRD-PARTY-NOTICES` (#451): `binary`
+/// as its `callgate`, and the `callgate-worker` and `callgate-schema-worker`
+/// beside `binary` as its workers, and the `callgate-typecheck` beside it, all
+/// in `bin/`.
 fn write_platform_package(
     root: &Path,
     platform: &NpmPlatform,
@@ -267,8 +268,11 @@ fn write_platform_package(
         }
     }
     // NOTICE, each license text it names, and LICENSE once the root has
-    // it (ADR-020; answer 2 on #315): all present, or there is no package.
-    let license_files = required_license_files(root);
+    // it (ADR-020; answer 2 on #315), and the third-party notices of the
+    // binaries it holds (#451, ruling 2): all present, or there is no
+    // package.
+    let mut license_files = required_license_files(root);
+    license_files.push(THIRD_PARTY_NOTICES.to_owned());
     for file in &license_files {
         if !root.join(file).is_file() {
             return Err(std::io::Error::new(
@@ -383,6 +387,16 @@ pub fn check(root: &Path) -> ExitCode {
     step(
         "schema worker staged for the wheel",
         stage_schema_worker(root),
+    );
+    // The wheel and the sdist take THIRD-PARTY-NOTICES as a license file
+    // (#451, ruling 4): staged beside pyproject.toml, never committed there.
+    step(
+        "THIRD-PARTY-NOTICES staged for the wheel and the sdist",
+        fs::copy(
+            root.join(THIRD_PARTY_NOTICES),
+            root.join("crates/callgate-cli").join(THIRD_PARTY_NOTICES),
+        )
+        .is_ok(),
     );
     let wheel_built = run(maturin(root)
         .args(["build", "--release", "--locked", "-m"])
@@ -639,11 +653,26 @@ fn directory_of<'a>(path: &'a str, file: &str) -> Option<&'a str> {
 /// file listing `names`, in the order of `wanted`. A file of that path
 /// anywhere else in the artifact does not count.
 fn missing_files(kind: Artifact, names: &str, wanted: &[String]) -> Vec<String> {
-    let paths: Vec<&str> = names
+    let paths = listing_paths(names);
+    wanted
+        .iter()
+        .filter(|file| kept_copies(kind, &paths, file).is_empty())
+        .cloned()
+        .collect()
+}
+
+/// The paths of a file listing, one per line, without blank lines.
+fn listing_paths(names: &str) -> Vec<&str> {
+    names
         .lines()
         .map(str::trim_end)
         .filter(|path| !path.is_empty())
-        .collect();
+        .collect()
+}
+
+/// The paths among `paths`, an artifact's listing, that are `file` where an
+/// artifact of `kind` keeps license files.
+fn kept_copies<'a>(kind: Artifact, paths: &[&'a str], file: &str) -> Vec<&'a str> {
     // The artifact's one top directory: `<name>-<version>/` or the like.
     let top = |dir: &str| !dir.is_empty() && !dir.contains('/');
     let keeps = |dir: &str| match kind {
@@ -659,14 +688,10 @@ fn missing_files(kind: Artifact, names: &str, wanted: &[String]) -> Vec<String> 
                     .any(|path| path.strip_suffix("/pyproject.toml") == Some(dir))
         }
     };
-    wanted
+    paths
         .iter()
-        .filter(|file| {
-            !paths
-                .iter()
-                .any(|path| directory_of(path, file).is_some_and(keeps))
-        })
-        .cloned()
+        .copied()
+        .filter(|path| directory_of(path, file).is_some_and(keeps))
         .collect()
 }
 
@@ -939,63 +964,274 @@ fn license_copy_problems(root: &Path) -> Vec<String> {
     problems
 }
 
-// --- #451: the verifier, the third-party notices and their generator ----------------------
+// --- #451: the verifier --------------------------------------------------------------------
 //
-// The rulings on #451 (issuecomment-8087495327). The bodies are the
-// builder's; each stub keeps the tests compiling until then, and is
-// `cfg(test)` only until `package verify` and `package notices` use it.
+// The rulings on #451 (issuecomment-8087495327). The third-party notices and
+// their generator are `notices.rs`'s.
+
+#[cfg(test)]
+use crate::notices::{crate_license_problems, notices_problems, taken_under};
+
+/// The file of the third-party notices (#451, ruling 1): committed once, at
+/// the repository root, and staged into every artifact that holds a binary.
+pub const THIRD_PARTY_NOTICES: &str = "THIRD-PARTY-NOTICES";
+
+/// The largest file `verify` reads out of an archive to compare it.
+const VERIFY_READ_LIMIT: u64 = 16 * 1024 * 1024;
+
+/// Reads an archive for `verify`: prints a JSON object with its file
+/// listing (`names`) and, in hex, the bytes of each `THIRD-PARTY-NOTICES`
+/// in it and of an npm package's `package/package.json` (`files`). A zip
+/// (a wheel) or a tar.gz (the rest); Python reads both without another
+/// dependency here.
+const READ_ARCHIVE: &str = r#"
+import json, sys, tarfile, zipfile
+path, limit = sys.argv[1], int(sys.argv[2])
+def wanted(name):
+    return name.rsplit("/", 1)[-1] == "THIRD-PARTY-NOTICES" or name == "package/package.json"
+names, files = [], {}
+if zipfile.is_zipfile(path):
+    with zipfile.ZipFile(path) as archive:
+        for info in archive.infolist():
+            names.append(info.filename)
+            if wanted(info.filename) and not info.is_dir():
+                if info.file_size > limit:
+                    sys.exit(info.filename + " is too large to compare")
+                files[info.filename] = archive.read(info).hex()
+else:
+    with tarfile.open(path) as archive:
+        for member in archive.getmembers():
+            names.append(member.name)
+            if wanted(member.name) and member.isfile():
+                if member.size > limit:
+                    sys.exit(member.name + " is too large to compare")
+                files[member.name] = archive.extractfile(member).read().hex()
+json.dump({"names": names, "files": files}, sys.stdout)
+"#;
+
+/// What `verify` reads of an archive: its listing, and the files
+/// [`READ_ARCHIVE`] takes out of it, by their path in the archive.
+struct ArchiveContents {
+    names: Vec<String>,
+    files: std::collections::BTreeMap<String, Vec<u8>>,
+}
+
+/// `text` as bytes, two hex digits each.
+fn from_hex(text: &str) -> Option<Vec<u8>> {
+    let digits = text.as_bytes();
+    if digits.len() % 2 != 0 {
+        return None;
+    }
+    digits
+        .chunks(2)
+        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok())
+        .collect()
+}
+
+/// The Python that reads archives for `package verify`: `python3`, or
+/// `python` where there is no `python3` (the Windows release runner).
+fn python() -> Command {
+    static NAME: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+    let name = NAME.get_or_init(|| {
+        let runs = |name: &str| {
+            Command::new(name)
+                .args([
+                    "-I",
+                    "-c",
+                    "import sys; sys.exit(sys.version_info < (3, 9))",
+                ])
+                .output()
+                .is_ok_and(|output| output.status.success())
+        };
+        if runs("python3") || !runs("python") {
+            "python3"
+        } else {
+            "python"
+        }
+    });
+    Command::new(name)
+}
+
+/// The archive at `path`, read by [`READ_ARCHIVE`]; `None` when it is not
+/// a zip or a tar Python can read.
+fn read_archive(path: &Path) -> Option<ArchiveContents> {
+    let output = python()
+        .args(["-I", "-c", READ_ARCHIVE])
+        .arg(path)
+        .arg(VERIFY_READ_LIMIT.to_string())
+        .output()
+        .ok()
+        .filter(|output| output.status.success())?;
+    let read: Value = serde_json::from_slice(&output.stdout).ok()?;
+    let names = read["names"]
+        .as_array()?
+        .iter()
+        .map(|name| name.as_str().map(str::to_owned))
+        .collect::<Option<Vec<_>>>()?;
+    let mut files = std::collections::BTreeMap::new();
+    for (name, hex) in read["files"].as_object()? {
+        files.insert(name.clone(), from_hex(hex.as_str()?)?);
+    }
+    Some(ArchiveContents { names, files })
+}
+
+/// Whether `head`, a file's first bytes, starts an executable: ELF,
+/// Mach-O (either byte order, 32 or 64 bits, or universal) or PE.
+fn is_executable(head: &[u8]) -> bool {
+    const MAGIC: [&[u8]; 7] = [
+        b"\x7fELF",
+        b"\xfe\xed\xfa\xce",
+        b"\xfe\xed\xfa\xcf",
+        b"\xce\xfa\xed\xfe",
+        b"\xcf\xfa\xed\xfe",
+        b"\xca\xfe\xba\xbe",
+        b"MZ",
+    ];
+    MAGIC.iter().any(|magic| head.starts_with(magic))
+}
+
+/// Where an artifact of `kind` keeps its license files, for a failure.
+fn where_kept(kind: Artifact) -> &'static str {
+    match kind {
+        Artifact::Crate => "under its top directory",
+        Artifact::Wheel => "in its .dist-info/licenses/",
+        Artifact::Sdist => "under its top directory or beside its pyproject.toml",
+        Artifact::Npm => "at the package's root (package/)",
+    }
+}
 
 /// #451, criterion 1: what the artifact at `path` lacks, for
 /// `cargo xtask package verify`, with the predicate `check` uses
 /// ([`missing_files`] by the artifact's kind): each file of
 /// [`required_license_files`] where its kind keeps license files, and in an
-/// artifact that holds a binary (a wheel, an npm platform package, a release
-/// archive) a `THIRD-PARTY-NOTICES` byte-equal to the root's. Each failure
-/// names the artifact and the file. An artifact it cannot read, or one it
-/// does not know, is one failure naming it; a bare executable is one failure
-/// saying it is not a publishable artifact. Empty when nothing is missing.
-#[cfg(test)]
+/// artifact that holds a binary (a wheel, an npm platform package) a
+/// `THIRD-PARTY-NOTICES` byte-equal to the root's. The kind comes from the
+/// file name: `.crate`, `.whl`, `.tar.gz` (an sdist) and `.tgz` (an npm
+/// package, a platform package when its `package.json` names an `os` or a
+/// `cpu`). Each failure names the artifact and the file. An artifact it
+/// cannot read, or one it does not know, is one failure naming it; a bare
+/// executable is one failure saying it is not a publishable artifact.
+/// Empty when nothing is missing.
 fn verify_failures(root: &Path, path: &Path) -> Vec<String> {
-    let _ = (root, path);
-    todo!("#451, criterion 1: the builder's")
+    use std::io::Read;
+    let shown = path.display().to_string();
+    let mut head = Vec::new();
+    if let Err(error) = fs::File::open(path).and_then(|file| file.take(4).read_to_end(&mut head)) {
+        return vec![format!("{shown}: cannot read it: {error}")];
+    }
+    if is_executable(&head) {
+        return vec![format!(
+            "{shown} is a bare executable, not a publishable artifact: a binary is published \
+             only inside an archive that holds the license files (#451, ruling 5)"
+        )];
+    }
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let kind = if name.ends_with(".crate") {
+        Artifact::Crate
+    } else if name.ends_with(".whl") {
+        Artifact::Wheel
+    } else if name.ends_with(".tgz") {
+        Artifact::Npm
+    } else if name.ends_with(".tar.gz") {
+        Artifact::Sdist
+    } else {
+        return vec![format!(
+            "{shown}: not an artifact `package verify` knows: a .crate, a wheel (.whl), \
+             an sdist (.tar.gz) or an npm package (.tgz)"
+        )];
+    };
+    let Some(contents) = read_archive(path) else {
+        return vec![format!("{shown}: cannot read it as a zip or a tar.gz")];
+    };
+    // An npm tarball holds the package under `package/`.
+    let prefix = if kind == Artifact::Npm {
+        "package/"
+    } else {
+        ""
+    };
+    let names: Vec<&str> = contents
+        .names
+        .iter()
+        .filter_map(|name| name.strip_prefix(prefix))
+        .filter(|name| !name.is_empty())
+        .collect();
+    let binary = match kind {
+        Artifact::Wheel => true,
+        Artifact::Crate | Artifact::Sdist => false,
+        Artifact::Npm => {
+            let manifest = contents
+                .files
+                .get("package/package.json")
+                .and_then(|bytes| serde_json::from_slice::<Value>(bytes).ok());
+            let Some(manifest) = manifest.filter(Value::is_object) else {
+                return vec![format!(
+                    "{shown} has no package/package.json that can be read"
+                )];
+            };
+            manifest.get("os").is_some() || manifest.get("cpu").is_some()
+        }
+    };
+    let mut wanted = required_license_files(root);
+    if binary {
+        wanted.push(THIRD_PARTY_NOTICES.to_owned());
+    }
+    let mut failures = Vec::new();
+    for file in &wanted {
+        if kept_copies(kind, &names, file).is_empty() {
+            failures.push(format!("{shown} has no {file} {}", where_kept(kind)));
+        }
+    }
+    if binary {
+        let copies = kept_copies(kind, &names, THIRD_PARTY_NOTICES);
+        if !copies.is_empty() {
+            match fs::read(root.join(THIRD_PARTY_NOTICES)) {
+                Err(error) => failures.push(format!(
+                    "{shown}: cannot read the repository's {THIRD_PARTY_NOTICES} to compare \
+                     its copy with: {error}"
+                )),
+                Ok(original) => {
+                    for copy in copies {
+                        let member = format!("{prefix}{copy}");
+                        if contents.files.get(&member) != Some(&original) {
+                            failures.push(format!(
+                                "{shown}: its {member} differs from the repository's \
+                                 {THIRD_PARTY_NOTICES}: stage the root's file again"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    failures
 }
 
-/// #451, criterion 2: what makes `notices`, the text of
-/// `THIRD-PARTY-NOTICES`, untrue of `closure`, the `(name, version)` of
-/// every crate in the closure of the shipped binaries: a crate of the
-/// closure with no index line, an index line for a crate or version not in
-/// it, an index line given twice, and index lines out of order (crate name,
-/// then version). An index line is `<name> <version>, under <license>`,
-/// one per crate. Each problem names the crate and version it is about.
-#[cfg(test)]
-fn notices_problems(closure: &[(&str, &str)], notices: &str) -> Vec<String> {
-    let _ = (closure, notices);
-    todo!("#451, criterion 2: the builder's")
-}
-
-/// #451, criterion 3: why the crate whose packaged source is `crate_dir`
-/// cannot be in `THIRD-PARTY-NOTICES` under `about`, the generator's
-/// config (`about.toml`): its license, as [`taken_under`] reads its
-/// `Cargo.toml`'s `license` with `about`'s `accepted` order, is not
-/// accepted; or a text that license needs is in none of its own files; or
-/// the clarification `about` has for it names a file it lacks or whose
-/// sha256 differs. No text is filled in from elsewhere. Each problem names
-/// the crate and version.
-#[cfg(test)]
-fn crate_license_problems(crate_dir: &Path, about: &str) -> Vec<String> {
-    let _ = (crate_dir, about);
-    todo!("#451, criterion 3: the builder's")
-}
-
-/// #451, criterion 3: the license a crate whose `license` is `expression`
-/// is taken under, with `accepted` as the one order that decides every
-/// choice (`about.toml`'s `accepted`): for an `OR`, the first of its terms
-/// in that order; for an `AND`, every term, as written. An expression no
-/// accepted license satisfies is an error naming it.
-#[cfg(test)]
-fn taken_under(expression: &str, accepted: &[&str]) -> Result<String, String> {
-    let _ = (expression, accepted);
-    todo!("#451, criterion 3: the builder's")
+/// `cargo xtask package verify <artifact>…` (#451, criterion 1): each
+/// artifact holds its license files where its kind keeps them, and one that
+/// holds a binary a copy of `THIRD-PARTY-NOTICES` equal to the root's. Prints
+/// each failure; fails when there is any.
+pub fn verify(root: &Path, artifacts: &[&str]) -> ExitCode {
+    let mut failed = false;
+    for artifact in artifacts {
+        let failures = verify_failures(root, Path::new(artifact));
+        if failures.is_empty() {
+            println!("ok   {artifact}");
+        } else {
+            failed = true;
+            println!("FAIL {artifact}");
+            for failure in failures {
+                eprintln!("  {failure}");
+            }
+        }
+    }
+    if failed {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
 }
 
 /// The prefix of every test hook's variable name (#32).
