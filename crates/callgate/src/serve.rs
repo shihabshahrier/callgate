@@ -1504,7 +1504,9 @@ mod tests {
             &steps,
         )
         .await;
-        let error = opened.err().expect("the start fails at the schema worker");
+        let Err(error) = opened else {
+            panic!("the start did not fail at the schema worker");
+        };
         assert!(error.to_string().contains("schema worker"), "{error}");
         // Nothing listens on the callback's address any more.
         let free_by = std::time::Instant::now() + std::time::Duration::from_secs(5);
