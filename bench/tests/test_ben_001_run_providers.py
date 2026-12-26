@@ -148,7 +148,9 @@ def test_ben_001_run_retries_a_429_when_retry_after_says(tmp_path: Path, provide
 
 def test_ben_001_run_backs_off_between_retries(tmp_path: Path, provider: str) -> None:
     # Two 429s without retry-after, then success: each wait is longer than
-    # the one before.
+    # the one before. The runner waits 1 s, then 2 s, between the arrivals;
+    # no backoff (0 s) and a backoff that does not grow (1 s) are each 1 s
+    # from the bounds (#523, #488).
     task = a_task()
     model = first_answering(
         [Status("rate_limited"), Status("rate_limited")], reference_model([task])
@@ -158,8 +160,8 @@ def test_ben_001_run_backs_off_between_retries(tmp_path: Path, provider: str) ->
     assert [r.status for r in requests] == [429, 429, 200, 200], [r.status for r in requests]
     first_wait = requests[1].at - requests[0].at
     second_wait = requests[2].at - requests[1].at
-    assert first_wait >= 0.5, f"no backoff: retried after {first_wait:.2f} s"
-    assert second_wait > first_wait, f"waits {first_wait:.2f} s then {second_wait:.2f} s"
+    assert first_wait >= 1.0, f"no backoff: retried after {first_wait:.2f} s"
+    assert second_wait >= 2.0, f"waits {first_wait:.2f} s then {second_wait:.2f} s"
     assert record["success"]["passed"] is True
 
 
