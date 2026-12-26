@@ -459,3 +459,126 @@ fn exe_001_a_too_deep_failure_is_decoded_strictly() {
         );
     }
 }
+
+/// #518, criterion 4: `past_bound` is decoded strictly. A worker refuses a
+/// script past one of the pre-scan's bounds (the plan's) before it parses
+/// it, and the host answers it in the plan's words from the bound alone.
+/// So a `past_bound` failure names one bound the worker counts and a count
+/// past it, in canonical decimal, no higher than a script of the size limit
+/// can reach, and has nothing a run would have left: no line, no output,
+/// no limit.
+#[test]
+fn exe_003_a_past_bound_failure_is_decoded_strictly() {
+    use callgate_proto::prescan::{Bounds, Exceeded};
+
+    let most = callgate_proto::MAX_SCRIPT_BYTES + 1;
+    let failed = |message: &str, line: Option<u32>, output: &str, limit: Option<LimitKind>| {
+        WorkerMessage::Failed {
+            kind: FailureKind::PastBound,
+            message: message.into(),
+            line,
+            partial_output: output.into(),
+            limit,
+        }
+        .encode()
+        .expect("encode")
+    };
+    for (exceeded, name) in [
+        (Exceeded::Nesting, "nesting"),
+        (Exceeded::Operators, "operators"),
+        (Exceeded::Postfix, "postfix"),
+        (Exceeded::Depth, "depth"),
+    ] {
+        let bound = Bounds::PLAN.of(exceeded);
+        for count in [bound + 1, most] {
+            let message = format!("{name} {count}");
+            let frame = failed(&message, None, "", None);
+            let (decoded, used) = callgate_proto::decode_worker_message(&frame)
+                .expect("decode")
+                .expect("a whole frame");
+            assert_eq!(used, frame.len());
+            assert_eq!(
+                decoded,
+                WorkerMessage::Failed {
+                    kind: FailureKind::PastBound,
+                    message,
+                    line: None,
+                    partial_output: String::new(),
+                    limit: None,
+                }
+            );
+        }
+    }
+    let past_most = format!("nesting {}", most + 1);
+    let tokens = format!("tokens {most}");
+    let past_usize = format!("nesting {}0", usize::MAX);
+    let refused = [
+        ("nothing", failed("", None, "", None)),
+        ("no bound", failed("201", None, "", None)),
+        ("no count", failed("nesting", None, "", None)),
+        ("a bound it does not know", failed("brackets 201", None, "", None)),
+        ("a bound the worker counts none of", failed(&tokens, None, "", None)),
+        ("the bound itself", failed("nesting 200", None, "", None)),
+        ("under the bound", failed("operators 1", None, "", None)),
+        ("a leading zero", failed("nesting 0201", None, "", None)),
+        ("a sign", failed("nesting +201", None, "", None)),
+        ("two spaces", failed("nesting  201", None, "", None)),
+        ("a tab", failed("nesting\t201", None, "", None)),
+        ("a space before", failed(" nesting 201", None, "", None)),
+        ("a space after", failed("nesting 201 ", None, "", None)),
+        ("capitals", failed("Nesting 201", None, "", None)),
+        ("words", failed("nesting 201 levels", None, "", None)),
+        ("more than a script can reach", failed(&past_most, None, "", None)),
+        ("past usize", failed(&past_usize, None, "", None)),
+        ("a line", failed("nesting 201", Some(1), "", None)),
+        ("output", failed("nesting 201", None, "printed\n", None)),
+        (
+            "a limit",
+            failed("nesting 201", None, "", Some(LimitKind::Memory)),
+        ),
+    ];
+    for (case, frame) in refused {
+        let decoded = callgate_proto::decode_worker_message(&frame);
+        assert!(
+            matches!(
+                decoded,
+                Err(callgate_proto::ProtocolError::Malformed { .. })
+            ),
+            "{case}: {decoded:?}"
+        );
+    }
+}
+
+/// Item 1 of the architect's read of #517 (8076147235), with #518's
+/// criterion 4: a `too_deep` names no depth a script of the size limit
+/// cannot have. A tree is at most one level deeper than its script has
+/// bytes, so a depth past `MAX_SCRIPT_BYTES + 1` is refused.
+#[test]
+fn exe_003_a_too_deep_failure_names_no_depth_a_script_cannot_have() {
+    let failed = |depth: usize| {
+        WorkerMessage::Failed {
+            kind: FailureKind::TooDeep,
+            message: depth.to_string(),
+            line: None,
+            partial_output: String::new(),
+            limit: None,
+        }
+        .encode()
+        .expect("encode")
+    };
+    let most = callgate_proto::MAX_SCRIPT_BYTES + 1;
+    assert!(
+        callgate_proto::decode_worker_message(&failed(most)).is_ok(),
+        "the deepest a script can be"
+    );
+    for depth in [most + 1, usize::MAX] {
+        let decoded = callgate_proto::decode_worker_message(&failed(depth));
+        assert!(
+            matches!(
+                decoded,
+                Err(callgate_proto::ProtocolError::Malformed { .. })
+            ),
+            "{depth}: {decoded:?}"
+        );
+    }
+}

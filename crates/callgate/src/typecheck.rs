@@ -1255,6 +1255,67 @@ mod tests {
         (checked, began.elapsed())
     }
 
+    /// The architect's read 8081029932 on #251 and answer 8081081816,
+    /// carried to #517: a request over the frame's 8 MiB, script and stubs
+    /// together, is never sent. The script runs unchecked, `error`, and
+    /// that is no failure: three in a row, after two failed starts (one
+    /// more failure would pause checks), neither pause checks nor end the
+    /// row, and the next ordinary script is checked by the same checker.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn exe_005_a_request_over_the_frame_runs_unchecked_and_is_no_failure() {
+        let dir = tempfile::tempdir().expect("dir");
+        let starts = dir.path().join("starts");
+        // Answers the first request it is sent, clean, and stays. Were a
+        // request over the frame sent, it would be answered clean too.
+        let clean = r#"{"type":"checked","findings":[],"findings_total":0,"left_out":[]}"#;
+        let program = fake_checker(
+            dir.path(),
+            "answers",
+            true,
+            &format!(
+                "echo started >> '{starts}'\nhead -c 4 >/dev/null\nprintf '\\000\\000\\000\\{len:03o}{clean}'\nsleep 60",
+                starts = starts.display(),
+                len = clean.len(),
+            ),
+        );
+        let checks = Arc::new(TypeChecks::new(program, 1));
+        let over = TypeCheck {
+            request: CheckRequest {
+                script: "x = 1\n".into(),
+                stubs: format!(
+                    "# server: big · 1 tool\n# {}\n",
+                    "x".repeat(callgate_proto::MAX_MESSAGE_BYTES)
+                ),
+                callable: Vec::new(),
+            },
+            functions: Functions::new(),
+        };
+        assert!(over.request.encode().is_err(), "the request fits the frame");
+        lock(&checks.starts).failed = 2;
+        for n in 1..=3 {
+            let checked = tokio::time::timeout(
+                Duration::from_secs(20),
+                checks.check(&over, Duration::from_secs(10)),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("check {n} was not answered in time"));
+            assert_eq!(checked, Checked::Unchecked(Cause::Error), "check {n}");
+            assert_eq!(
+                lock(&checks.starts).failed,
+                2,
+                "check {n}: the request over the frame counted as a failure, or ended the row"
+            );
+            assert_eq!(checks.state(), State::Up, "check {n}");
+        }
+        let (checked, _) =
+            check_within(&checks, Duration::from_secs(10), Duration::from_secs(20)).await;
+        assert_eq!(checked, Checked::Clean, "the next ordinary script");
+        assert_eq!(checks.state(), State::Up);
+        let started = std::fs::read_to_string(&starts).unwrap_or_default();
+        assert_eq!(started.lines().count(), 1, "the checker was replaced");
+    }
+
     /// A checker that never says `ready`: the script waits its budget at
     /// most, not the 30 s a start may take, and runs unchecked.
     #[cfg(target_os = "linux")]

@@ -820,6 +820,54 @@ mod tests {
 
     const B: Bounds = Bounds::TYPE_CHECK;
 
+    /// #518, criterion 4: what a worker says of a refused script, and what
+    /// the host reads back. Each bound has one name; the count is the bound
+    /// plus one, since the scan stops at the first token past it; and the
+    /// text reads back to its bound only within `bounds` and `most`.
+    #[test]
+    fn exe_003_a_refusal_names_its_bound_and_reads_back() {
+        let all = [
+            (Exceeded::Nesting, "nesting"),
+            (Exceeded::Operators, "operators"),
+            (Exceeded::Postfix, "postfix"),
+            (Exceeded::Depth, "depth"),
+            (Exceeded::Tokens, "tokens"),
+        ];
+        for (exceeded, name) in all {
+            assert_eq!(exceeded.name(), name);
+            assert_eq!(Exceeded::named(name), Some(exceeded));
+        }
+        for wrong in ["", "Nesting", "nesting ", "brackets", "tokens\n"] {
+            assert_eq!(Exceeded::named(wrong), None, "{wrong:?}");
+        }
+        let plan = Bounds::PLAN;
+        assert_eq!(plan.of(Exceeded::Nesting), plan.nesting);
+        assert_eq!(plan.of(Exceeded::Operators), plan.operators);
+        assert_eq!(plan.of(Exceeded::Postfix), plan.postfix);
+        assert_eq!(plan.of(Exceeded::Depth), plan.depth);
+        assert_eq!(B.of(Exceeded::Tokens), B.tokens);
+        let most = 1024 * 1024 + 1;
+        for (exceeded, name) in &all[..4] {
+            let text = refusal_text(*exceeded, &plan);
+            assert_eq!(text, format!("{name} {}", plan.of(*exceeded) + 1));
+            assert_eq!(read_refusal(&text, &plan, most), Some(*exceeded));
+            // Read against another's bounds, or past `most`, it is refused.
+            assert_eq!(read_refusal(&text, &plan, plan.of(*exceeded)), None);
+        }
+        let tokens = refusal_text(Exceeded::Tokens, &B);
+        assert_eq!(tokens, "tokens 100001");
+        assert_eq!(read_refusal(&tokens, &B, most), Some(Exceeded::Tokens));
+        // The plan counts no tokens: no count is past its bound.
+        assert_eq!(read_refusal(&tokens, &plan, most), None);
+        // What `prescan` refuses is what the text names.
+        let open = format!("x = {}1{}\n", "(".repeat(201), ")".repeat(201));
+        assert_eq!(prescan(&open, &plan), Err(Exceeded::Nesting));
+        let chain = format!("x = {}1\n", "1+".repeat(10_001));
+        assert_eq!(prescan(&chain, &plan), Err(Exceeded::Operators));
+        let attributes = format!("x = a{}\n", ".b".repeat(10_001));
+        assert_eq!(prescan(&attributes, &plan), Err(Exceeded::Postfix));
+    }
+
     fn scan(source: &str) -> Result<(), Exceeded> {
         prescan(source, &B)
     }

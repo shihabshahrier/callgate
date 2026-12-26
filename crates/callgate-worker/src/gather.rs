@@ -349,6 +349,107 @@ mod tests {
         "conditionals",
     ];
 
+    /// #518, criterion 2: the worker pre-scans a script, at the plan's
+    /// bounds, before it parses it. A script past one is refused with that
+    /// bound, and is never parsed, measured or walked: it has no depth and
+    /// no futures. A script within them is read as before.
+    #[test]
+    fn exe_003_a_script_past_a_pre_scan_bound_is_refused_before_it_is_parsed() {
+        use callgate_proto::prescan::{Bounds, Exceeded, prescan};
+
+        let cases = [
+            (
+                "brackets",
+                format!("x = {}1{}\n", "(".repeat(201), ")".repeat(201)),
+                Exceeded::Nesting,
+            ),
+            (
+                "operators",
+                format!("x = {}1\n", "1+".repeat(10_001)),
+                Exceeded::Operators,
+            ),
+            (
+                "attributes",
+                format!("x = a{}\n", ".b".repeat(10_001)),
+                Exceeded::Postfix,
+            ),
+            // #517's worst shape at 1 MiB: brackets left open to the end.
+            (
+                "open brackets, 1 MiB",
+                format!("x = {}", "(".repeat(1024 * 1024 - 4)),
+                Exceeded::Nesting,
+            ),
+        ];
+        for (name, code, exceeded) in cases {
+            let read = on_stack(crate::STACK_BYTES, move || {
+                let read = FutureCalls::of(&code);
+                (read.past_bound(), read.too_deep(), read.ranges.len())
+            });
+            assert_eq!(read, (Some(exceeded), None, 0), "{name}");
+        }
+        let within = "x = (1 + 2)\nf(a.b)\n";
+        assert_eq!(prescan(within, &Bounds::PLAN), Ok(()));
+        assert_eq!(FutureCalls::of(within).past_bound(), None);
+    }
+
+    /// #518, criterion 5: the worker's memory on #517's worst shape at
+    /// 1 MiB, brackets left open to the end, as the worker reads a script
+    /// before it runs it, in a process of its own: its peak RSS over a
+    /// plain script's. Without the pre-scan the parse holds about 1 GB in a
+    /// release build and 2.2 GB in a debug one (#517's table), outside
+    /// `memory_mb`. With it the script is refused at its 201st bracket.
+    /// The bound, 64 MiB, leaves room both ways (#488's rule): the refusal
+    /// holds about the script's own 1 MiB, and the parse it saves is more
+    /// than fifteen times the bound.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn exe_003_the_worst_shape_at_1_mib_holds_little_memory_in_the_worker() {
+        const SHAPE: &str = "CALLGATE_TEST_WORKER_SHAPE";
+        const ROOM_KB: u64 = 64 * 1024;
+        const NAME: &str =
+            "gather::tests::exe_003_the_worst_shape_at_1_mib_holds_little_memory_in_the_worker";
+        if let Ok(shape) = std::env::var(SHAPE) {
+            // The child: read the script as the worker does, then say its
+            // own peak.
+            let code = if shape == "plain" {
+                "x = 1\n".to_owned()
+            } else {
+                format!("x = {}", "(".repeat(1024 * 1024 - 4))
+            };
+            let read = on_stack(crate::STACK_BYTES, move || FutureCalls::of(&code).ranges.len());
+            std::hint::black_box(read);
+            let status = std::fs::read_to_string("/proc/self/status").expect("status");
+            let peak = status
+                .lines()
+                .find_map(|line| line.strip_prefix("VmHWM:"))
+                .expect("VmHWM")
+                .trim()
+                .trim_end_matches(" kB")
+                .to_owned();
+            println!("\nPEAK_KB {peak}");
+            return;
+        }
+        let peak_kb = |shape: &str| -> u64 {
+            let run = std::process::Command::new(std::env::current_exe().expect("the test binary"))
+                .args(["--exact", NAME, "--nocapture", "--test-threads", "1"])
+                .env(SHAPE, shape)
+                .output()
+                .expect("the child");
+            let out = String::from_utf8_lossy(&run.stdout);
+            assert!(run.status.success(), "{shape}: {}\n{out}", run.status);
+            out.lines()
+                .find_map(|line| line.split_once("PEAK_KB ").map(|(_, kb)| kb))
+                .and_then(|kb| kb.split_whitespace().next()?.parse().ok())
+                .unwrap_or_else(|| panic!("{shape}: no peak in {out}"))
+        };
+        let plain = peak_kb("plain");
+        let worst = peak_kb("open brackets");
+        assert!(
+            worst.saturating_sub(plain) < ROOM_KB,
+            "the worst shape peaked at {worst} kB, a plain script at {plain} kB"
+        );
+    }
+
     /// `f` on a thread of exactly `bytes` of stack.
     fn on_stack<T: Send + 'static>(bytes: usize, f: impl FnOnce() -> T + Send + 'static) -> T {
         std::thread::Builder::new()
