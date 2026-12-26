@@ -36,6 +36,10 @@ def _write(path: Path, value: object) -> Path:
             graders.Graded(False, None, "x raised TypeError"),
         ),
         ({"passed": True, "error": None, "cause": None}, graders.Graded(True, None, None)),
+        (
+            {"passed": False, "error": None, "cause": "c" * 200},
+            graders.Graded(False, None, "c" * 200),
+        ),
     ],
 )
 def test_ben_002_a_well_formed_verdict_is_taken_as_written(
@@ -57,6 +61,10 @@ def test_ben_002_a_well_formed_verdict_is_taken_as_written(
         {"passed": False, "error": None, "cause": 7},
         {"passed": True, "error": None, "cause": "x raised TypeError"},
         {"passed": False, "error": "grading: no final state", "cause": "x raised TypeError"},
+        # A cause the record's schema would refuse (E4 of the architect's
+        # read of #560): empty, or past its 200 characters.
+        {"passed": False, "error": None, "cause": ""},
+        {"passed": False, "error": None, "cause": "c" * 201},
         [True, None],
         None,
     ],
