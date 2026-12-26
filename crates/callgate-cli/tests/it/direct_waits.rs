@@ -7857,3 +7857,190 @@ async fn app_006_the_old_state_of_a_run_refused_with_no_call_out_is_answered_as_
     );
     assert_eq!(setup.called("refund"), 0, "{what}: the refund was sent");
 }
+
+// --- #468: a run's journal failure is reported to that run only ---------------------------------
+//
+// Criterion 2 of #468, and the architect's acceptance of the site table
+// (`flush()` sites move to `flush_run(run_id)`). Run A's records are
+// refused by the store: a trigger refuses every journal entry that holds
+// [`FAILS_ITS_RUN`], which only A's call passes. A's own end goes through
+// `flush_run`, so A's failure is still unreported when run B ends. B's
+// end, by a claimer, by the sweep or as a direct call's record, is stored,
+// so B is not told of A's failure and acts on its own records; A's
+// script still fails with its call's `journal_error`. A claimer's or the
+// sweep's B is held at `approval_journaled` while A fails: that test stage
+// flushes the whole journal itself (site 8 of the table), so A must fail
+// after it, before B's end is flushed.
+
+/// What run A's call passes, so that the store refuses A's entries.
+const FAILS_ITS_RUN: &str = "fails-its-run-468";
+
+/// Has the store refuse every journal entry whose data holds
+/// [`FAILS_ITS_RUN`].
+async fn refuse_entries_marked(dir: &Path) {
+    edit_store(
+        dir,
+        "CREATE TRIGGER refuse_marked BEFORE INSERT ON journal_entries \
+         WHEN NEW.data LIKE '%fails-its-run-468%' \
+         BEGIN SELECT RAISE(ABORT, 'the test refuses this run'); END",
+        &[],
+    )
+    .await;
+}
+
+/// Run A: a script in conversation `c-a` whose call passes
+/// [`FAILS_ITS_RUN`], so its records are refused: the call is not made,
+/// and the script fails with the call's `journal_error`.
+async fn run_that_fails(client: &Client) -> Value {
+    let answer = call_within(
+        PAST_THE_SHORT_WAIT,
+        client,
+        Some("c-a"),
+        "execute_code",
+        json!({"code": format!("svc.ping(note='{FAILS_ITS_RUN}')\nprint('pinged')\n")}),
+    )
+    .await;
+    assert!(
+        answer
+            .to_string()
+            .contains("journal_error: callgate could not record the call to `svc.ping`"),
+        "run A was not told of its own failure: {answer}"
+    );
+    assert_eq!(code_of(&answer), "script_error", "run A: {answer}");
+    answer
+}
+
+/// The lines of `serve`'s log at `log` that say a record of run `run_id`,
+/// or a rejected call, could not be stored.
+fn told_of_a_failure(log: &Path, run_id: Option<&str>) -> Vec<String> {
+    let text = std::fs::read_to_string(log).unwrap_or_default();
+    text.lines()
+        .filter(|line| {
+            line.contains("a rejected call could not be stored")
+                || run_id.is_some_and(|run| {
+                    line.contains(run) && line.contains("an ended run could not be recorded")
+                })
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
+/// #468, criterion 2, a claimer's end: B, a stored run whose request was
+/// denied, is claimed by its resume; A fails while B's claimer holds at
+/// `approval_journaled`. B's end is stored, so the claimer removes its row
+/// and answers the denial; nothing tells it of A's failure. No sweep ends
+/// B (`sweep_held`), so the claimer does.
+#[rstest::rstest]
+#[case::script(Stored::Script)]
+#[case::plan(Stored::Plan)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_001_a_claimers_end_is_never_told_of_another_runs_failure(#[case] kind: Stored) {
+    let what = format!("{kind:?}");
+    let setup = Setup::new("code", "0s");
+    let (child, client) = setup.serve().await;
+    let (run_b, id) = kind.store(&setup, &client).await;
+    stop(child, client).await;
+    setup.deny(&id).await;
+    refuse_entries_marked(setup.path()).await;
+    let hold = setup.path().join("hold");
+    std::fs::create_dir_all(&hold).expect("a hold directory");
+    let held = format!("hold:approval_journaled,sweep_held:{}", hold.display());
+    let log = setup.path().join("serve.log");
+    let (child, client) = setup
+        .serve_logged((), &[("CALLGATE_TEST_STORE", held.as_str())], &log)
+        .await;
+    let answer = {
+        let b = resume_run(&client, Some("c1"), &run_b);
+        tokio::pin!(b);
+        until_held(&mut b, &hold, "approval_journaled").await;
+        run_that_fails(&client).await;
+        std::fs::write(hold.join("approval_journaled-release"), b"").expect("release");
+        b.await
+    };
+    stop(child, client).await;
+    assert_eq!(code_of(&answer), "approval_denied", "{what}: {answer}");
+    assert_eq!(ends(setup.path(), &run_b).await.len(), 1, "{what}: B's end");
+    assert_eq!(
+        told_of_a_failure(&log, Some(&run_b)),
+        Vec::<String>::new(),
+        "{what}: B was told of A's failure"
+    );
+    assert_eq!(
+        stored_row(setup.path(), &run_b).await,
+        None,
+        "{what}: B's row was not removed"
+    );
+    assert_eq!(setup.called("refund"), 0, "{what}: the refund was sent");
+}
+
+/// #468, criterion 2, the sweep's end: B's request is denied by another
+/// process (`approvals deny`), and the sweep's next pass ends B; A fails
+/// while the sweep holds at `approval_journaled`. B's end is stored, so the
+/// sweep keeps B's refusal on its row at once; nothing tells it of A's
+/// failure. Told of it, the sweep keeps nothing until a later pass, 10 s
+/// on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_001_the_sweeps_end_is_never_told_of_another_runs_failure() {
+    let setup = Setup::new("code", "0s");
+    let (child, client) = setup.serve().await;
+    let (run_b, id) = Stored::Script.store(&setup, &client).await;
+    stop(child, client).await;
+    refuse_entries_marked(setup.path()).await;
+    let hold = setup.path().join("hold");
+    std::fs::create_dir_all(&hold).expect("a hold directory");
+    let held = format!("hold:approval_journaled:{}", hold.display());
+    let log = setup.path().join("serve.log");
+    let (child, client) = setup
+        .serve_logged((), &[("CALLGATE_TEST_STORE", held.as_str())], &log)
+        .await;
+    setup.deny(&id).await;
+    // The sweep passes every 10 s: it holds within one pass.
+    let started = std::time::Instant::now();
+    while !hold.join("approval_journaled-held").exists() {
+        assert!(started.elapsed() < LIMIT, "no sweep reached B");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    run_that_fails(&client).await;
+    std::fs::write(hold.join("approval_journaled-release"), b"").expect("release");
+    // B's refusal is kept right after its end is stored: within 4 s, well
+    // before the next pass.
+    let released = std::time::Instant::now();
+    let mut row = stored_row(setup.path(), &run_b).await;
+    while row != Some((true, true)) && released.elapsed() < Duration::from_secs(4) {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        row = stored_row(setup.path(), &run_b).await;
+    }
+    stop(child, client).await;
+    assert_eq!(ends(setup.path(), &run_b).await.len(), 1, "B's end");
+    assert_eq!(row, Some((true, true)), "B's refusal was not kept");
+    assert_eq!(
+        told_of_a_failure(&log, Some(&run_b)),
+        Vec::<String>::new(),
+        "B was told of A's failure"
+    );
+    assert_eq!(setup.called("refund"), 0, "the refund was sent");
+}
+
+/// #468, criterion 2, a direct call's record: B is a `call_tool` call of a
+/// tool that is not offered, refused before the gate and stored before its
+/// answer. Its record is stored, so nothing says it could not be; it
+/// answers its own refusal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_001_a_direct_calls_record_is_never_told_of_another_runs_failure() {
+    let setup = Setup::new("code", "0s");
+    // The store's schema is made by `serve`; the trigger needs its table.
+    let (child, client) = setup.serve().await;
+    stop(child, client).await;
+    refuse_entries_marked(setup.path()).await;
+    let log = setup.path().join("serve.log");
+    let (child, client) = setup.serve_logged((), &[], &log).await;
+    run_that_fails(&client).await;
+    let answer = call_tool(&client, Some("c1"), "svc.no_such_tool", json!({})).await;
+    stop(child, client).await;
+    assert_ne!(code_of(&answer), "journal_error", "{answer}");
+    assert_eq!(
+        told_of_a_failure(&log, None),
+        Vec::<String>::new(),
+        "the direct call was told of A's failure"
+    );
+}

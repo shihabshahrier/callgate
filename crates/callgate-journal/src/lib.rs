@@ -5969,6 +5969,52 @@ mod tests {
         }
     }
 
+    /// #468, the architect's condition on the journal side (acceptance of
+    /// the site table): a run's store failure is that run's own. Run A's
+    /// records are refused (`refused-` in its id), run B's stored.
+    /// - B's `flush_run`, before and after anything else, is `Ok`: B is
+    ///   never told of A's failure.
+    /// - A whole-journal `flush` reports A's failure, named by its run,
+    ///   and does not use it up: A's own `flush_run` returns A's error,
+    ///   with the store's message, every time it is called after.
+    /// - What a whole-journal `flush` reported, it does not report again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn jrn_001_a_runs_failure_is_reported_to_that_run_every_time_and_to_no_other() {
+        let store = Arc::new(RefusesSome(MemoryStore::new()));
+        let journal = Journal::new(store, JournalConfig::default());
+        let (failed, other) = ("refused-A", "run-B");
+        for run_id in [failed, other] {
+            journal.run_started(RunRecord::new(run_id, "python")).await;
+            journal
+                .call(CallRecord::new(run_id, 1, "svc.fetch", json!({"n": 1})))
+                .await;
+        }
+        journal
+            .flush_run(other)
+            .await
+            .expect("B is not told of A's failure");
+        let whole = journal.flush().await.expect_err("A failed");
+        assert!(
+            whole.to_string().contains(failed),
+            "not named by its run: {whole}"
+        );
+        for time in 1..=2 {
+            let own = journal.flush_run(failed).await.expect_err("A failed");
+            assert!(
+                own.to_string().contains("disk I/O error"),
+                "A's own flush, time {time}, without the store's message: {own}"
+            );
+        }
+        journal
+            .flush_run(other)
+            .await
+            .expect("B is still not told of A's failure");
+        journal
+            .flush()
+            .await
+            .expect("nothing failed since the last whole-journal flush");
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn jrn_001_a_run_that_lost_its_claim_keeps_no_state_once_forgotten() {
         // The architect's item 1 on #394: a live run whose answer came, and
