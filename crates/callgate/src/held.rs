@@ -108,9 +108,11 @@ impl Held {
     /// A file of this process's own: created new under a name `draw` gives,
     /// locked, then checked to be the file at that name, and drawn again
     /// under another name when it is not (a start's sweep may remove a
-    /// file between its creation and its lock). Its handle is leaked, so
-    /// the lock holds until the process exits. The name, or `None` when no
-    /// file could be made.
+    /// file between its creation and its lock). A file this process made
+    /// and could not lock is removed, so no file names a process that holds
+    /// no lock on it (finding 2 of the reviewer's read 8116573322). Its
+    /// handle is leaked, so the lock holds until the process exits. The
+    /// name, or `None` when no file could be made.
     pub(crate) fn own(
         &self,
         first: &str,
@@ -124,12 +126,20 @@ impl Held {
             let path = self.file(&id);
             if let Ok(file) = create_new(&path) {
                 hold_if_asked("own_file_made");
-                if file.try_lock().is_ok() && is_at(&file, &path) {
+                let locked = !test_held("no-lock") && file.try_lock().is_ok();
+                let here = is_at(&file, &path);
+                if locked && here {
                     reopen_if_asked(&path);
                     // Never closed: the operating system ends the lock
                     // with the process (point 4 of the amendments).
                     std::mem::forget(file);
                     return Some(id);
+                }
+                if here {
+                    let _ = std::fs::remove_file(&path);
+                }
+                if locked {
+                    let _ = file.unlock();
                 }
             }
             id = draw()?;
@@ -138,21 +148,28 @@ impl Held {
     }
 
     /// What a try of process `id`'s lock proves. The shared lock got is
-    /// let go at once.
+    /// unlocked at once, not only closed: a child forked meanwhile would
+    /// keep a lock that a close leaves (finding 1 of the reviewer's read
+    /// 8116573322).
     pub(crate) fn prove(&self, id: &str) -> Proof {
         let Some(file) = self.existing(id, false) else {
             return Proof::Nothing;
         };
         match file.try_lock_shared() {
-            Ok(()) => Proof::Gone,
+            Ok(()) => {
+                let _ = file.unlock();
+                Proof::Gone
+            }
             Err(std::fs::TryLockError::WouldBlock) => Proof::Alive,
             Err(std::fs::TryLockError::Error(_)) => Proof::Nothing,
         }
     }
 
-    /// Up to [`SWEEP_MOST`] files of processes other than `own`, each
-    /// whose exclusive lock this process got, with that lock: the files of
-    /// processes that are gone. A file whose lock is held is left alone.
+    /// Up to [`SWEEP_MOST`] files of processes other than `own`, opened and
+    /// not locked: what a start's sweep looks at. It locks a file only to
+    /// remove it, once the store says no row names its process with a hold
+    /// in force ([`remove`](Self::remove)), so a sweep never makes a proof
+    /// read `Alive` (part A of the architect's read 8116596634).
     pub(crate) fn unheld(&self, own: Option<&str>) -> Vec<(String, File)> {
         let Ok(entries) = std::fs::read_dir(&self.dir) else {
             return Vec::new();
@@ -167,17 +184,22 @@ impl Held {
             .take(SWEEP_MOST)
             .filter_map(|id| {
                 let file = self.existing(&id, true)?;
-                file.try_lock().ok()?;
                 Some((id, file))
             })
             .collect()
     }
 
-    /// Removes process `id`'s file while `lock`, its exclusive lock, is
-    /// held.
-    pub(crate) fn remove(&self, id: &str, lock: File) {
-        let _ = std::fs::remove_file(self.file(id));
-        drop(lock);
+    /// Removes process `id`'s file, `file`, if its shared lock is got: the
+    /// process is gone. The lock is held while the file is removed, then
+    /// unlocked. A shared lock shows the owner gone as an exclusive one
+    /// does, and a proof's shared try never collides with it. A process
+    /// between creating its file and locking it loses its own try then,
+    /// and draws another name.
+    pub(crate) fn remove(&self, id: &str, file: File) {
+        if file.try_lock_shared().is_ok() {
+            let _ = std::fs::remove_file(self.file(id));
+            let _ = file.unlock();
+        }
     }
 
     fn file(&self, id: &str) -> PathBuf {
@@ -313,7 +335,8 @@ fn local_type(_dir: &Path) -> bool {
 /// `CALLGATE_TEST_HELD=<value>` (test-hooks builds only, #589's tests):
 /// `not-local`, the journal's file system read as not local;
 /// `no-random`, a process named the bare `srv_`; `reopen`, a process
-/// opens and closes its own file once more after it took its lock.
+/// opens and closes its own file once more after it took its lock;
+/// `no-lock`, a process's lock on its own file refused.
 #[cfg(feature = "test-hooks")]
 pub(crate) fn test_held(value: &str) -> bool {
     std::env::var("CALLGATE_TEST_HELD").as_deref() == Ok(value)
@@ -455,6 +478,10 @@ mod tests {
         let dir = tempfile::tempdir().expect("dir");
         let held = Held::beside(&dir.path().join("journal.db")).expect("a local held/");
         let own = held.own(&name(0), || None).expect("an own file");
+        let other = Held::beside(&dir.path().join("journal.db")).expect("held/ again");
+        let live = other
+            .own(&name(71), || None)
+            .expect("a live process's file");
         for n in 1..=70 {
             std::fs::write(
                 dir.path().join("held").join(format!("{}.lock", name(n))),
@@ -462,16 +489,28 @@ mod tests {
             )
             .expect("a left-over file");
         }
-        let unheld = held.unheld(None);
-        assert!(unheld.len() <= 64, "{}", unheld.len());
-        assert!(unheld.len() >= 63, "{}", unheld.len());
+        let in_hand = held.unheld(Some(&own));
+        assert_eq!(in_hand.len(), 64, "a sweep looks at 64 files");
         assert!(
-            unheld.iter().all(|(id, _)| *id != own),
-            "a held file was taken"
+            in_hand.iter().all(|(id, _)| *id != own),
+            "its own file was taken"
         );
-        for (id, lock) in unheld {
-            held.remove(&id, lock);
+        for (id, file) in in_hand {
+            held.remove(&id, file);
         }
+        let left = std::fs::read_dir(dir.path().join("held"))
+            .expect("held/")
+            .count();
+        // 72 files: its own, a live process's, and 70 left over. Of the 64
+        // it looked at, each left-over one went, and the live one, if among
+        // them, stayed.
+        assert!((8..=9).contains(&left), "left: {left}");
         assert!(dir.path().join("held").join(format!("{own}.lock")).exists());
+        assert!(
+            dir.path()
+                .join("held")
+                .join(format!("{live}.lock"))
+                .exists()
+        );
     }
 }

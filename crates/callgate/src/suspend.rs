@@ -965,10 +965,17 @@ impl Suspensions {
                 self.claimer = name;
                 self.own = true;
             }
-            None => tracing::warn!(
-                "no lock file for this process: a run it holds is freed only once its time \
-                 bound passes, if this process stops"
-            ),
+            None => {
+                // A name that never had a file: no file names a process
+                // that holds no lock on it (finding 2 of the reviewer's
+                // read 8116573322). The bare `srv_` only with no
+                // randomness.
+                self.claimer = draw_name().unwrap_or_else(|| "srv_".to_owned());
+                tracing::warn!(
+                    "no lock file for this process: a run it holds is freed only once its time \
+                     bound passes, if this process stops"
+                );
+            }
         }
         self
     }
@@ -994,39 +1001,52 @@ impl Suspensions {
     /// The holds of run `run_id`'s row proved gone, as the row is read now:
     /// what a claim of it carries and compares in its own statement (point
     /// 1 of the architect's amendments, 8112903064). The lock only ever
-    /// shortens a hold: one whose time passed is claimed as before.
-    async fn proven(&self, run_id: &str) -> Proven {
+    /// shortens a hold: one whose time passed is claimed as before. `None`
+    /// when the row, read now, has a live hold in force that is neither
+    /// proved gone nor this process's own run: a row stored again meanwhile,
+    /// waiting on the same request, is not taken under the process running
+    /// it (the question of the architect's read 8116596634).
+    async fn proven(&self, run_id: &str) -> Option<Proven> {
         let Ok(Some(row)) = self.store.suspended(run_id).await else {
-            return Proven::default();
+            return Some(Proven::default());
         };
         let now = self.now_ms();
+        let holder = row.holder.as_deref();
+        let live = now < row.live_until_ms;
+        let holder_gone = live && self.gone(holder);
+        let own = holder == Some(self.claimer.as_str()) || self.runs_here(run_id);
+        if live && !holder_gone && !own {
+            return None;
+        }
         let proven = Proven {
             claim: (row.taken && now < row.lease_until_ms && self.gone(row.claimer.as_deref()))
                 .then(|| row.held()),
-            holder: row
-                .holder
-                .clone()
-                .filter(|holder| now < row.live_until_ms && self.gone(Some(holder)))
-                .map(|holder| (holder, row.live_until_ms)),
+            holder: holder
+                .filter(|_| holder_gone)
+                .map(|holder| (holder.to_owned(), row.live_until_ms)),
         };
         if proven != Proven::default() {
             crate::script::hold_if_asked("gone_proven").await;
         }
-        proven
+        Some(proven)
     }
 
     /// The start's sweep of left-over lock files (#589, criterion 6): of at
-    /// most 64 files of other processes, each whose exclusive lock this
-    /// process gets is removed under that lock, unless a row names its
-    /// process with a hold in force, so that hold can still be proved gone.
+    /// most 64 files of other processes, each that no row with no answer
+    /// names with a hold in force is removed, under a shared lock, if that
+    /// lock is got. The store is asked first, one file at a time, and a
+    /// file is locked only to remove it, so a sweep never makes a proof
+    /// read `Alive` (part A of the architect's read 8116596634).
     pub(crate) async fn sweep_held(&self) {
         let Some(held) = &self.held else {
             return;
         };
         let now = self.now_ms();
-        for (id, lock) in held.unheld(self.own.then_some(self.claimer.as_str())) {
+        let in_hand = held.unheld(self.own.then_some(self.claimer.as_str()));
+        crate::script::hold_if_asked("sweep_in_hand").await;
+        for (id, file) in in_hand {
             match self.store.names_in_force(&id, now).await {
-                Ok(false) => held.remove(&id, lock),
+                Ok(false) => held.remove(&id, file),
                 Ok(true) => {}
                 Err(error) => {
                     tracing::warn!(error = %error, "a left-over lock file is kept: the stored runs cannot be read");
@@ -1158,7 +1178,9 @@ impl Suspensions {
         approval_id: &str,
     ) -> Result<Option<(SuspendedRow, Claimer)>, StoreError> {
         let claimer = self.journal.claimer(run_id);
-        let proven = self.proven(run_id).await;
+        let Some(proven) = self.proven(run_id).await else {
+            return Ok(None);
+        };
         let claim = Claim {
             claimer: self.claimer.clone(),
             now_ms: self.now_ms(),
@@ -1184,7 +1206,9 @@ impl Suspensions {
         approval_id: &str,
     ) -> Result<Option<Taken>, StoreError> {
         let claimer = self.journal.claimer(run_id);
-        let proven = self.proven(run_id).await;
+        let Some(proven) = self.proven(run_id).await else {
+            return Ok(None);
+        };
         let claim = Claim {
             claimer: self.claimer.clone(),
             now_ms: self.now_ms(),
@@ -1259,7 +1283,9 @@ impl Suspensions {
         unless_live: bool,
     ) -> Result<Option<(Held, Claimer)>, StoreError> {
         let claimer = self.journal.claimer(run_id);
-        let proven = self.proven(run_id).await;
+        // The guard is `take`'s; an end claims as before, its store
+        // statement comparing what it must.
+        let proven = self.proven(run_id).await.unwrap_or_default();
         let claim = Claim {
             claimer: self.claimer.clone(),
             now_ms: self.now_ms(),

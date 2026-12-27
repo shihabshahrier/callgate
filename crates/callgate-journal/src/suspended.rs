@@ -67,7 +67,8 @@ pub(crate) const SCHEMA: &[&str] = &[
         claimer     TEXT,
         lease_until_ms INTEGER NOT NULL DEFAULT 0,
         live_until_ms  INTEGER NOT NULL DEFAULT 0,
-        holder      TEXT
+        holder      TEXT,
+        holder_live_ms INTEGER
     )",
     "CREATE TABLE IF NOT EXISTS suspended_requests (
         run_id      TEXT    NOT NULL,
@@ -108,6 +109,13 @@ pub(crate) const ADDED: &[(&str, &str)] = &[
     // A row from before it names no holder: nothing proves its process
     // gone, and its time bounds hold (#589, criterion 3).
     ("holder", "ALTER TABLE suspended ADD COLUMN holder TEXT"),
+    // The `live_until_ms` a `holder` was put with: a holder counts only
+    // while the two agree, so a row an older build wrote says nothing
+    // through `holder` (8117179510).
+    (
+        "holder_live_ms",
+        "ALTER TABLE suspended ADD COLUMN holder_live_ms INTEGER",
+    ),
 ];
 
 /// The most waiting runs a resubmission chooses among (#341): two runs of
@@ -280,10 +288,14 @@ pub struct SuspendedRow {
     /// run before it (N2 of the re-check of #291), so a process that died
     /// running one frees it by then.
     pub live_until_ms: u64,
-    /// The process that stored it, as it names itself, for
-    /// `live_until_ms`: one whose lock file shows when it is gone (#589).
-    /// `None` when that process had no lock file, or the row is from an
-    /// earlier version: then only time ends the hold.
+    /// The process that stored it, for `live_until_ms`: one whose lock file
+    /// shows when it is gone (#589). The store keeps it bound to the
+    /// `live_until_ms` it was put with, and reads it only while that is the
+    /// row's: a writer that sets `live_until_ms` and not this, an older
+    /// `serve` on the same store, leaves a row that names no holder (finding
+    /// 3 of the reviewer's read 8116573322, ruled in 8117179510). `None`
+    /// when that process had no lock file, or the row is from an earlier
+    /// version: then only time ends the hold.
     pub holder: Option<String>,
     /// Its state, sealed by [`ResultKey::seal_state`].
     pub sealed: Vec<u8>,
@@ -1244,6 +1256,7 @@ fn row_of(row: &sqlx::sqlite::SqliteRow) -> Result<SuspendedRow, StoreError> {
     let wall_ms: i64 = row.try_get("wall_ms").map_err(bad)?;
     let lease: i64 = row.try_get("lease_until_ms").map_err(bad)?;
     let live: i64 = row.try_get("live_until_ms").map_err(bad)?;
+    let bound: Option<i64> = row.try_get("holder_live_ms").unwrap_or(None);
     Ok(SuspendedRow {
         run_id: row.try_get("run_id").map_err(bad)?,
         user: row.try_get("user").map_err(bad)?,
@@ -1255,7 +1268,11 @@ fn row_of(row: &sqlx::sqlite::SqliteRow) -> Result<SuspendedRow, StoreError> {
         claimer: row.try_get("claimer").map_err(bad)?,
         lease_until_ms: u64::try_from(lease).unwrap_or(0),
         live_until_ms: u64::try_from(live).unwrap_or(0),
-        holder: row.try_get("holder").map_err(bad)?,
+        // Only while bound to the row's own deadline (8117179510).
+        holder: row
+            .try_get::<Option<String>, _>("holder")
+            .map_err(bad)?
+            .filter(|_| bound == Some(live)),
         sealed: row.try_get("sealed").map_err(bad)?,
         answer: row.try_get("answer").map_err(bad)?,
         also: Vec::new(),
@@ -1310,7 +1327,7 @@ impl SqliteStore {
              WHERE run_id = ?1 AND answer IS NULL
                  AND (taken = 0 OR lease_until_ms <= ?3
                       OR (claimer = ?6 AND lease_until_ms = ?7))
-                 AND (?8 IS NULL OR (holder = ?8 AND live_until_ms = ?9))
+                 AND (?8 IS NULL OR (holder = ?8 AND holder_live_ms = live_until_ms AND live_until_ms = ?9))
                  AND (?5 = 0 OR typeof(live_until_ms) != 'integer'
                       OR live_until_ms <= ?3 OR ?8 IS NOT NULL)",
         )
@@ -1359,7 +1376,7 @@ impl SuspendedStore for SqliteStore {
     async fn suspended(&self, run_id: &str) -> Result<Option<SuspendedRow>, StoreError> {
         let row = sqlx::query(
             "SELECT run_id, user, approval_id, sequence, taken, sealed, answer, wall_ms,
-                    claimer, lease_until_ms, live_until_ms, holder
+                    claimer, lease_until_ms, live_until_ms, holder, holder_live_ms
              FROM suspended WHERE run_id = ?1",
         )
         .bind(run_id)
@@ -1382,7 +1399,7 @@ impl SuspendedStore for SqliteStore {
         // its claim's lease, and with no answer.
         let rows = sqlx::query(
             "SELECT run_id, user, approval_id, sequence, taken, sealed, answer, wall_ms,
-                    claimer, lease_until_ms, live_until_ms, holder
+                    claimer, lease_until_ms, live_until_ms, holder, holder_live_ms
              FROM suspended
              WHERE answer IS NULL AND (taken = 0 OR lease_until_ms <= ?3) AND run_id > ?2
              ORDER BY run_id LIMIT ?1",
@@ -1434,7 +1451,7 @@ impl SuspendedStore for SqliteStore {
              WHERE run_id = ?1 AND approval_id = ?2 AND answer IS NULL
                  AND (taken = 0 OR lease_until_ms <= ?3
                       OR (claimer = ?4 AND lease_until_ms = ?5))
-                 AND (?6 IS NULL OR (holder = ?6 AND live_until_ms = ?7))",
+                 AND (?6 IS NULL OR (holder = ?6 AND holder_live_ms = live_until_ms AND live_until_ms = ?7))",
         )
         .bind(run_id)
         .bind(approval_id)
@@ -1461,9 +1478,9 @@ impl SuspendedStore for SqliteStore {
              WHERE run_id = ?1 AND approval_id = ?2 AND answer IS NULL
                  AND (taken = 0 OR lease_until_ms <= ?4
                       OR (claimer = ?6 AND lease_until_ms = ?7))
-                 AND (?8 IS NULL OR (holder = ?8 AND live_until_ms = ?9))
+                 AND (?8 IS NULL OR (holder = ?8 AND holder_live_ms = live_until_ms AND live_until_ms = ?9))
              RETURNING run_id, user, approval_id, sequence, taken, sealed, answer, wall_ms,
-                 claimer, lease_until_ms, live_until_ms, holder",
+                 claimer, lease_until_ms, live_until_ms, holder, holder_live_ms",
         )
         .bind(run_id)
         .bind(approval_id)
@@ -1495,7 +1512,7 @@ impl SuspendedStore for SqliteStore {
         // is kept.
         let named: i64 = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM suspended
-                 WHERE answer IS NULL AND ((holder = ?1
+                 WHERE answer IS NULL AND ((holder = ?1 AND holder_live_ms = live_until_ms
                         AND (typeof(live_until_ms) != 'integer' OR live_until_ms > ?2))
                     OR (claimer = ?1
                         AND (typeof(lease_until_ms) != 'integer' OR lease_until_ms > ?2))))",
@@ -1952,7 +1969,7 @@ async fn put_row_on(
             "UPDATE suspended SET
                  user = ?2, approval_id = ?3, sequence = ?4, taken = 0, sealed = ?5,
                  answer = NULL, wall_ms = ?6, claimer = NULL, lease_until_ms = 0,
-                 live_until_ms = ?7, holder = ?10
+                 live_until_ms = ?7, holder = ?10, holder_live_ms = ?7
              WHERE run_id = ?1 AND taken = 1 AND claimer = ?8 AND lease_until_ms = ?9
                AND answer IS NULL",
         )
@@ -1961,8 +1978,8 @@ async fn put_row_on(
         sqlx::query(
             "INSERT INTO suspended
                  (run_id, user, approval_id, sequence, taken, sealed, wall_ms, lease_until_ms,
-                  live_until_ms, holder)
-             VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6, 0, ?7, ?8)
+                  live_until_ms, holder, holder_live_ms)
+             VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6, 0, ?7, ?8, ?7)
              ON CONFLICT (run_id) DO NOTHING",
         )
     };
