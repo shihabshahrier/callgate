@@ -2025,6 +2025,13 @@ impl<'a> Suspend<'a> {
         self.suspensions.short_wait()
     }
 
+    /// Whether the run is stored waiting with no live wait: its short wait
+    /// is 0 s, so its worker goes back as soon as it asks, and its client
+    /// is told it waits only once its row is free (#405).
+    pub(crate) fn stores_at_once(&self) -> bool {
+        self.short_wait().is_zero()
+    }
+
     /// The run's live wait for a person, from now: its short wait, or
     /// until `serve` stops (#383).
     pub(crate) fn live_wait(&self) -> LiveWait {

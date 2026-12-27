@@ -795,6 +795,9 @@ impl Scripts {
         let Some(stored) = stored.stored_here() else {
             return;
         };
+        // The test stage `run_teardown`: the run's worker has come back,
+        // and its row is not yet marked as run by no process (#405).
+        hold_if_asked("run_teardown").await;
         match calls.journal().flush_run(run_id).await {
             Ok(()) => suspensions.not_running(run_id, &stored).await,
             Err(error) => tracing::warn!(
@@ -2979,6 +2982,10 @@ fn panic_once_if_asked() {}
 ///   stored and a wait of this process registered for the request is
 ///   marked as answered here, before the retry goes on (item 6 of the
 ///   tester's list for #431).
+/// - `run_teardown`: a run that stored its row here, once its worker has
+///   come back and it has concluded, before its records are flushed and
+///   its row is marked as run by no process (#405). A one-call run (#390)
+///   holds it at the same point of its own teardown.
 /// - `conclude`: a run's conclude ([`Scripts::conclude`]), before any of
 ///   its writes: its end or its suspension journaled, its conversation's
 ///   taint, its release (#383, criterion 7).

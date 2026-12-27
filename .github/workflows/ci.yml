@@ -270,7 +270,7 @@ jobs:
   deny:
     name: cargo-deny
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 20
     permissions:
       contents: read
     steps:
@@ -293,6 +293,11 @@ jobs:
       - run: cargo xtask typecheck-deps
       # ADR-019: only the schema worker links jsonschema (#347).
       - run: cargo xtask schema-deps
+      # #451: THIRD-PARTY-NOTICES is what Cargo.lock and about.toml make, with
+      # the pinned cargo-about, offline, from the downloaded crate sources.
+      - run: cargo install --locked cargo-about --version 0.9.3 --features cli
+      - run: cargo fetch --locked
+      - run: cargo xtask package notices --check
       - name: Peak disk use
         if: always()
         run: bash .github/scripts/disk-use.sh report
@@ -314,8 +319,10 @@ jobs:
           persist-credentials: false
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
+      # This job checks out the head, which may be older than disk-use.sh,
+      # so its lines cannot fail the job.
       - name: Measure the disk use from here (#534)
-        run: bash .github/scripts/disk-use.sh start
+        run: bash .github/scripts/disk-use.sh start || true
       - name: Install toolchain from rust-toolchain.toml
         run: rustup toolchain install
       - uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
@@ -328,7 +335,7 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
       - name: Peak disk use
         if: always()
-        run: bash .github/scripts/disk-use.sh report
+        run: bash .github/scripts/disk-use.sh report || true
 
   # The harness conformance suite (BEN-005, #236): each self-test runs the
   # reference harness end to end. The two harnesses' lint is here too.
@@ -422,8 +429,10 @@ jobs:
           persist-credentials: false
           ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
+      # This job checks out the head, which may be older than disk-use.sh,
+      # so its lines cannot fail the job.
       - name: Measure the disk use from here (#534)
-        run: bash .github/scripts/disk-use.sh start
+        run: bash .github/scripts/disk-use.sh start || true
       - name: Lint and test the DCO check
         run: |
           shellcheck .github/scripts/*.sh
@@ -446,7 +455,7 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
       - name: Peak disk use
         if: always()
-        run: bash .github/scripts/disk-use.sh report
+        run: bash .github/scripts/disk-use.sh report || true
 
   # Changelog fragments (changelog.d/README.md; workflow.md, "Definition of done").
   changelog:
@@ -461,8 +470,10 @@ jobs:
           persist-credentials: false
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
+      # This job checks out the head, which may be older than disk-use.sh,
+      # so its lines cannot fail the job.
       - name: Measure the disk use from here (#534)
-        run: bash .github/scripts/disk-use.sh start
+        run: bash .github/scripts/disk-use.sh start || true
       - name: Install toolchain from rust-toolchain.toml
         run: rustup toolchain install
       - name: Every fragment is well formed
@@ -475,7 +486,7 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
       - name: Peak disk use
         if: always()
-        run: bash .github/scripts/disk-use.sh report
+        run: bash .github/scripts/disk-use.sh report || true
 
   # The Rust tests, from the build job's archive, one hash partition per
   # shard. nextest.toml's setup scripts run cargo build, so a shard runs a

@@ -188,6 +188,10 @@ def test_ci_534_compile_fail_tests_run_in_the_build_job_and_no_shard() -> None:
         '--profile ci -E "$COMPILE_FAIL_TESTS"'
     )
     assert archive < config < run, build
+    # Nothing skips the step or lets it fail green (the tester's mutants on
+    # 94df6371, `if:` and `continue-on-error:`): it has a name and a run.
+    step = jobs["build"]["steps"][run]
+    assert set(step) == {"name", "run"}, step
     # Each shard leaves the same list out.
     shard = [s.get("run", "") for s in jobs["test"]["steps"]]
     partition = next(r for r in shard if '--partition "hash:$SHARD"' in r)
@@ -198,6 +202,81 @@ def test_ci_534_compile_fail_tests_run_in_the_build_job_and_no_shard() -> None:
     text = CI.read_text()
     for _, test in listed:
         assert text.count(test) == 1, test
+
+
+def test_ci_534_no_job_of_the_pass_continues_on_error() -> None:
+    # `pass` would read a job with `continue-on-error` as succeeded whatever
+    # it did (the architect's ruling 8117985096), so no job it needs has one,
+    # and neither has `pass`.
+    jobs = workflow()["jobs"]
+    for name in [*needs(jobs["pass"]), "pass"]:
+        assert "continue-on-error" not in jobs[name], name
+
+
+# Every `if` a step of a job of the pass may have (the architect's read
+# 8118387656): an allow list, so a new one fails until it is added here on
+# purpose. `always()` never skips a step and may sit on any. Each other value
+# may sit only on the steps it guards today, named "job: step" (a step's name,
+# or its action without the pin), since it skips its step on some events.
+STEP_IFS: dict[str, set[str] | None] = {
+    "always()": None,
+    "github.ref == 'refs/heads/main'": {
+        "build: Save the dependency cache",
+        "clippy: Save the dependency cache",
+        "fuzz-build: Save the dependency cache",
+    },
+    "github.event_name == 'pull_request'": {
+        "dco: Every commit has a matching Signed-off-by",
+    },
+    (
+        "github.event_name == 'pull_request' && "
+        "github.event.pull_request.user.login != 'dependabot[bot]'"
+    ): {
+        "changelog: A change to crates/ adds a fragment",
+    },
+    "needs.test.result == 'success'": {
+        "pass: actions/download-artifact",
+        "pass: Every committed snapshot is asserted by a test",
+    },
+}
+
+
+def test_ci_534_no_step_of_the_pass_continues_on_error_or_has_an_unlisted_if() -> None:
+    # The same rule as the job's, one level down (8118387656): a step with
+    # `continue-on-error` lets what it runs fail with the pass green, and an
+    # `if` can skip it. No step of a job of the pass has the first, and each
+    # `if` is on STEP_IFS, on a step it may guard.
+    jobs = workflow()["jobs"]
+    for name in [*needs(jobs["pass"]), "pass"]:
+        for step in jobs[name]["steps"]:
+            label = f"{name}: {step.get('name') or step.get('uses', '').split('@')[0]}"
+            assert "continue-on-error" not in step, label
+            if "if" not in step:
+                continue
+            condition = step["if"]
+            assert condition in STEP_IFS, (label, condition)
+            allowed = STEP_IFS[condition]
+            assert allowed is None or label in allowed, (label, condition)
+
+
+# Every `if` a job of the pass may have, exactly as written (the tester's
+# finding 8118612140, taken in 8118630163). `dco` is the one job the pass rule
+# lets be skipped, so its own condition decides whether the sign-off check
+# runs at all. A job of the pass that is not named here has no `if`.
+BUILT = "${{ !cancelled() && needs.build.result == 'success' }}"
+JOB_IFS: dict[str, str] = {
+    "dco": "github.event.pull_request.user.login != 'dependabot[bot]'",
+    "test": BUILT,
+    "bench": BUILT,
+    "bench-serial": BUILT,
+    "pass": "always()",
+}
+
+
+def test_ci_534_a_job_of_the_pass_has_an_if_only_as_written_here() -> None:
+    jobs = workflow()["jobs"]
+    for name in [*needs(jobs["pass"]), "pass"]:
+        assert jobs[name].get("if") == JOB_IFS.get(name), (name, jobs[name].get("if"))
 
 
 def test_ci_534_each_shard_list_counts_from_one() -> None:
