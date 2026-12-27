@@ -3382,6 +3382,10 @@ else:
             "uv tool run callgate --version",
             "pipx run callgate --version",
             "pip install Callgate",
+            // The npm launcher's help, a full stop after the project (the
+            // reviewer's finding on #604, taken in 8128723537).
+            "callgate: no binary. Other ways to install: cargo install callgate-cli \
+             callgate-schema, uvx callgate.",
         ] {
             assert!(installs_the_old_name(line), "{line}");
         }
@@ -3393,6 +3397,8 @@ else:
             "uv tool install callgate-mcp@0.0.1",
             "cargo install callgate-cli",
             "npx callgate --version",
+            "callgate: no binary. Other ways to install: cargo install callgate-cli \
+             callgate-schema, uvx --from callgate-mcp callgate.",
         ] {
             assert!(!installs_the_old_name(line), "{line}");
         }
