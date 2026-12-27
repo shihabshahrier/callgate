@@ -1261,7 +1261,13 @@ async fn gat_005_an_id_holding_a_secret_is_keyed_by_its_mac() {
     // The store's main file and its WAL: a write still in the WAL is not in
     // the main file until a checkpoint (#531, 8117052734).
     for name in ["journal.db", "journal.db-wal"] {
-        let bytes = std::fs::read(setup.path().join(name)).unwrap_or_default();
+        // The store must be there; its WAL may not be (#531, 8117492437).
+        let read = std::fs::read(setup.path().join(name));
+        let bytes = if name == "journal.db" {
+            read.expect("the store")
+        } else {
+            read.unwrap_or_default()
+        };
         assert!(
             !bytes.windows(TOKEN.len()).any(|w| w == TOKEN.as_bytes()),
             "the secret is in the store, in {name}"
