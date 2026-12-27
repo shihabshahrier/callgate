@@ -446,6 +446,7 @@ The Phase 2 local callback channel (gate.md, "Channels"; decisions on #217, #215
 | A `Host` that is not loopback, or an `Origin` header | 403 | `forbidden` |
 | No pending approval with that id | 404 | `unknown_approval` |
 | The approval is already decided | 409 | `approval_decided` |
+| The approval is pending, and its row cannot be read from the store (#588) | 409 | `approval_unreadable` |
 | A body over 64 KiB | 413 | `answer_too_large` |
 
 **Delivery.** Any 2xx from the callback URL counts as delivered. A request that cannot be delivered is retried with backoff, from 1 s doubling to 60 s, until the request expires. Each failure is journaled (data.md, "Phase 2 records").
