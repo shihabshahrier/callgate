@@ -442,3 +442,65 @@ fn app_001_a_text_past_the_byte_bound_is_refused_before_any_lexer_runs() {
         );
     }
 }
+
+/// The architect's ruling 8110750378 on #580, point 5: the most the plan thread
+/// holds while it reads a script, in a process of its own: its peak RSS over
+/// the same process reading nothing. Behind the reviewer's prefix the scan sees
+/// nothing, so what the parse holds is set by the byte bound alone. The
+/// reviewer's repro filling 64 KiB, from brackets left open to the end (the
+/// costliest) to 7,000 yields, through [`extract`] as `serve` reads a plan.
+/// Measured for #580, the costliest: 266 MiB in a debug build and 119 MiB in a
+/// release one (runtime.md, "Parsing stacks"); eight plan reads at once is the
+/// most `serve` holds. The bound is twice that or more (#488's rule): 320 MiB
+/// in a release build, 704 MiB in a debug one.
+#[cfg(target_os = "linux")]
+#[test]
+fn app_001_a_script_within_the_byte_bound_holds_its_measured_memory_on_the_plan_thread() {
+    const NAME: &str = "plan::token_tests::app_001_a_script_within_the_byte_bound_holds_its_measured_memory_on_the_plan_thread";
+    const SHAPE: &str = "CALLGATE_TEST_PLAN_PEAK_SHAPE";
+    let room_kb: u64 = if cfg!(debug_assertions) { 704 } else { 320 } * 1024;
+    if let Ok(shape) = std::env::var(SHAPE) {
+        if let Some(yields) = shape.strip_prefix("hidden ") {
+            let code = hidden_repro_of(BYTES, yields.parse().expect("a count"));
+            std::hint::black_box(extract(&code, &Tools::new()).is_ok());
+        }
+        let status = std::fs::read_to_string("/proc/self/status").expect("status");
+        let peak = status
+            .lines()
+            .find_map(|line| line.strip_prefix("VmHWM:"))
+            .expect("VmHWM")
+            .trim()
+            .trim_end_matches(" kB")
+            .to_owned();
+        println!("\nPEAK_KB {peak}");
+        return;
+    }
+    let peak_kb = |shape: &str| -> u64 {
+        let run = std::process::Command::new(std::env::current_exe().expect("the test binary"))
+            .args(["--exact", NAME, "--nocapture", "--test-threads", "1"])
+            .env(SHAPE, shape)
+            .output()
+            .expect("the child");
+        let out = String::from_utf8_lossy(&run.stdout);
+        assert!(run.status.success(), "{shape}: {}\n{out}", run.status);
+        out.lines()
+            .find_map(|line| line.split_once("PEAK_KB ").map(|(_, kb)| kb))
+            .and_then(|kb| kb.split_whitespace().next()?.parse().ok())
+            .unwrap_or_else(|| panic!("{shape}: no peak in {out}"))
+    };
+    let none = peak_kb("none");
+    let mut figures = Vec::new();
+    for yields in [0, 1_000, 5_000, 7_000] {
+        let shape = format!("hidden {yields}");
+        let peak = peak_kb(&shape);
+        figures.push((shape, peak.saturating_sub(none) / 1024));
+    }
+    println!("over {} MiB at rest, in MiB: {figures:?}", none / 1024);
+    for (shape, mib) in &figures {
+        assert!(
+            mib * 1024 < room_kb,
+            "{shape}: {mib} MiB, past {} MiB",
+            room_kb / 1024
+        );
+    }
+}

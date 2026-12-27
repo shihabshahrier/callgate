@@ -477,6 +477,88 @@ mod tests {
         );
     }
 
+    /// The architect's ruling 8110750378 on #580, point 5: the most the worker
+    /// holds while it reads a script before it runs it, in a process of its
+    /// own: its peak RSS over the same process reading nothing. Behind the
+    /// reviewer's prefix the scan sees nothing, so what the parse holds is set
+    /// by the byte bound alone. The reviewer's repro filling 64 KiB, from
+    /// brackets left open to the end (the costliest) to 7,000 yields, read as
+    /// the worker reads it (`FutureCalls::of` on `STACK_BYTES`). Measured for
+    /// #580, the costliest: 266 MiB in a debug build and 119 MiB in a release
+    /// one (runtime.md, "Memory"). The bound is twice that or more (#488's
+    /// rule): 320 MiB in a release build, 704 MiB in a debug one.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn exe_003_a_script_within_the_byte_bound_holds_its_measured_memory_in_the_worker() {
+        const NAME: &str = "gather::tests::exe_003_a_script_within_the_byte_bound_holds_its_measured_memory_in_the_worker";
+        let room_kb: u64 = if cfg!(debug_assertions) { 704 } else { 320 } * 1024;
+        if let Ok(shape) = std::env::var(PEAK_SHAPE) {
+            if let Some(yields) = shape.strip_prefix("hidden ") {
+                let yields = yields.parse().expect("a count");
+                let code = hidden_repro(BYTES - hidden_repro(0, yields).len(), yields);
+                assert_eq!(code.len(), BYTES);
+                let read = on_stack(crate::STACK_BYTES, move || {
+                    let of = FutureCalls::of(&code);
+                    (of.past_bound().is_some(), of.too_deep())
+                });
+                std::hint::black_box(read);
+            }
+            print_peak();
+            return;
+        }
+        let none = peak_kb(NAME, "none");
+        let mut figures = Vec::new();
+        for yields in [0, 1_000, 5_000, 7_000] {
+            let shape = format!("hidden {yields}");
+            let peak = peak_kb(NAME, &shape);
+            figures.push((shape, peak.saturating_sub(none) / 1024));
+        }
+        println!("over {} MiB at rest, in MiB: {figures:?}", none / 1024);
+        for (shape, mib) in &figures {
+            assert!(
+                mib * 1024 < room_kb,
+                "{shape}: {mib} MiB, past {} MiB",
+                room_kb / 1024
+            );
+        }
+    }
+
+    /// The child process's name for the shape it reads, for the tests of
+    /// peak memory.
+    #[cfg(target_os = "linux")]
+    const PEAK_SHAPE: &str = "CALLGATE_TEST_WORKER_PEAK_SHAPE";
+
+    /// In a child process: its peak RSS, for the parent.
+    #[cfg(target_os = "linux")]
+    fn print_peak() {
+        let status = std::fs::read_to_string("/proc/self/status").expect("status");
+        let peak = status
+            .lines()
+            .find_map(|line| line.strip_prefix("VmHWM:"))
+            .expect("VmHWM")
+            .trim()
+            .trim_end_matches(" kB")
+            .to_owned();
+        println!("\nPEAK_KB {peak}");
+    }
+
+    /// Test `name` run again in a child process reading `shape`: the
+    /// child's peak RSS in kB.
+    #[cfg(target_os = "linux")]
+    fn peak_kb(name: &str, shape: &str) -> u64 {
+        let run = std::process::Command::new(std::env::current_exe().expect("the test binary"))
+            .args(["--exact", name, "--nocapture", "--test-threads", "1"])
+            .env(PEAK_SHAPE, shape)
+            .output()
+            .expect("the child");
+        let out = String::from_utf8_lossy(&run.stdout);
+        assert!(run.status.success(), "{shape}: {}\n{out}", run.status);
+        out.lines()
+            .find_map(|line| line.split_once("PEAK_KB ").map(|(_, kb)| kb))
+            .and_then(|kb| kb.split_whitespace().next()?.parse().ok())
+            .unwrap_or_else(|| panic!("{shape}: no peak in {out}"))
+    }
+
     /// `f` on a thread of exactly `bytes` of stack.
     fn on_stack<T: Send + 'static>(bytes: usize, f: impl FnOnce() -> T + Send + 'static) -> T {
         std::thread::Builder::new()
