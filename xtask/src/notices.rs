@@ -2362,6 +2362,48 @@ mod tests {
         (crate_dir, about)
     }
 
+    /// The upstream crate `name` whose package holds `LICENSE` with `text`:
+    /// the problems `crate_texts` gives it.
+    fn upstream_problems(name: &str, text: &str) -> Vec<String> {
+        let root = tempfile::tempdir().expect("a repository root");
+        let dir = tempfile::tempdir().expect("a crates directory");
+        let (crate_dir, about) =
+            upstream_crate(root.path(), dir.path(), name, &[("LICENSE", text)]);
+        crate_texts(root.path(), &crate_dir, &read_about(&about).expect("about")).expect_err(name)
+    }
+
+    /// The tester's read of 02fd526a, finding 1 (the architect's ruling
+    /// 8107898561 on #547): an upstream crate whose package holds the very
+    /// text about.toml keeps for it fails, naming the crate and the file:
+    /// the entry is not needed.
+    #[test]
+    fn exe_005_an_upstream_crate_whose_package_holds_the_kept_text_fails() {
+        let problems = upstream_problems("same", MIT_TEXT);
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.starts_with("same 0.1.0: its package holds LICENSE, ")
+                    && p.contains("remove the upstream entry")),
+            "{problems:?}"
+        );
+    }
+
+    /// The same finding: an upstream crate whose package holds a text of no
+    /// license the generator knows fails, naming the crate and the file and
+    /// asking for a clarification.
+    #[test]
+    fn exe_005_an_upstream_crate_whose_package_holds_an_unknown_text_fails() {
+        let unknown = "These words grant nothing a reader of licenses would know. ".repeat(8);
+        let problems = upstream_problems("unknown", &unknown);
+        assert!(
+            problems.iter().any(
+                |p| p.starts_with("unknown 0.1.0: its package holds LICENSE, ")
+                    && p.contains("name its license in a clarification")
+            ),
+            "{problems:?}"
+        );
+    }
+
     /// The reviewer's read of 2be87cad, finding 3 (the architect's ruling
     /// 8107511683 on #547): a crate taken by an upstream entry is described
     /// by what its package holds. A license file of its package that holds
