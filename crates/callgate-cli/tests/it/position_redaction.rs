@@ -1132,3 +1132,132 @@ async fn app_001_a_dynamic_keyword_the_stub_renames_is_reached_by_its_property()
     let detail = sealed_detail(&data);
     assert_eq!(detail["arguments"]["old-secret"], REDACTED, "{detail}");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_001_a_plan_with_hidden_arguments_is_retried_on_another_serve() {
+    // The architect's test on #574: a plan with a hidden keyword, bound by
+    // MAC, and a hidden `**` mapping asks. Serve A is killed; serve B,
+    // over the same state, takes the retry. A retry whose hidden keyword
+    // holds another literal does not match and runs nothing; the retry of
+    // the same script, approved, runs it to its end, each call approved as
+    // it asks. The literals are f-strings, so `login`'s string properties
+    // accept them when it runs.
+    let script = |literal: &str| {
+        format!(
+            "n = len('ab')\nprint(auth.login(user=str(n), password=f'{{n}}:{literal}'))\n\
+             print(auth.login(**{{'user': str(n), 'password': f'{{n}}:{literal}'}}))\n"
+        )
+    };
+    let code = script(LITERAL_571);
+    let changed = script("another-571");
+    let execute = |code: &str| {
+        CallToolRequestParams::new("execute_code").with_arguments(object(json!({"code": code})))
+    };
+    let setup = Setup::new(
+        &["args.password.key"],
+        "channels = [\"mcp\"]\ntimeout = \"5m\"",
+        "",
+    );
+    let (mut child_a, client_a) = setup
+        .serve_with(answering_client(), Revision::V2026_07_28)
+        .await;
+    let plan = input_required(once(&client_a, execute(&code)).await);
+    let (message, state) = crate::approval_mcp::the_request(&plan);
+    assert!(message.contains("Plan approval needed"), "{message}");
+    assert!(!message.contains(LITERAL_571), "{message}");
+    child_a.start_kill().expect("kill serve A");
+    let _ = child_a.wait().await;
+    drop(client_a);
+
+    let stored = setup.stored_requests().await;
+    assert_eq!(stored.len(), 1, "{stored:?}");
+    let data: Value = serde_json::from_str(&stored[0]).expect("the stored request");
+    let run_id = data["run_id"].as_str().expect("its run").to_owned();
+    let items = data["items"].as_array().expect("its items");
+    assert_eq!(items.len(), 2, "{data}");
+    assert_eq!(
+        items[0]["detail"]["arguments"]["password"], REDACTED,
+        "{data}"
+    );
+    assert!(
+        items[0]["args"]
+            .as_str()
+            .is_some_and(|args| args.starts_with("mac ")),
+        "the hidden keyword is not bound by MAC: {data}"
+    );
+    assert_eq!(
+        items[1]["detail"]["mapping"][0]["value"], REDACTED,
+        "{data}"
+    );
+
+    let (child_b, client_b) = setup
+        .serve_with(answering_client(), Revision::V2026_07_28)
+        .await;
+    let refused = crate::approval_mcp::complete(
+        once(
+            &client_b,
+            crate::approval_mcp::retry(execute(&changed), &state, crate::approval_mcp::approve()),
+        )
+        .await,
+    );
+    assert_eq!(
+        crate::approval_mcp::code(&refused).as_deref(),
+        Some("invalid_answer"),
+        "{refused:?}"
+    );
+    let calls = |entries: &[callgate_journal::Entry]| {
+        entries
+            .iter()
+            .filter(|e| e.run_id == run_id && e.kind == callgate_journal::EntryKind::Call)
+            .count()
+    };
+    assert_eq!(
+        calls(&journal_entries(setup.path()).await),
+        0,
+        "the changed plan ran"
+    );
+
+    // The plan approved, the script runs. Each site's argument is dynamic,
+    // so each call is decided when it runs, and asks again: each is
+    // approved too, by a retry the waiting run takes live.
+    let mut response = once(
+        &client_b,
+        crate::approval_mcp::retry(execute(&code), &state, crate::approval_mcp::approve()),
+    )
+    .await;
+    let mut asks = 0;
+    let ran = loop {
+        match response {
+            rmcp::model::CallToolResponse::InputRequired(asked) => {
+                asks += 1;
+                assert!(asks <= 2, "more asks than the plan's two calls: {asked:?}");
+                let (_, next) = crate::approval_mcp::the_request(&asked);
+                response = once(
+                    &client_b,
+                    crate::approval_mcp::retry(
+                        execute(&code),
+                        &next,
+                        crate::approval_mcp::approve(),
+                    ),
+                )
+                .await;
+            }
+            other => break crate::approval_mcp::complete(other),
+        }
+    };
+    let ran = serde_json::to_value(ran).expect("json");
+    assert_ne!(ran["isError"], json!(true), "{ran}");
+    assert_eq!(
+        ran["structuredContent"]["run_id"],
+        json!(run_id),
+        "not the plan's run: {ran}"
+    );
+    stop(child_b, client_b).await;
+    let entries = journal_entries(setup.path()).await;
+    assert_eq!(calls(&entries), 2, "the plan's two calls did not both run");
+    let ended = entries
+        .iter()
+        .filter(|e| e.run_id == run_id && e.kind == callgate_journal::EntryKind::RunFinished)
+        .count();
+    assert_eq!(ended, 1, "the run did not end once");
+}
