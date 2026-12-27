@@ -15,7 +15,7 @@ readme = "README.md"
 license = "Apache-2.0"
 # Every artifact carries NOTICE and each license text NOTICE names (ADR-020;
 # #315), and LICENSE (O1). maturin puts them in
-# the wheel's .dist-info/licenses/ and in the sdist (PEP 639); a pattern that
+# the wheel's .dist-info/licenses/ (PEP 639; there is no sdist, #602); a pattern that
 # matches no file adds nothing. THIRD-PARTY-NOTICES, the licenses of the
 # crates in the binaries (#451), is staged here from the repository root by
 # the build (`cargo xtask package --check`, the release workflow).

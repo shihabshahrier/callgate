@@ -588,3 +588,60 @@ pub fn own_data_dir(home: &Path) -> std::path::PathBuf {
         .expect("a user data directory")
         .join("callgate")
 }
+
+/// Waits until the operating system has let go of the lock of each process
+/// that run `run_id`'s stored row names (`holder`, `claimer`; #589). The
+/// wait is this test's own shared try on that process's lock file beside
+/// the journal in `dir`, let go at once, for at most 10 s. A killed
+/// `serve`'s lock can outlive it for a moment: a child it was starting
+/// holds the descriptor between `fork` and `exec` (data.md, "Suspended
+/// runs"), and Windows frees a killed process's locks a little after the
+/// process ends. A lock still held after 10 s fails the test, since that is
+/// what a handle kept past an `exec` would look like. The wait is printed
+/// as `#589 let go after <n> ms`.
+pub(crate) async fn until_let_go(dir: &Path, run_id: &str) {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(dir.join("journal.db"))
+                .read_only(true),
+        )
+        .await
+        .expect("open the store");
+    let row: Option<(Option<String>, Option<String>)> =
+        sqlx::query_as("SELECT holder, claimer FROM suspended WHERE run_id = ?1")
+            .bind(run_id)
+            .fetch_optional(&pool)
+            .await
+            .expect("the stored run's holders");
+    pool.close().await;
+    let began = Instant::now();
+    let (holder, claimer) = row.unwrap_or_default();
+    for name in [holder, claimer].into_iter().flatten() {
+        // No file: nothing proves that process gone, and nothing to wait for.
+        let Ok(file) = std::fs::File::open(dir.join("held").join(format!("{name}.lock"))) else {
+            continue;
+        };
+        loop {
+            match file.try_lock_shared() {
+                Ok(()) => {
+                    let _ = file.unlock();
+                    break;
+                }
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    assert!(
+                        began.elapsed() < Duration::from_secs(10),
+                        "the lock of {name} is still held 10 s after its process ended: a \
+                         handle kept past an exec?"
+                    );
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                Err(std::fs::TryLockError::Error(error)) => {
+                    panic!("the lock file of {name} cannot be tried: {error}")
+                }
+            }
+        }
+    }
+    eprintln!("#589 let go after {} ms", began.elapsed().as_millis());
+}

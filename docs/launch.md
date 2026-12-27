@@ -11,7 +11,7 @@ Status: draft v0.1 · 2026-11-01
 | PowerShell installer (Windows) | `irm <release URL>/callgate-installer.ps1 \| iex` | Signed release binaries | 3 |
 | PyPI launcher | `uvx --from callgate-mcp callgate` / `pip install callgate-mcp` (PyPI refuses `callgate` beside `call-gate`) | Binary wheels | 3 |
 | npm launcher | `npx callgate` | Root package plus `@shahriar-labs/*` platform packages | 3 |
-| crates.io | `cargo install callgate-cli` (binary); `callgate` (library crate) | Source | 3 |
+| crates.io | `cargo install callgate-cli callgate-schema` (the binaries, both crates at the same version); `callgate` (library crate) | Source | 3 |
 | Docker | `docker run ghcr.io/shahriar-labs/callgate` | Signed image | 3 |
 | Python library | Import name `callgate`. Its PyPI name is decided at Phase 4: PyPI refuses `callgate`, and `callgate-mcp` is the launcher | PyO3 wheels | 4 |
 | npm library | `npm i callgate` (same package, library API) | napi-rs packages | 4 |
