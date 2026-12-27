@@ -2998,8 +2998,10 @@ else:
             .find(|(job, _)| job == "check")
             .expect("a check job");
         let at = |what: &str| lines.iter().position(|line| line.contains(what));
+        // 0.9.3 builds its binary only with the `cli` feature: without it
+        // `cargo install` exits 0 and installs nothing (8118609640).
         let install = at(&format!(
-            "cargo install --locked cargo-about --version {}",
+            "cargo install --locked cargo-about --version {} --features cli",
             crate::notices::CARGO_ABOUT_VERSION
         ));
         let check = at("cargo xtask package notices --check");

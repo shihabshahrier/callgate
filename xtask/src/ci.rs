@@ -900,7 +900,7 @@ mod tests {
         "rustup toolchain install",
         "rustup toolchain install nightly-2026-10-31 --profile minimal",
         "cargo +nightly-2026-10-31 install --locked cargo-fuzz@0.13.2",
-        "cargo install --locked cargo-about --version 0.9.3",
+        "cargo install --locked cargo-about --version 0.9.3 --features cli",
         "cargo fetch --locked",
     ];
 
