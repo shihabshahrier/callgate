@@ -323,7 +323,7 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
       - name: Measure the disk use from here (#534)
-        run: bash .github/scripts/disk-use.sh start || true
+        run: bash .github/scripts/disk-use.sh start
       - name: Install toolchain from rust-toolchain.toml
         run: rustup toolchain install
       - uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
@@ -336,7 +336,7 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
       - name: Peak disk use
         if: always()
-        run: bash .github/scripts/disk-use.sh report || true
+        run: bash .github/scripts/disk-use.sh report
 
   # The harness conformance suite (BEN-005, #236): each self-test runs the
   # reference harness end to end. The two harnesses' lint is here too.
@@ -435,7 +435,7 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
       - name: Measure the disk use from here (#534)
-        run: bash .github/scripts/disk-use.sh start || true
+        run: bash .github/scripts/disk-use.sh start
       - name: Lint and test the DCO check
         run: |
           shellcheck .github/scripts/*.sh
@@ -458,7 +458,7 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
       - name: Peak disk use
         if: always()
-        run: bash .github/scripts/disk-use.sh report || true
+        run: bash .github/scripts/disk-use.sh report
 
   # Changelog fragments (changelog.d/README.md; workflow.md, "Definition of done").
   changelog:
@@ -476,7 +476,7 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
       - name: Measure the disk use from here (#534)
-        run: bash .github/scripts/disk-use.sh start || true
+        run: bash .github/scripts/disk-use.sh start
       - name: Install toolchain from rust-toolchain.toml
         run: rustup toolchain install
       - name: Every fragment is well formed
@@ -489,7 +489,7 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
       - name: Peak disk use
         if: always()
-        run: bash .github/scripts/disk-use.sh report || true
+        run: bash .github/scripts/disk-use.sh report
 
   # The Rust tests, from the build job's archive, one hash partition per
   # shard. nextest.toml's setup scripts run cargo build, so a shard runs a
