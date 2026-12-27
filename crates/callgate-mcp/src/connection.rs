@@ -270,12 +270,17 @@ impl Server {
             Arc::clone(&oversized),
             Arc::clone(&self.epoch),
         );
+        // Past it, the server is unavailable (#477): it did not answer within
+        // its `timeout`. The code `timeout` is a call's.
         let started = match tokio::time::timeout(limit, connecting).await {
             Ok(started) => started,
             Err(_) => Err(DispatchError::new(
-                "timeout",
+                "server_unavailable",
                 Some(self.name()),
-                format!("it did not finish starting within {} ms", limit.as_millis()),
+                format!(
+                    "it did not answer within {} s (`timeout`)",
+                    limit.as_secs_f64()
+                ),
             )),
         };
         match started {

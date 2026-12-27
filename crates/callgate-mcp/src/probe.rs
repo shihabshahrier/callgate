@@ -19,8 +19,32 @@
 //! server that ignores the probe still falls back after the patience and
 //! rmcp's 10 s, within its `timeout`. The answer to a probe given up
 //! (callgate's, past the patience; or rmcp's, once it sent `initialize`) is
-//! dropped: nobody waits for it, and it would break the session. Nothing is
-//! retried.
+//! dropped: nobody waits for it, and it would break the session.
+//!
+//! A 2026-07-28 server that starts later than the patience and rmcp's 10 s
+//! still meets rmcp's `initialize`, and refuses it: its first message, a
+//! probe, fixed its connection's era. That refusal is an answer (#477). When
+//! its `data.supported` names 2026-07-28, read strictly and bounded
+//! ([`serves_2026_07_28`]), [`start`] takes the transport back from rmcp,
+//! which dropped it with the pipes still open ([`Lent`]), and starts once
+//! more on it with `server/discover` only. At most once per start, so a
+//! server cannot make callgate loop; the caller's `timeout` bounds both
+//! starts, and rmcp's `Discover` mode adds no wait of its own. Any other
+//! refusal fails as before.
+//!
+//! After that take-back, what can still arrive besides the second start's
+//! answer:
+//! - the late answer to callgate's own probe, whose id is a string: it is
+//!   dropped, as before;
+//! - the late answer to the first start's `server/discover`, id 0, if the
+//!   server had not sent it before its refusal;
+//! - the answer to the second start's `server/discover`, id 0 too, since a
+//!   new rmcp start numbers its first request 0 again.
+//!
+//! Both id-0 requests are `server/discover` with the same parameters, so
+//! whichever answer comes first answers the second start's probe: exactly
+//! one answer to id 0 is let through, and any later one is dropped. The
+//! first start's `initialize` (id 1) was answered by the refusal itself.
 
 use std::collections::VecDeque;
 use std::time::Duration;
@@ -56,12 +80,14 @@ pub(crate) fn patience(timeout: Duration) -> Duration {
 /// Starts a stdio server's session on `transport`, whose start `timeout`
 /// bounds (the caller holds that limit): callgate's warm-up ([`Probe::warm`],
 /// for the [`patience`] the timeout allows), then rmcp's `Auto` lifecycle on
-/// the transport `wrap` makes of the probe. rmcp's error is boxed: it is
+/// the transport `wrap` makes of the lent probe. A refusal of `initialize`
+/// that names 2026-07-28 gets one more start on the same transport, with
+/// `server/discover` only (#477, module docs). rmcp's error is boxed: it is
 /// large, and the caller only maps it.
 pub(crate) async fn start<T, W>(
     transport: T,
     timeout: Duration,
-    wrap: impl Fn(Probe<T>) -> W,
+    wrap: impl Fn(Lent<T>) -> W,
 ) -> Result<
     rmcp::service::RunningService<RoleClient, ClientConfig>,
     Box<rmcp::service::ClientInitializeError>,
@@ -72,14 +98,161 @@ where
     W::Error: std::error::Error + Send + Sync + 'static,
 {
     use rmcp::ClientServiceExt as _;
+    use rmcp::service::ClientInitializeError;
 
     let config = crate::connection::client_config();
     let mut probe = Probe::new(transport);
     probe.warm(&config, patience(timeout)).await;
-    config
-        .serve_with_lifecycle(wrap(probe), crate::connection::lifecycle())
+    let (lent, mut back) = Lent::new(probe);
+    let refusal = match config
+        .serve_with_lifecycle(wrap(lent), crate::connection::lifecycle())
+        .await
+    {
+        Ok(running) => return Ok(running),
+        Err(ClientInitializeError::JsonRpcError(refusal)) if serves_2026_07_28(&refusal) => refusal,
+        Err(error) => return Err(Box::new(error)),
+    };
+    // rmcp owned the transport by value, and dropped it before it returned
+    // its error, so the probe is back now; if it is not, no task of rmcp's
+    // can still hold it either way, and the refusal stands (the architect's
+    // condition 1 on #477).
+    let Ok(mut probe) = back.try_recv() else {
+        return Err(Box::new(ClientInitializeError::JsonRpcError(refusal)));
+    };
+    tracing::debug!(
+        "a server refused `initialize`, naming 2026-07-28; it is started once more with \
+         `server/discover`"
+    );
+    probe.restart();
+    crate::connection::client_config()
+        .serve_with_lifecycle(
+            wrap(Lent::last(probe)),
+            rmcp::service::ClientLifecycleMode::Discover {
+                preferred_versions: vec![ProtocolVersion::V_2026_07_28],
+            },
+        )
         .await
         .map_err(Box::new)
+}
+
+/// Whether a refusal of `initialize` says the server serves 2026-07-28
+/// (#477, criterion 5): only `data.supported` is read, and only when it is
+/// an array of at most 8 strings of at most 32 bytes each. 2026-07-28 must
+/// be one of them as it is.
+fn serves_2026_07_28(refusal: &rmcp::model::ErrorData) -> bool {
+    let Some(supported) = refusal
+        .data
+        .as_ref()
+        .and_then(|data| data.get("supported"))
+        .and_then(serde_json::Value::as_array)
+    else {
+        return false;
+    };
+    supported.len() <= 8
+        && supported
+            .iter()
+            .all(|entry| entry.as_str().is_some_and(|revision| revision.len() <= 32))
+        && supported
+            .iter()
+            .any(|entry| entry.as_str() == Some(ProtocolVersion::V_2026_07_28.as_str()))
+}
+
+/// The probe, lent to one rmcp start at a time (#477). When rmcp drops it
+/// after a failed start, it is given back through `back`, with the server's
+/// pipes still open, for one more start. One with nowhere to go back to (a
+/// start that succeeded and later ended, the last start, or a caller that
+/// has returned) is dropped, and the pipes close as they always did.
+pub(crate) struct Lent<T> {
+    /// `None` only once it has been given back, in `drop`.
+    probe: Option<Probe<T>>,
+    back: Option<tokio::sync::oneshot::Sender<Probe<T>>>,
+}
+
+impl<T> Lent<T> {
+    fn new(probe: Probe<T>) -> (Self, tokio::sync::oneshot::Receiver<Probe<T>>) {
+        let (back, given_back) = tokio::sync::oneshot::channel();
+        (
+            Self {
+                probe: Some(probe),
+                back: Some(back),
+            },
+            given_back,
+        )
+    }
+
+    /// Lent for the last start: it is never given back.
+    fn last(probe: Probe<T>) -> Self {
+        Self {
+            probe: Some(probe),
+            back: None,
+        }
+    }
+}
+
+impl<T> Drop for Lent<T> {
+    fn drop(&mut self) {
+        if let (Some(probe), Some(back)) = (self.probe.take(), self.back.take()) {
+            // No one waiting: the probe is dropped, and the pipes close.
+            let _ = back.send(probe);
+        }
+    }
+}
+
+/// A [`Lent`] transport's error: its transport's own, or a use after it was
+/// given back, which rmcp, having dropped it, cannot make.
+#[derive(Debug)]
+pub(crate) enum LentError<E> {
+    Inner(E),
+    GivenBack,
+}
+
+impl<E: std::fmt::Display> std::fmt::Display for LentError<E> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Inner(error) => error.fmt(f),
+            Self::GivenBack => f.write_str("the transport was given back"),
+        }
+    }
+}
+
+impl<E: std::error::Error + 'static> std::error::Error for LentError<E> {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Inner(error) => Some(error),
+            Self::GivenBack => None,
+        }
+    }
+}
+
+impl<T: Transport<RoleClient>> Transport<RoleClient> for Lent<T> {
+    type Error = LentError<T::Error>;
+
+    fn send(
+        &mut self,
+        item: TxJsonRpcMessage<RoleClient>,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send + 'static {
+        use futures_util::TryFutureExt as _;
+        use futures_util::future::Either;
+
+        match self.probe.as_mut() {
+            Some(probe) => Either::Left(probe.send(item).map_err(LentError::Inner)),
+            None => Either::Right(std::future::ready(Err(LentError::GivenBack))),
+        }
+    }
+
+    async fn receive(&mut self) -> Option<RxJsonRpcMessage<RoleClient>> {
+        self.probe.as_mut()?.receive().await
+    }
+
+    fn close(&mut self) -> impl Future<Output = Result<(), Self::Error>> + Send {
+        use futures_util::TryFutureExt as _;
+        use futures_util::future::Either;
+
+        match self.probe.as_mut() {
+            Some(probe) => Either::Left(probe.close().map_err(LentError::Inner)),
+            None => Either::Right(std::future::ready(Ok(()))),
+        }
+    }
 }
 
 /// Whether a response with id `answer` answers request `asked`, as rmcp
@@ -103,6 +276,9 @@ pub(crate) struct Probe<T> {
     given_up: Vec<RequestId>,
     /// What arrived while [`warm`](Self::warm) waited, for rmcp.
     held: VecDeque<RxJsonRpcMessage<RoleClient>>,
+    /// After a take-back (#477): the next answer to id 0 is let through,
+    /// and id 0 is given up after it, so a later one is dropped.
+    zero_once: bool,
 }
 
 impl<T> Probe<T> {
@@ -112,7 +288,18 @@ impl<T> Probe<T> {
             asked: None,
             given_up: Vec::new(),
             held: VecDeque::new(),
+            zero_once: false,
         }
+    }
+
+    /// Readies the probe for a second start (#477): the next answer to id
+    /// 0 is let through, whichever start's `server/discover` it answers,
+    /// and any later one dropped (module docs).
+    fn restart(&mut self) {
+        self.given_up
+            .retain(|id| !answers(id, &RequestId::Number(0)));
+        self.asked = None;
+        self.zero_once = true;
     }
 
     /// Whether `message` answers a given-up probe; it is then forgotten.
@@ -139,6 +326,10 @@ impl<T> Probe<T> {
         }
         if self.asked.as_ref().is_some_and(|asked| answers(asked, id)) {
             self.asked = None;
+        }
+        if self.zero_once && answers(&RequestId::Number(0), id) {
+            self.zero_once = false;
+            self.given_up.push(RequestId::Number(0));
         }
         false
     }

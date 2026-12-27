@@ -543,7 +543,7 @@ run_resuming: Run run_01JDA8Z0J5V3Q2F6K9M4N7P1R8 was not resumed: its script cou
 
 ### server_unavailable
 
-The tool's server could not be started or reached, or its connection closed during the call.
+The tool's server could not be started or reached, or its connection closed during the call. A server that does not finish starting within its `timeout` is one of these (#477): the reason says it "did not answer within <n> s (`timeout`)".
 
 ```text
 server_unavailable: The call to `repo__list_issues` failed: server `repo` is unavailable. callgate could not start or reach the server, or the connection closed. The call may or may not have taken effect; check before you repeat it.
@@ -579,7 +579,7 @@ server_unavailable: The call to `svc__ping` was not made: callgate is stopping. 
 
 ### timeout
 
-The tool's server did not answer within its `timeout`. For a stored call that a resume sends (#390), that is the smaller of the `timeout` stored when the call asked and the one configured now (N9 of the architect's review of #396).
+The tool's server did not answer the call within its `timeout`. (A server that does not finish starting within it is `server_unavailable`, #477.) For a stored call that a resume sends (#390), that is the smaller of the `timeout` stored when the call asked and the one configured now (N9 of the architect's review of #396).
 
 ```text
 timeout: The call to `repo__list_issues` failed: server `repo` did not answer in time. Each request to a server has a time limit (`timeout` in its config). The call may or may not have taken effect; check before you repeat it.
