@@ -222,19 +222,28 @@ pub async fn replay(
             format!("cannot read the journal of run {run_id}: {error}"),
         )
     };
-    let entries = reader
-        .entries(run_id)
-        .await
-        .map_err(|error| unreadable_journal(&error))?
-        .entries;
     // What is served is decided from these entries, so only an intact
-    // chain is trusted, as for a resume (forward note 3 of #218).
-    verify_chain(&entries).map_err(|error| {
+    // chain is trusted, as for a resume (forward note 3 of #218). An entry
+    // that does not decode, or whose text is not callgate's, is no intact
+    // chain either (#498, #425).
+    let unverified = |error: &dyn std::fmt::Display| {
         Refusal::new(
             "results_unreadable",
             format!("the journal of run {run_id} does not verify: {error}"),
         )
-    })?;
+    };
+    let entries = reader
+        .entries(run_id)
+        .await
+        .map_err(|error| {
+            if error.is_undecodable() {
+                unverified(&error)
+            } else {
+                unreadable_journal(&error)
+            }
+        })?
+        .entries;
+    verify_chain(&entries).map_err(|error| unverified(&error))?;
     let started = entries
         .iter()
         .find(|entry| entry.kind == EntryKind::RunStarted)

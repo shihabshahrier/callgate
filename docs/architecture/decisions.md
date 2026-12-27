@@ -92,7 +92,7 @@ Each decision records the context, the choice, the alternatives considered, and 
 
 **Status:** Proposed
 
-- **crates.io:** `callgate` (library facade) and `callgate-cli` (the binary, `cargo install callgate-cli`, following `sqlx-cli` and `wasm-bindgen-cli`); both free on 2026-11-01. crates.io requires every dependency to be published, so each release publishes the dependency closure of these two.
+- **crates.io:** `callgate` (library facade) and `callgate-cli` (the binary, following `sqlx-cli` and `wasm-bindgen-cli`; installed with the schema worker's crate at the same version, `cargo install callgate-cli callgate-schema`, ADR-019); both free on 2026-11-01. crates.io requires every dependency to be published, so each release publishes the dependency closure of these two.
 - **npm:** `callgate` (free) for the main package; platform packages under the `@shahriar-labs` scope.
 - **PyPI:** `callgate-mcp`. PyPI compares names with their separators removed, so it refuses `callgate` beside the existing project `call-gate`; the wheel is published as `callgate-mcp`, and the command it installs is still `callgate` (#451). The import name is `callgate` either way.
 - **Containers:** `ghcr.io/shahriar-labs/callgate`. **Homebrew:** `shahriar-labs/tap/callgate`.
@@ -178,7 +178,7 @@ Each decision records the context, the choice, the alternatives considered, and 
 - **How it stays true:**
   - `cargo deny check` fails on any license beyond these.
   - `exe_005_notice_names_each_crate_at_its_locked_version` (`xtask`) fails when `NOTICE` names a crate at another version than `Cargo.lock`, or leaves out `monty` or `colored` when the lock has them.
-  - `cargo xtask package --check` fails on a crate package, the wheel, the sdist or an npm package (the root one and this machine's platform one, as `npm pack --dry-run --json` lists them) that lacks `NOTICE` or a license text `NOTICE` names. It also fails on one without `LICENSE` once the repository root has that file (O1). Phase 3's archives and images take the same check when they are built.
+  - `cargo xtask package --check` fails on a crate package, the wheel or an npm package (the root one and this machine's platform one, as `npm pack --dry-run --json` lists them) that lacks `NOTICE` or a license text `NOTICE` names. It also fails on one without `LICENSE` once the repository root has that file (O1). Phase 3's archives and images take the same check when they are built.
   - `exe_005_each_published_crate_holds_the_root_license_files` keeps the copies in each published crate and in the root npm package equal to the root's files; `cargo xtask npm-platform` copies them into a platform package.
   - `cargo xtask package notices --check` (CI's cargo-deny job) fails when `THIRD-PARTY-NOTICES` is not what `Cargo.lock` and `about.toml` make. It also fails when a crate's license text is in none of its own files, an `about.toml` clarification or an `[[upstream]]` entry, so no text is ever filled in. `about.toml`'s `accepted` list is `deny.toml`'s `allow`, and a test holds them equal.
   - `cargo xtask package verify` runs in every release job, on each archive the job uploads (#451).

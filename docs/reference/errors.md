@@ -230,6 +230,12 @@ A plan's answer (APP-001, #397) whose record callgate could not store or read ba
 journal_error: callgate could not store the record of the plan's answer, read it back, or count it, so it did not go on with the run or end it. A plan's answer counts, and its run goes on or ends, only once its record is stored and the answer counted. Try again later; if it keeps failing, tell the user the journal is unavailable.
 ```
 
+A script refused before it ran (a certain deny or a protected path, APP-001) whose `site_refused` records callgate could not store ends with `journal_error`, not `denied` (#510). The script did not run, and the refusal does not count toward `[limits] denials_per_conversation`. `details` is `{"run_id"}`:
+
+```text
+journal_error: callgate could not store the record of the calls that refused the script, so the run stopped before the script ran. A script is refused by the policy only with what refused it in the journal, and none of its calls was sent. Try again later; if it keeps failing, tell the user the journal is unavailable.
+```
+
 A script's stored run that reaches a call whose result is in the journal, and whose payload was not kept, stops there (#493). The call ended, so it gets no second result in the journal, and it is not sent again. The answer does not say why the payload is missing: callgate stopped between the two writes, the payload could not be stored, or the result passed `run_results_mb`. The run ends the same way when its approval request has no row, in place of `request_missing`, unless a call before that one has no known outcome (`unknown_outcome`). `details` is `{"run_id", "seq", "tool", "cause": "result_not_kept"}`, and every later caller gets the same answer once it is kept. Such a run answers [`unknown_outcome`](#unknown_outcome) instead when it is found past its request's expiry, or when its end was stored and its answer was not kept (callgate stopped between the two):
 
 ```text
