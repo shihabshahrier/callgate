@@ -42,20 +42,7 @@ fn run_suite(root: &Path) -> Result<bool, String> {
             .current_dir(&suite),
         "npm ci in tests/mcp-conformance",
     )?;
-    step(
-        Command::new(env!("CARGO"))
-            .args([
-                "build",
-                "--quiet",
-                "--locked",
-                "-p",
-                "callgate-cli",
-                "--bin",
-                "callgate",
-            ])
-            .current_dir(root),
-        "cargo build -p callgate-cli",
-    )?;
+    let built = build_binaries(Path::new(env!("CARGO")), root)?;
 
     let work = root.join("target/mcp-conformance");
     let config_dir = work.join("serve");
@@ -68,9 +55,9 @@ fn run_suite(root: &Path) -> Result<bool, String> {
         config(&node, &everything, &config_dir.join("journal.db")),
     )
     .map_err(|e| format!("write callgate.toml: {e}"))?;
-    pin_every_tool(&root.join("target/debug/callgate"), &config_dir)?;
+    pin_every_tool(&built, &config_dir)?;
 
-    let mut serve = Serve::start(&root.join("target/debug/callgate"), &config_dir)?;
+    let mut serve = Serve::start(&built, &config_dir)?;
     let url = serve.url.clone();
     println!("mcp-conformance: callgate serves {url} (passthrough, everything server 2.1.0)");
 
@@ -102,20 +89,16 @@ fn run_suite(root: &Path) -> Result<bool, String> {
 /// setup (CON-004): `callgate tools list` records them, and `callgate tools
 /// accept --all` writes `callgate.lock`. A lock from an earlier run is
 /// removed first, so the run pins the server as it is now.
-fn pin_every_tool(callgate: &Path, dir: &Path) -> Result<(), String> {
+fn pin_every_tool(built: &Built, dir: &Path) -> Result<(), String> {
     let lock = dir.join("callgate.lock");
     if lock.exists() {
         std::fs::remove_file(&lock).map_err(|e| format!("remove {}: {e}", lock.display()))?;
     }
     for args in [&["tools", "list"][..], &["tools", "accept", "--all"][..]] {
-        let status = Command::new(callgate)
+        let status = callgate(built, dir)
             .args(args)
             .arg("--config")
             .arg(dir.join("callgate.toml"))
-            .current_dir(dir)
-            .env_clear()
-            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-            .env("HOME", dir)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::inherit())
@@ -147,18 +130,14 @@ struct Serve {
 }
 
 impl Serve {
-    fn start(callgate: &Path, dir: &Path) -> Result<Serve, String> {
-        let mut child = Command::new(callgate)
+    fn start(built: &Built, dir: &Path) -> Result<Serve, String> {
+        let mut child = callgate(built, dir)
             .args(["serve", "--http", "127.0.0.1:0"])
-            .current_dir(dir)
-            .env_clear()
-            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-            .env("HOME", dir)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .spawn()
-            .map_err(|e| format!("start {}: {e}", callgate.display()))?;
+            .map_err(|e| format!("start {}: {e}", built.callgate.display()))?;
         let stdout = child.stdout.take().ok_or("no stdout from callgate serve")?;
         let mut line = String::new();
         BufReader::new(stdout)
@@ -186,6 +165,89 @@ impl Drop for Serve {
     }
 }
 
+/// The binaries the suite runs, as its build made them.
+#[derive(Debug, PartialEq, Eq)]
+struct Built {
+    callgate: PathBuf,
+    /// The schema worker `serve` starts (#347), given to it in
+    /// CALLGATE_SCHEMA_WORKER, so `serve` does not look beside `callgate`,
+    /// where an older build may have left one.
+    schema_worker: PathBuf,
+}
+
+/// `callgate` as the suite runs it: in `dir`, with an empty environment
+/// but for `PATH`, `HOME`, and CALLGATE_SCHEMA_WORKER, the worker the
+/// suite's build made (the architect's finding on #639).
+fn callgate(built: &Built, dir: &Path) -> Command {
+    let mut command = Command::new(&built.callgate);
+    command
+        .current_dir(dir)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", dir)
+        .env("CALLGATE_SCHEMA_WORKER", &built.schema_worker);
+    command
+}
+
+/// Builds the binaries the suite runs, `callgate` and the schema worker
+/// `serve` starts, in one call of `cargo` in `root`, and their paths as
+/// cargo reports them (#631): `CARGO_TARGET_DIR` or `build.target-dir` can
+/// put the target directory outside the repository, and a fixed path there
+/// would run a stale build, or none. Either one missing from cargo's
+/// messages is an error. The diagnostics go to stderr as usual; the JSON
+/// messages are read from stdout, as the gate script reads them
+/// (scripts/phase2-gate.sh).
+fn build_binaries(cargo: &Path, root: &Path) -> Result<Built, String> {
+    let what = "cargo build -p callgate-cli -p callgate-schema";
+    let built = Command::new(cargo)
+        .args([
+            "build",
+            "--quiet",
+            "--locked",
+            "--message-format=json-render-diagnostics",
+            "-p",
+            "callgate-cli",
+            "-p",
+            "callgate-schema",
+            "--bin",
+            "callgate",
+            "--bin",
+            "callgate-schema-worker",
+        ])
+        .current_dir(root)
+        .stderr(Stdio::inherit())
+        .output()
+        .map_err(|e| format!("{what}: {e}"))?;
+    if !built.status.success() {
+        return Err(format!("{what} failed ({})", built.status));
+    }
+    let messages = String::from_utf8_lossy(&built.stdout);
+    let reported = |name: &str| {
+        built_executable(&messages, name)
+            .ok_or_else(|| format!("{what} did not say where it built {name}"))
+    };
+    Ok(Built {
+        callgate: reported("callgate")?,
+        schema_worker: reported("callgate-schema-worker")?,
+    })
+}
+
+/// The executable of binary target `name` in cargo's JSON messages (one
+/// object per line, `compiler-artifact` with `executable`).
+fn built_executable(messages: &str, name: &str) -> Option<PathBuf> {
+    messages
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|message| message["reason"] == "compiler-artifact")
+        .filter(|message| message["target"]["name"] == name)
+        .filter(|message| {
+            message["target"]["kind"]
+                .as_array()
+                .is_some_and(|kinds| kinds.iter().any(|kind| kind == "bin"))
+        })
+        .find_map(|message| message["executable"].as_str().map(PathBuf::from))
+}
+
 fn step(command: &mut Command, what: &str) -> Result<(), String> {
     let status = command.status().map_err(|e| format!("{what}: {e}"))?;
     if status.success() {
@@ -203,4 +265,204 @@ fn which(program: &str) -> Result<PathBuf, String> {
         .map(|dir| dir.join(program))
         .find(|candidate| candidate.is_file())
         .ok_or_else(|| format!("{program} is not on PATH (Node.js 20 or later is needed)"))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use super::*;
+
+    fn executable(path: &Path, script: &str) {
+        std::fs::create_dir_all(path.parent().expect("a directory")).expect("its directory");
+        std::fs::write(path, script).expect("write the stand-in");
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+
+    /// A stand-in for cargo. Asked for JSON messages (`--message-format=
+    /// json…`), it says, as cargo does, that it built each binary of
+    /// `built` whose `--bin` it was asked for, at the path given, and makes
+    /// that file; asked for none, it prints nothing, as a `--quiet` build
+    /// does. A binary listed in `unsaid` is built and not reported.
+    fn fake_cargo(dir: &Path, built: &[(&str, &Path)], unsaid: &[&str]) -> PathBuf {
+        let cargo = dir.join("cargo");
+        let mut script = String::from("#!/bin/sh\njson=\nbins=\n");
+        script.push_str(
+            "prev=\nfor arg in \"$@\"; do\n  case \"$arg\" in --message-format=json*) json=1 ;; esac\n  \
+             [ \"$prev\" = --bin ] && bins=\"$bins $arg \"\n  prev=$arg\ndone\n",
+        );
+        for (name, path) in built {
+            script.push_str(&format!(
+                "case \"$bins\" in *\" {name} \"*)\n  mkdir -p '{dir}'\n  printf 'built\\n' > '{path}'\n",
+                dir = path.parent().expect("a directory").display(),
+                path = path.display(),
+            ));
+            if !unsaid.contains(name) {
+                let artifact = serde_json::json!({
+                    "reason": "compiler-artifact",
+                    "target": {"kind": ["bin"], "crate_types": ["bin"], "name": name},
+                    "executable": path,
+                    "fresh": false,
+                });
+                script.push_str(&format!(
+                    "  [ -n \"$json\" ] && printf '%s\\n' '{artifact}'\n"
+                ));
+            }
+            script.push_str(";;\nesac\n");
+        }
+        script.push_str("[ -n \"$json\" ] && printf '%s\\n' '{\"reason\":\"build-finished\",\"success\":true}'\nexit 0\n");
+        executable(&cargo, &script);
+        cargo
+    }
+
+    /// A repository in `tmp`, with a stale `target/debug/callgate` and
+    /// `callgate-schema-worker` when `stale`.
+    fn repository(tmp: &Path, stale: bool) -> PathBuf {
+        let root = tmp.join("repo");
+        std::fs::create_dir_all(root.join("target/debug")).expect("the repository");
+        if stale {
+            for name in ["callgate", "callgate-schema-worker"] {
+                std::fs::write(root.join("target/debug").join(name), "stale\n").expect("stale");
+            }
+        }
+        root
+    }
+
+    #[test]
+    fn ops_631_a_target_directory_outside_the_repository_is_where_callgate_runs_from() {
+        // #631, row 1: CARGO_TARGET_DIR outside the repository, and no
+        // `target/debug/callgate` in it. The suite runs the binary cargo
+        // says it built.
+        let tmp = tempfile::tempdir().expect("dir");
+        let root = repository(tmp.path(), false);
+        let callgate = tmp.path().join("elsewhere/debug/callgate");
+        let worker = tmp.path().join("elsewhere/debug/callgate-schema-worker");
+        let cargo = fake_cargo(
+            tmp.path(),
+            &[("callgate", &callgate), ("callgate-schema-worker", &worker)],
+            &[],
+        );
+        let built = build_binaries(&cargo, &root).expect("built");
+        assert_eq!(built.callgate, callgate);
+    }
+
+    #[test]
+    fn ops_631_a_stale_callgate_in_the_repository_is_not_what_runs() {
+        // #631, row 2: an older build left `target/debug/callgate` in the
+        // repository; the suite still runs the binary this build made.
+        let tmp = tempfile::tempdir().expect("dir");
+        let root = repository(tmp.path(), true);
+        let callgate = tmp.path().join("elsewhere/debug/callgate");
+        let worker = tmp.path().join("elsewhere/debug/callgate-schema-worker");
+        let cargo = fake_cargo(
+            tmp.path(),
+            &[("callgate", &callgate), ("callgate-schema-worker", &worker)],
+            &[],
+        );
+        let built = build_binaries(&cargo, &root).expect("built");
+        assert_eq!(built.callgate, callgate);
+    }
+
+    #[test]
+    fn ops_631_a_build_that_names_no_callgate_runs_nothing() {
+        // A build whose messages name no `callgate` binary is an error, not
+        // a fall back to a fixed path, where a stale one may be.
+        let tmp = tempfile::tempdir().expect("dir");
+        let root = repository(tmp.path(), true);
+        let callgate = tmp.path().join("elsewhere/debug/callgate");
+        let worker = tmp.path().join("elsewhere/debug/callgate-schema-worker");
+        let cargo = fake_cargo(
+            tmp.path(),
+            &[("callgate", &callgate), ("callgate-schema-worker", &worker)],
+            &["callgate"],
+        );
+        let error = build_binaries(&cargo, &root).expect_err("no callgate named");
+        assert!(error.contains("callgate"), "{error}");
+    }
+
+    #[test]
+    fn ops_631_the_schema_worker_is_the_one_the_build_reported() {
+        // The architect's held finding on #639 (8133508187): `serve` starts
+        // the schema worker, so the suite builds it in the same cargo call
+        // and runs the one cargo reports, not one an older build left
+        // beside `callgate`.
+        let tmp = tempfile::tempdir().expect("dir");
+        let root = repository(tmp.path(), true);
+        let callgate = tmp.path().join("elsewhere/debug/callgate");
+        std::fs::create_dir_all(callgate.parent().expect("dir")).expect("dir");
+        std::fs::write(
+            callgate.with_file_name("callgate-schema-worker"),
+            "stale beside callgate\n",
+        )
+        .expect("a stale worker");
+        let worker = tmp.path().join("built-worker/callgate-schema-worker");
+        let cargo = fake_cargo(
+            tmp.path(),
+            &[("callgate", &callgate), ("callgate-schema-worker", &worker)],
+            &[],
+        );
+        assert_eq!(
+            build_binaries(&cargo, &root),
+            Ok(Built {
+                callgate,
+                schema_worker: worker,
+            })
+        );
+    }
+
+    #[test]
+    fn ops_631_a_build_that_names_no_schema_worker_runs_nothing() {
+        let tmp = tempfile::tempdir().expect("dir");
+        let root = repository(tmp.path(), true);
+        let callgate = tmp.path().join("elsewhere/debug/callgate");
+        let worker = tmp.path().join("elsewhere/debug/callgate-schema-worker");
+        let cargo = fake_cargo(
+            tmp.path(),
+            &[("callgate", &callgate), ("callgate-schema-worker", &worker)],
+            &["callgate-schema-worker"],
+        );
+        let error = build_binaries(&cargo, &root).expect_err("no worker named");
+        assert!(error.contains("callgate-schema-worker"), "{error}");
+    }
+
+    #[test]
+    fn ops_631_the_suites_commands_run_with_the_built_schema_worker() {
+        // Both commands the suite runs (`tools list` and `tools accept` to
+        // pin, then `serve`) get CALLGATE_SCHEMA_WORKER set to the worker
+        // the build made, so `serve` does not look beside `callgate`.
+        let tmp = tempfile::tempdir().expect("dir");
+        let dir = tmp.path().join("serve");
+        std::fs::create_dir_all(&dir).expect("dir");
+        let seen = tmp.path().join("seen");
+        let callgate = tmp.path().join("bin/callgate");
+        executable(
+            &callgate,
+            &format!(
+                "#!/bin/sh\nprintf '%s %s\\n' \"$1\" \"${{CALLGATE_SCHEMA_WORKER:-unset}}\" >> '{seen}'\n\
+                 if [ \"$1\" = serve ]; then echo 'listening http://127.0.0.1:9/mcp'; exec sleep 30; fi\n",
+                seen = seen.display()
+            ),
+        );
+        let built = Built {
+            callgate,
+            schema_worker: tmp.path().join("built-worker/callgate-schema-worker"),
+        };
+        pin_every_tool(&built, &dir).expect("pinned");
+        let mut serve = Serve::start(&built, &dir).expect("started");
+        serve.stop();
+        let worker = built.schema_worker.display().to_string();
+        let lines: Vec<String> = std::fs::read_to_string(&seen)
+            .expect("the commands ran")
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                format!("tools {worker}"),
+                format!("tools {worker}"),
+                format!("serve {worker}"),
+            ],
+        );
+    }
 }
