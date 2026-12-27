@@ -188,6 +188,10 @@ def test_ci_534_compile_fail_tests_run_in_the_build_job_and_no_shard() -> None:
         '--profile ci -E "$COMPILE_FAIL_TESTS"'
     )
     assert archive < config < run, build
+    # Nothing skips the step or lets it fail green (the tester's mutants on
+    # 94df6371, `if:` and `continue-on-error:`): it has a name and a run.
+    step = jobs["build"]["steps"][run]
+    assert set(step) == {"name", "run"}, step
     # Each shard leaves the same list out.
     shard = [s.get("run", "") for s in jobs["test"]["steps"]]
     partition = next(r for r in shard if '--partition "hash:$SHARD"' in r)
@@ -198,6 +202,15 @@ def test_ci_534_compile_fail_tests_run_in_the_build_job_and_no_shard() -> None:
     text = CI.read_text()
     for _, test in listed:
         assert text.count(test) == 1, test
+
+
+def test_ci_534_no_job_of_the_pass_continues_on_error() -> None:
+    # `pass` would read a job with `continue-on-error` as succeeded whatever
+    # it did (the architect's ruling 8117985096), so no job it needs has one,
+    # and neither has `pass`.
+    jobs = workflow()["jobs"]
+    for name in [*needs(jobs["pass"]), "pass"]:
+        assert "continue-on-error" not in jobs[name], name
 
 
 def test_ci_534_each_shard_list_counts_from_one() -> None:
