@@ -334,6 +334,23 @@ async fn stop(mut child: Child, client: Client) {
 }
 
 /// The next request `watch --json` prints.
+/// Waits until `mock` has received a `tools/call` of `tool`, for at most
+/// [`LIMIT`].
+async fn until_called(mock: &StdioMock, tool: &str) {
+    let deadline = std::time::Instant::now() + LIMIT;
+    while !mock
+        .requests()
+        .iter()
+        .any(|r| r.method == "tools/call" && r.tool.as_deref() == Some(tool))
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "`{tool}` was not called"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
 async fn next_request(lines: &mut Lines<BufReader<ChildStdout>>) -> Value {
     let line = tokio::time::timeout(REQUEST_LIMIT, lines.next_line())
         .await
@@ -1892,18 +1909,7 @@ async fn app_001_a_rule_added_to_an_approved_site_in_the_store_answers_nothing()
     // sleep could edit the row first under load, and that wait would then
     // journal a second `approval_invalid` (the re-check of #288 at
     // `365777be`).
-    let deadline = std::time::Instant::now() + LIMIT;
-    while !slow
-        .requests()
-        .iter()
-        .any(|r| r.method == "tools/call" && r.tool.as_deref() == Some("wait"))
-    {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "`slow.wait` was not called"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
+    until_called(&slow, "wait").await;
     let pool = sqlx::sqlite::SqlitePoolOptions::new()
         .connect_with(
             sqlx::sqlite::SqliteConnectOptions::new().filename(setup.path().join("journal.db")),
@@ -1966,16 +1972,16 @@ const PLAN_T1_PLUS_2M: &str = "2031-05-06T07:10:09Z";
 async fn app_001_a_call_past_the_plans_time_records_expired() {
     // `serve`, `approvals watch` and every answer read one test clock
     // (`CALLGATE_TEST_CLOCK`). The plan is approved at T1. The script's first
-    // call, `slow.wait`, is allowed and takes 4 s; meanwhile the clock moves
-    // to T1 + 2 min, past the plan's `timeout` (60 s) from its approval. The
-    // bound refund then asks, and its decision says `expired`: checked first,
-    // so not `unbound`, though the site is bound.
+    // call, `slow.wait`, is allowed and takes 10 s; once `slow` has it, the
+    // clock moves to T1 + 2 min, past the plan's `timeout` (60 s) from its
+    // approval. The bound refund then asks, and its decision says `expired`:
+    // checked first, so not `unbound`, though the site is bound.
     let slow = StdioMock::new(
         &Scenario::from_json(
             &json!({
                 "name": "slow",
                 "tools": [{"name": "wait", "description": "Waits.", "inputSchema": {"type": "object"}}],
-                "responses": {"wait": {"delayed": {"delay_ms": 4000, "then": {"text": "waited"}}}}
+                "responses": {"wait": {"delayed": {"delay_ms": 10000, "then": {"text": "waited"}}}}
             })
             .to_string(),
         )
@@ -2014,6 +2020,11 @@ async fn app_001_a_call_past_the_plans_time_records_expired() {
     assert_eq!(plan["kind"], "plan", "{plan}");
     let plan_id = plan["id"].as_str().expect("id").to_owned();
     answer_now("approve", &plan_id);
+    // `serve` has read the approval at T1 once the script is in `slow.wait`
+    // (#592): moved any sooner, the plan could be past its 60 s at the first
+    // read, and the script would end before `slow.wait`. `slow` answers 10 s
+    // later, so the move is in place well before the refund is checked.
+    until_called(&slow, "wait").await;
     std::fs::write(&clock, PLAN_T1_PLUS_2M).expect("clock");
     let asked = next_request(&mut lines).await;
     answer_now("approve", asked["id"].as_str().expect("id"));
