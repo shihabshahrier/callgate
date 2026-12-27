@@ -66,16 +66,18 @@ pub const MAX_CHAIN: usize = 10_000;
 /// The stack of the thread a script is parsed, walked and dropped on.
 pub const STACK_BYTES: usize = 64 * 1024 * 1024;
 /// Deepest syntax tree the extractor walks, as
-/// [`callgate_proto::tree::measure`] counts it (#486). The tests that
-/// carry the bound are in `plan/depth_tests.rs`, run in the debug and the
-/// release profile: `app_001_valid_python_is_refused_by_its_real_depth_past_max_depth`,
+/// [`callgate_proto::tree::measure`] counts it (#486): the one bound of
+/// `callgate_proto::tree`, which the script worker reads too (#495). The
+/// tests that carry it here are in `plan/depth_tests.rs`, run in the debug
+/// and the release profile:
+/// `app_001_valid_python_is_refused_by_its_real_depth_past_max_depth`,
 /// the `app_001_every_…_is_walked_at_max_depth` tests,
 /// `app_001_format_specs_and_t_strings_are_walked_at_max_depth` and
 /// `app_001_statements_nest_as_deep_as_a_script_can_indent_them_and_are_walked`.
 /// Together they walk every kind of node that holds others on the
 /// extractor's thread at one step under this depth, within
 /// [`STACK_BYTES`], and refuse it one step over.
-pub const MAX_DEPTH: usize = 22_000;
+pub use callgate_proto::tree::MAX_DEPTH;
 /// Most characters of an expression a dynamic argument shows. The request
 /// cuts it there once the text is redacted, so a cut never leaves part of
 /// a secret (finding 3 of the review of #288).
@@ -271,6 +273,19 @@ pub enum PlanError {
     TooLarge,
 }
 
+impl PlanError {
+    /// The plan's refusal of a script past the pre-scan's bound `exceeded`:
+    /// what the extractor answers, and what the host answers when a worker
+    /// refused the script for it (#518).
+    pub fn past(exceeded: Exceeded) -> PlanError {
+        match exceeded {
+            Exceeded::Nesting | Exceeded::Depth => PlanError::TooDeep,
+            // Tokens: never under the plan's bounds, which count none.
+            Exceeded::Operators | Exceeded::Postfix | Exceeded::Tokens => PlanError::TooLong,
+        }
+    }
+}
+
 impl std::fmt::Display for PlanError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -345,13 +360,7 @@ fn prescan(source: &str) -> Result<(), PlanError> {
 /// refused (fail closed). A cheap first refusal, not a guarantee: the
 /// tree's depth is measured after the parse (#486).
 fn prescan_at(source: &str, bounds: &Bounds) -> Result<(), PlanError> {
-    match callgate_proto::prescan::prescan(source, bounds) {
-        Ok(()) => Ok(()),
-        Err(Exceeded::Nesting | Exceeded::Depth) => Err(PlanError::TooDeep),
-        Err(Exceeded::Operators | Exceeded::Postfix) => Err(PlanError::TooLong),
-        // Never under the plan's bounds, which count no tokens.
-        Err(Exceeded::Tokens) => Err(PlanError::TooLong),
-    }
+    callgate_proto::prescan::prescan(source, bounds).map_err(PlanError::past)
 }
 
 // The plan's bounds, as the scanner holds them, are this module's.

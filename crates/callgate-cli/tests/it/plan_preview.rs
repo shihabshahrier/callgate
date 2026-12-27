@@ -1079,6 +1079,87 @@ async fn app_001_a_script_the_parser_refuses_or_that_passes_a_bound_is_a_script_
     assert!(setup.received().is_empty(), "{:?}", setup.received());
 }
 
+/// Condition 5 of the ruling on #495 (8072097425): a script past the depth
+/// bound is refused alike whichever process meets it first. With a channel,
+/// the plan's extractor in `serve` refuses it before any worker; with none,
+/// no plan reads it and the worker does. Both answers are `script_error`,
+/// one text block in the plan's words, with only `run_id` in `details`; the
+/// worker's names the depth it measured. Both runs end in the journal the
+/// same way, `failed` with code `script_error` and no `failure`, `output`
+/// or `limit`, so `runs show` reads them alike. A script after each runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exe_003_a_script_past_the_depth_bound_ends_alike_with_or_without_a_plan() {
+    // 5,600 steps of four levels each (`or`, `and`, `<` and the lambda):
+    // valid Python about 22,400 levels deep, past `MAX_DEPTH`, 22,000.
+    let code = format!("x = {}1\n", "1 or 1 and 1 < lambda: ".repeat(5_600));
+    let mut ends = Vec::new();
+    for (path, setup) in [
+        ("the plan", Setup::new("")),
+        ("the worker", Setup::without_channel()),
+    ] {
+        let (child, client) = setup.serve(&[]).await;
+        let answer = run(&client, &code).await;
+        let after = run(&client, "print('still here')\n").await;
+        stop(child, client).await;
+        assert_eq!(
+            answer["structuredContent"]["code"], "script_error",
+            "{path}: {answer}"
+        );
+        let run_id = answer["structuredContent"]["details"]["run_id"]
+            .as_str()
+            .expect("a run")
+            .to_owned();
+        assert_eq!(
+            answer["structuredContent"]["details"],
+            json!({"run_id": run_id}),
+            "{path}"
+        );
+        let blocks = answer["content"].as_array().expect("content");
+        assert_eq!(blocks.len(), 1, "{path}: {answer}");
+        let text = blocks[0]["text"].as_str().expect("text").to_owned();
+        assert!(
+            text.starts_with("script_error: The script was not run: it nests too deep: "),
+            "{path}: {text}"
+        );
+        assert!(
+            text.ends_with(
+                ". Every script's tool calls are read before it runs, and this one cannot be \
+                 read. Split the work into smaller, simpler scripts."
+            ),
+            "{path}: {text}"
+        );
+        assert!(after.to_string().contains("still here"), "{path}: {after}");
+        let mut finished: Vec<Value> = crate::support::journal_entries(setup.path())
+            .await
+            .into_iter()
+            .filter(|e| e.kind == callgate_journal::EntryKind::RunFinished && e.run_id == run_id)
+            .map(|e| e.data)
+            .collect();
+        assert_eq!(finished.len(), 1, "{path}: {finished:?}");
+        ends.push((path, text, finished.remove(0)));
+    }
+    let worker = &ends[1].1;
+    let depth: usize = worker
+        .strip_prefix(
+            "script_error: The script was not run: it nests too deep: its syntax tree is ",
+        )
+        .and_then(|rest| rest.split_once(" levels deep, more than 22000."))
+        .and_then(|(depth, _)| depth.parse().ok())
+        .unwrap_or_else(|| panic!("the worker's names no depth: {worker}"));
+    assert!((22_001..23_000).contains(&depth), "{worker}");
+    for (path, _, data) in &mut ends {
+        assert_eq!(data["code"], "script_error", "{path}: {data}");
+        for absent in ["failure", "output", "printed_bytes", "limit"] {
+            assert!(data.get(absent).is_none(), "{path}: `{absent}` in {data}");
+        }
+        let fields = data.as_object_mut().expect("an object");
+        for differs in ["run_id", "output_size", "at_ms"] {
+            fields.remove(differs);
+        }
+    }
+    assert_eq!(ends[0].2, ends[1].2, "the two runs end differently");
+}
+
 /// Test b of the architect's comment 8045485017 on #251 (#486): scripts
 /// of at most 1 MiB, the largest `execute_code` takes, whose syntax-error
 /// trees are as deep as the scan lets a line be long, parsed and measured
@@ -2443,4 +2524,112 @@ async fn app_001_a_plan_whose_first_site_has_no_room_is_refused_before_a_worker_
         "a request was stored: {}",
         shown["approvals"]
     );
+}
+
+/// #518, criterion 3: a script past one of the pre-scan's bounds is refused
+/// alike whichever process meets it first. With a channel, the plan's
+/// extractor in `serve` refuses it before any worker; with none, no plan
+/// reads it, and the worker refuses it before it parses it. Both answers
+/// are the plan's own: `script_error`, one text block in the same words,
+/// with only `run_id` in `details`. Both runs end in the journal the same
+/// way, so `runs show` reads them alike. For nesting, a chain of
+/// operators, a postfix chain and the depth estimate (item 2 of the
+/// architect's read of #517, 8099517525: each bound's own words, so a
+/// postfix chain or a deep estimate answered as the other bound's refusal
+/// fails); a script after each runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exe_003_a_script_past_a_pre_scan_bound_ends_alike_with_or_without_a_plan() {
+    let shapes = [
+        (
+            "nesting",
+            format!("x = {}1{}\n", "(".repeat(201), ")".repeat(201)),
+            "more than 200 levels of brackets and blocks",
+        ),
+        (
+            "a chain",
+            format!("x = {}1\n", "1+".repeat(10_001)),
+            "chains more than 10000 operators",
+        ),
+        // 10,001 attributes on one name: past the postfix bound only. The
+        // plan answers it as a chain.
+        (
+            "a postfix chain",
+            format!("x = a{}\n", ".b".repeat(10_001)),
+            "chains more than 10000 operators",
+        ),
+        // Four groups of 7,000 additions, each closed under the next: no
+        // level holds more than 7,000 operators at once and the nesting is
+        // 4, but each closed group lies under what follows it, so the
+        // scan's estimate passes 22,000 (prescan.rs, "Depth"). The plan
+        // answers it as nesting too deep.
+        (
+            "the depth estimate",
+            format!(
+                "x = ((((1{}\n",
+                format!("{})", " + 1".repeat(7_000)).repeat(4)
+            ),
+            "more than 200 levels of brackets and blocks, or a syntax tree more than 22000 \
+             levels deep",
+        ),
+    ];
+    for (shape, code, words) in &shapes {
+        let mut ends = Vec::new();
+        for (path, setup) in [
+            ("the plan", Setup::new("")),
+            ("the worker", Setup::without_channel()),
+        ] {
+            let at = format!("{shape}, {path}");
+            let (child, client) = setup.serve(&[]).await;
+            let answer = run(&client, code).await;
+            let after = run(&client, "print('still here')\n").await;
+            stop(child, client).await;
+            assert_eq!(
+                answer["structuredContent"]["code"], "script_error",
+                "{at}: {answer}"
+            );
+            let run_id = answer["structuredContent"]["details"]["run_id"]
+                .as_str()
+                .expect("a run")
+                .to_owned();
+            assert_eq!(
+                answer["structuredContent"]["details"],
+                json!({"run_id": run_id}),
+                "{at}"
+            );
+            let blocks = answer["content"].as_array().expect("content");
+            assert_eq!(blocks.len(), 1, "{at}: {answer}");
+            let text = blocks[0]["text"].as_str().expect("text").to_owned();
+            assert!(
+                text.starts_with("script_error: The script was not run: "),
+                "{at}: {text}"
+            );
+            assert!(text.contains(words), "{at}: {text}");
+            assert!(after.to_string().contains("still here"), "{at}: {after}");
+            let mut finished: Vec<Value> = crate::support::journal_entries(setup.path())
+                .await
+                .into_iter()
+                .filter(|e| {
+                    e.kind == callgate_journal::EntryKind::RunFinished && e.run_id == run_id
+                })
+                .map(|e| e.data)
+                .collect();
+            assert_eq!(finished.len(), 1, "{at}: {finished:?}");
+            ends.push((at, text, finished.remove(0)));
+        }
+        assert_eq!(ends[0].1, ends[1].1, "{shape}: the two answers differ");
+        for (at, _, data) in &mut ends {
+            assert_eq!(data["code"], "script_error", "{at}: {data}");
+            for absent in ["failure", "output", "printed_bytes", "limit"] {
+                assert!(data.get(absent).is_none(), "{at}: `{absent}` in {data}");
+            }
+            let fields = data.as_object_mut().expect("an object");
+            for differs in ["run_id", "output_size", "at_ms"] {
+                fields.remove(differs);
+            }
+        }
+        assert_eq!(
+            ends[0].2, ends[1].2,
+            "{shape}: the two runs end differently"
+        );
+    }
 }

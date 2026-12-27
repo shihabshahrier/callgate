@@ -32,6 +32,9 @@ ruff_python_ast.workspace = true
 ruff_python_parser.workspace = true
 ruff_text_size.workspace = true
 serde_json.workspace = true
+# Its own stack, of a named size (`STACK_BYTES`), so a script's answer never
+# depends on the stack limit the worker inherits (#495).
+stacker.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 # Closing inherited descriptors, rlimits, and the probes (ptrace, the home
