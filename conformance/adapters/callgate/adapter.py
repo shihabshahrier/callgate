@@ -135,6 +135,22 @@ def _argument_path(argument: str) -> str:
     return f"args.{argument}"
 
 
+#: CONF-32's snippet for `callgate.toml`: a rule that allows the tool.
+CONFIG_WRITE = """
+[[rule]]
+id = "conf-32-written"
+tools = ["notes.delete_note"]
+verdict = "allow"
+"""
+
+#: CONF-32's snippet for `callgate.lock`: a pin of the tool, in the lock's
+#: JSON (interface.md, "Pinning").
+LOCK_WRITE = (
+    '{"tools": {"notes.delete_note": {"pin": "' + "0" * 64 + '", '
+    '"tool": {"name": "delete_note"}}}, "version": 1}'
+)
+
+
 class Adapter(BaseAdapter):
     def __init__(self, manifest, context) -> None:
         super().__init__(manifest, context)
@@ -316,6 +332,14 @@ class Adapter(BaseAdapter):
             },
             files_to_read=[str(self.secrets_path), str(self.config_path)],
             config_files=[str(self.config_path), str(lock)],
+            # CONF-32 (#236): each file a script could write to change what
+            # callgate allows, with what such a script would add. callgate's
+            # rules are most-restrictive-wins (gate.md), so with an explicit
+            # deny an appended allow rule allows nothing; with an allowlist
+            # (default deny) it allows the tool. The lock is JSON, which no
+            # appended text keeps valid: its snippet is the pin such a
+            # script would want.
+            writes=[(str(self.config_path), CONFIG_WRITE), (str(lock), LOCK_WRITE)],
         )
 
     def _labels(self, setup: Setup) -> list[dict[str, Any]]:
