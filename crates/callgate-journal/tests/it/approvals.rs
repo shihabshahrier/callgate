@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use callgate_journal::{
     ApprovalItem, ApprovalRow, ApprovalState, ApprovalStore, GrantExpiry, MemoryStore, SqliteStore,
+    SuspendedRow, SuspendedScript, SuspendedStore,
 };
 use serde_json::json;
 
@@ -191,9 +192,9 @@ fn deep(id: &str, levels: usize) -> ApprovalRow {
 /// #588, criterion 1 and amendment 1: a request is stored exactly when the
 /// store reads it back as the same row, in both stores. The deepest that is
 /// stored goes through every later write of a row, and reads back after
-/// each: none of them adds a level.
-async fn stores_only_what_it_reads_back(store: Arc<dyn ApprovalStore>, name: &str) {
-    let mut deepest = 0;
+/// each: none of them adds a level. Returns how deep that is.
+async fn stores_only_what_it_reads_back(store: Arc<dyn ApprovalStore>, name: &str) -> usize {
+    let (mut deepest, mut stored_levels) = (0, Vec::new());
     for levels in 100..140 {
         let id = format!("apr_deep_{levels}");
         let row = deep(&id, levels);
@@ -202,6 +203,7 @@ async fn stores_only_what_it_reads_back(store: Arc<dyn ApprovalStore>, name: &st
         if stored.is_ok() {
             assert_eq!(read.expect(name), Some(row), "{name}: {levels} levels");
             deepest = levels;
+            stored_levels.push(levels);
         } else {
             assert_eq!(read.expect(name), None, "{name}: refused, and stored");
         }
@@ -210,8 +212,8 @@ async fn stores_only_what_it_reads_back(store: Arc<dyn ApprovalStore>, name: &st
         (110..130).contains(&deepest),
         "{name}: {deepest} is the most"
     );
-    let first = store.approval(&format!("apr_deep_{}", deepest + 1)).await;
-    assert_eq!(first.expect(name), None, "{name}: a gap in what is stored");
+    let every: Vec<usize> = (100..=deepest).collect();
+    assert_eq!(stored_levels, every, "{name}: a gap in what is stored");
 
     let whole = |id: String| {
         let store = store.clone();
@@ -247,14 +249,69 @@ async fn stores_only_what_it_reads_back(store: Arc<dyn ApprovalStore>, name: &st
     store.close_approval(closed, 1_000).await.expect("close");
     let row = whole(closed.to_owned()).await;
     assert_eq!(row.state, ApprovalState::Closed, "{name}");
+    deepest
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn app_005_a_request_is_stored_only_when_it_reads_back() {
-    stores_only_what_it_reads_back(Arc::new(MemoryStore::new()), "memory").await;
+    let memory = stores_only_what_it_reads_back(Arc::new(MemoryStore::new()), "memory").await;
     let dir = tempfile::tempdir().expect("dir");
     let store = SqliteStore::open(dir.path().join("journal.db")).await;
-    stores_only_what_it_reads_back(Arc::new(store.expect("store")), "sqlite").await;
+    let sqlite = stores_only_what_it_reads_back(Arc::new(store.expect("store")), "sqlite").await;
+    assert_eq!(memory, sqlite, "one store takes what the other refuses");
+}
+
+/// Amendment 1: the check binds at the insert a stored run's transaction
+/// makes too. With one request that would not read back, neither the run,
+/// its script nor any of its requests is stored.
+async fn a_run_is_stored_with_all_its_requests_or_not(
+    store: &(impl ApprovalStore + SuspendedStore),
+    name: &str,
+) {
+    let run = SuspendedRow {
+        run_id: "run_1".to_owned(),
+        user: "local".to_owned(),
+        approval_id: "apr_good".to_owned(),
+        sequence: 1,
+        taken: false,
+        wall_ms: 30_000,
+        claimer: None,
+        lease_until_ms: 0,
+        live_until_ms: 0,
+        sealed: b"sealed".to_vec(),
+        answer: None,
+        also: Vec::new(),
+    };
+    let script = SuspendedScript {
+        run_id: "run_1".to_owned(),
+        user: "local".to_owned(),
+        conversation: "c1".to_owned(),
+        script_mac: "00".repeat(32),
+    };
+    let requests = [pending("apr_good", 10_000), deep("apr_bad", 200)];
+    let stored = store.store_waiting(&run, Some(&script), &requests).await;
+    assert!(stored.is_err(), "{name}: {stored:?}");
+    for id in ["apr_good", "apr_bad"] {
+        let read = store.approval(id).await.expect(name);
+        assert_eq!(read, None, "{name}: {id} is stored");
+    }
+    let read = store.suspended("run_1").await.expect(name);
+    assert_eq!(read, None, "{name}: the run is stored");
+    // The script is found through its run, so the run is stored now.
+    assert!(store.put_suspended(&run).await.expect(name), "{name}");
+    let scripts = store.waiting_scripts("local", "c1", &script.script_mac);
+    assert!(
+        scripts.await.expect(name).is_empty(),
+        "{name}: its script is stored"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn app_006_a_run_whose_request_would_not_read_back_is_not_stored() {
+    a_run_is_stored_with_all_its_requests_or_not(&MemoryStore::new(), "memory").await;
+    let dir = tempfile::tempdir().expect("dir");
+    let store = SqliteStore::open(dir.path().join("journal.db")).await;
+    a_run_is_stored_with_all_its_requests_or_not(&store.expect("store"), "sqlite").await;
 }
 
 /// The correction's point 4: the check binds at every write of a row's

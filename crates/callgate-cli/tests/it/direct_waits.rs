@@ -9584,6 +9584,20 @@ async fn denials_counted(dir: &Path) -> i64 {
     counted
 }
 
+/// The `approval` and `approval_invalid` records of request `id` in a chain.
+fn records_of<'a>(
+    entries: &'a [callgate_journal::Entry],
+    id: &str,
+) -> Vec<(callgate_journal::EntryKind, &'a Value)> {
+    use callgate_journal::EntryKind::{Approval, ApprovalInvalid};
+    entries
+        .iter()
+        .filter(|entry| matches!(entry.kind, Approval | ApprovalInvalid))
+        .filter(|entry| entry.data["approval_id"] == json!(id))
+        .map(|entry| (entry.kind, &entry.data))
+        .collect()
+}
+
 /// #588, points 4 and 5 of 8113522769 and the ruling 8113866554: a stored
 /// run whose request's row cannot be read ends `approval_expired` when the
 /// row's expiry passes. One `approval_invalid` record carries the request's
@@ -9617,19 +9631,11 @@ async fn app_008_an_unreadable_requests_expiry_says_whether_its_denial_counted(
     assert_eq!(after - before, i64::from(counted), "{kind:?}: the denials");
 
     let entries = verified_chain(setup.path(), &run).await;
-    let of_request: Vec<&Value> = entries
-        .iter()
-        .filter(|entry| {
-            matches!(
-                entry.kind,
-                callgate_journal::EntryKind::Approval
-                    | callgate_journal::EntryKind::ApprovalInvalid
-            ) && entry.data["approval_id"] == json!(id)
-        })
-        .map(|entry| &entry.data)
-        .collect();
+    let of_request = records_of(&entries, &id);
     assert_eq!(of_request.len(), 1, "{kind:?}: one record: {of_request:?}");
-    let record = of_request[0];
+    let (record_kind, record) = of_request[0];
+    let invalid = callgate_journal::EntryKind::ApprovalInvalid;
+    assert_eq!(record_kind, invalid, "{kind:?}: {record}");
     assert_eq!(record["reason"], "undecodable", "{kind:?}: {record}");
     let said = record.get("denial_counted");
     assert_eq!(
@@ -9643,4 +9649,74 @@ async fn app_008_an_unreadable_requests_expiry_says_whether_its_denial_counted(
             "{kind:?}: {entry:?}"
         );
     }
+}
+
+/// The architect's note on the red step (8115141192): a later claimer reads
+/// in the chain whether a request's record was written. A damaged request's
+/// expiry is an `approval_invalid` record, so that one counts for it. A's
+/// sweep is killed with the record stored and before the run's end; the next
+/// claimer ends the run and writes no second record.
+#[rstest::rstest]
+#[case::script(Stored::Script)]
+#[case::call(Stored::Call)]
+#[case::plan(Stored::Plan)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_an_unreadable_requests_expiry_is_recorded_once_by_two_claimers(
+    #[case] kind: Stored,
+) {
+    let setup = Setup::new("code", "0s");
+    let clock = setup.path().join("clock");
+    set_clock(&clock, 0);
+    let clock_env = ("CALLGATE_TEST_CLOCK", clock.to_str().expect("a UTF-8 path"));
+    let (child, client) = setup.serve_with(&[clock_env]).await;
+    let (run, id) = kind.store(&setup, &client).await;
+    stop(child, client).await;
+    let before = denials_counted(setup.path()).await;
+    let damage = "UPDATE approvals SET data = '{FORGED' WHERE approval_id = ?1";
+    assert_eq!(edit_store(setup.path(), damage, &[&id]).await, 1);
+
+    // A: past the request's hour, its sweep held before the run's end.
+    set_clock(&clock, 4_000);
+    let holds = setup.path().join("holds");
+    std::fs::create_dir(&holds).expect("the holds directory");
+    let hook = format!("hold:run_ending:{}", holds.display());
+    let (mut a_child, a_client) = setup
+        .serve_with(&[clock_env, ("CALLGATE_TEST_STORE", &hook)])
+        .await;
+    {
+        let nobody = std::future::pending::<Value>();
+        tokio::pin!(nobody);
+        until_held(&mut nobody, &holds, "run_ending").await;
+    }
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while records_of(&verified_chain(setup.path(), &run).await, &id).is_empty() {
+        assert!(Instant::now() < deadline, "{kind:?}: A wrote no record");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    a_child.start_kill().expect("kill serve");
+    let _ = a_child.wait().await;
+    drop(a_client);
+    assert!(
+        ends(setup.path(), &run).await.is_empty(),
+        "{kind:?}: A ended the run before it was killed"
+    );
+
+    // B: past A's lease.
+    set_clock(&clock, 8_000);
+    let (child, client) = setup.serve_with(&[clock_env]).await;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while ends(setup.path(), &run).await.is_empty() {
+        assert!(Instant::now() < deadline, "{kind:?}: B did not end the run");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let answer = resume_run(&client, Some("c1"), &run).await;
+    stop(child, client).await;
+    assert_eq!(code_of(&answer), "approval_expired", "{kind:?}: {answer}");
+    let entries = verified_chain(setup.path(), &run).await;
+    let of_request = records_of(&entries, &id);
+    assert_eq!(of_request.len(), 1, "{kind:?}: one record: {of_request:?}");
+    assert_eq!(ends(setup.path(), &run).await.len(), 1, "{kind:?}: one end");
+    let counted = i64::from(!matches!(kind, Stored::Plan));
+    let after = denials_counted(setup.path()).await;
+    assert_eq!(after - before, counted, "{kind:?}: the denials");
 }

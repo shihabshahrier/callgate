@@ -19,13 +19,15 @@
 //! In `approvals list --json` a row that cannot be read is an element with
 //! `id` (or `null` and `rowid`) and `unreadable`.
 
-use std::time::Duration;
+use std::process::Stdio;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use callgate_testkit::Client;
 use callgate_testkit::model::Answer;
 use callgate_testkit::stdio::{Scenario, StdioMock};
 use rmcp::model::CallToolRequestParams;
 use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, BufReader};
 
 use crate::approval_flows::{
     Setup, call_in_background, call_in_background_with, id_of, script_in_background, stop, text,
@@ -60,8 +62,8 @@ fn depth(text: &str) -> usize {
     most
 }
 
-/// Request `id`'s row text, as the store holds it.
-async fn stored_text(setup: &Setup, id: &str) -> String {
+/// Request `id`'s row text, as the store holds it, and its expiry.
+async fn stored_row(setup: &Setup, id: &str) -> (String, i64) {
     let pool = sqlx::sqlite::SqlitePoolOptions::new()
         .max_connections(1)
         .connect_with(
@@ -71,13 +73,10 @@ async fn stored_text(setup: &Setup, id: &str) -> String {
         )
         .await
         .expect("open the store");
-    let text = sqlx::query_scalar("SELECT data FROM approvals WHERE approval_id = ?1")
-        .bind(id)
-        .fetch_one(&pool)
-        .await
-        .expect("the row's text");
+    let row = "SELECT data, expires_at_ms FROM approvals WHERE approval_id = ?1";
+    let row = sqlx::query_as(row).bind(id).fetch_one(&pool).await;
     pool.close().await;
-    text
+    row.expect("the row")
 }
 
 /// `levels` lists, one in the other.
@@ -250,7 +249,7 @@ async fn app_005_arguments_at_the_bound_are_asked_about(#[case] path: Path) {
     let id = id_of(&setup.one_pending().await);
     // Where [`BOUND`] comes from: the row callgate stored nests as deep as
     // serde_json reads, and no deeper.
-    let row = stored_text(&setup, &id).await;
+    let (row, _) = stored_row(&setup, &id).await;
     assert_eq!(depth(&row), SERDE_JSON_READS, "{path:?}: the row's levels");
     if matches!(path, Path::Plan | Path::AllowedSite) {
         // The plan's one site is a literal; a value this deep is past what a
@@ -286,6 +285,8 @@ async fn app_005_a_plan_whose_request_would_not_read_back_asks_nobody() {
         "{}",
         text(&answer)
     );
+    let said = text(&answer);
+    assert!(!said.contains("serde_json"), "it names a cause: {said}");
     assert_eq!(sent_to(&books), 0);
     assert!(setup.pending().is_empty());
     stop(child, client).await;
@@ -307,6 +308,8 @@ async fn app_005_a_request_whose_yes_could_not_be_stored_is_refused_when_asked()
         "{}",
         text(&answer)
     );
+    let said = text(&answer);
+    assert!(!said.contains("serde_json"), "it names a cause: {said}");
     assert_eq!(setup.received("refund"), 0);
     assert!(setup.pending().is_empty());
     stop(child, client).await;
@@ -380,7 +383,7 @@ fn says_nothing_of_it(run: &Run) {
 )]
 #[case::too_deep(
     "UPDATE approvals SET data = json_set(data, '$.items[0].detail.FORGED', \
-     json(replace(hex(zeroblob(100)), '00', '[') || replace(hex(zeroblob(100)), '00', ']'))) \
+     json(replace(hex(zeroblob(200)), '00', '[') || replace(hex(zeroblob(200)), '00', ']'))) \
      WHERE approval_id = ?1",
     "undecodable"
 )]
@@ -458,6 +461,53 @@ async fn app_005_a_damaged_request_hides_no_other(#[case] damage: &str, #[case] 
     stop(child, client).await;
 }
 
+/// Criterion 4 for the terminal channel (8115141192): `approvals watch`
+/// beside a damaged row prints the good requests, one made after the damage
+/// too, and nothing of the row on either stream.
+#[rstest::rstest]
+#[case::not_json("UPDATE approvals SET data = '{FORGED' WHERE approval_id = ?1")]
+#[case::a_blob("UPDATE approvals SET data = CAST('{FORGED' AS BLOB) WHERE approval_id = ?1")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_005_watch_prints_the_requests_beside_a_damaged_one(#[case] damage: &str) {
+    let setup = terminal("60s");
+    let (child, client) = setup.serve().await;
+    let (good, bad, _calls) = one_bad_of_three(&setup, &client, damage).await;
+    let mut watch = setup
+        .watch_command(&["--json"], Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start approvals watch");
+    let mut printed = BufReader::new(watch.stdout.take().expect("stdout")).lines();
+    let mut next = async || {
+        let line = tokio::time::timeout(LIMIT, printed.next_line()).await;
+        let line = line.expect("a request in time").expect("read");
+        line.expect("watch ended beside a damaged row")
+    };
+    let mut lines = vec![next().await, next().await];
+    let _later = call_in_background_with(&client, "refund", json!({"order": "o-4"}));
+    lines.push(next().await);
+    drop(watch.stdin.take());
+    let done = tokio::time::timeout(LIMIT, watch.wait_with_output()).await;
+    let done = done.expect("watch ends with its stdin").expect("wait");
+    assert!(done.status.success(), "{:?}", done.status);
+    while let Ok(Some(line)) = printed.next_line().await {
+        lines.push(line);
+    }
+
+    let ids: Vec<String> = lines
+        .iter()
+        .map(|line| id_of(&serde_json::from_str(line).expect("a JSON request")))
+        .collect();
+    assert_eq!(ids.len(), 3, "{ids:?}");
+    assert_eq!(ids[..2], good[..], "{ids:?}");
+    assert!(!ids.contains(&bad), "{ids:?}");
+    let stderr = String::from_utf8_lossy(&done.stderr);
+    for said in [lines.join("\n").as_str(), &stderr] {
+        assert!(!said.contains("FORGED"), "it shows the row: {said}");
+    }
+    stop(child, client).await;
+}
+
 /// Amendment 3: the id of a row that cannot be read is untrusted too. One
 /// that is no approval id is never printed: the row is named by its rowid.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -477,11 +527,19 @@ async fn app_005_a_damaged_requests_own_id_is_not_printed() {
         .collect();
     assert_eq!(unread.len(), 1, "{rows:?}");
     assert_eq!(unread[0]["id"], Value::Null, "{rows:?}");
-    assert!(unread[0]["rowid"].is_i64(), "{rows:?}");
+    let rowid = unread[0]["rowid"].as_i64().expect("its rowid");
     assert_eq!(rows.len(), good.len() + 1, "{rows:?}");
     let shown = setup.callgate(&["approvals", "list"]);
     assert_eq!(shown.code, Some(1), "{}\n{}", shown.stdout, shown.stderr);
     says_nothing_of_it(&shown);
+    // The text view names the row too, by the word and the rowid.
+    let line = shown.stdout.lines().find(|l| l.contains("undecodable"));
+    let named = format!("rowid {rowid}");
+    assert!(
+        line.is_some_and(|line| line.contains(&named)),
+        "no {named}: {}",
+        shown.stdout
+    );
     stop(child, client).await;
 }
 
@@ -493,10 +551,11 @@ async fn app_005_a_damaged_requests_own_id_is_not_printed() {
 #[case::a_blob("UPDATE approvals SET data = X'01' WHERE approval_id = ?1")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_005_a_damaged_request_expires_as_any_does(#[case] damage: &str) {
-    let setup = terminal("6s");
+    let setup = terminal("10s");
     let (child, client) = setup.serve().await;
     let call = call_in_background(&client, "refund");
     let id = id_of(&setup.one_pending().await);
+    let (_, expires_at_ms) = stored_row(&setup, &id).await;
     on_store(&setup, damage, &id).await;
     let early = setup.callgate(&["approvals", "approve", &id]);
     assert_eq!(early.code, Some(1), "{}", early.stderr);
@@ -505,8 +564,14 @@ async fn app_005_a_damaged_request_expires_as_any_does(#[case] damage: &str) {
         "{}",
         early.stderr
     );
-
+    // It waits as for any request, until the row's expiry and no less.
+    assert!(!call.is_finished(), "the call did not wait");
     let answer = answered(call).await;
+    let answered_ms = SystemTime::now().duration_since(UNIX_EPOCH).expect("now");
+    assert!(
+        answered_ms.as_millis() >= u128::try_from(expires_at_ms).expect("a time"),
+        "answered before its expiry, {expires_at_ms}: {answered_ms:?}"
+    );
     assert_eq!(
         answer.error_code().as_deref(),
         Some("approval_expired"),
@@ -528,7 +593,7 @@ async fn app_005_a_damaged_request_expires_as_any_does(#[case] damage: &str) {
 /// round on a row that is expired by its column and pending in its text.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_005_an_expiry_column_that_is_no_time_is_due() {
-    let setup = terminal("15s");
+    let setup = terminal("60s");
     let (child, client) = setup.serve().await;
     let call = call_in_background(&client, "refund");
     let id = id_of(&setup.one_pending().await);
@@ -537,7 +602,12 @@ async fn app_005_an_expiry_column_that_is_no_time_is_due() {
     assert!(setup.pending().is_empty(), "it is due, and still listed");
     let late = setup.callgate(&["approvals", "approve", &id]);
     assert_eq!(late.code, Some(1), "{}\n{}", late.stdout, late.stderr);
-    let answer = answered(call).await;
+    assert!(late.stderr.contains("approval_decided"), "{}", late.stderr);
+    says_nothing_of_it(&late);
+    // Far within the 60 s its text still gives it.
+    let answer = tokio::time::timeout(Duration::from_secs(20), answered(call))
+        .await
+        .expect("it waits for the time in its text");
     assert_eq!(
         answer.error_code().as_deref(),
         Some("approval_expired"),

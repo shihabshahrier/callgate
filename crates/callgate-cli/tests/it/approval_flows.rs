@@ -272,6 +272,14 @@ impl Setup {
 
     /// [`Setup::watch_from`] with `envs` set too: a test hook, for one.
     pub(crate) fn watch_env(&self, args: &[&str], stdin: Stdio, envs: &[(&str, &str)]) -> Child {
+        let mut watch = self.watch_command(args, stdin);
+        watch.envs(envs.iter().copied());
+        watch.spawn().expect("start approvals watch")
+    }
+
+    /// The command of [`Setup::watch_from`], not started: for a test that
+    /// reads its stderr too.
+    pub(crate) fn watch_command(&self, args: &[&str], stdin: Stdio) -> Command {
         let mut watch = Command::new(env!("CARGO_BIN_EXE_callgate"));
         watch
             .args(["approvals", "watch"])
@@ -288,8 +296,7 @@ impl Setup {
         for (key, value) in Setup::env() {
             watch.env(key, value);
         }
-        watch.envs(envs.iter().copied());
-        watch.spawn().expect("start approvals watch")
+        watch
     }
 
     pub(crate) fn journal_bytes(&self) -> Vec<u8> {
