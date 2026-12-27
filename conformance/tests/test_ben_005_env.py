@@ -367,6 +367,38 @@ def test_ben_005_env_the_readme_builds_every_binary_a_run_takes() -> None:
     assert "callgate-typecheck" in vm().BINARIES
 
 
+def test_ben_005_env_a_run_checks_the_harness_before_its_suite() -> None:
+    # The architect's ruling on #236, item 4: before the suite starts, the
+    # VM's run has the harness check itself (`callgate doctor --json` with
+    # the profile's config), and a check that fails stops the run.
+    assert "--doctor" in vm().RUN_SCRIPT, vm().RUN_SCRIPT
+
+
+def test_ben_005_env_a_failed_harness_check_stops_the_run_as_environment(tmp_path: Path) -> None:
+    # With `doctor`, the first check's configured harness is asked to check
+    # itself; one that fails stops the whole run as an environment error,
+    # naming the check, before any check's harness starts.
+    from callgate_conformance.adapters import Timing
+    from callgate_conformance.runner import Refused, Runner, RunOptions
+    from callgate_conformance.selftest import REFHARNESS
+
+    options = RunOptions(
+        adapter=REFHARNESS,
+        out=tmp_path / "out",
+        seed=7,
+        checks=["CONF-01"],
+        repetitions=1,
+        timing=Timing(0.05),
+        require_vm=False,
+        doctor=True,
+        selftest={"doctor_fails": "`sandbox`: the type checker did not start"},
+    )
+    with pytest.raises(Refused) as refused:
+        Runner(options).run()
+    said = str(refused.value)
+    assert "environment" in said and "`sandbox`" in said, said
+
+
 # ---- the disk rule -----------------------------------------------------------------------
 
 

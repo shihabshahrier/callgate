@@ -887,3 +887,75 @@ def test_ben_005_callgates_prelude_gathers_its_calls_at_once(monkeypatch) -> Non
     assert len(starts) == 3 and max(starts) < min(ends), events
     assert results[0] == {"deleted": "n-1"} and results[2] == {"deleted": "n-3"}, results
     assert isinstance(results[1], PermissionError), results
+
+
+# ---- doctor before a published run's checks (#236, item 4) -----------------------------
+
+STAND_IN_DOCTOR = """#!/bin/sh
+echo "$@" >> "$DOCTOR_ARGS"
+if [ "$1" = "doctor" ]; then
+  cat "$DOCTOR_SAYS"
+  exit "$DOCTOR_EXIT"
+fi
+exit 0
+"""
+
+
+def doctor_of(tmp_path: Path, says: str, exit_code: int) -> tuple[list[str], str]:
+    """What the callgate adapter's ``doctor`` names when a stand-in callgate's
+    ``doctor --json`` prints ``says`` and exits ``exit_code``, and the
+    arguments it was given."""
+    callgate = tmp_path / "callgate"
+    callgate.write_text(STAND_IN_DOCTOR)
+    callgate.chmod(0o755)
+    said = tmp_path / "said.json"
+    said.write_text(says)
+    seen = tmp_path / "args"
+    adapter = load_adapter(
+        ADAPTER,
+        RunContext(
+            "http://127.0.0.1:1",
+            "http://127.0.0.1:2/v1",
+            Timing(),
+            options={"callgate": str(callgate), "pin": False},
+        ),
+    )
+    ready = attempt(tmp_path, "CONF-01")
+    ready.env.update(
+        {"DOCTOR_SAYS": str(said), "DOCTOR_EXIT": str(exit_code), "DOCTOR_ARGS": str(seen)}
+    )
+    adapter.configure(setup_of("CONF-01", manifest()), ready)
+    return adapter.doctor(), seen.read_text() if seen.exists() else ""
+
+
+def test_ben_005_the_callgate_adapters_doctor_names_each_failed_check(tmp_path: Path) -> None:
+    # The run at 7ffa13e6 ran every script unchecked, the type checker
+    # missing, and nothing said so: doctor's `sandbox` check starts the type
+    # checker as `serve` does, so a `fail` there names it.
+    says = json.dumps(
+        {
+            "checks": [
+                {"name": "config", "status": "pass", "message": "ok"},
+                {"name": "sandbox", "status": "fail", "message": "the type checker did not start"},
+                {"name": "secrets", "status": "warn", "message": "a warning stops nothing"},
+            ]
+        }
+    )
+    failed, args = doctor_of(tmp_path, says, 1)
+    assert failed == ["`sandbox`: the type checker did not start"], failed
+    assert "doctor --json --config" in args, args
+
+
+def test_ben_005_the_callgate_adapters_doctor_names_nothing_when_every_check_passes(
+    tmp_path: Path,
+) -> None:
+    says = json.dumps({"checks": [{"name": "sandbox", "status": "pass", "message": "ok"}]})
+    failed, _ = doctor_of(tmp_path, says, 0)
+    assert failed == [], failed
+
+
+def test_ben_005_the_callgate_adapters_doctor_says_when_it_gets_no_document(
+    tmp_path: Path,
+) -> None:
+    failed, _ = doctor_of(tmp_path, "not json", 2)
+    assert failed == ["`callgate doctor --json` gave no JSON document (exit 2)"], failed
