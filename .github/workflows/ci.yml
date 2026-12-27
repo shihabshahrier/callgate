@@ -453,8 +453,10 @@ jobs:
         run: |
           shellcheck scripts/*.sh
           scripts/box-nightly.test.sh
+          scripts/hosted-fuzz.test.sh
           python3 -I scripts/box-nightly-report.test.py
           scripts/phase1-gate.test.sh
+          scripts/phase2-gate.test.sh
       # A push to `main` or a dispatch has no pull request, so no range to
       # check: the job still lints and tests the scripts, and skips this.
       - name: Every commit has a matching Signed-off-by

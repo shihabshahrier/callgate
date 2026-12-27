@@ -401,6 +401,14 @@ fn steps(base: &str, head: &str, xtask: &str, bench: bool, zizmor_online: bool) 
         &[],
     ));
     steps.push(command(
+        "dco: test the hosted nightly's quiet fuzz run",
+        minutes(5),
+        "scripts/hosted-fuzz.test.sh",
+        &[],
+        None,
+        &[],
+    ));
+    steps.push(command(
         "dco: test the box nightly's reporter",
         minutes(5),
         "python3",
@@ -412,6 +420,14 @@ fn steps(base: &str, head: &str, xtask: &str, bench: bool, zizmor_online: bool) 
         "dco: test the Phase 1 gate run",
         minutes(5),
         "scripts/phase1-gate.test.sh",
+        &[],
+        None,
+        &[],
+    ));
+    steps.push(command(
+        "dco: test the Phase 2 gate run",
+        minutes(5),
+        "scripts/phase2-gate.test.sh",
         &[],
         None,
         &[],

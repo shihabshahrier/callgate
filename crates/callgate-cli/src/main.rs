@@ -700,6 +700,8 @@ fn serve(
         .map(|server| server.name().to_owned())
         .collect();
     let surface = loaded.expose.as_str();
+    // The early end's line is written inside the runtime's block (#385).
+    let label = error.clone();
     let served = runtime.block_on(async move {
         let service = Service::start_with(loaded, redaction)
             .await
@@ -711,48 +713,107 @@ fn serve(
             "callgate serve started",
         );
         let front = service.front_end();
-        let served = match http {
-            // On a signal the session is cancelled (#138, #140): calls in
-            // flight get their answers if they finish within rmcp's 2 s
-            // drain (when the client leaves instead, rmcp gives them up to
-            // 5 s). Then `service.stop` ends the servers, which are in
-            // process groups of their own, and flushes the journal. The
-            // service is told first, so the calls it cancels are not taken
-            // for clients that went away (#350).
-            None => {
-                front
-                    .serve_stdio_until(async {
+        let mut first_end = service.first_end();
+        // A task `serve` keeps for its whole life that ends before the stop
+        // ends `serve` (#385): one line, its stop, and at most
+        // `EARLY_END_DEADLINE` before the process ends with exit 1.
+        let ended = std::sync::Mutex::new(false);
+        // In a block of its own, so the future that borrows the service is
+        // gone before `service.stop` takes it, on every way out.
+        let served = {
+            let stop_or_end = async {
+                // The test hook `CALLGATE_TEST_PANIC=serving` (test-hooks
+                // builds): a panic on the main thread while `serve` serves
+                // (#385).
+                callgate::secrets::test_panic_serving().await;
+                match first_end.as_mut() {
+                    Some(first) => tokio::select! {
+                        _ = stop_signal() => {}
+                        (name, panicked) = first.wait() => {
+                            errln!(
+                                "callgate serve: {label}: {}",
+                                callgate::lifetime::ended_line(name, panicked)
+                            );
+                            *ended.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+                            end_at_deadline();
+                        }
+                    },
+                    None => {
                         stop_signal().await;
-                        service.begin_stop();
-                    })
-                    .await
-            }
-            Some(address) => match front.serve_http(address).await {
-                Ok(server) => {
-                    outln!("listening {}", server.url());
-                    let _ = io::stdout().flush();
-                    stop_signal().await;
-                    service.begin_stop();
-                    server.shutdown().await
+                    }
                 }
-                Err(err) => Err(err),
-            },
+                service.begin_stop();
+            };
+            match http {
+                // On a signal the session is cancelled (#138, #140): calls in
+                // flight get their answers if they finish within rmcp's 2 s
+                // drain (when the client leaves instead, rmcp gives them up to
+                // 5 s). Then `service.stop` ends the servers, which are in
+                // process groups of their own, and flushes the journal. The
+                // service is told first, so the calls it cancels are not taken
+                // for clients that went away (#350).
+                None => front.serve_stdio_until(stop_or_end).await,
+                Some(address) => match front.serve_http(address).await {
+                    Ok(server) => {
+                        outln!("listening {}", server.url());
+                        let _ = io::stdout().flush();
+                        service.lifetime().add("the HTTP listener", server.ended());
+                        stop_or_end.await;
+                        server.shutdown().await
+                    }
+                    Err(err) => Err(err),
+                },
+            }
         };
         // The servers stop and the journal is flushed even when serving failed.
         let stopped = service.stop().await;
+        if *ended
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
+            // Its line is written: exit 1, with no second line.
+            return Ok(true);
+        }
         served.map_err(|err| err.to_string())?;
-        stopped.map_err(|err| err.to_string())
+        stopped.map_err(|err| err.to_string())?;
+        Ok::<bool, String>(false)
     });
     // Everything that must finish (the servers' stop, the journal's flush)
     // did. Dropping the runtime would wait for its blocking threads, and
     // after a signal one is still reading stdin.
     runtime.shutdown_background();
     match served {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::SUCCESS,
+        Ok(true) => ExitCode::FAILURE,
         Err(err) => {
             errln!("callgate serve: {error}: {err}");
             ExitCode::FAILURE
         }
+    }
+}
+
+/// How long `serve`'s stop may take once a task it cannot go on without
+/// ended early (#385): at this deadline the process ends with exit 1. The
+/// tests hold the end to 2 s, 1 s of room (#488).
+const EARLY_END_DEADLINE: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Ends the process with exit 1 at [`EARLY_END_DEADLINE`], from a plain
+/// thread, so a runtime that is stuck (a stop waiting on a task that is
+/// gone, a server's grace, the pool's close) cannot hold it. If the stop
+/// ends first, `serve` returns exit 1 itself. No destructor runs after
+/// `exit`, so the servers' groups are killed first, as on the panic exit
+/// (#385, criterion 4).
+fn end_at_deadline() {
+    let deadline = std::thread::Builder::new()
+        .name("serve-deadline".to_owned())
+        .spawn(|| {
+            std::thread::sleep(EARLY_END_DEADLINE);
+            callgate::kill_children();
+            std::process::exit(1);
+        });
+    if deadline.is_err() {
+        callgate::kill_children();
+        std::process::exit(1);
     }
 }
 
