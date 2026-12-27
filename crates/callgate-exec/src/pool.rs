@@ -2848,9 +2848,13 @@ mod tests {
     /// the worker's start is inside the give-up too. Workers start through
     /// a wrapper that waits 5 s before it runs the real worker whenever
     /// the limit is not the pool's 64. A give-up 300 ms in returns no
-    /// outcome well before the 5 s, the half-started worker goes with it
-    /// (`kill_on_drop`), and the place keeps its ordinary worker: no other
-    /// started. Linux, where a worker is started as itself.
+    /// outcome well before the 5 s, and the place keeps its ordinary
+    /// worker: no other started. The half-started one goes with the
+    /// give-up: within 1 s no process of this test is left with
+    /// `--memory-mb 96` (the wrapper's own command line carries it while it
+    /// waits), so no start is left running with no owner (the tester's
+    /// finding on `6f5312a7`, 8131526286). Linux, where a worker is started
+    /// as itself.
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn exe_003_a_resumed_run_gives_up_while_its_worker_starts() {
@@ -2899,6 +2903,18 @@ mod tests {
             (metrics.idle, metrics.busy, metrics.started),
             (1, 0, 1),
             "{metrics:?}"
+        );
+        let mut left = live_workers_memory_mb();
+        for _ in 0..10 {
+            if !left.contains(&96) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            left = live_workers_memory_mb();
+        }
+        assert!(
+            !left.contains(&96),
+            "the start outlived its give-up: {left:?}"
         );
     }
 }
