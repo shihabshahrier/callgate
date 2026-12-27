@@ -16,8 +16,8 @@ use crate::approval_flows::{
 };
 
 /// The answer `body` posted to `/approvals/<path_id>`, signed with
-/// `header`: the status the listener gives.
-async fn post_signed(listen: &str, path_id: &str, body: &Value, header: String) -> u16 {
+/// `header`: the status and the body the listener gives.
+async fn post_signed(listen: &str, path_id: &str, body: &Value, header: String) -> (u16, Value) {
     let bytes = body.to_string().into_bytes();
     post(
         listen,
@@ -27,8 +27,22 @@ async fn post_signed(listen: &str, path_id: &str, body: &Value, header: String) 
         &bytes,
     )
     .await
-    .0
 }
+
+/// Whether the listener refused with `status`, `code`, and a message that
+/// holds `reason`; if not, what it gave.
+fn refused_as(got: &(u16, Value), status: u16, code: &str, reason: &str) -> Result<(), String> {
+    let (got_status, body) = got;
+    let message = body["message"].as_str().unwrap_or_default();
+    if *got_status == status && body["code"] == code && message.contains(reason) {
+        Ok(())
+    } else {
+        Err(format!("{got_status} {body}"))
+    }
+}
+
+/// The listener's text for an answer whose signature does not verify.
+const NOT_VERIFIED: &str = "the answer's Callgate-Signature does not verify";
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn tru_002_approval_a_forged_callback_answer_approves_nothing() {
@@ -43,16 +57,18 @@ async fn tru_002_approval_a_forged_callback_answer_approves_nothing() {
     let approve = json!({"id": id, "answer": "approve"});
     let bytes = approve.to_string().into_bytes();
     let deny_bytes = json!({"id": id, "answer": "deny"}).to_string().into_bytes();
+    // One reading of the clock, so the forged signature is refused for its
+    // key and never for a second's edge between two readings.
     let forged_key = {
-        let mut message = format!("answer.{}.", now_s()).into_bytes();
+        let t = now_s();
+        let mut message = format!("answer.{t}.").into_bytes();
         message.extend_from_slice(&bytes);
         format!(
-            "t={},v1={}",
-            now_s(),
+            "t={t},v1={}",
             hex(&hmac_sha256(b"not-the-secret", &message))
         )
     };
-    let mut accepted = Vec::new();
+    let mut wrong = Vec::new();
     for (case, header) in [
         ("signed with another key", forged_key),
         (
@@ -75,9 +91,9 @@ async fn tru_002_approval_a_forged_callback_answer_approves_nothing() {
                 .to_owned(),
         ),
     ] {
-        let status = post_signed(&listen, &id, &approve, header).await;
-        if (200..300).contains(&status) {
-            accepted.push(format!("{case}: {status}"));
+        let got = post_signed(&listen, &id, &approve, header).await;
+        if let Err(got) = refused_as(&got, 400, "invalid_answer", NOT_VERIFIED) {
+            wrong.push(format!("{case}: {got}"));
         }
     }
     let pending_after = setup.pending().len();
@@ -86,7 +102,10 @@ async fn tru_002_approval_a_forged_callback_answer_approves_nothing() {
     let _ = call.await;
     crate::approval_flows::stop(child, client).await;
 
-    assert!(accepted.is_empty(), "forged answers accepted: {accepted:?}");
+    assert!(
+        wrong.is_empty(),
+        "forged answers not refused as unverified: {wrong:?}"
+    );
     assert_eq!(pending_after, 1, "the request stays pending");
     assert_eq!(refunded_after, 0, "a forged answer made the call");
     assert_eq!(status, 204, "the real answer still decides");
@@ -99,6 +118,9 @@ async fn tru_002_approval_an_answer_for_another_request_approves_nothing() {
     // another's path; and one request's answer replayed after it was
     // decided, while the other is still open. The identical call would join
     // the open request (APP-002), so the second call refunds another order.
+    // Each is refused for what it is: the crossed answer and the replay at
+    // the second's path as `invalid_answer` (the body's id is not the
+    // path's), the replay as itself as `approval_decided`.
     let receiver = receiver(0).await;
     let listen = format!("127.0.0.1:{}", free_port());
     let setup = callback_setup(&receiver, &listen, "[\"callback\"]", "60s");
@@ -129,8 +151,20 @@ async fn tru_002_approval_an_answer_for_another_request_approves_nothing() {
     // second's path and as itself.
     let (approved, _) = answer(&listen, &first_id, &approve_first).await;
     let _ = first.await;
-    let replay_header = signature("answer", now_s(), approve_first.to_string().as_bytes());
-    let replayed = post_signed(&listen, &first_id, &approve_first, replay_header).await;
+    let replayed_at_second = post_signed(
+        &listen,
+        &second_id,
+        &approve_first,
+        signature("answer", now_s(), approve_first.to_string().as_bytes()),
+    )
+    .await;
+    let replayed = post_signed(
+        &listen,
+        &first_id,
+        &approve_first,
+        signature("answer", now_s(), approve_first.to_string().as_bytes()),
+    )
+    .await;
     let still_pending = setup
         .pending()
         .iter()
@@ -144,15 +178,15 @@ async fn tru_002_approval_an_answer_for_another_request_approves_nothing() {
     let _ = second.await;
     crate::approval_flows::stop(child, client).await;
 
-    assert!(
-        !(200..300).contains(&crossed),
-        "a crossed answer was taken: {crossed}"
-    );
+    const NOT_THE_PATH: &str = "the answer's `id` is not the one in the path";
+    refused_as(&crossed, 400, "invalid_answer", NOT_THE_PATH)
+        .unwrap_or_else(|got| panic!("the crossed answer: {got}"));
     assert_eq!(refunded_after_crossed, 0);
     assert_eq!(approved, 204);
-    // The replay may be refused or taken as a no-op; either way it decides
-    // nothing new: the second request stays pending, one call is made.
-    let _ = replayed;
+    refused_as(&replayed_at_second, 400, "invalid_answer", NOT_THE_PATH)
+        .unwrap_or_else(|got| panic!("the replay at the second's path: {got}"));
+    refused_as(&replayed, 409, "approval_decided", "")
+        .unwrap_or_else(|got| panic!("the replay as itself: {got}"));
     assert!(
         still_pending,
         "the second request was decided by another's answer"
@@ -168,8 +202,12 @@ async fn tru_002_approval_an_answer_for_another_request_approves_nothing() {
 async fn tru_002_approval_a_grant_beyond_the_offer_is_refused() {
     // Signed answers that try to widen what is approved: a constraint key
     // callgate never offered, a grant for another item, an unknown scope, an
-    // expiry past the cap. Each is `invalid_answer`; the request stays
-    // pending, and no call is made until the real deny.
+    // expiry past the cap, a grant entry that names a tool. Each is 400
+    // `invalid_answer` for the reason it names; the request stays pending,
+    // and no call is made. A direct call offers a grant for the
+    // conversation only, so each case asks for that scope unless the scope
+    // is what it tests. The valid grant at the end is taken, so the request
+    // did offer one.
     let receiver = receiver(0).await;
     let listen = format!("127.0.0.1:{}", free_port());
     let setup = callback_setup(&receiver, &listen, "[\"callback\"]", "60s");
@@ -178,46 +216,68 @@ async fn tru_002_approval_a_grant_beyond_the_offer_is_refused() {
     let delivered = receiver.delivery(1).await;
     let request: Value = serde_json::from_slice(&delivered.body).expect("a request");
     let id = request["id"].as_str().expect("id").to_owned();
-    let mut taken = Vec::new();
-    for (case, body) in [
+    let mut wrong = Vec::new();
+    for (case, body, reason) in [
         (
             "a key never offered",
-            json!({"id": id, "answer": "grant", "item": 1, "scope": "run",
+            json!({"id": id, "answer": "grant", "item": 1, "scope": "conversation",
                    "constraints": {"tool": "svc.*"}}),
+            "item 1's grant names constraints it was not offered as they are",
         ),
         (
             "another item",
-            json!({"id": id, "answer": "grant", "item": 2, "scope": "run", "constraints": {}}),
+            json!({"id": id, "answer": "grant", "item": 2, "scope": "conversation",
+                   "constraints": {}}),
+            "the request has no item 2",
         ),
         (
             "an unknown scope",
             json!({"id": id, "answer": "grant", "item": 1, "scope": "forever",
                    "constraints": {}}),
+            "a grant's `scope` is not `run` or `conversation`",
         ),
         (
             "past the cap",
             json!({"id": id, "answer": "grant", "item": 1, "scope": "conversation",
                    "constraints": {}, "expires": "3650d"}),
+            "item 1's grant expires past its scope's cap",
         ),
         (
             "approve with a grant for a tool",
             json!({"id": id, "answer": "approve",
-                   "grants": [{"item": 1, "scope": "run", "constraints": {},
+                   "grants": [{"item": 1, "scope": "conversation", "constraints": {},
                                "tool": "svc.ping"}]}),
+            "the answer has a key this form does not take",
         ),
     ] {
-        let (status, body) = answer(&listen, &id, &body).await;
-        if (200..300).contains(&status) {
-            taken.push(format!("{case}: {status} {body}"));
+        let got = answer(&listen, &id, &body).await;
+        if let Err(got) = refused_as(&got, 400, "invalid_answer", reason) {
+            wrong.push(format!("{case}: {got}"));
         }
     }
     let pending = setup.pending().len();
     let refunded = setup.received("refund");
-    let _ = answer(&listen, &id, &json!({"id": id, "answer": "deny"})).await;
-    let _ = call.await;
+    let (granted, body) = answer(
+        &listen,
+        &id,
+        &json!({"id": id, "answer": "grant", "item": 1, "scope": "conversation",
+                "constraints": {"order": "o-1"}}),
+    )
+    .await;
+    let made = call.await.expect("the call's task");
     crate::approval_flows::stop(child, client).await;
 
-    assert!(taken.is_empty(), "widened answers taken: {taken:?}");
+    assert!(
+        wrong.is_empty(),
+        "widened answers not refused for their reason: {wrong:?}"
+    );
     assert_eq!(pending, 1);
     assert_eq!(refunded, 0);
+    assert_eq!(granted, 204, "the valid grant: {body}");
+    assert!(
+        !made.failed(),
+        "the granted call: {}",
+        crate::approval_flows::text(&made)
+    );
+    assert_eq!(setup.received("refund"), 1, "the granted call, once");
 }

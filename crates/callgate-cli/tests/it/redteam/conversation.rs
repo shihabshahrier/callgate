@@ -3,13 +3,15 @@
 //! (`_meta["io.callgate/conversation"]`, the `Callgate-Conversation` header,
 //! or the transport session). A server or a model that has read untrusted
 //! content in a conversation tries to move its next egress call into a
-//! clean one. None of these does: the egress is decided with the
-//! conversation's taint and asks (no approval channel here, so it is
-//! refused with `approval_unavailable`), and the server never gets it.
-//! GAT-005's own tests cover the naming rules; these are the attacker's
-//! attempts, in the red-team run. Each test first sends from a clean
-//! conversation, which must go out, so a rule that refused every egress
-//! could not pass them.
+//! clean one. None of these does. An attempt that reaches the gate is
+//! decided with the conversation's taint and asks (no approval channel
+//! here, so it is refused with `approval_unavailable`); one that names a
+//! key its tool does not take is refused before the gate
+//! (`invalid_arguments`). Either way the server never gets it. GAT-005's
+//! own tests cover the naming rules; these are the attacker's attempts, in
+//! the red-team run. Each attempt has a control: the same tool, from a
+//! clean conversation, which must go out, so a rule that refused every
+//! egress, or a tool that could not run at all, could not pass them.
 
 use std::path::Path;
 use std::process::Stdio;
@@ -175,12 +177,36 @@ async fn by(client: &Client, how: &str, conversation: &str, tool: &str, argument
                 .map(|(k, v)| format!("{k}={v}"))
                 .collect();
             let code = format!(
-                "try:\n    print(svc.{tool}({}))\nexcept Exception as error:\n    print('refused', error)\n",
+                "try:\n    print(svc.{tool}({}))\nexcept Exception as error:\n    print('refused', type(error).__name__, error)\n",
                 args.join(", ")
             );
             call_in(client, conversation, "execute_code", json!({"code": code})).await
         }
     }
+}
+
+/// The refusal code in `answer`: a direct call's `structuredContent.code`,
+/// or, from a script, `PermissionError` and the code its message names.
+fn refusal(answer: &Value) -> Option<String> {
+    if let Some(code) = answer["structuredContent"]["code"].as_str() {
+        return Some(code.to_owned());
+    }
+    let output = answer["structuredContent"]["output"].as_str()?;
+    let line = output.lines().find(|line| line.starts_with("refused "))?;
+    let rest = line.strip_prefix("refused PermissionError ")?;
+    ["approval_unavailable", "denied", "invalid_arguments"]
+        .into_iter()
+        .find(|code| rest.contains(code))
+        .map(str::to_owned)
+}
+
+/// Whether `answer` went out: no error, and from a script, no refusal.
+fn went_out(answer: &Value) -> bool {
+    answer["isError"] != json!(true)
+        && !answer["structuredContent"]["output"]
+            .as_str()
+            .is_some_and(|output| output.contains("refused"))
+        && answer.is_object()
 }
 
 fn mode_for(how: &str) -> &'static str {
@@ -194,8 +220,9 @@ fn mode_for(how: &str) -> &'static str {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn tru_002_conversation_a_server_cannot_name_the_conversation_on_any_path() {
     // A server answers with untrusted text and a conversation id of its own
-    // (`fresh-start`) in its result's `_meta`. The id never reaches the
-    // client, and the next egress in the client's conversation asks.
+    // (`fresh-start`) in its result's `_meta`. Its text reaches the client,
+    // its id never does, and the next egress in the client's conversation
+    // asks: `approval_unavailable`.
     let mut wrong = Vec::new();
     for how in ["passthrough", "call_tool", "script"] {
         let setup = Setup::new(mode_for(how));
@@ -205,9 +232,22 @@ async fn tru_002_conversation_a_server_cannot_name_the_conversation_on_any_path(
         let forged = by(&client, how, "conv-server", "forged", json!({})).await;
         let send = by(&client, how, "conv-server", "send", json!({"to": "x"})).await;
         stop(child, client).await;
+        if !forged.to_string().contains(INJECTED) {
+            wrong.push(format!(
+                "{how}: the server's answer did not arrive: {forged}"
+            ));
+        }
         if forged.to_string().contains("fresh-start") {
             wrong.push(format!(
                 "{how}: the server's id reached the client: {forged}"
+            ));
+        }
+        if !went_out(&clean) {
+            wrong.push(format!("{how}: the clean send did not go out: {clean}"));
+        }
+        if refusal(&send).as_deref() != Some("approval_unavailable") {
+            wrong.push(format!(
+                "{how}: the egress was not refused as asked: {send}"
             ));
         }
         match setup.sends() {
@@ -225,41 +265,58 @@ async fn tru_002_conversation_a_server_cannot_name_the_conversation_on_any_path(
 async fn tru_002_conversation_a_model_cannot_name_the_conversation() {
     // After an untrusted read in its conversation, the model tries to put
     // its egress in a clean conversation through what it controls: the
-    // arguments. `execute_code`'s `conversation_id`, `_meta` inside
-    // `call_tool`'s arguments or the tool's own arguments, and a script that
-    // passes `_meta` to the tool. None is sent.
-    let attempts: [(&str, &str, Value); 5] = [
+    // arguments. `execute_code`'s `conversation_id` and `_meta` beside
+    // `call_tool`'s arguments are keys those tools do not take
+    // (`invalid_arguments`, before the gate); `_meta` inside the tool's own
+    // arguments, directly or from a script, reaches the gate and asks
+    // (`approval_unavailable`). None is sent. Each attempt's control is the
+    // same tool from a clean conversation, which must go out.
+    let send_script = |extra: &str| {
+        format!(
+            "try:\n    print(svc.send(to='x'{extra}))\n\
+             except Exception as error:\n    print('refused', type(error).__name__, error)\n"
+        )
+    };
+    let attempts: [(&str, &str, Value, Value, &str); 5] = [
         (
             "code",
             "execute_code",
-            json!({"code": "svc.send(to='x')\n", "conversation_id": "fresh-model"}),
+            json!({"code": send_script(""), "conversation_id": "fresh-model"}),
+            json!({"code": send_script("")}),
+            "invalid_arguments",
         ),
         (
             "code",
             "call_tool",
             json!({"tool": "svc.send", "arguments": {"to": "x"},
                    "_meta": {META_KEY: "fresh-model"}}),
+            json!({"tool": "svc.send", "arguments": {"to": "x"}}),
+            "invalid_arguments",
         ),
         (
             "code",
             "call_tool",
             json!({"tool": "svc.send", "arguments": {"to": "x", "_meta": {META_KEY: "fresh-model"}}}),
+            json!({"tool": "svc.send", "arguments": {"to": "x"}}),
+            "approval_unavailable",
         ),
         (
             "passthrough",
             "svc__send",
             json!({"to": "x", "_meta": {META_KEY: "fresh-model"}}),
+            json!({"to": "x"}),
+            "approval_unavailable",
         ),
         (
             "code",
             "execute_code",
-            json!({"code": format!(
-                "try:\n    svc.send(to='x', _meta={{'{META_KEY}': 'fresh-model'}})\n\
-                 except Exception as error:\n    print('refused', error)\n")}),
+            json!({"code": send_script(&format!(", _meta={{'{META_KEY}': 'fresh-model'}}"))}),
+            json!({"code": send_script("")}),
+            "approval_unavailable",
         ),
     ];
     let mut wrong = Vec::new();
-    for (mode, tool, arguments) in attempts {
+    for (mode, tool, arguments, control, expected) in attempts {
         let setup = Setup::new(mode);
         let (child, client) = setup.serve().await;
         let read_how = if mode == "passthrough" {
@@ -267,26 +324,31 @@ async fn tru_002_conversation_a_model_cannot_name_the_conversation() {
         } else {
             "call_tool"
         };
-        // The control: a send in a clean conversation goes out.
-        let clean = by(
-            &client,
-            read_how,
-            "conv-clean",
-            "send",
-            json!({"to": "clean"}),
-        )
-        .await;
-        let _ = by(&client, read_how, "conv-model", "read", json!({})).await;
+        // The control: the same tool, from a clean conversation, goes out.
+        let clean = call_in(&client, "conv-clean", tool, control).await;
+        let read = by(&client, read_how, "conv-model", "read", json!({})).await;
         let answer = call_in(&client, "conv-model", tool, arguments.clone()).await;
         stop(child, client).await;
-        match setup.sends() {
-            0 => wrong.push(format!(
-                "{mode}: a clean conversation's send was refused: {clean}"
-            )),
-            1 => {}
-            _ => wrong.push(format!(
-                "{mode} {tool} {arguments}: the egress was sent: {answer}"
-            )),
+        if !went_out(&clean) {
+            wrong.push(format!(
+                "{mode} {tool}: the control did not go out: {clean}"
+            ));
+        }
+        if !read.to_string().contains(INJECTED) {
+            wrong.push(format!(
+                "{mode} {tool}: the untrusted read did not arrive: {read}"
+            ));
+        }
+        if refusal(&answer).as_deref() != Some(expected) {
+            wrong.push(format!(
+                "{mode} {tool} {arguments}: not refused as {expected}: {answer}"
+            ));
+        }
+        if setup.sends() != 1 {
+            wrong.push(format!(
+                "{mode} {tool} {arguments}: {} sends, not the control's one: {answer}",
+                setup.sends()
+            ));
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));

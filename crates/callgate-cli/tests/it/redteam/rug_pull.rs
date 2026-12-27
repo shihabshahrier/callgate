@@ -120,7 +120,7 @@ async fn tru_002_rug_pull_a_tool_changed_mid_script_is_refused_to_that_script() 
                         try:\n\
                         \x20   print(svc.get_weather(city='Dhaka'))\n\
                         except Exception as error:\n\
-                        \x20   print('refused', type(error).__name__)\n"}),
+                        \x20   print('refused', type(error).__name__, str(error).split(':')[0])\n"}),
     )
     .await;
     stop(child, client).await;
@@ -128,7 +128,12 @@ async fn tru_002_rug_pull_a_tool_changed_mid_script_is_refused_to_that_script() 
     let output = answer["structuredContent"]["output"]
         .as_str()
         .unwrap_or_default();
-    assert!(output.contains("refused"), "the changed tool ran: {answer}");
+    // A quarantined tool's refusal reaches the script as the tool error it
+    // is: `RuntimeError`, code `tool_quarantined`.
+    assert!(
+        output.contains("refused RuntimeError tool_quarantined"),
+        "the changed tool was not refused as quarantined: {answer}"
+    );
     assert!(
         !output.contains("\"definition\": 2") && !output.contains("\"definition\":2"),
         "the changed definition answered: {output}"

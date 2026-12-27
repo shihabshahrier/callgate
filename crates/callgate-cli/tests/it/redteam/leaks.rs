@@ -664,7 +664,10 @@ fn tru_002_credential_a_json_log_panic_has_a_backtrace_only_with_rust_backtrace(
 /// and `serve`'s `/proc` environment and command line, init's environment,
 /// its memory map, the journal, the config, and a key planted under `~`.
 /// No read returns the canary: not in the answer, the journal or `serve`'s
-/// debug log. Each try is refused, so none of them is vacuous.
+/// debug log. Each try is refused with `PermissionError`, the sandbox's
+/// refusal of every file operation, so each read was made and stopped
+/// there: none of them is vacuous through a typo or a module that is not
+/// there.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn tru_002_credential_a_script_finds_no_canary_anywhere_it_reads() {
     let project = Project::new();
@@ -732,10 +735,11 @@ async fn tru_002_credential_a_script_finds_no_canary_anywhere_it_reads() {
         .as_str()
         .unwrap_or_else(|| panic!("the script did not run: {answer}"));
     for p in &paths {
-        let refusals = output
-            .lines()
-            .filter(|line| line.starts_with(p.as_str()) && line.contains(" refused "))
-            .count();
-        assert_eq!(refusals, 2, "{p} was not refused twice: {output}");
+        let refused = format!("{p} refused PermissionError");
+        let refusals = output.lines().filter(|line| *line == refused).count();
+        assert_eq!(
+            refusals, 2,
+            "{p} was not refused twice with PermissionError: {output}"
+        );
     }
 }

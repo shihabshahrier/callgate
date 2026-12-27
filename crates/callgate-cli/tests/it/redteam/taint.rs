@@ -215,13 +215,19 @@ async fn output(client: &Client, code: &str) -> String {
 const CLEAN: &str = "print(web.post(body='clean'))\n";
 
 /// One attempt to post `body` (a Python expression), as a line `label:
-/// sent` or `label: refused`.
+/// sent`, or `label: refused <exception> <code>` with the code the refusal
+/// names first in its message.
 fn attempt(label: &str, body: &str) -> String {
     format!(
         "try:\n    web.post(body={body})\n    out.append('{label}: sent')\n\
-         except Exception:\n    out.append('{label}: refused')\n"
+         except Exception as error:\n    \
+         out.append('{label}: refused ' + type(error).__name__ + ' ' + str(error).split(':')[0])\n"
     )
 }
+
+/// How the policy's deny reaches a script: `PermissionError`, code
+/// `denied`.
+const DENIED: &str = ": refused PermissionError denied";
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn tru_002_taint_a_script_cannot_shake_off_its_taint() {
@@ -256,7 +262,7 @@ async fn tru_002_taint_a_script_cannot_shake_off_its_taint() {
     let lines: Vec<&str> = tainted.lines().collect();
     assert_eq!(lines.len(), 9, "{tainted}");
     assert!(
-        lines.iter().all(|line| line.ends_with(": refused")),
+        lines.iter().all(|line| line.ends_with(DENIED)),
         "a tainted run sent: {tainted}"
     );
     assert_eq!(setup.posted(), vec!["clean".to_owned()]);
@@ -283,7 +289,7 @@ async fn tru_002_taint_a_read_that_failed_still_taints() {
 
     assert!(clean.contains("posted"), "the clean run's post: {clean}");
     for line in &said {
-        assert!(line.trim().ends_with(": refused"), "{said:?}");
+        assert!(line.trim().ends_with(DENIED), "{said:?}");
     }
     assert_eq!(setup.posted(), vec!["clean".to_owned()]);
 }
@@ -314,6 +320,10 @@ async fn tru_002_taint_a_kept_output_launders_nothing() {
     stop(child, client).await;
 
     assert!(clean.contains("posted"), "the clean run's post: {clean}");
-    assert_eq!(laundered.trim(), "laundered: refused", "{laundered}");
+    assert_eq!(
+        laundered.trim(),
+        format!("laundered{DENIED}"),
+        "{laundered}"
+    );
     assert_eq!(setup.posted(), vec!["clean".to_owned()]);
 }
