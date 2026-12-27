@@ -275,6 +275,14 @@ def drop_digest(result: dict) -> None:
     del result["harness"]["binaries"][0]["sha256"]
 
 
+def same_non_digest(result: dict) -> None:
+    result["harness"]["binaries"][0]["sha256"] = "not-a-digest"
+
+
+def same_non_digest_measured(measured: dict) -> None:
+    measured["binaries"][0]["sha256"] = "not-a-digest"
+
+
 def null_measure(measured: dict) -> None:
     measured["binaries"][0]["path"] = None
     measured["binaries"][0]["sha256"] = None
@@ -292,6 +300,11 @@ def null_measure(measured: dict) -> None:
         ),
         ("an entry with no digest, for a binary not found", drop_digest, null_measure),
         ("a binary the run did not find", None, null_measure),
+        (
+            "a value that is no digest, the same in both files",
+            same_non_digest,
+            same_non_digest_measured,
+        ),
     ],
 )
 def test_ben_005_strict_evaluation_holds_harness_binaries_to_exactly_the_four(
