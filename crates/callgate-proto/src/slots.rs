@@ -220,12 +220,24 @@ mod tests {
         // The architect's condition 2 on the children (8109934029): a
         // child that is probed leaves, and enters again into the same slot
         // if it still runs, so a full registry cannot lose it meanwhile.
+        // A slot before it is free too, so `enter` alone would take that one.
         let slots = Slots::new();
-        assert!(slots.enter(41) && slots.enter(43));
-        let at = slots.leave_slot(41).expect("41 was entered");
-        assert_eq!(entered(&slots), vec![43]);
-        assert!(slots.enter_at(at, 41), "the slot it left was free");
-        assert_eq!(entered(&slots), vec![41, 43], "41 is back in its slot");
+        assert!(slots.enter(41) && slots.enter(43) && slots.enter(45));
+        let at = slots.leave_slot(43).expect("43 was entered");
+        assert_eq!(at, 1);
+        slots.leave(41);
+        assert_eq!(entered(&slots), vec![45]);
+        assert!(slots.enter_at(at, 43), "the slot it left was free");
+        assert_eq!(
+            slots.slots[at].load(Ordering::SeqCst),
+            43,
+            "43 is not back in the slot it left"
+        );
+        assert_eq!(
+            slots.slots[0].load(Ordering::SeqCst),
+            0,
+            "43 took the first free slot instead"
+        );
         assert_eq!(slots.leave_slot(42), None, "42 was never entered");
         assert_eq!(slots.leave_slot(1), None);
     }
