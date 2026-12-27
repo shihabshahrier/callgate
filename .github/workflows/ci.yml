@@ -269,7 +269,7 @@ jobs:
   deny:
     name: cargo-deny
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 20
     permissions:
       contents: read
     steps:
@@ -292,6 +292,11 @@ jobs:
       - run: cargo xtask typecheck-deps
       # ADR-019: only the schema worker links jsonschema (#347).
       - run: cargo xtask schema-deps
+      # #451: THIRD-PARTY-NOTICES is what Cargo.lock and about.toml make, with
+      # the pinned cargo-about, offline, from the downloaded crate sources.
+      - run: cargo install --locked cargo-about --version 0.9.3 --features cli
+      - run: cargo fetch --locked
+      - run: cargo xtask package notices --check
       - name: Peak disk use
         if: always()
         run: bash .github/scripts/disk-use.sh report
