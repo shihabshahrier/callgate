@@ -2507,9 +2507,12 @@ async fn jrn_002_a_run_whose_start_was_not_stored_shows_its_end() {
     let first = text.stdout.lines().next().unwrap_or_default();
     let said = format!("the journal of run {id} does not verify: entry 0: wrong_kind");
     assert_eq!(first, said, "{}", text.stdout);
-    let status = text.stdout.lines().find(|line| line.starts_with("status"));
-    assert!(
-        status.is_some_and(|line| line.contains("error")),
+    // `error` is the status of a broken chain with no end shown too: the
+    // code beside it is read from the end alone.
+    let last = text.stdout.lines().last();
+    assert_eq!(
+        last,
+        Some("status: error (journal_error)"),
         "{}",
         text.stdout
     );
