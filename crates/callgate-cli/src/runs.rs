@@ -451,7 +451,8 @@ async fn show(reader: &Reader, args: &ArgMatches, output: Output) -> Result<Exit
         .map_err(|error| Failure::new(code::IO_ERROR, error.to_string()))?
     else {
         // A grant's revocation is a chain of its own, keyed by the grant's
-        // id (F9 of the review of #289).
+        // id (F9 of the review of #289). Any other id with entries is a
+        // run's, whatever they now say (#425).
         let (revoked, chain) = runs::revocation(reader, &id)
             .await
             .map_err(|error| Failure::new(code::IO_ERROR, error.to_string()))?;
@@ -461,7 +462,6 @@ async fn show(reader: &Reader, args: &ArgMatches, output: Output) -> Result<Exit
                 format!("run `{}` has no entries", escape::line(&id)),
             ));
         }
-        let revoked = revoked.unwrap_or_default();
         if output.json {
             outln!(
                 "{}",
@@ -471,12 +471,16 @@ async fn show(reader: &Reader, args: &ArgMatches, output: Output) -> Result<Exit
             );
         } else if !output.quiet {
             out!("{}", marked(&format!("grant {id}"), &chain));
-            outln!(
-                "grant    {}\nrevoked  by {} at {}",
-                escape::line(&id),
-                escape::line(revoked["revoker"].as_str().unwrap_or("-")),
-                escape::line(revoked["at"].as_str().unwrap_or("-")),
-            );
+            outln!("grant    {}", escape::line(&id));
+            match &revoked {
+                Some(revoked) => outln!(
+                    "revoked  by {} at {}",
+                    escape::line(revoked["revoker"].as_str().unwrap_or("-")),
+                    escape::line(revoked["at"].as_str().unwrap_or("-")),
+                ),
+                // Left out, as the line above says (#425).
+                None => outln!("revoked  its record is not shown"),
+            }
         }
         return Ok(verdict(&[(format!("grant {id}"), &chain)], output));
     };

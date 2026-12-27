@@ -58,6 +58,10 @@ pub enum ChainFault {
     /// It does not decode: `data` that is not JSON, a column of the wrong
     /// type (#498).
     Undecodable,
+    /// Its `kind` has no place where it is: a run's chain starts with its
+    /// `run_started` and holds no other, nor a `grant_revoked`, which is
+    /// all a grant's chain holds.
+    WrongKind,
     /// Its text parses, and is not the text callgate writes for what it
     /// parses to: another reader could find something else in it.
     WrongText,
@@ -73,9 +77,31 @@ impl ChainFault {
             Self::WrongHash => "wrong_hash",
             Self::UnknownKind => "unknown_kind",
             Self::Undecodable => "undecodable",
+            Self::WrongKind => "wrong_kind",
             Self::WrongText => "wrong_text",
         }
     }
+}
+
+/// Whether `id` is a grant's (APP-004), whose revocation is a chain of its
+/// own, and not a run's: read from the id, never from what the store holds
+/// under it, which whoever can write the file can change (#425).
+pub fn is_grant_id(id: &str) -> bool {
+    id.starts_with("grt_")
+}
+
+/// Why an entry of `kind` has no place at `index` of chain `id`, if it has
+/// none ([`ChainFault::WrongKind`]).
+pub(crate) fn misplaced(id: &str, index: u64, kind: EntryKind) -> Option<&'static str> {
+    if is_grant_id(id) {
+        return (kind != EntryKind::GrantRevoked)
+            .then_some("a grant's chain holds revocations only");
+    }
+    if kind == EntryKind::GrantRevoked {
+        return Some("a revocation is in its grant's chain");
+    }
+    ((index == 0) != (kind == EntryKind::RunStarted))
+        .then_some("a run's first entry, and no other, is its start")
 }
 
 /// A run's entries do not form an intact chain.

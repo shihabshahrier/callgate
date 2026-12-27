@@ -57,7 +57,7 @@ use serde_json::{Map, Value, json};
 use sha2::Sha256;
 use tokio::sync::{Notify, Semaphore, oneshot};
 
-pub use chain::{ChainError, ChainFault, render, verify_chain};
+pub use chain::{ChainError, ChainFault, is_grant_id, render, verify_chain};
 pub use checkpoint::{
     CHECKPOINT_FRAMES, CHECKPOINT_QUIET, PAST_B_WARN, TASK_LATE, WAL_BOUND, WAL_CLOSE_AT,
     WAL_FILE_LIMIT, WalCounts,

@@ -7,7 +7,10 @@
 //!   value it is read as, so no two texts are read as one value, and it
 //!   repeats no key, as an independent reading finds them.
 //! - What callgate writes for a value, whatever text the value came in, is
-//!   read back as that text's value: an honest entry is never refused.
+//!   read back as that text's value: an honest entry is never refused. The
+//!   one exception is a value with an object that holds serde_json's own
+//!   key for numbers, which the writer refuses to store (#588 has the rule
+//!   for it at every edge).
 #![no_main]
 
 use std::collections::HashSet;
@@ -70,6 +73,18 @@ impl<'de> Visitor<'de> for NoRepeats {
     }
 }
 
+/// Whether an object in `value` holds the key serde_json writes its own
+/// numbers under.
+fn has_number_key(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Array(items) => items.iter().any(has_number_key),
+        serde_json::Value::Object(map) => {
+            map.contains_key("$serde_json::private::Number") || map.values().any(has_number_key)
+        }
+        _ => false,
+    }
+}
+
 fuzz_target!(|text: &str| {
     if let Ok(value) = entry_data(text) {
         assert_eq!(canonical_json(&value), text, "read as another text's value");
@@ -77,7 +92,12 @@ fuzz_target!(|text: &str| {
     }
     if let Ok(value) = serde_json::from_str::<serde_json::Value>(text) {
         let written = canonical_json(&value);
-        let read = entry_data(&written).expect("an entry callgate wrote is refused");
-        assert_eq!(canonical_json(&read), written);
+        match entry_data(&written) {
+            Ok(read) => assert_eq!(canonical_json(&read), written),
+            Err(fault) => assert!(
+                has_number_key(&value),
+                "an entry callgate wrote is refused: {fault:?}"
+            ),
+        }
     }
 });

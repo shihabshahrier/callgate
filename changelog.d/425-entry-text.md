@@ -2,7 +2,7 @@
 
 - `callgate runs show` checks the run's journal chain (#425). `--json` has a new `chain` field, and a
   run whose journal does not verify is shown marked, with exit status 1. Before, a changed entry was
-  shown as the record.
+  shown as the record. The id asked for decides whether a run or a grant is shown.
 
 ### Fixed
 
