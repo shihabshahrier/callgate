@@ -90,9 +90,9 @@ pub fn callgate_with_stdin(
 
 /// [`callgate_with_env`] with each of `removed` taken out of the
 /// environment after the harness has set its own variables, for a test of
-/// what callgate does when one of them is unset. Its only caller is a
-/// Linux-only test.
-#[cfg(target_os = "linux")]
+/// what callgate does when one of them is unset. Its callers are tests for
+/// Unix-like systems only.
+#[cfg(unix)]
 pub fn callgate_with_env_removed(
     cwd: &Path,
     home: &Path,
