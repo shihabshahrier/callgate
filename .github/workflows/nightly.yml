@@ -49,6 +49,7 @@ jobs:
           - schema_paths
           - protected_paths
           - repeated_keys
+          - journal_entry
           - plan_extract
           - plan_token_soup
           - stub_sections

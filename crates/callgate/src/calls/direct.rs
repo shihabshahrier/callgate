@@ -698,12 +698,12 @@ impl Calls {
                 let ended = self
                     .finish_ended(run_id, claim, RunEnd::Failed, &answer)
                     .await;
-                if suspensions.end_lost(run_id).await {
+                if !suspensions
+                    .keep_end(run_id, &row.user, &row.held(), &ended.kept)
+                    .await
+                {
                     return lost_claim(self, suspensions, run_id, claim, from).await;
                 }
-                suspensions
-                    .keep_answer(run_id, &row.user, &row.held(), &ended.kept)
-                    .await;
                 return ended.answer;
             }
         };
@@ -1020,26 +1020,26 @@ impl Calls {
             // A call refused before the gate is stored before the model
             // hears of it, as in `reject`: it has no decision record that
             // the gate would have written first.
-            if let Err(error) = self.journal.flush().await {
-                tracing::warn!(error = %error, "a rejected call could not be stored");
+            if let Err(error) = self.journal.flush_run(run_id).await {
+                tracing::warn!(run_id, error = %error, "a rejected call could not be stored");
             }
         }
         // A run that was stored keeps its answer for every later resume, so
         // the same call after it is a new call (an approval permits once,
         // I3).
         if let Some(storing) = storing {
-            if storing.stored.end_lost(storing.suspensions, run_id).await {
-                return lost_claim(self, storing.suspensions, run_id, claim, from).await;
-            }
-            storing
+            let kept = storing
                 .stored
-                .keep(
+                .keep_end(
                     storing.suspensions,
                     run_id,
                     &storing.snapshot.user,
                     &ended.kept,
                 )
                 .await;
+            if !kept {
+                return lost_claim(self, storing.suspensions, run_id, claim, from).await;
+            }
         }
         ended.answer
     }
@@ -1108,12 +1108,12 @@ impl Calls {
                 unopened.is_none().then_some((SEQUENCE, cause)),
             )
             .await;
-        if suspensions.end_lost(&row.run_id).await {
+        if !suspensions
+            .keep_end(&row.run_id, &row.user, &row.held(), &ended.kept)
+            .await
+        {
             return lost_claim(self, suspensions, &row.run_id, claim, from).await;
         }
-        suspensions
-            .keep_answer(&row.run_id, &row.user, &row.held(), &ended.kept)
-            .await;
         ended.answer
     }
 }
