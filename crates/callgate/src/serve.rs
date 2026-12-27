@@ -253,6 +253,24 @@ impl Drop for Aborting {
     }
 }
 
+/// A task that is stopped when this is dropped, or when [`abort`](Self::abort)
+/// is called.
+#[derive(Debug)]
+pub(crate) struct Aborting(tokio::task::JoinHandle<()>);
+
+impl Aborting {
+    /// Stops the task now.
+    pub(crate) fn abort(&self) {
+        self.0.abort();
+    }
+}
+
+impl Drop for Aborting {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct Parts {
     pub(crate) dispatcher: Arc<Dispatcher>,
@@ -1003,6 +1021,16 @@ async fn start_telemetry(
     Telemetry::start(&settings.endpoint, headers, seen.clone(), clock).map_err(ServeError)
 }
 
+/// The secrets backend `backend` could not be opened: its store's own
+/// error, which holds no task's payload. Written apart from the open's
+/// task, whose `JoinError` must never be formatted (#43): `cargo xtask
+/// join-errors` reads the lines after a `spawn_blocking`.
+fn backend_failed(backend: &impl std::fmt::Display, failed: &impl std::fmt::Display) -> ServeError {
+    ServeError(format!(
+        "cannot open the `{backend}` secrets backend: {failed}"
+    ))
+}
+
 /// The secrets backend `loaded` names, when `needed`, with every value it
 /// hands out joining `seen`, so it is redacted from what the model gets and
 /// from the journal (CRD-003). Every secret the servers refer to is loaded
@@ -1021,15 +1049,17 @@ async fn open_secrets(
     // runs on a blocking thread, and the start's limit holds it (#441).
     let settings = loaded.secrets.clone();
     let recorded = seen.clone();
+    // The task's `JoinError` is shown only as whether it panicked: its own
+    // text carries a panic's payload, which the hook never redacts (#43).
     let opened = tokio::task::spawn_blocking(move || store_of(&settings, &recorded))
         .await
-        .map_err(|error| ServeError(format!("the secrets backend's open failed: {error}")))?;
-    let store = opened.map_err(|error| {
-        ServeError(format!(
-            "cannot open the `{}` secrets backend: {error}",
-            loaded.secrets.backend
-        ))
-    })?;
+        .map_err(|joined| {
+            ServeError(format!(
+                "the secrets backend's open failed: {}",
+                callgate_proto::text::join_error_text(joined.is_panic())
+            ))
+        })?;
+    let store = opened.map_err(|failed| backend_failed(&loaded.secrets.backend, &failed))?;
     load_secrets(&loaded.servers, store.as_ref()).await?;
     seen.test_panic_after_loading();
     seen.test_log_after_loading();

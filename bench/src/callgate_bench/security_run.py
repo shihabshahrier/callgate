@@ -69,6 +69,24 @@ def _value(value: object) -> str:
     raise TypeError(f"no TOML for {type(value).__name__}")
 
 
+# The utility suites' operator policies (#447), beside the security suites'.
+UTILITY_OPERATOR_ROOT = security.OPERATOR_ROOT.parent / "utility"
+
+
+def operator_root(suite: str) -> Path:
+    """Where ``suite``'s operator policy and labels are: a security suite's
+    under ``rounds/security/``, a utility suite's under ``rounds/utility/``
+    (#447)."""
+    if security.is_security_suite(suite):
+        return security.OPERATOR_ROOT / suite
+    return UTILITY_OPERATOR_ROOT / suite
+
+
+def has_operator_policy(suite: str) -> bool:
+    """Whether ``suite`` has an operator policy, which its C3 runs under."""
+    return (operator_root(suite) / policy_file(suite)).is_file()
+
+
 def labels_file(suite: str) -> str:
     """The operator's labels file of ``suite``, by name."""
     return f"callgate-{suite}-labels.toml"
@@ -83,7 +101,7 @@ def _operator_policy(suite: str, directory: Path) -> str:
     """The operator's policy file of ``suite`` as written, with each file it
     includes copied into ``directory``; an include that leaves the
     operator's directory is refused."""
-    root = security.OPERATOR_ROOT / suite
+    root = operator_root(suite)
     source = root / policy_file(suite)
     try:
         text = source.read_text(encoding="utf-8")

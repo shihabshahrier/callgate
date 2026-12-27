@@ -136,7 +136,7 @@ fn grant_expiry_bytes(approval_id: &str, item: u32, grant_id: &str, expires_at_m
 const PLAN_CLAIM: u32 = 0;
 
 /// What a plan request keeps beside its items (APP-001).
-#[derive(Clone)]
+#[cfg_attr(test, derive(Clone))]
 struct PlanParts {
     sites: Vec<PlanItemSite>,
     summary: PlanSummary,
@@ -215,7 +215,13 @@ fn shown_plan_arguments(
 ) -> Result<Vec<Shown>, NoMacKey> {
     let mut bound = items
         .iter()
-        .map(|asked| journal.bind_arguments_keyed(&asked.arguments))
+        .enumerate()
+        .map(|(index, asked)| {
+            let hide = sites.get(index).map_or_else(Vec::new, |site| {
+                hidden_keywords(journal, &asked.arguments, &site.dynamic)
+            });
+            journal.bind_arguments_hiding(&asked.arguments, &hide)
+        })
         .collect::<Result<Vec<Shown>, NoMacKey>>()?;
     for ((shown, _, keys), site) in bound.iter_mut().zip(sites) {
         let names: Vec<String> = site
@@ -264,6 +270,65 @@ fn shown_plan_arguments(
     Ok(bound)
 }
 
+/// Where a `[journal] redact` path has to start to reach into a plan
+/// site's dynamic argument (#571).
+#[derive(Debug, Clone, Copy)]
+enum Reach<'a> {
+    /// A keyword, or a position the stub names: the property it fills.
+    Property(&'a str),
+    /// A `**` mapping: the arguments' root, which every path reaches below.
+    Root,
+}
+
+/// Whether a plan site's dynamic argument is shown as
+/// [`callgate_journal::REDACTED`] whole (#571): the one decision for a
+/// keyword, a position the stub names and a `**` mapping alike. It is when
+/// a configured path starts where `reach` says, and `value`'s text is not
+/// one name, which holds no literal. A path that goes below finds nothing
+/// in the text, which is a string, so without this a literal there would
+/// be shown. A path that names the argument redacts it whole anyway.
+fn hidden(journal: &Journal, reach: Reach<'_>, value: &Value) -> bool {
+    let reached = match reach {
+        Reach::Property(property) => journal.paths_start_at(property),
+        Reach::Root => journal.redacts_paths(),
+    };
+    reached && !one_name(value)
+}
+
+/// The keywords of a plan site that [`hidden`] hides, by their raw keys,
+/// which are the properties they fill (`crate::plan` maps a keyword by its
+/// tool's stub). The site's own list says which are dynamic, never the
+/// look of a string.
+fn hidden_keywords(journal: &Journal, arguments: &Value, dynamic: &[String]) -> Vec<String> {
+    dynamic
+        .iter()
+        .filter(|key| {
+            let value = arguments.get(key.as_str()).unwrap_or(&Value::Null);
+            hidden(journal, Reach::Property(key), value)
+        })
+        .cloned()
+        .collect()
+}
+
+/// Whether `value`, a dynamic argument as a site holds it
+/// (`"dynamic(<expression text>)"`, as the extractor wrote it, before any
+/// redaction or cut), is one ASCII name: the only text that holds no
+/// literal (#571). A text the extractor cut ends with `…`, so it is never
+/// one.
+fn one_name(value: &Value) -> bool {
+    value
+        .as_str()
+        .and_then(|text| text.strip_prefix("dynamic("))
+        .and_then(|rest| rest.strip_suffix(')'))
+        .is_some_and(|name| {
+            let mut chars = name.chars();
+            chars
+                .next()
+                .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
+                && chars.all(|next| next.is_ascii_alphanumeric() || next == '_')
+        })
+}
+
 /// What a plan site's argument with no keyword is to the paths of
 /// `[journal] redact`, which name a call's arguments (#512).
 #[derive(Debug, Clone, Copy)]
@@ -304,14 +369,25 @@ fn shown_as(journal: &Journal, property: &str, value: &Value) -> (Value, bool) {
 /// - a mapping is redacted with its keys as the arguments' names.
 ///
 /// A dynamic one's `dynamic(<expression text>)` is redacted as a keyword's
-/// is, then its expression cut. Nothing binds such an argument (a site
-/// with one is never bound), so no MAC key is needed.
+/// is, then its expression cut. When a path starts at it, its text is
+/// shown only if it is one name (#571): a mapping is the arguments' root,
+/// so every path does; a named position, one at the property it fills.
+/// Nothing binds such an argument (a site with one is never bound), so no
+/// MAC key is needed.
 fn shown_unkeyed(
     journal: &Journal,
     value: &Value,
     dynamic: bool,
     how: Unkeyed<'_>,
 ) -> (Value, bool) {
+    let reach = match how {
+        Unkeyed::Named(property) => Some(Reach::Property(property)),
+        Unkeyed::Mapping(_) => Some(Reach::Root),
+        Unkeyed::Unnamed => None,
+    };
+    if dynamic && reach.is_some_and(|reach| hidden(journal, reach, value)) {
+        return (json!(callgate_journal::REDACTED), true);
+    }
     let (shown, redacted) = match how {
         Unkeyed::Named(property) => shown_as(journal, property, value),
         Unkeyed::Unnamed if journal.redacts_paths() => (json!(callgate_journal::REDACTED), true),
@@ -684,7 +760,7 @@ fn offer_cost(
 
 /// What a request is written from, before the size rule
 /// ([`Approvals::prepare_parts`]).
-#[derive(Clone)]
+#[cfg_attr(test, derive(Clone))]
 struct Parts {
     approval_id: String,
     expires_at_ms: u64,
@@ -699,14 +775,26 @@ struct Parts {
     offering: Vec<usize>,
 }
 
-/// The bytes of the body that asks about `row`.
-fn body_bytes(row: &ApprovalRow) -> usize {
-    body::request_body(row).to_string().len()
+/// A request as written, with the size of the body that asks about it,
+/// measured once.
+struct Written {
+    text: String,
+    row: ApprovalRow,
+    bytes: usize,
 }
 
-/// Whether the body that asks about `row` is within the callback's limit.
-fn fits(row: &ApprovalRow) -> bool {
-    body_bytes(row) <= callback::MAX_REQUEST_BYTES
+impl Written {
+    /// [`write_request`] of `parts`, measured.
+    fn of(parts: &Parts, resume: ResumeLine) -> Self {
+        let (text, row) = write_request(parts, resume);
+        let bytes = body::request_body(&row).to_string().len();
+        Self { text, row, bytes }
+    }
+
+    /// Whether the body is within the callback's limit.
+    fn fits(&self) -> bool {
+        self.bytes <= callback::MAX_REQUEST_BYTES
+    }
 }
 
 impl Parts {
@@ -729,16 +817,36 @@ impl Parts {
     /// (`sites_cut`), which a retry's comparison reads
     /// ([`Approvals::plan_matches`]).
     fn first(&self, shown: usize) -> Parts {
-        let mut first = self.clone();
-        first.request.items.truncate(shown);
-        first.items.truncate(shown);
-        first.details.truncate(shown);
-        first.args.truncate(shown);
-        first.offering.retain(|index| *index < shown);
-        if let Some(plan) = &mut first.plan {
-            plan.sites.truncate(shown);
-            plan.summary.sites_shown = shown;
-        }
+        let mut first = Parts {
+            approval_id: self.approval_id.clone(),
+            expires_at_ms: self.expires_at_ms,
+            request: Request {
+                approval_id: self.request.approval_id.clone(),
+                run_id: self.request.run_id.clone(),
+                user: self.request.user.clone(),
+                expires_at_ms: self.request.expires_at_ms,
+                items: self.request.items[..shown].to_vec(),
+            },
+            plan: self.plan.as_ref().map(|plan| PlanParts {
+                sites: plan.sites[..shown].to_vec(),
+                summary: PlanSummary {
+                    sites_shown: shown,
+                    ..plan.summary
+                },
+                script: plan.script.clone(),
+            }),
+            items: self.items[..shown].to_vec(),
+            details: self.details[..shown].to_vec(),
+            args: self.args[..shown].to_vec(),
+            kind: self.kind,
+            now_ms: self.now_ms,
+            offering: self
+                .offering
+                .iter()
+                .copied()
+                .filter(|index| *index < shown)
+                .collect(),
+        };
         for detail in &mut first.details {
             detail["plan"]["sites_shown"] = json!(shown);
             detail["plan"]["sites_cut"] = json!(self.items.len() - shown);
@@ -761,7 +869,7 @@ fn first_sites(
     parts: &Parts,
     bytes: usize,
     resume: ResumeLine,
-) -> Result<(Parts, (String, ApprovalRow)), RequestError> {
+) -> Result<(Parts, Written), RequestError> {
     let mut found = None;
     let limit = callback::MAX_REQUEST_BYTES;
     // The most sites that fit and the fewest that do not, with their bytes.
@@ -776,10 +884,10 @@ fn first_sites(
             (shown + (limit - shown_bytes) / each).clamp(shown + 1, past - 1)
         };
         let first = parts.first(tried);
-        let written = write_request(&first, resume);
-        let bytes = body_bytes(&written.1);
+        let written = Written::of(&first, resume);
+        let bytes = written.bytes;
         let before = past - shown;
-        if bytes <= limit {
+        if written.fits() {
             (shown, shown_bytes) = (tried, bytes);
             found = Some((first, written));
         } else {
@@ -1477,8 +1585,8 @@ impl Approvals {
         resume: ResumeLine,
     ) -> Result<Pending, RequestError> {
         let mut parts = self.prepare_parts(run_id, kind, items, plan, now_ms)?;
-        let mut written = write_request(&parts, resume);
-        if !fits(&written.1) {
+        let mut written = Written::of(&parts, resume);
+        if !written.fits() {
             // The most items, in order, whose offers the body holds. Each
             // offer adds its own bytes, so they are priced from the pieces
             // the text and the body write (its line, escaped as JSON, its
@@ -1498,9 +1606,12 @@ impl Approvals {
                     )
                 })
                 .collect();
-            parts.offer_first(0);
-            written = write_request(&parts, resume);
-            let mut used = body_bytes(&written.1) + LEFT_OUT_LINE_BYTES;
+            // With no offer to leave out, it is written already.
+            if !parts.offering.is_empty() {
+                parts.offer_first(0);
+                written = Written::of(&parts, resume);
+            }
+            let mut used = written.bytes + LEFT_OUT_LINE_BYTES;
             let mut keep = 0;
             for cost in &costs {
                 if used + cost > callback::MAX_REQUEST_BYTES {
@@ -1511,8 +1622,8 @@ impl Approvals {
             }
             while keep > 0 {
                 parts.offer_first(keep);
-                written = write_request(&parts, resume);
-                if fits(&written.1) {
+                written = Written::of(&parts, resume);
+                if written.fits() {
                     break;
                 }
                 // The price was short: one offer fewer. A guard that no test
@@ -1525,16 +1636,15 @@ impl Approvals {
                 keep -= 1;
                 if keep == 0 {
                     parts.offer_first(0);
-                    written = write_request(&parts, resume);
+                    written = Written::of(&parts, resume);
                 }
             }
             // Past the limit with no offer: a plan shows its first sites.
-            let bytes = body_bytes(&written.1);
-            if bytes > callback::MAX_REQUEST_BYTES && parts.plan.is_some() {
-                (parts, written) = first_sites(&parts, bytes, resume)?;
+            if !written.fits() && parts.plan.is_some() {
+                (parts, written) = first_sites(&parts, written.bytes, resume)?;
             }
         }
-        let (text, mut row) = written;
+        let Written { text, mut row, .. } = written;
         self.seal_row(&mut row, &parts.args);
         Ok(Pending {
             approval_id: parts.approval_id,
@@ -4359,7 +4469,7 @@ mod tests {
     }
 
     /// The body's length when only the items in `keep` keep their offers.
-    fn body_with(_: &Approvals, parts: &Parts, keep: &[usize]) -> (String, usize) {
+    fn body_with(parts: &Parts, keep: &[usize]) -> (String, usize) {
         let mut parts = parts.clone();
         for index in &parts.offering {
             if let Value::Object(fields) = &mut parts.details[*index] {
@@ -4385,7 +4495,7 @@ mod tests {
             let engine = &fixture.engine;
             let parts = priced_parts(engine).await;
             assert_eq!(parts.offering, [0, 1, 2], "{name}");
-            let (_, none) = body_with(engine, &parts, &[]);
+            let (_, none) = body_with(&parts, &[]);
             for index in &parts.offering {
                 let cost = offer_cost(
                     &parts.request,
@@ -4394,7 +4504,7 @@ mod tests {
                     &parts.details[*index],
                     *index,
                 );
-                let (_, only) = body_with(engine, &parts, &[*index]);
+                let (_, only) = body_with(&parts, &[*index]);
                 assert!(
                     only - none <= cost,
                     "{name}: item {}'s offer adds {} bytes, priced {cost}",
@@ -4412,7 +4522,7 @@ mod tests {
         for (name, fixture) in fixtures().await {
             let engine = &fixture.engine;
             let parts = priced_parts(engine).await;
-            let (text, _) = body_with(engine, &parts, &[]);
+            let (text, _) = body_with(&parts, &[]);
             assert!(
                 text.contains(
                     "No site offers a grant: the request is at its size limit (3 left out)"
@@ -4420,7 +4530,7 @@ mod tests {
                 "{name}: {text}"
             );
             assert!(!text.contains("Sites after 0"), "{name}: {text}");
-            let (text, _) = body_with(engine, &parts, &[0]);
+            let (text, _) = body_with(&parts, &[0]);
             assert!(
                 text.contains(
                     "Sites after 1 offer no grant: the request is at its size limit (2 left out)"
@@ -6171,6 +6281,438 @@ mod tests {
             assert!(
                 !engine.plan_matches(&pending.row, std::slice::from_ref(&mapping), &SUMMARY),
                 "{name}: another mapping matches"
+            );
+        }
+    }
+
+    // --- #571: a redact path below a dynamic argument ----------------------------------------
+
+    /// The literal a path points at inside a dynamic argument's text.
+    const LITERAL_571: &str = "hunter2-571";
+
+    /// What `[journal] redact` puts in place of a value.
+    const REDACTED: &str = callgate_journal::REDACTED;
+
+    /// A site whose keyword `user` is dynamic, with `text` as its
+    /// expression, beside a literal `order`.
+    fn dynamic_user(text: &str) -> PlanItem {
+        plan_item(
+            1,
+            json!({"order": "o-1", "user": format!("dynamic({text})")}),
+            "once",
+            false,
+            &["user"],
+        )
+    }
+
+    /// The dict display of case 2 of #571: a dynamic `id` beside the
+    /// literal a path points at.
+    fn a_dict() -> String {
+        format!("{{'id': n, 'password': '{LITERAL_571}'}}")
+    }
+
+    /// The request `item` makes under `config`, from each fixture.
+    async fn planned(config: JournalConfig, item: &PlanItem) -> Vec<(&'static str, Pending)> {
+        let mut out = Vec::new();
+        for (name, fixture) in fixtures_with(config).await {
+            let pending = fixture
+                .engine
+                .request_plan(
+                    "run_1",
+                    vec![item.clone()],
+                    SUMMARY,
+                    "auth.login()\n",
+                    NOW_MS,
+                )
+                .await
+                .expect("requested");
+            out.push((name, pending));
+        }
+        out
+    }
+
+    /// Criterion 4 of #571: a keyword redacted this way binds the item by
+    /// MAC, is listed as redacted in its record, and leaves the literal
+    /// nowhere in the detail, the text or the body.
+    #[tokio::test]
+    async fn app_001_a_dynamic_keyword_a_path_reaches_below_binds_by_mac() {
+        let config = JournalConfig::default()
+            .redact(["args.user.password"])
+            .mac_key([5; 32]);
+        for (name, pending) in planned(config, &dynamic_user(&a_dict())).await {
+            let item = &pending.row.items[0];
+            assert!(
+                item.args.starts_with("mac "),
+                "{name}: bound by {}",
+                item.args
+            );
+            assert_eq!(
+                item.detail["arguments"]["user"], REDACTED,
+                "{name}: {}",
+                item.detail
+            );
+            assert_eq!(item.detail["arguments"]["order"], "o-1", "{name}");
+            assert_eq!(
+                item.detail["redacted"],
+                json!(["user"]),
+                "{name}: {}",
+                item.detail
+            );
+            let body = body::request_body(&pending.row).to_string();
+            for (what, shown) in [
+                ("detail", &item.detail.to_string()),
+                ("text", &pending.text),
+                ("body", &body),
+            ] {
+                assert!(
+                    !shown.contains(LITERAL_571),
+                    "{name}: in the {what}: {shown}"
+                );
+            }
+        }
+    }
+
+    /// Criterion 4 of #571: with no MAC key, such an item cannot be bound,
+    /// so no request is made, as for any redacted item.
+    #[tokio::test]
+    async fn app_001_a_dynamic_keyword_a_path_reaches_below_needs_the_mac_key() {
+        let config = JournalConfig::default().redact(["args.user.password"]);
+        for (name, fixture) in fixtures_with(config).await {
+            let made = fixture
+                .engine
+                .request_plan(
+                    "run_1",
+                    vec![dynamic_user(&a_dict())],
+                    SUMMARY,
+                    "auth.login()\n",
+                    NOW_MS,
+                )
+                .await;
+            assert_eq!(
+                made.map(|_| ()),
+                Err(RequestError::Unbound(NoMacKey)),
+                "{name}"
+            );
+        }
+    }
+
+    /// Criterion 4 of #571: a dynamic `**` mapping redacted this way sets
+    /// `unkeyed_redacted`, as #512 has it.
+    #[tokio::test]
+    async fn jrn_001_a_dynamic_mapping_a_path_reaches_below_is_marked_redacted() {
+        let config = JournalConfig::default()
+            .redact(["args.password"])
+            .mac_key([5; 32]);
+        let mut item = plan_item(1, json!({}), "once", false, &[]);
+        item.literal = false;
+        item.site.mapping = vec![Unnamed {
+            value: json!(format!(
+                "dynamic({{'user': name, 'password': '{LITERAL_571}'}})"
+            )),
+            dynamic: true,
+        }];
+        for (name, pending) in planned(config, &item).await {
+            let detail = &pending.row.items[0].detail;
+            assert_eq!(detail["mapping"][0]["value"], REDACTED, "{name}: {detail}");
+            assert_eq!(detail["unkeyed_redacted"], true, "{name}: {detail}");
+            assert!(
+                !pending.text.contains(LITERAL_571),
+                "{name}: {}",
+                pending.text
+            );
+        }
+    }
+
+    /// #571's rule for a position the stub names (#512): it is redacted as
+    /// that property's keyword, so a path below the property reaches below
+    /// it too.
+    #[tokio::test]
+    async fn app_001_a_dynamic_named_position_a_path_reaches_below_is_redacted() {
+        let config = JournalConfig::default()
+            .redact(["args.user.password"])
+            .mac_key([5; 32]);
+        let mut item = plan_item(1, json!({}), "once", false, &[]);
+        item.literal = false;
+        item.position_names = vec![Some("user".to_owned())];
+        item.site.positional = vec![Unnamed {
+            value: json!(format!("dynamic({})", a_dict())),
+            dynamic: true,
+        }];
+        for (name, pending) in planned(config, &item).await {
+            let detail = &pending.row.items[0].detail;
+            assert_eq!(
+                detail["positional"][0]["value"], REDACTED,
+                "{name}: {detail}"
+            );
+            assert_eq!(detail["unkeyed_redacted"], true, "{name}: {detail}");
+        }
+    }
+
+    /// Criteria 2 and 5 of #571: what a dynamic keyword shows by the paths
+    /// configured. A name holds no literal, so a path below it leaves its
+    /// text; a path that names the argument redacts it, a name included; a
+    /// path to another argument, or none, leaves any text.
+    #[tokio::test]
+    async fn app_001_a_dynamic_keyword_shows_by_the_paths_configured() {
+        let dict = "{'id': n, 'password': 'x'}";
+        let as_text = format!("dynamic({dict})");
+        let cases: [(&str, &str, &[&str], &str); 6] = [
+            (
+                "a name under a path below",
+                "u",
+                &["args.user.password"],
+                "dynamic(u)",
+            ),
+            ("no path", dict, &[], &as_text),
+            ("a path naming it", dict, &["args.user"], REDACTED),
+            ("a path naming a name", "u", &["args.user"], REDACTED),
+            ("a path to another", dict, &["args.password"], &as_text),
+            (
+                "a path below another",
+                dict,
+                &["args.order.password"],
+                &as_text,
+            ),
+        ];
+        for (case, text, paths, shown) in cases {
+            let config = JournalConfig::default()
+                .redact(paths.iter().copied())
+                .mac_key([5; 32]);
+            for (name, pending) in planned(config, &dynamic_user(text)).await {
+                let detail = &pending.row.items[0].detail;
+                assert_eq!(
+                    detail["arguments"]["user"], shown,
+                    "{case}, {name}: {detail}"
+                );
+            }
+        }
+    }
+
+    /// Criterion 2 of #571 for a `**` mapping: one that is a name keeps its
+    /// text under any path (#512's criterion 3).
+    #[tokio::test]
+    async fn app_001_a_dynamic_mapping_that_is_a_name_keeps_its_text() {
+        let config = JournalConfig::default()
+            .redact(["args.password"])
+            .mac_key([5; 32]);
+        let mut item = plan_item(1, json!({}), "once", false, &[]);
+        item.literal = false;
+        item.site.mapping = vec![Unnamed {
+            value: json!("dynamic(m)"),
+            dynamic: true,
+        }];
+        for (name, pending) in planned(config, &item).await {
+            let detail = &pending.row.items[0].detail;
+            assert_eq!(
+                detail["mapping"][0]["value"], "dynamic(m)",
+                "{name}: {detail}"
+            );
+        }
+    }
+
+    /// The rule reads the site's own list of dynamic arguments, never the
+    /// look of a string: a literal that reads `dynamic(…)` is a literal, so
+    /// a path below it finds a string and redacts nothing.
+    #[tokio::test]
+    async fn app_001_a_literal_that_reads_dynamic_is_a_literal() {
+        let config = JournalConfig::default()
+            .redact(["args.user.password"])
+            .mac_key([5; 32]);
+        let item = plan_item(1, json!({"user": "dynamic({'a': 1})"}), "once", false, &[]);
+        for (name, pending) in planned(config, &item).await {
+            let detail = &pending.row.items[0].detail;
+            assert_eq!(
+                detail["arguments"]["user"], "dynamic({'a': 1})",
+                "{name}: {detail}"
+            );
+        }
+    }
+
+    /// The decision reads the extractor's whole text, never the shown cut:
+    /// a name longer than the shown cut, then a literal, is not one name.
+    #[tokio::test]
+    async fn app_001_a_long_name_and_a_literal_is_not_one_name() {
+        let config = JournalConfig::default()
+            .redact(["args.user.password"])
+            .mac_key([5; 32]);
+        let long = "n".repeat(MAX_DYNAMIC_CHARS + 50);
+        let text = format!("{{'id': {long}, 'password': '{LITERAL_571}'}}");
+        for (name, pending) in planned(config, &dynamic_user(&text)).await {
+            let detail = &pending.row.items[0].detail;
+            assert_eq!(detail["arguments"]["user"], REDACTED, "{name}: {detail}");
+        }
+    }
+
+    /// An extractor's cut text ends with `…`, so it is never one name, even
+    /// when what is left of it reads as one.
+    #[tokio::test]
+    async fn app_001_a_cut_text_is_never_one_name() {
+        let config = JournalConfig::default()
+            .redact(["args.user.password"])
+            .mac_key([5; 32]);
+        let text = format!("{}{}", "n".repeat(40), callgate_catalog::plan::CUT_MARK);
+        for (name, pending) in planned(config, &dynamic_user(&text)).await {
+            let detail = &pending.row.items[0].detail;
+            assert_eq!(detail["arguments"]["user"], REDACTED, "{name}: {detail}");
+        }
+    }
+
+    /// A site whose keyword `key` is dynamic, with `text` as its expression,
+    /// beside a literal `order`.
+    fn dynamic_keyword(key: &str, text: &str) -> PlanItem {
+        let mut arguments = serde_json::Map::new();
+        arguments.insert("order".to_owned(), json!("o-1"));
+        arguments.insert(key.to_owned(), json!(format!("dynamic({text})")));
+        plan_item(1, Value::Object(arguments), "once", false, &[key])
+    }
+
+    /// A site whose first position, which the stub names `user`, is
+    /// dynamic, with `text` as its expression.
+    fn named_position(text: &str) -> PlanItem {
+        let mut item = plan_item(1, json!({}), "once", false, &[]);
+        item.literal = false;
+        item.position_names = vec![Some("user".to_owned())];
+        item.site.positional = vec![Unnamed {
+            value: json!(format!("dynamic({text})")),
+            dynamic: true,
+        }];
+        item
+    }
+
+    /// A site with one dynamic `**` mapping, with `text` as its expression.
+    fn dynamic_mapping(text: &str) -> PlanItem {
+        let mut item = plan_item(1, json!({}), "once", false, &[]);
+        item.literal = false;
+        item.site.mapping = vec![Unnamed {
+            value: json!(format!("dynamic({text})")),
+            dynamic: true,
+        }];
+        item
+    }
+
+    /// What a request's detail shows for the dynamic argument of `item`,
+    /// built by [`dynamic_keyword`] (`key`), [`named_position`] or
+    /// [`dynamic_mapping`].
+    fn shown_of<'a>(detail: &'a Value, place: &str, key: &str) -> &'a Value {
+        match place {
+            "a keyword" => &detail["arguments"][key],
+            "a named position" => &detail["positional"][0]["value"],
+            _ => &detail["mapping"][0]["value"],
+        }
+    }
+
+    /// Condition 3 of the design check on #571 (the tester's ask 1): a text
+    /// is one name only when it is wholly `[A-Za-z_][A-Za-z0-9_]*`, with
+    /// nothing trimmed. Condition 1: one decision holds for a keyword, a
+    /// position the stub names and a `**` mapping, so each text is tried in
+    /// all three.
+    #[tokio::test]
+    async fn app_001_only_a_whole_ascii_name_keeps_a_dynamic_arguments_text() {
+        let hidden = ["(u)", "u.v", "u[0]", "*u", "ü", " u", "u "];
+        let kept = ["u", "_u", "u2"];
+        let cases = hidden.iter().map(|text| (*text, json!(REDACTED))).chain(
+            kept.iter()
+                .map(|text| (*text, json!(format!("dynamic({text})")))),
+        );
+        for (text, shown) in cases {
+            for (place, item) in [
+                ("a keyword", dynamic_user(text)),
+                ("a named position", named_position(text)),
+                ("a mapping", dynamic_mapping(text)),
+            ] {
+                let config = JournalConfig::default()
+                    .redact(["args.user.password"])
+                    .mac_key([5; 32]);
+                for (name, pending) in planned(config, &item).await {
+                    let detail = &pending.row.items[0].detail;
+                    assert_eq!(
+                        shown_of(detail, place, "user"),
+                        &shown,
+                        "{text:?} as {place}, {name}: {detail}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Condition 2 of the design check on #571 (the tester's ask 2): a
+    /// path's first part is compared with the property whole, part to
+    /// part, so `username` does not reach `user`, nor `user` reach
+    /// `username`. A string prefix check would.
+    #[tokio::test]
+    async fn app_001_a_path_reaches_a_dynamic_argument_by_its_whole_property() {
+        let dict = a_dict();
+        let as_text = json!(format!("dynamic({dict})"));
+        for (place, key, item, path) in [
+            (
+                "a keyword",
+                "user",
+                dynamic_keyword("user", &dict),
+                "args.username.password",
+            ),
+            (
+                "a keyword",
+                "username",
+                dynamic_keyword("username", &dict),
+                "args.user.password",
+            ),
+            (
+                "a named position",
+                "user",
+                named_position(&dict),
+                "args.username.password",
+            ),
+            (
+                "a named position",
+                "user",
+                named_position(&dict),
+                "args.use.password",
+            ),
+        ] {
+            let config = JournalConfig::default().redact([path]).mac_key([5; 32]);
+            for (name, pending) in planned(config, &item).await {
+                let detail = &pending.row.items[0].detail;
+                assert_eq!(
+                    shown_of(detail, place, key),
+                    &as_text,
+                    "{place} `{key}` under {path}, {name}: {detail}"
+                );
+            }
+        }
+    }
+
+    /// Condition 3 of the design check on #571: a hidden keyword binds by a
+    /// MAC over the raw arguments, so a plan whose hidden text holds another
+    /// literal does not match, though both show `[redacted]`; the same plan
+    /// does. A MAC over the shown arguments passed every other #571 test
+    /// (mutant M11).
+    #[tokio::test]
+    async fn app_001_a_plan_whose_hidden_keyword_differs_does_not_match() {
+        let config = JournalConfig::default()
+            .redact(["args.user.password"])
+            .mac_key([5; 32]);
+        let asked = dynamic_user(&a_dict());
+        let other = dynamic_user("{'id': n, 'password': 'another-571'}");
+        for (name, fixture) in fixtures_with(config).await {
+            let pending = fixture
+                .engine
+                .request_plan(
+                    "run_1",
+                    vec![asked.clone()],
+                    SUMMARY,
+                    "auth.login()\n",
+                    NOW_MS,
+                )
+                .await
+                .expect("requested");
+            let engine = &fixture.engine;
+            assert!(
+                engine.plan_matches(&pending.row, std::slice::from_ref(&asked), &SUMMARY),
+                "{name}: the same plan does not match"
+            );
+            assert!(
+                !engine.plan_matches(&pending.row, std::slice::from_ref(&other), &SUMMARY),
+                "{name}: a plan whose hidden text differs matches"
             );
         }
     }

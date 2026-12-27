@@ -255,7 +255,13 @@ def operator_digest(suite: str) -> str:
     ``config_hash`` covers it, so rounds run under different labels are
     never pooled (criterion 4). ``ValueError`` when the directory holds no
     file."""
-    directory = OPERATOR_ROOT / suite
+    return directory_digest(suite, OPERATOR_ROOT / suite)
+
+
+def directory_digest(suite: str, directory: Path) -> str:
+    """The SHA-256 of ``directory``'s files, as ``operator_digest`` takes it:
+    also a utility suite's operator directory, for a round with C3 (#447).
+    ``ValueError`` when the directory holds no file."""
     files = [p for p in directory.rglob("*") if p.is_file()] if directory.is_dir() else []
     if not files:
         raise ValueError(f"{suite} has no operator files in {directory}")

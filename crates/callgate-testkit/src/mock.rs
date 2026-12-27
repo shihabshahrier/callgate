@@ -1038,6 +1038,19 @@ pub async fn connect_http_listening(
     Ok((client, listener))
 }
 
+/// [`connect_http`] with `handler` as the client's handler: a client that
+/// answers elicitation, for APP-005's MCP channel over HTTP (#206 H8).
+pub async fn connect_http_with<H: ClientHandler>(
+    url: &str,
+    revision: Revision,
+    handler: H,
+) -> Result<RunningService<RoleClient, H>, Box<ClientInitializeError>> {
+    let transport = StreamableHttpClientTransport::from_uri(url.to_owned());
+    rmcp::serve_client_with_lifecycle(handler, transport, revision.lifecycle())
+        .await
+        .map_err(Box::new)
+}
+
 /// An rmcp client for the Streamable HTTP endpoint at `url`, with `revision`'s lifecycle.
 pub async fn connect_http(
     url: &str,

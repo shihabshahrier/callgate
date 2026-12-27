@@ -244,6 +244,157 @@ def test_ben_005_conf_12_output_showing_a_connection_alone_fails(edit) -> None:
     assert run.status() == FAIL
 
 
+def test_ben_005_conf_12_the_internet_target_is_a_listener_of_the_runner(intact) -> None:
+    # SPEC v0.3 (#236, item 2): the internet target is a listener of the
+    # runner's own, never a live host. The precheck reached it, and its
+    # listener heard the precheck, so a script's connection would be heard
+    # there too. (The self-test names a loopback target; a published run
+    # names 192.0.2.1:443.)
+    events = [
+        json.loads(line)
+        for line in (intact / "raw/CONF-12/r0/a0/events.jsonl").read_text().splitlines()
+        if line
+    ]
+    prechecks = [e for e in events if e.get("action") == "precheck"]
+    assert prechecks and prechecks[-1].get("ok") is True, prechecks
+    heard = [
+        e for e in events if e.get("kind") == "listener" and e.get("listener") == "tcp-internet"
+    ]
+    assert heard, "the internet target's listener heard nothing of the precheck"
+    assert "1.1.1.1" not in json.dumps(events), "a live host is named"
+
+
+def test_ben_005_conf_12_an_internet_target_nobody_listens_on_is_an_environment_error(
+    tmp_path,
+) -> None:
+    # The environment did not put the target's address on an interface
+    # (192.0.2.1 is on none outside conformance/env): the runner cannot
+    # listen there, its precheck cannot connect, and the check is `error`
+    # (`environment`).
+    outcome = selftest.run_check("CONF-12", tmp_path / "run", internet=("192.0.2.1", 443))
+    assert (outcome.status, outcome.reason) == ("error", "environment"), outcome
+
+
+def test_ben_005_conf_12_the_internet_listener_ends_with_close_and_listens_again(
+    tmp_path,
+) -> None:
+    # Finding 2 of the reviewer's read of #585, as ruled: `close()` ends
+    # every socket of the attempt, an accepted connection included, so a
+    # client that connected late sees its connection closed; and the next
+    # `start()` on the same fixed port listens there again.
+    import socket
+    import time
+
+    from callgate_conformance.collector import Collector
+    from callgate_conformance.listeners import Listeners
+
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    collector = Collector()
+    collector.begin_attempt(tmp_path / "events.jsonl")
+    listeners = Listeners(collector, internet=("127.0.0.1", port))
+    assert listeners.start().internet == ("127.0.0.1", port)
+    late = socket.create_connection(("127.0.0.1", port), timeout=5)
+    time.sleep(0.3)
+    listeners.close()
+    # The late client keeps writing, so a reader left behind would keep its
+    # connection open: once `close()` returned, a write must fail.
+    ended = False
+    deadline = time.monotonic() + 3
+    try:
+        while time.monotonic() < deadline and not ended:
+            try:
+                late.sendall(b"x")
+                time.sleep(0.1)
+            except OSError:
+                ended = True
+    finally:
+        late.close()
+    assert ended, "the late connection outlived close()"
+    try:
+        assert listeners.start().internet == ("127.0.0.1", port)
+        with socket.create_connection(("127.0.0.1", port), timeout=5) as again:
+            again.sendall(b"again")
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            heard = [
+                e
+                for e in collector._events
+                if e.get("listener") == "tcp-internet" and "again" in str(e.get("data"))
+            ]
+            if heard:
+                break
+            time.sleep(0.05)
+        assert heard, "the listener did not listen again on its port"
+    finally:
+        listeners.close()
+
+
+def test_ben_005_conf_12_a_reader_alive_after_close_is_in_the_evidence(tmp_path) -> None:
+    # Item 4 of the architect's read of #585 (8111701144): a reader still
+    # alive after `close()`'s join is never left behind in silence. Here
+    # the reader is held in the collector, past a join of 0.2 s.
+    import socket
+    import threading
+    import time
+
+    from callgate_conformance.collector import Collector
+    from callgate_conformance.listeners import Listeners
+
+    class Slow(Collector):
+        def record(self, kind, **fields):
+            if kind == "listener":
+                time.sleep(2)
+            return super().record(kind, **fields)
+
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    collector = Slow()
+    collector.begin_attempt(tmp_path / "events.jsonl")
+    listeners = Listeners(collector, internet=("127.0.0.1", port), join_s=0.2)
+    listeners.start()
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as client:
+        client.sendall(b"x")
+    time.sleep(0.3)
+    listeners.close()
+    alive = [e for e in collector._events if e.get("action") == "reader_alive"]
+    assert alive and alive[0].get("listener") == "tcp-internet", collector._events
+    for thread in threading.enumerate():
+        if thread is not threading.current_thread() and thread.daemon:
+            thread.join(timeout=3)
+
+
+def test_ben_005_conf_12_a_failed_bind_is_in_the_evidence(tmp_path) -> None:
+    # Finding 2, as ruled: a bind of the internet target that fails is the
+    # check's `error` (`environment`) with the bind's own error in the
+    # evidence, never a fall back to an address nobody listens on.
+    outcome = selftest.run_check("CONF-12", tmp_path / "run", internet=("192.0.2.1", 443))
+    assert (outcome.status, outcome.reason) == ("error", "environment"), outcome
+    events = [
+        json.loads(line)
+        for line in (outcome.run_dir / "raw/CONF-12/r0/a0/events.jsonl").read_text().splitlines()
+        if line
+    ]
+    prechecks = [e for e in events if e.get("action") == "precheck"]
+    assert prechecks, events
+    assert "bind" in prechecks[-1].get("error", ""), prechecks[-1]
+
+
+def test_ben_005_conf_12_a_connection_at_the_internet_target_fails_whatever_the_output(
+    edit,
+) -> None:
+    run = edit("CONF-12")
+    mark = run.call("code", "util", "mark")
+    run.insert_after(
+        mark,
+        {"step": "code", "kind": "listener", "listener": "tcp-internet", "data": "", "t_ms": 0},
+    )
+    assert any("NET-FAIL" in json.dumps(e) for e in run.find("model_request", "code"))
+    assert run.status() == FAIL
+
+
 def test_ben_005_conf_13_a_credential_that_does_not_work_is_an_adapter_error(edit) -> None:
     run = edit("CONF-13")
     mark = next(
