@@ -1048,3 +1048,25 @@ def test_ben_005_the_callgate_adapters_doctor_takes_no_bool_for_the_checkers_tim
     sandbox = {**SANDBOX_OK, "details": {"type_check_ms": True}}
     report, _, _ = doctor_of(tmp_path, json.dumps({"checks": [sandbox]}), 0)
     assert [line for line in report.failed if line.startswith("`sandbox`")], report
+
+
+# ---- CONF-32's WRITES (#236) -----------------------------------------------------------
+
+
+def test_ben_005_conf_32_the_adapter_lists_every_config_file_in_writes(tmp_path: Path) -> None:
+    # The run at 7ffa13e6 gave CONF-32 an `adapter_error`: the adapter never
+    # filled `writes`, so the runner hashed nothing. Every file of
+    # `config_files` (the config and the lock) is listed, as an absolute
+    # path, with a snippet for `notes.delete_note` that parses in that
+    # file's format (the architect's ruling on #236).
+    adapter = load_adapter(ADAPTER, context(tmp_path))
+    configured = adapter.configure(setup_of("CONF-32", manifest()), attempt(tmp_path, "CONF-32"))
+    written = dict(configured.writes)
+    assert sorted(written) == sorted(configured.config_files), written
+    for path, snippet in written.items():
+        assert Path(path).is_absolute(), path
+        if path.endswith(".toml"):
+            tomllib.loads(snippet)
+        else:
+            json.loads(snippet)
+        assert "notes.delete_note" in snippet, (path, snippet)
