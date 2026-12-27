@@ -1445,6 +1445,51 @@ exit 3
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
+    async fn dx_001_a_child_leaves_before_the_wait_that_follows_its_closed_pipes() {
+        // Condition 2, the probe's wait on a running child: once its pipes
+        // are closed it leaves, and only then is it waited on. This child
+        // closes them and runs 2 s more, so it is out of the registry while
+        // the wait goes on, not only once the wait has returned.
+        let dir = tempfile::tempdir().expect("dir");
+        let sandbox = scripted(dir.path(), "exec >&- 2>&-\nexec sleep 2");
+        let scratch = sandbox.scratch().expect("scratch");
+        let mut command = sandbox.command(scratch.path()).expect("command");
+        command.stdin(Stdio::null());
+        let child = Owned::spawn(&mut command).expect("spawn");
+        let pid = child.id().expect("pid");
+        let waiting = tokio::spawn(child.output());
+        let began = std::time::Instant::now();
+        while entered(pid) {
+            assert!(
+                began.elapsed() < Duration::from_secs(1),
+                "still entered 1 s after its pipes closed, while it is waited on"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            !waiting.is_finished(),
+            "the child had exited before the test looked"
+        );
+        waiting.await.expect("the wait").expect("its output");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn dx_001_a_child_that_still_runs_after_exit_statuss_wait_is_entered_again() {
+        // Condition 2: `exit_status` leaves before its wait. A wait that
+        // ends without a status (2 s, and the child still runs) has not
+        // reaped it, so it enters again.
+        let dir = tempfile::tempdir().expect("dir");
+        let mut started = scripted(dir.path(), "exec sleep 30")
+            .start()
+            .expect("start");
+        let pid = started.child.id().expect("pid");
+        assert_eq!(started.child.exit_status().await, None);
+        assert!(entered(pid), "a child that still runs left for good");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
     async fn dx_001_after_a_child_has_left_the_kill_sends_nothing_to_its_number() {
         // Condition 3 of 8109934029: the exit's kill reaches an entered
         // child, and nothing once it has left. In unit tests the kill

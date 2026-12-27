@@ -878,3 +878,57 @@ async fn dx_001_a_worker_mid_run_ends_with_a_panic_on_main() {
         ended.stderr()
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dx_001_a_worker_that_ignores_sigterm_ends_with_a_panic_on_main() {
+    // The exit's kill is SIGKILL, which a child cannot ignore. A stand-in
+    // script worker (`CALLGATE_WORKER`) ignores SIGTERM, reads nothing and
+    // never becomes ready; the pool starts it with `serve`, and the panic
+    // waits until it runs. It is not running 2 s after `serve` ended.
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = tempfile::tempdir().expect("dir");
+    config(dir.path(), "code", "[execute]\npool_size = 1\n");
+    let worker = dir.path().join("worker.sh");
+    let started = dir.path().join("worker.pid");
+    std::fs::write(
+        &worker,
+        format!(
+            "#!/bin/sh\ntrap '' TERM\necho $$ > '{}'\nexec sleep 30\n",
+            started.display()
+        ),
+    )
+    .expect("write the stand-in worker");
+    std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_callgate"));
+    command.args(["serve", "--stdio"]);
+    serve(&mut command, dir.path());
+    command
+        .env("CALLGATE_WORKER", &worker)
+        .env("CALLGATE_TEST_PANIC", "serving")
+        .env("CALLGATE_TEST_PANIC_AFTER", &started);
+    let ended = run(command, Duration::from_secs(30)).await;
+    // A failure leaves nothing behind.
+    for pid in &ended.left {
+        let _ = std::process::Command::new("kill")
+            .args(["-s", "KILL", "--", &pid.to_string()])
+            .status();
+    }
+    assert_eq!(ended.status.code(), Some(101), "{}", ended.stderr());
+    let pid: u32 = std::fs::read_to_string(&started)
+        .expect("the stand-in's pid")
+        .trim()
+        .parse()
+        .expect("a pid");
+    assert!(
+        ended.started.contains_key(&pid),
+        "the stand-in worker {pid} was not seen running: {:?}",
+        ended.started
+    );
+    assert!(
+        ended.left.is_empty(),
+        "still running 2 s after serve ended: {:?} (the stand-in worker: {pid})\n{}",
+        ended.left,
+        ended.stderr()
+    );
+}
