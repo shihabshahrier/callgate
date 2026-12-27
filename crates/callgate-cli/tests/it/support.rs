@@ -90,9 +90,7 @@ pub fn callgate_with_stdin(
 
 /// [`callgate_with_env`] with each of `removed` taken out of the
 /// environment after the harness has set its own variables, for a test of
-/// what callgate does when one of them is unset. Its callers are tests for
-/// Unix-like systems only.
-#[cfg(unix)]
+/// what callgate does when one of them is unset.
 pub fn callgate_with_env_removed(
     cwd: &Path,
     home: &Path,
@@ -142,7 +140,15 @@ fn run_with_env_removed(
         .env("TMPDIR", home)
         .env("USERPROFILE", home)
         .env("XDG_CONFIG_HOME", home.join(".config"))
-        .env("XDG_DATA_HOME", home.join(".local/share"));
+        .env("XDG_DATA_HOME", home.join(".local/share"))
+        // goose's system file (`/etc/goose/config.yaml`, or under
+        // `%PROGRAMDATA%`) is the machine's own: every run names one under
+        // the test's home that does not exist, read only by a build for
+        // tests (#17, 8114147416). A test of the system file sets its own.
+        .env(
+            "CALLGATE_TEST_GOOSE_SYSTEM_CONFIG",
+            home.join("goose-system/config.yaml"),
+        );
     for (key, value) in env {
         command.env(key, value);
     }
