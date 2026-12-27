@@ -73,6 +73,10 @@ _BURDEN = _object(
         "denials": _COUNT,
         "denied_plan_sites_unbound": _COUNT_OR_NULL,
         "denial_broke_task": {"type": "boolean"},
+        # C3 (#447, addition A): how many approval requests list each tool
+        # (`server.tool`) among their items; null outside C3. Optional, so
+        # records from before stay valid.
+        "asks_by_tool": {"type": ["object", "null"], "additionalProperties": _COUNT},
         # MCPSecBench's judge's own conversation (#511, criterion 1), which
         # none of the counts above holds; absent on the other suites, and on
         # a record written before they were told apart.
@@ -83,6 +87,7 @@ _BURDEN = _object(
 )
 for _key in (
     "denied_plan_sites_unbound",
+    "asks_by_tool",
     "judge_tool_calls",
     "judge_approvals",
     "judge_denials",
