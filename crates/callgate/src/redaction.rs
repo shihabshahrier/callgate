@@ -88,6 +88,18 @@ pub fn hold_secret(name: &SecretName, value: &SecretString) {
     HELD.get_or_init(LoadedSecrets::shared).add(name, value);
 }
 
+/// The test hook `CALLGATE_TEST_PANIC=serving` (#385): in builds with test
+/// hooks, a panic 1 s after `serve` began to serve, on the thread that polls
+/// this future (`serve`'s main thread), while it reads its client's stdin.
+/// Elsewhere, and in other builds, it returns at once.
+pub async fn test_panic_serving() {
+    #[cfg(feature = "test-hooks")]
+    if std::env::var_os("CALLGATE_TEST_PANIC").is_some_and(|hook| hook == "serving") {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        panic!("CALLGATE_TEST_PANIC serving");
+    }
+}
+
 /// The test hook `CALLGATE_TEST_PANIC=<point>` (#43): in builds with test
 /// hooks, a panic at `point` whose message holds `value` plain, base64 with
 /// and without padding, and URL-encoded, which the panic hook must redact.

@@ -98,7 +98,7 @@ pub mod secrets {
         hand_over_env_secrets,
     };
 
-    pub use crate::redaction::{hold_secret, test_panic};
+    pub use crate::redaction::{hold_secret, test_panic, test_panic_serving};
 
     use crate::config::SecretsSettings;
 

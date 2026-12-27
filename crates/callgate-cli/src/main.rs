@@ -722,6 +722,10 @@ fn serve(
             None => {
                 front
                     .serve_stdio_until(async {
+                        // The test hook `CALLGATE_TEST_PANIC=serving`
+                        // (test-hooks builds): a panic on the main thread
+                        // while `serve` reads its client's stdin (#385).
+                        callgate::secrets::test_panic_serving().await;
                         stop_signal().await;
                         service.begin_stop();
                     })
