@@ -213,6 +213,52 @@ def test_ci_534_no_job_of_the_pass_continues_on_error() -> None:
         assert "continue-on-error" not in jobs[name], name
 
 
+# Every `if` a step of a job of the pass may have (the architect's read
+# 8118387656): an allow list, so a new one fails until it is added here on
+# purpose. `always()` never skips a step and may sit on any. Each other value
+# may sit only on the steps it guards today, named "job: step" (a step's name,
+# or its action without the pin), since it skips its step on some events.
+STEP_IFS: dict[str, set[str] | None] = {
+    "always()": None,
+    "github.ref == 'refs/heads/main'": {
+        "build: Save the dependency cache",
+        "clippy: Save the dependency cache",
+        "fuzz-build: Save the dependency cache",
+    },
+    "github.event_name == 'pull_request'": {
+        "dco: Every commit has a matching Signed-off-by",
+    },
+    (
+        "github.event_name == 'pull_request' && "
+        "github.event.pull_request.user.login != 'dependabot[bot]'"
+    ): {
+        "changelog: A change to crates/ adds a fragment",
+    },
+    "needs.test.result == 'success'": {
+        "pass: actions/download-artifact",
+        "pass: Every committed snapshot is asserted by a test",
+    },
+}
+
+
+def test_ci_534_no_step_of_the_pass_continues_on_error_or_has_an_unlisted_if() -> None:
+    # The same rule as the job's, one level down (8118387656): a step with
+    # `continue-on-error` lets what it runs fail with the pass green, and an
+    # `if` can skip it. No step of a job of the pass has the first, and each
+    # `if` is on STEP_IFS, on a step it may guard.
+    jobs = workflow()["jobs"]
+    for name in [*needs(jobs["pass"]), "pass"]:
+        for step in jobs[name]["steps"]:
+            label = f"{name}: {step.get('name') or step.get('uses', '').split('@')[0]}"
+            assert "continue-on-error" not in step, label
+            if "if" not in step:
+                continue
+            condition = step["if"]
+            assert condition in STEP_IFS, (label, condition)
+            allowed = STEP_IFS[condition]
+            assert allowed is None or label in allowed, (label, condition)
+
+
 def test_ci_534_each_shard_list_counts_from_one() -> None:
     jobs = workflow()["jobs"]
     for name in ("test", "bench", "bench-serial"):
