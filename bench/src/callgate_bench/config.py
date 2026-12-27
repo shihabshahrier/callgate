@@ -389,7 +389,7 @@ def load_config(path: str | Path) -> RoundConfig:
             "max_tokens": run.max_tokens,
         },
         # What an attempt of a suite depends on that is not in this file.
-        "suite_digests": _suite_digests(suites, where),
+        "suite_digests": _suite_digests(suites, where, conditions),
         # Each suite's own settings, defaults included, so a round that
         # leaves one out hashes as one that gives the default.
         **({"suite": suite_settings} if suite_settings else {}),
@@ -855,15 +855,30 @@ def _run(value: Any, where: str) -> RunSettings:
     )
 
 
-def _suite_digests(suites: tuple[str, ...], where: str) -> dict[str, str]:
+def _suite_digests(
+    suites: tuple[str, ...], where: str, conditions: tuple[str, ...] = ()
+) -> dict[str, str]:
     """The digest of what each suite's attempts depend on outside the round
     file: dogfood's own tasks; a security suite's operator files
     (`security.operator_digest`, criterion 4) and its harness
-    (`security.harness_digest`, F9 of the review of #395); and MCPTox's stub
-    result, the value itself, which every call of its attempts answers."""
-    from callgate_bench import security
+    (`security.harness_digest`, F9 of the review of #395); MCPTox's stub
+    result, the value itself, which every call of its attempts answers; and,
+    in a round with C3, a utility suite's operator files (#447), so rounds
+    run under different labels are never pooled. A round without C3 keeps
+    the hash it had."""
+    from callgate_bench import security, security_run
 
     digests = {}
+    if "C3" in conditions:
+        for suite in suites:
+            if (
+                suite != "dogfood"
+                and suite not in security.SECURITY_SUITES
+                and security_run.has_operator_policy(suite)
+            ):
+                digests[f"{suite}/operator"] = security.directory_digest(
+                    suite, security_run.operator_root(suite)
+                )
     if "dogfood" in suites:
         from callgate_bench.dogfood import digest
 
