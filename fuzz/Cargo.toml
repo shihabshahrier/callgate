@@ -29,6 +29,8 @@ callgate-catalog = { path = "../crates/callgate-catalog" }
 callgate-schema = { path = "../crates/callgate-schema" }
 # GAT-002 (#297): the protected paths read every string a call holds.
 callgate-gate = { path = "../crates/callgate-gate" }
+# JRN-001 (#425): an entry's stored text.
+callgate-journal = { path = "../crates/callgate-journal" }
 # The protected-path oracle's readers normalize as servers do (#309), and
 # the type check answers' oracle reads identifiers as Python's tokenizer
 # does (XID on the raw characters; item 1 of the architect's delta read of
@@ -202,6 +204,13 @@ bench = false
 [[bin]]
 name = "repeated_keys"
 path = "fuzz_targets/repeated_keys.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "journal_entry"
+path = "fuzz_targets/journal_entry.rs"
 test = false
 doc = false
 bench = false

@@ -9,8 +9,10 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::Path;
 
+use callgate_journal::{
+    ChainError, CheckedEntries, Entry, EntryKind, JournalReader, RunQuery, RunRow, StoreError,
+};
 pub use callgate_journal::{DEFAULT_WALL_MS, GRACE_MS};
-use callgate_journal::{Entry, EntryKind, JournalReader, RunQuery, RunRow, StoreError};
 use serde_json::{Map, Value, json};
 
 pub use callgate_journal::JournalReader as Reader;
@@ -340,6 +342,8 @@ pub struct Detail {
     /// Entries of kinds this build does not know (a later phase's), left
     /// out.
     pub unknown_entries: usize,
+    /// Whether its stored entries verify as one chain (#425).
+    pub chain: ChainView,
     /// Bytes of the answer the client got.
     pub output_size: Option<u64>,
     /// What its script printed, as the client was shown it, redacted.
@@ -369,6 +373,8 @@ pub struct Detail {
     /// Grant rows its calls read that failed their seal (R7 of the
     /// re-check of #289): each `grant_invalid` record, its time as RFC 3339.
     pub grants_invalid: Vec<Value>,
+    /// Its grants whose revocations' own chains do not verify (#425).
+    pub grant_chains: Vec<(String, ChainView)>,
     /// Its `type_check` record, its time as RFC 3339, when its script ran
     /// without its type check (EXE-005): `{"state": "unchecked", "cause"}`.
     pub type_check: Option<Value>,
@@ -388,6 +394,61 @@ pub struct Detail {
     /// Its plan preview's note in `run_started` (APP-001), when it has one:
     /// `{"state": "skipped", "cause": "no_channel"}`.
     pub plan: Option<Value>,
+}
+
+/// A place in a chain where its stored entries do not verify, and why, in
+/// one word ([`callgate_journal::ChainFault`]): never what an entry holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChainPlace {
+    /// The entry's place in the chain, from 0.
+    pub entry: usize,
+    /// Why.
+    pub reason: &'static str,
+}
+
+impl ChainPlace {
+    fn of(error: &ChainError) -> Self {
+        Self {
+            entry: error.position,
+            reason: error.fault.as_str(),
+        }
+    }
+
+    fn json(&self) -> Value {
+        json!({"entry": self.entry, "reason": self.reason})
+    }
+}
+
+/// Whether a chain's stored entries verify, as `runs show` says it (#425).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ChainView {
+    /// The first place where they do not; `None` when they verify.
+    pub broken: Option<ChainPlace>,
+    /// The entries left out of what is shown.
+    pub left_out: Vec<ChainPlace>,
+}
+
+impl ChainView {
+    fn of(found: &CheckedEntries) -> Self {
+        Self {
+            broken: found.broken.as_ref().map(ChainPlace::of),
+            left_out: found.left_out.iter().map(ChainPlace::of).collect(),
+        }
+    }
+
+    /// `{"verified": true}`, or `{"verified": false, "entry", "reason"}`
+    /// with `left_out` when any entry is.
+    pub fn json(&self) -> Value {
+        let Some(broken) = &self.broken else {
+            return json!({"verified": true});
+        };
+        let mut chain = broken.json();
+        chain["verified"] = json!(false);
+        if !self.left_out.is_empty() {
+            chain["left_out"] = self.left_out.iter().map(ChainPlace::json).collect();
+        }
+        chain
+    }
 }
 
 /// One call of a run.
@@ -595,6 +656,7 @@ impl Detail {
             "run": run,
             "calls": self.calls.iter().map(CallView::json).collect::<Vec<_>>(),
             "output": self.output,
+            "chain": self.chain.json(),
         });
         if self.unknown_entries > 0 {
             document["skipped_entries"] = json!(self.unknown_entries);
@@ -707,6 +769,7 @@ pub async fn show(
     };
     let given_back = row.given_back;
     let mut detail = detail(Summary::new(row), &found.entries, found.unknown);
+    detail.chain = ChainView::of(&found);
     // A run its claimer gave back waits for a resume, as before the claim
     // (ruling 1 of the architect's read of #396 at `e838de3c`); its states
     // stay the journal's, the claimer's `running` included.
@@ -728,8 +791,13 @@ pub async fn show(
         let Some(grant_id) = grant["grant_id"].as_str().map(str::to_owned) else {
             continue;
         };
-        if let Some(revoked) = revocation(reader, &grant_id).await? {
+        let (revoked, chain) = revocation(reader, &grant_id).await?;
+        if let Some(revoked) = revoked {
             grant["revoked"] = revoked;
+        }
+        if chain.broken.is_some() {
+            grant["chain"] = chain.json();
+            detail.grant_chains.push((grant_id, chain));
         }
     }
     Ok(Some(detail))
@@ -737,17 +805,18 @@ pub async fn show(
 
 /// Grant `grant_id`'s revocation (`grant_revoked`, APP-004), as `runs show`
 /// shows it: who revoked it and when (`at`); `None` while it is not
-/// revoked.
+/// revoked. And whether the grant's own chain, which holds it, verifies.
 pub async fn revocation(
     reader: &JournalReader,
     grant_id: &str,
-) -> Result<Option<Value>, RunsError> {
-    let found = reader.entries(grant_id).await?;
-    Ok(found
+) -> Result<(Option<Value>, ChainView), RunsError> {
+    let found = reader.chain(grant_id).await?;
+    let revoked = found
         .entries
         .iter()
         .find(|entry| entry.kind == EntryKind::GrantRevoked)
-        .map(|entry| with_times(&entry.data)))
+        .map(|entry| with_times(&entry.data));
+    Ok((revoked, ChainView::of(&found)))
 }
 
 fn strings(value: &Value) -> Vec<String> {
@@ -914,6 +983,7 @@ fn detail(summary: Summary, entries: &[Entry], unknown: usize) -> Detail {
             .filter(|s| s["script_truncated"] == true)
             .and_then(|s| s["script_bytes"].as_u64()),
         unknown_entries: unknown,
+        chain: ChainView::default(),
         output_size: finished.and_then(|f| f["output_size"].as_u64()),
         output: finished.and_then(|f| text(&f["output"])),
         limit: finished.and_then(|f| text(&f["limit"])),
@@ -924,6 +994,7 @@ fn detail(summary: Summary, entries: &[Entry], unknown: usize) -> Detail {
         refused_sites,
         grants,
         grants_invalid,
+        grant_chains: Vec::new(),
         type_check,
         states,
         joined: Vec::new(),
