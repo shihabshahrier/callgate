@@ -156,6 +156,8 @@ impl PendingTools {
             .await
             .map_err(sql)?;
         crate::format::stamp(&pool, path).await?;
+        #[cfg(test)]
+        crate::format::between_the_version_and_the_schema().await;
         sqlx::query(SCHEMA).execute(&pool).await.map_err(sql)?;
         Ok(PendingTools {
             inner: Inner::Sqlite(pool),

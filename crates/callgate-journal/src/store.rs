@@ -870,6 +870,8 @@ impl SqliteStore {
             .await
             .map_err(sql)?;
         crate::format::stamp(&pool, path).await?;
+        #[cfg(test)]
+        crate::format::between_the_version_and_the_schema().await;
         for statement in schema() {
             sqlx::query(statement).execute(&pool).await.map_err(sql)?;
         }

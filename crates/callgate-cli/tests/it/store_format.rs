@@ -58,6 +58,11 @@ impl Setup {
     /// A config with one server and the terminal channel, and a real store
     /// at `journal.db` whose format is one past this build's.
     async fn newer_store() -> Setup {
+        Setup::store_of(i64::from(STORE_FORMAT) + 1).await
+    }
+
+    /// The same, its store saying format `found`.
+    async fn store_of(found: i64) -> Setup {
         let dir = tempfile::tempdir().expect("dir");
         let svc = StdioMock::new(
             &Scenario::from_json(
@@ -89,8 +94,7 @@ impl Setup {
             .await
             .expect("connect");
         sqlx::query(sqlx::AssertSqlSafe(format!(
-            "PRAGMA user_version = {}",
-            i64::from(STORE_FORMAT) + 1
+            "PRAGMA user_version = {found}"
         )))
         .execute(&pool)
         .await
@@ -285,10 +289,42 @@ async fn jrn_001_doctor_fails_its_config_check_on_a_newer_store_and_writes_nothi
         .unwrap_or_else(|| panic!("no config check: {document}"));
     assert_eq!(config["status"], "fail", "{config}");
     let message = config["message"].as_str().unwrap_or_default();
+    // It says so once, and notes nothing else on a store it did not read
+    // (8128668759).
+    assert_eq!(message.matches("has format").count(), 1, "{config}");
+    assert!(!message.contains("WAL"), "{config}");
     names_both_formats(message, Path::new(SHOWN)).unwrap_or_else(|why| panic!("{why}"));
     let fix = config["fix"].as_str().unwrap_or_default();
     assert!(
         fix.contains("newer"),
         "the fix does not say to use the callgate that wrote the store or a newer one: {config}"
     );
+}
+
+/// Ruling 3 of 8128668759: a store that says a negative format is refused
+/// with the same exit status and not as `store_newer`, whose advice is to
+/// find a newer callgate.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn jrn_001_a_negative_format_is_refused_and_not_as_store_newer() {
+    let setup = Setup::store_of(-1).await;
+    let before = setup.bytes();
+    // A writer, the pending tools and a reader.
+    for command in [
+        &["grants", "revoke", "grt_0000000001", "--json"][..],
+        &["tools", "list", "--json"],
+        &["runs", "list", "--json"],
+    ] {
+        let run = setup.callgate(command);
+        let document: Value = serde_json::from_str(&run.stdout)
+            .unwrap_or_else(|e| panic!("{command:?}: not JSON ({e}): {run:?}"));
+        assert_eq!(run.code, Some(1), "{command:?}: {document}");
+        let code = &document["error"]["code"];
+        assert!(code.is_string(), "{command:?}: {document}");
+        assert_ne!(code, "store_newer", "{command:?}");
+        let message = document["error"]["message"].as_str().unwrap_or_default();
+        assert!(message.contains("-1"), "{command:?}: {message}");
+        assert!(!message.contains("newer"), "{command:?}: {message}");
+    }
+    assert!(setup.wal_is_empty(), "the store's WAL was written");
+    assert!(setup.bytes() == before, "the store's file changed");
 }

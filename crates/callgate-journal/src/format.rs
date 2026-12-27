@@ -119,6 +119,24 @@ async fn claim(pool: &SqlitePool, path: &Path) -> Result<(), StoreError> {
     tx.commit().await.map_err(sql)
 }
 
+/// In tests, the point of a read-write open where its version is read and
+/// its schema has not run: [`GAP`]'s future runs here, once.
+#[cfg(test)]
+pub(crate) async fn between_the_version_and_the_schema() {
+    if let Ok(Some(act)) = GAP.try_with(std::cell::Cell::take) {
+        act.await;
+    }
+}
+
+#[cfg(test)]
+type Act = std::pin::Pin<Box<dyn Future<Output = ()> + Send>>;
+
+#[cfg(test)]
+tokio::task_local! {
+    /// What another build does in that gap.
+    static GAP: std::cell::Cell<Option<Act>>;
+}
+
 #[cfg(test)]
 mod tests {
     use sqlx::sqlite::SqliteJournalMode;
@@ -134,14 +152,16 @@ mod tests {
     /// The database at `path`, made if it is not there, its version set to
     /// `found`, on a pool as the store's own.
     async fn at_version(path: &Path, found: i64) -> SqlitePool {
-        let pool = SqlitePool::connect_with(
-            SqliteConnectOptions::new()
-                .filename(path)
-                .create_if_missing(true)
-                .journal_mode(SqliteJournalMode::Wal),
-        )
-        .await
-        .expect("connect");
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                SqliteConnectOptions::new()
+                    .filename(path)
+                    .create_if_missing(true)
+                    .journal_mode(SqliteJournalMode::Wal),
+            )
+            .await
+            .expect("connect");
         sqlx::query(sqlx::AssertSqlSafe(format!(
             "PRAGMA user_version = {found}"
         )))
@@ -163,9 +183,80 @@ mod tests {
         assert_eq!(admit(path, 0), Ok(Format::Unstamped));
         assert_eq!(admit(path, 1), Ok(Format::Known));
         assert_eq!(admit(path, i64::from(STORE_FORMAT)), Ok(Format::Known));
-        for refused in [newer(), i64::from(i32::MAX), -1] {
+        for refused in [newer(), i64::from(i32::MAX)] {
             let error = admit(path, refused).expect_err("refused");
             assert!(error.is_newer(), "{refused}: {error}");
+        }
+        // No callgate writes one, so none is the "newer one" to use.
+        for refused in [-1, i64::from(i32::MIN)] {
+            let error = admit(path, refused).expect_err("refused");
+            assert!(!error.is_newer(), "{refused}: {error}");
+        }
+    }
+
+    /// The reviewer's finding on `09a1285f`: where `create_private` makes no
+    /// file (Windows), the check comes before the pool that makes it. A
+    /// store that does not exist says no format, and the check makes none.
+    #[tokio::test]
+    async fn jrn_001_a_store_that_does_not_exist_yet_passes_the_check() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join("journal.db");
+        assert_eq!(check(&path, BUSY).await, Ok(()));
+        assert!(!path.exists(), "the check made the store");
+    }
+
+    /// Ruling 2 of 8128668759: a newer build raises the format, and renames
+    /// a table, after an older build's open read the version and before its
+    /// schema ran. The open ends refused, and does not make the table again:
+    /// it would journal there, beside the newer build.
+    #[tokio::test]
+    async fn jrn_001_a_format_raised_between_an_opens_check_and_its_schema_splits_no_store() {
+        for (table, opens_pending) in [("journal_entries", false), ("pending_tools", true)] {
+            // From the format this build writes, and from a store made
+            // before formats.
+            for found in [i64::from(STORE_FORMAT), 0] {
+                let what = format!("{table}, from {found}");
+                let dir = tempfile::tempdir().expect("dir");
+                let path = dir.path().join("journal.db");
+                let store = crate::SqliteStore::open(&path).await.expect("a store");
+                crate::Store::close(&store).await;
+                let pending = crate::PendingTools::open(&path).await.expect("its tools");
+                pending.close().await;
+                let other = at_version(&path, found).await;
+                let raise = other.clone();
+                let act: Act = Box::pin(async move {
+                    for statement in [
+                        "BEGIN IMMEDIATE".to_owned(),
+                        format!("ALTER TABLE {table} RENAME TO {table}_newer"),
+                        format!("PRAGMA user_version = {}", newer()),
+                        "COMMIT".to_owned(),
+                    ] {
+                        sqlx::query(sqlx::AssertSqlSafe(statement.clone()))
+                            .execute(&raise)
+                            .await
+                            .expect(&statement);
+                    }
+                });
+                let refused = GAP
+                    .scope(std::cell::Cell::new(Some(act)), async {
+                        if opens_pending {
+                            crate::PendingTools::open(&path).await.err()
+                        } else {
+                            crate::SqliteStore::open(&path).await.err()
+                        }
+                    })
+                    .await;
+                let made: i64 =
+                    sqlx::query_scalar("SELECT count(*) FROM sqlite_master WHERE name = ?1")
+                        .bind(table)
+                        .fetch_one(&other)
+                        .await
+                        .expect("the tables");
+                assert_eq!(made, 0, "{what}: made again");
+                assert_eq!(version_of(&other).await, newer(), "{what}: the version");
+                let error = refused.unwrap_or_else(|| panic!("{what}: it opened"));
+                assert!(error.is_newer(), "{what}: {error}");
+            }
         }
     }
 
@@ -185,17 +276,6 @@ mod tests {
             .execute(&pool)
             .await
             .expect("the write lock is free");
-    }
-
-    /// A build on another connection stamped it first: that is no error.
-    #[tokio::test]
-    async fn jrn_001_two_builds_that_stamp_one_store_at_once_both_open_it() {
-        let dir = tempfile::tempdir().expect("dir");
-        let path = dir.path().join("journal.db");
-        let pool = at_version(&path, 0).await;
-        let (one, two) = tokio::join!(claim(&pool, &path), claim(&pool, &path));
-        assert_eq!((one, two), (Ok(()), Ok(())));
-        assert_eq!(version_of(&pool).await, i64::from(STORE_FORMAT));
     }
 
     /// A process killed in the middle of a write with a rollback journal

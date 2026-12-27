@@ -19,8 +19,10 @@ use std::path::Path;
 use std::sync::Arc;
 
 use callgate_journal::{
-    Journal, JournalConfig, JournalReader, PendingTools, RunQuery, STORE_FORMAT, SqliteStore, Store,
+    Journal, JournalConfig, JournalReader, PendingTools, RunQuery, STORE_FORMAT, SqliteStore,
+    Store, StoreError,
 };
+use sqlx::ConnectOptions as _;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 
 use crate::support::sample_run;
@@ -369,4 +371,173 @@ async fn jrn_001_a_store_only_the_pending_tools_made_records_the_builds_format()
     pending.close().await;
     drop(pending);
     assert_eq!(user_version(&path).await, i64::from(STORE_FORMAT));
+}
+
+/// The three opens of the store at `path`, each by its name and the error
+/// it ended with.
+async fn every_open(path: &Path) -> Vec<(&'static str, Option<StoreError>)> {
+    let store = SqliteStore::open(path).await;
+    let serving = SqliteStore::open_serving(path, callgate_journal::Durability::default()).await;
+    let pending = PendingTools::open(path).await;
+    let reader = JournalReader::open(path).await;
+    vec![
+        ("the store's", store.err()),
+        ("serve's", serving.err()),
+        ("the pending tools'", pending.err()),
+        ("the reader's", reader.err()),
+    ]
+}
+
+/// Ruling 1 of 8128668759: a newer store whose last writer was killed in
+/// the middle of a rollback-journal write is read by playing the journal
+/// back, which is SQLite's own undo of a write that never committed. It is
+/// then refused, and holds what it held before that write.
+#[tokio::test]
+async fn jrn_001_a_newer_store_with_a_journal_to_play_back_is_refused_as_it_was_before_the_write() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let made = dir.path().join("made.db");
+    newer_store_not_like_this_builds(&made, "journal_entries").await;
+    let before = std::fs::read(&made).expect("the store's bytes");
+    let mut conn = SqliteConnectOptions::new()
+        .filename(&made)
+        .pragma("cache_size", "1")
+        .connect()
+        .await
+        .expect("connect");
+    for statement in [
+        "BEGIN IMMEDIATE",
+        "DROP TRIGGER journal_entries_no_update",
+        "UPDATE journal_entries_newer SET data = data || ' '",
+        "CREATE TABLE half (x BLOB)",
+        // Past the one page of cache, so the file is written before the
+        // commit, with the old pages in the journal.
+        "INSERT INTO half VALUES (randomblob(400000))",
+    ] {
+        sqlx::query(statement)
+            .execute(&mut conn)
+            .await
+            .expect(statement);
+    }
+    for (name, pending) in [("store.db", false), ("tools.db", true)] {
+        let path = dir.path().join(name);
+        // What a kill here leaves.
+        for suffix in ["", "-journal"] {
+            let copy = format!("{}{suffix}", path.display());
+            std::fs::copy(format!("{}{suffix}", made.display()), &copy).expect("copy");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o600))
+                    .expect("chmod");
+            }
+        }
+        assert!(
+            std::fs::read(&path).expect("the store's bytes") != before,
+            "{name}: the write did not reach the file"
+        );
+        let refused = if pending {
+            PendingTools::open(&path).await.err()
+        } else {
+            SqliteStore::open(&path).await.err()
+        };
+        let error = refused.unwrap_or_else(|| panic!("{name}: it opened"));
+        assert!(error.is_newer(), "{name}: {error}");
+        assert_names_both_formats(&error.to_string(), &path);
+        assert_untouched(&path, &before, "journal_entries").await;
+    }
+}
+
+/// Ruling 3 of 8128668759: a negative format is not a newer one. No
+/// callgate writes it, so every open refuses the store as damaged or not
+/// callgate's, and does not send its user to look for a newer callgate.
+#[tokio::test]
+async fn jrn_001_a_store_that_says_a_negative_format_is_refused_and_not_as_newer() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let path = dir.path().join("journal.db");
+    real_store(&path).await;
+    set_user_version(&path, -1).await;
+    let before = std::fs::read(&path).expect("the store's bytes");
+    let ends = every_open(&path).await;
+    assert_wal_empty(&path);
+    assert!(
+        std::fs::read(&path).expect("the store's bytes") == before,
+        "the refused store's file changed"
+    );
+    let mut wrong = Vec::new();
+    for (open, end) in ends {
+        let Some(error) = end else {
+            wrong.push(format!("{open} open took it"));
+            continue;
+        };
+        let said = error.to_string();
+        if error.is_newer() || said.contains("newer") {
+            wrong.push(format!("{open} open says it is newer: {said}"));
+        }
+        for part in ["-1", "damaged", &path.display().to_string()] {
+            if !said.contains(part) {
+                wrong.push(format!("{open} open does not say {part}: {said}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Ruling 2 of 8128668759: an open of a store that is up to date takes no
+/// write lock, so it does not wait for another process's write.
+#[tokio::test]
+async fn jrn_001_a_store_that_is_up_to_date_opens_while_another_connection_writes() {
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let path = dir.path().join("journal.db");
+    real_store(&path).await;
+    let pending = PendingTools::open(&path).await.expect("its tools");
+    pending.close().await;
+    let writer = connect(&path).await;
+    sqlx::query("BEGIN IMMEDIATE")
+        .execute(&writer)
+        .await
+        .expect("take the write lock");
+    let store = SqliteStore::open(&path).await;
+    let pending = PendingTools::open(&path).await;
+    sqlx::query("ROLLBACK")
+        .execute(&writer)
+        .await
+        .expect("give it back");
+    assert_eq!(store.err(), None, "the store's open");
+    assert_eq!(pending.err(), None, "the pending tools' open");
+}
+
+/// Two builds open one store that says no format at once. The other holds
+/// the write lock, has stamped it and has not committed: this open waits
+/// for it, and then opens the stamped store.
+#[tokio::test]
+async fn jrn_001_an_open_waits_for_another_builds_stamp() {
+    for pending in [false, true] {
+        let dir = tempfile::tempdir().expect("temporary directory");
+        let path = dir.path().join("journal.db");
+        real_store(&path).await;
+        let tools = PendingTools::open(&path).await.expect("its tools");
+        tools.close().await;
+        set_user_version(&path, 0).await;
+        let other = connect(&path).await;
+        for statement in ["BEGIN IMMEDIATE", "PRAGMA user_version = 1"] {
+            sqlx::query(statement)
+                .execute(&other)
+                .await
+                .expect(statement);
+        }
+        let open = async {
+            if pending {
+                PendingTools::open(&path).await.err()
+            } else {
+                SqliteStore::open(&path).await.err()
+            }
+        };
+        let commit = async {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            sqlx::query("COMMIT").execute(&other).await.expect("commit");
+        };
+        let (refused, ()) = tokio::join!(open, commit);
+        assert_eq!(refused, None, "pending tools: {pending}");
+        assert_eq!(user_version(&path).await, 1, "pending tools: {pending}");
+    }
 }
