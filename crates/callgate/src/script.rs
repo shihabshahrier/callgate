@@ -3756,12 +3756,7 @@ pub(crate) async fn before_claim(
             {
                 return BeforeClaim::Answer(answer);
             }
-            BeforeClaim::Answer(match suspensions.peek(run_id).await {
-                Ok(Some(row)) if row.taken => answer_claimed(calls, suspensions, row, from).await,
-                _ => ended_answer(calls, run_id)
-                    .await
-                    .unwrap_or_else(|| error_result(&unknown_run())),
-            })
+            BeforeClaim::Answer(took_nothing(calls, suspensions, run_id, from).await)
         }
         // A request with no approval row: its claimer ends the run, nothing
         // replayed (#462).
@@ -3790,24 +3785,39 @@ pub(crate) async fn take(
     let run_id = row.run_id.as_str();
     match suspensions.take_seen(run_id, &row.approval_id).await {
         Ok(Some(taken)) => Ok(taken),
-        // From the row read again (#589; the reviewer's finding 2 of
-        // 8117857783, ruled in 8117966185): `unknown_run` only for a row
-        // that is not there and a run with no end.
-        Ok(None) => Err(match suspensions.peek(run_id).await {
-            Ok(Some(row)) if row.taken => answer_claimed(calls, suspensions, row, from).await,
-            Ok(Some(row)) if row.answer.is_some() => {
-                answer_kept(calls, suspensions, &row, from).await
-            }
-            // Stored again under this resume, for this request or another:
-            // the client's next `resume_run` reads it afresh.
-            Ok(Some(row)) => still_running(suspensions, &row, suspensions.now_ms()),
-            _ => ended_answer(calls, run_id)
-                .await
-                .unwrap_or_else(|| error_result(&unknown_run())),
-        }),
+        Ok(None) => Err(took_nothing(calls, suspensions, run_id, from).await),
         Err(error) => {
             tracing::warn!(run_id, error = %error, "a stored run could not be claimed");
             Err(error_result(&store_unavailable(run_id)))
+        }
+    }
+}
+
+/// The answer to a resume of run `run_id` from `from` whose claim took
+/// nothing, from the row read again (#589; the reviewer's finding 2 of
+/// 8117857783 and the architect's of 8119255024): the claim of another
+/// (`answer_claimed`); a kept answer; `run_resuming` for a row that is
+/// there, untaken with no answer, since it changed under this resume and
+/// the client's next `resume_run` reads it afresh; for a row that is gone,
+/// the run's end, else `unknown_run`; `store_unavailable` when the row
+/// cannot be read. `unknown_run` is never the answer for a row that is
+/// there.
+async fn took_nothing(
+    calls: &Calls,
+    suspensions: &Suspensions,
+    run_id: &str,
+    from: &CallContext,
+) -> CallToolResult {
+    match suspensions.peek(run_id).await {
+        Ok(Some(row)) if row.taken => answer_claimed(calls, suspensions, row, from).await,
+        Ok(Some(row)) if row.answer.is_some() => answer_kept(calls, suspensions, &row, from).await,
+        Ok(Some(row)) => still_running(suspensions, &row, suspensions.now_ms()),
+        Ok(None) => ended_answer(calls, run_id)
+            .await
+            .unwrap_or_else(|| error_result(&unknown_run())),
+        Err(error) => {
+            tracing::warn!(run_id, error = %error, "a stored run cannot be read");
+            error_result(&store_unavailable(run_id))
         }
     }
 }
