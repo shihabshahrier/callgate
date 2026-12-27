@@ -623,6 +623,7 @@ impl Exporter {
 /// does (finding 2 of the review of #252). Ends after a last flush once
 /// stopping.
 async fn export_loop(exporter: Arc<Exporter>) {
+    callgate_mcp::test_hooks::panic_member_if_asked("telemetry-exporter");
     let mut warned: Option<SystemTime> = None;
     loop {
         tokio::select! {

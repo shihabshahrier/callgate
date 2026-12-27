@@ -594,3 +594,187 @@ async fn dx_001_a_server_that_outlives_its_input_ends_with_serves_early_end() {
     ended.the_line("the sweep of the stored runs stopped: the task panicked");
     lingering_ended(&ended, dir.path());
 }
+
+// ---- each member's own end (#385, the architect's answer on M11) -----------------------
+
+/// The testkit server `svc`'s `[server.svc]` table, and the rule that lets
+/// its tool through.
+fn svc_allowed(svc: &StdioMock) -> String {
+    format!(
+        "[server.svc]\ncommand = {:?}\nargs = {:?}\n\n{PING_ALLOWED}",
+        svc.program().display().to_string(),
+        svc.args()
+    )
+}
+
+#[rstest::rstest]
+#[case::http_listener("http-listener", "the HTTP listener")]
+#[case::callback_listener("callback-listener", "the approval callback's listener")]
+#[case::telemetry_exporter("telemetry-exporter", "the telemetry exporter")]
+#[case::health_checks("health-checks", "the servers' health checks")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dx_001_each_task_serve_keeps_for_its_life_ends_serve_when_it_panics(
+    #[case] hook: &str,
+    #[case] member: &str,
+) {
+    // The architect's answer on #577 (M11): the sweep's test shows the
+    // mechanism, and a member whose own end is never sent would be #385
+    // again for that member. So each other member panics as it starts
+    // (`CALLGATE_TEST_PANIC_MEMBER`, test-hooks builds), and `serve` ends as
+    // in the sweep's test: exit 1, within 2 s of the one line that names
+    // the member, with no text of the panic in it. The HTTP listener is
+    // `serve --http`'s. The health checks' loop starts with the first
+    // lease, so the client's call starts `svc`.
+    let dir = tempfile::tempdir().expect("dir");
+    let svc = server();
+    keyed_with(dir.path(), &svc_allowed(&svc));
+    let http = hook == "http-listener";
+    let mut command = Command::new(env!("CARGO_BIN_EXE_callgate"));
+    if http {
+        command.args(["serve", "--http", "127.0.0.1:0"]);
+    } else {
+        command.args(["serve", "--stdio"]);
+    }
+    serve(&mut command, dir.path());
+    command.envs(KEYS).env("CALLGATE_TEST_PANIC_MEMBER", hook);
+    let messages = if http {
+        Vec::new()
+    } else {
+        calling("call_tool", json!({"tool": "svc.ping", "arguments": {}})).to_vec()
+    };
+    let ended = run_with(command, Duration::from_secs(30), &messages).await;
+    assert_eq!(ended.status.code(), Some(1), "{}", ended.stderr());
+    assert!(ended.stdout_closed, "the client's stream did not close");
+    let said = format!("{member} stopped: the task panicked");
+    let stopped = ended.the_line(&said);
+    let after = ended.at.saturating_duration_since(stopped);
+    assert!(
+        after < Duration::from_secs(2),
+        "serve ended {after:?} after its line"
+    );
+    let line = ended
+        .lines
+        .iter()
+        .find(|(_, line)| line.contains(&said))
+        .map(|(_, line)| line.clone())
+        .unwrap_or_default();
+    assert!(!line.contains("test hook"), "{line}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dx_001_a_health_check_that_panics_stops_its_server_and_says_so() {
+    // Row 10b of #385 (the architect's 8109693850): a health check that
+    // panics is recovered on purpose, but not silently. One line names its
+    // server and says only that the task panicked, and the check counts as
+    // failed: its server stops, and the next call starts it again. `serve`
+    // goes on. The first check panics (`CALLGATE_TEST_PANIC_MEMBER=
+    // health-check`), with checks every 100 ms (`CALLGATE_TEST_HEALTH_MS`).
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+    let dir = tempfile::tempdir().expect("dir");
+    let svc = server();
+    config(dir.path(), "passthrough", &svc_allowed(&svc));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_callgate"));
+    command.args(["serve", "--stdio"]);
+    serve(&mut command, dir.path());
+    command
+        .env("CALLGATE_TEST_PANIC_MEMBER", "health-check")
+        .env("CALLGATE_TEST_HEALTH_MS", "100");
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("start serve");
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut answers = tokio::io::BufReader::new(child.stdout.take().expect("stdout")).lines();
+    let said = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let reading = {
+        let said = said.clone();
+        let mut lines = tokio::io::BufReader::new(child.stderr.take().expect("stderr")).lines();
+        tokio::spawn(async move {
+            while let Ok(Some(line)) = lines.next_line().await {
+                said.lock().expect("lines").push(line);
+            }
+        })
+    };
+    let stderr = || said.lock().expect("lines").join("\n");
+    for message in calling("svc__ping", json!({})) {
+        stdin
+            .write_all(format!("{message}\n").as_bytes())
+            .await
+            .expect("write a message");
+    }
+    /// The answer to request `id`, the lines before it skipped.
+    async fn answered(
+        id: u64,
+        answers: &mut tokio::io::Lines<tokio::io::BufReader<tokio::process::ChildStdout>>,
+    ) -> Value {
+        loop {
+            let line = tokio::time::timeout(Duration::from_secs(30), answers.next_line())
+                .await
+                .expect("an answer within 30 s")
+                .expect("read")
+                .expect("serve's output ended");
+            let answer: Value = serde_json::from_str(&line).expect("JSON-RPC");
+            if answer["id"] == id {
+                return answer;
+            }
+        }
+    }
+    let first = answered(2, &mut answers).await;
+    assert_eq!(first["result"]["isError"], false, "{first}");
+    let pids = svc.pids();
+    assert_eq!(pids.len(), 1, "{pids:?}");
+    // The first check panics: one line, its server's name and only that it
+    // panicked.
+    let began = Instant::now();
+    let line = loop {
+        if let Some(line) = said
+            .lock()
+            .expect("lines")
+            .iter()
+            .find(|line| line.contains("a health check ended"))
+        {
+            break line.clone();
+        }
+        assert!(
+            began.elapsed() < Duration::from_secs(30),
+            "no health check ended within 30 s:\n{}",
+            stderr()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert!(line.contains("svc"), "{line}");
+    assert!(line.contains("the task panicked"), "{line}");
+    assert!(!line.contains("test hook"), "{line}");
+    // It counts as failed: the server stops.
+    let began = Instant::now();
+    while stat(pids[0]).is_some() {
+        assert!(
+            began.elapsed() < Duration::from_secs(30),
+            "the server still runs 30 s after its check panicked:\n{}",
+            stderr()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // The next call starts it again, and `serve` goes on.
+    let again = json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                       "params": {"name": "svc__ping", "arguments": {}}});
+    stdin
+        .write_all(format!("{again}\n").as_bytes())
+        .await
+        .expect("write a call");
+    let second = answered(3, &mut answers).await;
+    assert_eq!(second["result"]["isError"], false, "{second}");
+    assert_eq!(svc.pids().len(), 2, "{:?}", svc.pids());
+    assert!(
+        child.try_wait().expect("serve's status").is_none(),
+        "serve ended:\n{}",
+        stderr()
+    );
+    let _ = child.start_kill();
+    let _ = child.wait().await;
+    reading.abort();
+}

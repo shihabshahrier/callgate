@@ -25,6 +25,8 @@ mod server;
 mod server_lists;
 mod sse;
 mod stderr;
+#[doc(hidden)]
+pub mod test_hooks;
 
 pub use connection::{Health, INHERITED_ENV, Revision};
 pub use dispatcher::{Answer, Dispatcher, Listed, Page, TtlHint, inheritable, page_of};

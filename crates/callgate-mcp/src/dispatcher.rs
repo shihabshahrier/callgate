@@ -669,6 +669,7 @@ impl Dispatcher {
 /// Every interval, checks each running stdio server, until the dispatcher
 /// is dropped.
 async fn health_checks(inner: Weak<Inner>) {
+    crate::test_hooks::panic_member_if_asked("health-checks");
     loop {
         let Some(interval) = inner
             .upgrade()
@@ -676,6 +677,7 @@ async fn health_checks(inner: Weak<Inner>) {
         else {
             return;
         };
+        let interval = crate::test_hooks::health_interval().unwrap_or(interval);
         tokio::time::sleep(interval).await;
         let Some(dispatcher) = inner.upgrade() else {
             return;
@@ -689,6 +691,7 @@ async fn health_checks(inner: Weak<Inner>) {
                 let name = name.clone();
                 let checked = name.clone();
                 let task = checks.spawn(async move {
+                    crate::test_hooks::panic_first_check_if_asked();
                     if let Some(server) = dispatcher.servers.get(&checked) {
                         server.health(dispatcher.redactor().as_deref()).await;
                     }

@@ -905,6 +905,7 @@ impl FrontEnd {
             ));
         let stop = cancel.clone();
         let task = tokio::spawn(async move {
+            crate::test_hooks::panic_member_if_asked("http-listener");
             axum::serve(listener, router)
                 .with_graceful_shutdown(stop.cancelled_owned())
                 .await
