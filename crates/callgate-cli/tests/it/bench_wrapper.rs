@@ -537,6 +537,7 @@ fn dx_001_bench_passes_the_callers_keys_on_and_prints_none() {
 #[case::bench(&["bench", "--help"])]
 #[case::run(&["bench", "run", "--help"])]
 #[case::report(&["bench", "report", "--help"])]
+#[case::run_short(&["bench", "run", "-h"])]
 fn dx_001_bench_help_is_the_wrappers_own_and_starts_no_uv(#[case] args: &[&str]) {
     let bench = Bench::new();
     bench.harness("repo/bench", "callgate-bench");
@@ -550,8 +551,8 @@ fn dx_001_bench_help_is_the_wrappers_own_and_starts_no_uv(#[case] args: &[&str])
 }
 
 /// The harness's help is `callgate bench run -- --help`: the harness gets
-/// `--help` (read on #40: the `--` ends the wrapper's arguments and is not
-/// passed on, or the harness would read `--help` as a file).
+/// `--help`, since the first `--` ends the wrapper's arguments and is not
+/// passed on (8111813333).
 #[test]
 fn dx_001_bench_run_double_dash_help_is_the_harnesss_help() {
     let bench = Bench::new();
@@ -562,6 +563,34 @@ fn dx_001_bench_run_double_dash_help_is_the_harnesss_help() {
 
     assert_eq!(result.code, Some(0), "{}", result.stderr);
     assert_started_as(&bench, &harness, &["run", "--help"]);
+}
+
+/// Only a `--help` or `-h` first after `run` or `report` is the wrapper's;
+/// a later one is the harness's argument (8111813333).
+#[test]
+fn dx_001_bench_a_later_help_is_the_harnesss_argument() {
+    let bench = Bench::new();
+    let harness = bench.harness("repo/bench", "callgate-bench");
+    let cwd = bench.dir("repo");
+
+    let result = bench.run(&cwd, &[], &["bench", "run", "cfg.toml", "--help"]);
+
+    assert_eq!(result.code, Some(0), "{}", result.stderr);
+    assert_started_as(&bench, &harness, &["run", "cfg.toml", "--help"]);
+}
+
+/// The first `--` after `run` or `report` ends the wrapper's arguments and
+/// is not passed on; a later one is (8111813333).
+#[test]
+fn dx_001_bench_a_later_double_dash_is_passed_on() {
+    let bench = Bench::new();
+    let harness = bench.harness("repo/bench", "callgate-bench");
+    let cwd = bench.dir("repo");
+
+    let result = bench.run(&cwd, &[], &["bench", "run", "--", "a", "--", "b"]);
+
+    assert_eq!(result.code, Some(0), "{}", result.stderr);
+    assert_started_as(&bench, &harness, &["run", "a", "--", "b"]);
 }
 
 // --- what the wrapper is not ------------------------------------------------------------
