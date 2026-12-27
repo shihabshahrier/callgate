@@ -141,11 +141,14 @@ async fn dx_001_serve_ends_within_2_s_of_a_panic_on_its_main_thread() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dx_001_serve_ends_when_tokio_cannot_start_its_workers() {
-    // The case #385 was found with: under `ulimit -v 400000` and no
-    // MALLOC_ARENA_MAX, 64 workers' malloc arenas fill the address space
-    // before tokio can map a worker's stack, and `main` panics while the
-    // runtime builds ("OS can't spawn worker thread"). The panic comes
-    // before anything else of the start, so the whole run is held to 10 s.
+    // The case #385 was found with: under `ulimit -v 400000`, tokio cannot
+    // map a worker's stack, and `main` panics while the runtime builds
+    // ("OS can't spawn worker thread"). 1,024 workers' stacks alone are
+    // 2 GiB, five times the limit, so the runtime never builds. With 64,
+    // whether the workers' malloc arenas filled the space first depended on
+    // the layout: in 1 run of 20 they fit, and `serve` failed later instead,
+    // at the journal's thread. The panic comes before anything else of the
+    // start, so the whole run is held to 10 s.
     let dir = tempfile::tempdir().expect("dir");
     config(dir.path());
     let mut command = Command::new("/bin/sh");
@@ -162,7 +165,7 @@ async fn dx_001_serve_ends_when_tokio_cannot_start_its_workers() {
         .env("TMPDIR", dir.path())
         .env("XDG_CONFIG_HOME", dir.path().join(".config"))
         .env("XDG_DATA_HOME", dir.path().join(".local/share"))
-        .env("TOKIO_WORKER_THREADS", "64");
+        .env("TOKIO_WORKER_THREADS", "1024");
     let ended = run(command, Duration::from_secs(10)).await;
     assert!(
         !ended.status.success(),
