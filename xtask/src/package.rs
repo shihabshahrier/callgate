@@ -2533,6 +2533,254 @@ else:
     /// #451, ruling 5: a bare executable is never published, so `verify`
     /// refuses one (ELF, Mach-O, PE) and says it is not a publishable
     /// artifact.
+    /// An ELF head, as a member of a test archive.
+    const ELF_MEMBER: &str = "\u{7f}ELF\u{2}\u{1}\u{1}\u{0}";
+
+    /// `kind`'s files and the root's license files `license` (each under
+    /// `kind.at`), with `extra` members, written as `kind.name` in `dir`.
+    fn write_with(
+        kind: &Kind,
+        root: &Path,
+        dir: &Path,
+        license: &[(&str, &str)],
+        extra: &[(&str, &str)],
+    ) -> PathBuf {
+        let path = dir.join(kind.name);
+        let mut files: Vec<(String, String)> = kind
+            .files
+            .iter()
+            .map(|(name, text)| ((*name).to_owned(), (*text).to_owned()))
+            .collect();
+        for (file, text) in license {
+            let text = if *text == "<root>" {
+                fs::read_to_string(root.join(file)).expect("a root license file")
+            } else {
+                (*text).to_owned()
+            };
+            files.push((format!("{}{file}", kind.at), text));
+        }
+        files.extend(
+            extra
+                .iter()
+                .map(|(n, t)| ((*n).to_owned(), (*t).to_owned())),
+        );
+        write_archive(&path, &files);
+        path
+    }
+
+    /// The reviewer's read of 2be87cad, finding 2 (the architect's ruling
+    /// 8107511683 on #547): whether an artifact holds a binary is decided by
+    /// looking. An archive of any kind with a member whose first bytes are
+    /// an executable's must carry `THIRD-PARTY-NOTICES` equal to the root's,
+    /// whatever its file name or its `package.json` says. The two archives
+    /// the reviewer made: #538's release archive, read as an sdist by its
+    /// name, and an npm package with `bin/callgate` and no `os` or `cpu`;
+    /// and a crate with a binary in it.
+    #[test]
+    fn exe_005_verify_finds_a_binary_by_looking_in_every_kind_of_artifact() {
+        let root = verify_root();
+        let dir = tempfile::tempdir().expect("an artifact directory");
+        let license = [
+            ("LICENSE", "<root>"),
+            ("NOTICE", "<root>"),
+            ("licenses/MPL-2.0.txt", "<root>"),
+        ];
+        let release = Kind {
+            name: "callgate-x86_64-unknown-linux-gnu.tar.gz",
+            files: &[],
+            at: "callgate-x86_64-unknown-linux-gnu/",
+            binary: true,
+        };
+        let npm = Kind {
+            name: "callgate-0.0.1.tgz",
+            files: &[(
+                "package/package.json",
+                r#"{"name": "callgate", "version": "0.0.1"}"#,
+            )],
+            at: "package/",
+            binary: true,
+        };
+        let krate = Kind {
+            name: "tool-0.1.0.crate",
+            files: &[("tool-0.1.0/Cargo.toml", "[package]\n")],
+            at: "tool-0.1.0/",
+            binary: true,
+        };
+        for (kind, binary) in [
+            (&release, "callgate-x86_64-unknown-linux-gnu/callgate"),
+            (&npm, "package/bin/callgate"),
+            (&krate, "tool-0.1.0/bin/tool"),
+        ] {
+            let path = write_with(kind, root.path(), dir.path(), &license, &[]);
+            assert_eq!(
+                verify_failures(root.path(), &path),
+                Vec::<String>::new(),
+                "{} without a binary",
+                kind.name
+            );
+            let path = write_with(
+                kind,
+                root.path(),
+                dir.path(),
+                &license,
+                &[(binary, ELF_MEMBER)],
+            );
+            let failures = verify_failures(root.path(), &path);
+            assert!(
+                failures
+                    .iter()
+                    .any(|f| f.contains(&path.display().to_string())
+                        && f.contains("has no THIRD-PARTY-NOTICES")),
+                "{}: {failures:?}",
+                kind.name
+            );
+            let mut with_notices = license.to_vec();
+            with_notices.push(("THIRD-PARTY-NOTICES", "<root>"));
+            let path = write_with(
+                kind,
+                root.path(),
+                dir.path(),
+                &with_notices,
+                &[(binary, ELF_MEMBER)],
+            );
+            assert_eq!(
+                verify_failures(root.path(), &path),
+                Vec::<String>::new(),
+                "{} with a binary and its notices",
+                kind.name
+            );
+        }
+    }
+
+    /// The architect's ruling 8107511683 on #547, a note of the reviewer's
+    /// read: a license file of zero bytes is not one. Each of `LICENSE`,
+    /// `NOTICE` and the files under `licenses/` must be non-empty, in every
+    /// kind of artifact.
+    #[test]
+    fn exe_005_verify_fails_on_an_empty_license_file() {
+        let root = verify_root();
+        for kind in &KINDS {
+            for empty in ["LICENSE", "NOTICE", "licenses/MPL-2.0.txt"] {
+                let dir = tempfile::tempdir().expect("an artifact directory");
+                let license: Vec<(&str, &str)> = kind
+                    .required()
+                    .into_iter()
+                    .map(|file| (file, if file == empty { "" } else { "<root>" }))
+                    .collect();
+                let path = write_with(kind, root.path(), dir.path(), &license, &[]);
+                let failures = verify_failures(root.path(), &path);
+                assert!(
+                    failures
+                        .iter()
+                        .any(|f| f.contains(&path.display().to_string())
+                            && f.contains(empty)
+                            && f.contains("empty")),
+                    "{} with an empty {empty}: {failures:?}",
+                    kind.name
+                );
+            }
+        }
+    }
+
+    /// The architect's ruling 8107511683 on #547, a note of the reviewer's
+    /// read: a copy of `THIRD-PARTY-NOTICES` anywhere in an artifact of any
+    /// kind is equal to the root's, the sdist's and a crate's included, and
+    /// one outside where the kind keeps license files too.
+    #[test]
+    fn exe_005_verify_compares_every_copy_of_the_third_party_notices() {
+        let root = verify_root();
+        for kind in &KINDS {
+            let license: Vec<(&str, &str)> = kind
+                .required()
+                .into_iter()
+                .filter(|file| *file != THIRD_PARTY_NOTICES)
+                .map(|file| (file, "<root>"))
+                .collect();
+            let mut with_stale = license.clone();
+            with_stale.push((THIRD_PARTY_NOTICES, "an older list\n"));
+            let dir = tempfile::tempdir().expect("an artifact directory");
+            let path = write_with(kind, root.path(), dir.path(), &with_stale, &[]);
+            let failures = verify_failures(root.path(), &path);
+            assert!(
+                failures
+                    .iter()
+                    .any(|f| f.contains(&path.display().to_string())
+                        && f.contains("differs from the repository's")),
+                "{} with a stale copy: {failures:?}",
+                kind.name
+            );
+            let mut whole = license.clone();
+            if kind.binary {
+                whole.push((THIRD_PARTY_NOTICES, "<root>"));
+            }
+            let elsewhere = format!("{}docs/THIRD-PARTY-NOTICES", kind.at);
+            let path = write_with(
+                kind,
+                root.path(),
+                dir.path(),
+                &whole,
+                &[(elsewhere.as_str(), "an older list\n")],
+            );
+            let failures = verify_failures(root.path(), &path);
+            assert!(
+                failures
+                    .iter()
+                    .any(|f| f.contains(&elsewhere) && f.contains("differs from the repository's")),
+                "{} with a stale copy at {elsewhere}: {failures:?}",
+                kind.name
+            );
+        }
+    }
+
+    /// The reviewer's read of 2be87cad, finding 4 (the architect's ruling
+    /// 8107511683 on #547): a stale root `THIRD-PARTY-NOTICES` is caught on
+    /// the release path. The release workflow's `check` job installs the
+    /// pinned cargo-about and runs `cargo xtask package notices --check`
+    /// before anything is built.
+    #[test]
+    fn exe_005_the_release_workflow_checks_the_third_party_notices_before_it_builds() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let workflow = fs::read_to_string(root.join(".github/workflows/prerelease-build.yml"))
+            .expect("prerelease-build.yml");
+        let jobs = workflow_jobs(&workflow);
+        let (_, lines) = jobs
+            .iter()
+            .find(|(job, _)| job == "check")
+            .expect("a check job");
+        let at = |what: &str| lines.iter().position(|line| line.contains(what));
+        let install = at(&format!(
+            "cargo install --locked cargo-about --version {}",
+            crate::notices::CARGO_ABOUT_VERSION
+        ));
+        let check = at("cargo xtask package notices --check");
+        let built = at("cargo xtask package --check");
+        assert!(install.is_some(), "the check job installs no cargo-about");
+        assert!(
+            check.is_some(),
+            "the check job runs no `package notices --check`"
+        );
+        assert!(built.is_some(), "the check job runs no `package --check`");
+        assert!(install < check && check < built, "{lines:#?}");
+    }
+
+    /// The architect's ruling 8107511683 on #547, a note of the reviewer's
+    /// read: git keeps `THIRD-PARTY-NOTICES`'s bytes as they are on every
+    /// platform (`-text`), so a copy staged on Windows is equal to the root's.
+    #[test]
+    fn exe_005_the_third_party_notices_keep_their_bytes_on_every_platform() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let output = Command::new("git")
+            .args(["check-attr", "text", "--", THIRD_PARTY_NOTICES])
+            .current_dir(&root)
+            .output()
+            .expect("git check-attr");
+        assert!(output.status.success(), "git check-attr failed");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout).trim(),
+            format!("{THIRD_PARTY_NOTICES}: text: unset")
+        );
+    }
+
     /// #451, criterion 1: an npm package whose `package.json` is missing,
     /// is not JSON or is not an object cannot say whether it holds a
     /// binary, so it fails once, naming the artifact and the manifest.

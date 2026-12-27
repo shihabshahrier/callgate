@@ -2186,6 +2186,132 @@ mod tests {
         made_up_crate(dir, name, "CC0-1.0 OR MIT-0 OR Apache-2.0", &files)
     }
 
+    /// A crate taken by an `[[upstream]]` entry, `name` 0.1.0 under MIT
+    /// from github.com/o/n at one commit, with `files` in its package, and
+    /// the repository's MIT text kept below `root`; with the about.toml
+    /// text that maps it.
+    fn upstream_crate(
+        root: &Path,
+        dir: &Path,
+        name: &str,
+        files: &[(&str, &str)],
+    ) -> (PathBuf, String) {
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        let crate_dir = dir.join(format!("{name}-0.1.0"));
+        fs::create_dir_all(&crate_dir).expect("the crate's directory");
+        fs::write(
+            crate_dir.join("Cargo.toml"),
+            format!(
+                "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nlicense = \"MIT\"\n\
+                 repository = \"https://github.com/o/n\"\n"
+            ),
+        )
+        .expect("Cargo.toml");
+        fs::write(
+            crate_dir.join(FROM_VCS_INFO),
+            format!("{{\"git\": {{\"sha1\": \"{commit}\"}}, \"path_in_vcs\": \"\"}}"),
+        )
+        .expect("its .cargo_vcs_info.json");
+        for (path, text) in files {
+            let path = crate_dir.join(path);
+            fs::create_dir_all(path.parent().expect("a parent")).expect("a directory");
+            fs::write(path, text).expect("a file of the package");
+        }
+        let kept = root
+            .join(UPSTREAM_DIR)
+            .join("o/n")
+            .join(commit)
+            .join("LICENSE");
+        fs::create_dir_all(kept.parent().expect("a parent")).expect("the upstream directory");
+        fs::write(&kept, MIT_TEXT).expect("the upstream text");
+        let sum = sha256_hex(&kept).expect("its sha256");
+        let about = format!(
+            "accepted = [\"MIT\", \"Apache-2.0\"]\n\n[[upstream]]\ncrate = \"{name}\"\n\
+             version = \"0.1.0\"\nrepository = \"https://github.com/o/n\"\ncommit = \"{commit}\"\n\
+             from = \"{FROM_VCS_INFO}\"\npath = \"LICENSE\"\nlicense = \"MIT\"\nsha256 = \"{sum}\"\n"
+        );
+        (crate_dir, about)
+    }
+
+    /// The reviewer's read of 2be87cad, finding 3 (the architect's ruling
+    /// 8107511683 on #547): a crate taken by an upstream entry is described
+    /// by what its package holds. A license file of its package that holds
+    /// a text is listed, with its text, under every license it holds
+    /// (ty_vendored's `vendor/typeshed/LICENSE`: Apache-2.0 and MIT), and
+    /// the crate is not said to hold none. A package of link files alone
+    /// "holds no license text" (sqlx-core, sqlx-sqlite); only a package
+    /// with no license file "holds no license file".
+    #[test]
+    fn exe_005_an_upstream_crate_is_described_by_what_its_package_holds() {
+        let root = tempfile::tempdir().expect("a repository root");
+        let dir = tempfile::tempdir().expect("a crates directory");
+        let typeshed = format!("{APACHE_TEXT}\n{MIT_TEXT}");
+        let made = |name: &str, files: &[(&str, &str)]| {
+            let (crate_dir, about) = upstream_crate(root.path(), dir.path(), name, files);
+            let texts = crate_texts(root.path(), &crate_dir, &read_about(&about).expect("about"))
+                .unwrap_or_else(|problems| panic!("{name}: {problems:?}"));
+            render(&[texts])
+        };
+        let notices = made("vendored", &[("vendor/typeshed/LICENSE", &typeshed)]);
+        let lines: Vec<&str> = notices.lines().collect();
+        let listed = lines
+            .iter()
+            .position(|line| *line == "  vendored 0.1.0: vendor/typeshed/LICENSE in its package")
+            .unwrap_or_else(|| panic!("typeshed's LICENSE is not listed:\n{notices}"));
+        let header = lines[..listed]
+            .iter()
+            .rev()
+            .find(|line| line.starts_with(BLOCK_RULE))
+            .expect("its block's line");
+        assert!(
+            header.contains("Apache-2.0") && header.contains("MIT"),
+            "{header}"
+        );
+        assert!(
+            !notices.contains("holds no license file")
+                && !notices.contains("holds no license text"),
+            "{notices}"
+        );
+        assert!(
+            notices.contains("  vendored 0.1.0: ")
+                && notices.contains("LICENSE of https://github.com/o/n"),
+            "{notices}"
+        );
+        let notices = made("linked", &[("LICENSE-MIT", "../../LICENSE-MIT\n")]);
+        assert!(
+            notices.contains("  linked 0.1.0: its package holds no license text; "),
+            "{notices}"
+        );
+        let notices = made("bare", &[]);
+        assert!(
+            notices.contains("  bare 0.1.0: its package holds no license file; "),
+            "{notices}"
+        );
+    }
+
+    /// The architect's ruling 8107511683 on #547, a note of the reviewer's
+    /// read: a crate named as taken under Apache-2.0 with no text of its
+    /// own must hold no `COPYRIGHT` file either, since its copyright lines
+    /// would be lost without a word. It fails by name, as with a `NOTICE`.
+    #[test]
+    fn exe_005_a_crate_named_as_taken_under_apache_with_a_copyright_file_fails() {
+        let dir = tempfile::tempdir().expect("a crates directory");
+        let crate_dir = dunce_like(
+            dir.path(),
+            "copyrighted",
+            &[("COPYRIGHT", "Copyright 2026 Someone\n")],
+        );
+        let about = "accepted = [\"MIT\", \"Apache-2.0\", \"MIT-0\"]\n\n\
+                     [[apache-without-text]]\ncrate = \"copyrighted\"\nversion = \"0.1.0\"\n";
+        let problems = crate_license_problems(&crate_dir, about);
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.starts_with("copyrighted 0.1.0: ") && p.contains("COPYRIGHT")),
+            "{problems:?}"
+        );
+    }
+
     /// A crate named in about.toml as taken under Apache-2.0 with no text
     /// of its own (an `[[apache-without-text]]` entry for its name and
     /// version, the architect's answer 8098896493 on #451) is taken under
