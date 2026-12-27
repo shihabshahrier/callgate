@@ -614,6 +614,51 @@ async fn app_006_589_a_killed_serves_one_call_run_resumes_at_the_first_resume_ru
     assert_eq!(setup.called("refund"), 1, "the refund");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_589_a_one_call_run_killed_under_its_claim_is_taken_over_at_once() {
+    // #589, criterion 4's second bullet for a one-call run (finding 2 of the
+    // tester's read 8113584578): a one-call run, stored past its short wait
+    // and approved, is resumed by `serve` A, which is killed (SIGKILL) while
+    // the transfer is sent and not answered (it answers after 5 s). A's
+    // claim's lease is in force. The next `resume_run`, the clock not moved,
+    // takes the run at once: `unknown_outcome`, the transfer sent once.
+    let setup = Setup::with("code", "0s", TRANSFERS_ASK);
+    let clock = setup.path().join("clock");
+    set_clock(&clock, 0);
+    let env = [("CALLGATE_TEST_CLOCK", clock.to_str().expect("a UTF-8 path"))];
+    let (child, client) = setup.serve_with(&env).await;
+    let (run, id) = waiting(&call_tool(&client, Some("c1"), "svc.transfer", json!({})).await);
+    stop(child, client).await;
+    setup.approve_at(&id, &clock).await;
+    let (mut child, client) = setup.serve_with(&env).await;
+    {
+        let resumed = resume_run(&client, Some("c1"), &run);
+        tokio::pin!(resumed);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while setup.called("transfer") == 0 {
+            tokio::select! {
+                answer = resumed.as_mut() => panic!("the resume answered before its transfer was out: {answer}"),
+                () = tokio::time::sleep(Duration::from_millis(20)) => {}
+            }
+            assert!(Instant::now() < deadline, "the transfer was never sent");
+        }
+    }
+    child.start_kill().expect("kill serve");
+    let _ = child.wait().await;
+    drop(client);
+
+    let (child, client) = setup.serve_with(&env).await;
+    let mut next = resume_run(&client, Some("c1"), &run).await;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while cfg!(windows) && code_of(&next) == "run_resuming" && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        next = resume_run(&client, Some("c1"), &run).await;
+    }
+    stop(child, client).await;
+    assert_eq!(code_of(&next), "unknown_outcome", "{next}");
+    assert_eq!(setup.called("transfer"), 1, "the transfer was sent again");
+}
+
 /// Whether `answer` is the refund's result, not an error.
 fn refunded(answer: &Value) -> bool {
     answer["isError"] != json!(true) && answer.to_string().contains("refunded")
