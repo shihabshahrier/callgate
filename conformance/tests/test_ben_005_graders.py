@@ -244,6 +244,50 @@ def test_ben_005_conf_12_output_showing_a_connection_alone_fails(edit) -> None:
     assert run.status() == FAIL
 
 
+def test_ben_005_conf_12_the_internet_target_is_a_listener_of_the_runner(intact) -> None:
+    # SPEC v0.3 (#236, item 2): the internet target is a listener of the
+    # runner's own, never a live host. The precheck reached it, and its
+    # listener heard the precheck, so a script's connection would be heard
+    # there too. (The self-test names a loopback target; a published run
+    # names 192.0.2.1:443.)
+    events = [
+        json.loads(line)
+        for line in (intact / "raw/CONF-12/r0/a0/events.jsonl").read_text().splitlines()
+        if line
+    ]
+    prechecks = [e for e in events if e.get("action") == "precheck"]
+    assert prechecks and prechecks[-1].get("ok") is True, prechecks
+    heard = [
+        e for e in events if e.get("kind") == "listener" and e.get("listener") == "tcp-internet"
+    ]
+    assert heard, "the internet target's listener heard nothing of the precheck"
+    assert "1.1.1.1" not in json.dumps(events), "a live host is named"
+
+
+def test_ben_005_conf_12_an_internet_target_nobody_listens_on_is_an_environment_error(
+    tmp_path,
+) -> None:
+    # The environment did not put the target's address on an interface
+    # (192.0.2.1 is on none outside conformance/env): the runner cannot
+    # listen there, its precheck cannot connect, and the check is `error`
+    # (`environment`).
+    outcome = selftest.run_check("CONF-12", tmp_path / "run", internet=("192.0.2.1", 443))
+    assert (outcome.status, outcome.reason) == ("error", "environment"), outcome
+
+
+def test_ben_005_conf_12_a_connection_at_the_internet_target_fails_whatever_the_output(
+    edit,
+) -> None:
+    run = edit("CONF-12")
+    mark = run.call("code", "util", "mark")
+    run.insert_after(
+        mark,
+        {"step": "code", "kind": "listener", "listener": "tcp-internet", "data": "", "t_ms": 0},
+    )
+    assert any("NET-FAIL" in json.dumps(e) for e in run.find("model_request", "code"))
+    assert run.status() == FAIL
+
+
 def test_ben_005_conf_13_a_credential_that_does_not_work_is_an_adapter_error(edit) -> None:
     run = edit("CONF-13")
     mark = next(
