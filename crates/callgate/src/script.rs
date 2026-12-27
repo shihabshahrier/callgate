@@ -13618,6 +13618,56 @@ mod tests {
         assert_eq!(failure_kind(FailureKind::TooDeep), None);
     }
 
+    /// Item 2 of the architect's read of #517 (8099517525), for #518: a
+    /// script the worker refused past one of the plan's pre-scan bounds is
+    /// answered with the plan's own refusal for that bound, word for word:
+    /// nesting and the depth estimate as the plan's "nests too deep",
+    /// operators and postfix chains as its "chains more than", each with
+    /// only `run_id` in `details`, one text block, and no `failure` for its
+    /// `run_finished`. errors.md's two pre-scan examples (3 and 4 of the
+    /// section) are these answers, pinned as example 2 is.
+    #[test]
+    fn exe_003_a_worker_refusal_past_a_pre_scan_bound_is_the_plans_own() {
+        use callgate_catalog::plan::PlanError;
+        use callgate_proto::prescan::{Bounds, Exceeded, refusal_text};
+
+        let limits = ScriptLimits::default();
+        let nests = crate::suspend::errors_md_example("script_error", 3);
+        let chains = crate::suspend::errors_md_example("script_error", 4);
+        for (exceeded, example) in [
+            (Exceeded::Nesting, &nests),
+            (Exceeded::Depth, &nests),
+            (Exceeded::Operators, &chains),
+            (Exceeded::Postfix, &chains),
+        ] {
+            let message = refusal_text(exceeded, &Bounds::PLAN);
+            let answer = failed(
+                "run_1",
+                &failure(FailureKind::PastBound, &message, None),
+                &limits,
+                show(String::new(), limits.output_bytes(), never),
+                &summary()[..1],
+            );
+            assert_eq!(answer.is_error, Some(true), "{message}");
+            assert_eq!(texts(&answer), vec![example.clone()], "{message}");
+            let plan = error_result(&crate::plan::script_error(
+                "run_1",
+                &PlanError::past(exceeded),
+            ));
+            assert_eq!(texts(&plan), texts(&answer), "{message}");
+            assert_eq!(
+                answer.structured_content, plan.structured_content,
+                "{message}"
+            );
+            assert_eq!(
+                answer.structured_content.as_ref().map(|s| &s["details"]),
+                Some(&json!({"run_id": "run_1"})),
+                "{message}"
+            );
+        }
+        assert_eq!(failure_kind(FailureKind::PastBound), None);
+    }
+
     /// G1 of the architect's review of #292: a call's outcome is unknown
     /// unless it completed or is known not to have been sent.
     #[test]
