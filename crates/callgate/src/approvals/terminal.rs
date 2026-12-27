@@ -11,11 +11,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use callgate_journal::{ApprovalRow, SqliteStore};
+pub use callgate_journal::{Unreadable, UnreadableRequest};
 use serde_json::{Value, json};
 
 use super::answer::{AnswerForm, Verdict};
 use super::body::request_body;
-use super::{Answer, AnswerError, Approvals, decided_how};
+use super::{Answer, AnswerError, Approvals, Found};
 use crate::clock::Clock;
 use crate::config::Loaded;
 
@@ -172,6 +173,18 @@ impl Terminal {
             .collect())
     }
 
+    /// The pending requests whose rows cannot be read (#588), which
+    /// [`pending`](Self::pending) and [`shown`](Self::shown) leave out.
+    pub async fn unreadable(&self) -> Result<Vec<UnreadableRequest>, Refusal> {
+        let Some(engine) = &self.engine else {
+            return Ok(Vec::new());
+        };
+        engine
+            .unreadable(self.now_ms())
+            .await
+            .map_err(|error| Refusal::new("io_error", error.to_string()))
+    }
+
     /// Every pending request whose seals verify, to show a person: a request
     /// changed in the store is never shown (R7.1 on #241).
     pub async fn shown(&self) -> Result<Vec<Shown>, Refusal> {
@@ -196,12 +209,18 @@ impl Terminal {
     /// request keeps it, and the run that asked makes it (APP-004).
     pub async fn answer(&self, form: &AnswerForm) -> Result<(), Refusal> {
         let engine = self.engine.as_ref().ok_or_else(|| unknown(&form.id))?;
-        let row = engine
-            .row(&form.id)
-            .await
-            .map_err(|error| Refusal::new("io_error", error.to_string()))?;
-        let Some(row) = row else {
-            return Err(self.not_found(&form.id).await);
+        let row = match engine.find(&form.id).await {
+            Ok(Some(Found::Read(row))) => row,
+            Ok(Some(Found::Unreadable(_))) => {
+                return Err(match engine.to_answer(&form.id, self.now_ms()).await {
+                    Err(AnswerError::Decided(_) | AnswerError::Expired) => {
+                        self.decided(&form.id).await
+                    }
+                    _ => unreadable(&form.id),
+                });
+            }
+            Ok(None) => return Err(self.not_found(&form.id).await),
+            Err(error) => return Err(Refusal::new("io_error", error.to_string())),
         };
         form.check(&row, self.conversation_ttl)
             .map_err(|refused| Refusal::new(refused.code(), refused.message()))?;
@@ -227,6 +246,7 @@ impl Terminal {
                 ),
             )),
             Err(AnswerError::Refused(why)) => Err(Refusal::new("invalid_answer", why)),
+            Err(AnswerError::Unreadable) => Err(unreadable(&form.id)),
             Err(AnswerError::Store(error)) => Err(Refusal::new("io_error", error.to_string())),
         }
     }
@@ -273,11 +293,11 @@ impl Terminal {
     /// `approval_decided`, naming who decided it and through which channel.
     async fn decided(&self, id: &str) -> Refusal {
         let row = match &self.engine {
-            Some(engine) => engine.row(id).await.ok().flatten(),
+            Some(engine) => engine.find(id).await.ok().flatten(),
             None => None,
         };
         let how = match row {
-            Some(row) => decided_how(&row, self.now_ms()),
+            Some(found) => found.decided_how(self.now_ms()),
             None => "it is no longer pending".to_owned(),
         };
         Refusal::new(
@@ -285,6 +305,16 @@ impl Terminal {
             format!("approval {id} is decided already: {how}"),
         )
     }
+}
+
+/// `approval_unreadable` (#588): request `id` is pending, and its row cannot
+/// be read. The id is the one the answer named, never the row's.
+fn unreadable(id: &str) -> Refusal {
+    Refusal::new(
+        "approval_unreadable",
+        format!("approval {id} cannot be read from the store, so it takes no answer"),
+    )
+    .hint("it ends when it expires, and its call is then refused")
 }
 
 fn unknown(id: &str) -> Refusal {
@@ -350,6 +380,11 @@ fn unknown(id: &str) -> Refusal {
 ///   result it journaled for the call the run let out is in the store,
 ///   before the run's end. So a test can kill `serve` between the two
 ///   (item 2 of the architect's delta read of #466 at `b757a8dd`).
+/// - `expiry_journaling`: whoever records the end of a request whose row
+///   cannot be read (#588), once the row's state column says it ended and
+///   the run's chain was found to hold no record of it, before the record
+///   is queued. So a test can let its lease pass there and have the next
+///   claimer write the record.
 /// - `run_ending`: any claimer of a stored run (a script's replay, a plan's
 ///   continuation, a one-call send, an end of a refused run), and a live
 ///   run that has a row, right before it checks that its claim still holds

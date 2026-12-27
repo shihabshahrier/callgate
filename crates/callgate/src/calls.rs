@@ -3191,6 +3191,32 @@ impl Calls {
                 .await;
         }
         let outcome = self.gate.check(&call, &state).await;
+        // Nobody can be asked about arguments whose request the store could
+        // not keep (#588): the call is refused for them, before a request is
+        // made, and a batch's other calls go on. A resumed call asked
+        // already.
+        if let (Outcome::NeedsApproval(ticket), None, None, Some(_)) =
+            (&outcome, &planned, resume, &self.approver)
+            && let Err(refused) = crate::approvals::askable(&namespaced, call.args())
+        {
+            let error = refused.error(&format!("`{name}` was not called"));
+            let rules = ticket.decision().rules.clone();
+            log_call(
+                run_id,
+                &namespaced,
+                "ask",
+                &rules,
+                begun,
+                error.code().as_str(),
+            );
+            span.end(SpanEnd {
+                verdict: Some("ask"),
+                rules,
+                error_code: Some(error.code().as_str()),
+                ..SpanEnd::default()
+            });
+            return Started::Ended(CallEnd::Rejected(error));
+        }
         // An ask names the call that first added each label of the taint
         // the gate decided with (ruling 5 on #215).
         // An ask names the rules that ask, which a grant answers (APP-004,

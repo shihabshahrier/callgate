@@ -11,9 +11,74 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use async_trait::async_trait;
 use serde_json::{Map, Value, json};
-use sqlx::Row;
+use sqlx::sqlite::SqliteRow;
+use sqlx::{Decode, Row, Sqlite, TypeInfo, ValueRef};
 
 use crate::store::{MemoryStore, SqliteStore, StoreError, sql};
+
+/// Why a stored request's row cannot be read (#588), in the one word every
+/// lister prints and the request's `approval_invalid` record gives as its
+/// `reason`. The gate's own reasons (`callgate_gate::approvals::Invalid`)
+/// are about a row that reads, and none of them is either word.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unreadable {
+    /// Its text is no JSON, nests deeper than JSON is read, or lacks a field
+    /// or holds a wrong one.
+    Undecodable,
+    /// A column holds a value of another type than callgate writes there.
+    WrongType,
+}
+
+impl Unreadable {
+    /// Every reason.
+    pub const ALL: [Self; 2] = [Self::Undecodable, Self::WrongType];
+
+    /// `undecodable` or `wrong_type`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Undecodable => "undecodable",
+            Self::WrongType => "wrong_type",
+        }
+    }
+
+    /// The reason `word` names.
+    pub fn parse(word: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|why| why.as_str() == word)
+    }
+}
+
+/// A stored request whose row cannot be read (#588): what its columns say,
+/// and nothing of its text. It has no field of a request a person could be
+/// shown, so nobody can take one from it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnreadableRequest {
+    /// Its id, only when it has an approval id's shape: whoever changed the
+    /// row may have changed the id too.
+    pub approval_id: Option<String>,
+    /// The row's number in the table, which names it whatever its id is.
+    pub rowid: i64,
+    /// Why it cannot be read.
+    pub why: Unreadable,
+    /// Its state, from its column. A column that names no state is
+    /// [`Pending`](ApprovalState::Pending): no answer is taken for it, and
+    /// it expires.
+    pub state: ApprovalState,
+    /// Its expiry, from its column; 0, long past, when that is no time.
+    pub expires_at_ms: u64,
+}
+
+/// Whether `id` has the shape of an approval id: `apr_`, then ASCII
+/// letters, digits and `_`, at most 64 characters in all.
+fn is_approval_id(id: &str) -> bool {
+    id.len() <= 64
+        && id
+            .strip_prefix("apr_")
+            .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(is_id_byte))
+}
+
+fn is_id_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || byte == b'_'
+}
 
 /// Where an approval request stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -201,53 +266,46 @@ impl ApprovalRow {
         .to_string()
     }
 
-    fn from_json(text: &str) -> Result<Self, StoreError> {
-        let bad = || StoreError::new("an approval row in the store does not parse");
-        let value: Value = serde_json::from_str(text).map_err(|_| bad())?;
-        let text_of = |key: &str| value[key].as_str().map(str::to_owned).ok_or_else(bad);
+    /// The request `text` holds, when all of its fields are there and right.
+    /// The columns beside it say its state and expiry ([`stored_request`]),
+    /// so this is for that function and [`stored_text`] only.
+    fn from_json(text: &str) -> Result<Self, Unreadable> {
+        Self::fields(text).ok_or(Unreadable::Undecodable)
+    }
+
+    fn fields(text: &str) -> Option<Self> {
+        let value: Value = serde_json::from_str(text).ok()?;
+        let text_of = |key: &str| value[key].as_str().map(str::to_owned);
         let optional = |key: &str| value[key].as_str().map(str::to_owned);
         let items = value["items"]
-            .as_array()
-            .ok_or_else(bad)?
+            .as_array()?
             .iter()
             .map(|item| {
-                Ok(ApprovalItem {
-                    item: item["item"]
-                        .as_u64()
-                        .and_then(|n| u32::try_from(n).ok())
-                        .ok_or_else(bad)?,
-                    tool: item["tool"].as_str().ok_or_else(bad)?.to_owned(),
-                    args: item["args"].as_str().ok_or_else(bad)?.to_owned(),
-                    seal: item["seal"].as_str().ok_or_else(bad)?.to_owned(),
+                Some(ApprovalItem {
+                    item: item["item"].as_u64().and_then(|n| u32::try_from(n).ok())?,
+                    tool: item["tool"].as_str()?.to_owned(),
+                    args: item["args"].as_str()?.to_owned(),
+                    seal: item["seal"].as_str()?.to_owned(),
                     detail: item["detail"].clone(),
                     grant_expiry: GrantExpiry::from_json(&item["grant_expiry"]),
                 })
             })
-            .collect::<Result<Vec<_>, StoreError>>()?;
+            .collect::<Option<Vec<_>>>()?;
         let tokens = value["tokens"]
-            .as_object()
-            .ok_or_else(bad)?
+            .as_object()?
             .iter()
-            .map(|(item, token)| {
-                Ok((
-                    item.parse().map_err(|_| bad())?,
-                    token.as_str().ok_or_else(bad)?.to_owned(),
-                ))
-            })
-            .collect::<Result<BTreeMap<u32, String>, StoreError>>()?;
-        Ok(ApprovalRow {
+            .map(|(item, token)| Some((item.parse().ok()?, token.as_str()?.to_owned())))
+            .collect::<Option<BTreeMap<u32, String>>>()?;
+        Some(ApprovalRow {
             approval_id: text_of("approval_id")?,
             run_id: text_of("run_id")?,
             user: text_of("user")?,
             kind: text_of("kind")?,
             text: text_of("text")?,
-            created_ms: value["created_ms"].as_u64().ok_or_else(bad)?,
-            expires_at_ms: value["expires_at_ms"].as_u64().ok_or_else(bad)?,
+            created_ms: value["created_ms"].as_u64()?,
+            expires_at_ms: value["expires_at_ms"].as_u64()?,
             items,
-            state: value["state"]
-                .as_str()
-                .and_then(ApprovalState::parse)
-                .ok_or_else(bad)?,
+            state: value["state"].as_str().and_then(ApprovalState::parse)?,
             tokens,
             approver: optional("approver"),
             channel: optional("channel"),
@@ -256,13 +314,122 @@ impl ApprovalRow {
     }
 }
 
+/// The text both stores write for `row`, at the insert and at every later
+/// write of it, checked first (#588): read back, it is the same request. One
+/// that would not be is [`StoreError::unstorable`], and the caller writes
+/// nothing: neither serde_json's own key for numbers nor a value nested past
+/// what it reads gets into a row no read takes back.
+fn stored_text(row: &ApprovalRow) -> Result<String, StoreError> {
+    let text = row.to_json();
+    if ApprovalRow::from_json(&text).as_ref() == Ok(row) {
+        Ok(text)
+    } else {
+        Err(StoreError::unstorable())
+    }
+}
+
+impl ApprovalRow {
+    /// Whether the stores would take this row: what [`stored_text`] checks
+    /// at each write, for a request to be refused before anybody is asked.
+    pub fn storable(&self) -> bool {
+        stored_text(self).is_ok()
+    }
+}
+
+/// The columns [`stored_request`] reads.
+macro_rules! request_columns {
+    () => {
+        "rowid AS row_number, approval_id, state, expires_at_ms, data"
+    };
+}
+
+/// No answer and no end is stored for the row: its state is `pending`, or
+/// no state at all, which only an edit of the store writes.
+macro_rules! undecided {
+    () => {
+        "state NOT IN ('approved', 'denied', 'expired', 'closed')"
+    };
+}
+
+/// The row's expiry is at the time `$now` or before. A column that holds no
+/// integer is no time ahead, so the row is due.
+macro_rules! due {
+    ($now:literal) => {
+        concat!(
+            "(typeof(expires_at_ms) != 'integer' OR expires_at_ms <= ",
+            $now,
+            ")"
+        )
+    };
+}
+
+/// Column `name` of `row` as text, whatever it holds: never a panic on its
+/// type.
+fn text_column(row: &SqliteRow, name: &str) -> Result<String, Unreadable> {
+    let value = row.try_get_raw(name).map_err(|_| Unreadable::WrongType)?;
+    if value.is_null() || value.type_info().name() != "TEXT" {
+        return Err(Unreadable::WrongType);
+    }
+    <String as Decode<Sqlite>>::decode(value).map_err(|_| Unreadable::Undecodable)
+}
+
+/// Column `expires_at_ms` of `row`: 0 when it holds no time.
+fn expiry_column(row: &SqliteRow) -> u64 {
+    let Ok(value) = row.try_get_raw("expires_at_ms") else {
+        return 0;
+    };
+    if value.is_null() || value.type_info().name() != "INTEGER" {
+        return 0;
+    }
+    <i64 as Decode<Sqlite>>::decode(value)
+        .ok()
+        .and_then(|ms| u64::try_from(ms).ok())
+        .unwrap_or(0)
+}
+
+/// The request in `row` ([`request_columns!`]), the one way a row of the
+/// table is read. Its state and its expiry are its columns', never its
+/// text's: the compare-and-set of an answer, an expiry and a close go by the
+/// columns, so a text that says otherwise would have a waiter go round on a
+/// row nobody can change.
+fn stored_request(row: &SqliteRow) -> Result<ApprovalRow, UnreadableRequest> {
+    let id = text_column(row, "approval_id");
+    let state = text_column(row, "state")
+        .and_then(|word| ApprovalState::parse(&word).ok_or(Unreadable::Undecodable));
+    let expires_at_ms = expiry_column(row);
+    let read = || {
+        let (id, state) = (id.as_ref().map_err(|why| *why)?, state?);
+        let text = text_column(row, "data")?;
+        let mut request = ApprovalRow::from_json(&text)?;
+        if request.approval_id != *id {
+            return Err(Unreadable::Undecodable);
+        }
+        request.state = state;
+        request.expires_at_ms = expires_at_ms;
+        Ok(request)
+    };
+    read().map_err(|why| UnreadableRequest {
+        approval_id: id.ok().filter(|id| is_approval_id(id)),
+        rowid: row.try_get("row_number").unwrap_or_default(),
+        why,
+        state: state.unwrap_or(ApprovalState::Pending),
+        expires_at_ms,
+    })
+}
+
 /// Where approval requests are kept.
 #[async_trait]
 pub trait ApprovalStore: Send + Sync {
-    /// Stores a new request. An id already stored is an error.
+    /// Stores a new request. An id already stored is an error, and so is a
+    /// row that would not read back ([`StoreError::is_unstorable`], #588):
+    /// every write of a row checks that first, and one refused changes
+    /// nothing.
     async fn insert_approval(&self, row: &ApprovalRow) -> Result<(), StoreError>;
 
-    /// The request `approval_id`, if stored.
+    /// The request `approval_id`, if stored, its state and expiry as its
+    /// columns say. A row that cannot be read is the error whose
+    /// [`unreadable`](StoreError::unreadable) says so, from its columns
+    /// alone (#588).
     async fn approval(&self, approval_id: &str) -> Result<Option<ApprovalRow>, StoreError>;
 
     /// Stores `decided` (the request with its new state and answer) in
@@ -331,7 +498,10 @@ pub trait ApprovalStore: Send + Sync {
     /// or before, made expired by compare-and-set and returned as stored
     /// now. A decided request, or one not due yet, is left as it is: `None`.
     /// Only the process whose call waits for the request expires it, so no
-    /// process writes into another's run (APP-005).
+    /// process writes into another's run (APP-005). A row that cannot be
+    /// read expires by its columns too, its text left as it is, and there is
+    /// no request to return: `None`, and [`approval`](Self::approval) then
+    /// says `expired` (#588).
     async fn expire_approval(
         &self,
         approval_id: &str,
@@ -342,7 +512,8 @@ pub trait ApprovalStore: Send + Sync {
     /// [`Closed`](ApprovalState::Closed) at `now_ms` by compare-and-set,
     /// whatever its expiry, and returned as stored now. A decided request is left as it is: `None`. For a run
     /// that ended with no decision on it, under that run's claim (#462): its
-    /// other requests can do nothing, so no person is shown them.
+    /// other requests can do nothing, so no person is shown them. A row that
+    /// cannot be read is closed by its columns, as an expiry is: `None`.
     async fn close_approval(
         &self,
         approval_id: &str,
@@ -351,8 +522,20 @@ pub trait ApprovalStore: Send + Sync {
 
     /// Every request pending and unexpired at `now_ms`, oldest first (by
     /// when it was made, then its id): what `callgate approvals list`
-    /// shows (APP-005).
+    /// shows (APP-005). A row that cannot be read hides no other: it is one
+    /// of [`unreadable_approvals`](Self::unreadable_approvals).
     async fn pending_approvals(&self, now_ms: u64) -> Result<Vec<ApprovalRow>, StoreError>;
+
+    /// The rows [`pending_approvals`](Self::pending_approvals) leaves out
+    /// because they cannot be read, pending and unexpired at `now_ms` by
+    /// their columns, in the table's order (#588). A store that keeps no
+    /// text, such as the one in memory, has none.
+    async fn unreadable_approvals(
+        &self,
+        _now_ms: u64,
+    ) -> Result<Vec<UnreadableRequest>, StoreError> {
+        Ok(Vec::new())
+    }
 
     /// Counts a failure of `channel` for request `approval_id` (APP-005,
     /// #350), at once: only while the request is pending, and while the
@@ -431,6 +614,7 @@ impl ApprovalStore for MemoryStore {
                 row.approval_id
             )));
         }
+        stored_text(row)?;
         approvals.rows.insert(row.approval_id.clone(), row.clone());
         Ok(())
     }
@@ -444,6 +628,7 @@ impl ApprovalStore for MemoryStore {
         decided: &ApprovalRow,
         now_ms: u64,
     ) -> Result<bool, StoreError> {
+        stored_text(decided)?;
         let mut approvals = self.approvals();
         match approvals.rows.get_mut(&decided.approval_id) {
             Some(row) if row.state == ApprovalState::Pending && row.expires_at_ms > now_ms => {
@@ -519,17 +704,24 @@ impl ApprovalStore for MemoryStore {
     ) -> Result<Option<GrantExpiry>, StoreError> {
         // One lock, the approvals', held from the read to the write.
         let mut approvals = self.approvals();
-        Ok(approvals
+        let Some(row) = approvals
             .rows
             .get_mut(approval_id)
             .filter(|row| row.state == ApprovalState::Approved)
-            .and_then(|row| row.items.iter_mut().find(|stored| stored.item == item))
-            .map(|stored| {
-                stored
-                    .grant_expiry
-                    .get_or_insert_with(|| sealed.clone())
-                    .clone()
-            }))
+        else {
+            return Ok(None);
+        };
+        let mut changed = row.clone();
+        let Some(stored) = changed.items.iter_mut().find(|stored| stored.item == item) else {
+            return Ok(None);
+        };
+        if let Some(earlier) = &stored.grant_expiry {
+            return Ok(Some(earlier.clone()));
+        }
+        stored.grant_expiry = Some(sealed.clone());
+        stored_text(&changed)?;
+        *row = changed;
+        Ok(Some(sealed.clone()))
     }
 
     async fn expire_approval(
@@ -678,7 +870,7 @@ pub(crate) async fn insert_approval_on(
     .bind(&row.approval_id)
     .bind(row.state.as_str())
     .bind(millis(row.expires_at_ms)?)
-    .bind(row.to_json())
+    .bind(stored_text(row)?)
     .execute(&mut *connection)
     .await
     .map_err(sql)?;
@@ -687,6 +879,91 @@ pub(crate) async fn insert_approval_on(
 
 fn millis(ms: u64) -> Result<i64, StoreError> {
     i64::try_from(ms).map_err(|_| StoreError::new("a time past what SQLite holds"))
+}
+
+impl SqliteStore {
+    /// Ends request `approval_id` as `ended`, expired or closed, at
+    /// `now_ms`, when `select` (its id at `?1`, the time at `?2`) finds it:
+    /// its state's column always, and its text with it when that reads. The
+    /// request as stored now, or `None`: not found, or a row that cannot be
+    /// read, which its columns alone end (#588).
+    async fn end_request(
+        &self,
+        select: &'static str,
+        approval_id: &str,
+        ended: ApprovalState,
+        now_ms: u64,
+    ) -> Result<Option<ApprovalRow>, StoreError> {
+        let _turn = self.write_turn().await?;
+        // `BEGIN IMMEDIATE` takes the write lock before the read. A deferred
+        // transaction that reads first cannot take it after another
+        // connection writes meanwhile (`SQLITE_BUSY`, which the busy
+        // timeout does not wait out), so of many requests expiring at once
+        // some were left pending (found by #350's 20 sessions). The lock is
+        // held to the write, so what was read is what is changed.
+        let mut transaction = self
+            .pool()
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(sql)?;
+        let found = sqlx::query(select)
+            .bind(approval_id)
+            .bind(millis(now_ms)?)
+            .fetch_optional(&mut *transaction)
+            .await
+            .map_err(sql)?;
+        let Some(found) = found else {
+            return Ok(None);
+        };
+        let row = match stored_request(&found) {
+            Ok(mut row) => {
+                row.state = ended;
+                row.decided_ms = Some(now_ms);
+                sqlx::query("UPDATE approvals SET state = ?1, data = ?2 WHERE approval_id = ?3")
+                    .bind(ended.as_str())
+                    .bind(stored_text(&row)?)
+                    .bind(approval_id)
+                    .execute(&mut *transaction)
+                    .await
+                    .map_err(sql)?;
+                Some(row)
+            }
+            Err(_) => {
+                sqlx::query("UPDATE approvals SET state = ?1 WHERE approval_id = ?2")
+                    .bind(ended.as_str())
+                    .bind(approval_id)
+                    .execute(&mut *transaction)
+                    .await
+                    .map_err(sql)?;
+                None
+            }
+        };
+        transaction.commit().await.map_err(sql)?;
+        Ok(row)
+    }
+
+    /// Every row undecided and not due at `now_ms` by its columns, in the
+    /// table's order, each read on its own: one that cannot be read hides no
+    /// other.
+    async fn open_requests(
+        &self,
+        now_ms: u64,
+    ) -> Result<Vec<Result<ApprovalRow, UnreadableRequest>>, StoreError> {
+        let rows = sqlx::query(concat!(
+            "SELECT ",
+            request_columns!(),
+            " FROM approvals WHERE ",
+            undecided!(),
+            " AND NOT ",
+            due!("?1"),
+            " ORDER BY rowid"
+        ))
+        .bind(millis(now_ms)?)
+        .fetch_all(self.pool())
+        .await
+        .map_err(sql)?;
+        Ok(rows.iter().map(stored_request).collect())
+    }
 }
 
 #[async_trait]
@@ -698,12 +975,16 @@ impl ApprovalStore for SqliteStore {
     }
 
     async fn approval(&self, approval_id: &str) -> Result<Option<ApprovalRow>, StoreError> {
-        let row = sqlx::query("SELECT data FROM approvals WHERE approval_id = ?1")
-            .bind(approval_id)
-            .fetch_optional(self.pool())
-            .await
-            .map_err(sql)?;
-        row.map(|row| ApprovalRow::from_json(&row.get::<String, _>("data")))
+        let row = sqlx::query(concat!(
+            "SELECT ",
+            request_columns!(),
+            " FROM approvals WHERE approval_id = ?1"
+        ))
+        .bind(approval_id)
+        .fetch_optional(self.pool())
+        .await
+        .map_err(sql)?;
+        row.map(|row| stored_request(&row).map_err(StoreError::unreadable_request))
             .transpose()
     }
 
@@ -712,13 +993,15 @@ impl ApprovalStore for SqliteStore {
         decided: &ApprovalRow,
         now_ms: u64,
     ) -> Result<bool, StoreError> {
+        let text = stored_text(decided)?;
         let _turn = self.write_turn().await?;
-        let done = sqlx::query(
+        let done = sqlx::query(concat!(
             "UPDATE approvals SET state = ?1, data = ?2
-             WHERE approval_id = ?3 AND state = 'pending' AND expires_at_ms > ?4",
-        )
+             WHERE approval_id = ?3 AND state = 'pending' AND NOT ",
+            due!("?4")
+        ))
         .bind(decided.state.as_str())
-        .bind(decided.to_json())
+        .bind(text)
         .bind(&decided.approval_id)
         .bind(millis(now_ms)?)
         .execute(self.pool())
@@ -822,16 +1105,19 @@ impl ApprovalStore for SqliteStore {
             .begin_with("BEGIN IMMEDIATE")
             .await
             .map_err(sql)?;
-        let found =
-            sqlx::query("SELECT data FROM approvals WHERE approval_id = ?1 AND state = 'approved'")
-                .bind(approval_id)
-                .fetch_optional(&mut *transaction)
-                .await
-                .map_err(sql)?;
+        let found = sqlx::query(concat!(
+            "SELECT ",
+            request_columns!(),
+            " FROM approvals WHERE approval_id = ?1 AND state = 'approved'"
+        ))
+        .bind(approval_id)
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(sql)?;
         let Some(found) = found else {
             return Ok(None);
         };
-        let mut row = ApprovalRow::from_json(&found.get::<String, _>("data"))?;
+        let mut row = stored_request(&found).map_err(StoreError::unreadable_request)?;
         let Some(stored) = row.items.iter_mut().find(|stored| stored.item == item) else {
             return Ok(None);
         };
@@ -840,7 +1126,7 @@ impl ApprovalStore for SqliteStore {
         }
         stored.grant_expiry = Some(sealed.clone());
         sqlx::query("UPDATE approvals SET data = ?1 WHERE approval_id = ?2")
-            .bind(row.to_json())
+            .bind(stored_text(&row)?)
             .bind(approval_id)
             .execute(&mut *transaction)
             .await
@@ -854,44 +1140,20 @@ impl ApprovalStore for SqliteStore {
         approval_id: &str,
         now_ms: u64,
     ) -> Result<Option<ApprovalRow>, StoreError> {
-        let _turn = self.write_turn().await?;
-        // `BEGIN IMMEDIATE` takes the write lock before the read. A deferred
-        // transaction that reads first cannot take it after another
-        // connection writes meanwhile (`SQLITE_BUSY`, which the busy
-        // timeout does not wait out), so of many requests expiring at once
-        // some were left pending (found by #350's 20 sessions).
-        let mut transaction = self
-            .pool()
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(sql)?;
-        let due = sqlx::query(
-            "SELECT data FROM approvals
-             WHERE approval_id = ?1 AND state = 'pending' AND expires_at_ms <= ?2",
+        self.end_request(
+            concat!(
+                "SELECT ",
+                request_columns!(),
+                " FROM approvals WHERE approval_id = ?1 AND ",
+                undecided!(),
+                " AND ",
+                due!("?2")
+            ),
+            approval_id,
+            ApprovalState::Expired,
+            now_ms,
         )
-        .bind(approval_id)
-        .bind(millis(now_ms)?)
-        .fetch_optional(&mut *transaction)
         .await
-        .map_err(sql)?;
-        let Some(due) = due else {
-            return Ok(None);
-        };
-        let mut row = ApprovalRow::from_json(&due.get::<String, _>("data"))?;
-        row.state = ApprovalState::Expired;
-        row.decided_ms = Some(now_ms);
-        let done = sqlx::query(
-            "UPDATE approvals SET state = 'expired', data = ?1
-             WHERE approval_id = ?2 AND state = 'pending'",
-        )
-        .bind(row.to_json())
-        .bind(&row.approval_id)
-        .execute(&mut *transaction)
-        .await
-        .map_err(sql)?;
-        transaction.commit().await.map_err(sql)?;
-        // Decided meanwhile: it stays as it was decided.
-        Ok((done.rows_affected() == 1).then_some(row))
     }
 
     async fn close_approval(
@@ -899,54 +1161,42 @@ impl ApprovalStore for SqliteStore {
         approval_id: &str,
         now_ms: u64,
     ) -> Result<Option<ApprovalRow>, StoreError> {
-        let _turn = self.write_turn().await?;
-        // `BEGIN IMMEDIATE`, as `expire_approval`: the write lock before
-        // the read.
-        let mut transaction = self
-            .pool()
-            .begin_with("BEGIN IMMEDIATE")
-            .await
-            .map_err(sql)?;
-        let pending =
-            sqlx::query("SELECT data FROM approvals WHERE approval_id = ?1 AND state = 'pending'")
-                .bind(approval_id)
-                .fetch_optional(&mut *transaction)
-                .await
-                .map_err(sql)?;
-        let Some(pending) = pending else {
-            return Ok(None);
-        };
-        let mut row = ApprovalRow::from_json(&pending.get::<String, _>("data"))?;
-        row.state = ApprovalState::Closed;
-        row.decided_ms = Some(now_ms);
-        let done = sqlx::query(
-            "UPDATE approvals SET state = 'closed', data = ?1
-             WHERE approval_id = ?2 AND state = 'pending'",
+        // Whatever its expiry: `?2` is bound and compared with nothing.
+        self.end_request(
+            concat!(
+                "SELECT ",
+                request_columns!(),
+                " FROM approvals WHERE approval_id = ?1 AND ?2 IS NOT NULL AND ",
+                undecided!()
+            ),
+            approval_id,
+            ApprovalState::Closed,
+            now_ms,
         )
-        .bind(row.to_json())
-        .bind(&row.approval_id)
-        .execute(&mut *transaction)
         .await
-        .map_err(sql)?;
-        transaction.commit().await.map_err(sql)?;
-        // Decided meanwhile: it stays as it was decided.
-        Ok((done.rows_affected() == 1).then_some(row))
     }
 
     async fn pending_approvals(&self, now_ms: u64) -> Result<Vec<ApprovalRow>, StoreError> {
-        let rows = sqlx::query(
-            "SELECT data FROM approvals WHERE state = 'pending' AND expires_at_ms > ?1",
-        )
-        .bind(millis(now_ms)?)
-        .fetch_all(self.pool())
-        .await
-        .map_err(sql)?;
-        let mut pending = rows
-            .iter()
-            .map(|row| ApprovalRow::from_json(&row.get::<String, _>("data")))
-            .collect::<Result<Vec<_>, StoreError>>()?;
+        let mut pending: Vec<ApprovalRow> = self
+            .open_requests(now_ms)
+            .await?
+            .into_iter()
+            .filter_map(Result::ok)
+            .collect();
         pending.sort_by(|a, b| (a.created_ms, &a.approval_id).cmp(&(b.created_ms, &b.approval_id)));
         Ok(pending)
+    }
+
+    async fn unreadable_approvals(
+        &self,
+        now_ms: u64,
+    ) -> Result<Vec<UnreadableRequest>, StoreError> {
+        Ok(self
+            .open_requests(now_ms)
+            .await?
+            .into_iter()
+            .filter_map(Result::err)
+            .collect())
     }
 
     async fn note_delivery_failure(

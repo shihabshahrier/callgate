@@ -288,6 +288,14 @@ An answer named an approval request there is none of: through the MCP channel, a
 unknown_approval: There is no approval request with that id, so this answer was not taken. The request may be from another callgate store. Answer the request through the channel that showed it.
 ```
 
+### approval_unreadable
+
+An answer came for a pending approval request whose row in the store cannot be read: it is damaged, or another build wrote it (#588; data.md, "Approvals"). The answer was not taken, through any channel. The request ends when it expires, and its call is then refused with `approval_expired`; an answer after that gets `approval_decided`. `callgate approvals list` names each such request and exits `1` with this code on stderr. Nothing of the row's text is shown.
+
+```text
+approval_unreadable: The approval request cannot be read from callgate's store, so this answer was not taken. The request's row in the store is damaged. It ends when it expires, and its call is then refused. Do not answer it again; tell the user that `callgate approvals list` names it.
+```
+
 ## Tools
 
 ### invalid_arguments
@@ -304,6 +312,16 @@ invalid_arguments: `svc__find` was not called: its arguments do not match its in
 
 ```text
 invalid_arguments: `svc__ring` was not called: its arguments nest 17 deep, too deep to check against its input schema. callgate checks a call's arguments only while their depth times the schema's objects and arrays (4096) is at most 65536. Pass the arguments with less nesting, as the tool's schema (`get_tool`) shows them, and call it again.
+```
+
+A call that needs a person's approval is also refused, before anyone is asked, when its request could not be stored and read back (#588; data.md, "Approvals"): its arguments nest more than 123 deep, or their text does not read back as the same value. The first message gives the depth and the bound, the second names no cause, and neither holds anything of the arguments. A plan with such a site is refused whole, and its script does not run.
+
+```text
+invalid_arguments: `svc.refund` was not called: the arguments for `svc.refund` nest 124 deep, too deep to ask a person about. A call that needs a person's approval may have arguments that nest at most 123 deep. Pass simpler arguments, with less nesting, or ask the user.
+```
+
+```text
+invalid_arguments: `svc.refund` was not called: the arguments cannot be stored and read back unchanged, so nobody was asked about them. A call that needs a person's approval is stored until it is answered. Pass simpler arguments, with less nesting, or ask the user.
 ```
 
 ### tool_schema_invalid

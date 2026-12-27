@@ -1370,9 +1370,10 @@ impl Suspensions {
         requests: &[ApprovalRow],
         plan: bool,
         held: Option<&Held>,
-    ) -> Result<Option<StoredAs>, String> {
+    ) -> Result<Option<StoredAs>, StoreError> {
+        let failed = |error: &dyn std::fmt::Display| StoreError::new(error.to_string());
         let Some((first, also)) = waits.split_first() else {
-            return Err("a stored run waits on no call".to_owned());
+            return Err(StoreError::new("a stored run waits on no call"));
         };
         // The results the run made so far go through the journal's queue:
         // stored before the run is, so a resume finds them (data.md,
@@ -1383,7 +1384,7 @@ impl Suspensions {
         self.journal
             .flush_leaving()
             .await
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| failed(&error))?;
         let stored = Stored {
             snapshot: snapshot.clone(),
             approval_id: first.approval_id.clone(),
@@ -1391,11 +1392,11 @@ impl Suspensions {
             also: also.to_vec(),
             plan,
         };
-        let bytes = serde_json::to_vec(&stored).map_err(|error| error.to_string())?;
+        let bytes = serde_json::to_vec(&stored).map_err(|error| failed(&error))?;
         let sealed = self
             .key
             .seal_state(&snapshot.run_id, &snapshot.user, &bytes)
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| failed(&error))?;
         // Its run may run until its wall-time deadline at the latest: what
         // is left of its wall time, plus the short wait, which does not
         // count against it (N2 of the re-check of #291), plus a claim's
@@ -1457,8 +1458,7 @@ impl Suspensions {
         let stored = self
             .store
             .store_waiting(&row, script.as_ref(), requests)
-            .await
-            .map_err(|error| error.to_string())?;
+            .await?;
         if let Some(leaving) = leaving {
             leaving.answered(stored);
         }
@@ -1953,6 +1953,14 @@ impl<'a> Suspend<'a> {
             .await
             .map_err(|error| {
                 tracing::warn!(run_id = %self.snapshot.run_id, error = %error, "a run waiting for approval could not be stored");
+                if error.is_unstorable() {
+                    // The store's own check of a request's row, the last
+                    // line of #588: the arguments are refused, and the
+                    // store did not fail.
+                    return crate::approvals::ArgumentsRefused::Unstorable
+                        .error("The run stopped before it asked for approval")
+                        .details(json!({"run_id": self.snapshot.run_id}));
+                }
                 not_stored(&self.snapshot.run_id)
             })?;
         let is_stored = stored.is_some();

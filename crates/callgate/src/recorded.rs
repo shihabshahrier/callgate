@@ -55,7 +55,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use callgate_exec::ToolOutcome;
 use callgate_gate::approvals::Taint;
 use callgate_journal::{
-    Entry, EntryKind, Journal, Replayed, ResultRecord, RunEnd, RunFinished, verify_chain,
+    Entry, EntryKind, Journal, Replayed, ResultRecord, RunEnd, RunFinished, Unreadable,
+    verify_chain,
 };
 use callgate_proto::errors::{ErrorCode, ModelError};
 use serde_json::{Value, json};
@@ -157,12 +158,28 @@ impl Chain {
     /// architect's read of #419's `c361954f`): a claimer that stopped after
     /// it claimed a run may or may not have got its records stored.
     pub(crate) fn approvals(&self) -> BTreeSet<String> {
-        self.entries
-            .iter()
-            .filter(|entry| entry.kind == EntryKind::Approval)
-            .filter_map(|entry| entry.data["approval_id"].as_str().map(str::to_owned))
-            .collect()
+        requests_recorded(&self.entries)
     }
+}
+
+/// The requests whose decision or expiry chain `entries` holds, by id: the
+/// one reader of it, for every claimer that asks whether a request's record
+/// was written. It is the `approval` record, or, for a request whose row
+/// could not be read, the `approval_invalid` one whose reason says that
+/// (#588). An `approval_invalid` for any other reason is about a token or a
+/// seal, and ends no request.
+pub(crate) fn requests_recorded(entries: &[Entry]) -> BTreeSet<String> {
+    entries
+        .iter()
+        .filter(|entry| match entry.kind {
+            EntryKind::Approval => true,
+            EntryKind::ApprovalInvalid => entry.data["reason"]
+                .as_str()
+                .is_some_and(|word| Unreadable::parse(word).is_some()),
+            _ => false,
+        })
+        .filter_map(|entry| entry.data["approval_id"].as_str().map(str::to_owned))
+        .collect()
 }
 
 /// What [`read_chain`] finds.
@@ -283,18 +300,13 @@ impl Recorded {
         let mut sizes = BTreeMap::new();
         let mut decided_at = BTreeMap::new();
         let mut taint: Vec<(usize, Taint)> = Vec::new();
-        let mut approvals = BTreeSet::new();
+        let approvals = requests_recorded(&entries);
         let mut add = |at: usize, label: &str, tool: &str, run_id: Option<&str>| {
             if !taint.iter().any(|(_, had)| had.label == label) {
                 taint.push((at, Taint::call(label, tool, run_id.map(str::to_owned))));
             }
         };
         for (at, entry) in entries.iter().enumerate() {
-            if entry.kind == EntryKind::Approval
-                && let Some(approval_id) = entry.data["approval_id"].as_str()
-            {
-                approvals.insert(approval_id.to_owned());
-            }
             let Some(seq) = entry.data["sequence"].as_u64() else {
                 continue;
             };
@@ -363,8 +375,8 @@ impl Recorded {
         }
     }
 
-    /// Whether the run's chain holds an `approval` record of request
-    /// `approval_id` (H of the architect's read of #419's `c361954f`).
+    /// Whether the run's chain holds the record of request `approval_id`
+    /// ([`requests_recorded`]) (H of the architect's read of #419's `c361954f`).
     pub(crate) fn holds_approval(&self, approval_id: &str) -> bool {
         self.approvals.contains(approval_id)
     }

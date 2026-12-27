@@ -152,9 +152,11 @@ pub(crate) const ALL: &[&str] = &[
     OUTPUT_MISSING,
     OUTPUT_REDACTED,
     // `approvals`' own (`callgate::terminal::Refusal`, APP-005): no request
-    // has the id, it is decided already, the answer is refused.
+    // has the id, it is decided already, its row cannot be read, the answer
+    // is refused.
     "unknown_approval",
     "approval_decided",
+    "approval_unreadable",
     "invalid_answer",
     VALUE_ON_COMMAND_LINE,
     EMPTY_VALUE,

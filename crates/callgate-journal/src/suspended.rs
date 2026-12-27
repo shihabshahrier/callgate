@@ -829,6 +829,9 @@ impl SuspendedStore for MemoryStore {
         if !may_store(rows.get(&row.run_id), row) {
             return Ok(false);
         }
+        if !approvals.iter().all(|approval| approval.storable()) {
+            return Err(StoreError::unstorable());
+        }
         rows.insert(row.run_id.clone(), unclaimed_row(row));
         if let Some(script) = script {
             scripts.insert(script.run_id.clone(), script.clone());
