@@ -91,8 +91,9 @@ pub(crate) fn violations(source: &str) -> Vec<(usize, String)> {
     // result given a name on a `select!` arm is known a window later.
     let joined: Vec<String> = lines
         .iter()
-        .filter(|line| is_join_site(line, &handles))
-        .flat_map(|line| result_names(line))
+        .enumerate()
+        .filter(|(_, line)| is_join_site(line, &handles))
+        .flat_map(|(at, _)| result_names_at(&lines, at))
         .collect();
     let mut found = Vec::new();
     for (at, line) in lines.iter().enumerate() {
@@ -113,7 +114,7 @@ pub(crate) fn violations(source: &str) -> Vec<(usize, String)> {
             let trimmed = line.trim_start();
             let joins = offset == 0 || is_join_site(line, &handles) || mentions(line, &results);
             if joins {
-                results.extend(result_names(line));
+                results.extend(result_names_at(&lines, at + offset));
             }
             if trimmed.starts_with("match ") || line.contains("= match ") {
                 matched_join = joins;
@@ -308,11 +309,26 @@ fn result_names(line: &str) -> Vec<String> {
             if !rest[at..].starts_with("::") {
                 names.extend(last_ident(&rest[..at]));
             }
-            rest = &rest[at + 1..].trim_start_matches(':');
+            rest = rest[at + 1..].trim_start_matches(':');
         }
     }
     names.retain(|name| is_ident(name) && name != "mut");
     names
+}
+
+/// [`result_names`] of `lines[at]`, but none for a `let` whose statement
+/// ends with `?`: that `?` took the `JoinError` off, so the name holds the
+/// task's own output (#385, on #562's fix for the secrets backend's open).
+fn result_names_at(lines: &[&str], at: usize) -> Vec<String> {
+    let line = lines[at];
+    let ends_with_try = lines[at..]
+        .iter()
+        .find(|line| line.trim_end().ends_with(';'))
+        .is_some_and(|end| end.trim_end().ends_with("?;"));
+    if line.trim_start().starts_with("let ") && ends_with_try {
+        return Vec::new();
+    }
+    result_names(line)
 }
 
 /// Whether `line` names any of `names` as a whole word.
