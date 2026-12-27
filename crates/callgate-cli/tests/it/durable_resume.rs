@@ -2129,6 +2129,32 @@ fn owner_nothing(path: &Path) {
     let _ = path;
 }
 
+/// Stops (SIGSTOP) process `pid` while this test holds the journal's write
+/// lock, so the process is never stopped inside a write. A process stopped
+/// holding SQLite's write lock keeps every other writer out (`database is
+/// locked`), the approvals CLI included.
+#[cfg(unix)]
+async fn stop_between_writes(setup: &Setup, pid: u32) {
+    use sqlx::Connection as _;
+    let mut connection = sqlx::sqlite::SqliteConnection::connect_with(
+        &sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(setup.path().join("journal.db"))
+            .busy_timeout(Duration::from_secs(30)),
+    )
+    .await
+    .expect("open the store");
+    sqlx::query("BEGIN IMMEDIATE")
+        .execute(&mut connection)
+        .await
+        .expect("the write lock");
+    signal(pid, "STOP");
+    sqlx::query("ROLLBACK")
+        .execute(&mut connection)
+        .await
+        .expect("let the write lock go");
+    connection.close().await.expect("close the store");
+}
+
 /// Sends `signal` (`STOP`, `KILL`) to process `pid`.
 #[cfg(unix)]
 fn signal(pid: u32, signal: &str) {
@@ -2156,7 +2182,7 @@ async fn app_006_589_a_stopped_serve_keeps_its_rows_held_until_the_bound() {
     setup.approve_plan().await;
     let (approval, run_id) = setup.one_pending().await;
     let pid = a_child.id().expect("A's pid");
-    signal(pid, "STOP");
+    stop_between_writes(&setup, pid).await;
 
     let (child, client) = setup.serve(&[]).await;
     setup.approve(&approval);
@@ -2456,7 +2482,7 @@ async fn app_006_589_left_over_lock_files_go_at_start_a_bounded_number_and_never
     #[cfg(unix)]
     {
         assert_eq!(inode(), a_inode, "A's file was made again");
-        signal(a_child.id().expect("A's pid"), "STOP");
+        stop_between_writes(&setup, a_child.id().expect("A's pid")).await;
         setup.approve(&approval);
         let (child, client) = setup.serve(&[]).await;
         let other = resume(&client, &run_id).await;
@@ -2726,7 +2752,7 @@ async fn app_006_589_a_run_stored_again_by_its_taker_names_its_taker() {
     #[cfg(unix)]
     {
         let pid = b_child.id().expect("B's pid");
-        signal(pid, "STOP");
+        stop_between_writes(&setup, pid).await;
         setup.approve(&second);
         let (child, client) = setup.serve(&[]).await;
         let other = resume(&client, &run_id).await;
