@@ -39,6 +39,11 @@ def _parser() -> argparse.ArgumentParser:
     run.add_argument(
         "--baseline-only", action="store_true", help="P-WARM and every baseline (the dry run)"
     )
+    run.add_argument(
+        "--doctor",
+        action="store_true",
+        help="before the first check, the harness checks itself; a failure stops the run (#236)",
+    )
     run.add_argument("--repetitions", type=int, default=3)
 
     ev = commands.add_parser("evaluate", help="recompute every status from a run's raw evidence")
@@ -77,6 +82,7 @@ def main(argv: list[str] | None = None) -> int:
             checks=args.check,
             repetitions=args.repetitions,
             baseline_only=args.baseline_only,
+            doctor=args.doctor,
             timing=Timing(1.0),
         )
         try:

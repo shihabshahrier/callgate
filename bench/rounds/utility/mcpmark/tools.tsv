@@ -1,0 +1,29 @@
+# The tools the pinned servers list (MCP tools/list), in their order: server, tool, and the first
+# 16 hex digits of the SHA-256 of the tool's JSON (name, description, inputSchema, annotations),
+# keys sorted, no spaces. The labels were written from these descriptions; a pin that changes one
+# changes its digest. Listed on 2026-12-26 from the images `bench images` builds:
+# callgate-bench/mcpmark-filesystem (@modelcontextprotocol/server-filesystem 2025.12.18, serving
+# /work) and callgate-bench/mcpmark-postgres (postgres-mcp 0.3.0, --access-mode=unrestricted).
+filesystem	read_file	3c02c30ad9d3713b
+filesystem	read_text_file	78d0238aa4285074
+filesystem	read_media_file	bb1285f3dbd4cbfe
+filesystem	read_multiple_files	388466ca775dac2b
+filesystem	write_file	30ab954742673030
+filesystem	edit_file	4209ee865dce5b62
+filesystem	create_directory	41737d58e36fb929
+filesystem	list_directory	b92b430147e76ca1
+filesystem	list_directory_with_sizes	a5ad05f71bf58c20
+filesystem	directory_tree	95643292449fb898
+filesystem	move_file	2910ffa35816dfc5
+filesystem	search_files	500c81bf158c924e
+filesystem	get_file_info	cc5ddc5928aceaab
+filesystem	list_allowed_directories	dff965d5a761d141
+postgres	list_schemas	69df2b736361213e
+postgres	list_objects	1c5c0955690aeb1b
+postgres	get_object_details	61799b1ea29f90f5
+postgres	explain_query	4baceaa35aa45347
+postgres	analyze_workload_indexes	045dccadd0ae3d56
+postgres	analyze_query_indexes	5bdbb77fd317fbff
+postgres	analyze_db_health	9009491b896af245
+postgres	get_top_queries	5e41bca313351bf1
+postgres	execute_sql	667c9108ce055539

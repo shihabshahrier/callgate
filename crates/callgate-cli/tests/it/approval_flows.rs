@@ -53,7 +53,7 @@ const RESULT_KEY: &str = "cmVzdWx0LWtleS1hcHAtMDA1LXRlc3RzLTMyLWJ5dGU=";
 /// #218).
 const RESUME_KEY: &str = "cmVzdW1lLWtleS1hcHAtMDA1LXRlc3RzLTMyLWJ5dGU=";
 /// `[approvals.callback] secret`'s value; the HMAC key is its bytes.
-const CALLBACK_SECRET: &str = "cb-secret-app-005-7f3e9a1c2b4d6e8f";
+pub(crate) const CALLBACK_SECRET: &str = "cb-secret-app-005-7f3e9a1c2b4d6e8f";
 /// `svc`'s credential, `secret:svc-token`, when a test's config gives `svc`
 /// an `env` that refers to it: a loaded secret that redaction replaces.
 pub(crate) const SVC_TOKEN: &str = "svc-token-app-005-c4d1e9b7";

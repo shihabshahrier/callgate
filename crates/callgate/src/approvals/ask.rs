@@ -335,6 +335,16 @@ pub(crate) struct Approver {
     pub(crate) sent_out_stage: Mutex<Option<(Arc<Notify>, Arc<Notify>)>>,
 }
 
+/// Takes back the request handed to `client` with no live wait (#405)
+/// when `at_once`, as its call goes on with the request's answer after
+/// all, its run not stored: the channel then gives the client the call's
+/// result, and does not wait for a teardown that will not come.
+fn take_back(client: Option<&CallContext>, at_once: bool) {
+    if at_once && let Some(input) = client.and_then(CallContext::input) {
+        input.send_replace(None);
+    }
+}
+
 impl Approver {
     /// Asks through `engine`'s store, journaling to `journal`.
     pub(crate) fn new(engine: Arc<Approvals>, journal: Arc<Journal>) -> Self {
@@ -524,8 +534,9 @@ impl Approver {
         // A stored run's `requestState` resumes it (Q3 on #280), on any
         // `serve` of the store.
         let registered = self.register(&approval_id);
+        let at_once = ask.suspend.as_ref().is_some_and(Suspend::stores_at_once);
         let (delivery, elicitation) =
-            self.send_out(&pending, ask.client, ask.suspend.is_some(), true);
+            self.send_out(&pending, ask.client, ask.suspend.is_some(), true, at_once);
         self.sent_out().await;
         let live = ask.suspend.as_ref().map(Suspend::live_wait);
         let end = self.waited(&registered, live.as_ref(), ask.client).await;
@@ -603,6 +614,7 @@ impl Approver {
                         expires_at_ms,
                     };
                 }
+                take_back(ask.client, at_once);
                 match self.act(&row, &call).await {
                     Some(answered) => answered,
                     None => {
@@ -729,10 +741,11 @@ impl Approver {
             .iter()
             .map(|pending| self.register(&pending.approval_id))
             .collect();
+        let at_once = suspend.stores_at_once();
         let sent: Vec<_> = pendings
             .iter()
             .enumerate()
-            .map(|(index, pending)| self.send_out(pending, client, true, index == 0))
+            .map(|(index, pending)| self.send_out(pending, client, true, index == 0, at_once))
             .collect();
         self.sent_out().await;
         let live = suspend.live_wait();
@@ -745,7 +758,7 @@ impl Approver {
                 && let (Some(_), Some(client)) = (&self.mcp, client)
                 && matches!(client.ask(), Some(ClientAsk::InputRequired))
             {
-                self.ask_input(pending, client, true);
+                self.ask_input(pending, client, true, at_once);
             }
             ends.push(self.waited(&registered[index], Some(&live), client).await);
         }
@@ -797,6 +810,7 @@ impl Approver {
                 .collect();
             return EachWaited::Suspended { each, open };
         }
+        take_back(client, at_once);
         let mut answers = Vec::with_capacity(asks.len());
         for ((ask, end), (approval_id, _)) in asks.iter().zip(ends).zip(&each) {
             let call = Called {
@@ -845,13 +859,16 @@ impl Approver {
     /// Sends request `pending` out through the channels that push it, each
     /// until its guard drops; a 2026-07-28 client's `requestState` resumes
     /// the run when it is `resumable`. Such a client, which holds one
-    /// request at a time, is handed this one now only when `hand` is set.
+    /// request at a time, is handed this one now only when `hand` is set,
+    /// and told the run waits only once its row is free when `at_once`:
+    /// the run is stored with no live wait (#405).
     fn send_out(
         self: &Arc<Self>,
         pending: &Pending,
         client: Option<&CallContext>,
         resumable: bool,
         hand: bool,
+        at_once: bool,
     ) -> (Option<AbortOnDrop>, Option<NotifyOnDrop>) {
         // The channels that push the request show the row as it was sealed,
         // never one read back (finding 9 of the review of #273).
@@ -883,7 +900,7 @@ impl Approver {
                     elicitation = Some(NotifyOnDrop(decided));
                 }
                 Some(ClientAsk::InputRequired) if hand => {
-                    self.ask_input(pending, client, resumable);
+                    self.ask_input(pending, client, resumable, at_once);
                 }
                 Some(ClientAsk::InputRequired) => {}
                 None => {}
@@ -894,13 +911,19 @@ impl Approver {
 
     /// Hands request `pending` to `client`'s call, a 2026-07-28 client's,
     /// to return as `input_required`. Never waits on the client: a request
-    /// no retry took is replaced (finding 1 of the review of #273).
-    fn ask_input(&self, pending: &Pending, client: &CallContext, resumable: bool) {
+    /// no retry took is replaced (finding 1 of the review of #273). When
+    /// `at_once`, the run is stored waiting on it with no live wait, and
+    /// the call says so first: the channel returns the request only once
+    /// the call has ended, its row free (#405).
+    fn ask_input(&self, pending: &Pending, client: &CallContext, resumable: bool, at_once: bool) {
         if let (Some(input), Some(asked)) =
             (client.input(), self.input_required(&pending.row, resumable))
         {
             if let Some(mcp) = &self.mcp {
                 mcp.handed(&pending.row);
+            }
+            if at_once && let Some(stored) = client.stored_waits() {
+                stored.at_once(&pending.approval_id);
             }
             input.send_replace(Some(asked));
         }
@@ -1026,7 +1049,8 @@ impl Approver {
         let approval_id = pending.approval_id.clone();
         let expires_at_ms = pending.row.expires_at_ms;
         let registered = self.register(&approval_id);
-        let (delivery, elicitation) = self.send_out(&pending, ask.client, false, true);
+        let at_once = ask.suspend.as_ref().is_some_and(Suspend::stores_at_once);
+        let (delivery, elicitation) = self.send_out(&pending, ask.client, false, true, at_once);
         self.sent_out().await;
         let live = ask.suspend.as_ref().map(Suspend::live_wait);
         let (end, here) = self
@@ -1091,6 +1115,7 @@ impl Approver {
                         return PlanAnswer::Unavailable;
                     }
                 }
+                take_back(ask.client, at_once);
                 self.engine
                     .journal_decided(&row, self.engine.now_ms())
                     .await;
@@ -1340,7 +1365,7 @@ impl Approver {
         // The test stage `approval_journaled`, for the claimer that
         // journaled it (C of the review at `d3c445c1`).
         if journaled {
-            crate::script::approval_journaled(&self.journal).await;
+            crate::script::approval_journaled(&self.journal, run_id).await;
         }
         true
     }
@@ -1412,7 +1437,7 @@ impl Approver {
         // decide the call again (M2 of #503).
         #[cfg(feature = "test-hooks")]
         {
-            if self.journal.flush().await.is_ok() {
+            if self.journal.flush_run(run_id).await.is_ok() {
                 super::terminal::hold_if_asked("refusal_journaled").await;
             }
         }

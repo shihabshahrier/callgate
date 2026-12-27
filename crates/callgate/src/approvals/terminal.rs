@@ -435,16 +435,9 @@ fn unknown(id: &str) -> Refusal {
 /// `CALLGATE_TEST_` string.
 #[cfg(feature = "test-hooks")]
 pub async fn hold_if_asked(stage: &str) {
-    let Ok(named) = std::env::var("CALLGATE_TEST_STORE") else {
+    let Some(dir) = asked_to_hold(stage) else {
         return;
     };
-    let Some((stages, dir)) = callgate_journal::hold::named_hold(&named) else {
-        return;
-    };
-    if !stages.split(',').any(|named| named == stage) {
-        return;
-    }
-    let dir = std::path::Path::new(dir);
     let release = dir.join(format!("{stage}-release"));
     if std::fs::write(dir.join(format!("{stage}-held")), b"").is_err() {
         return;
@@ -455,6 +448,19 @@ pub async fn hold_if_asked(stage: &str) {
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+/// The directory [`hold_if_asked`] holds `stage` in, when the variable
+/// names that stage: for a stage that waits for the store before it holds,
+/// and must not when nobody asked.
+#[cfg(feature = "test-hooks")]
+pub(crate) fn asked_to_hold(stage: &str) -> Option<std::path::PathBuf> {
+    let named = std::env::var("CALLGATE_TEST_STORE").ok()?;
+    let (stages, dir) = callgate_journal::hold::named_hold(&named)?;
+    stages
+        .split(',')
+        .any(|named| named == stage)
+        .then(|| std::path::PathBuf::from(dir))
 }
 
 /// [`hold_if_asked`] in a build without test hooks: nothing.

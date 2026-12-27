@@ -218,7 +218,7 @@ A call made again in its conversation (a direct or passthrough call, #390), when
 journal_error: callgate could not read the stored runs of this conversation, so this call was not made: a run of it may be waiting already, and making it again could repeat what it did. The same call joins its waiting run once the store can be read. Try again later; if it keeps failing, tell the user the journal is unavailable.
 ```
 
-A stored run one of whose approval requests has no row in the approvals store (an outside edit, or a store partly restored) is not resumed (#462). `resume_run`, a `requestState` retry (on any `serve`, the one whose call asked included), the same script or call sent again and `serve`'s sweep all end it with `journal_error`, whatever its other requests say: nothing is replayed, and none of its remaining calls is sent. Its other requests still pending are closed. `details` is `{"run_id", "cause": "request_missing"}`. The sweep answers nobody, so this answer is kept for the first caller, as an expiry is, and later ones get it from the journal; an `unknown_outcome` it ended the run with instead is kept for every caller. A run that some process may still run, or that another claim holds, is not ended: each of them answers `run_resuming` until it may be. A run whose chain holds an end already is never replayed: it answers with that end and journals nothing. An `approval_denied`, an `approval_expired` or this answer is given again; for an end of any other kind the answer is `unknown_outcome` when the run let a call out, and otherwise `unknown_run`, the stored run removed. The run ends with this answer only when its chain proves that nothing is out: every call a script's run let out has a known result, and a one-call run let out no call. Any other run answers `unknown_outcome` instead, at the lowest call that is not settled so. A request a person already decided keeps its `approval` record, and a denial counts. A request closed by an earlier claimer whose end was not stored is neither journaled nor counted by the next one. A chain that is read but does not verify ends the run with the `journal_error` for a broken journal instead, once, unless it already shows an end. A request or chain that cannot be read ends nothing: the answer is `journal_error`, "callgate could not read the stored run, so it did not resume it.", and the run is left for a later try.
+A stored run one of whose approval requests has no row in the approvals store (an outside edit, or a store partly restored) is not resumed (#462). `resume_run`, a `requestState` retry (on any `serve`, the one whose call asked included), the same script or call sent again and `serve`'s sweep all end it with `journal_error`, whatever its other requests say: nothing is replayed, and none of its remaining calls is sent. Its other requests still pending are closed. `details` is `{"run_id", "cause": "request_missing"}`. The sweep answers nobody, so this answer is kept for the first caller, as an expiry is, and later ones get it from the journal; an `unknown_outcome` it ended the run with instead is kept for every caller. A run that some process may still run, or that another claim holds, is not ended: each of them answers `run_resuming` until it may be. A run whose chain holds an end already is never replayed: it answers with that end and journals nothing. An `approval_denied`, an `approval_expired` or this answer is given again; for an end of any other kind the answer is `unknown_outcome` when the run let a call out, and otherwise `unknown_run`, the stored run removed. The run ends with this answer only when its chain proves that nothing is out: every call a script's run let out has a known result, and a one-call run let out no call. Any other run answers `unknown_outcome` instead, at the lowest call that is not settled so, or `result_not_kept` (below) at a call before it whose payload was not kept. A request a person already decided keeps its `approval` record, and a denial counts. A request closed by an earlier claimer whose end was not stored is neither journaled nor counted by the next one. A chain that is read but does not verify ends the run with the `journal_error` for a broken journal instead, once, unless it already shows an end. A request or chain that cannot be read ends nothing: the answer is `journal_error`, "callgate could not read the stored run, so it did not resume it.", and the run is left for a later try.
 
 ```text
 journal_error: callgate could not find an approval request of the stored run, so the run stopped. A stored run whose approval request is not in the store is never resumed, and none of its remaining calls is sent. Tell the user an approval request of this run is missing from the store.
@@ -228,6 +228,18 @@ A plan's answer (APP-001, #397) whose record callgate could not store or read ba
 
 ```text
 journal_error: callgate could not store the record of the plan's answer, read it back, or count it, so it did not go on with the run or end it. A plan's answer counts, and its run goes on or ends, only once its record is stored and the answer counted. Try again later; if it keeps failing, tell the user the journal is unavailable.
+```
+
+A script refused before it ran (a certain deny or a protected path, APP-001) whose `site_refused` records callgate could not store ends with `journal_error`, not `denied` (#510). The script did not run, and the refusal does not count toward `[limits] denials_per_conversation`. `details` is `{"run_id"}`:
+
+```text
+journal_error: callgate could not store the record of the calls that refused the script, so the run stopped before the script ran. A script is refused by the policy only with what refused it in the journal, and none of its calls was sent. Try again later; if it keeps failing, tell the user the journal is unavailable.
+```
+
+A script's stored run that reaches a call whose result is in the journal, and whose payload was not kept, stops there (#493). The call ended, so it gets no second result in the journal, and it is not sent again. The answer does not say why the payload is missing: callgate stopped between the two writes, the payload could not be stored, or the result passed `run_results_mb`. The run ends the same way when its approval request has no row, in place of `request_missing`, unless a call before that one has no known outcome (`unknown_outcome`). `details` is `{"run_id", "seq", "tool", "cause": "result_not_kept"}`, and every later caller gets the same answer once it is kept. Such a run answers [`unknown_outcome`](#unknown_outcome) instead when it is found past its request's expiry, or when its end was stored and its answer was not kept (callgate stopped between the two):
+
+```text
+journal_error: `shop.refunds_issue` (call #4) ended, but what it returned was not kept, so the run stopped. callgate never sends a call twice, and it cannot go on without what this one returned. Ask the user to check what `shop.refunds_issue` did before you run the script again: that would make the call again.
 ```
 
 ### unknown_outcome
@@ -408,6 +420,12 @@ It also answers a script, a `resume_run` or a `requestState` retry's replay that
 executor_unavailable: callgate is stopping, so the script did not start. Nothing ran and nothing was sent. Try again once callgate is running again.
 ```
 
+It also answers a script whose tool calls could not be read before it runs (#567): `serve` reads only a few scripts' plans at once (runtime.md, "Parsing stacks"), and no slot was free, or the read did not end, within the type check's bound, the smaller of 10 s and `wall_ms`. Nothing ran and nothing was sent, and the run ends `failed`; the same script may be run again. A read that waits or reads when `serve` begins to stop gets the text above. `details` holds `run_id`.
+
+```text
+executor_unavailable: callgate is reading as many scripts as it reads at once, so the script did not start. Nothing ran and nothing was sent. Run the script again.
+```
+
 ### type_error
 
 The script was refused before it ran (EXE-005): a call to a tool does not match the tool's stub, the same stub the script would have run with. Only calls to tools are checked: an unknown tool, an unknown, missing or mistyped argument, or a positional argument (tools take keyword arguments only). A bare tool name called as a function names the call to make instead. The text names the first mistake by line, counted from line 1 of the script as sent, and the parameters the tool expects (as many of the first 16 as fit, and how many more); its reason and next step are always whole, and when a mistake's words do not fit in what is left, they are what is cut, naming the argument at fault once (A-4 of the delta read of #251); `details` holds `run_id`, `line`, `column`, `tool`, and `errors`, every mistake as `{"line", "column", "message"}` for as many as fit in 4,096 bytes, with `errors_total`. The checker counts at most 10,000 distinct mistakes, keeping a hash of each: past that, `errors_total` is 10,001 and `errors_total_at_least` is `true` (D-4 of the delta read of #251). No call was made.
@@ -443,6 +461,22 @@ Submitting this script again starts a new run and repeats these calls.
 script_error: The script failed at line 2: ZeroDivisionError: division by zero. It raised an exception that it did not catch. Fix the script and run it again; what it printed before is below.
 ```
 
+A script that reaches the worker without a plan (no approval channel, or a stored run replayed) has its syntax tree measured there first, against the plan's own bound: one deeper than 22,000 levels is not run (#495). Its answer is the plan's refusal, with the depth the worker measured in the first sentence: `details` hold only `run_id`, with no second or third text block, and its `run_finished` records no `failure`, as the plan's does:
+
+```text
+script_error: The script was not run: it nests too deep: its syntax tree is 22001 levels deep, more than 22000. Every script's tool calls are read before it runs, and this one cannot be read. Split the work into smaller, simpler scripts.
+```
+
+Before it parses a script, the worker runs the plan's own token pre-scan, at the plan's bounds (#518). So a script with no plan is refused for what the plan refuses: more than 200 levels of brackets and blocks, a statement that chains more than 10,000 operators or 10,000 attributes, calls and subscripts, or a tree the scan finds deeper than 22,000 levels. The answer is the plan's own, word for word, as for the depth above:
+
+```text
+script_error: The script was not run: it nests too deep: more than 200 levels of brackets and blocks, or a syntax tree more than 22000 levels deep. Every script's tool calls are read before it runs, and this one cannot be read. Split the work into smaller, simpler scripts.
+```
+
+```text
+script_error: The script was not run: one of its statements chains more than 10000 operators. Every script's tool calls are read before it runs, and this one cannot be read. Split the work into smaller, simpler scripts.
+```
+
 ### limit_exceeded
 
 The script hit one of its run's limits (EXE-003) and callgate stopped it. The message names the limit and the configured value it passed (`wall_ms`, `cpu_ms`, `memory_mb`, `calls_per_run`, `recursion`, `run_results_mb`, the 16 MiB output cap, the 8 MiB message size, or for suspensions `calls_per_run` + 1000). For `run_results_mb` (DAT-002), it also names the call whose result passed the limit: that result never reached the script, and no later call was made. In an `asyncio.gather`, the calls gathered with it go out together, so some may have been made already and may have run: the message then says so instead (K5 of the review of #285). `details` and the second text block are as for `script_error`; the second block holds what the script printed, cut at `output_kb`. Every limit but `recursion` is final: catching its error in the script does not save the run. A script may catch `RecursionError`, as in CPython (#126), so a `recursion` answer says the error was not caught.
@@ -459,10 +493,10 @@ limit_exceeded: The script was stopped: its tool results passed 64 MiB (`run_res
 limit_exceeded: The script was stopped: its tool results passed 64 MiB (`run_results_mb`) at call 3 (`repo.get_file`), whose result did not reach the script; no call was made after it, but calls gathered with it were made already and may have run. It hit one of its run's limits, so callgate stopped it; catching the error does not save a run. Do less in one script: fewer calls, smaller values, or print only what you need.
 ```
 
-A script longer than 1 MiB (1,048,576 bytes of `execute_code`'s `code` as UTF-8, after JSON decoding) gets this code before it runs (#486): before its plan preview and before any worker, so none of its tool calls is made. The limit is `script_bytes`, and it is not a setting. The message names it, its value and the script's size. `details` holds `run_id`, `limit` (`script_bytes`), `limit_bytes` and `script_bytes`, and the answer has no second or third block, since nothing ran. The run is journaled as a script whose plan is refused is: `run_started`, with the script cut at 1 MiB, then `run_finished` `failed` with this code.
+A script longer than 64 KiB (65,536 bytes of `execute_code`'s `code` as UTF-8, after JSON decoding) gets this code before it runs (#486, #580): before its plan preview and before any worker, so none of its tool calls is made. The limit is `script_bytes`, and it is not a setting: the parser's stack and memory are proven at it. The message names it, its value and the script's size, and says that larger data goes to a tool directly. `details` holds `run_id`, `limit` (`script_bytes`), `limit_bytes` and `script_bytes`, and the answer has no second or third block, since nothing ran. The run is journaled as a script whose plan is refused is: `run_started`, with the script cut at 64 KiB, then `run_finished` `failed` with this code.
 
 ```text
-limit_exceeded: The script was not run: it is 1048577 bytes, more than the 1048576 bytes (1 MiB) a script may have (`script_bytes`). callgate refuses a script this long before it reads its tool calls or runs any of it; the limit is not a setting. Send a shorter script: keep large data out of its text, or split the work into several scripts.
+limit_exceeded: The script was not run: it is 65537 bytes, more than the 65536 bytes (64 KiB) a script may have (`script_bytes`). callgate refuses a script this long before it reads its tool calls or runs any of it; the limit is not a setting. Send a shorter script: pass larger data to a tool directly, not in the script's text, or split the work into several scripts.
 ```
 
 ### unknown_handle
@@ -505,7 +539,7 @@ run_resuming: Run run_01JDA8Z0J5V3Q2F6K9M4N7P1R8's call was not sent from here: 
 run_resuming: Run run_01JDA8Z0J5V3Q2F6K9M4N7P1R8's call was not sent from here: another resume holds it, or this one ran out of time to send it. A call that waited for approval is sent by one resume at a time, and only within a bounded time of being claimed, so it is never sent twice. Make the same call again to get its result.
 ```
 
-It also answers a run that some process may still run: its own process, between the run's start and its end or suspension, or the process that stored it, until the row's `live_until_ms` (data.md, "Suspended runs"). Such a run is neither resumed nor ended from here, whatever its requests say (F2 of the re-check of #291 at `fc0021d5`). `retry_after_ms` is then the short wait, or the time left before `live_until_ms` when that is sooner. A `requestState` retry gets the same text when its call, in the process that took the retry, gave up its wait for good and has not ended within `suspending_wait`, `[journal] write_timeout` plus 5 seconds, of doing so (#429; interface.md, the `requestState` bullet). A call gives up for good past its short wait, when its run or its plan was claimed elsewhere, or when `serve` stops. The request is decided or has expired by then: by this retry's answer, by an earlier retry's, or on another channel. `retry_after_ms` is that wait, and the same state again goes on with the run once the call has ended.
+It also answers a run that some process may still run: its own process, between the run's start and its end or suspension, or the process that stored it, until the row's `live_until_ms` (data.md, "Suspended runs"). Such a run is neither resumed nor ended from here, whatever its requests say (F2 of the re-check of #291 at `fc0021d5`). `retry_after_ms` is then the short wait, or the time left before `live_until_ms` when that is sooner. It means that another retry, a resume or the run's own process has the run: never the teardown of the answer the client has just got. `approval_pending`, and `input_required` for a run stored with no live wait, go out only once the run's row is free (#405; interface.md, "The MCP channel"). The exceptions are a teardown past its 10 s limit, which `serve` logs, and a live short wait, whose `input_required` asks while the run still runs. A `requestState` retry gets the same text when its call, in the process that took the retry, gave up its wait for good and has not ended within `suspending_wait`, `[journal] write_timeout` plus 5 seconds, of doing so (#429; interface.md, the `requestState` bullet). A call gives up for good past its short wait, when its run or its plan was claimed elsewhere, or when `serve` stops. The request is decided or has expired by then: by this retry's answer, by an earlier retry's, or on another channel. `retry_after_ms` is that wait, and the same state again goes on with the run once the call has ended.
 
 ```text
 run_resuming: Run run_01JDA8Z0J5V3Q2F6K9M4N7P1R8 is still running in a callgate process. A run that still runs is not resumed or ended from here; nothing more was sent from here. Call `resume_run` with run_id "run_01JDA8Z0J5V3Q2F6K9M4N7P1R8" again in 5 seconds to get its result.
@@ -521,6 +555,12 @@ A script's resume that had no worker within 60 seconds of its claim did not star
 
 ```text
 run_resuming: Run run_01JDA8Z0J5V3Q2F6K9M4N7P1R8 was not resumed: no worker was free to run it in time. A resumed run starts only within a bounded time of being claimed, so it never runs past its claim; nothing was run or sent from here. Call `resume_run` with run_id "run_01JDA8Z0J5V3Q2F6K9M4N7P1R8" again to get its result.
+```
+
+A plan taken up again, by a stored run's resume or by a plan's `requestState` retry, has its script's plan read again before it goes on, in one of `serve`'s few plan read slots (#567). When no slot was free, or the read did not end, within the type check's bound, nothing was run or sent, and the answer is the same: a stored run's claim is ended at once, with its records stored first, so `retry_after_ms` is 0 and the next resume may claim it; were that not possible, `retry_after_ms` is the time left on the claim. A plan's retry is told to make the same call again. Once `serve` has begun to stop, the answer is `executor_unavailable` ("callgate is stopping, so the run was not resumed.").
+
+```text
+run_resuming: Run run_01JDA8Z0J5V3Q2F6K9M4N7P1R8 was not resumed: its script could not be read again in time. A run's plan is read again before it goes on, and callgate reads only a few scripts at once; nothing was run or sent from here. Call `resume_run` with run_id "run_01JDA8Z0J5V3Q2F6K9M4N7P1R8" again to get its result.
 ```
 
 ## Downstream servers

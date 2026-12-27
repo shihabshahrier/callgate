@@ -63,19 +63,23 @@ pub const MAX_NODES: usize = 1_000_000;
 /// Most operators, and most postfix operations, an expression may chain,
 /// summed over the brackets open around them (`callgate_proto::prescan`).
 pub const MAX_CHAIN: usize = 10_000;
-/// The stack of the thread a script is parsed, walked and dropped on.
-pub const STACK_BYTES: usize = 64 * 1024 * 1024;
+/// The stack of the thread a script is parsed, walked and dropped on: every
+/// parser's, sized from the token bound (`callgate_proto::STACK_BYTES`,
+/// #567).
+pub const STACK_BYTES: usize = callgate_proto::STACK_BYTES;
 /// Deepest syntax tree the extractor walks, as
-/// [`callgate_proto::tree::measure`] counts it (#486). The tests that
-/// carry the bound are in `plan/depth_tests.rs`, run in the debug and the
-/// release profile: `app_001_valid_python_is_refused_by_its_real_depth_past_max_depth`,
+/// [`callgate_proto::tree::measure`] counts it (#486): the one bound of
+/// `callgate_proto::tree`, which the script worker reads too (#495). The
+/// tests that carry it here are in `plan/depth_tests.rs`, run in the debug
+/// and the release profile:
+/// `app_001_valid_python_is_refused_by_its_real_depth_past_max_depth`,
 /// the `app_001_every_…_is_walked_at_max_depth` tests,
 /// `app_001_format_specs_and_t_strings_are_walked_at_max_depth` and
 /// `app_001_statements_nest_as_deep_as_a_script_can_indent_them_and_are_walked`.
 /// Together they walk every kind of node that holds others on the
 /// extractor's thread at one step under this depth, within
 /// [`STACK_BYTES`], and refuse it one step over.
-pub const MAX_DEPTH: usize = 22_000;
+pub use callgate_proto::tree::MAX_DEPTH;
 /// Most characters of an expression a dynamic argument shows. The request
 /// cuts it there once the text is redacted, so a cut never leaves part of
 /// a secret (finding 3 of the review of #288).
@@ -269,6 +273,33 @@ pub enum PlanError {
     TooManySites,
     /// It has more than [`MAX_NODES`] syntax nodes.
     TooLarge,
+    /// It has more tokens than [`callgate_proto::MAX_TOKENS`] (#567). No
+    /// script within [`callgate_proto::MAX_SCRIPT_BYTES`] gets here: such a
+    /// script holds at most `MAX_SCRIPT_BYTES + MAX_SCRIPT_BYTES / 3 + 4`
+    /// tokens. It stays so that [`PlanError::past`] answers every bound of
+    /// the scan, whose token count still holds a server's stub section
+    /// (the architect's ruling 8110750378 on #580, as amended by
+    /// 8110955972).
+    TooManyTokens,
+    /// It is longer than [`callgate_proto::MAX_SCRIPT_BYTES`]: refused
+    /// before any lexer runs (ruling 8110750378 on #580). The host refuses
+    /// such a script first, with `limit_exceeded`, so a model sees this only
+    /// if a caller skipped that.
+    TooManyBytes,
+}
+
+impl PlanError {
+    /// The plan's refusal of a script past the pre-scan's bound `exceeded`:
+    /// what the extractor answers, and what the host answers when a worker
+    /// refused the script for it (#518).
+    pub fn past(exceeded: Exceeded) -> PlanError {
+        match exceeded {
+            Exceeded::Nesting | Exceeded::Depth => PlanError::TooDeep,
+            Exceeded::Operators | Exceeded::Postfix => PlanError::TooLong,
+            Exceeded::Tokens => PlanError::TooManyTokens,
+            Exceeded::Bytes => PlanError::TooManyBytes,
+        }
+    }
 }
 
 impl std::fmt::Display for PlanError {
@@ -290,45 +321,99 @@ impl std::fmt::Display for PlanError {
             ),
             Self::TooManySites => write!(f, "it has more than {MAX_SITES} tool calls"),
             Self::TooLarge => write!(f, "it has more than {MAX_NODES} syntax nodes"),
+            Self::TooManyTokens => {
+                write!(f, "it has more than {} tokens", callgate_proto::MAX_TOKENS)
+            }
+            Self::TooManyBytes => write!(
+                f,
+                "it is longer than {} bytes",
+                callgate_proto::MAX_SCRIPT_BYTES
+            ),
         }
     }
 }
 
 impl std::error::Error for PlanError {}
 
-/// The plan of `source`, a script that can call `tools`. Parsed, walked and
-/// dropped on a thread of its own with a [`STACK_BYTES`] stack.
-pub fn extract(source: &str, tools: &Tools) -> Result<Plan, PlanError> {
-    extract_within(source, tools, &Bounds::PLAN)
-}
-
-/// [`extract`] with the scan at `bounds`: the plan's own in every caller
-/// but the tests, which raise them to reach the measured bound alone.
-fn extract_within(source: &str, tools: &Tools, bounds: &Bounds) -> Result<Plan, PlanError> {
-    prescan_at(source, bounds)?;
+/// The plan of `source`, a script that can call `tools`, or why it has
+/// none; `Err` when the plan thread could not start, which says nothing of
+/// the script (finding 2 of the second read of #580, and the architect's
+/// ruling 8110750378 on it). A script longer than
+/// [`callgate_proto::MAX_SCRIPT_BYTES`] is refused first, before any lexer
+/// runs, whatever the caller checked: the plan thread's stack and memory
+/// rest on that bound (the same ruling). Then it is scanned, an early exit,
+/// and parsed, walked and dropped on a thread of its own with a
+/// [`STACK_BYTES`] stack.
+pub fn read(source: &str, tools: &Tools) -> Result<Result<Plan, PlanError>, Unstarted> {
+    if let Err(refused) = callgate_proto::prescan::within_bytes(source)
+        .map_err(PlanError::past)
+        .and_then(|()| prescan_at(source, &Bounds::PLAN))
+    {
+        return Ok(Err(refused));
+    }
     on_plan_thread(source, tools)
 }
 
+/// [`read`] for the tests, the fuzz targets and the examples: a plan
+/// thread that cannot start panics here, where `serve` answers that the
+/// script was not read.
+pub fn extract(source: &str, tools: &Tools) -> Result<Plan, PlanError> {
+    read(source, tools).unwrap_or_else(|unstarted| panic!("{unstarted}"))
+}
+
+/// A plan thread that could not start: the system refused its stack or
+/// the thread. It says nothing of the script, which was not read, and the
+/// same script may be read again (ruling 8110750378 on #580). Its text is
+/// the system's error, which holds nothing of the script.
+#[derive(Debug)]
+pub struct Unstarted(std::io::Error);
+
+impl std::fmt::Display for Unstarted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the plan thread could not start: {}", self.0)
+    }
+}
+
+impl std::error::Error for Unstarted {}
+
+/// The extractor below its byte bound, for the tests: the scan at
+/// `bounds`, then the plan thread, with no byte check. It reaches the
+/// walk's own bounds, and the scan's, with texts the byte bound refuses
+/// first since #580 (the architect's ruling 8110750378): a script within
+/// 64 KiB holds neither 1,000,000 syntax nodes nor 100,000 tokens, and few
+/// of the shapes that chain 10,000 operators. With the scan's bounds
+/// raised it reaches the measured depth bound alone. A plan thread that
+/// cannot start panics.
+#[cfg(test)]
+fn extract_within(source: &str, tools: &Tools, bounds: &Bounds) -> Result<Plan, PlanError> {
+    prescan_at(source, bounds)?;
+    on_plan_thread(source, tools).unwrap_or_else(|unstarted| panic!("{unstarted}"))
+}
+
 /// [`extract_here`] on the extractor's own thread, past the scan.
-fn on_plan_thread(source: &str, tools: &Tools) -> Result<Plan, PlanError> {
+///
+/// The tree never leaves this thread (condition 1 of the ruling on #567's
+/// design note): the parse, the walk, the measure and every drop of the
+/// tree, of a partial tree on a syntax error and of anything that owns a
+/// subtree, happen on it, and its stack holds the most tokens a script
+/// within the byte bound just checked can have. What crosses back is the
+/// plan, or a [`PlanError`], which holds no tree; or [`Unstarted`], when
+/// the thread could not start (its stack could not be mapped, say), which
+/// is no answer about the script.
+fn on_plan_thread(source: &str, tools: &Tools) -> Result<Result<Plan, PlanError>, Unstarted> {
     std::thread::scope(|scope| {
-        std::thread::Builder::new()
+        let thread = std::thread::Builder::new()
             .name("callgate-plan".into())
             .stack_size(STACK_BYTES)
             .spawn_scoped(scope, || extract_here(source, tools))
-            .map_err(|error| PlanError::Syntax {
+            .map_err(Unstarted)?;
+        Ok(thread.join().unwrap_or_else(|_| {
+            Err(PlanError::Syntax {
                 line: 1,
                 column: 1,
-                message: format!("cannot start the extractor: {error}"),
-            })?
-            .join()
-            .unwrap_or_else(|_| {
-                Err(PlanError::Syntax {
-                    line: 1,
-                    column: 1,
-                    message: "the extractor stopped".into(),
-                })
+                message: "the extractor stopped".into(),
             })
+        }))
     })
 }
 
@@ -345,13 +430,7 @@ fn prescan(source: &str) -> Result<(), PlanError> {
 /// refused (fail closed). A cheap first refusal, not a guarantee: the
 /// tree's depth is measured after the parse (#486).
 fn prescan_at(source: &str, bounds: &Bounds) -> Result<(), PlanError> {
-    match callgate_proto::prescan::prescan(source, bounds) {
-        Ok(()) => Ok(()),
-        Err(Exceeded::Nesting | Exceeded::Depth) => Err(PlanError::TooDeep),
-        Err(Exceeded::Operators | Exceeded::Postfix) => Err(PlanError::TooLong),
-        // Never under the plan's bounds, which count no tokens.
-        Err(Exceeded::Tokens) => Err(PlanError::TooLong),
-    }
+    callgate_proto::prescan::prescan(source, bounds).map_err(PlanError::past)
 }
 
 // The plan's bounds, as the scanner holds them, are this module's.
@@ -360,6 +439,8 @@ const _: () = assert!(
         && Bounds::PLAN.operators == MAX_CHAIN
         && Bounds::PLAN.postfix == MAX_CHAIN
         && Bounds::PLAN.depth == MAX_DEPTH
+        && Bounds::PLAN.tokens == callgate_proto::MAX_TOKENS
+        && Bounds::TYPE_CHECK.tokens == callgate_proto::MAX_TOKENS
 );
 
 /// [`extract`]'s work, on its own thread. The tree is measured before its
@@ -1191,6 +1272,9 @@ fn number_value(number: &Number, negative: bool) -> Option<Value> {
 mod depth_tests;
 
 #[cfg(test)]
+mod token_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
@@ -1411,26 +1495,39 @@ mod tests {
         blocks.push_str(&" ".repeat(201));
         blocks.push_str("pass\n");
         assert_eq!(extract(&blocks, &tools), Err(PlanError::TooDeep));
+        // 10,000 sites of `shop.get_order` are past the byte bound (#580),
+        // which refuses them first; below it, the walk's own count.
         let many: String = (0..=MAX_SITES)
             .map(|i| format!("shop.get_order(order='o-{i}')\n"))
             .collect();
-        assert_eq!(extract(&many, &tools), Err(PlanError::TooManySites));
+        assert_eq!(extract(&many, &tools), Err(PlanError::TooManyBytes));
+        assert_eq!(
+            extract_within(&many, &tools, &Bounds::PLAN),
+            Err(PlanError::TooManySites)
+        );
         let enough: String = (0..MAX_SITES)
             .map(|i| format!("shop.get_order(order='o-{i}')\n"))
             .collect();
         assert_eq!(
-            extract(&enough, &tools).map(|p| p.sites.len()),
+            extract_within(&enough, &tools, &Bounds::PLAN).map(|p| p.sites.len()),
             Ok(MAX_SITES)
         );
     }
 
     /// More than [`MAX_NODES`] syntax nodes is an error (finding 11 of the
     /// review of #288): one tuple of that many names, within every other
-    /// bound.
+    /// bound of the walk. It is past the byte bound too (#580), so through
+    /// [`extract`] it is refused by its length before any lexer runs; below
+    /// the byte bound with the scan's bounds raised ([`RAISED`]), the
+    /// walk's own count refuses it.
     #[test]
     fn app_001_more_than_max_nodes_is_an_error() {
         let wide = format!("x = ({})\n", "a,".repeat(MAX_NODES + 1));
-        assert_eq!(extract(&wide, &shop()), Err(PlanError::TooLarge));
+        assert_eq!(extract(&wide, &shop()), Err(PlanError::TooManyBytes));
+        assert_eq!(
+            extract_within(&wide, &shop(), &RAISED),
+            Err(PlanError::TooLarge)
+        );
     }
 
     /// A name bound again keeps what it was bound to before (finding 11 of
@@ -1458,10 +1555,13 @@ mod tests {
 
     /// Hostile shapes that would overflow a walk's or a drop's stack
     /// without the chain bound: each is refused, or extracted, and never
-    /// crashes.
+    /// crashes. Some are past the byte bound (#580), which refuses them by
+    /// their length first, so the scan's chain bound and the walk are read
+    /// below it ([`extract_within`] at the plan's bounds).
     #[test]
     fn app_001_deep_trees_never_overflow_the_stack() {
         let tools = shop();
+        let extract = |code: &str, tools: &Tools| extract_within(code, tools, &Bounds::PLAN);
         let unary = format!("x = {}1\n", "-".repeat(MAX_CHAIN + 1));
         assert_eq!(extract(&unary, &tools), Err(PlanError::TooLong));
         let sum = format!("x = 1{}\n", " + 1".repeat(MAX_CHAIN + 1));
@@ -1543,22 +1643,29 @@ mod tests {
         }
     }
 
-    /// D3 (condition 3 of the ruling): a flat list of 20,000 items is not
-    /// deep, so it is not `TooLong` any more: its plan is extracted, in
-    /// bounded time.
+    /// D3 (condition 3 of the ruling): a flat list is not deep, so it is
+    /// not `TooLong` any more: its plan is extracted, in bounded time. Each
+    /// item is an operator (`a+1`), more of them than the chain bound, and
+    /// the list fills the byte bound (#580; 20,000 items of `a + 1` at
+    /// 1 MiB before it).
     #[test]
-    fn app_001_a_flat_list_of_20000_items_is_extracted() {
+    fn app_001_a_flat_list_filling_the_byte_bound_is_extracted() {
         let tools = shop();
-        let flat = format!(
-            "items = [{}]\nshop.refund(order='o-1', amount=len(items))\n",
-            "f(a.b) + 1, ".repeat(20_000)
+        let call = "]\nshop.refund(order='o-1', amount=len(items))\n";
+        let items = (callgate_proto::MAX_SCRIPT_BYTES - "items = [".len() - call.len()) / 4;
+        assert!(items > MAX_CHAIN, "{items} items");
+        let flat = format!("items = [{}{call}", "a+1,".repeat(items));
+        assert!(flat.len() <= callgate_proto::MAX_SCRIPT_BYTES);
+        assert_eq!(
+            callgate_proto::prescan::prescan(&flat, &Bounds::PLAN),
+            Ok(())
         );
         let began = std::time::Instant::now();
         let plan = extract(&flat, &tools).expect("extracted");
         let took = began.elapsed();
         assert_eq!(plan.sites.len(), 1, "{:?}", plan.sites);
         assert!(took < std::time::Duration::from_secs(20), "{took:?}");
-        eprintln!("a flat list of 20,000 items: extracted in {took:?}");
+        eprintln!("a flat list of {items} items: extracted in {took:?}");
     }
 
     /// No scan bound: the test hook that reaches the walk's own bound.

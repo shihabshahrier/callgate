@@ -35,8 +35,9 @@ use serde_json::{Map, Value, json};
 
 /// The protocol version both sides must agree on. Version 2 added the
 /// `calls` message (EXE-006); version 3 the `type_error` call error kind
-/// (#399).
-pub const PROTOCOL_VERSION: u32 = 3;
+/// (#399); version 4 the `too_deep` failure kind (#495); version 5 the
+/// `past_bound` failure kind (#518).
+pub const PROTOCOL_VERSION: u32 = 5;
 
 /// Most tool calls a run may have out at once (EXE-006, ruling 5 on #229):
 /// the worker refuses a gather of more before it sends anything, and the
@@ -47,23 +48,76 @@ pub const MAX_CALLS_IN_FLIGHT: u64 = 64;
 pub const MAX_MESSAGE_BYTES: usize = 8 * 1024 * 1024;
 
 /// Largest script `execute_code` takes, in bytes of its `code` as UTF-8
-/// (#486; the architect's ruling 8045617870 on #251): a longer one is
-/// refused with `limit_exceeded` before its plan, its check or any worker,
-/// and exactly this many is accepted. Not a setting: what the parser, the
-/// teardown and their memory are proven at. The journal stores a script
-/// of up to this many bytes whole.
-pub const MAX_SCRIPT_BYTES: usize = 1024 * 1024;
+/// (#486; the architect's ruling 8045617870 on #251, and 8110750378 on
+/// #580 as amended by 8110955972): a longer one is refused with
+/// `limit_exceeded` before its plan, its check or any worker, and exactly
+/// this many is accepted. Not a setting: what the parser's stack and its
+/// memory are proven at.
+///
+/// The proof rests on these bytes and on nothing the pre-scan counts: the
+/// parser lexes some of a script again (inside an f-string's code, and
+/// when it recovers from an error), so the scan and the parser can read
+/// one text as different tokens. However a text of `B` bytes is lexed,
+/// every token but a `Dedent` and those at the end covers at least one
+/// byte of its own, there is at most one `Dedent` for each `Indent`, whose
+/// line has at least three bytes (two on the last line), and the end adds
+/// at most an `Unknown`, a `Newline` and the end of the file. So the tokens
+/// under the parser's frames open at one time are at most `B + B/3 + 4`,
+/// within [`MAX_TOKENS`]. Every function that parses a script refuses a
+/// longer one itself, before any lexer runs (the plan's extractor,
+/// `tree`'s, the worker's and the type checker's), so the proof does not
+/// depend on its caller. The journal stores a script of up to this many
+/// bytes whole.
+pub const MAX_SCRIPT_BYTES: usize = 64 * 1024;
 
-/// The stack the script worker and the type checker each run on (#495,
-/// #251): one constant for both (the architect's read of #251,
-/// 8072073775). Each process grows it on its main thread with
-/// `stacker::grow` before it confines itself, since a confined process can
-/// start no thread, so what a script needs of the stack never depends on
-/// the `ulimit -s` of whoever started `serve`. It counts in each one's
-/// address space; only the pages a script touches are memory. Each crate
-/// proves its own bounds on it, and gives its measured needs where it
-/// re-exports it.
-pub const STACK_BYTES: usize = 64 * 1024 * 1024;
+/// The most tokens the parser holds frames for at one time, for a script
+/// within [`MAX_SCRIPT_BYTES`]: `T` of #567, what [`STACK_BYTES`] is sized
+/// for. The parser consumes a token in each of its recursions, so this
+/// bounds how deep it recurses, whatever construct nests. A script cannot
+/// reach it (the `const` assertion below, from the byte bound's
+/// derivation), so no script is refused for its tokens. The pre-scan
+/// still counts tokens for a server's stub section, which is no script
+/// and has no byte bound of its own (`prescan::Bounds::TYPE_CHECK`): a
+/// section's text has valid syntax, and for such a text the scan and the
+/// parser read the same tokens.
+pub const MAX_TOKENS: usize = 100_000;
+
+// A script within the byte bound holds at most `B + B/3 + 4` tokens under
+// the parser's open frames (ruling 8110750378 as amended by 8110955972):
+// within `MAX_TOKENS`, so the stacks sized for it hold any script.
+const _: () = assert!(MAX_SCRIPT_BYTES + MAX_SCRIPT_BYTES / 3 + 4 <= MAX_TOKENS);
+
+/// The most stack one token can cost the parser, in bytes, the drops it
+/// makes while it parses included: the worst of #567's shapes, measured in
+/// each profile on a thread far larger than any need (the table on #567's
+/// pull request; `callgate-catalog`'s `stack_per_token` example). It is
+/// chosen by `cfg!(debug_assertions)`, so a build with optimisation and
+/// debug assertions gets the debug figure, the larger one, which is the
+/// safe side.
+pub const STACK_A_TOKEN: usize = if cfg!(debug_assertions) { 4224 } else { 1888 };
+
+/// The stack every thread that parses a script runs on: the plan's
+/// extractor in `serve`, the script worker and the type checker (#495,
+/// #251, #567). It holds [`MAX_TOKENS`] tokens at [`STACK_A_TOKEN`] twice
+/// over, in whole MiB, and at least the 64 MiB the walks were proven on
+/// (#495), so the parser never leaves it for segments of its own, and what
+/// it drops while it parses is dropped on it too.
+///
+/// The worker and the checker each grow it on their main thread with
+/// `stacker::grow` before they confine themselves, since a confined
+/// process can start no thread, so what a script needs of the stack never
+/// depends on the `ulimit -s` of whoever started `serve`. It counts in
+/// each one's address space; only the pages a script touches are memory.
+pub const STACK_BYTES: usize = {
+    let sized = (2 * MAX_TOKENS * STACK_A_TOKEN).div_ceil(1 << 20) << 20;
+    if sized > 64 << 20 { sized } else { 64 << 20 }
+};
+
+// The stack holds T tokens at the most a token costs, twice over (#567).
+const _: () = assert!(STACK_BYTES >= 2 * MAX_TOKENS * STACK_A_TOKEN);
+// And no parsing thread needs more than 1 GiB (the ruling on #567's design
+// note): past it, T is ruled again.
+const _: () = assert!(STACK_BYTES <= 1 << 30);
 
 /// Deepest nesting of arrays and objects in one message, the message object
 /// itself included.
@@ -363,6 +417,14 @@ pub enum FailureKind {
     Limit,
     /// The worker itself failed.
     Internal,
+    /// The script's syntax tree is deeper than callgate reads, so it was not
+    /// run (#495): `message` is the depth, in decimal.
+    TooDeep,
+    /// The script is past one of the pre-scan's bounds, the plan's
+    /// ([`prescan::Bounds::PLAN`]), so it was neither parsed nor run (#518):
+    /// `message` is the bound's name and one more than the bound it
+    /// passed, `<bound> <count>` ([`prescan::refusal_text`]).
+    PastBound,
 }
 
 /// The outcome of one tool call: `{"value": ...}` or
@@ -471,7 +533,14 @@ impl WorkerMessage {
     /// `failed` has a `limit` exactly when its `kind` is `limit` (EXE-003),
     /// and a `calls` holds at least one call (EXE-006). The worker is
     /// untrusted, so a mismatch would let it record a limit that was never
-    /// hit, or hide which one was.
+    /// hit, or hide which one was. A `too_deep` failure carries a depth past
+    /// [`tree::MAX_DEPTH`] in canonical decimal, no deeper than a script
+    /// within the byte bound can be ([`tree::DEEPEST`], #567, #580), and no line
+    /// or output: the script was not run, and the host words the answer
+    /// from the depth alone (#495). A `past_bound` failure names one of the
+    /// plan's pre-scan bounds and a count past it, read by
+    /// [`prescan::read_refusal`], and no line or output either: the script
+    /// was not parsed, and the host answers it in the plan's words (#518).
     fn check(&self) -> Result<(), ProtocolError> {
         match self {
             Self::Calls { calls } if calls.is_empty() => Err(ProtocolError::Malformed {
@@ -487,6 +556,60 @@ impl WorkerMessage {
                         "a `failed` of kind `limit` names no `limit`".into()
                     },
                 })
+            }
+            Self::Failed {
+                kind: FailureKind::TooDeep,
+                message,
+                line,
+                partial_output,
+                ..
+            } => {
+                let depth = message
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|depth| depth.to_string() == *message);
+                if !depth.is_some_and(|depth| depth > tree::MAX_DEPTH && depth <= tree::DEEPEST) {
+                    return Err(ProtocolError::Malformed {
+                        reason: format!(
+                            "a `failed` of kind `too_deep` names no depth past {} that a script \
+                             can have",
+                            tree::MAX_DEPTH
+                        ),
+                    });
+                }
+                if line.is_some() || !partial_output.is_empty() {
+                    return Err(ProtocolError::Malformed {
+                        reason: "a `failed` of kind `too_deep` has a line or output, but its \
+                                 script was not run"
+                            .into(),
+                    });
+                }
+                Ok(())
+            }
+            Self::Failed {
+                kind: FailureKind::PastBound,
+                message,
+                line,
+                partial_output,
+                ..
+            } => {
+                let read =
+                    prescan::read_refusal(message, &prescan::Bounds::PLAN, MAX_SCRIPT_BYTES + 1);
+                if read.is_none() {
+                    return Err(ProtocolError::Malformed {
+                        reason: "a `failed` of kind `past_bound` names no bound of the plan's \
+                                 pre-scan and a count past it"
+                            .into(),
+                    });
+                }
+                if line.is_some() || !partial_output.is_empty() {
+                    return Err(ProtocolError::Malformed {
+                        reason: "a `failed` of kind `past_bound` has a line or output, but its \
+                                 script was not parsed"
+                            .into(),
+                    });
+                }
+                Ok(())
             }
             _ => Ok(()),
         }

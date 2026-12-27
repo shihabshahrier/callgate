@@ -19,6 +19,11 @@
 //!   call, or sealed under another key): the run stops with
 //!   `journal_error`, naming the run and the sequence, and nothing is sent
 //!   (ruling 3 on #221).
+//! - **Its result in the chain, its payload not kept** (#493; the entry is
+//!   stored before the payload, and a result past `run_results_mb` is never
+//!   recorded): the run stops with `journal_error`, cause
+//!   `result_not_kept`, naming the call. Nothing is sent, and the call gets
+//!   no second result.
 //! - **Sent, never recorded** (a crash in between): what the call did is
 //!   unknown, and it is never sent again. The run stops with
 //!   `unknown_outcome`, naming the call, and a `result` record with status
@@ -116,7 +121,10 @@ pub(crate) struct Recorded {
     calls: BTreeMap<u64, Entry>,
     /// Per sequence, its `read_output` entry (A5 of the review of #280).
     reads: BTreeMap<u64, Entry>,
-    sent: BTreeSet<u64>,
+    /// The calls the run let out, each with how the chain answers it.
+    sent: BTreeMap<u64, Answered>,
+    /// Whether it is a one-call run (#390), which records no payload.
+    one_call: bool,
     /// Per sequence, the size of a result the run's script got (`ok` or
     /// `tool_error`), as its record holds it: what a replay counts toward
     /// `run_results_mb` again (#311).
@@ -294,7 +302,8 @@ impl Recorded {
         // approval row asks too ([`first_unsettled`]), so the two cannot
         // differ (item 2 of the architect's delta read of #466 at
         // `b757a8dd`).
-        let sent: BTreeSet<u64> = let_out(&entries).into_keys().collect();
+        let sent = let_out(&entries);
+        let one_call = is_one_call(&entries);
         let mut calls: BTreeMap<u64, Entry> = BTreeMap::new();
         let mut reads = BTreeMap::new();
         let mut sizes = BTreeMap::new();
@@ -357,6 +366,7 @@ impl Recorded {
             calls,
             reads,
             sent,
+            one_call,
             sizes,
             taint,
             decided_at,
@@ -481,11 +491,33 @@ impl Recorded {
             }
         };
         let Some(recorded) = recorded else {
-            if self.sent.contains(&seq) {
-                journal
-                    .result(ResultRecord::unknown_outcome(run_id, seq))
-                    .await;
-                return Served::Stop(unknown_outcome(run_id, seq, tool));
+            match self.sent.get(&seq) {
+                // Its result is in the chain, and its payload is not kept
+                // (#493): the call is known to have ended, so it is neither
+                // `unknown_outcome` nor given a second result. A one-call
+                // run never keeps a payload, so there it is no news.
+                Some(Answered::Known) if !self.one_call => {
+                    let same_call = self.calls.get(&seq).is_some_and(|entry| {
+                        journal.records_call(entry, run_id, seq, tool, arguments)
+                    });
+                    return Served::Stop(if same_call {
+                        result_not_kept(run_id, seq, tool)
+                    } else {
+                        diverged(run_id, seq, tool)
+                    });
+                }
+                Some(answered) => {
+                    // Unless the chain holds its result already: an
+                    // `unknown` one an earlier claimer journaled, or a
+                    // one-call run's.
+                    if *answered == Answered::No {
+                        journal
+                            .result(ResultRecord::unknown_outcome(run_id, seq))
+                            .await;
+                    }
+                    return Served::Stop(unknown_outcome(run_id, seq, tool));
+                }
+                None => {}
             }
             // A call the journal holds with no outcome (the call that asked)
             // is decided again only as that same call: a script that now
@@ -593,13 +625,52 @@ pub(crate) fn let_out(entries: &[Entry]) -> BTreeMap<u64, Answered> {
 /// otherwise, as a resume ends a run with a call sent and no recorded
 /// result.
 pub(crate) fn first_unsettled(entries: &[Entry]) -> Option<(u64, Answered)> {
-    let one_call = entries
-        .iter()
-        .find(|entry| entry.kind == EntryKind::RunStarted)
-        .is_some_and(|entry| matches!(entry.data["mode"].as_str(), Some("direct" | "passthrough")));
+    let one_call = is_one_call(entries);
     let_out(entries)
         .into_iter()
         .find(|(_, answered)| one_call || *answered != Answered::Known)
+}
+
+/// Whether run chain `entries` is a one-call run's (#390): one that started
+/// as a direct or passthrough call.
+fn is_one_call(entries: &[Entry]) -> bool {
+    entries
+        .iter()
+        .find(|entry| entry.kind == EntryKind::RunStarted)
+        .is_some_and(|entry| matches!(entry.data["mode"].as_str(), Some("direct" | "passthrough")))
+}
+
+/// The first call of script run `run_id`, by sequence, whose result its
+/// chain `entries` holds and the store keeps no payload of (#493), before
+/// call `before` when that is given: where a replay of the run would stop
+/// ([`Recorded::serve`]), so a claimer that ends the run without one ends
+/// it there too. A payload that cannot be read now is not said to be
+/// missing: the read may only have failed.
+pub(crate) async fn first_not_kept(
+    journal: &Journal,
+    run_id: &str,
+    entries: &[Entry],
+    before: Option<u64>,
+) -> Option<u64> {
+    if is_one_call(entries) {
+        return None;
+    }
+    for (seq, answered) in let_out(entries) {
+        if before.is_some_and(|before| seq >= before) {
+            break;
+        }
+        if answered != Answered::Known {
+            continue;
+        }
+        match journal.recorded_outcome(run_id, seq).await {
+            Ok(Some(_)) => {}
+            Ok(None) => return Some(seq),
+            Err(error) => {
+                tracing::warn!(run_id, seq, error = %error, "a recorded result cannot be read");
+            }
+        }
+    }
+    None
 }
 
 /// Whether result entry `data` is a call refused because callgate was
@@ -637,6 +708,31 @@ fn unreadable(run_id: &str, seq: u64) -> ModelError {
         "Tell the user the recorded results of this run cannot be read.",
     )
     .details(json!({"run_id": run_id, "seq": seq}))
+}
+
+/// The cause a run ends with at a call whose result its chain holds and
+/// whose payload the store does not (#493), in its `run_finished` and in its
+/// answer's `details`.
+pub(crate) const RESULT_NOT_KEPT: &str = "result_not_kept";
+
+/// `journal_error`, cause `result_not_kept`: call `seq` to `tool` has its
+/// result in the chain, and its payload is not kept. Why it is not is not
+/// known here, so the text does not say. Nor does it say the call
+/// succeeded, or that it was sent: its result may be a failure, and some
+/// failures were refused before they were sent.
+pub(crate) fn result_not_kept(run_id: &str, seq: u64, tool: &str) -> ModelError {
+    ModelError::new(
+        ErrorCode::JournalError,
+        format!(
+            "`{tool}` (call #{seq}) ended, but what it returned was not kept, so the run stopped."
+        ),
+        "callgate never sends a call twice, and it cannot go on without what this one returned.",
+        format!(
+            "Ask the user to check what `{tool}` did before you run the script again: that would \
+             make the call again."
+        ),
+    )
+    .details(json!({"run_id": run_id, "seq": seq, "tool": tool, "cause": RESULT_NOT_KEPT}))
 }
 
 /// `journal_error`: run `run_id`'s journal cannot be read, or does not
@@ -706,7 +802,7 @@ mod tests {
 
     use callgate_gate::{Call, Gate, Outcome, RunState, args_hash, canonical_json};
     use callgate_journal::{
-        CallRecord, CallStatus, JournalConfig, MemoryStore, RejectedCall, ResultKey,
+        CallRecord, CallStatus, JournalConfig, MemoryStore, RejectedCall, ResultKey, RunRecord,
         idempotency_key,
     };
     use callgate_policy::{Policy, Rule, Verdict};
@@ -985,6 +1081,9 @@ mod tests {
         ];
         for (name, result, resent) in cases {
             let (journal, gate) = journal();
+            journal
+                .run_started(RunRecord::without_script(RUN).mode("direct"))
+                .await;
             match result {
                 Some((code, cause)) => refused(&journal, &gate, 1, &args, code, cause).await,
                 None => sent(&journal, &gate, 1, TOOL, &args, None).await,
@@ -999,6 +1098,172 @@ mod tests {
                 stopped(served, ErrorCode::UnknownOutcome);
             }
         }
+    }
+
+    /// #493: a call the chain holds a result of, and the store no payload,
+    /// stops the run with `journal_error`, cause `result_not_kept`: a
+    /// script's call that came back (`ok`, `tool_error` or `failed`) is not
+    /// `unknown_outcome`. Its text is errors.md's, and it gets no second
+    /// result.
+    #[tokio::test]
+    async fn jrn_004_a_result_with_no_payload_is_not_an_unknown_outcome() {
+        let args = json!({"owner": "acme"});
+        for status in [CallStatus::Ok, CallStatus::ToolError, CallStatus::Failed] {
+            let (journal, gate) = journal();
+            sent(&journal, &gate, 1, TOOL, &args, None).await;
+            journal
+                .result(ResultRecord::new(RUN, 1, status, json!({})))
+                .await;
+            let served = recorded(&journal)
+                .await
+                .serve(&journal, 1, TOOL, &args)
+                .await;
+            let error = stopped(served, ErrorCode::JournalError);
+            assert_eq!(
+                error.details_value(),
+                Some(&json!({
+                    "run_id": RUN, "seq": 1, "tool": TOOL, "cause": "result_not_kept"
+                }))
+            );
+            let catalog = std::fs::read_to_string(
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../docs/reference/errors.md"),
+            )
+            .expect("docs/reference/errors.md");
+            let shown = error
+                .text()
+                .replace(TOOL, "shop.refunds_issue")
+                .replace("#1", "#4");
+            assert!(
+                catalog.lines().any(|line| line == shown),
+                "errors.md does not show {shown}"
+            );
+            let results = entries_of(&journal, EntryKind::Result).await;
+            assert_eq!(results.len(), 1, "{status:?}: {results:?}");
+        }
+    }
+
+    /// #493, D3 of the architect's read of #566, and script mode of
+    /// `app_002_i2_only_a_stopping_refusal_reads_as_not_sent`: a script's
+    /// call that ended `failed` for any reason but callgate stopping is not
+    /// made again, and with no payload the run stops `result_not_kept`. Some
+    /// of these were refused before they were sent, so the text does not
+    /// say that the call was.
+    #[tokio::test]
+    async fn jrn_004_a_scripts_failed_call_with_no_payload_is_not_said_to_be_sent() {
+        let args = json!({"owner": "acme"});
+        for (code, cause) in [
+            ("server_unavailable", Some("listing_changed")),
+            ("server_unavailable", Some("not_sent_in_time")),
+            ("server_unavailable", None),
+            ("timeout", Some("stopping")),
+        ] {
+            let what = format!("{code}, {cause:?}");
+            let (journal, gate) = journal();
+            refused(&journal, &gate, 1, &args, code, cause).await;
+            let served = recorded(&journal)
+                .await
+                .serve(&journal, 1, TOOL, &args)
+                .await;
+            let error = stopped(served, ErrorCode::JournalError);
+            let details = error.details_value().expect("details");
+            assert_eq!(details["cause"], "result_not_kept", "{what}: {details}");
+            assert!(
+                error
+                    .text()
+                    .contains("(call #1) ended, but what it returned was not kept"),
+                "{what}: {}",
+                error.text()
+            );
+            let results = entries_of(&journal, EntryKind::Result).await;
+            assert_eq!(results.len(), 1, "{what}: {results:?}");
+        }
+    }
+
+    /// #493: the same chain with a script that now calls something else
+    /// there has diverged; the call it did not make is not named as ended.
+    #[tokio::test]
+    async fn jrn_004_a_result_with_no_payload_is_only_its_own_calls() {
+        let (journal, gate) = journal();
+        let args = json!({"owner": "acme"});
+        sent(&journal, &gate, 1, TOOL, &args, None).await;
+        journal
+            .result(ResultRecord::new(RUN, 1, CallStatus::Ok, json!({})))
+            .await;
+        let served = recorded(&journal)
+            .await
+            .serve(&journal, 1, "repo.close_issue", &args)
+            .await;
+        stopped(served, ErrorCode::InternalError);
+        assert_eq!(entries_of(&journal, EntryKind::Result).await.len(), 1);
+    }
+
+    /// #493: a chain that holds a result for a call never gets a second
+    /// from a replay, whatever stops it. An `unknown` one an earlier
+    /// claimer wrote before it stopped stays the only one; a one-call run
+    /// records no payload, so its answered call is still
+    /// `unknown_outcome`, and its `ok` stays the only one too.
+    #[tokio::test]
+    async fn jrn_004_an_unknown_outcome_adds_no_second_result() {
+        let args = json!({"owner": "acme"});
+        for (mode, status) in [
+            ("code", CallStatus::Unknown),
+            ("direct", CallStatus::Ok),
+            ("passthrough", CallStatus::Failed),
+        ] {
+            let (journal, gate) = journal();
+            journal
+                .run_started(RunRecord::without_script(RUN).mode(mode))
+                .await;
+            sent(&journal, &gate, 1, TOOL, &args, None).await;
+            journal
+                .result(ResultRecord::new(RUN, 1, status, json!({})))
+                .await;
+            let served = recorded(&journal)
+                .await
+                .serve(&journal, 1, TOOL, &args)
+                .await;
+            stopped(served, ErrorCode::UnknownOutcome);
+            let results = entries_of(&journal, EntryKind::Result).await;
+            assert_eq!(results.len(), 1, "{mode}: {results:?}");
+        }
+    }
+
+    /// #493: where a claimer that replays nothing finds the first call with
+    /// a result and no payload: the lowest, only before the call it is told
+    /// of, never in a one-call run, and never at a payload it cannot read.
+    #[tokio::test]
+    async fn jrn_004_the_first_payload_not_kept_is_the_lowest_before_a_call_out() {
+        let args = json!({"owner": "acme"});
+        let store = Arc::new(MemoryStore::new());
+        let journal = journal_over(store.clone(), [5; 32]);
+        let gate = allowing(&journal);
+        let kept = ToolOutcome::Result(json!(1));
+        sent(&journal, &gate, 1, TOOL, &args, Some(&kept)).await;
+        for seq in [2, 3] {
+            sent(&journal, &gate, seq, TOOL, &args, None).await;
+            journal
+                .result(ResultRecord::new(RUN, seq, CallStatus::Ok, json!({})))
+                .await;
+        }
+        sent(&journal, &gate, 4, TOOL, &args, None).await;
+        journal.flush().await.expect("stored");
+        let mut entries = journal.entries(RUN).await.expect("entries");
+        for (before, want) in [
+            (None, Some(2)),
+            (Some(4), Some(2)),
+            (Some(3), Some(2)),
+            (Some(2), None),
+        ] {
+            let found = first_not_kept(&journal, RUN, &entries, before).await;
+            assert_eq!(found, want, "before {before:?}");
+        }
+        // Call 1's payload is there and does not open under this key.
+        let rekeyed = journal_over(store, [6; 32]);
+        let found = first_not_kept(&rekeyed, RUN, &entries, Some(2)).await;
+        assert_eq!(found, None);
+        entries.insert(0, entry(EntryKind::RunStarted, json!({"mode": "direct"})));
+        assert_eq!(first_not_kept(&journal, RUN, &entries, None).await, None);
     }
 
     /// Condition 4 of the same answer: once the call refused with
