@@ -10043,6 +10043,82 @@ async fn jrn_001_a_scripts_own_end_the_store_refused_is_not_kept(#[case] same_se
     assert_eq!(setup.called("refund"), 1, "the refund was sent again");
 }
 
+// --- #385: a run whose journal's writer panicked ----------------------------------------------
+
+/// The case of the reviewer's 8111045083 on #581: a resumed run holds its
+/// claim and its refund is sent, then the journal's writer panics, before
+/// the refund's result (a script) or the run's end (a one-call run) is
+/// stored. The run keeps no answer, since its chain has no end. The next
+/// claimer, in another `serve`, reads the chain: an `allow` with nothing
+/// after it, so the run ends `unknown_outcome`, and the refund is not sent
+/// again.
+#[rstest::rstest]
+#[case::script(Stored::Script)]
+#[case::call(Stored::Call)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_001_a_resumed_run_whose_journals_writer_panicked_keeps_no_answer(
+    #[case] kind: Stored,
+) {
+    let setup = Setup::new("code", "0s");
+    let (child, client) = setup.serve().await;
+    let (run, id) = kind.store(&setup, &client).await;
+    stop(child, client).await;
+    setup.approve(&id).await;
+
+    let hooks = setup.path().join("hooks");
+    std::fs::create_dir_all(&hooks).expect("the hooks directory");
+    // Released before it is reached: the writer panics at once.
+    std::fs::write(hooks.join("writer_panic_end-release"), b"").expect("release");
+    let hook = format!("hold:writer_panic_end:{}", hooks.display());
+    let (child, client) = setup
+        .serve_with(&[("CALLGATE_TEST_STORE", hook.as_str())])
+        .await;
+    let first = resume_run(&client, Some("c1"), &run).await;
+    stop(child, client).await;
+    assert!(
+        hooks.join("writer_panic_end-held").exists(),
+        "{kind:?}: the writer did not panic: {first}"
+    );
+    assert_eq!(setup.called("refund"), 1, "{kind:?}: the refund: {first}");
+    // An end that is not stored is still the caller's answer, as for a store
+    // that refuses it (#468): the refund was sent, and nothing the caller
+    // is told says otherwise (ruling 8112722560).
+    let own_end = match kind {
+        Stored::Call => refunded(&first),
+        _ => first["isError"] != json!(true) && text_of(&first).contains("done"),
+    };
+    assert!(own_end, "{kind:?}: not the run's own answer: {first}");
+    let (kept, _, _) = row_kept_taken_claimer(setup.path(), &run)
+        .await
+        .unwrap_or_else(|| panic!("{kind:?}: the row went: {first}"));
+    assert!(
+        !kept,
+        "{kind:?}: an answer was kept for an end that is not stored: {first}"
+    );
+
+    let (child, client) = setup.serve().await;
+    let next = resume_run(&client, Some("c1"), &run).await;
+    stop(child, client).await;
+    assert_eq!(
+        code_of(&next),
+        "unknown_outcome",
+        "{kind:?}: the next claimer: {next}"
+    );
+    let ends: Vec<Value> = verified_chain(setup.path(), &run)
+        .await
+        .into_iter()
+        .filter(|entry| entry.kind == callgate_journal::EntryKind::RunFinished)
+        .map(|entry| entry.data)
+        .collect();
+    assert_eq!(ends.len(), 1, "{kind:?}: {ends:?}");
+    assert_eq!(ends[0]["code"], "unknown_outcome", "{kind:?}: {ends:?}");
+    assert_eq!(
+        setup.called("refund"),
+        1,
+        "{kind:?}: the refund was sent again"
+    );
+}
+
 // --- #493: a call whose result is in the chain and whose payload is not kept ------------------
 
 /// [`svc`], its refund answering with `bytes` bytes.

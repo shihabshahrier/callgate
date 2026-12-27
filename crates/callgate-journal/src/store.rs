@@ -80,6 +80,11 @@ pub trait Store: Send + Sync {
     }
     /// Releases what the store holds open; nothing is stored after it.
     async fn close(&self) {}
+    /// The tasks the store keeps until it is closed, as
+    /// [`Journal::tasks`](crate::Journal::tasks) gives them.
+    fn tasks(&self) -> Vec<(&'static str, crate::TaskEnd)> {
+        Vec::new()
+    }
 }
 
 /// What [`Store::entries_decoded`] read of a run (#498).
@@ -2259,6 +2264,14 @@ impl Store for SqliteStore {
             .fetch_optional(&self.pool)
             .await
             .map_err(sql)
+    }
+
+    /// The supervisor of the WAL's checkpoints, if `serve` opened the store.
+    fn tasks(&self) -> Vec<(&'static str, crate::TaskEnd)> {
+        self.checkpoints
+            .iter()
+            .map(|checkpoints| ("journal checkpoints", checkpoints.ended()))
+            .collect()
     }
 
     /// Stops the WAL's checkpoint task, if `serve` opened the store, letting
