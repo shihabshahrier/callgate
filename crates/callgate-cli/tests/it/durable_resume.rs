@@ -2613,15 +2613,19 @@ async fn app_006_589_a_request_state_retry_claims_a_dead_holders_run_at_once() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_006_589_two_finders_of_one_dead_claimer_one_takes_the_run() {
-    // #589, addition 1 of the architect's read 8113742521: the race of two
-    // finders for a claim's lease, where the row stays `taken = 1`, so only
-    // the claim's `claimer` and `lease_until_ms` in the `UPDATE` stop a
-    // second claim. `serve` A is killed under its claim, the refund sent
-    // and not answered. B and C both prove A gone and are held there
-    // (`hold:gone_proven`), then go on together. Exactly one takes the run
-    // and ends it (`unknown_outcome`, one `run_finished`); the other answers
-    // `run_resuming`, or, when the end came first, that end, kept on the
-    // row. The refund is not sent again.
+    // #589, addition 1 of the architect's read 8113742521, ordered as the
+    // tester's read of `6b78fda2` (8118553606, taken in 8118621269) asks:
+    // the race of two finders for a claim's lease, where the row stays
+    // `taken = 1`, so only the claim's `claimer` and `lease_until_ms` in the
+    // statement stop a second claim. `serve` A is killed under its claim,
+    // the refund sent and not answered. B and C both prove A gone and are
+    // held there (`hold:gone_proven`). B goes on first, claims the run, and
+    // is held after its claim and before its end (`hold:conclude`): the
+    // row's claimer is B. Then C goes on, with its proof of A as it read
+    // it before B's claim. C answers `run_resuming`, and the row's claimer
+    // is still B's: a claim that carried any proof past the lease (the
+    // mutant named in 8118553606) would take the run from B here. Then B
+    // ends the run: one `run_finished`, the refund not sent again.
     let setup = Setup::with_scenario(&slow_refund(20_000), "0s");
     let (approval, run_id) = suspended(&setup).await;
     setup.approve(&approval);
@@ -2637,23 +2641,58 @@ async fn app_006_589_two_finders_of_one_dead_claimer_one_takes_the_run() {
     wait_for("the refund at the server", || setup.received("refund") == 1).await;
     kill(child, client).await;
     crate::support::until_let_go(setup.path(), &run_id).await;
-    assert_eq!(holds_of(setup.path(), &run_id).await.taken, 1);
+    let a = holds_of(setup.path(), &run_id)
+        .await
+        .claimer
+        .expect("A's claim");
 
-    let (b_hook, b_hold) = hold_hook(&setup, "b-hold", "gone_proven");
+    let (b_hook, b_hold) = hold_hook(&setup, "b-hold", "gone_proven,conclude");
     let (c_hook, c_hold) = hold_hook(&setup, "c-hold", "gone_proven");
     let (b_child, b_client) = setup.serve(&[("CALLGATE_TEST_STORE", &b_hook)]).await;
     let (c_child, c_client) = setup.serve(&[("CALLGATE_TEST_STORE", &c_hook)]).await;
-    let by_b = resume_as(&b_client, &run_id);
-    let by_c = resume_as(&c_client, &run_id);
-    let release = async {
-        until_file(&b_hold.join("gone_proven-held")).await;
-        until_file(&c_hold.join("gone_proven-held")).await;
+    let (b, c, b_name, still) = {
+        let by_b = resume_as(&b_client, &run_id);
+        let by_c = resume_as(&c_client, &run_id);
+        tokio::pin!(by_b);
+        tokio::pin!(by_c);
+        let both_proved = async {
+            until_file(&b_hold.join("gone_proven-held")).await;
+            until_file(&c_hold.join("gone_proven-held")).await;
+        };
+        tokio::select! {
+            answer = &mut by_b => panic!("B answered before its claim: {answer}"),
+            answer = &mut by_c => panic!("C answered before its claim: {answer}"),
+            () = both_proved => {}
+        }
         std::fs::write(b_hold.join("gone_proven-release"), b"").expect("release B");
+        let b_end = b_hold.join("conclude-held");
+        tokio::select! {
+            answer = &mut by_b => panic!("B answered before its end: {answer}"),
+            () = until_file(&b_end) => {}
+        }
+        let b_name = holds_of(setup.path(), &run_id)
+            .await
+            .claimer
+            .expect("B's claim");
         std::fs::write(c_hold.join("gone_proven-release"), b"").expect("release C");
+        let c = (&mut by_c).await;
+        let still = holds_of(setup.path(), &run_id).await.claimer;
+        std::fs::write(b_hold.join("conclude-release"), b"").expect("release B's end");
+        let b = (&mut by_b).await;
+        (b, c, b_name, still)
     };
-    let (b, c, ()) = tokio::join!(by_b, by_c, release);
     stop(b_child, b_client).await;
     stop(c_child, c_client).await;
+    assert_ne!(b_name, a, "B did not claim the run");
+    assert_eq!(
+        c["structuredContent"]["code"], "run_resuming",
+        "C, with its proof of A from before B's claim: {c}"
+    );
+    assert_eq!(
+        still.as_deref(),
+        Some(b_name.as_str()),
+        "C took the run from B"
+    );
     let ends = entries_of(
         setup.path(),
         &run_id,
@@ -2661,19 +2700,7 @@ async fn app_006_589_two_finders_of_one_dead_claimer_one_takes_the_run() {
     )
     .await;
     assert_eq!(ends.len(), 1, "not one end: {ends:?}\nB: {b}\nC: {c}");
-    let (took, other) = if b.to_string().contains("unknown_outcome") {
-        (&b, &c)
-    } else {
-        (&c, &b)
-    };
-    assert!(
-        took.to_string().contains("unknown_outcome"),
-        "neither took the run:\nB: {b}\nC: {c}"
-    );
-    assert!(
-        other["structuredContent"]["code"] == "run_resuming" || text(other) == text(took),
-        "the other is neither run_resuming nor the kept end:\nB: {b}\nC: {c}"
-    );
+    assert!(b.to_string().contains("unknown_outcome"), "B: {b}");
     assert_eq!(setup.received("refund"), 1, "the refund was sent again");
 }
 

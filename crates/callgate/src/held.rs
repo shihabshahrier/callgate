@@ -498,13 +498,17 @@ mod tests {
         for (id, file) in in_hand {
             held.remove(&id, file);
         }
+        // A second pass reaches every file left, the live one among them
+        // (the tester's ask in 8118553606).
+        for (id, file) in held.unheld(Some(&own)) {
+            held.remove(&id, file);
+        }
         let left = std::fs::read_dir(dir.path().join("held"))
             .expect("held/")
             .count();
-        // 72 files: its own, a live process's, and 70 left over. Of the 64
-        // it looked at, each left-over one went, and the live one, if among
-        // them, stayed.
-        assert!((8..=9).contains(&left), "left: {left}");
+        // 72 files: its own, a live process's, and 70 left over. Each
+        // left-over one went; its own and the live one stayed.
+        assert_eq!(left, 2, "left: {left}");
         assert!(dir.path().join("held").join(format!("{own}.lock")).exists());
         assert!(
             dir.path()

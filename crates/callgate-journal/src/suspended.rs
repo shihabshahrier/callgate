@@ -2950,8 +2950,14 @@ mod tests {
         assert!(store.names_in_force("srv_h", 10).await.expect("named"));
         assert!(!store.names_in_force("srv_h", 50_000).await.expect("named"));
         let lease_a = 10 + 1_000 + LEASE_GRACE_MS;
+        // A's own claim proves the holder gone: the statement takes a row
+        // whose live hold is in force only so (8117966185, point 3).
         let taken = store
-            .take_suspended("run_1", "apr_1", &claim("srv_a", 10))
+            .take_suspended(
+                "run_1",
+                "apr_1",
+                &proving("srv_a", 10, gone(None, Some(("srv_h", 50_000)))),
+            )
             .await
             .expect("take");
         assert_eq!(taken.map(|row| row.lease_until_ms), Some(lease_a));
@@ -3129,6 +3135,52 @@ mod tests {
             .await
             .expect("an older writer's update");
         a_stale_holder_is_not_claimed_by_proof(&store).await;
+    }
+
+    /// #589, point 3 of the architect's read 8117966185: the claim's own
+    /// statement holds what was read. An untaken row whose `live_until_ms`
+    /// is ahead is taken by no claim that neither proves its holder gone
+    /// nor is the live run's own, and stays as it was; once the hold has
+    /// passed, any claim takes it.
+    async fn takes_a_live_hold_only_past_its_bound(store: &dyn SuspendedStore) {
+        let live = SuspendedRow {
+            holder: Some("srv_h".to_owned()),
+            live_until_ms: 50_000,
+            ..row("run_1", "apr_1")
+        };
+        store.put_suspended(&live).await.expect("put");
+        let before = store.suspended("run_1").await.expect("peek");
+        assert_eq!(
+            store
+                .take_suspended("run_1", "apr_1", &claim("srv_b", 10))
+                .await
+                .expect("take"),
+            None,
+            "a live hold was taken with no proof"
+        );
+        assert_eq!(store.suspended("run_1").await.expect("peek"), before);
+        assert!(
+            store
+                .take_suspended("run_1", "apr_1", &claim("srv_b", 50_000))
+                .await
+                .expect("take")
+                .is_some(),
+            "not taken once its hold passed"
+        );
+    }
+
+    #[tokio::test]
+    async fn app_006_589_a_live_hold_is_taken_only_past_its_bound_in_memory() {
+        takes_a_live_hold_only_past_its_bound(&MemoryStore::new()).await;
+    }
+
+    #[tokio::test]
+    async fn app_006_589_a_live_hold_is_taken_only_past_its_bound_in_sqlite() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = SqliteStore::open(dir.path().join("journal.db"))
+            .await
+            .expect("store");
+        takes_a_live_hold_only_past_its_bound(&store).await;
     }
 
     #[tokio::test]

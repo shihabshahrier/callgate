@@ -11673,6 +11673,66 @@ mod tests {
         }
     }
 
+    /// #589, finding 2 of the reviewer's read 8117857783, ruled in
+    /// 8117966185: when its claim takes nothing, `take` answers from the
+    /// row read again. A row that is there, not taken and with no answer,
+    /// is `run_resuming`, never `unknown_run`: another live run stored it
+    /// again under this resume, waiting on the same request or on another,
+    /// and the client's next `resume_run` reads it afresh.
+    #[tokio::test]
+    async fn app_006_589_a_take_that_lost_to_a_row_stored_again_answers_run_resuming() {
+        use std::sync::Arc;
+        use std::sync::atomic::Ordering::Relaxed;
+
+        use callgate_journal::{
+            Journal, JournalConfig, MemoryStore, ResultKey, SuspendedStore as _,
+        };
+
+        for request in ["apr_1", "apr_2"] {
+            let store = Arc::new(MemoryStore::new());
+            let journal = Arc::new(Journal::new(store.clone(), JournalConfig::default()));
+            let clock = Arc::new(SetClock::default());
+            clock.0.store(2_000, Relaxed);
+            let suspensions = Suspensions::new(
+                store.clone(),
+                Arc::new(ResultKey::new([3; 32])),
+                journal,
+                Duration::ZERO,
+            )
+            .clocked(clock);
+            let (calls, _) = calls();
+            // The row as this resume read it, before the second store.
+            let read = SuspendedRow {
+                run_id: "run_1".to_owned(),
+                user: LOCAL_USER.to_owned(),
+                approval_id: "apr_1".to_owned(),
+                sequence: 1,
+                taken: false,
+                wall_ms: 0,
+                claimer: None,
+                lease_until_ms: 0,
+                live_until_ms: 0,
+                holder: None,
+                sealed: b"state".to_vec(),
+                answer: None,
+                also: Vec::new(),
+            };
+            // Stored again by another live run, its hold ahead.
+            let again = SuspendedRow {
+                approval_id: request.to_owned(),
+                live_until_ms: 60_000,
+                holder: Some("srv_0000000000000000000000000C".to_owned()),
+                ..read.clone()
+            };
+            store.put_suspended(&again).await.expect("put");
+            let answer = match take(&calls, &suspensions, &read, &CallContext::new()).await {
+                Ok(_) => panic!("{request}: took a row stored again"),
+                Err(answer) => answer,
+            };
+            assert_eq!(code_in(&answer), "run_resuming", "{request}: {answer:?}");
+        }
+    }
+
     /// The code of `answer`.
     fn code_in(answer: &CallToolResult) -> String {
         answer

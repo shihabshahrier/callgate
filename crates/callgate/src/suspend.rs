@@ -3792,6 +3792,83 @@ mod tests {
         }
     }
 
+    /// #589, point 3 of the architect's read 8117966185: the row is stored
+    /// again, by another claimer's run waiting live on the same request,
+    /// between `proven`'s read and the claim. The claim's statement holds
+    /// what was read: `take` and `take_seen` take nothing.
+    #[tokio::test]
+    async fn app_006_589_a_row_stored_again_after_the_read_is_not_taken() {
+        use std::sync::atomic::Ordering::SeqCst;
+        for how in ["take", "take_seen"] {
+            let clock = Arc::new(SetClock::default());
+            clock.at(2_000);
+            let store = Arc::new(Pauses::default());
+            let journal = Arc::new(Journal::new(store.rows.clone(), JournalConfig::default()));
+            let suspensions = Suspensions::new(
+                store.clone(),
+                Arc::new(ResultKey::new([3; 32])),
+                journal,
+                Duration::ZERO,
+            )
+            .clocked(clock.clone());
+            let run_id = format!("run_{how}");
+            // Its live hold has passed.
+            let row = SuspendedRow {
+                live_until_ms: 1_000,
+                ..bare_row(&run_id)
+            };
+            store.rows.put_suspended(&row).await.expect("put");
+            store.claims.store(true, SeqCst);
+            let claiming = async {
+                if how == "take" {
+                    suspensions
+                        .take(&run_id, "apr_1")
+                        .await
+                        .map(|taken| taken.is_some())
+                } else {
+                    suspensions
+                        .take_seen(&run_id, "apr_1")
+                        .await
+                        .map(|taken| taken.is_some())
+                }
+            };
+            let again = async {
+                store.entered.notified().await;
+                // C claims the run, goes on, and stores it again waiting on
+                // the same request, its own live hold ahead.
+                let c = Claim {
+                    claimer: "srv_c".to_owned(),
+                    now_ms: 2_000,
+                    ..Default::default()
+                };
+                let taken = store
+                    .rows
+                    .take_suspended(&run_id, "apr_1", &c)
+                    .await
+                    .expect("C's claim")
+                    .expect("C claims the run");
+                let stored = SuspendedRow {
+                    live_until_ms: 60_000,
+                    ..taken
+                };
+                assert!(
+                    store
+                        .rows
+                        .put_suspended(&stored)
+                        .await
+                        .expect("C stores it again")
+                );
+                store.claims.store(false, SeqCst);
+                store.go.notify_one();
+            };
+            let (claimed, ()) = tokio::join!(claiming, again);
+            assert!(
+                !claimed.expect("the claim"),
+                "{how} took the row C stored again"
+            );
+        }
+    }
+
     /// A stored run's row of `local`, whose state the sweep does not open.
     fn bare_row(run_id: &str) -> SuspendedRow {
         SuspendedRow {
@@ -4080,6 +4157,9 @@ mod tests {
         /// The store cannot be read or written: a claim to end a run and a
         /// read of its row fail.
         down: std::sync::atomic::AtomicBool,
+        /// Each `claim_suspended` is held before it runs, as `hold` holds
+        /// (#589).
+        claims: std::sync::atomic::AtomicBool,
     }
 
     impl Pauses {
@@ -4150,6 +4230,10 @@ mod tests {
             approval_id: &str,
             claim: &Claim,
         ) -> Result<Option<(SuspendedRow, bool)>, StoreError> {
+            if self.claims.load(std::sync::atomic::Ordering::SeqCst) {
+                self.entered.notify_one();
+                self.go.notified().await;
+            }
             self.rows.claim_suspended(run_id, approval_id, claim).await
         }
 
