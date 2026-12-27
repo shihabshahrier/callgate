@@ -333,7 +333,6 @@ async fn stop(mut child: Child, client: Client) {
     }
 }
 
-/// The next request `watch --json` prints.
 /// Waits until `mock` has received a `tools/call` of `tool`, for at most
 /// [`LIMIT`].
 async fn until_called(mock: &StdioMock, tool: &str) {
@@ -351,6 +350,7 @@ async fn until_called(mock: &StdioMock, tool: &str) {
     }
 }
 
+/// The next request `watch --json` prints.
 async fn next_request(lines: &mut Lines<BufReader<ChildStdout>>) -> Value {
     let line = tokio::time::timeout(REQUEST_LIMIT, lines.next_line())
         .await
