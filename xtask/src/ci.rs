@@ -905,6 +905,9 @@ mod tests {
         // Each Linux job's measure of its own disk use (#534, criterion 7).
         "bash .github/scripts/disk-use.sh start",
         "bash .github/scripts/disk-use.sh report",
+        // On a pull request, the merge's first parent as the base of
+        // `changelog` and `advisories` (#625); locally the caller gives it.
+        "echo \"BASE_SHA=$(git rev-parse --verify 'HEAD^1')\" >> \"$GITHUB_ENV\"",
         "rustup toolchain install",
         "rustup toolchain install nightly-2026-10-31 --profile minimal",
         "cargo +nightly-2026-10-31 install --locked cargo-fuzz@0.13.2",

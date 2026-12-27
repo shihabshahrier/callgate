@@ -330,10 +330,17 @@ jobs:
         with:
           tool: cargo-deny@0.20.2
           fallback: none
+      # On a pull request the checkout is the merge, so the base is its first
+      # parent (#625): the event's base can be older (a pull request keeps
+      # the base of its last push), and main's commits in between would
+      # count as the pull request's own change.
+      - name: The merge's first parent is the base
+        if: github.event_name == 'pull_request'
+        run: echo "BASE_SHA=$(git rev-parse --verify 'HEAD^1')" >> "$GITHUB_ENV"
+      # On a push or a dispatch there is no base: findings are printed, and
+      # fail nothing, as before.
       - name: Advisories, failing a pull request only when it changes dependencies
         run: cargo xtask advisories --base "$BASE_SHA"
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
       - name: Peak disk use
         if: always()
         run: bash .github/scripts/disk-use.sh report
@@ -470,7 +477,7 @@ jobs:
     steps:
       # The default checkout (#625): on a pull request, the merge of its head
       # into main, so main's commands run against the files they were
-      # written for; base..merge is the pull request's own change.
+      # written for. The base is the merge's first parent (below).
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -481,12 +488,17 @@ jobs:
         run: rustup toolchain install
       - name: Every fragment is well formed
         run: cargo xtask changelog --check
+      # On a pull request the checkout is the merge, so the base is its first
+      # parent (#625): the event's base can be older (a pull request keeps
+      # the base of its last push), and main's commits in between would
+      # count as the pull request's own change.
+      - name: The merge's first parent is the base
+        if: github.event_name == 'pull_request'
+        run: echo "BASE_SHA=$(git rev-parse --verify 'HEAD^1')" >> "$GITHUB_ENV"
       # Dependabot's pull requests change only lockfiles and pins, and add no fragment.
       - name: A change to crates/ adds a fragment
         if: github.event_name == 'pull_request' && github.event.pull_request.user.login != 'dependabot[bot]'
         run: cargo xtask changelog --check --base "$BASE_SHA"
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
       - name: Peak disk use
         if: always()
         run: bash .github/scripts/disk-use.sh report
