@@ -3793,7 +3793,8 @@ mod tests {
     /// file) is taken neither by `take` nor by `take_seen`, and stays as it
     /// was. The same row is taken once `live_until_ms` has passed, and by
     /// the live run's own claim, which carries the deadline it stored the
-    /// row with (8117966185, point 3).
+    /// row with (8117966185, point 3), and by no other caller in the process
+    /// that runs the run (8119255025).
     #[tokio::test]
     async fn app_006_589_a_live_hold_not_proved_gone_is_not_taken() {
         let dir = tempfile::tempdir().expect("dir");
@@ -3837,6 +3838,21 @@ mod tests {
                     assert!(taken.is_some(), "not taken past its live_until_ms");
                 }
                 _ => {
+                    // A second caller in the process that runs the run
+                    // carries no deadline of its own: `take` and
+                    // `take_seen` take nothing while the hold is in force
+                    // (the tester's ask in 8119255025).
+                    let _running = suspensions.running_here(&run_id);
+                    let taken = suspensions.take(&run_id, "apr_1").await.expect("take");
+                    assert!(taken.is_none(), "a second caller took the live run's row");
+                    let seen = suspensions
+                        .take_seen(&run_id, "apr_1")
+                        .await
+                        .expect("take_seen");
+                    assert!(
+                        seen.is_none(),
+                        "a second caller took the live run's row (take_seen)"
+                    );
                     // The live run's own claim, carrying the deadline it
                     // stored the row with (8117966185, point 3).
                     let taken = suspensions

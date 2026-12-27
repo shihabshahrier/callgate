@@ -2992,6 +2992,61 @@ async fn app_006_589_a_sweep_ends_a_dead_holders_refused_run_at_once() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_589_a_refused_end_that_takes_nothing_answers_run_resuming() {
+    // The architect's finding in 8119255024: `before_claim`'s refused arm.
+    // The request is denied, and a `resume_run` begins the run's end
+    // (`hold:end_begin`; `sweep_held` keeps the start's sweep from ending it
+    // first). Before the end's claim, the row is stored again with a live
+    // hold in force, as another runner's store leaves it (written here by
+    // the test). The end's claim takes nothing, and the resume answers from
+    // the row read again: `run_resuming`, never `unknown_run`. Nothing is
+    // sent.
+    let setup = Setup::new("0s", false, "");
+    let (approval, run_id) = suspended(&setup).await;
+    let denied = setup.callgate(&["approvals", "deny", &approval]);
+    assert_eq!(denied.code, Some(0), "deny: {}", denied.stderr);
+    let (hook, hold) = hold_hook(&setup, "b-hold", "sweep_held,end_begin");
+    let (child, client) = setup.serve(&[("CALLGATE_TEST_STORE", &hook)]).await;
+    let answer = {
+        let by_b = resume_as(&client, &run_id);
+        tokio::pin!(by_b);
+        let begun = hold.join("end_begin-held");
+        tokio::select! {
+            answer = &mut by_b => panic!("answered before the end began: {answer}"),
+            () = until_file(&begun) => {}
+        }
+        let live = i64::try_from(T1_MS + 10 * 60 * 1000).expect("ms");
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(
+                sqlx::sqlite::SqliteConnectOptions::new().filename(setup.path().join("journal.db")),
+            )
+            .await
+            .expect("open the store");
+        let stored = sqlx::query(
+            "UPDATE suspended SET live_until_ms = ?2, holder = ?3, holder_live_ms = ?2
+             WHERE run_id = ?1",
+        )
+        .bind(&run_id)
+        .bind(live)
+        .bind("srv_0000000000000000000000000Z")
+        .execute(&pool)
+        .await
+        .expect("stored again");
+        assert_eq!(stored.rows_affected(), 1);
+        pool.close().await;
+        std::fs::write(hold.join("end_begin-release"), b"").expect("release the end");
+        (&mut by_b).await
+    };
+    stop(child, client).await;
+    assert_eq!(
+        answer["structuredContent"]["code"], "run_resuming",
+        "a row that is there: {answer}"
+    );
+    assert_eq!(setup.received("refund"), 0, "sent");
+}
+
 // --- #383: a stored run that its process stopped is free at once ---------------------------
 
 /// How a test stops `serve` in order (#383, criterion 1).
