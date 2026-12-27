@@ -138,6 +138,29 @@ jobs:
           printf 'version = 2\n' > bad.toml
           status=0; "$bin" check bad.toml || status=$?
           test "$status" = 1
+      # #584: from macOS 15.4 each worker and type checker sets its own
+      # address-space limit and checks it from both sides, and a size read
+      # wrongly stops it before it is ready. `--version` and `check` start
+      # neither; doctor's sandbox check starts a script worker and a type
+      # checker, under Rosetta 2 for darwin-x64. With no config the config
+      # check fails, so doctor's exit status is not the test.
+      - name: Smoke test real workers (doctor's sandbox check)
+        if: startsWith(matrix.platform, 'darwin-')
+        run: |
+          bin="$PWD/target/$TARGET/release/$EXE"
+          mkdir doctor-smoke && cd doctor-smoke
+          status=0; "$bin" doctor --json > doctor.json || status=$?
+          echo "doctor exit $status"
+          cat doctor.json
+          python3 -I - doctor.json <<'EOF'
+          import json, sys
+          checks = {c["name"]: c for c in json.load(open(sys.argv[1]))["checks"]}
+          sandbox = checks["sandbox"]
+          print("sandbox:", sandbox["status"], "-", sandbox["message"])
+          assert sandbox["status"] != "fail", "a worker did not start: " + sandbox["message"]
+          details = sandbox.get("details") or {}
+          assert "type_check_ms" in details, "the type checker did not check a script"
+          EOF
       # The tests fake platforms and signals with Unix tools; Windows runs the smoke step.
       - name: Test the npm launcher
         if: matrix.platform != 'win32-x64'
