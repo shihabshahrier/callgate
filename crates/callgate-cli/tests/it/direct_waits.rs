@@ -8318,8 +8318,12 @@ async fn app_006_a_lost_claimer_whose_worker_refused_the_script_ends_nothing(
         0,
         "{kind:?}: a claimer that lost its claim ended the run: {ends:?}\nA: {a_answer}\nB: {b_answer}"
     );
-    let (kept, _, _) = row.unwrap_or_else(|| panic!("{kind:?}: the row is gone"));
+    let (kept, taken, claimer) = row.unwrap_or_else(|| panic!("{kind:?}: the row is gone"));
     assert!(!kept, "{kind:?}: an answer is kept on the row B stored");
+    // B stored the run and let it go: a claimer that lost its claim marks
+    // nothing on a row it no longer holds.
+    assert!(!taken, "{kind:?}: the row B stored is taken");
+    assert_eq!(claimer, None, "{kind:?}: the row B stored has a claimer");
     verified_chain(setup.path(), &run).await;
     assert_eq!(setup.called("refund"), 0, "{kind:?}: the refund");
 }
