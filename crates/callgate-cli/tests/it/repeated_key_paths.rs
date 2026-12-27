@@ -850,6 +850,36 @@ async fn tru_003_serve_http_refuses_a_repeated_key() {
     );
 }
 
+/// The HTTP front end answers a refused message itself, before rmcp, so a
+/// 2026-07-28 client is told why there too (the ruling 8133303546 on #588,
+/// item 5): each row of the stdio test, the same answers, with HTTP 400. A
+/// message with no `id` has to get some HTTP answer: the refusal, with a
+/// `null` id.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tru_003_serve_http_answers_a_refused_message_as_stdio_does() {
+    let project = Project::http("passthrough", "http://127.0.0.1:9/mcp");
+    let (mut child, authority) = serve_http(&project).await;
+    let told = "callgate refused the message: it repeats a key in one of its objects, so it \
+                reads two ways";
+    let mut wrong = Vec::new();
+    for headers in ["", "MCP-Protocol-Version: 2026-07-28\r\n"] {
+        for (row, message, id) in crate::repeated_keys::refused_by_id() {
+            let (status, body) = post(&authority, headers, message.as_bytes()).await;
+            let answer: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+            let expected = json!({
+                "jsonrpc": "2.0",
+                "id": id.unwrap_or(Value::Null),
+                "error": {"code": -32600, "message": told},
+            });
+            if (status, &answer) != (400, &expected) {
+                wrong.push(format!("{row}, {headers:?}: {status} {body}"));
+            }
+        }
+    }
+    let _ = child.start_kill();
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tru_003_the_http_front_end_answers_a_repeated_id_with_no_id() {
     // F1 of the tester's review, on the other front end: an id that cannot

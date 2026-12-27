@@ -5,7 +5,6 @@
 //! back what callgate stores of it when it does not.
 
 use callgate_mcp::{refusal, refuse_lines};
-use serde_json::{Value, json};
 
 const KEY: &str = "$serde_json::private::Number";
 /// What every key serde_json keeps for itself starts with (the architect's
@@ -112,14 +111,11 @@ fn tru_003_text_like_the_number_key_and_numbers_pass() {
     }
 }
 
-/// A client's refused line on stdio becomes what any refused line does: its
-/// request is answered as invalid, under its own id, with the reason.
+/// A client's request with the number key goes no further than any refused
+/// line: callgate answers it itself, and rmcp gets nothing of it.
 #[test]
-fn tru_003_a_clients_request_with_the_number_key_keeps_its_id() {
+fn tru_003_a_clients_request_with_the_number_key_is_not_passed_on() {
     let line = messages(&format!(r#"{{"{KEY}":"12"}}"#))[0].clone();
     let passed = refuse_lines(format!("{line}\n").as_bytes());
-    let passed: Value = serde_json::from_slice(&passed).expect("one JSON line");
-    assert_eq!(passed["id"], json!(7), "{passed}");
-    assert_ne!(passed["method"], "tools/call", "{passed}");
-    assert!(passed["params"]["reason"].is_string(), "{passed}");
+    assert_eq!(String::from_utf8_lossy(&passed), "", "{line}");
 }

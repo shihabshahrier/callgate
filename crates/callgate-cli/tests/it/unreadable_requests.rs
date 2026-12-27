@@ -290,7 +290,7 @@ async fn app_005_a_call_nobody_can_be_asked_about_has_its_result(#[case] path: P
     assert!(of("approval").is_empty(), "{path:?}: a request's record");
     let ends = of("run_finished");
     assert_eq!(ends.len(), 1, "{path:?}: {ends:?}");
-    assert_eq!(ends[0]["status"], "rejected", "{path:?}: {}", ends[0]);
+    assert_eq!(ends[0]["state"], "rejected", "{path:?}: {}", ends[0]);
 
     let shown = setup.callgate(&["runs", "show", run_id]);
     assert_eq!(shown.code, Some(0), "{}", shown.stderr);

@@ -689,27 +689,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tru_003_a_clients_refused_line_is_answered_by_its_id_or_none() {
+    fn tru_003_nothing_of_a_clients_refused_line_is_passed_on() {
         let refused = |line: &str| String::from_utf8(refuse_lines(line.as_bytes())).expect("utf-8");
-        // A request: the refusal method, with its id.
-        let request =
-            refused(r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"a":1,"a":2}}"#);
-        assert!(
-            request.contains(REFUSED_METHOD) && request.contains(r#""id":7"#),
-            "{request}"
-        );
-        // F1: its own id repeated at the top: answered with no id, never the last.
+        // A request, one with two ids and a batch: each is answered without
+        // rmcp (#588; `tru_003_a_refused_message_gets_its_own_id_back_or_none`).
+        for line in [
+            r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"a":1,"a":2}}"#,
+            r#"{"jsonrpc":"2.0","id":31,"id":32,"method":"x"}"#,
+            r#"{"jsonrpc":"2.0","id":9,"method":"x","params":{"id":1,"id":2}}"#,
+            r#"[{"jsonrpc":"2.0","id":1,"method":"x","params":{"a":1,"a":2}}]"#,
+        ] {
+            assert_eq!(refused(line), "", "{line}");
+        }
+        // An answer: the error it becomes, with its id and nothing else of it.
+        let answer = refused(r#"{"jsonrpc":"2.0","id":3,"result":{"a":"x","a":"y"}}"#);
+        let answer: serde_json::Value = serde_json::from_str(&answer).expect("one JSON line");
         assert_eq!(
-            refused(r#"{"jsonrpc":"2.0","id":31,"id":32,"method":"x"}"#),
-            "[]\n"
-        );
-        // An `id` repeated deeper is just a key: the request keeps its id.
-        let deep = refused(r#"{"jsonrpc":"2.0","id":9,"method":"x","params":{"id":1,"id":2}}"#);
-        assert!(deep.contains(r#""id":9"#), "{deep}");
-        // F2: a batch, answered as any batch is.
-        assert_eq!(
-            refused(r#"[{"jsonrpc":"2.0","id":1,"method":"x","params":{"a":1,"a":2}}]"#),
-            "[]\n"
+            answer,
+            serde_json::json!({"jsonrpc": "2.0", "id": 3, "error": {"code": -32600, "message": REFUSED_ANSWER}})
         );
         // A notification: dropped.
         assert_eq!(

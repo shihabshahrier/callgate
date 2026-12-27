@@ -338,6 +338,13 @@ struct RawClient {
 
 impl RawClient {
     async fn start(project: &Project) -> RawClient {
+        let mut client = RawClient::unopened(project);
+        client.initialize(1).await;
+        client
+    }
+
+    /// A client that has sent nothing yet.
+    fn unopened(project: &Project) -> RawClient {
         let mut child = project
             .serve_command()
             .stdin(Stdio::piped())
@@ -348,28 +355,40 @@ impl RawClient {
             .expect("serve");
         let stdin = child.stdin.take().expect("stdin");
         let lines = BufReader::new(child.stdout.take().expect("stdout")).lines();
-        let mut client = RawClient {
+        RawClient {
             child,
             stdin,
             lines,
-        };
-        client
-            .send(
-                r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"raw","version":"1"}}}"#,
-            )
-            .await;
-        let initialized = client.answer(&json!(1)).await;
+        }
+    }
+
+    /// Opens a 2025-11-25 session, with request `id`.
+    async fn initialize(&mut self, id: u64) {
+        let params = r#"{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"raw","version":"1"}}"#;
+        self.send(&format!(
+            r#"{{"jsonrpc":"2.0","id":{id},"method":"initialize","params":{params}}}"#
+        ))
+        .await;
+        let initialized = self.answer(&json!(id)).await;
         assert!(initialized.get("result").is_some(), "{initialized}");
-        client
-            .send(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
+        self.send(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
             .await;
-        client
     }
 
     async fn send(&mut self, line: &str) {
         self.stdin.write_all(line.as_bytes()).await.expect("write");
         self.stdin.write_all(b"\n").await.expect("write");
         self.stdin.flush().await.expect("flush");
+    }
+
+    /// The next message, whatever its `id`.
+    async fn next(&mut self) -> Value {
+        let line = tokio::time::timeout(AT_ONCE, self.lines.next_line())
+            .await
+            .expect("an answer at once")
+            .expect("read")
+            .expect("serve closed before answering");
+        serde_json::from_str(&line).expect("a JSON line")
     }
 
     /// The next message with `id` (or a `null` id, for a parse error).
@@ -471,6 +490,191 @@ async fn tru_003_a_client_message_with_a_repeated_key_is_refused() {
         [json!({"to": "a"})],
         "svc got a call it should not have"
     );
+}
+
+/// What a client is told of a refused message: callgate's own text, with no
+/// key or value of the message in it (the ruling 8133303546 on #588). The
+/// one key it names is serde_json's, from callgate's own list.
+const TOLD_REPEATED: &str = "callgate refused the message: it repeats a key in one of its objects, \
+                             so it reads two ways";
+const TOLD_PRIVATE: &str = "callgate refused the message: one of its objects has the key \
+                            `$serde_json::private::Number`, which serde_json keeps for itself";
+
+/// What a 2026-07-28 client sends with every request.
+const META: &str = r#"{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}"#;
+
+/// A client of 2026-07-28 sends its version and capabilities with every
+/// request, and no `initialize`. Its refused message is not read, so what
+/// callgate answers cannot depend on them: `-32600` with the reason, as for
+/// any client, and never that they are missing (#588). A refused message
+/// that comes first chooses no lifecycle: either kind of session opens after
+/// it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tru_003_a_refused_message_says_why_whatever_the_clients_revision() {
+    let (mock, project) = sends();
+    let call = |id: u64, arguments: &str| {
+        format!(
+            r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"_meta":{META},"name":"svc__send","arguments":{arguments}}}}}"#
+        )
+    };
+    let refused = [
+        (r#"{"to":"a","to":"b"}"#, TOLD_REPEATED),
+        (
+            r#"{"to":{"$serde_json::private::Number":"1"}}"#,
+            TOLD_PRIVATE,
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for then_initialize in [false, true] {
+        let mut client = RawClient::unopened(&project);
+        let mut id = 10;
+        for when in ["first", "in the session"] {
+            for (arguments, told) in refused {
+                id += 1;
+                client.send(&call(id, arguments)).await;
+                let answer = client.answer(&json!(id)).await;
+                if answer != refusal(&json!(id), told) {
+                    wrong.push(format!("{when}, initialize {then_initialize}: {answer}"));
+                }
+            }
+            id += 1;
+            if when == "first" && then_initialize {
+                client.initialize(id).await;
+            } else if !then_initialize {
+                client.send(&call(id, r#"{"to":"a"}"#)).await;
+                let clean = client.answer(&json!(id)).await;
+                assert!(clean.get("result").is_some(), "the clean call: {clean}");
+            }
+        }
+        client.stop().await;
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    let sent = mock.requests();
+    let sent = sent.iter().filter(|r| r.method == "tools/call").count();
+    assert_eq!(sent, 2, "only the two clean calls are made");
+}
+
+/// The answer to a refused message, whole: nothing else is in it.
+fn refusal(id: &Value, told: &str) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32600, "message": told}})
+}
+
+/// `svc`, which sends, behind `serve` in passthrough.
+fn sends() -> (StdioMock, Project) {
+    let mock = StdioMock::new(
+        &Scenario::from_json(
+            &json!({"name": "svc", "tools": [
+                        {"name": "send", "description": "Sends.", "inputSchema": {"type": "object"}}],
+                    "responses": {"send": {"text": "sent"}}})
+            .to_string(),
+        )
+        .expect("svc"),
+    );
+    let args: Vec<String> = mock.args().iter().map(|a| format!("{a:?}")).collect();
+    let project = Project::new(
+        "passthrough",
+        &format!(
+            "[server.svc]\ncommand = {:?}\nargs = [{}]\ntimeout = \"60s\"\n",
+            mock.program().display().to_string(),
+            args.join(", ")
+        ),
+    );
+    (mock, project)
+}
+
+/// A refused message of a client, by its `id` (the ruling 8133303546 on
+/// #588, item 2): the message, and the `id` its answer has, `None` when it
+/// gets no answer. An `id` is given back only when there is exactly one at
+/// the top, a string or a whole number that JSON-RPC can carry; what cannot
+/// be told is `null`, never a guess.
+pub(crate) fn refused_by_id() -> Vec<(&'static str, String, Option<Value>)> {
+    let message = |id: &str| {
+        format!(
+            r#"{{"jsonrpc":"2.0",{id}"method":"tools/call","params":{{"name":"svc__send","arguments":{{"canary-key":"canary-a","canary-key":"canary-b"}}}}}}"#
+        )
+    };
+    vec![
+        ("a number", message(r#""id":41,"#), Some(json!(41))),
+        (
+            "a string",
+            message(r#""id":"call-é","#),
+            Some(json!("call-é")),
+        ),
+        (
+            "repeated",
+            message(r#""id":42,"id":43,"#),
+            Some(Value::Null),
+        ),
+        ("a fraction", message(r#""id":4.5,"#), Some(Value::Null)),
+        (
+            "too large",
+            message(r#""id":18446744073709551616,"#),
+            Some(Value::Null),
+        ),
+        ("an object", message(r#""id":{"a":44},"#), Some(Value::Null)),
+        ("true", message(r#""id":true,"#), Some(Value::Null)),
+        ("null", message(r#""id":null,"#), Some(Value::Null)),
+        ("none", message(""), None),
+        (
+            "in a batch",
+            format!("[{}]", message(r#""id":45,"#)),
+            Some(Value::Null),
+        ),
+    ]
+}
+
+/// Each row of [`refused_by_id`] on stdio, in both kinds of session. The
+/// whole answer is compared, so no key, value or other field of the message
+/// comes back. A message with no `id` gets none: the next answer is the next
+/// request's.
+#[rstest::rstest]
+#[case::initialized(true)]
+#[case::of_2026_07_28(false)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tru_003_a_refused_message_gets_its_own_id_back_or_none(#[case] initialize: bool) {
+    let (mock, project) = sends();
+    let mut client = RawClient::unopened(&project);
+    if initialize {
+        client.initialize(1).await;
+    }
+    let mut wrong = Vec::new();
+    for (row, message, id) in refused_by_id() {
+        client.send(&message).await;
+        let Some(id) = id else { continue };
+        let answer = client.next().await;
+        if answer != refusal(&id, TOLD_REPEATED) {
+            wrong.push(format!("{row}: {answer}"));
+        }
+    }
+    client
+        .send(&format!(
+            r#"{{"jsonrpc":"2.0","id":50,"method":"tools/call","params":{{"_meta":{META},"name":"svc__send","arguments":{{"to":"a"}}}}}}"#
+        ))
+        .await;
+    let clean = client.next().await;
+    client.stop().await;
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    assert_eq!(clean["id"], 50, "{clean}");
+    assert!(clean.get("result").is_some(), "{clean}");
+    let sent = mock.requests();
+    let sent = sent.iter().filter(|r| r.method == "tools/call").count();
+    assert_eq!(sent, 1, "a refused call was made");
+}
+
+/// callgate's own name for a refused request was a method a client could
+/// send, with a reason of its own that came back as callgate's. No method
+/// stands for one now.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tru_003_a_client_cannot_write_callgates_refusal() {
+    let (_mock, project) = sends();
+    let mut client = RawClient::start(&project).await;
+    client
+        .send(r#"{"jsonrpc":"2.0","id":2,"method":"callgate/refused-repeated-key","params":{"reason":"canary"}}"#)
+        .await;
+    let answer = client.next().await;
+    client.stop().await;
+    assert_eq!(answer["error"]["code"], -32601, "{answer}");
+    assert!(!answer.to_string().contains("canary"), "{answer}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
