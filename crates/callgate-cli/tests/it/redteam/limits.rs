@@ -98,9 +98,8 @@ verdict = "allow"
     /// [`Setup::serve_with_worker`], and with `stack_kib`, `serve` starts
     /// with that soft stack limit (`ulimit -s`), which its workers inherit.
     async fn serve_in(&self, worker: Option<&Path>, stack_kib: Option<u32>) -> Session {
-        let dir = self.dir.path();
         let callgate = env!("CARGO_BIN_EXE_callgate");
-        let mut command = match stack_kib {
+        let command = match stack_kib {
             None => {
                 let mut command = Command::new(callgate);
                 command.args(["serve", "--stdio"]);
@@ -117,6 +116,14 @@ verdict = "allow"
                 command
             }
         };
+        self.connect(command, worker).await
+    }
+
+    /// `serve`, started by `command` in the test's directory with only
+    /// `PATH`, `HOME`, `TMPDIR` and the XDG directories set (and
+    /// `CALLGATE_WORKER` set to `worker`), past its handshake.
+    async fn connect(&self, mut command: Command, worker: Option<&Path>) -> Session {
+        let dir = self.dir.path();
         command
             .current_dir(dir)
             .env_clear()
