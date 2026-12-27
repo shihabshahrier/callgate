@@ -4066,3 +4066,498 @@ fn con_002_a_whole_value_vscode_input_under_the_env_store_is_imported_once_it_is
     assert!(!toml.contains("CANARY"), "{toml}");
     assert!(!result.stdout.contains("CANARY") && !result.stderr.contains("CANARY"));
 }
+
+// --- goose (#17, Phase 3, the second pull request) -------------------------------------
+//
+// goose's documentation, from its repository (the old site now answers
+// 404): `documentation/docs/guides/config-files.md` and
+// `documentation/docs/getting-started/using-extensions.md` in
+// aaif-goose/goose, read on 27 Dec 2026; the newest release then was
+// v1.64.0 (17 Dec 2026). The file is `~/.config/goose/config.yaml` on macOS
+// and Linux, `%APPDATA%\Block\goose\config\config.yaml` on Windows.
+// Extensions sit under the top-level `extensions` key, keyed by an id, each
+// with `type` (`builtin`, `platform`, `stdio`, `streamable_http`; "SSE is
+// not supported"), `name`, `enabled`, and `cmd`, `args`, `envs`, `env_keys`
+// (stdio) or `uri`, `headers` (HTTP). The page writes `args` and `envs` in
+// flow style inside an entry, and so do these fixtures. Rulings on #17:
+// 8109468138 and 8111388586.
+
+/// A YAML text as JSON (one document).
+fn yaml_json(text: &str) -> Value {
+    use saphyr::{LoadableYamlNode, ScalarOwned, YamlOwned};
+    fn value(node: &YamlOwned) -> Value {
+        match node {
+            YamlOwned::Value(ScalarOwned::Null) => Value::Null,
+            YamlOwned::Value(ScalarOwned::Boolean(b)) => json!(b),
+            YamlOwned::Value(ScalarOwned::Integer(i)) => json!(i),
+            YamlOwned::Value(ScalarOwned::FloatingPoint(f)) => json!(f.0),
+            YamlOwned::Value(ScalarOwned::String(s)) | YamlOwned::Representation(s, _, _) => {
+                json!(s)
+            }
+            YamlOwned::Sequence(items) => Value::Array(items.iter().map(value).collect()),
+            YamlOwned::Mapping(map) => Value::Object(
+                map.iter()
+                    .map(|(k, v)| match value(k) {
+                        Value::String(key) => (key, value(v)),
+                        other => (other.to_string(), value(v)),
+                    })
+                    .collect(),
+            ),
+            YamlOwned::Tagged(_, inner) => value(inner),
+            other => panic!("not a plain YAML value: {other:?}"),
+        }
+    }
+    let documents =
+        YamlOwned::load_from_str(text).unwrap_or_else(|e| panic!("not YAML ({e}):\n{text}"));
+    assert_eq!(documents.len(), 1, "{text}");
+    value(&documents[0])
+}
+
+impl Machine {
+    /// `~/.config/goose/config.yaml` on macOS and Linux;
+    /// `%APPDATA%\Block\goose\config\config.yaml` on Windows, where the
+    /// harness leaves `APPDATA` unset, so the roaming profile under the
+    /// home directory.
+    fn goose(&self) -> PathBuf {
+        if cfg!(windows) {
+            self.home
+                .path()
+                .join("AppData/Roaming/Block/goose/config/config.yaml")
+        } else {
+            self.home.path().join(".config/goose/config.yaml")
+        }
+    }
+
+    /// goose's file: [`GOOSE_BEFORE`], `entries` under `extensions`, and
+    /// [`GOOSE_AFTER`].
+    fn with_goose(self, entries: &str) -> Machine {
+        write_text(
+            &self.goose(),
+            &format!("{GOOSE_BEFORE}{entries}{GOOSE_AFTER}"),
+        );
+        self
+    }
+}
+
+const GOOSE_BEFORE: &str = "# goose's settings, edited by hand.\nGOOSE_PROVIDER: anthropic   # the provider\nGOOSE_MODEL: claude-sonnet\nextensions:\n";
+
+/// goose's own extension, as the page shows it: it stays, and is not
+/// listed.
+const GOOSE_BUILTIN: &str = "  developer:\n    bundled: true\n    enabled: true\n    name: developer\n    timeout: 300\n    type: builtin\n";
+
+/// A stdio and a Streamable HTTP extension, as the page shows them; the
+/// stdio one's id (`github`) is not its `name` (`GitHub`).
+const GOOSE_SERVERS: &str = "  github:\n    # the GitHub server: this comment goes with its entry\n    name: GitHub\n    cmd: npx\n    args: [\"-y\", \"@modelcontextprotocol/server-github\"]\n    enabled: true\n    envs: { \"LANG\": \"C\" }\n    env_keys: []\n    type: stdio\n    timeout: 300\n  remote-tools:\n    type: streamable_http\n    name: remote-tools\n    uri: \"https://example.com/mcp\"\n    headers: {}\n    env_keys: []\n    envs: {}\n    enabled: true\n";
+
+const GOOSE_AFTER: &str = "GOOSE_MODE: smart_approve   # kept\n";
+
+/// The `extensions` part of a rewired goose file, the text before and
+/// after it intact.
+fn goose_extensions_part(text: &str) -> &str {
+    text.strip_prefix(GOOSE_BEFORE)
+        .and_then(|rest| rest.strip_suffix(GOOSE_AFTER))
+        .unwrap_or_else(|| panic!("the text around `extensions` changed:\n{text}"))
+}
+
+/// What is left of `part` once each of `kept` (entries that stay, byte for
+/// byte) is taken out: `init`'s own entry, and nothing else.
+fn assert_goose_entry_alone(part: &str, kept: &[&str], config: &Path) {
+    let mut rest = part.to_owned();
+    for entry in kept {
+        assert_eq!(
+            rest.matches(entry).count(),
+            1,
+            "not kept as it was:\n{entry}\nin:\n{part}"
+        );
+        rest = rest.replacen(entry, "", 1);
+    }
+    let extensions = yaml_json(&format!("extensions:\n{rest}"));
+    let map = extensions["extensions"].as_object().expect("a mapping");
+    assert_eq!(map.keys().collect::<Vec<_>>(), ["callgate"], "{rest}");
+    let entry = &map["callgate"];
+    assert_eq!(entry["type"], "stdio", "{entry}");
+    assert_eq!(entry["enabled"], true, "{entry}");
+    let command = PathBuf::from(entry["cmd"].as_str().expect("a cmd"));
+    assert_eq!(
+        command.canonicalize().expect("the command exists"),
+        PathBuf::from(env!("CARGO_BIN_EXE_callgate"))
+            .canonicalize()
+            .expect("callgate exists"),
+        "{entry}"
+    );
+    let config = config.canonicalize().expect("the config exists");
+    assert_eq!(
+        entry["args"],
+        json!(["serve", "--stdio", "--config", config.display().to_string()]),
+        "{entry}"
+    );
+}
+
+#[test]
+fn con_002_imports_goose_servers_into_a_valid_callgate_toml() {
+    let machine = Machine::new()
+        .with_claude_code()
+        .with_goose(&format!("{GOOSE_BUILTIN}{GOOSE_SERVERS}"));
+
+    let result = machine.init(&["--client", "goose", "--json"]);
+
+    assert_eq!(result.code, Some(0), "{}", result.stderr);
+    let servers = servers(&machine.callgate_toml());
+    // The id is the server's name; `name` is a display name. goose's own
+    // `builtin` is not imported.
+    assert_eq!(
+        servers.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["github", "remote-tools"]
+    );
+    assert_eq!(servers["github"]["command"], "npx");
+    assert_eq!(
+        servers["github"]["args"],
+        json!(["-y", "@modelcontextprotocol/server-github"])
+    );
+    assert_eq!(servers["github"]["env"]["LANG"], "C");
+    assert_eq!(servers["remote-tools"]["url"], "https://example.com/mcp");
+    let document = document(&result);
+    let skipped = document["skipped"].as_array().cloned().unwrap_or_default();
+    assert!(
+        skipped.is_empty(),
+        "goose's own entry is listed: {document}"
+    );
+    let named: Vec<String> = warnings(&document)
+        .into_iter()
+        .filter(|w| w.contains("timeout") || w.contains("developer"))
+        .collect();
+    assert!(named.is_empty(), "{named:?}");
+    assert_valid(
+        &callgate(machine.project.path(), &["check", "callgate.toml"]),
+        "callgate.toml",
+    );
+}
+
+/// Everything outside the imported entries keeps its bytes: the settings
+/// around `extensions` with their comments, and goose's own entry; a
+/// comment inside a removed entry goes with it.
+#[test]
+fn con_002_rewiring_goose_keeps_everything_outside_its_servers_byte_for_byte() {
+    let machine = Machine::new().with_goose(&format!("{GOOSE_BUILTIN}{GOOSE_SERVERS}"));
+
+    let result = machine.init(&[]);
+
+    assert_eq!(result.code, Some(0), "{}", result.stderr);
+    let text = std::fs::read_to_string(machine.goose()).expect("read");
+    assert_goose_entry_alone(
+        goose_extensions_part(&text),
+        &[GOOSE_BUILTIN],
+        &machine.callgate_toml(),
+    );
+    assert!(!text.contains("this comment goes with its entry"), "{text}");
+    let whole = yaml_json(&text);
+    assert_eq!(whole["GOOSE_MODEL"], "claude-sonnet");
+    assert_eq!(whole["GOOSE_MODE"], "smart_approve");
+}
+
+#[test]
+fn con_002_gooses_file_gets_a_byte_identical_backup_and_undo_restores_it() {
+    let machine = Machine::new().with_goose(&format!("{GOOSE_BUILTIN}{GOOSE_SERVERS}"));
+    let before = std::fs::read(machine.goose()).expect("read");
+    let imported = machine.init(&[]);
+    assert_eq!(imported.code, Some(0), "{}", imported.stderr);
+    let backups = machine.backups(&machine.goose());
+    assert_eq!(backups.len(), 1, "{backups:?}");
+    assert_eq!(std::fs::read(&backups[0]).expect("read"), before);
+
+    let undone = machine.init(&["--undo"]);
+
+    assert_eq!(undone.code, Some(0), "{}", undone.stderr);
+    assert_eq!(std::fs::read(machine.goose()).expect("read"), before);
+    assert!(undone.stdout.contains("config.yaml"), "{}", undone.stdout);
+    assert!(machine.backups(&machine.goose()).is_empty());
+}
+
+/// `--undo` puts goose's servers back and keeps what changed outside them
+/// since `init` (answer 5 of 8109468138).
+#[test]
+fn con_002_undo_keeps_what_changed_in_gooses_file_outside_its_servers() {
+    let machine = Machine::new().with_goose(&format!("{GOOSE_BUILTIN}{GOOSE_SERVERS}"));
+    let imported = machine.init(&[]);
+    assert_eq!(imported.code, Some(0), "{}", imported.stderr);
+    let rewired = std::fs::read_to_string(machine.goose()).expect("read");
+    std::fs::write(
+        machine.goose(),
+        rewired.replacen("claude-sonnet", "claude-opus", 1),
+    )
+    .expect("goose changes a setting");
+
+    let undone = machine.init(&["--undo"]);
+
+    assert_eq!(undone.code, Some(0), "{}", undone.stderr);
+    assert_eq!(
+        std::fs::read_to_string(machine.goose()).expect("read"),
+        format!(
+            "{}{GOOSE_BUILTIN}{GOOSE_SERVERS}{GOOSE_AFTER}",
+            GOOSE_BEFORE.replacen("claude-sonnet", "claude-opus", 1)
+        )
+    );
+}
+
+#[test]
+fn con_002_undo_refuses_when_gooses_servers_changed_since_init() {
+    let machine = Machine::new().with_goose(GOOSE_SERVERS);
+    let imported = machine.init(&[]);
+    assert_eq!(imported.code, Some(0), "{}", imported.stderr);
+    let edited = std::fs::read_to_string(machine.goose())
+        .expect("read")
+        .replacen("  callgate:", "  mine:", 1);
+    std::fs::write(machine.goose(), &edited).expect("the user edits the servers");
+
+    let undone = machine.init(&["--undo", "--json"]);
+
+    let document = assert_failed_with(&undone, "servers_changed");
+    let backups = machine.backups(&machine.goose());
+    assert_eq!(backups.len(), 1, "{backups:?}");
+    let name = backups[0]
+        .file_name()
+        .expect("a name")
+        .to_string_lossy()
+        .into_owned();
+    assert!(document.to_string().contains(&name), "{document}");
+    assert_eq!(
+        std::fs::read_to_string(machine.goose()).expect("read"),
+        edited
+    );
+}
+
+/// A disabled extension stays, still disabled, and is listed as skipped;
+/// goose's `platform` entry stays too and is not listed (answer 3 of
+/// 8109468138).
+#[test]
+fn con_002_a_disabled_goose_server_stays_and_is_skipped_and_platform_entries_stay_unlisted() {
+    const PLATFORM: &str = "  computercontroller:\n    type: platform\n    name: computercontroller\n    display_name: Computer Controller\n    enabled: true\n    bundled: true\n";
+    const PAUSED: &str = "  paused:\n    type: stdio\n    name: paused\n    cmd: paused-mcp\n    args: []\n    enabled: false\n";
+    let original = format!("{GOOSE_BEFORE}{PLATFORM}{GOOSE_SERVERS}{PAUSED}{GOOSE_AFTER}");
+    let machine = Machine::new();
+    write_text(&machine.goose(), &original);
+
+    let result = machine.init(&["--json"]);
+
+    assert_eq!(result.code, Some(0), "{}", result.stderr);
+    let servers = servers(&machine.callgate_toml());
+    assert!(!servers.contains_key("paused") && !servers.contains_key("computercontroller"));
+    let text = std::fs::read_to_string(machine.goose()).expect("read");
+    assert_goose_entry_alone(
+        goose_extensions_part(&text),
+        &[PLATFORM, PAUSED],
+        &machine.callgate_toml(),
+    );
+    let document = document(&result);
+    let skipped = document["skipped"].as_array().expect("skipped");
+    assert_eq!(skipped.len(), 1, "{document}");
+    assert_eq!(skipped[0]["name"], "paused");
+    assert_eq!(skipped[0]["client"], "goose");
+    assert_eq!(
+        machine.reported(skipped[0]["file"].as_str().expect("a file")),
+        machine.goose().canonicalize().expect("exists")
+    );
+    assert!(skipped[0]["reason"].as_str().is_some_and(|r| !r.is_empty()));
+
+    let undone = machine.init(&["--undo"]);
+    assert_eq!(undone.code, Some(0), "{}", undone.stderr);
+    assert_eq!(
+        std::fs::read_to_string(machine.goose()).expect("read"),
+        original
+    );
+}
+
+/// `env_keys` name values goose keeps in its own keyring: each becomes a
+/// secret `init` cannot fill, and `init` stops with `secret_missing` until
+/// the store holds it. It never reads goose's keyring or secrets file
+/// (answer 2 of 8109468138).
+#[test]
+fn con_002_gooses_env_keys_are_secrets_to_add_and_its_own_secrets_are_never_read() {
+    let machine = Machine::new().with_goose(
+        "  github:\n    type: stdio\n    name: GitHub\n    cmd: github-mcp-server\n    args: [stdio]\n    enabled: true\n    env_keys: [GITHUB_PERSONAL_ACCESS_TOKEN]\n    envs: {}\n",
+    );
+    write_text(
+        &machine.home.path().join(".config/goose/secrets.yaml"),
+        "GITHUB_PERSONAL_ACCESS_TOKEN: ghp_CANARYgoose0123456789\n",
+    );
+    let before = std::fs::read(machine.goose()).expect("read");
+
+    let stopped = machine.init(&["--json"]);
+
+    let document = assert_failed_with(&stopped, "secret_missing");
+    assert!(
+        document
+            .to_string()
+            .contains("callgate secrets set github-github-personal-access-token"),
+        "{document}"
+    );
+    assert_eq!(std::fs::read(machine.goose()).expect("read"), before);
+    assert!(!machine.callgate_toml().exists());
+
+    let set = crate::support::callgate_with_stdin(
+        machine.project.path(),
+        machine.home.path(),
+        &[("CALLGATE_TEST_KEYCHAIN", "mock")],
+        &["secrets", "set", "github-github-personal-access-token"],
+        "ghp-set-by-the-user-0123\n",
+    );
+    assert_eq!(set.code, Some(0), "{}", set.stderr);
+
+    let result = machine.init(&[]);
+
+    assert_eq!(result.code, Some(0), "{}", result.stderr);
+    assert_eq!(
+        servers(&machine.callgate_toml())["github"]["env"]["GITHUB_PERSONAL_ACCESS_TOKEN"],
+        "secret:github-github-personal-access-token"
+    );
+    assert_eq!(
+        mock_keychain(&machine)
+            .get("github-github-personal-access-token")
+            .map(String::as_str),
+        Some("ghp-set-by-the-user-0123"),
+        "goose's secrets file was read"
+    );
+    for run in [&stopped, &result] {
+        assert!(!run.stdout.contains("CANARY") && !run.stderr.contains("CANARY"));
+    }
+}
+
+/// goose no longer runs `sse`: such an entry is neither imported nor
+/// rewired, and is named in `warnings` with the page's advice (8111388586).
+#[test]
+fn con_002_a_goose_sse_entry_stays_and_is_named_in_warnings() {
+    const LEGACY: &str = "  old-sse:\n    type: sse\n    name: old-sse\n    uri: \"https://old.example/sse\"\n    enabled: true\n";
+    let machine = Machine::new().with_goose(&format!("{GOOSE_SERVERS}{LEGACY}"));
+
+    let result = machine.init(&["--json"]);
+
+    assert_eq!(result.code, Some(0), "{}", result.stderr);
+    assert!(!servers(&machine.callgate_toml()).contains_key("old-sse"));
+    let text = std::fs::read_to_string(machine.goose()).expect("read");
+    assert_goose_entry_alone(
+        goose_extensions_part(&text),
+        &[LEGACY],
+        &machine.callgate_toml(),
+    );
+    let named: Vec<String> = warnings(&document(&result))
+        .into_iter()
+        .filter(|w| w.contains("old-sse"))
+        .collect();
+    assert_eq!(named.len(), 1, "{named:?}");
+    assert!(named[0].contains("streamable_http"), "{}", named[0]);
+}
+
+/// goose's OAuth fields: callgate.toml holds no OAuth client for a server,
+/// so the import stops naming the field (8111388586).
+#[rstest::rstest]
+#[case::client_id("client_id", "    client_id: guarded-client\n")]
+#[case::client_secret_key("client_secret_key", "    client_secret_key: GUARDED_SECRET\n")]
+#[case::scopes("scopes", "    scopes: [read]\n")]
+fn con_002_a_goose_oauth_field_stops_the_import(#[case] field: &str, #[case] line: &str) {
+    let machine = Machine::new().with_goose(&format!(
+        "  guarded:\n    type: streamable_http\n    name: guarded\n    uri: \"https://guarded.example/mcp\"\n    enabled: true\n{line}"
+    ));
+    let before = std::fs::read(machine.goose()).expect("read");
+
+    let result = machine.init(&["--json"]);
+
+    let document = assert_failed_with(&result, "invalid_server");
+    let message = document["error"]["message"].as_str().expect("a message");
+    assert!(
+        message.contains("guarded") && message.contains(field),
+        "server or {field} not named: {message}"
+    );
+    assert_eq!(std::fs::read(machine.goose()).expect("read"), before);
+    assert!(!machine.callgate_toml().exists());
+}
+
+/// `available_tools` limits which tools the model gets: not imported, and
+/// named in `warnings` with the server (8111388586).
+#[test]
+fn con_002_gooses_available_tools_is_not_imported_and_is_named_in_warnings() {
+    let machine = Machine::new().with_goose(
+        "  limited:\n    type: stdio\n    name: limited\n    cmd: limited-mcp\n    args: []\n    enabled: true\n    available_tools: [search]\n",
+    );
+
+    let result = machine.init(&["--json"]);
+
+    assert_eq!(result.code, Some(0), "{}", result.stderr);
+    let limited = &servers(&machine.callgate_toml())["limited"];
+    assert_eq!(limited["command"], "limited-mcp");
+    assert!(limited.get("available_tools").is_none(), "{limited}");
+    let named: Vec<String> = warnings(&document(&result))
+        .into_iter()
+        .filter(|w| w.contains("limited") && w.contains("available_tools"))
+        .collect();
+    assert_eq!(named.len(), 1, "{named:?}");
+}
+
+/// goose's own handling (`timeout`, `description`, `display_name`,
+/// `bundled`) is not imported, silently.
+#[test]
+fn con_002_gooses_own_fields_are_not_imported_silently() {
+    let machine = Machine::new().with_goose(
+        "  plain:\n    type: stdio\n    name: plain\n    display_name: Plain Tools\n    description: plain tools\n    cmd: plain-mcp\n    args: []\n    enabled: true\n    bundled: false\n    timeout: 120\n",
+    );
+
+    let result = machine.init(&["--json"]);
+
+    assert_eq!(result.code, Some(0), "{}", result.stderr);
+    let plain = &servers(&machine.callgate_toml())["plain"];
+    assert_eq!(plain["command"], "plain-mcp");
+    for field in ["timeout", "description", "display_name", "bundled"] {
+        assert!(plain.get(field).is_none(), "{plain}");
+        let named: Vec<String> = warnings(&document(&result))
+            .into_iter()
+            .filter(|w| w.contains(field))
+            .collect();
+        assert!(named.is_empty(), "{field}: {named:?}");
+    }
+}
+
+/// A shape the splice cannot prove safe is refused with
+/// `invalid_client_file`, naming the file, and nothing changes: flow style
+/// for `extensions` itself, an anchor, alias or tag in or on it, more than
+/// one document (answer 1 of 8109468138).
+#[rstest::rstest]
+#[case::flow_extensions(
+    "extensions: {github: {type: stdio, name: GitHub, cmd: npx, enabled: true}}\n"
+)]
+#[case::anchor_on_extensions(
+    "extensions: &all\n  github:\n    type: stdio\n    name: GitHub\n    cmd: npx\n    enabled: true\n"
+)]
+#[case::alias_in_an_entry(
+    "common: &common\n  LANG: C\nextensions:\n  github:\n    type: stdio\n    name: GitHub\n    cmd: npx\n    enabled: true\n    envs: *common\n"
+)]
+#[case::tag_on_extensions(
+    "extensions: !!map\n  github:\n    type: stdio\n    name: GitHub\n    cmd: npx\n    enabled: true\n"
+)]
+#[case::two_documents(
+    "extensions:\n  github:\n    type: stdio\n    name: GitHub\n    cmd: npx\n    enabled: true\n---\nGOOSE_MODE: auto\n"
+)]
+fn con_002_a_goose_file_the_splice_cannot_prove_safe_is_refused(#[case] text: &str) {
+    let machine = Machine::new();
+    write_text(&machine.goose(), text);
+
+    let result = machine.init(&["--json"]);
+
+    let document = assert_failed_with(&result, "invalid_client_file");
+    let message = document["error"]["message"].as_str().expect("a message");
+    assert!(message.contains("config.yaml"), "{message}");
+    assert_eq!(
+        std::fs::read_to_string(machine.goose()).expect("read"),
+        text
+    );
+    assert!(!machine.callgate_toml().exists());
+}
+
+#[test]
+fn con_002_nothing_to_import_lists_gooses_file() {
+    let machine = Machine::new();
+
+    let result = machine.init(&["--json"]);
+
+    let document = assert_failed_with(&result, "nothing_to_import");
+    let message = document["error"]["message"].as_str().expect("a message");
+    assert!(message.contains("goose/config.yaml"), "{message}");
+}

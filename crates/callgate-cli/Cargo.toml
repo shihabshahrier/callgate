@@ -90,6 +90,8 @@ callgate-journal.workspace = true
 sqlx.workspace = true
 rmcp = { workspace = true, features = ["client", "transport-io"] }
 rstest.workspace = true
+# goose's `config.yaml`, read back by CON-002's tests (#17).
+saphyr.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 tempfile.workspace = true

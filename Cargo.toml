@@ -159,6 +159,9 @@ criterion = { version = "0.8.2", default-features = false, features = ["cargo_be
 insta = "1.49.0"
 proptest = "1.12.0"
 rstest = "0.28.0"
+# CON-002 (#17): the tests read goose's `config.yaml` back after `init`
+# rewires it. A maintained YAML 1.2 parser (MIT OR Apache-2.0).
+saphyr = { version = "0.5.0", default-features = false }
 # Python's parser, pinned to the version Monty uses (ADR-013): the catalog's
 # tests check that generated stubs parse and define what they should
 # (TYP-001), and the plan extractor parses scripts with it (APP-001).
