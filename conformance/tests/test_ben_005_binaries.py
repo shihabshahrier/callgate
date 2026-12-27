@@ -4,11 +4,15 @@ A VM run is tied to the binaries it judged, not only to their commit:
 - ``conformance-vm run`` hashes each binary it copies into the VM and hands
   the hashes in (``binaries.json`` in its read-only share, and
   ``--binaries`` to the run);
-- the run records them in ``result.json`` as ``harness.binaries``, and
-  measures what it runs (each name found on ``PATH`` as the run starts)
-  into ``binaries.json`` in the run directory;
-- ``evaluate --strict`` refuses a run whose binaries that ran differ from
-  the ones it recorded, or that records them with no measure of them.
+- the run records them in ``result.json`` as ``harness.binaries``, and,
+  before it writes anything, measures what it will run, found as it finds
+  it (the adapter's ``callgate``, by its option, else ``CALLGATE_BIN``,
+  else ``PATH``; the other three beside it), into ``binaries.json`` in the
+  run directory; it is refused when a worker variable is set or one of
+  the four is missing;
+- ``evaluate --strict`` refuses a run whose ``harness.binaries`` is not
+  exactly the four, once each, each with a digest, or has no measure, or
+  whose binaries that ran differ from the ones it recorded.
 """
 
 from __future__ import annotations
