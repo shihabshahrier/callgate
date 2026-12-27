@@ -196,6 +196,7 @@ impl Bench {
     pub async fn close(self) -> Result<(), String> {
         self.parts.dispatcher.shutdown().await;
         self.parts.telemetry.stop().await;
+        // Every run of the bench: a failure of any of them is told here.
         self.parts
             .journal
             .flush()

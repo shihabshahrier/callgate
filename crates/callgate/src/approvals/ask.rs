@@ -1260,7 +1260,7 @@ impl Approver {
         // The test stage `approval_journaled`, for the claimer that
         // journaled it (C of the review at `d3c445c1`).
         if journaled {
-            crate::script::approval_journaled(&self.journal).await;
+            crate::script::approval_journaled(&self.journal, run_id).await;
         }
         true
     }
@@ -1328,7 +1328,7 @@ impl Approver {
         // decide the call again (M2 of #503).
         #[cfg(feature = "test-hooks")]
         {
-            if self.journal.flush().await.is_ok() {
+            if self.journal.flush_run(run_id).await.is_ok() {
                 super::terminal::hold_if_asked("refusal_journaled").await;
             }
         }
