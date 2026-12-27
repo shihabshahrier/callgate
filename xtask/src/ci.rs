@@ -866,16 +866,17 @@ mod tests {
     /// `ci.yml` commands that only set up a GitHub runner; this machine has
     /// what they install (`rust-toolchain.toml` picks the toolchain).
     /// Commands of ci.yml that only split the pass over GitHub's runners
-    /// (#534): the build job's archive, its doctests and the binaries it
-    /// hands on, a shard's run of the archive, and the gate's checks across
-    /// shards. `cargo xtask ci` runs the same tests in one process, with
+    /// (#534): the build job's archive, its doctests, its run of the
+    /// compile-fail tests and the binaries it hands on, a shard's run of the
+    /// archive, and the gate's checks across shards. `cargo xtask ci` runs the same tests in one process, with
     /// `cargo insta test` (doctests and the unreferenced check included).
     const SPLIT_ONLY: &[&str] = &[
         "cargo nextest archive --workspace --locked --profile ci --archive-file nextest-archive.tar.zst",
         "cargo test --doc --workspace --locked",
         "tar -cf callgate-binaries.tar -C target/debug callgate callgate-worker callgate-schema-worker callgate-typecheck",
         "python3 -I .github/scripts/nextest-shard-config.py .config/nextest.toml \"$RUNNER_TEMP/nextest-shard.toml\"",
-        "cargo-nextest nextest run --archive-file nextest-archive.tar.zst --workspace-remap . --extract-to . --extract-overwrite --config-file \"$RUNNER_TEMP/nextest-shard.toml\" --profile ci --partition \"hash:$SHARD\"",
+        "cargo-nextest nextest run --archive-file nextest-archive.tar.zst --workspace-remap . --extract-to . --extract-overwrite --config-file \"$RUNNER_TEMP/nextest-shard.toml\" --profile ci --partition \"hash:$SHARD\" -E \"not ($COMPILE_FAIL_TESTS)\"",
+        "cargo nextest run --workspace --locked --config-file \"$RUNNER_TEMP/nextest-shard.toml\" --profile ci -E \"$COMPILE_FAIL_TESTS\"",
         "touch \"$RUNNER_TEMP/insta-references\"",
         "mkdir -p target/debug && tar -xf callgate-binaries.tar -C target/debug",
         "python3 -I .github/scripts/insta-unreferenced.py . insta-references/*/insta-references",

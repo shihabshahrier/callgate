@@ -54,6 +54,15 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
   RUST_BACKTRACE: "1"
+  # The trybuild compile-fail tests, as a nextest filter. Each compiles a
+  # crate while it runs (cargo `--offline`), which needs the dependencies'
+  # sources and a target directory: the build job runs them, and the `test`
+  # shards, which have the archive alone, leave them out (#534). A guard test
+  # fails until a new compile-fail test is on this list.
+  COMPILE_FAIL_TESTS: >-
+    (binary_id(callgate-gate::it) & test(=compile_fail::gat_001_permit_cannot_be_made_or_copied_outside_the_gate))
+    | (binary_id(callgate-gate::it) & test(=compile_fail::app_005_an_approved_answer_cannot_be_made_outside_the_gate))
+    | (binary_id(callgate-mcp::it) & test(=compile_fail::gat_001_a_permit_cannot_be_used_twice))
 
 jobs:
   # Compiles the workspace once: the test archive the `test` shards run, the
@@ -110,6 +119,14 @@ jobs:
         run: tar -cf callgate-binaries.tar -C target/debug callgate callgate-worker callgate-schema-worker callgate-typecheck
       - name: Archive the tests
         run: cargo nextest archive --workspace --locked --profile ci --archive-file nextest-archive.tar.zst
+      # The compile-fail tests run here, once, after the archive: this job
+      # has the sources, the registry and the built dependencies they need
+      # (COMPILE_FAIL_TESTS above). Without the setup scripts, which would
+      # build the binaries again.
+      - name: The nextest config without its setup scripts
+        run: python3 -I .github/scripts/nextest-shard-config.py .config/nextest.toml "$RUNNER_TEMP/nextest-shard.toml"
+      - name: Compile-fail tests
+        run: cargo nextest run --workspace --locked --config-file "$RUNNER_TEMP/nextest-shard.toml" --profile ci -E "$COMPILE_FAIL_TESTS"
       - name: Doctests
         run: cargo test --doc --workspace --locked
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -425,8 +442,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # Some tests run cargo while they run: the trybuild compile-fail tests
-      # and xtask's schema_deps test, which runs the cargo that built it.
+      # Some tests run cargo while they run: xtask's schema_deps test runs
+      # the cargo that built it. (The compile-fail tests, which build a
+      # crate, run in the build job.)
       - name: Install toolchain from rust-toolchain.toml
         run: rustup toolchain install
       - uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
@@ -441,7 +459,7 @@ jobs:
       # Extracted where the build job built it, so the paths compiled into
       # the tests (CARGO_MANIFEST_DIR, CARGO_BIN_EXE_*) hold.
       - name: Tests and snapshots
-        run: cargo-nextest nextest run --archive-file nextest-archive.tar.zst --workspace-remap . --extract-to . --extract-overwrite --config-file "$RUNNER_TEMP/nextest-shard.toml" --profile ci --partition "hash:$SHARD"
+        run: cargo-nextest nextest run --archive-file nextest-archive.tar.zst --workspace-remap . --extract-to . --extract-overwrite --config-file "$RUNNER_TEMP/nextest-shard.toml" --profile ci --partition "hash:$SHARD" -E "not ($COMPILE_FAIL_TESTS)"
         env:
           SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
           INSTA_UPDATE: "no"
