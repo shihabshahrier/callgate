@@ -9720,3 +9720,82 @@ async fn app_008_an_unreadable_requests_expiry_is_recorded_once_by_two_claimers(
     let after = denials_counted(setup.path()).await;
     assert_eq!(after - before, counted, "{kind:?}: the denials");
 }
+
+/// The change the design note took (8115949306): the record of a damaged
+/// request's expiry is a claimer's, queued under its claim as an `approval`
+/// record is. A's sweep makes the request expired and is held before it
+/// queues the record (`expiry_journaling`) while its lease passes. B finds
+/// no record: it writes one, ends the run and counts. A goes on, its claim
+/// lost: its record is dropped, and nothing follows the run's end.
+#[rstest::rstest]
+#[case::script(Stored::Script)]
+#[case::call(Stored::Call)]
+#[case::plan(Stored::Plan)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_an_unreadable_requests_expiry_is_not_recorded_by_a_claimer_past_its_lease(
+    #[case] kind: Stored,
+) {
+    let setup = Setup::new("code", "0s");
+    let clock = setup.path().join("clock");
+    set_clock(&clock, 0);
+    let clock_env = ("CALLGATE_TEST_CLOCK", clock.to_str().expect("a UTF-8 path"));
+    let (child, client) = setup.serve_with(&[clock_env]).await;
+    let (run, id) = kind.store(&setup, &client).await;
+    stop(child, client).await;
+    let before = denials_counted(setup.path()).await;
+    let damage = "UPDATE approvals SET data = '{FORGED' WHERE approval_id = ?1";
+    assert_eq!(edit_store(setup.path(), damage, &[&id]).await, 1);
+
+    // A: past the request's hour, held with the column written.
+    set_clock(&clock, 4_000);
+    let holds = setup.path().join("holds");
+    std::fs::create_dir(&holds).expect("the holds directory");
+    let hook = format!("hold:expiry_journaling,run_ending:{}", holds.display());
+    let (a_child, a_client) = setup
+        .serve_with(&[clock_env, ("CALLGATE_TEST_STORE", &hook)])
+        .await;
+    {
+        let nobody = std::future::pending::<Value>();
+        tokio::pin!(nobody);
+        until_held(&mut nobody, &holds, "expiry_journaling").await;
+    }
+    let entries = verified_chain(setup.path(), &run).await;
+    assert!(
+        records_of(&entries, &id).is_empty(),
+        "{kind:?}: A wrote its record before it was held"
+    );
+
+    // B: past A's lease. It records, ends and counts.
+    set_clock(&clock, 8_000);
+    let (child, client) = setup.serve_with(&[clock_env]).await;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while ends(setup.path(), &run).await.is_empty() {
+        assert!(Instant::now() < deadline, "{kind:?}: B did not end the run");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let answer = resume_run(&client, Some("c1"), &run).await;
+    stop(child, client).await;
+    assert_eq!(code_of(&answer), "approval_expired", "{kind:?}: {answer}");
+    let ended = verified_chain(setup.path(), &run).await;
+    assert_eq!(records_of(&ended, &id).len(), 1, "{kind:?}: {ended:#?}");
+
+    // A goes on. At `run_ending` it has queued what it records of the
+    // expiry, and it stores what is queued before it stops.
+    std::fs::write(holds.join("expiry_journaling-release"), b"").expect("release A");
+    {
+        let nobody = std::future::pending::<Value>();
+        tokio::pin!(nobody);
+        until_held(&mut nobody, &holds, "run_ending").await;
+    }
+    std::fs::write(holds.join("run_ending-release"), b"").expect("release A");
+    stop(a_child, a_client).await;
+    let after = verified_chain(setup.path(), &run).await;
+    assert_eq!(after, ended, "{kind:?}: A wrote after the run's end");
+    let last = after.last().map(|entry| entry.kind);
+    let end = callgate_journal::EntryKind::RunFinished;
+    assert_eq!(last, Some(end), "{kind:?}: {after:#?}");
+    assert_eq!(ends(setup.path(), &run).await.len(), 1, "{kind:?}: one end");
+    let counted = i64::from(!matches!(kind, Stored::Plan));
+    let denials = denials_counted(setup.path()).await;
+    assert_eq!(denials - before, counted, "{kind:?}: the denials");
+}
