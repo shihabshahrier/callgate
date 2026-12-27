@@ -147,10 +147,11 @@ pub(crate) fn run(
     })
 }
 
-/// The answer to a script whose syntax tree is `depth` levels deep, deeper
-/// than [`crate::MAX_DEPTH`] (#495): `too_deep`, with the depth in decimal
-/// and nothing else. The host words it as the plan's own refusal, so a
-/// script has one answer whichever process measured it.
+/// The answer to a script the pre-scan refused at the plan's bounds,
+/// before it was parsed (#518): `past_bound`, with the bound it passed
+/// ([`callgate_proto::prescan::refusal_text`]) and nothing else. The host
+/// words it as the plan's own refusal for that bound, so a script has one
+/// answer whichever process scanned it.
 fn past_bound(exceeded: callgate_proto::prescan::Exceeded) -> WorkerMessage {
     WorkerMessage::Failed {
         kind: FailureKind::PastBound,
@@ -164,6 +165,10 @@ fn past_bound(exceeded: callgate_proto::prescan::Exceeded) -> WorkerMessage {
     }
 }
 
+/// The answer to a script whose syntax tree is `depth` levels deep, deeper
+/// than [`crate::MAX_DEPTH`] (#495): `too_deep`, with the depth in decimal
+/// and nothing else. The host words it as the plan's own refusal, so a
+/// script has one answer whichever process measured it.
 fn too_deep(depth: usize) -> WorkerMessage {
     WorkerMessage::Failed {
         kind: FailureKind::TooDeep,

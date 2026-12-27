@@ -200,9 +200,9 @@ impl Bounds {
 }
 
 /// What a worker says of a script [`prescan`] refused at `bounds` (#518):
-/// the bound's name and the count it reached, `<bound> <count>`. The scan
-/// stops at the first token past a bound, so the count is the bound plus
-/// one.
+/// the bound's name and one more than the bound it passed, `<bound>
+/// <count>`. It names the bound, not what the scan counted: for the depth
+/// estimate the two differ (item 3 of the architect's read of #517).
 pub fn refusal_text(exceeded: Exceeded, bounds: &Bounds) -> String {
     format!(
         "{} {}",

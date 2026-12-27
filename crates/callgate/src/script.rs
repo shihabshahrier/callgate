@@ -8317,12 +8317,6 @@ fn script_too_long(run_id: &str, bytes: usize) -> ModelError {
     }))
 }
 
-/// The answer to a script the worker found too deep to read (#495): the
-/// plan's own refusal of one ([`crate::plan::script_error`]), with the
-/// depth the worker measured and the bound in its first sentence. Nothing
-/// ran, so there is no second or third block, and `details` hold only
-/// `run_id`. `depth` is the worker's message, which the protocol holds to
-/// a depth past the bound in decimal.
 /// The answer to a script the worker refused before it parsed it, past one
 /// of the plan's pre-scan bounds (#518): the plan's own refusal for that
 /// bound, so a script reads the same with or without a plan.
@@ -8339,6 +8333,12 @@ fn past_bound(run_id: &str, message: &str) -> ModelError {
     crate::plan::script_error(run_id, &callgate_catalog::plan::PlanError::past(exceeded))
 }
 
+/// The answer to a script the worker found too deep to read (#495): the
+/// plan's own refusal of one ([`crate::plan::script_error`]), with the
+/// depth the worker measured and the bound in its first sentence. Nothing
+/// ran, so there is no second or third block, and `details` hold only
+/// `run_id`. `depth` is the worker's message, which the protocol holds to
+/// a depth past the bound in decimal.
 fn too_deep(run_id: &str, depth: &str) -> ModelError {
     ModelError::new(
         ErrorCode::ScriptError,
