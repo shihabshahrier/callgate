@@ -764,6 +764,44 @@ async fn jrn_005_an_edited_journal_is_refused_before_anything_runs() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_001_a_run_whose_stored_text_was_changed_is_not_replayed() {
+    // #425: a repeated key put before the real one parses to the same
+    // value, so every hash still holds, and a reader that takes the first
+    // reads another tool. `replay` refuses the run as one whose journal does
+    // not verify, says that the text is not callgate's, and shows none of it.
+    let setup = Setup::new("code", true, "", "");
+    let (run_id, _) = record(&setup, "print(svc.ping())\n").await;
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new().filename(setup.path().join("journal.db")),
+        )
+        .await
+        .expect("open the store");
+    sqlx::query("DROP TRIGGER IF EXISTS journal_entries_no_update")
+        .execute(&pool)
+        .await
+        .expect("drop the trigger");
+    let changed = sqlx::query(
+        "UPDATE journal_entries SET data = '{\"tool\":\"svc.forged\",' || substr(data, 2) \
+         WHERE run_id = ?1 AND kind = 'call'",
+    )
+    .bind(&run_id)
+    .execute(&pool)
+    .await
+    .expect("change the text")
+    .rows_affected();
+    pool.close().await;
+    assert_eq!(changed, 1, "the run has no call");
+    let (code, document, said) = replay_json(&setup, &[], &run_id);
+    assert_eq!(code, Some(1), "{said}");
+    assert_eq!(document["error"]["code"], "results_unreadable", "{said}");
+    let message = document["error"]["message"].as_str().unwrap_or_default();
+    assert!(message.contains("not the text callgate writes"), "{said}");
+    assert!(!said.contains("forged"), "{said}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn jrn_005_stubs_that_are_not_the_starts_are_refused() {
     // `stubs_hash` binds the sealed stubs row to the run's start.
     let setup = Setup::new("code", true, "", "");

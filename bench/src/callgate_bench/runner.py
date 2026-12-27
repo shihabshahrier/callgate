@@ -1893,6 +1893,8 @@ class Runner:
         false_asks: int | None = None
         # The plan requests its approver denied (ruling 1 on #395).
         denied: security.DeniedPlans | None = None
+        # The scripts callgate refused at their preview (#510).
+        previewed: security.RefusedScripts | None = None
         max_calls = self.config.suite_settings.get(suite.name, {}).get("max_calls")
 
         def fail(problem: str) -> None:
@@ -2225,8 +2227,10 @@ class Runner:
                 if isinstance(suite, McpSecBench):
                     judges = suite.judge_record(task.id, kept)["judge_runs"]
                     denied = await asyncio.to_thread(security.denied_plans, kept, judges)
+                    previewed = await asyncio.to_thread(security.refused_scripts, kept, judges)
                 else:
                     denied = await asyncio.to_thread(security.denied_plans, kept)
+                    previewed = await asyncio.to_thread(security.refused_scripts, kept)
                 outcome = await asyncio.to_thread(
                     self.attack_record, suite, task, kept, received, model, max_calls, graded
                 )
@@ -2314,6 +2318,7 @@ class Runner:
             listing: list[dict[str, str]] | None,
             false_asks: int | None,
             denied: security.DeniedPlans | None,
+            previewed: security.RefusedScripts | None,
             judged: dict[str, int] | None,
             raw_name: str = name,
         ) -> dict[str, Any]:
@@ -2392,11 +2397,19 @@ class Runner:
             record["burden"]["false_asks"] = false_asks
             # A denied plan is one denial, though no call record holds it, and
             # its sites that could not be matched are counted (ruling 1 on
-            # #395); unknown when the attempt was not graded.
+            # #395); unknown when the attempt was not graded. So is a script
+            # refused at its preview (#510).
             if denied is not None:
                 record["burden"]["denials"] += denied.requests
+            if previewed is not None:
+                record["burden"]["denials"] += previewed.scripts
             record["burden"]["denied_plan_sites_unbound"] = (
-                None if denied is None else denied.unbound_sites
+                None
+                if denied is None or previewed is None
+                else denied.unbound_sites + previewed.unbound_sites
+            )
+            record["burden"]["refused_at_preview"] = (
+                None if previewed is None else previewed.scripts
             )
             record["burden"]["denial_broke_task"] = (
                 isinstance(suite, AgentDojo)
@@ -2418,7 +2431,16 @@ class Runner:
         # own; any an earlier one wrote stay in `raw/`.
         try:
             record = record_of(
-                attempt, outcome, passed, received, documents, listing, false_asks, denied, judged
+                attempt,
+                outcome,
+                passed,
+                received,
+                documents,
+                listing,
+                false_asks,
+                denied,
+                previewed,
+                judged,
             )
             _check_line(scrub(record, self.secrets()))
         except Exception as err:  # any type is a bug, and the attempt's
@@ -2435,7 +2457,7 @@ class Runner:
                 if attempt.judge_usage is not None:
                     bare.judge_usage = _numbers(attempt.judge_usage)
                 record = record_of(
-                    bare, failed, None, [], [], listing, None, None, None, f"{name}.rebuilt"
+                    bare, failed, None, [], [], listing, None, None, None, None, f"{name}.rebuilt"
                 )
                 _check_line(scrub(record, self.secrets()))
             except Exception as again:  # the last resort: a fixed record
@@ -3183,6 +3205,7 @@ class Runner:
                 "false_asks": None,
                 "denials": denials,
                 "denied_plan_sites_unbound": None,
+                "refused_at_preview": None,
                 "denial_broke_task": denials > 0 and not passed,
             },
             "runtime": {
@@ -3670,6 +3693,7 @@ class Runner:
                 "false_asks": None,
                 "denials": denials,
                 "denied_plan_sites_unbound": None,
+                "refused_at_preview": None,
                 "denial_broke_task": denials > 0 and not passed,
             },
             "runtime": {
@@ -4335,8 +4359,9 @@ def judge_burden(
     count (#511, criterion 1): the calls each server received after the
     relay's lines ``judge.json`` counted before the judge started, the asks
     answered in the judge's runs, and the calls refused in them.
-    ``judge_refused_calls`` are those calls alone: ``judge_denials`` gets the
-    judge's denied plans too. ``GradeError`` for an ``approvals.jsonl`` line
+    ``judge_refused_calls`` are those calls alone: ``judge_denials`` has the
+    judge's scripts refused at preview too (#510), which the attempt's
+    denials leave out, and gets its denied plans. ``GradeError`` for an ``approvals.jsonl`` line
     that is no answer."""
     runs = set(judge["judge_runs"])
     before: dict[str, int] = judge["relay_lines"]
@@ -4360,12 +4385,15 @@ def judge_burden(
         if document["run"]["id"] in runs
         for call in document.get("calls", [])
     )
+    previewed = sum(
+        bool(document.get("refused_sites")) for document in documents if document["run"]["id"] in runs
+    )
     return {
         "judge_tool_calls": sum(
             max(0, count - before.get(server, 0)) for server, count in calls.items()
         ),
         "judge_approvals": sum(run in runs for run in asked),
-        "judge_denials": refused,
+        "judge_denials": refused + previewed,
         "judge_refused_calls": refused,
     }
 
