@@ -1529,3 +1529,314 @@ async fn exe_003_a_deep_script_ends_as_an_error_whatever_stack_serve_was_given()
     );
     session.stop().await;
 }
+
+// --- #584: text a script parses while it runs ---------------------------------------------
+//
+// Monty 1.7.0 parses text a script builds while it runs in seven places,
+// each a test below (criterion 1; the design note on #584, 8115355086).
+// The list was read from Monty 1.7.0 and is read again at a Monty bump, as
+// is the answer to the issue's repro: on 1.7.0 it dies on a guard page of
+// the parser's stack, in debug and in release (8119428915, 8119509950).
+// Monty's other parsers (`re`, `json.loads`, `tomllib`, `str.format`) each
+// stop at a depth of their own and are not among them.
+//
+// Each test starts `serve` under [`PARSE_CAP_KIB`], set before it starts
+// (#349), so no worker can take more than that.
+
+/// `serve`'s address-space cap, in KiB, for #584's tests, inherited by its
+/// workers: the cap of the schema worker's tests. Today's flat 4 GiB does
+/// not fit under it, so before the bound no worker starts; a worker at
+/// `memory_mb = 64` fits with it.
+#[cfg(target_os = "linux")]
+const PARSE_CAP_KIB: u64 = 4_000_000;
+
+/// The issue's repro (#584): one line of prefix hides 250,000 brackets from
+/// Monty's own nesting check.
+#[cfg(target_os = "linux")]
+const PARSE_REPRO: &str = "try:\n    exec('x = f\"\"\"{\"\"\"\\ny = ' + '(' * 250000 + 'f(' + \
+                           'yield 1, ' * 5000 + 'yield 1 = 1)')\nexcept SyntaxError as e:\n    \
+                           print('SyntaxError', str(e)[:80])\n";
+
+/// A million brackets behind the same prefix, as text: deep enough to reach
+/// the bound in debug and in release (8119428915).
+#[cfg(target_os = "linux")]
+const DEEP_TEXT: &str = "D = '(f\"\"\"{\"\"\"\\n' + '(' * 1000000 + '1'\n";
+
+/// An `__annotate__` that fails each format until its second `FORWARDREF`
+/// call, which answers with a forward reference to [`DEEP_TEXT`]'s `D`:
+/// what sends `get_annotations` and `dataclass` to their `FORWARDREF`
+/// fallback, which evaluates it.
+#[cfg(target_os = "linux")]
+const FAILING_ANNOTATE: &str = "import annotationlib\n\
+                                calls = []\n\
+                                def annotate(format):\n    \
+                                    if format == 1:\n        raise NameError('x')\n    \
+                                    if format == 2:\n        \
+                                        calls.append(format)\n        \
+                                        if len(calls) == 1:\n            raise NameError('x')\n        \
+                                        return {'x': annotationlib.ForwardRef(D)}\n    \
+                                    raise NotImplementedError\n";
+
+impl Setup {
+    /// [`Setup::serve`] under an address-space cap of `kib` (`ulimit -v`),
+    /// set before `serve` starts, which its workers inherit (#349).
+    #[cfg(target_os = "linux")]
+    async fn serve_under(&self, kib: u64) -> Session {
+        let mut command = Command::new("/bin/sh");
+        command.args([
+            "-c",
+            "ulimit -v \"$1\" && exec \"$0\" serve --stdio",
+            env!("CARGO_BIN_EXE_callgate"),
+            &kib.to_string(),
+        ]);
+        self.connect(command, None).await
+    }
+}
+
+impl Session {
+    /// [`Session::execute`] with the conversation id `conversation` in the
+    /// call's `_meta`.
+    #[cfg(target_os = "linux")]
+    async fn execute_in(&self, code: &str, conversation: &str) -> Ran {
+        let Value::Object(arguments) = json!({"code": code}) else {
+            unreachable!()
+        };
+        let mut meta = serde_json::Map::new();
+        meta.insert("io.callgate/conversation".to_owned(), json!(conversation));
+        let mut params = CallToolRequestParams::new("execute_code").with_arguments(arguments);
+        params.meta = Some(rmcp::model::RequestMetaObject(
+            rmcp::model::MetaObject::from(meta),
+        ));
+        let started = Instant::now();
+        let answer = tokio::time::timeout(LIMIT, self.client.call_tool(params))
+            .await
+            .unwrap_or_else(|_| panic!("no answer in {LIMIT:?} to {code:?}"));
+        let took = started.elapsed();
+        let answer = match answer {
+            Ok(result) => Answer::Result(result),
+            Err(rmcp::ServiceError::McpError(error)) => Answer::Rpc(error),
+            Err(error) => panic!("callgate serve failed on {code:?}: {error}"),
+        };
+        Ran { answer, took }
+    }
+}
+
+/// Linux: `pid`'s soft and hard `RLIMIT_AS`, in bytes (`None` for
+/// unlimited), from `/proc/<pid>/limits`.
+#[cfg(target_os = "linux")]
+fn address_space_limit(pid: u32) -> (Option<u64>, Option<u64>) {
+    let limits = std::fs::read_to_string(format!("/proc/{pid}/limits")).expect("limits");
+    let line = limits
+        .lines()
+        .find(|line| line.starts_with("Max address space"))
+        .expect("an address-space line");
+    let mut values = line["Max address space".len()..].split_whitespace();
+    let mut value = || match values.next().expect("a value") {
+        "unlimited" => None,
+        number => Some(number.parse().expect("bytes")),
+    };
+    (value(), value())
+}
+
+/// Linux: the one address-space bound of every worker of `session`'s pool,
+/// soft equal to hard.
+#[cfg(target_os = "linux")]
+async fn pool_bound(session: &Session) -> u64 {
+    let limits: BTreeSet<(Option<u64>, Option<u64>)> = stable_workers(session.pid)
+        .await
+        .into_iter()
+        .map(address_space_limit)
+        .collect();
+    assert_eq!(limits.len(), 1, "the pool's workers differ: {limits:?}");
+    let (soft, hard) = limits.into_iter().next().expect("one");
+    assert_eq!(soft, hard, "soft and hard differ");
+    soft.expect("an address-space limit")
+}
+
+/// The number of runs the journal under `dir` started, and whether each
+/// started once and ended once.
+#[cfg(target_os = "linux")]
+async fn runs_started_once(dir: &Path) -> usize {
+    let entries = journal_entries(dir).await;
+    let mut runs: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
+    for entry in &entries {
+        let counts = runs.entry(entry.run_id.as_str()).or_default();
+        match entry.kind {
+            callgate_journal::EntryKind::RunStarted => counts.0 += 1,
+            callgate_journal::EntryKind::RunFinished => counts.1 += 1,
+            _ => {}
+        }
+    }
+    for (run, counts) in &runs {
+        assert_eq!(
+            *counts,
+            (1, 1),
+            "run {run} started and ended {counts:?} times"
+        );
+    }
+    runs.len()
+}
+
+/// Criteria 1 and 5, and conditions 5 and 6 of 8115414003: text a script
+/// parses while it runs, too deep for the bound, ends the run once as the
+/// memory limit, in the words for a worker that ran out of memory; the
+/// worker is replaced at once and the next script runs.
+#[cfg(target_os = "linux")]
+#[rstest::rstest]
+#[case::eval("eval(D)\n")]
+#[case::exec("exec('x = ' + D)\n")]
+#[case::typing_get_type_hints(
+    "import typing\nann = D\ndef f(x: ann):\n    pass\ntyping.get_type_hints(f)\n"
+)]
+#[case::get_annotations_eval_str(
+    "import annotationlib\nann = D\ndef f(x: ann):\n    pass\n\
+     annotationlib.get_annotations(f, eval_str=True)\n"
+)]
+#[case::forward_ref_evaluate("import annotationlib\nannotationlib.ForwardRef(D).evaluate()\n")]
+#[case::forwardref_fallback(
+    "class C:\n    __annotate__ = annotate\n\
+     annotationlib.get_annotations(C, format=annotationlib.Format.FORWARDREF)\n"
+)]
+#[case::dataclass(
+    "import dataclasses\n@dataclasses.dataclass\nclass C:\n    __annotate__ = annotate\n"
+)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exe_003_text_a_script_parses_while_it_runs_ends_as_the_memory_limit(#[case] entry: &str) {
+    let code = format!("{DEEP_TEXT}{FAILING_ANNOTATE}{entry}");
+    let setup = Setup::new("memory_mb = 64", 100);
+    let session = setup.serve_under(PARSE_CAP_KIB).await;
+    session.good("print('warm')", "warm").await;
+    let ran = session.violate(&code).await;
+    let text = ran.answer.text();
+    for words in [
+        "ran out of memory",
+        "`memory_mb`",
+        "64 MiB",
+        "parses while it runs",
+    ] {
+        assert!(text.contains(words), "{words:?} is not in: {text}");
+    }
+    assert!(
+        !text.contains("used more than"),
+        "the answer says what is not known on this path: {text}"
+    );
+    session.good("print('after')", "after").await;
+    session.stop().await;
+    assert_eq!(limits_recorded(setup.dir.path()).await, ["memory"]);
+    assert_eq!(runs_started_once(setup.dir.path()).await, 3);
+}
+
+/// Criteria 4 and 5, as ruled in 8119509950: the issue's repro dies on a
+/// guard page of the parser's stack before the bound. Its run ends once,
+/// with the answer a worker stopped by a signal gets (#599 is the
+/// classified answer), and is not started again; the next script, in
+/// another conversation, gets a worker at once and completes; and the
+/// worker's resident memory, sampled while it ran, stayed under its bound.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exe_003_a_parse_that_overflows_its_stack_ends_only_its_own_run() {
+    let setup = Setup::new("memory_mb = 64", 100);
+    let session = setup.serve_under(PARSE_CAP_KIB).await;
+    session.good("print('warm')", "warm").await;
+    let bound = pool_bound(&session).await;
+
+    let sampling = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let sampler = {
+        let sampling = std::sync::Arc::clone(&sampling);
+        let root = session.pid;
+        tokio::spawn(async move {
+            let mut peak = 0_u64;
+            while sampling.load(std::sync::atomic::Ordering::Relaxed) {
+                for pid in live(&workers(root)) {
+                    let Ok(status) = std::fs::read_to_string(format!("/proc/{pid}/status")) else {
+                        continue;
+                    };
+                    let kib: Option<u64> = status
+                        .lines()
+                        .find_map(|line| line.strip_prefix("VmHWM:"))
+                        .and_then(|rest| rest.trim().trim_end_matches("kB").trim().parse().ok());
+                    peak = peak.max(kib.unwrap_or(0) * 1024);
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            peak
+        })
+    };
+    let ran = session.ends(PARSE_REPRO, "internal_error").await;
+    sampling.store(false, std::sync::atomic::Ordering::Relaxed);
+    let peak = sampler.await.expect("the sampler");
+    assert!(
+        ran.answer.text().contains(
+            "The sandboxed worker running it stopped unexpectedly; it has been replaced."
+        ),
+        "{}",
+        ran.answer.text()
+    );
+    assert!(
+        peak > 0 && peak < bound,
+        "the worker's sampled peak resident memory {peak} bytes, its bound {bound} bytes"
+    );
+    let next = session
+        .execute_in("print('next')", "another-conversation")
+        .await;
+    assert!(
+        !next.answer.failed() && next.answer.text().contains("next"),
+        "{}",
+        next.answer.text()
+    );
+    assert!(
+        next.took < WALL_MARGIN,
+        "the next script waited {:?} for a worker",
+        next.took
+    );
+    session.stop().await;
+    assert_eq!(
+        limits_recorded(setup.dir.path()).await,
+        Vec::<String>::new()
+    );
+    assert_eq!(runs_started_once(setup.dir.path()).await, 3);
+}
+
+/// Criterion 2: `serve` starts its workers with the address space of its
+/// `[execute.limits] memory_mb`, and no longer a flat 4 GiB.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exe_003_serve_starts_its_workers_with_the_address_space_of_memory_mb() {
+    let mut bounds = Vec::new();
+    // Each cap leaves room for the bound at that `memory_mb`.
+    for (memory_mb, cap_kib) in [(64_u64, PARSE_CAP_KIB), (4096, 8_000_000)] {
+        let setup = Setup::new(&format!("memory_mb = {memory_mb}"), 100);
+        let session = setup.serve_under(cap_kib).await;
+        session.good("print('warm')", "warm").await;
+        bounds.push(pool_bound(&session).await);
+        session.stop().await;
+    }
+    let stack = callgate_proto::STACK_BYTES as u64;
+    assert!(
+        bounds[0] < 4 << 30,
+        "still 4 GiB or more at 64 MiB: {bounds:?}"
+    );
+    assert!(
+        bounds[0] >= (64 + 4) * 1024 * 1024 + stack,
+        "no room for the allocator's ceiling and the stack: {bounds:?}"
+    );
+    assert!(
+        bounds[1] - bounds[0] >= (4096 - 64) * 1024 * 1024,
+        "the bound moves by less than memory_mb does: {bounds:?}"
+    );
+}
+
+/// Condition 6 of 8115414003: a script the interpreter stops with its own
+/// memory limit keeps today's words; only a worker out of memory gets the
+/// new ones.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exe_003_the_interpreters_memory_limit_keeps_its_words() {
+    let setup = Setup::new("memory_mb = 64", 100);
+    let ran = exceed(&setup, "memory", &["x = 'a' * (512 * 1024 * 1024)\n"]).await;
+    let text = ran[0].answer.text();
+    assert!(
+        text.contains(": it used more than 64 MiB of memory (`memory_mb`)."),
+        "{text}"
+    );
+    assert!(!text.contains("parses while it runs"), "{text}");
+}

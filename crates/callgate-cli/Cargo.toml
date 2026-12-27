@@ -96,5 +96,10 @@ tempfile.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt-multi-thread", "time"] }
 toml.workspace = true
 
+[target.'cfg(unix)'.dev-dependencies]
+# EXE-003, #584: a worker's peak resident memory (`RUSAGE_CHILDREN`), and
+# the kill of one that outlives its time limit, without unsafe code.
+nix = { workspace = true, features = ["resource", "signal"] }
+
 [lints]
 workspace = true

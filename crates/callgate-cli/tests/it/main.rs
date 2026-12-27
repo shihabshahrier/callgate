@@ -110,4 +110,6 @@ mod typecheck;
 mod typecheck_confined;
 mod typecheck_valid;
 mod version;
+#[cfg(unix)]
+mod worker_memory;
 mod worker_paths;
