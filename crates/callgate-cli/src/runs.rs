@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use callgate::config;
 use callgate::runs::{self, Detail, Filter, Listed, Lookup, Reader, Status};
+use callgate::terminal::Unreadable;
 use clap::{Arg, ArgMatches, Command, value_parser};
 use serde_json::{Value, json};
 
@@ -573,6 +574,26 @@ fn plan_missed(plan: &callgate::runs::PlanMissView) -> String {
     )
 }
 
+/// An `approval_invalid` record's line: an answer whose token authorized
+/// nothing, and why; or, when the reason is that the store could not read
+/// the request's row (#588), a request that ended unread. The record does
+/// not say how it ended (it expired, or its row was damaged after an
+/// answer): the call's own result does.
+fn invalid_approval(invalid: &Value) -> String {
+    let reason = invalid["reason"].as_str().unwrap_or("-");
+    let id = escape::line(invalid["approval_id"].as_str().unwrap_or("-"));
+    if Unreadable::parse(reason).is_none() {
+        let reason = escape::line(reason);
+        return format!("{id}  an answer's token authorized nothing: {reason}");
+    }
+    let uncounted = if invalid["denial_counted"] == json!(false) {
+        "; its denial was not counted"
+    } else {
+        ""
+    };
+    format!("{id}  the request could not be read and ended: {reason}{uncounted}")
+}
+
 /// The text view of one run: the run, its script, each call with its
 /// decision and result, then its output and status.
 fn show_text(detail: &Detail) -> String {
@@ -780,12 +801,7 @@ fn show_text(detail: &Detail) -> String {
             let _ = writeln!(out, "{line}");
         }
         for invalid in &detail.approvals_invalid {
-            let _ = writeln!(
-                out,
-                "  {}  an answer's token authorized nothing: {}",
-                field(invalid, "approval_id"),
-                field(invalid, "reason")
-            );
+            let _ = writeln!(out, "  {}", invalid_approval(invalid));
         }
     }
     if !detail.grants.is_empty() || !detail.grants_invalid.is_empty() {
@@ -910,6 +926,31 @@ mod tests {
     fn jrn_002_text_is_indented_and_escaped() {
         assert_eq!(indented("one\n\u{1b}two"), "  one\n  \\u{1b}two\n");
         assert_eq!(indented("a\u{202e}b"), "  a\\u{202e}b\n");
+    }
+
+    /// Item 4 of the design read of #588: a request that ended unread is not
+    /// told as an answer's token, and a denial nobody counted is told.
+    #[test]
+    fn jrn_002_an_unreadable_requests_line_is_its_own() {
+        let line = |reason: &str, counted: Option<bool>| {
+            let mut record = json!({"approval_id": "apr_1", "reason": reason});
+            if let Some(counted) = counted {
+                record["denial_counted"] = json!(counted);
+            }
+            invalid_approval(&record)
+        };
+        for word in ["undecodable", "wrong_type"] {
+            let said = format!("apr_1  the request could not be read and ended: {word}");
+            assert_eq!(line(word, None), said);
+            assert_eq!(
+                line(word, Some(false)),
+                format!("{said}; its denial was not counted")
+            );
+        }
+        assert_eq!(
+            line("tampered", None),
+            "apr_1  an answer's token authorized nothing: tampered"
+        );
     }
 
     #[test]
