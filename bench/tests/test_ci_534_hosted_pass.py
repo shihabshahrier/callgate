@@ -259,6 +259,26 @@ def test_ci_534_no_step_of_the_pass_continues_on_error_or_has_an_unlisted_if() -
             assert allowed is None or label in allowed, (label, condition)
 
 
+# Every `if` a job of the pass may have, exactly as written (the tester's
+# finding 8118612140, taken in 8118630163). `dco` is the one job the pass rule
+# lets be skipped, so its own condition decides whether the sign-off check
+# runs at all. A job of the pass that is not named here has no `if`.
+BUILT = "${{ !cancelled() && needs.build.result == 'success' }}"
+JOB_IFS: dict[str, str] = {
+    "dco": "github.event.pull_request.user.login != 'dependabot[bot]'",
+    "test": BUILT,
+    "bench": BUILT,
+    "bench-serial": BUILT,
+    "pass": "always()",
+}
+
+
+def test_ci_534_a_job_of_the_pass_has_an_if_only_as_written_here() -> None:
+    jobs = workflow()["jobs"]
+    for name in [*needs(jobs["pass"]), "pass"]:
+        assert jobs[name].get("if") == JOB_IFS.get(name), (name, jobs[name].get("if"))
+
+
 def test_ci_534_each_shard_list_counts_from_one() -> None:
     jobs = workflow()["jobs"]
     for name in ("test", "bench", "bench-serial"):
