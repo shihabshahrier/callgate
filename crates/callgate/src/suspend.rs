@@ -2237,7 +2237,7 @@ pub(crate) fn still_runs_call(run_id: &str, retry_after_ms: u64) -> ModelError {
 /// result." It names no time at 0, and says "in 1 second" for one (point
 /// 2 of the architect's ruling on #396, 8006709357). The wait itself is in
 /// `details.retry_after_ms`.
-fn again_in(again: &str, retry_after_ms: u64) -> String {
+pub(crate) fn again_in(again: &str, retry_after_ms: u64) -> String {
     match retry_after_ms.div_ceil(1000) {
         0 => format!("{again} to get its result."),
         1 => format!("{again} in 1 second to get its result."),
