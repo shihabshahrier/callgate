@@ -12,21 +12,18 @@
 //!   `notifications/resources/list_changed` and
 //!   `notifications/prompts/list_changed` during a call. None reaches the
 //!   client, and the call is answered.
-//! - Criterion 4: `callgate doctor` or `callgate tools list` says, on one
-//!   line, that a server declares resources and prompts that callgate does
-//!   not pass on, once, and says nothing of the kind of a server that
-//!   declares neither.
+//! - Criterion 4 (the architect's answers 8110163100 on #381): `callgate
+//!   doctor`'s `servers` check says in its message that a server declares
+//!   resources and prompts that callgate does not pass on, naming it once,
+//!   and says nothing of the kind of a server that declares neither. The
+//!   check stays `ok`, with no `fix`, and `--json` gives each server's
+//!   `not_passed_on`.
 //!
 //! The servers are shell scripts that log the method of every message they
 //! receive. Each refuses `server/discover`, so callgate's client falls back
 //! to `initialize`. `library` declares `resources`, `prompts` and
 //! `completions` and answers each of their methods with a text a test can
 //! look for, so a method passed on would show; `plain` declares tools only.
-//!
-//! Assumed for the architect to confirm: criterion 4's note is one line of
-//! the command's text output that names the server and says both
-//! `resources` and `prompts`; which of the two commands says it is the
-//! builder's choice, and both may.
 #![cfg(unix)]
 
 use std::os::unix::fs::PermissionsExt;
@@ -38,7 +35,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 
 use crate::repeated_key_paths::RawResponse;
-use crate::support::{callgate_with_env, journal_entries, mentions};
+use crate::support::{callgate_with_env, journal_entries};
 
 /// How long one answer may take.
 const LIMIT: Duration = Duration::from_secs(60);
@@ -170,7 +167,9 @@ impl callgate_testkit::home::Listing for Ping {
 }
 
 /// A project with `library` and `plain` in passthrough, a journal, and a
-/// rule allowing every tool.
+/// rule allowing every tool. `library` declares resources, prompts and
+/// completions; in [`Project::control`] it declares tools only, as `plain`
+/// does.
 struct Project {
     dir: tempfile::TempDir,
     home: tempfile::TempDir,
@@ -178,10 +177,21 @@ struct Project {
 
 impl Project {
     fn new() -> Project {
+        Project::with(true)
+    }
+
+    /// The same project, where `library` declares tools only.
+    fn control() -> Project {
+        Project::with(false)
+    }
+
+    fn with(library_declares: bool) -> Project {
         let dir = tempfile::tempdir().expect("dir");
         let home = tempfile::tempdir().expect("home");
         let mut servers = String::new();
-        for (name, script, declares) in [("library", "s1", true), ("plain", "s2", false)] {
+        for (name, script, declares) in
+            [("library", "s1", library_declares), ("plain", "s2", false)]
+        {
             let path = dir.path().join(format!("{script}.sh"));
             server(&path, &dir.path().join(format!("{name}.log")), declares);
             servers.push_str(&format!(
@@ -496,45 +506,114 @@ async fn gat_001_a_servers_resource_and_prompt_notifications_reach_no_client() {
     );
 }
 
+/// How many times `word` is in `text` with no name character directly
+/// before or after it.
+fn times_named(text: &str, word: &str) -> usize {
+    let is_name = |c: char| c.is_alphanumeric() || c == '_' || c == '-';
+    text.match_indices(word)
+        .filter(|(at, _)| {
+            let before = text[..*at].chars().next_back();
+            let after = text[at + word.len()..].chars().next();
+            !before.is_some_and(is_name) && !after.is_some_and(is_name)
+        })
+        .count()
+}
+
+/// The `servers` line of `callgate doctor` in `project`.
+fn servers_line(project: &Project) -> String {
+    let run = callgate_with_env(project.dir.path(), project.home.path(), &[], &["doctor"]);
+    let lines: Vec<&str> = run
+        .stdout
+        .lines()
+        .filter(|line| line.split_whitespace().nth(1) == Some("servers"))
+        .collect();
+    assert_eq!(
+        lines.len(),
+        1,
+        "doctor's `servers` line:\n{}\n{}",
+        run.stdout,
+        run.stderr
+    );
+    lines[0].to_owned()
+}
+
+/// Criterion 4, as the architect answered it (8110163100 on #381). The
+/// `servers` check's message, one line, names `library` once more than the
+/// control's (where `library` declares tools only) and says `resources`
+/// and `prompts`; it names `plain` no more than the control's does. The
+/// check stays `ok` with no `fix`, and in `--json` each server's report has
+/// `not_passed_on`: `library`'s all three, in order, `plain`'s none.
 #[test]
-fn gat_001_doctor_or_tools_says_once_that_a_server_declares_what_is_not_passed_on() {
+fn gat_001_doctor_says_once_that_a_server_declares_what_is_not_passed_on() {
     let project = Project::new();
-    let mut said = Vec::new();
-    for command in [&["doctor"][..], &["tools", "list"][..]] {
-        let name = command.join(" ");
-        let run = callgate_with_env(project.dir.path(), project.home.path(), &[], command);
-        let text = format!("{}\n{}", run.stdout, run.stderr);
-        let notes = |server: &str| -> Vec<String> {
-            text.lines()
-                .filter(|line| {
-                    mentions(line, server)
-                        && (line.contains("resources") || line.contains("prompts"))
-                })
-                .map(str::to_owned)
-                .collect()
-        };
-        let plain = notes("plain");
+    let control = Project::control();
+    let line = servers_line(&project);
+    let plain_line = servers_line(&control);
+    for (what, line) in [("the project", &line), ("the control", &plain_line)] {
         assert_eq!(
-            plain,
-            Vec::<String>::new(),
-            "`callgate {name}` says `plain` declares resources or prompts, which it does not"
+            line.split_whitespace().next(),
+            Some("ok"),
+            "{what}: the `servers` check is not ok: {line}"
         );
-        let library = notes("library");
-        assert!(
-            library.len() <= 1,
-            "`callgate {name}` says it of `library` more than once: {library:?}"
-        );
-        if let [line] = library.as_slice() {
-            assert!(
-                line.contains("resources") && line.contains("prompts"),
-                "`callgate {name}` names one of the two `library` declares: {line}"
-            );
-            said.push(name);
-        }
     }
     assert!(
-        !said.is_empty(),
-        "neither `callgate doctor` nor `callgate tools list` says that `library` declares \
-         resources and prompts that callgate does not pass on"
+        !plain_line.contains("resources") && !plain_line.contains("prompts"),
+        "the control's servers declare neither, and it says one: {plain_line}"
     );
+    assert!(
+        line.contains("resources") && line.contains("prompts"),
+        "the `servers` check does not say that `library` declares resources and prompts \
+         that callgate does not pass on: {line}"
+    );
+    assert_eq!(
+        times_named(&line, "library"),
+        times_named(&plain_line, "library") + 1,
+        "`library` is not named once in the note:\n{line}\nthe control: {plain_line}"
+    );
+    assert_eq!(
+        times_named(&line, "plain"),
+        times_named(&plain_line, "plain"),
+        "`plain`, which declares neither, is named in the note:\n{line}\nthe control: \
+         {plain_line}"
+    );
+
+    let run = callgate_with_env(
+        project.dir.path(),
+        project.home.path(),
+        &[],
+        &["doctor", "--json"],
+    );
+    let document: Value = serde_json::from_str(&run.stdout).unwrap_or_else(|e| {
+        panic!(
+            "not one JSON document ({e}): {}\n{}",
+            run.stdout, run.stderr
+        )
+    });
+    let check = document["checks"]
+        .as_array()
+        .expect("checks")
+        .iter()
+        .find(|check| check["name"] == "servers")
+        .cloned()
+        .expect("a servers check");
+    assert_eq!(check["status"], "ok", "{check}");
+    assert!(
+        check.get("fix").is_none(),
+        "an ok check has no fix: {check}"
+    );
+    let report = |name: &str| -> Value {
+        check["details"]["servers"]
+            .as_array()
+            .expect("details.servers")
+            .iter()
+            .find(|server| server["name"] == name)
+            .cloned()
+            .unwrap_or_else(|| panic!("no report of `{name}`: {check}"))
+    };
+    assert_eq!(
+        report("library")["not_passed_on"],
+        json!(["resources", "prompts", "completions"]),
+        "{check}"
+    );
+    assert_eq!(report("plain")["not_passed_on"], json!([]), "{check}");
 }
