@@ -2143,6 +2143,77 @@ fn signal(pid: u32, signal: &str) {
     assert!(sent.success(), "kill -{signal} {pid}");
 }
 
+/// #629, a diagnosis (not to land): what `ps` says of the test process, its
+/// ancestors (nextest), its descendants, and every process in a group one of
+/// those is in (so a child reparented away from them still shows), with
+/// each one's parent, group, session, terminal, the terminal's foreground
+/// group and state. Written to stderr and flushed, since a SIGHUP ends the
+/// process without unwinding.
+#[cfg(unix)]
+fn ps_listing(label: &str) {
+    use std::collections::BTreeSet;
+    use std::io::Write as _;
+
+    let me = std::process::id();
+    let mut text = format!("#629 ps, {label}; the test is pid {me}\n");
+    match std::process::Command::new("ps")
+        .args(["-A", "-o", "pid,ppid,pgid,sess,tpgid,tty,stat,comm"])
+        .output()
+    {
+        Ok(out) => {
+            let listing = String::from_utf8_lossy(&out.stdout).into_owned();
+            let mut lines = listing.lines();
+            let header = lines.next().unwrap_or_default().to_owned();
+            let rows: Vec<(u32, u32, String, String)> = lines
+                .filter_map(|line| {
+                    let mut fields = line.split_whitespace();
+                    let pid = fields.next()?.parse().ok()?;
+                    let ppid = fields.next()?.parse().ok()?;
+                    let pgid = fields.next()?.to_owned();
+                    Some((pid, ppid, pgid, line.to_owned()))
+                })
+                .collect();
+            let parent_of = |pid: u32| rows.iter().find(|r| r.0 == pid).map(|r| r.1);
+            let mut kept = BTreeSet::new();
+            let mut at = Some(me);
+            while let Some(pid) = at {
+                if !kept.insert(pid) || pid <= 1 {
+                    break;
+                }
+                at = parent_of(pid);
+            }
+            let mut below = BTreeSet::from([me]);
+            loop {
+                let more: Vec<u32> = rows
+                    .iter()
+                    .filter(|r| below.contains(&r.1) && !below.contains(&r.0))
+                    .map(|r| r.0)
+                    .collect();
+                if more.is_empty() {
+                    break;
+                }
+                below.extend(more);
+            }
+            kept.extend(below.iter().copied());
+            let groups: BTreeSet<String> = rows
+                .iter()
+                .filter(|r| below.contains(&r.0))
+                .map(|r| r.2.clone())
+                .collect();
+            text.push_str(&format!("#629 {header}\n"));
+            for row in &rows {
+                if kept.contains(&row.0) || groups.contains(&row.2) {
+                    text.push_str(&format!("#629 {}\n", row.3));
+                }
+            }
+        }
+        Err(error) => text.push_str(&format!("#629 ps failed: {error}\n")),
+    }
+    let mut stderr = std::io::stderr().lock();
+    let _ = stderr.write_all(text.as_bytes());
+    let _ = stderr.flush();
+}
+
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_006_589_a_stopped_serve_keeps_its_rows_held_until_the_bound() {
@@ -2161,6 +2232,7 @@ async fn app_006_589_a_stopped_serve_keeps_its_rows_held_until_the_bound() {
     let (approval, run_id) = setup.one_pending().await;
     let pid = a_child.id().expect("A's pid");
     stop_between_writes(&setup, pid).await;
+    ps_listing(&format!("after A ({pid}) is stopped"));
 
     let (child, client) = setup.serve(&[]).await;
     setup.approve(&approval);
@@ -2171,7 +2243,10 @@ async fn app_006_589_a_stopped_serve_keeps_its_rows_held_until_the_bound() {
 
     setup.set_clock(&past(deadline));
     let late = resume(&client, &run_id).await;
+    let b = child.id().unwrap_or_default();
+    ps_listing(&format!("before B ({b}) is stopped; A is {pid}"));
     stop(child, client).await;
+    ps_listing(&format!("before A ({pid}) is killed; B was {b}"));
     signal(pid, "KILL");
     let _ = a_child.wait().await;
     drop(a_client);
