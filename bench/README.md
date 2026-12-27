@@ -274,7 +274,7 @@ A record's `harness_error` is the harness's own sentence. Text from outside the 
 No tool result and no other model text goes with it, and a call whose arguments hold no string `code` is only counted.
 
 A transcript is model output, so it is read strictly and within bounds:
-- `results.jsonl` and each transcript have a size cap of 64 MiB, and a script has callgate's cap of 1 MiB. A round gives at most 10,000 scripts.
+- `results.jsonl` and each transcript have a size cap of 64 MiB, and a script has callgate's cap of 64 KiB. A round gives at most 10,000 scripts.
 - A transcript is the one its record names, inside `RESULTS`, with the record's SHA-256.
 - Each line is strict JSON (UTF-8, no `NaN`, no key twice) of a kind the runner writes, and a `tool` entry has exactly the runner's fields.
 - Nothing in it is run.

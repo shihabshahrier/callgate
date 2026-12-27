@@ -26,7 +26,10 @@
   A longer one is refused with `limit_exceeded` (`script_bytes`), whose text now says to pass
   larger data to a tool directly, not in the script's text. The journal keeps a script's first
   64 KiB. A run stored by an earlier build with a longer script is not taken up again, and
-  `callgate replay` refuses it.
+  `callgate replay` refuses it, naming both sizes; the refusal no longer says the journal was
+  changed, since an earlier build kept such a script whole.
+- `callgate runs show` and `callgate replay` name the bytes the journal kept of a cut script
+  by the stored script's own length, in place of "1 MiB" (#580).
 - The type checker's address space is 768 MiB plus its stack, which is sized from the token
   bound (1,129 MiB in a release build), in place of 832 MiB.
 - A worker's `too_deep` failure names at most twice the token bound as its depth (200,000), in

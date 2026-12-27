@@ -14,7 +14,7 @@ A transcript is model output (the architect's answer on #471,
 
 - ``results.jsonl`` and each transcript have a size cap, read before the
   file is, and a round has a cap on its scripts. A script has the size cap
-  callgate gives one (``MAX_SCRIPT_BYTES``, 1 MiB);
+  callgate gives one (``MAX_SCRIPT_BYTES``, 64 KiB);
 - a transcript is the one its record names: its path comes from the
   validated record, never from a transcript. It stays inside the results
   directory, and its SHA-256 is the record's;
@@ -39,8 +39,9 @@ MAX_RESULTS_BYTES = 64 * 1024 * 1024
 # The most bytes of one transcript read.
 MAX_TRANSCRIPT_BYTES = 64 * 1024 * 1024
 # The longest script, in bytes of UTF-8: callgate's own cap on a script
-# (`callgate_proto::MAX_SCRIPT_BYTES`), so no longer one ever ran.
-MAX_SCRIPT_BYTES = 1024 * 1024
+# (`callgate_proto::MAX_SCRIPT_BYTES`, 64 KiB since #580), so no longer one
+# runs.
+MAX_SCRIPT_BYTES = 64 * 1024
 # The most scripts one round gives.
 MAX_SCRIPTS = 10_000
 
