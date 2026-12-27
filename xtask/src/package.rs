@@ -2883,6 +2883,122 @@ else:
             !readme.contains("uvx callgate") && !readme.contains("pip install callgate\n"),
             "the README names a PyPI project callgate:\n{readme}"
         );
+        // No workflow, script or document installs the old name (the
+        // reviewer's read of 2be87cad, finding 1: the wheel jobs ran
+        // `pip install --no-index --find-links dist callgate`).
+        let mut files = Vec::new();
+        for dir in [
+            ".github",
+            "scripts",
+            "docs",
+            "packaging",
+            "crates",
+            "changelog.d",
+        ] {
+            text_files(&root.join(dir), &mut files);
+        }
+        for file in ["README.md", "CONTRIBUTING.md"] {
+            if root.join(file).is_file() {
+                files.push(root.join(file));
+            }
+        }
+        let mut stale = Vec::new();
+        for file in &files {
+            let Ok(text) = fs::read_to_string(file) else {
+                continue;
+            };
+            for (n, line) in text.lines().enumerate() {
+                if installs_the_old_name(line) {
+                    let shown = file.strip_prefix(&root).unwrap_or(file).display();
+                    stale.push(format!("{shown}:{}: {}", n + 1, line.trim()));
+                }
+            }
+        }
+        assert_eq!(
+            stale,
+            Vec::<String>::new(),
+            "installs the PyPI project callgate"
+        );
+        for line in [
+            "pip install --no-index --find-links dist callgate",
+            "$RUN \"$bin/python\" -m pip install --no-index --find-links dist callgate",
+            "uvx callgate --version",
+            "`pip install callgate`",
+            "pip install callgate==0.0.1",
+        ] {
+            assert!(installs_the_old_name(line), "{line}");
+        }
+        for line in [
+            "pip install --no-index --find-links dist callgate-mcp",
+            "uvx --from callgate-mcp callgate --version",
+            "cargo install callgate-cli",
+            "npx callgate --version",
+        ] {
+            assert!(!installs_the_old_name(line), "{line}");
+        }
+    }
+
+    /// The files below `dir` to read for an install line: workflows,
+    /// scripts, documents and manifests, not build output.
+    fn text_files(dir: &Path, out: &mut Vec<PathBuf>) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if path.is_dir() {
+                if !matches!(
+                    name.as_str(),
+                    "target" | "node_modules" | ".venv" | "snapshots"
+                ) {
+                    text_files(&path, out);
+                }
+            } else if ["yml", "yaml", "sh", "md", "toml", "py", "js", "json", "ps1"]
+                .iter()
+                .any(|ext| name.ends_with(&format!(".{ext}")))
+            {
+                out.push(path);
+            }
+        }
+    }
+
+    /// Whether `line` installs the PyPI project `callgate` with pip, pipx,
+    /// `uv pip` or `uv tool`, or runs it with `uvx` without `--from`.
+    fn installs_the_old_name(line: &str) -> bool {
+        let project = |word: &str| {
+            word.split(['=', '<', '>', '[', '~', '!'])
+                .next()
+                .is_some_and(|name| name == "callgate")
+        };
+        // Each command alone: a code span, or a part between shell
+        // separators.
+        line.split(|c: char| matches!(c, ';' | '|' | '&' | '`' | '(' | ')'))
+            .any(|command| {
+                let words: Vec<&str> = command
+                    .split_whitespace()
+                    .map(|word| word.trim_matches(|c| matches!(c, '"' | '\'' | ',')))
+                    .filter(|word| !word.is_empty())
+                    .collect();
+                words.iter().enumerate().any(|(at, word)| {
+                    let rest = &words[at + 1..];
+                    let installs =
+                        ((word.ends_with("pip") || word.ends_with("pip3") || *word == "pipx")
+                            && rest.first() == Some(&"install"))
+                            || (*word == "uv"
+                                && rest.first() == Some(&"tool")
+                                && rest.get(1) == Some(&"install"));
+                    if installs && rest.iter().any(|w| project(w)) {
+                        return true;
+                    }
+                    *word == "uvx"
+                        && match rest.iter().position(|w| *w == "--from") {
+                            Some(from) => rest.get(from + 1),
+                            None => rest.iter().find(|w| !w.starts_with('-')),
+                        }
+                        .is_some_and(|w| project(w))
+                })
+            })
     }
 
     /// #451, ruling 4: `THIRD-PARTY-NOTICES` is committed once, at the
