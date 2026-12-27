@@ -80,7 +80,7 @@ def inputs(tmp_path: Path) -> tuple[Path, Path, Path]:
     image a run takes."""
     binaries = tmp_path / "binaries"
     binaries.mkdir()
-    for name in ("callgate", "callgate-worker", "callgate-schema-worker"):
+    for name in ("callgate", "callgate-worker", "callgate-schema-worker", "callgate-typecheck"):
         (binaries / name).write_bytes(b"\x7fELF stand-in")
         (binaries / name).chmod(0o755)
     results = tmp_path / "results"
@@ -266,7 +266,12 @@ def test_ben_005_env_nothing_of_the_host_enters_the_vm(tmp_path: Path) -> None:
     subprocess.run(run_command(tmp_path), env=env, cwd=ROOT, timeout=120, capture_output=True)
     assert seen.is_dir(), "the stand-in saw no inputs"
     names = {p.name for p in seen.rglob("*")}
-    assert {"callgate", "callgate-worker", "callgate-schema-worker"} <= names, names
+    assert {
+        "callgate",
+        "callgate-worker",
+        "callgate-schema-worker",
+        "callgate-typecheck",
+    } <= names, names
     # B of the architect's read of PR #543: the suite, a subdirectory of the
     # repository, goes in at its own paths, and nothing named `.env` does.
     for path in (
