@@ -479,6 +479,63 @@ async fn jrn_005_a_script_cut_at_1_mib_is_refused() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_005_runs_show_and_replay_name_the_bytes_the_journal_kept_of_a_cut_script() {
+    // The reviewer's finding 2 of 8114954764 on #580, taken in the
+    // architect's 8114999768: a store can hold scripts cut at 1 MiB (before
+    // #580) and at 64 KiB (since), so `callgate runs show` and `callgate
+    // replay` name the stored script's own length, never a constant. A
+    // 100,000-byte script is refused and its start stored cut at 65,536
+    // bytes: both name 65,536 bytes kept of 100,000, and neither says 1 MiB.
+    // In the same store, a start an earlier build cut at 1 MiB (1,048,576
+    // bytes kept of 1,100,000) is named by its own length too.
+    const KEPT: usize = callgate_proto::MAX_SCRIPT_BYTES;
+    const WHOLE: usize = 100_000;
+    const OLD_KEPT: usize = 1 << 20;
+    const OLD_WHOLE: usize = 1_100_000;
+    let setup = Setup::new("code", true, "", "");
+    let head = "print('long')\n# ";
+    let code = format!("{head}{}\n", "x".repeat(WHOLE - head.len() - 1));
+    assert_eq!(code.len(), WHOLE);
+    let (child, client) = setup.serve().await;
+    let answer = call(&client, "execute_code", json!({"code": code})).await;
+    stop(child, client).await;
+    let structured = &answer["structuredContent"];
+    assert_eq!(structured["code"], "limit_exceeded", "{answer}");
+    let run_id = structured["details"]["run_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no run_id: {answer}"))
+        .to_owned();
+    let (old_id, _) = record(&setup, "print(svc.ping())\n").await;
+    rewrite(setup.path(), &old_id, true, |rows| {
+        assert_eq!(rows[0].0, "run_started");
+        rows[0].1["script"] = json!("#".repeat(OLD_KEPT));
+        rows[0].1["script_truncated"] = json!(true);
+        rows[0].1["script_bytes"] = json!(OLD_WHOLE);
+    })
+    .await;
+    for (id, kept, whole) in [
+        (run_id.as_str(), KEPT, WHOLE),
+        (old_id.as_str(), OLD_KEPT, OLD_WHOLE),
+    ] {
+        let shown = callgate_with_env(setup.path(), setup.path(), &[], &["runs", "show", id]);
+        assert_eq!(shown.code, Some(0), "{}{}", shown.stdout, shown.stderr);
+        let line = shown
+            .stdout
+            .lines()
+            .find(|line| line.starts_with("script (sha256 "))
+            .unwrap_or_else(|| panic!("runs show prints no script line:\n{}", shown.stdout));
+        let document = refused(&setup, RESULT_KEY, id, "script_truncated");
+        let refusal = document["error"]["message"].as_str().unwrap_or_default();
+        for (what, text) in [("runs show", line), ("replay", refusal)] {
+            for part in [format!("first {kept} bytes"), format!("{whole} bytes")] {
+                assert!(text.contains(&part), "{what}: {part}: {text}");
+            }
+            assert!(!text.contains("MiB"), "{what} names a constant: {text}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn jrn_005_a_redacted_script_is_refused() {
     // The script holds `svc`'s credential, so the journal keeps it redacted:
     // the script to replay is not the one that ran.
