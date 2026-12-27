@@ -108,7 +108,7 @@ A script's limits (EXE-003; [runtime.md](../architecture/runtime.md#limits-exe-0
 | Key | Type | Default | Values | Notes |
 |---|---|---|---|---|
 | `wall_ms` | integer | `30000` | 1 to 600,000 | Wall time of a run, its tool calls included, in milliseconds. It also bounds a run grant (APP-004): one lasts at most `wall_ms` plus `[approvals] timeout` after it was given. |
-| `cpu_ms` | integer | `30000` | 1 to 600,000 | CPU time of a run, in milliseconds. |
+| `cpu_ms` | integer | `30000` | 1 to 600,000 | CPU time of a run, in milliseconds. Linux only: on macOS nothing limits a run's CPU time, `wall_ms` is what stops it, and `check` and `doctor` warn when a config sets `cpu_ms` there (#601). |
 | `memory_mb` | integer | `256` | 1 to 4096 | Interpreter memory, in MiB. |
 | `output_kb` | integer | `64` | 1 to 1024 | Output returned to the model, in KB; the rest is kept, with a handle. |
 | `recursion` | integer | `1000` | 1 to 10,000 | Deepest call stack. |
