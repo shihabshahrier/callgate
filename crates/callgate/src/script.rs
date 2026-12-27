@@ -7840,10 +7840,8 @@ fn asking_tool(items: &[crate::approvals::PlanItem]) -> String {
 /// The error of a script whose plan a person refused, or nobody answered
 /// (APP-001): no call of it was made.
 fn plan_refused(run_id: &str, answer: &PlanAnswer) -> ModelError {
-    if let PlanAnswer::TooLarge(line) = answer {
-        return plan_too_large(run_id, *line);
-    }
     let (code, message, reason, approval_id) = match answer {
+        PlanAnswer::TooLarge(line) => return plan_too_large(run_id, *line),
         PlanAnswer::Denied { approval_id } => (
             ErrorCode::ApprovalDenied,
             "The script was not run: the person asked to approve its plan refused it.",
@@ -7859,7 +7857,6 @@ fn plan_refused(run_id: &str, answer: &PlanAnswer) -> ModelError {
         PlanAnswer::Approved { .. }
         | PlanAnswer::Elsewhere { .. }
         | PlanAnswer::Unavailable
-        | PlanAnswer::TooLarge(_)
         | PlanAnswer::Stored { .. }
         | PlanAnswer::Failed(_) => (
             ErrorCode::ApprovalUnavailable,
