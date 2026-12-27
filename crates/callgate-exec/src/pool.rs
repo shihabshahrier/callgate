@@ -2569,4 +2569,68 @@ mod tests {
             "a worker was started or taken: {metrics:?}"
         );
     }
+
+    /// #584, conditions 1, 2 and 5 of the ruling 8130567338: a resumed run
+    /// above the pool's limit runs in the pool's one place, on a worker
+    /// started for its own limit: it holds 80 MiB, more than the pool's 64.
+    /// Afterwards the place has an ordinary worker again, a third one
+    /// started. A give-up that has already come starts no worker and keeps
+    /// the place's own.
+    #[tokio::test]
+    async fn exe_003_a_resumed_run_above_the_pools_limit_runs_in_a_place_on_its_own_worker() {
+        const MIB: u64 = 1024 * 1024;
+        let root = tempfile::tempdir().expect("scratch root");
+        let sandbox = Sandbox::new(worker_path()).scratch_root(root.path());
+        let pool = WorkerPool::start_with(sandbox, PoolOptions::new(1).memory_mb(64))
+            .await
+            .expect("the pool");
+        let host = Host::default();
+        let own = Limits {
+            memory_bytes: 96 * MIB,
+            ..DEFAULT_LIMITS
+        };
+        let code = "x = 'a' * (80 * 1024 * 1024)\nprint(len(x))\n";
+
+        let given_up = pool
+            .run_resumed_started_by(
+                RunRequest::new("run-0", Language::Python, code).limits(own),
+                &host,
+                std::future::ready(()),
+            )
+            .await;
+        assert!(matches!(given_up, Ok(None)), "{given_up:?}");
+        let metrics = pool.metrics();
+        assert_eq!(
+            (metrics.idle, metrics.busy, metrics.started),
+            (1, 0, 1),
+            "{metrics:?}"
+        );
+
+        let outcome = pool
+            .run_resumed_started_by(
+                RunRequest::new("run-1", Language::Python, code).limits(own),
+                &host,
+                std::future::pending(),
+            )
+            .await
+            .expect("ran")
+            .expect("started");
+        let RunOutcome::Done { output, .. } = &outcome else {
+            panic!("{outcome:?}");
+        };
+        assert_eq!(output, "83886080\n", "{outcome:?}");
+        // The place's next worker is an ordinary one, started after the run.
+        drop(pool.checkout().await.expect("a worker"));
+        let metrics = pool.metrics();
+        assert_eq!(
+            (
+                metrics.size,
+                metrics.started,
+                metrics.recycled,
+                metrics.busy
+            ),
+            (1, 3, 2, 0),
+            "{metrics:?}"
+        );
+    }
 }
