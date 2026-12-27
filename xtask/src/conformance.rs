@@ -42,7 +42,7 @@ fn run_suite(root: &Path) -> Result<bool, String> {
             .current_dir(&suite),
         "npm ci in tests/mcp-conformance",
     )?;
-    let callgate = build_callgate(Path::new(env!("CARGO")), root)?;
+    let built = build_binaries(Path::new(env!("CARGO")), root)?;
 
     let work = root.join("target/mcp-conformance");
     let config_dir = work.join("serve");
@@ -55,9 +55,9 @@ fn run_suite(root: &Path) -> Result<bool, String> {
         config(&node, &everything, &config_dir.join("journal.db")),
     )
     .map_err(|e| format!("write callgate.toml: {e}"))?;
-    pin_every_tool(&callgate, &config_dir)?;
+    pin_every_tool(&built, &config_dir)?;
 
-    let mut serve = Serve::start(&callgate, &config_dir)?;
+    let mut serve = Serve::start(&built, &config_dir)?;
     let url = serve.url.clone();
     println!("mcp-conformance: callgate serves {url} (passthrough, everything server 2.1.0)");
 
@@ -89,20 +89,16 @@ fn run_suite(root: &Path) -> Result<bool, String> {
 /// setup (CON-004): `callgate tools list` records them, and `callgate tools
 /// accept --all` writes `callgate.lock`. A lock from an earlier run is
 /// removed first, so the run pins the server as it is now.
-fn pin_every_tool(callgate: &Path, dir: &Path) -> Result<(), String> {
+fn pin_every_tool(built: &Built, dir: &Path) -> Result<(), String> {
     let lock = dir.join("callgate.lock");
     if lock.exists() {
         std::fs::remove_file(&lock).map_err(|e| format!("remove {}: {e}", lock.display()))?;
     }
     for args in [&["tools", "list"][..], &["tools", "accept", "--all"][..]] {
-        let status = Command::new(callgate)
+        let status = callgate(built, dir)
             .args(args)
             .arg("--config")
             .arg(dir.join("callgate.toml"))
-            .current_dir(dir)
-            .env_clear()
-            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-            .env("HOME", dir)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::inherit())
@@ -134,18 +130,14 @@ struct Serve {
 }
 
 impl Serve {
-    fn start(callgate: &Path, dir: &Path) -> Result<Serve, String> {
-        let mut child = Command::new(callgate)
+    fn start(built: &Built, dir: &Path) -> Result<Serve, String> {
+        let mut child = callgate(built, dir)
             .args(["serve", "--http", "127.0.0.1:0"])
-            .current_dir(dir)
-            .env_clear()
-            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-            .env("HOME", dir)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .spawn()
-            .map_err(|e| format!("start {}: {e}", callgate.display()))?;
+            .map_err(|e| format!("start {}: {e}", built.callgate.display()))?;
         let stdout = child.stdout.take().ok_or("no stdout from callgate serve")?;
         let mut line = String::new();
         BufReader::new(stdout)
@@ -171,6 +163,37 @@ impl Drop for Serve {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+/// The binaries the suite runs, as its build made them.
+#[derive(Debug, PartialEq, Eq)]
+struct Built {
+    callgate: PathBuf,
+    /// The schema worker `serve` starts (#347): today the one beside
+    /// `callgate`, where `serve` looks for it.
+    schema_worker: PathBuf,
+}
+
+/// `callgate` as the suite runs it: in `dir`, with an empty environment
+/// but for `PATH` and `HOME`.
+fn callgate(built: &Built, dir: &Path) -> Command {
+    let mut command = Command::new(&built.callgate);
+    command
+        .current_dir(dir)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", dir);
+    command
+}
+
+/// Builds the binaries the suite runs with `cargo` in `root` (#631).
+fn build_binaries(cargo: &Path, root: &Path) -> Result<Built, String> {
+    let callgate = build_callgate(cargo, root)?;
+    let schema_worker = callgate.with_file_name("callgate-schema-worker");
+    Ok(Built {
+        callgate,
+        schema_worker,
+    })
 }
 
 /// Builds `callgate` with `cargo` in `root`, and the path of the binary
