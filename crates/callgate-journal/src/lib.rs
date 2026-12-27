@@ -2543,11 +2543,8 @@ impl Journal {
         let mut waits = Vec::new();
         {
             let mut claims = lock(&self.shared.claims);
-            // Read under the claims' lock, so no flush is held for a
-            // claimer once the writer's end has dropped what was.
-            if claims.writer_gone {
-                return Err(JournalError::failed(WRITER_STOPPED));
-            }
+            // Once the writer has ended nothing is held for a claimer, so
+            // the one flush goes to the queue, which drops it.
             for leaving in &mut claims.leaving {
                 if held_too(&leaving.run_id) && !leaving.items.is_empty() {
                     let (done, wait) = oneshot::channel();
