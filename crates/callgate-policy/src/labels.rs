@@ -10,10 +10,10 @@
 //! 2. **Annotations, from a server the operator trusts**
 //!    (`trust_annotations = true`). A missing hint takes the MCP
 //!    specification's default: `readOnlyHint` false, `destructiveHint`
-//!    true, `openWorldHint` true. An open-world tool's results come from the
-//!    world, so it is `untrusted`, read or write; a tool that is not
-//!    read-only is `write`, and `destructive` unless it says otherwise, and
-//!    `egress` when it is open-world.
+//!    true, `openWorldHint` true. An open-world tool is `untrusted` and
+//!    `egress`, read or write: its results come from the world, and its
+//!    arguments go out to it (#345); a tool that is not read-only is
+//!    `write`, and `destructive` unless it says otherwise.
 //! 3. **The pessimistic default:** the worst case for every built-in
 //!    source and sink a tool can have without saying so, all six: sources
 //!    `untrusted` and `private`, sinks `write`, `egress`, `public` and
@@ -103,16 +103,19 @@ impl Hints {
         let destructive = self.destructive.unwrap_or(true);
         let open_world = self.open_world.unwrap_or(true);
         let mut labels = BTreeSet::new();
+        // An open-world tool reads from the world and sends its arguments
+        // into it, read-only or not: a fetch's URL, a search's query. A
+        // hint cannot tell "reads from the service" from "sends its
+        // arguments anywhere", so it takes the worse reading (the ruling
+        // on #345, replacing the read-only row of R2 on #207).
         if open_world {
             labels.insert("untrusted".to_owned());
+            labels.insert("egress".to_owned());
         }
         if !read_only {
             labels.insert("write".to_owned());
             if destructive {
                 labels.insert("destructive".to_owned());
-            }
-            if open_world {
-                labels.insert("egress".to_owned());
             }
         }
         labels
@@ -552,6 +555,24 @@ impl Resolved {
         self.origin
     }
 
+    /// The pattern, as written, of the `when`-less entry that gave
+    /// [`labels`](Self::labels): the most specific one matching the tool.
+    /// `None` when they came from annotations or the default.
+    pub fn entry(&self) -> Option<&str> {
+        self.entry.as_deref()
+    }
+
+    /// The sinks among [`labels`](Self::labels), sorted: built-in ones,
+    /// those `[label_kinds]` declares as sinks, and any undeclared label,
+    /// which counts as a sink (as in [`uses`](Self::uses)).
+    pub fn sinks(&self) -> Vec<&str> {
+        self.labels
+            .iter()
+            .filter(|label| self.used(label, self.origin, None).kind == Kind::Sink)
+            .map(String::as_str)
+            .collect()
+    }
+
     /// The entries with `when` that match the tool, in the order written.
     pub fn conditional(&self) -> Vec<ConditionalLabels> {
         self.conditional
@@ -603,10 +624,71 @@ impl Resolved {
         }
     }
 
+    /// The labels of a call as a plan preview sees it (APP-001), whose
+    /// keyword arguments `dynamic` are known only when it runs, and which,
+    /// when `opaque`, has an argument known under no name (a position or a
+    /// `**mapping`), so that every argument is unknown: as
+    /// [`uses`](Self::uses) gives them, in the same code, where an entry
+    /// whose condition reads an unknown argument counts as holding. Its
+    /// labels are also returned on their own, sorted: added, but not known
+    /// to be.
+    pub fn preview_uses(
+        &self,
+        args: &Json,
+        caller: Caller,
+        dynamic: &[String],
+        opaque: bool,
+    ) -> (Vec<LabelUse>, Vec<String>) {
+        let mut uses: Vec<LabelUse> = self
+            .labels
+            .iter()
+            .map(|label| self.used(label, self.origin, self.entry.clone()))
+            .collect();
+        let mut unknown = BTreeSet::new();
+        for (entry, known) in self.holding_in(args, caller, Some((dynamic, opaque))) {
+            for label in &entry.add {
+                uses.push(self.used(label, Origin::When, Some(entry.shown.clone())));
+                if !known {
+                    unknown.insert(label.clone());
+                }
+            }
+        }
+        sort(&mut uses);
+        // A label also given for certain is known.
+        let certain: BTreeSet<&str> = self
+            .labels
+            .iter()
+            .map(String::as_str)
+            .chain(
+                self.holding_in(args, caller, Some((dynamic, opaque)))
+                    .into_iter()
+                    .filter(|(_, known)| *known)
+                    .flat_map(|(entry, _)| entry.add.iter().map(String::as_str)),
+            )
+            .collect();
+        unknown.retain(|label| !certain.contains(label.as_str()));
+        (uses, unknown.into_iter().collect())
+    }
+
     /// The entries with `when` whose condition holds for the call, or
     /// cannot be evaluated: fail closed, so a label never loosens a
     /// decision.
     fn holding(&self, args: &Json, caller: Caller) -> Vec<&Conditional> {
+        self.holding_in(args, caller, None)
+            .into_iter()
+            .map(|(entry, _)| entry)
+            .collect()
+    }
+
+    /// [`holding`](Self::holding), each entry with whether its condition
+    /// was decided. For a preview, an entry whose condition reads one of
+    /// `dynamic` (or `args` as a whole while any is) holds, undecided.
+    fn holding_in(
+        &self,
+        args: &Json,
+        caller: Caller,
+        dynamic: Option<(&[String], bool)>,
+    ) -> Vec<(&Conditional, bool)> {
         if self.conditional.is_empty() {
             return Vec::new();
         }
@@ -614,13 +696,27 @@ impl Resolved {
         let context = call_context(&facts, &self.base);
         self.conditional
             .iter()
-            .filter(|entry| {
-                !matches!(
+            .filter_map(|entry| {
+                if let Some((dynamic, opaque)) =
+                    dynamic.filter(|(dynamic, opaque)| *opaque || !dynamic.is_empty())
+                {
+                    let reads = crate::condition_reads(entry.program.expression());
+                    // An argument known under no name (a position, a
+                    // `**mapping`) leaves every argument unknown (finding 2
+                    // of the review of #288; #403).
+                    if reads.all_args
+                        || (opaque && !reads.args.is_empty())
+                        || reads.args.iter().any(|key| dynamic.contains(key))
+                    {
+                        return Some((entry.as_ref(), false));
+                    }
+                }
+                let holds = !matches!(
                     context.as_ref().map(|c| entry.program.execute(c)),
                     Some(Ok(cel::Value::Bool(false)))
-                )
+                );
+                holds.then_some((entry.as_ref(), true))
             })
-            .map(Arc::as_ref)
             .collect()
     }
 }
@@ -629,6 +725,40 @@ impl Resolved {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// APP-001 ruling 4 of the testability review of #213: a `when` label
+    /// on a dynamic argument counts as added, and is named as not known;
+    /// on a literal one it is decided as at runtime, in the same code.
+    #[test]
+    fn app_001_a_when_label_on_a_dynamic_argument_counts_as_added() {
+        let labels = Labels::new(vec![
+            LabelRule::new(["shop.reply"], ["egress"]),
+            LabelRule::new(["shop.reply"], ["public"])
+                .when(r#"has(args.to) && args.to == "everyone""#),
+        ])
+        .expect("valid");
+        let resolved = labels.resolve("shop.reply", false, None);
+        let names = |uses: &[LabelUse]| -> Vec<String> {
+            let mut names: Vec<String> = uses.iter().map(|u| u.label.clone()).collect();
+            names.dedup();
+            names
+        };
+        let (uses, unknown) = resolved.preview_uses(
+            &json!({"text": "hi"}),
+            Caller::Code,
+            &["to".to_owned()],
+            false,
+        );
+        assert_eq!(names(&uses), ["egress", "public"]);
+        assert_eq!(unknown, ["public"]);
+        for (to, public) in [("c-1", false), ("everyone", true)] {
+            let args = json!({"to": to});
+            let (uses, unknown) = resolved.preview_uses(&args, Caller::Code, &[], false);
+            assert!(unknown.is_empty());
+            assert_eq!(uses, resolved.uses(&args, Caller::Code), "{to}");
+            assert_eq!(names(&uses).contains(&"public".to_owned()), public, "{to}");
+        }
+    }
 
     fn names(labels: &BTreeSet<String>) -> Vec<&str> {
         labels.iter().map(String::as_str).collect()
@@ -665,6 +795,59 @@ mod tests {
         assert_eq!(names(of("svc.delete_doc").labels()), ["destructive"]);
         assert_eq!(names(of("other.delete_all").labels()), ["destructive"]);
         assert_eq!(names(of("other.thing").labels()), ["private"]);
+    }
+
+    /// #346: a tool's winning entry, as written, and the sinks among its
+    /// labels, by kind: built-in, declared, and undeclared (a sink).
+    #[test]
+    fn dx_005_a_resolved_tool_names_its_entry_and_its_sinks() {
+        let labels = Labels::new(vec![
+            LabelRule::new(["crm.*"], ["private"]),
+            LabelRule::new(["crm.email_*"], ["untrusted", "egress", "notify", "stray"]),
+        ])
+        .expect("loads")
+        .with_kinds(["crm_data"], ["notify"]);
+        let wide = labels.resolve("crm.delete_customer", false, None);
+        assert_eq!(wide.entry(), Some("crm.*"));
+        assert!(wide.sinks().is_empty());
+        let narrow = labels.resolve("crm.email_customer", false, None);
+        assert_eq!(narrow.entry(), Some("crm.email_*"));
+        assert_eq!(narrow.sinks(), ["egress", "notify", "stray"]);
+        let default = labels.resolve("erp.thing", false, None);
+        assert_eq!(default.entry(), None);
+        assert_eq!(
+            default.sinks(),
+            ["destructive", "egress", "public", "write"]
+        );
+        let trusted = labels.resolve(
+            "erp.thing",
+            true,
+            Some(hints(Some(true), None, Some(false))),
+        );
+        assert_eq!(trusted.entry(), None);
+        assert!(trusted.sinks().is_empty());
+    }
+
+    /// #346's docs: `when = "true"` is how an entry adds a label and keeps
+    /// the rest, on every call. A trusted server's read-only, closed-world
+    /// tool keeps no sink and gains `private`; an untrusted server's tool
+    /// keeps the pessimistic default's sinks.
+    #[test]
+    fn dx_005_an_entry_with_when_true_adds_a_label_and_keeps_the_rest() {
+        let labels =
+            Labels::new(vec![LabelRule::new(["crm.*"], ["private"]).when("true")]).expect("loads");
+        let read = labels.resolve("crm.list", true, Some(hints(Some(true), None, Some(false))));
+        assert_eq!(read.entry(), None);
+        assert_eq!(
+            names(&read.for_call(&json!({}), Caller::Direct)),
+            ["private"]
+        );
+        let write = labels.resolve("crm.delete", false, None);
+        assert_eq!(
+            names(&write.for_call(&json!({}), Caller::Direct)),
+            PESSIMISTIC.to_vec()
+        );
+        assert_eq!(write.sinks(), ["destructive", "egress", "public", "write"]);
     }
 
     /// Two `when`-less entries that are equally specific and can match the
@@ -745,8 +928,12 @@ mod tests {
                 .map(str::to_owned)
                 .collect::<Vec<_>>()
         };
-        // Read-only, open world by default: its results are untrusted.
-        assert_eq!(of(Some(hints(Some(true), None, None))), ["untrusted"]);
+        // Read-only, open world by default: its results are untrusted, and
+        // its arguments go out to the world (the ruling on #345).
+        assert_eq!(
+            of(Some(hints(Some(true), None, None))),
+            ["egress", "untrusted"]
+        );
         assert_eq!(
             of(Some(hints(Some(true), None, Some(false)))),
             Vec::<String>::new()
@@ -879,7 +1066,10 @@ mod tests {
         let trusted = labels.resolve("x.y", true, Some(hints(Some(true), None, None)));
         assert_eq!(
             trusted.uses(&json!({}), Caller::Direct),
-            [used("untrusted", Kind::Source, Origin::Annotations, None)]
+            [
+                used("egress", Kind::Sink, Origin::Annotations, None),
+                used("untrusted", Kind::Source, Origin::Annotations, None),
+            ]
         );
         assert_eq!(
             labels

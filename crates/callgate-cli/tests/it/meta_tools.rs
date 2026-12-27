@@ -110,6 +110,7 @@ async fn serve_stdio(dir: &Path) -> (Child, Client) {
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("HOME", dir)
+        .env("TMPDIR", dir)
         .env("XDG_CONFIG_HOME", dir.join(".config"))
         .env("XDG_DATA_HOME", dir.join(".local/share"))
         .stdin(Stdio::piped())
@@ -212,11 +213,8 @@ async fn exp_002_each_meta_tool_has_a_closed_input_schema() {
         ),
         ("get_tool", &["name", "language"], &["name"]),
         ("call_tool", &["tool", "arguments"], &["tool"]),
-        (
-            "execute_code",
-            &["code", "language", "conversation_id"],
-            &["code"],
-        ),
+        // No meta-tool takes a conversation id: ruling 1 on #209.
+        ("execute_code", &["code", "language"], &["code"]),
     ] {
         let schema = schema(name);
         assert!(
@@ -372,11 +370,9 @@ async fn exp_002_call_tool_gates_every_call() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn exp_002_execute_code_runs_a_script_that_calls_two_tools() {
     let setup = Setup::new();
-    let code = "\
-issues = repo.list_issues(owner=\"acme\", repo=\"site\")
-customer = crm.get_customer(id=\"c_77\")
-print(len(issues[\"issues\"]), customer[\"name\"])
-";
+    // The script is the corpus's (criterion 5 of EXE-005), so a false
+    // `type_error` fails this flow and the corpus test.
+    let code = crate::corpus::TWO_TOOLS;
 
     play(
         &setup,
@@ -498,6 +494,7 @@ verdict = "allow"
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("HOME", dir.path())
+        .env("TMPDIR", dir.path())
         .env("XDG_CONFIG_HOME", dir.path().join(".config"))
         .env("XDG_DATA_HOME", dir.path().join(".local/share"))
         .env("CALLGATE_SECRET_ECHO_TOKEN", TOKEN)

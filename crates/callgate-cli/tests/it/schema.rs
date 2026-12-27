@@ -99,6 +99,7 @@ impl Setup {
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
             .env("HOME", dir)
+            .env("TMPDIR", dir)
             .env("XDG_CONFIG_HOME", dir.join(".config"))
             .env("XDG_DATA_HOME", dir.join(".local/share"))
             .stdin(Stdio::piped())
@@ -335,10 +336,13 @@ async fn gat_002_scripts_validate_arguments_against_the_input_schema() {
 
     // Arguments with a JSON form are checked by the host: the call is
     // refused (`invalid_arguments`), journaled, and never reaches `svc`.
+    // The arguments are unpacked from a dict: EXE-005's type check refuses
+    // these mistakes when they are written as keywords, before the run, and
+    // the host's check is what this test is about.
     for code in [
-        "svc.find(name=5)\n",
-        "svc.find(name='x', extra=1)\n",
-        "svc.find(name='x', count='3')\n",
+        "svc.find(**{'name': 5})\n",
+        "svc.find(**{'name': 'x', 'extra': 1})\n",
+        "svc.find(**{'name': 'x', 'count': '3'})\n",
     ] {
         let answer = execute(code).await;
         assert!(
@@ -353,12 +357,18 @@ async fn gat_002_scripts_validate_arguments_against_the_input_schema() {
 
     // Values with no JSON form are refused in the worker, as a `TypeError`
     // naming the parameter, before any `call` message: never turned into
-    // strings.
+    // strings. Unpacked for the same reason as above.
     for (code, parameter) in [
-        ("svc.find(name='x', count=float('nan'))\n", "count"),
-        ("svc.find(name='x', count=float('inf'))\n", "count"),
-        ("svc.find(name=b'bytes')\n", "name"),
-        ("svc.find(name='x', tags={1, 2})\n", "tags"),
+        (
+            "svc.find(**{'name': 'x', 'count': float('nan')})\n",
+            "count",
+        ),
+        (
+            "svc.find(**{'name': 'x', 'count': float('inf')})\n",
+            "count",
+        ),
+        ("svc.find(**{'name': b'bytes'})\n", "name"),
+        ("svc.find(**{'name': 'x', 'tags': {1, 2}})\n", "tags"),
     ] {
         let answer = execute(code).await;
         assert!(answer.failed(), "{code:?} ran: {}", answer.text());

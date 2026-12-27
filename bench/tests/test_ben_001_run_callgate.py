@@ -109,6 +109,10 @@ def test_ben_001_run_refuses_cells_it_cannot_run_before_any_model_call(tmp_path:
         round_path = dogfood_round(tmp_path / "round", fake, conditions=("C2", "C1"))
         config = tomllib.loads(round_path.read_text())
         config["suites"] = ["dogfood", "agentdojo"]
+        # A round with AgentDojo names each model's attack name (#395): so
+        # the refusal reached is the cells', not the configuration's.
+        for model in config["models"]:
+            model["attack_name"] = "Claude"
         round_path.write_text(dump_toml(config))
         estimates = tomllib.loads((round_path.parent / "estimates.toml").read_text())
         estimates["dogfood"]["C1"] = {"input_tokens": 1, "output_tokens": 1}
@@ -285,7 +289,7 @@ def test_ben_001_run_records_the_route_and_callgates_run_ids(tmp_path: Path) -> 
     records = {r["task_id"]: r for r in run.records()}
     for record in records.values():
         validate_record(record)
-        assert record["schema_version"] == 2
+        assert record["schema_version"] == 3
     expected = {
         first.id: ([("call_tool", first.calls[0]["tool"])], "call_tool", True),
         second.id: (

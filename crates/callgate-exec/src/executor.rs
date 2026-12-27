@@ -44,8 +44,40 @@ pub trait ToolHost: Send + Sync {
         position: Position,
     ) -> impl Future<Output = ToolOutcome> + Send;
 
+    /// Makes every call of one batch: an `asyncio.gather`'s (EXE-006), or a
+    /// single call. The host decides all of them before it dispatches any
+    /// (ruling 1 on #229), and sends each call's outcome on `done` as
+    /// `(seq, outcome)` when it has one, in any order: the executor gives
+    /// them to the worker in `seq` order. The returned future drives the
+    /// batch, and the executor polls it beside the worker; dropping it (the
+    /// run ended) abandons the calls still out. The default makes each call
+    /// with [`call`](Self::call), one after another.
+    fn calls(
+        &self,
+        calls: Vec<BatchCall>,
+        done: tokio::sync::mpsc::UnboundedSender<(u64, ToolOutcome)>,
+    ) -> impl Future<Output = ()> + Send {
+        async move {
+            for call in calls {
+                let outcome = self
+                    .call(call.seq, &call.tool, call.arguments, call.position)
+                    .await;
+                let _ = done.send((call.seq, outcome));
+            }
+        }
+    }
+
     /// A chunk the script printed. The worker bounds the run's output.
     fn output(&self, stream: Stream, chunk: &str);
+
+    /// Call `seq` was answered by the executor itself, with the script's
+    /// `TypeError` (two keywords on one property, #399): the host never gets
+    /// it, so it is no decision and is recorded nowhere, but its `seq` is
+    /// settled, so a later call that waits for every earlier one goes on. The
+    /// default does nothing.
+    fn refused(&self, seq: u64) {
+        let _ = seq;
+    }
 
     /// Answers `callgate.read_output` (EXE-004): a page of an output an
     /// earlier run stored. It is a host function, not a tool call: `seq`
@@ -81,6 +113,60 @@ pub trait ToolHost: Send + Sync {
     fn paused(&self) -> Duration {
         Duration::ZERO
     }
+
+    /// How the run ends, when the host has already decided it but has not
+    /// yet sent it at its call's turn: an end (APP-008's `denials_per_run`th
+    /// denial) or a halt (APP-006: the run stored at an ask), decided while
+    /// other calls of its batch are still out. `None` by default.
+    ///
+    /// The run's outcome is decided by what the host has decided, not by
+    /// what the worker does first (I2 of the ruling on #291's race). When
+    /// the run would conclude in any other way while an end or a halt is
+    /// pending, the executor reads and answers nothing more from the
+    /// worker. It drives the host's batches, and takes their outcomes in
+    /// `seq` order, as the worker would have, until it reaches the end or
+    /// the halt, so every call the host sent before it is back first. The
+    /// run then ends there ([`RunOutcome::Ended`], [`RunOutcome::Stopped`]).
+    ///
+    /// A pending end overrides the worker's `done` or `failed`, a request
+    /// past `calls_per_run`, output past its cap, the worker exiting, a
+    /// [`ToolOutcome::Stop`] at its turn, and the wall time. At the wall
+    /// time the executor stops waiting, and the run ends with
+    /// [`LimitKind::WallTime`] as its `limit`. A pending halt overrides what
+    /// the worker does in the same way, but not a `Stop` that came first
+    /// in `seq` order, nor the wall time: those end the run as before.
+    /// Neither overrides a protocol violation, so a misbehaving worker is
+    /// never hidden.
+    fn ending(&self) -> Option<Ending> {
+        None
+    }
+}
+
+/// One tool call of a batch (EXE-006), its name mapped back to
+/// `server.tool`.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct BatchCall {
+    /// Its sequence number in the run.
+    pub seq: u64,
+    /// The tool, as `server.tool`.
+    pub tool: String,
+    /// Its arguments.
+    pub arguments: Map<String, Value>,
+    /// Where in the script it is.
+    pub position: Position,
+}
+
+impl BatchCall {
+    /// Call `seq` of `tool` with `arguments`, at `position`.
+    pub fn new(seq: u64, tool: String, arguments: Map<String, Value>, position: Position) -> Self {
+        Self {
+            seq,
+            tool,
+            arguments,
+            position,
+        }
+    }
 }
 
 /// A `callgate.read_output(handle, offset, limit)` request, as the worker
@@ -98,7 +184,9 @@ pub struct OutputRead {
 
 impl OutputRead {
     /// The longest handle a request may carry; real ones are far shorter.
-    pub const MAX_HANDLE_BYTES: usize = 128;
+    /// The worker refuses a longer one in the script, so one here is from a
+    /// worker that is not ours.
+    pub const MAX_HANDLE_BYTES: usize = callgate_proto::python::READ_OUTPUT_HANDLE_BYTES;
 
     /// A request for `limit` bytes of `handle` from `offset`.
     pub fn new(handle: impl Into<String>, offset: u64, limit: u64) -> Self {
@@ -143,6 +231,11 @@ pub struct RunRequest {
     /// For each function in `stubs`, as the script calls it
     /// (`module.function`), the tool it is (`server.tool`).
     pub names: BTreeMap<String, String>,
+    /// For each function in `stubs` (`module.function`), its parameters'
+    /// names in the stub and the property each is (#399; the catalog's
+    /// `Parameters`). A call's keywords are mapped back with it before the
+    /// host gets the call; a function with none maps nothing.
+    pub parameters: BTreeMap<String, Vec<(String, String)>>,
     /// Resource limits (runtime.md, "Limits").
     pub limits: Limits,
     /// Seed for the interpreter's randomness, so a replayed run takes the
@@ -185,6 +278,7 @@ impl RunRequest {
             code: code.into(),
             stubs: String::new(),
             names: BTreeMap::new(),
+            parameters: BTreeMap::new(),
             limits: DEFAULT_LIMITS,
             seed: 0,
             clock_ms: 0,
@@ -217,6 +311,15 @@ impl RunRequest {
     ) -> Self {
         self.stubs = stubs.into();
         self.names = names.into_iter().collect();
+        self
+    }
+
+    /// For each function in the stubs, its parameters' names in the stub and
+    /// the property each is: the renaming the stubs were written with
+    /// (#399).
+    #[must_use]
+    pub fn parameters(mut self, parameters: BTreeMap<String, Vec<(String, String)>>) -> Self {
+        self.parameters = parameters;
         self
     }
 
@@ -256,11 +359,32 @@ pub enum ToolOutcome {
     /// the run fails with kind `limit`, this message and no [`LimitKind`]:
     /// the host knows which of its own limits it was.
     Stop(String),
+    /// No result, and the run ends at this call: the worker is stopped, so
+    /// the script cannot catch it, and no further call is made. The run's
+    /// outcome is [`RunOutcome::Ended`] with this error (APP-008: a run's
+    /// `denials_per_run`th denial).
+    End(ModelError),
+    /// No result; the script sees a `TypeError` with this message, and the
+    /// host never got the call: two of its keywords landed on one property
+    /// once mapped back (#399). The executor answers it itself, so it is no
+    /// gate decision and is recorded nowhere; a replay refuses it the same.
+    TypeError(String),
     /// No answer at all: the run halts at this call, before the worker gets
     /// anything, and ends [`RunOutcome::Stopped`]. The worker is killed,
     /// since its interpreter waits mid-call, and the pool starts another.
     /// The host keeps why: a run suspended for approval (APP-006), or a
     /// resume that may not go on (a replay that diverged).
+    Halt,
+}
+
+/// How the host has decided a run ends, before its call's turn
+/// ([`ToolHost::ending`]).
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum Ending {
+    /// The run ends at a call ([`ToolOutcome::End`]) with this error.
+    End(ModelError),
+    /// The run halts at a call ([`ToolOutcome::Halt`]).
     Halt,
 }
 
@@ -294,6 +418,21 @@ pub enum RunOutcome {
         /// is then `internal`, and the worker killed).
         violation: Option<Violation>,
         /// The limit the run hit, for `kind: Limit`.
+        limit: Option<LimitKind>,
+    },
+    /// The host ended the run at a call ([`ToolOutcome::End`]), and the
+    /// worker was stopped. Also a run that would have concluded otherwise
+    /// while its host's end was pending ([`ToolHost::ending`]).
+    Ended {
+        /// Why, as the host gave it.
+        error: ModelError,
+        /// What the script printed on stdout before the run ended.
+        partial_output: String,
+        /// What the run used.
+        stats: RunStats,
+        /// [`LimitKind::WallTime`] when the run's wall time passed while
+        /// the host's end was pending and calls were still out: those calls
+        /// were cut by the wall time, not by the end. `None` otherwise.
         limit: Option<LimitKind>,
     },
     /// The host halted the run at a call ([`ToolOutcome::Halt`]); its

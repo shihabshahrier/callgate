@@ -50,6 +50,18 @@ pub enum ErrorCode {
     /// A budget or rate limit refused the call (GAT-007): the message names
     /// the first refusing budget and, for a rate, when its window resets.
     BudgetExceeded,
+    /// The conversation's taint could not be read from the store, so the
+    /// call was refused before it was sent; or what a run read could not be
+    /// added to it, so its answer was withheld (GAT-005; fail closed).
+    TaintUnavailable,
+    /// The call's arguments name a path callgate keeps for itself (its
+    /// config, policy, lock, journal, keys or state), so the gate refused it
+    /// before its policy, and nothing can allow it (#297; invariant I4).
+    ProtectedPath,
+    /// A run reached its `[limits] denials_per_run`th denied call, which
+    /// ended it (APP-008): the message names the refused tools, never
+    /// their arguments.
+    TooManyDenials,
     /// The gate could not record its decision, so it refused the call: no
     /// audit, no action.
     DecisionLogUnavailable,
@@ -96,6 +108,10 @@ pub enum ErrorCode {
     ToolError,
     /// callgate cannot run scripts here: no executor, or no sandbox for it.
     ExecutorUnavailable,
+    /// The script was refused before it ran: a call to a tool does not match
+    /// the tool's stub (an unknown tool, an unknown, missing or mistyped
+    /// argument, a positional one), as the type check found (EXE-005).
+    TypeError,
     /// The script did not run to its end: it does not parse, uses a feature
     /// the interpreter does not have, or raised an exception.
     ScriptError,
@@ -132,6 +148,9 @@ impl ErrorCode {
         ErrorCode::ApprovalDenied,
         ErrorCode::ApprovalPending,
         ErrorCode::BudgetExceeded,
+        ErrorCode::TaintUnavailable,
+        ErrorCode::ProtectedPath,
+        ErrorCode::TooManyDenials,
         ErrorCode::DecisionLogUnavailable,
         ErrorCode::JournalError,
         ErrorCode::UnknownOutcome,
@@ -148,6 +167,7 @@ impl ErrorCode {
         ErrorCode::ToolQuarantined,
         ErrorCode::ToolError,
         ErrorCode::ExecutorUnavailable,
+        ErrorCode::TypeError,
         ErrorCode::ScriptError,
         ErrorCode::LimitExceeded,
         ErrorCode::UnknownHandle,
@@ -168,6 +188,9 @@ impl ErrorCode {
             ErrorCode::ApprovalDenied => "approval_denied",
             ErrorCode::ApprovalPending => "approval_pending",
             ErrorCode::BudgetExceeded => "budget_exceeded",
+            ErrorCode::TaintUnavailable => "taint_unavailable",
+            ErrorCode::ProtectedPath => "protected_path",
+            ErrorCode::TooManyDenials => "too_many_denials",
             ErrorCode::InvalidAnswer => "invalid_answer",
             ErrorCode::ApprovalDecided => "approval_decided",
             ErrorCode::UnknownApproval => "unknown_approval",
@@ -184,6 +207,7 @@ impl ErrorCode {
             ErrorCode::ToolQuarantined => "tool_quarantined",
             ErrorCode::ToolError => "tool_error",
             ErrorCode::ExecutorUnavailable => "executor_unavailable",
+            ErrorCode::TypeError => "type_error",
             ErrorCode::ScriptError => "script_error",
             ErrorCode::LimitExceeded => "limit_exceeded",
             ErrorCode::UnknownHandle => "unknown_handle",

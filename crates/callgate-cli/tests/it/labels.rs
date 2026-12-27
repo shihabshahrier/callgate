@@ -205,6 +205,7 @@ async fn serve_stdio(dir: &Path) -> (Child, Client) {
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("HOME", dir)
+        .env("TMPDIR", dir)
         .env("XDG_CONFIG_HOME", dir.join(".config"))
         .env("XDG_DATA_HOME", dir.join(".local/share"))
         .stdin(Stdio::piped())
@@ -362,10 +363,12 @@ async fn gat_003_an_untrusted_read_only_hint_gets_the_pessimistic_labels() {
 
 /// gate.md's hint table on a trusted server, with the MCP defaults for
 /// missing hints (`readOnlyHint` false, `destructiveHint` true,
-/// `openWorldHint` true). Each label comes from `annotations`.
+/// `openWorldHint` true). Each label comes from `annotations`. An
+/// open-world tool gets `egress` whether or not it is read-only (#345).
 #[rstest]
 #[case::no_hints(Value::Null, &[("untrusted", "source"), ("write", "sink"), ("destructive", "sink"), ("egress", "sink")])]
-#[case::read_only(json!({"readOnlyHint": true}), &[("untrusted", "source")])]
+#[case::read_only(json!({"readOnlyHint": true}), &[("untrusted", "source"), ("egress", "sink")])]
+#[case::read_only_open_world(json!({"readOnlyHint": true, "openWorldHint": true}), &[("untrusted", "source"), ("egress", "sink")])]
 #[case::read_only_closed_world(json!({"readOnlyHint": true, "openWorldHint": false}), &[])]
 #[case::read_only_ignores_destructive(json!({"readOnlyHint": true, "destructiveHint": true, "openWorldHint": false}), &[])]
 #[case::write_closed_world(json!({"readOnlyHint": false, "openWorldHint": false}), &[("write", "sink"), ("destructive", "sink")])]
@@ -790,7 +793,15 @@ async fn gat_003_untrusted_annotations_never_change_a_decision() {
             }
         }
     }
+    // 81 direct calls in one `serve --stdio`, a third of them denied by
+    // `destructive`: more than APP-008's default `denials_per_conversation`
+    // (5) allows in the one conversation a stdio session is (#219; the ruling
+    // on the stateless client on #291). The test is about labels, not that
+    // limit.
     let policy = r#"
+[limits]
+denials_per_conversation = 1000
+
 [[rule]]
 id      = "reads"
 when    = 'tool.sinks.size() == 0'

@@ -250,7 +250,11 @@ async fn con_003_a_crash_loop_backs_off_instead_of_respawning() {
 #[case::http(false)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn con_003_a_hung_call_times_out_naming_the_server_within_the_limit(#[case] stdio: bool) {
-    let limit = Duration::from_millis(500);
+    // The server's one timeout bounds its start too, which this test makes
+    // first (`list_tools`). 5 s, so the start fits on a box at a load of 50
+    // (#358, as #267 did for the neighbouring tests); the hung call waits it
+    // out.
+    let limit = Duration::from_secs(5);
     let process = github_scenario(|s| {
         s.responses.insert(
             "get_issue".into(),

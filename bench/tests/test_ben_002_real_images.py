@@ -24,7 +24,8 @@ from callgate_bench.containers import (
     docker_command,
     image_ref,
 )
-from callgate_bench.runner import relayed, suite_callgate_config
+from callgate_bench.runner import relayed
+from callgate_bench.security_run import attempt_config
 from callgate_bench.suites.mcpuniverse import SERVERS
 
 
@@ -78,6 +79,7 @@ async def _call_through_serve(callgate: Path, directory: Path, tool: str, argume
     return "".join(block.text for block in result.content if block.type == "text")
 
 
+@pytest.mark.serial  # #532: the Docker daemon
 def test_ben_002_mcp_universe_server_answers_through_callgate_in_c2(tmp_path: Path) -> None:
     """The ruling on #259 after #270: MCP-Universe's image keeps the suite's own
     ``mcp`` 1.13.1, and callgate, which now accepts that SDK's 2025-era
@@ -93,7 +95,7 @@ def test_ben_002_mcp_universe_server_answers_through_callgate_in_c2(tmp_path: Pa
             "calculator", record, docker_argv(docker, spec, tmp_path, label="ben-002-test")
         )
     }
-    suite_callgate_config(tmp_path, commands, "C2")
+    attempt_config(tmp_path, "mcp-universe", commands, "C2")
 
     listed = _callgate(callgate, tmp_path, "tools", "list")
     assert listed["servers"] == [{"name": "calculator", "status": "ok", "tools": 0}], listed

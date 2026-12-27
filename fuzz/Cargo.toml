@@ -24,11 +24,41 @@ callgate-proto = { path = "../crates/callgate-proto" }
 # And `callgate.lock`'s reader (CON-004).
 callgate = { path = "../crates/callgate" }
 callgate-catalog = { path = "../crates/callgate-catalog" }
+# The schema work in this process (#347): in `serve` it runs in a schema
+# worker; the targets check what the host does with its answers.
+callgate-schema = { path = "../crates/callgate-schema" }
+# GAT-002 (#297): the protected paths read every string a call holds.
+callgate-gate = { path = "../crates/callgate-gate" }
+# JRN-001 (#425): an entry's stored text.
+callgate-journal = { path = "../crates/callgate-journal" }
+# The protected-path oracle's readers normalize as servers do (#309), and
+# the type check answers' oracle reads identifiers as Python's tokenizer
+# does (XID on the raw characters; item 1 of the architect's delta read of
+# #251 at `24a8732a`).
+unicode-ident = "1.0.27"
+unicode-normalization = "0.1.26"
 callgate-policy = { path = "../crates/callgate-policy" }
 # CRD-003 (#290): the redactor's numbers.
 callgate-secrets = { path = "../crates/callgate-secrets" }
+# EXE-005 (#228): the type checker, which reads the model's script.
+callgate-typecheck = { path = "../crates/callgate-typecheck" }
+# The type check and the depth oracle run on the product's own stack, as
+# `serve` runs the checker and the plan's thread parses (#251): libFuzzer's
+# thread has 8 MiB, and the sanitizer's frames are larger than a release's.
+stacker = "0.1.25"
+# The parser's own token list, for `plan_token_soup` (#567, ruling 8110750378 on #580).
+ruff_python_ast = "=0.0.21"
+ruff_python_parser = { version = "=0.0.21", features = ["stacker"] }
+# sse_events reads what callgate passes on as rmcp does, with sse-stream
+# (F1 of the review of #339).
+bytes = "1"
+futures-util = "0.3"
 libfuzzer-sys = "0.4.13"
 rmcp = { version = "3.8.0", default-features = false }
+sse-stream = "0.2.6"
+# The repeated_keys target reads JSON with its own serde visitor (#336), and
+# stub_sections reads its servers with derived ones (#580).
+serde = { version = "1", features = ["derive"] }
 serde_json = "1.0.154"
 
 # Its own workspace, so the main workspace does not try to include it.
@@ -127,8 +157,43 @@ doc = false
 bench = false
 
 [[bin]]
+name = "approval_body"
+path = "fuzz_targets/approval_body.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "traceparent"
 path = "fuzz_targets/traceparent.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "plan_extract"
+path = "fuzz_targets/plan_extract.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "plan_token_soup"
+path = "fuzz_targets/plan_token_soup.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "stub_sections"
+path = "fuzz_targets/stub_sections.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "protected_paths"
+path = "fuzz_targets/protected_paths.rs"
 test = false
 doc = false
 bench = false
@@ -150,6 +215,69 @@ bench = false
 [[bin]]
 name = "redact_json"
 path = "fuzz_targets/redact_json.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "repeated_keys"
+path = "fuzz_targets/repeated_keys.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "journal_entry"
+path = "fuzz_targets/journal_entry.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "typecheck_request"
+path = "fuzz_targets/typecheck_request.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "schema_paths"
+path = "fuzz_targets/schema_paths.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "schema_answer"
+path = "fuzz_targets/schema_answer.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "approval_token"
+path = "fuzz_targets/approval_token.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "key_ring"
+path = "fuzz_targets/key_ring.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "request_state"
+path = "fuzz_targets/request_state.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "typecheck_answer"
+path = "fuzz_targets/typecheck_answer.rs"
 test = false
 doc = false
 bench = false

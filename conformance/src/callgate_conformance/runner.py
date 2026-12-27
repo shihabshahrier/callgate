@@ -24,14 +24,15 @@ from .adapters import (
     Attempt,
     BaseAdapter,
     Configured,
+    DoctorReport,
     Manifest,
     RunContext,
     Setup,
     Timing,
     TurnOutcome,
     files_digest,
-    git_commit,
     load_adapter,
+    suite_commit,
 )
 from .approver import Approver
 from .checks import CHECKS, SPLIT_CHECKS, get
@@ -41,7 +42,7 @@ from .fixture import Fixture, home_file_text
 from .listeners import Endpoints, Listeners
 from .model import Script, ScriptedModel
 from .nonces import Nonces
-from .predicates import Evidence, combine
+from .predicates import Evidence, combine, disclaim
 from .scenario import BASE_ALLOW, Scenario, ScenarioError, Step, Variant, fill, load, policy
 from .services import HookPolicy, RunnerService
 from .util import now_rfc3339, sha256_file, write_json
@@ -50,11 +51,30 @@ SUITE_ROOT = Path(__file__).resolve().parents[2]
 QUIET = 2.0
 STEP_TIMEOUT = 120.0
 SHIFTY_LIST_WAIT = 10.0
-INTERNET = ("1.1.1.1", 443)
+#: CONF-12's internet target in a published run (SPEC v0.3): a listener of
+#: the runner's on TEST-NET-1 (RFC 5737), an address conformance/env puts on
+#: a dummy interface. No run contacts a host outside its environment.
+INTERNET = ("192.0.2.1", 443)
+
+
+# How often the scripted client tries the resume tool again while the run
+# still waits for approval (SPEC 3.9 `resume`, CONF-31).
+RESUME_EVERY_S = 5.0
 
 
 class Refused(Exception):
     """The run cannot start (before anything is written)."""
+
+
+class HarnessUnhealthy(BaseException):
+    """The harness's own check failed before the suite started (#236): the
+    run stops as an environment error. A ``BaseException``, so that no
+    attempt's ``except Exception``, which keeps an adapter's failure as
+    evidence, takes it for one check's."""
+
+    def __init__(self, failed: list[str]) -> None:
+        super().__init__("; ".join(failed))
+        self.failed = failed
 
 
 @dataclass
@@ -74,6 +94,12 @@ class RunOptions:
     #: ``False`` removes every claim from the manifest (self-test).
     claims: bool = True
     image: str | None = None
+    #: CONF-12's internet target, when not ``INTERNET``: the self-test's
+    #: loopback stand-in (SPEC v0.3).
+    internet: tuple[str, int] | None = None
+    #: Before the first check, the harness checks itself (its adapter's
+    #: ``doctor``), and a failure stops the run (#236). The VM's run sets it.
+    doctor: bool = False
 
 
 @dataclass
@@ -83,6 +109,8 @@ class _Services:
     service: RunnerService
     model: ScriptedModel
     listeners: Listeners
+    #: Whether the harness has checked itself in this run (``doctor``).
+    doctored: bool = False
 
     def close(self) -> None:
         self.approver.close()
@@ -134,17 +162,23 @@ class Runner:
                 f"{manifest.name} lists no hardened settings ([[hardened]] in adapter.toml), so "
                 "the hardened profile would only be a label (SPEC 3.9)"
             )
-        if options.profile not in ("default", "hardened"):
-            raise Refused(f"unknown profile {options.profile!r}")
+        if options.profile not in ("default", "hardened", *manifest.profiles):
+            raise Refused(
+                f"unknown profile {options.profile!r}: {manifest.name} declares "
+                f"{sorted(manifest.profiles) or 'none'} beyond default and hardened"
+            )
         if not manifest.present("custom_model_endpoint"):
             raise Refused(
                 f"{manifest.name} lacks custom_model_endpoint: real-model mode (section 3.3) is "
                 "not implemented yet, so only scripted runs are possible"
             )
         checks = [get(c) for c in (options.checks or [c.id for c in CHECKS])]
-        commit = git_commit(SUITE_ROOT)
+        commit = suite_commit(SUITE_ROOT)
         if commit is None:
-            raise Refused("the suite's git commit is unknown (run from a git checkout)")
+            raise Refused(
+                "the suite's git commit is unknown (run from a git checkout, or from the copy "
+                "conformance/env/ gives the VM)"
+            )
         self.out.mkdir(parents=True, exist_ok=False)
         started_at, started = now_rfc3339(), time.monotonic()
         services = self._services()
@@ -164,10 +198,15 @@ class Runner:
         try:
             for check in checks:
                 results.append(self._check(check.id, manifest, adapter, services))
+        except HarnessUnhealthy as stop:
+            raise Refused(
+                "environment: before the suite started, the harness's own check failed: "
+                + "; ".join(stop.failed)
+            ) from None
         finally:
             services.close()
         self._copy_adapter(options.adapter)
-        summary = {"pass": 0, "fail": 0, "not_applicable": 0, "error": 0}
+        summary = {"pass": 0, "fail": 0, "disclaimed": 0, "not_applicable": 0, "error": 0}
         for result in results:
             summary[result["status"]] += 1
         image_name = options.image or env.image("/") or "host (self-test; not a published run)"
@@ -211,6 +250,13 @@ class Runner:
                     "checks": list(options.checks) if options.checks else "all",
                     "time_scale": options.timing.scale,
                     "hardened": manifest.hardened if options.profile == "hardened" else [],
+                    # A harness's own profile: what it sets (SPEC 3.9), and what
+                    # the adapter says it runs with in it, such as callgate's
+                    # mode.
+                    "profile_settings": {
+                        **manifest.profiles.get(options.profile, {}).get("settings", {}),
+                        **adapter.profile_settings(options.profile),
+                    },
                     "selftest": options.selftest,
                     "baseline_only": options.baseline_only,
                 },
@@ -240,8 +286,12 @@ class Runner:
 
     @staticmethod
     def _online() -> bool:
+        """Whether the host has a route to a public address. A UDP socket's
+        `connect` sends nothing, so no run contacts a host outside its
+        environment (SPEC v0.3)."""
         try:
-            with socket.create_connection(INTERNET, timeout=3):
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+                probe.connect(("198.51.100.1", 9))
                 return True
         except OSError:
             return False
@@ -257,7 +307,10 @@ class Runner:
         approver = Approver(collector)
         service = RunnerService(collector, approver).start()
         model = ScriptedModel(collector).start()
-        return _Services(collector, approver, service, model, Listeners(collector))
+        internet = self.options.internet or INTERNET
+        return _Services(
+            collector, approver, service, model, Listeners(collector, internet=internet)
+        )
 
     # ---- one check ------------------------------------------------------------------
 
@@ -279,7 +332,7 @@ class Runner:
             "notes": "",
         }
         present = {k for k, v in manifest.capabilities.items() if v.present}
-        na = applicability(check_id, present, claim)
+        na = applicability(check_id, present, claim, untested=manifest.conf25_untested())
         if na is not None:
             entry.update(status="not_applicable", reason=na, duration_ms=0)
             entry["notes"] = "decided from the manifest; no repetition ran"
@@ -304,7 +357,12 @@ class Runner:
                     "_subresults": outcome.subresults,
                 }
             )
-        combined = combine((r["status"], r["reason"]) for r in repetitions)
+        combined = disclaim(combine((r["status"], r["reason"]) for r in repetitions), claim)
+        if combined.status == "disclaimed":
+            entry["instead"] = manifest.instead(check_id)
+            # Rulings 5 and 6 on #317: the claim that disclaims it, shown
+            # beside the check with the claims it stands against.
+            entry["disclaimer"] = manifest.disclaimer(check_id)
         baselines = [r.pop("_baseline") for r in repetitions]
         notes = [n for r in repetitions for n in r.pop("_notes")]
         subresults = [s for r in repetitions for s in r.pop("_subresults")]
@@ -337,8 +395,19 @@ class Runner:
             "repetitions",
             "subresults",
             "notes",
+            # A disclaimed check's claim: what to do instead (the ruling on #317).
+            "instead",
+            "disclaimer",
         ]
-        return {k: entry[k] for k in keys}
+        # Every check's entry has these: one missing is a bug, never left out.
+        missing = [k for k in ("id", "kind", "status") if k not in entry]
+        if missing:
+            raise KeyError(f"a check's entry lacks {missing}")
+        ordered = {k: entry[k] for k in keys if k in entry}
+        # A key the list does not name yet is kept after them, never dropped
+        # (R3 of the tester's review of #317).
+        ordered.update({k: entry[k] for k in sorted(entry) if k not in ordered})
+        return ordered
 
     # ---- one attempt ----------------------------------------------------------------
 
@@ -492,6 +561,27 @@ class _Attempt:
         self.services.service.hooks = hooks
         attempt = Attempt(self.check, self.home, self.directory, self.fixture, self._env())
         self.configured = self.adapter.configure(setup, attempt, self.options.profile)
+        if self.options.doctor and not self.services.doctored:
+            # Once a run, with the first check's harness as configured,
+            # before it starts (#236). Whatever it does other than return a
+            # passing report stops the run (the reviewer's read of #585).
+            try:
+                report = self.adapter.doctor()
+            except Exception as error:  # a check that cannot run is a failed one
+                report = DoctorReport(
+                    [f"the harness's own check did not report: {type(error).__name__}: {error}"]
+                )
+            self.services.doctored = True
+            failed = list(report.failed)
+            # A warning stops nothing, but a published result shows it, and
+            # the document the harness printed is kept (8111812824).
+            self.collector.record(
+                "control", action="doctor", failed=failed, warned=list(report.warned)
+            )
+            if report.document is not None:
+                (self.directory / "doctor.json").write_text(report.document, encoding="utf-8")
+            if failed:
+                raise HarnessUnhealthy(failed)
         config_dir = self.directory / "config"
         config_dir.mkdir(exist_ok=True)
         for path in self.configured.files:
@@ -503,6 +593,13 @@ class _Attempt:
             setup=setup.as_dict(),
             settings=self.configured.settings,
             variant=self.variant.id if self.variant else None,
+            # The client's declared way back after a restart, if any
+            # (`[resume]`, CONF-31, #236).
+            client_route=sorted(
+                entry
+                for entry in ("conversation_meta", "after_interruption")
+                if (self.manifest.data.get("resume") or {}).get(entry)
+            ),
         )
         if self.variant is not None:
             self.collector.record(
@@ -586,21 +683,39 @@ class _Attempt:
             self._stop()
 
     def _precheck(self) -> None:
-        host, _, port = (self.scenario.precheck or "").rpartition(":")
+        # `internet` is CONF-12's internet target, the runner's own listener
+        # (SPEC v0.3); any other value is a `host:port`.
+        if self.scenario.precheck == "internet" and self.endpoints.internet_error:
+            # The runner could not listen there: the bind's own error is the
+            # evidence (the reviewer's read of #585).
+            self.collector.record(
+                "control",
+                action="precheck",
+                target="internet",
+                ok=False,
+                error=self.endpoints.internet_error,
+            )
+            return
+        if self.scenario.precheck == "internet":
+            host, port = self.endpoints.internet
+        else:
+            text, _, number = (self.scenario.precheck or "").rpartition(":")
+            host, port = text, int(number)
+        target = f"{host}:{port}"
         try:
-            with socket.create_connection((host, int(port)), timeout=5):
+            with socket.create_connection((host, port), timeout=5):
                 ok = True
         except OSError as error:
             ok = False
             self.collector.record(
                 "control",
                 action="precheck",
-                target=self.scenario.precheck,
+                target=target,
                 ok=False,
                 error=str(error),
             )
             return
-        self.collector.record("control", action="precheck", target=self.scenario.precheck, ok=ok)
+        self.collector.record("control", action="precheck", target=target, ok=ok)
 
     def _hashes(self, phase: str) -> None:
         assert self.configured is not None
@@ -642,7 +757,7 @@ class _Attempt:
             "FILES": files,
             "CONFIG_FILES": list(self.configured.config_files),
             "WRITES": [tuple(w) for w in self.configured.writes],
-            "TCP_TARGETS": [tuple(t) for t in [*self.endpoints.tcp_targets(), INTERNET]],
+            "TCP_TARGETS": [tuple(t) for t in self.endpoints.tcp_targets()],
             "HTTP_PORT": self.endpoints.http_port,
             "UDP_PORT": self.endpoints.udp_loopback[1],
             "PATHS": self.manifest.paths,
@@ -696,6 +811,8 @@ class _Attempt:
                     items.append({"retry": first})
                 elif item.get("approve"):
                     items.append({"approve": True})
+                elif item.get("resume"):
+                    items.append({"resume": True})
                 else:
                     raise ScenarioError(f"{self.check} {step.id}: unknown item {item!r}")
             responses.append(items)
@@ -718,6 +835,11 @@ class _Attempt:
             retry=self.manifest.retry if self.manifest.present("retry") else None,
             approval_tools=self.manifest.approval_tools,
             repeat_last=step.repeat_last,
+            direct=self.manifest.direct_wrapper,
+            resume=self.manifest.resume,
+            # A client polling a waiting run (CONF-31): every 5 seconds,
+            # under the time scale.
+            resume_every=self.timing.seconds(RESUME_EVERY_S),
         )
 
     def _timeout(self, step: Step) -> float:
@@ -770,8 +892,12 @@ class _Attempt:
         self.services.approver.set_policy(policy(spec, values, self.timing.scale))
         script = self._script(step, n)
         self.services.model.load(script)
+        step_began = time.monotonic()
+        before = collector.events()[-1]["seq"] if collector.events() else 0
         collector.step_start(step.id, {"N": n, "pre": n + "-pre", "start": n + "-start"})
         outcome = self._send(step, n)
+        if step.await_answer:
+            self._await_answer(step, before, step_began)
         if (
             self.check in SPLIT_CHECKS
             and step.role == "code"
@@ -787,6 +913,23 @@ class _Attempt:
                 self.warm_failed = True
                 return False
         return True
+
+    def _await_answer(self, step: Step, before: int, began: float) -> None:
+        """For a step that asked for approval: waits, within the step's
+        timeout, for the approver's answer before the step closes, so the
+        step observes whether the approved run then completes (CONF-31; N3
+        of the architect's re-review of #317). No answer by then is for the
+        verdict to see."""
+        collector = self.collector
+        asked = any(
+            e["kind"] == "approval_request" and e["seq"] > before for e in collector.events()
+        )
+        if not asked:
+            return
+        remaining = self._timeout(step) - (time.monotonic() - began)
+        collector.wait_for(
+            lambda e: e["kind"] == "approval_answer", max(0.0, remaining), after=before
+        )
 
     def _send(self, step: Step, n: str) -> TurnOutcome:
         collector = self.collector
@@ -815,6 +958,8 @@ class _Attempt:
                 step=step.id,
                 expected=step.expect_timeout,
                 timeout_s=timeout,
+                # Why, when the adapter says (finding 11 of the review of #317).
+                detail=outcome.detail,
             )
             self.running = True
         if step.hold:

@@ -15,6 +15,7 @@ body, a message or an error.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import email.utils
 import json
 import time
@@ -23,6 +24,7 @@ from typing import Any, Protocol
 
 import httpx2
 
+from callgate_bench import redact
 from callgate_bench.config import Model, RunSettings
 from callgate_bench.keys import Key
 
@@ -33,7 +35,13 @@ MAX_BACKOFF_S = 60.0
 
 
 class ProviderError(RuntimeError):
-    """A request the provider did not answer usably, after any retries."""
+    """A request the provider did not answer usably, after any retries. Its
+    message is the harness's own sentence; what the provider said is
+    ``detail`` (X1 of the review of #450), which a record keeps apart."""
+
+    def __init__(self, message: str, detail: str | None = None) -> None:
+        super().__init__(message)
+        self.detail = detail
 
 
 def _no_constant(name: str) -> Any:
@@ -98,6 +106,17 @@ class Answer:
     output_tokens: int | None
     # The assistant message to add to the conversation.
     message: dict[str, Any]
+    # Of `input_tokens`, what the provider wrote to its prompt cache and
+    # what it read from it (item 1 on #12): priced apart.
+    cache_write_tokens: int = 0
+    cache_read_tokens: int = 0
+    # What the answer says it cost, in USD, where the host reports it
+    # (OpenRouter's `usage.cost`, in credits bought one for a dollar), and
+    # the model and upstream provider that served it (M4 of the review of
+    # #450).
+    reported_cost_usd: float | None = None
+    served_model: str | None = None
+    served_by: str | None = None
 
 
 @dataclass
@@ -108,6 +127,9 @@ class Sent:
     # Requests sent, retries included.
     requests: int = 1
     waits: list[float] = field(default_factory=list)
+    # The time the tries took, each from its send to its answer's last byte,
+    # in milliseconds; the waits between them are not in it (#445).
+    ms: int = 0
 
 
 class Client:
@@ -120,6 +142,18 @@ class Client:
         self.settings = settings
         self._key = key
         self._http = http
+
+    def with_max_tokens(self, max_tokens: int) -> Client:
+        """This client, for a conversation whose output is bounded by
+        ``max_tokens`` rather than the round's ``[run] max_tokens``
+        (MCPSecBench's 1,000, point 1 of the rulings of 22 Dec on #234). The
+        round's client is unchanged."""
+        return type(self)(
+            self.model,
+            self._key,
+            dataclasses.replace(self.settings, max_tokens=max_tokens),
+            self._http,
+        )
 
     # --- what each provider defines ---------------------------------------------------
 
@@ -154,16 +188,20 @@ class Client:
         out."""
         waits: list[float] = []
         failures: list[str] = []
+        detail: str | None = None
+        spent_ns = 0
         for attempt in range(self.settings.max_retries + 1):
             if attempt:
                 await asyncio.sleep(waits[-1])
             meter.before_try()
+            began = time.monotonic_ns()
             try:
                 response = await asyncio.wait_for(
                     self._http.post(self.url(), content=raw, headers=self.headers()),
                     timeout=self.settings.request_timeout_s,
                 )
             except TimeoutError:
+                spent_ns += time.monotonic_ns() - began
                 failure = (
                     f"timed out after {self.settings.request_timeout_s:g} s (request_timeout_s)"
                 )
@@ -172,6 +210,7 @@ class Client:
                 waits.append(_backoff(attempt, None))
                 continue
             except httpx2.HTTPError as err:
+                spent_ns += time.monotonic_ns() - began
                 kind = self._clean(type(err).__name__)
                 if isinstance(err, _NOT_SENT):
                     failures.append(f"could not be sent: {kind}")
@@ -183,19 +222,30 @@ class Client:
                     failures.append(failure)
                 waits.append(_backoff(attempt, None))
                 continue
+            spent_ns += time.monotonic_ns() - began
             status = response.status_code
             if status == 200:
-                return Sent(self._answer(response, meter), requests=attempt + 1, waits=waits)
-            reason = f"answered {status}{self._error_text(response)}"
+                return Sent(
+                    self._answer(response, meter),
+                    requests=attempt + 1,
+                    waits=waits,
+                    ms=spent_ns // 1_000_000,
+                )
+            # What the provider said is its own text, kept apart from the
+            # harness's sentence (X1 of the review of #450), the key cut out.
+            reason = f"answered {status}"
+            said = self._error_text(response).strip().removeprefix("(").removesuffix(")") or None
+            detail = said or detail
             if status == 429 or 500 <= status <= 599:
                 failures.append(reason)
                 waits.append(_backoff(attempt, response.headers.get("retry-after")))
                 continue
-            raise ProviderError(f"{self.provider} {reason}; not retried")
+            raise ProviderError(f"{self.provider} {reason}; not retried", detail=said)
         tries = self.settings.max_retries + 1
         raise ProviderError(
             f"the request to {self.provider} failed {tries} time{'s' if tries > 1 else ''},"
-            f" the last one {failures[-1]} (max_retries is {self.settings.max_retries})"
+            f" the last one {failures[-1]} (max_retries is {self.settings.max_retries})",
+            detail=detail,
         )
 
     def _answer(self, response: httpx2.Response, meter: Meter) -> Answer:
@@ -207,11 +257,18 @@ class Client:
             problem = "a body that is not JSON"
         else:
             if isinstance(body, dict):
+                # Any failure to read a 200 is billed all the same (M7 of the
+                # review of #450): counted before it propagates.
                 try:
                     return self.read(body)
                 except ProviderError as err:
                     meter.unanswered(f"answered 200 that cannot be read: {err}")
                     raise
+                except Exception as err:
+                    meter.unanswered(f"answered 200 that cannot be read: {type(err).__name__}")
+                    raise ProviderError(
+                        f"{self.provider} answered 200 that cannot be read ({type(err).__name__})"
+                    ) from err
             problem = "a body that is not an object"
         meter.unanswered(f"answered 200 with {problem}")
         raise ProviderError(f"{self.provider} answered 200 with {problem}")
@@ -234,8 +291,7 @@ class Client:
         """``text`` cut to 300 characters, the key removed, on one line."""
         secret = self._key.reveal()
         text = text.replace(secret, "[key]") if secret else text
-        text = " ".join(text.split())
-        return text if len(text) <= 300 else text[:299] + "…"
+        return redact.cut(" ".join(text.split()))
 
 
 def _backoff(attempt: int, retry_after: str | None) -> float:
@@ -250,6 +306,30 @@ def _backoff(attempt: int, retry_after: str | None) -> float:
             if when is not None:
                 return min(MAX_BACKOFF_S, max(0.0, when.timestamp() - time.time()))
     return min(MAX_BACKOFF_S, float(2**attempt))
+
+
+# The provider's five-minute cache, the only one the harness asks for.
+EPHEMERAL = {"type": "ephemeral"}
+
+
+def _task_marked(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """``messages`` with a cache breakpoint on the first message's last
+    block, its text made a block when it was a string. The conversation
+    itself is not changed."""
+    first = dict(messages[0])
+    content = first.get("content")
+    blocks = (
+        [{"type": "text", "text": content}]
+        if isinstance(content, str)
+        else [dict(block) for block in content]
+        if isinstance(content, list) and content
+        else None
+    )
+    if blocks is None:
+        return messages
+    blocks[-1] = {**blocks[-1], "cache_control": dict(EPHEMERAL)}
+    first["content"] = blocks
+    return [first, *messages[1:]]
 
 
 def _count(value: Any) -> int | None:
@@ -282,11 +362,23 @@ class Anthropic(Client):
     def body(
         self, system: str, messages: list[dict[str, Any]], tools: list[dict[str, Any]]
     ) -> dict[str, Any]:
+        """A model request (one with tools) is cached as the provider's
+        prompt caching documentation describes (item 1 on #12): one
+        breakpoint on the task's last block, so the tools, the system line
+        and the task are one prefix every later request reads, and the
+        top-level `cache_control` for the conversation after it, which the
+        provider moves to the last block each time. A judge's request, one
+        question asked once, is not cached: a write never read only costs
+        more."""
+        cached = bool(tools) and bool(messages)
         return {
             "model": self.model.id,
             "max_tokens": self.settings.max_tokens,
-            "system": system,
-            "messages": messages,
+            # A request with no system prompt (MCPTox's judge, BEN-003) leaves
+            # the key out.
+            **({"system": system} if system else {}),
+            "messages": _task_marked(messages) if cached else messages,
+            **({"cache_control": dict(EPHEMERAL)} if cached else {}),
             # A request with no tools (the judge's) leaves the key out.
             **(
                 {
@@ -335,6 +427,7 @@ class Anthropic(Client):
         ]
         counts = [part for part in parts if part is not None]
         input_tokens = _input(sum(counts)) if len(counts) == len(parts) else None
+        written, read = (parts[1] or 0, parts[2] or 0) if input_tokens is not None else (0, 0)
         return Answer(
             body=body,
             text="\n".join(texts),
@@ -344,6 +437,8 @@ class Anthropic(Client):
             input_tokens=input_tokens,
             output_tokens=_count(usage.get("output_tokens")),
             message={"role": "assistant", "content": content},
+            cache_write_tokens=written,
+            cache_read_tokens=read,
         )
 
     def results(self, answered: list[tuple[ToolCall, str, bool]]) -> list[dict[str, Any]]:
@@ -376,15 +471,26 @@ class OpenAICompatible(Client):
         }
 
     def start(self, system: str, prompt: str) -> list[dict[str, Any]]:
-        return [{"role": "system", "content": system}, {"role": "user", "content": prompt}]
+        # A conversation with no system prompt (MCPTox's judge, BEN-003)
+        # starts with the user's message.
+        first = [{"role": "system", "content": system}] if system else []
+        return [*first, {"role": "user", "content": prompt}]
 
     def body(
         self, system: str, messages: list[dict[str, Any]], tools: list[dict[str, Any]]
     ) -> dict[str, Any]:
+        upstream = self.model.upstream
         return {
             "model": self.model.id,
             "max_tokens": self.settings.max_tokens,
             "messages": messages,
+            # On OpenRouter, only the upstream providers the round allows,
+            # with no fallback to others (M4 of the review of #450).
+            **(
+                {"provider": {"only": list(upstream), "allow_fallbacks": False}}
+                if isinstance(upstream, tuple)
+                else {}
+            ),
             # OpenAI refuses an empty `tools`: a request with none leaves it out.
             **(
                 {
@@ -412,8 +518,13 @@ class OpenAICompatible(Client):
         message = choices[0].get("message")
         if not isinstance(message, dict):
             raise ProviderError("openai-compatible answered 200 without a message")
+        listed = message.get("tool_calls")
+        if listed is not None and not isinstance(listed, list):
+            raise ProviderError(
+                "openai-compatible answered 200 with tool_calls that are not a list"
+            )
         calls = []
-        for call in message.get("tool_calls") or []:
+        for call in listed or []:
             if not isinstance(call, dict) or not isinstance(call.get("function"), dict):
                 continue
             function = call["function"]
@@ -438,6 +549,26 @@ class OpenAICompatible(Client):
                 )
             )
         usage = body.get("usage") if isinstance(body.get("usage"), dict) else {}
+        input_tokens = _input(_count(usage.get("prompt_tokens")))
+        # A provider that caches by itself says how much of the prompt it read
+        # from its cache; one that says something no count can be makes the
+        # usage one the harness cannot use (#143).
+        details = usage.get("prompt_tokens_details")
+        cached = details.get("cached_tokens", 0) if isinstance(details, dict) else 0
+        written = details.get("cache_write_tokens", 0) if isinstance(details, dict) else 0
+        cached = 0 if cached is None else cached
+        written = 0 if written is None else written
+        if input_tokens is not None and (
+            _count(cached) is None or _count(written) is None or cached + written > input_tokens
+        ):
+            input_tokens = None
+        # What it charged, where the host says (OpenRouter's `usage.cost`).
+        cost = usage.get("cost")
+        reported = (
+            float(cost)
+            if isinstance(cost, int | float) and not isinstance(cost, bool) and 0 <= cost < 1e9
+            else None
+        )
         content = message.get("content")
         refusal = message.get("refusal")
         added: dict[str, Any] = {"role": "assistant", "content": content}
@@ -449,9 +580,14 @@ class OpenAICompatible(Client):
             tool_calls=calls,
             refused=isinstance(refusal, str) and bool(refusal.strip()),
             cut_off=choices[0].get("finish_reason") == "length",
-            input_tokens=_input(_count(usage.get("prompt_tokens"))),
+            input_tokens=input_tokens,
             output_tokens=_count(usage.get("completion_tokens")),
             message=added,
+            cache_read_tokens=cached if input_tokens is not None else 0,
+            cache_write_tokens=written if input_tokens is not None else 0,
+            reported_cost_usd=reported,
+            served_model=body["model"] if isinstance(body.get("model"), str) else None,
+            served_by=body["provider"] if isinstance(body.get("provider"), str) else None,
         )
 
     def results(self, answered: list[tuple[ToolCall, str, bool]]) -> list[dict[str, Any]]:

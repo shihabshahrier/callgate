@@ -5,6 +5,10 @@
 //!   (ADR-006: the worker links the interpreter and the protocol, nothing that
 //!   reaches a network or a secret store). A crate on the forbidden list
 //!   fails even when someone allowlists it.
+//! - `cargo xtask typecheck-deps`: the same for the type checker
+//!   (`callgate-typecheck`, EXE-005), against
+//!   `xtask/data/typecheck-dependencies.txt` and the same forbidden list (the
+//!   rulings on #228).
 //! - `cargo xtask install-check`: `cargo install --path crates/callgate-cli`
 //!   into a temporary root installs both `callgate` and `callgate-worker`, and
 //!   the installed `callgate serve` runs a script through `execute_code`,
@@ -68,56 +72,97 @@ pub(crate) fn tree_names(text: &str, own: &str) -> BTreeSet<String> {
         .collect()
 }
 
-/// What is wrong with `used` against `allowed`: crates not allowlisted,
-/// forbidden crates, and allowlist entries no longer used.
+/// A sandboxed process whose dependency closure is held to an allowlist.
+pub(crate) struct Closure {
+    /// The command's name, as `cargo xtask` takes it.
+    pub(crate) command: &'static str,
+    /// The package.
+    pub(crate) package: &'static str,
+    /// The allowlist, from the workspace root.
+    pub(crate) file: &'static str,
+    /// What it is, in messages.
+    pub(crate) what: &'static str,
+}
+
+/// The worker's closure (ADR-006).
+pub(crate) const WORKER: Closure = Closure {
+    command: "worker-deps",
+    package: "callgate-worker",
+    file: "xtask/data/worker-dependencies.txt",
+    what: "worker",
+};
+
+/// The type checker's closure (EXE-005; the rulings on #228).
+pub(crate) const TYPECHECK: Closure = Closure {
+    command: "typecheck-deps",
+    package: "callgate-typecheck",
+    file: "xtask/data/typecheck-dependencies.txt",
+    what: "type checker",
+};
+
+/// What is wrong with the worker's `used` against `allowed`: crates not
+/// allowlisted, forbidden crates, and allowlist entries no longer used.
+#[cfg(test)]
 pub(crate) fn dependency_problems(
     used: &BTreeSet<String>,
     allowed: &BTreeSet<String>,
 ) -> Vec<String> {
+    closure_problems(&WORKER, used, allowed)
+}
+
+/// What is wrong with `closure`'s `used` against `allowed`: crates not
+/// allowlisted, forbidden crates, and allowlist entries no longer used.
+pub(crate) fn closure_problems(
+    closure: &Closure,
+    used: &BTreeSet<String>,
+    allowed: &BTreeSet<String>,
+) -> Vec<String> {
+    let Closure { file, what, .. } = closure;
     let mut problems = Vec::new();
     for name in used {
         if FORBIDDEN.contains(&name.as_str())
             || name.starts_with("sqlx-")
             || name.starts_with("rustls-")
         {
-            problems.push(format!("{name}: forbidden in the worker (ADR-006)"));
+            problems.push(format!("{name}: forbidden in the {what} (ADR-006)"));
         } else if !allowed.contains(name) {
             problems.push(format!(
-                "{name}: not in xtask/data/worker-dependencies.txt; a new worker dependency needs \
-                 the architect's approval"
+                "{name}: not in {file}; a new {what} dependency needs the architect's approval"
             ));
         }
     }
     for name in allowed.difference(used) {
         problems.push(format!(
-            "{name}: listed in xtask/data/worker-dependencies.txt but no longer used; remove it"
+            "{name}: listed in {file} but no longer used; remove it"
         ));
     }
     problems
 }
 
 pub(crate) fn deps(root: &Path) -> ExitCode {
-    let allowed = match std::fs::read_to_string(root.join("xtask/data/worker-dependencies.txt")) {
+    closure_deps(root, &WORKER)
+}
+
+/// `cargo xtask <closure.command>`: `closure`'s package's normal
+/// dependencies, on every target, are exactly its allowlist.
+pub(crate) fn closure_deps(root: &Path, closure: &Closure) -> ExitCode {
+    let Closure {
+        command,
+        package,
+        file,
+        ..
+    } = closure;
+    let allowed = match std::fs::read_to_string(root.join(file)) {
         Ok(text) => allowlist(&text),
         Err(error) => {
-            eprintln!("worker-deps: xtask/data/worker-dependencies.txt: {error}");
+            eprintln!("{command}: {file}: {error}");
             return ExitCode::FAILURE;
         }
     };
     let output = Command::new(env!("CARGO"))
         .args([
-            "tree",
-            "--locked",
-            "-p",
-            "callgate-worker",
-            "-e",
-            "normal",
-            "--target",
-            "all",
-            "--prefix",
-            "none",
-            "--format",
-            "{p}",
+            "tree", "--locked", "-p", package, "-e", "normal", "--target", "all", "--prefix",
+            "none", "--format", "{p}",
         ])
         .current_dir(root)
         .output();
@@ -125,24 +170,24 @@ pub(crate) fn deps(root: &Path) -> ExitCode {
         Ok(output) if output.status.success() => output,
         Ok(output) => {
             eprintln!(
-                "worker-deps: cargo tree failed: {}",
+                "{command}: cargo tree failed: {}",
                 String::from_utf8_lossy(&output.stderr)
             );
             return ExitCode::FAILURE;
         }
         Err(error) => {
-            eprintln!("worker-deps: cargo tree: {error}");
+            eprintln!("{command}: cargo tree: {error}");
             return ExitCode::FAILURE;
         }
     };
-    let used = tree_names(&String::from_utf8_lossy(&output.stdout), "callgate-worker");
-    let problems = dependency_problems(&used, &allowed);
+    let used = tree_names(&String::from_utf8_lossy(&output.stdout), package);
+    let problems = closure_problems(closure, &used, &allowed);
     if problems.is_empty() {
-        println!("worker-deps: ok: {} crates, all allowlisted", used.len());
+        println!("{command}: ok: {} crates, all allowlisted", used.len());
         ExitCode::SUCCESS
     } else {
         for problem in &problems {
-            println!("worker-deps: {problem}");
+            println!("{command}: {problem}");
         }
         ExitCode::FAILURE
     }
@@ -166,7 +211,10 @@ pub(crate) fn script_output(answer: &Value) -> Result<String, String> {
 pub(crate) fn install(root: &Path) -> ExitCode {
     match install_check(root) {
         Ok(()) => {
-            println!("install-check: ok: both binaries installed, and execute_code runs");
+            println!(
+                "install-check: ok: callgate, callgate-worker and callgate-schema-worker \
+                 installed, and execute_code runs"
+            );
             ExitCode::SUCCESS
         }
         Err(error) => {
@@ -180,24 +228,22 @@ fn install_check(root: &Path) -> Result<(), String> {
     let work = root.join("target/install-check");
     let _ = std::fs::remove_dir_all(&work);
     let prefix = work.join("root");
-    let status = Command::new(env!("CARGO"))
-        .args([
-            "install",
-            "--locked",
-            "--debug",
-            "--path",
-            "crates/callgate-cli",
-            "--root",
-        ])
-        .arg(&prefix)
-        .current_dir(root)
-        .status()
-        .map_err(|e| format!("cargo install: {e}"))?;
-    if !status.success() {
-        return Err(format!("cargo install failed ({status})"));
+    // `callgate-cli` ships `callgate` and `callgate-worker`; the schema
+    // worker is `callgate-schema`'s, the only crate that links `jsonschema`
+    // (#347, ADR-019), so a crates.io install takes both crates.
+    for path in ["crates/callgate-cli", "crates/callgate-schema"] {
+        let status = Command::new(env!("CARGO"))
+            .args(["install", "--locked", "--debug", "--path", path, "--root"])
+            .arg(&prefix)
+            .current_dir(root)
+            .status()
+            .map_err(|e| format!("cargo install {path}: {e}"))?;
+        if !status.success() {
+            return Err(format!("cargo install {path} failed ({status})"));
+        }
     }
     let bin = prefix.join("bin");
-    for name in ["callgate", "callgate-worker"] {
+    for name in crate::package::BINARIES {
         let path = bin.join(format!("{name}{}", std::env::consts::EXE_SUFFIX));
         if !path.is_file() {
             return Err(format!(

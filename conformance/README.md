@@ -1,3 +1,10 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="../docs/assets/logo/callgate-mark-dark.svg">
+    <img src="../docs/assets/logo/callgate-mark.svg" alt="callgate" width="72">
+  </picture>
+</p>
+
 # callgate-conformance
 
 The harness conformance suite (requirement BEN-005; specification in
@@ -21,8 +28,8 @@ uv run conformance selftest                                                  # -
 uv run pytest -q
 ```
 
-- **`run`** starts only inside the disposable VM built from `env/` (which
-  lands with the callgate adapter, #236). Without
+- **`run`** starts only inside the disposable VM built from `env/`
+  ([env/README.md](env/README.md) says how to build it and run in it). Without
   its marker, `/etc/callgate-conformance-vm`, it stops before it writes
   anything (SPEC.md section 7.4). The marker only guards against an
   accidental run on the host; it is not a security boundary. Scripted mode

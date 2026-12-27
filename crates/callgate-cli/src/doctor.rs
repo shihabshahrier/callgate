@@ -17,12 +17,13 @@ const DOCTOR_HELP: &str = "\
 Checks, in order: config (found as for every command: --config FILE,
 $CALLGATE_CONFIG, ./callgate.toml, then the user config directory, and valid as
 `callgate check` validates it), sandbox (a real worker starts, refuses the
-sandbox probes and runs a trivial script), servers (each starts and lists its
-tools within --timeout), secrets (every secret: reference is in its backend, by
-name), policy (a preset, which has no effect yet, and an allow rule on every
-tool without `when` each warn) and client_wiring (Claude Code and Cursor point
-at callgate). Each is ok, warn or fail, with a fix; the servers, secrets and
-policy checks are skip without a valid config. Secret values are never printed.
+sandbox probes and runs a trivial script, and the type checker checks one),
+servers (each starts and lists its tools within --timeout), secrets (every
+secret: reference is in its backend, by name), policy (the rules compile, the
+presets' among them, and an allow rule of yours on every tool without `when`
+warns) and client_wiring (Claude Code and Cursor point at callgate). Each is
+ok, warn or fail, with a fix; the servers, secrets and policy checks are skip
+without a valid config. Secret values are never printed.
 
 Exit status:
   0  nothing failed (warnings allowed)

@@ -113,6 +113,7 @@ impl Project {
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
             .env("HOME", dir)
+            .env("TMPDIR", dir)
             .env("XDG_CONFIG_HOME", dir.join(".config"))
             .env("XDG_DATA_HOME", dir.join(".local/share"))
             .env("CALLGATE_TEST_CLOCK", dir.join("clock"))
@@ -522,7 +523,10 @@ async fn gat_007_only_permitted_calls_count() {
     );
     let (_serve, client) = project.serve().await;
     let code = format!(
-        "{}try:\n    svc.nope(text='x')\nexcept Exception:\n    pass\n{}",
+        // EXE-005 refuses a script that names `svc.nope` before it runs, so
+        // the unknown tool is reached through a parameter the type check
+        // cannot see into; the worker refuses it as before.
+        "{}def unknown(server):\n    server.nope(text='x')\n\ntry:\n    unknown(svc)\nexcept Exception:\n    pass\n{}",
         calling(&["blocked", "blocked", "blocked"]).replace("print('\\n'.join(out))\n", ""),
         calling(&["echo", "echo", "echo"]).replace("out = []\n", ""),
     );

@@ -33,6 +33,26 @@ slow-timeout = { period = "60s", terminate-after = 15 }
 [profile.ci.junit]
 path = "junit.xml"
 
+# #534: a CI test shard runs the build job's archive on another runner, with
+# no setup script (they run cargo build). The archive carries what the setup
+# scripts build, beside the test binaries, where the tests look for them.
+[profile.ci.archive]
+include = [
+    { path = "debug/mock-mcp-server", relative-to = "target", on-missing = "error" },
+    { path = "debug/fake-worker", relative-to = "target", on-missing = "error" },
+    { path = "debug/outside-group", relative-to = "target", on-missing = "error" },
+    { path = "debug/callgate-worker", relative-to = "target", on-missing = "error" },
+    { path = "debug/callgate-schema-worker", relative-to = "target", on-missing = "error" },
+]
+
+[profile.release-depth]
+# The plan's and the worker's depth and token tests (#567, criterion 5), for
+# `cargo nextest run --release --profile release-depth` in ci.yml's
+# release-depth job and in the nightly: the stack a parse needs differs by
+# profile, and the test job builds debug only.
+default-filter = '(package(callgate-catalog) & test(/^plan::(depth_tests|token_tests)::/)) | (package(callgate-worker) & test(/^gather::tests::exe_003_/))'
+slow-timeout = { period = "60s", terminate-after = 10 }
+
 [profile.redteam]
 # Red-team tests only: every test in a module named `redteam`
 # (docs/engineering/testing.md). Run with `cargo nextest run --profile redteam`.
@@ -48,12 +68,14 @@ command = "cargo build --quiet --locked -p callgate-testkit --bin mock-mcp-serve
 filter = "rdeps(callgate-testkit)"
 setup = "mock-server"
 
-# Builds `callgate-worker` before the tests of any crate that starts workers
-# (EXE-002), for the same reasons: no test runs cargo, none starts a stale
-# worker (`worker_path` in crates/callgate-exec/tests/it/support.rs). The
-# binary is `callgate-cli`'s, beside `callgate` (#112).
+# Builds `callgate-worker` and `callgate-schema-worker` before the tests of any
+# crate that starts workers (EXE-002, #347), for the same reasons: no test runs
+# cargo, none starts a stale worker (`worker_path` and `schema_worker_path` in
+# crates/callgate-exec/tests/it/support.rs). The script worker is
+# `callgate-cli`'s, beside `callgate` (#112); the schema worker is
+# `callgate-schema`'s, the only crate that links `jsonschema`.
 [scripts.setup.worker]
-command = "cargo build --quiet --locked -p callgate-cli --bin callgate-worker"
+command = "cargo build --quiet --locked -p callgate-cli -p callgate-schema --bin callgate-worker --bin callgate-schema-worker"
 
 [[profile.default.scripts]]
 filter = "rdeps(callgate-exec)"

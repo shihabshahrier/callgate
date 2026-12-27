@@ -25,7 +25,14 @@ pub mod config;
 
 pub mod doctor;
 
+pub mod grants;
+
+pub mod journal_store;
+
 pub mod policy_test;
+
+pub mod protected;
+pub mod replay;
 
 pub mod review;
 
@@ -39,13 +46,20 @@ pub mod tools;
 #[doc(hidden)]
 pub mod bench;
 
+pub use callgate_exec::release_scratch;
 pub use callgate_mcp::{SERVER_STOP_GRACE, stop_all_servers};
 pub use redaction::redact_panic_message;
 // TRU-003's fuzz target `meta_tool_arguments` parses as code mode does.
 #[doc(hidden)]
 pub use approvals::{
-    AnswerForm, AnswerGrant, AnswerRefused, AnswerScope, AnswerVerdict, MAX_ANSWER_BYTES, terminal,
+    AnswerForm, AnswerGrant, AnswerRefused, AnswerScope, AnswerVerdict, KeyRingText,
+    MAX_ANSWER_BYTES, MAX_ARGUMENTS_JSON_BYTES, MAX_REQUEST_BYTES, MAX_REQUEST_STATE_CHARS,
+    NotItemNumbers, RequestBody, RequestState, item_numbers, terminal,
 };
+/// A grant's constraint as its offer line writes it (APP-004), for the
+/// CLI's `grants list` and `runs show`.
+#[doc(hidden)]
+pub use callgate_gate::approvals::offer_constraint_text;
 pub use code::MetaToolCall;
 
 mod approvals;
@@ -53,17 +67,24 @@ mod budgets;
 mod calls;
 pub mod clock;
 mod code;
+mod given_once;
 mod listing;
+mod observed;
 mod outputs;
 mod passthrough;
 mod pins;
+mod plan;
 mod recorded;
 mod redaction;
 mod script;
 mod sizes;
+mod start;
 mod suspend;
 mod telemetry;
+#[cfg(feature = "test-hooks")]
+mod test_store;
 mod tool_labels;
+mod typecheck;
 
 /// `callgate.lock`, the pins of the servers' tools (CON-004).
 pub mod lock {

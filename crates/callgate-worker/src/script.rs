@@ -30,20 +30,25 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use callgate_proto::python::{HOST_MODULE, READ_OUTPUT, READ_OUTPUT_LIMIT, identifier};
-use callgate_proto::{
-    CallErrorKind, CallOutcome, FailureKind, HostMessage, LimitKind, Limits, Position,
-    ProtocolError, Stats, Stream, WorkerMessage,
+use callgate_proto::python::{
+    DIRECT_ONLY_MARK, HOST_MODULE, QUARANTINE_MARK, READ_OUTPUT, READ_OUTPUT_HANDLE_BYTES,
+    READ_OUTPUT_LIMIT, identifier,
 };
-use monty::{FunctionCall, MontyRun, NameLookup, RunProgress};
+use callgate_proto::{
+    CallErrorKind, CallOutcome, FailureKind, HostMessage, LimitKind, Limits, MAX_CALLS_IN_FLIGHT,
+    Position, ProtocolError, Stats, Stream, ToolCall, WorkerMessage,
+};
+use monty::{FunctionCall, MontyRun, NameLookup, ResolveFutures, RunProgress};
 use monty_types::{
-    CallArgs, CompileOptions, DateTimeSource, ExcType, ExtFunctionResult, LIVE_MEMORY,
-    MontyException, MontyObject, MontyUuid, NameLookupResult, OsFunctionCall, OsPolicy,
-    PrintWriter, PrintWriterCallback, ProcessTime, RandomSeed, RandomStart, ResourceLimits,
-    ResourceTracker, SleepMode, memory_limit_with_headroom,
+    AssertMessageAnnotations, CallArgs, CompileOptions, DateTimeSource, ExcType, ExtFunctionResult,
+    LIVE_MEMORY, MontyException, MontyObject, MontyUuid, NameLookupResult, OsFunctionCall,
+    OsPolicy, PrintWriter, PrintWriterCallback, ProcessTime, RandomSeed, RandomStart,
+    ResourceLimits, ResourceTracker, SOURCE_SCAN_THRESHOLD, SandboxTimeZone, SleepMode,
+    memory_limit_with_headroom,
 };
 use serde_json::{Map, Value};
 
+use crate::gather::FutureCalls;
 use crate::serve::{Fatal, recv, send, write_frame};
 use crate::value::{json_form, to_json, to_monty};
 
@@ -75,10 +80,19 @@ pub(crate) fn warm_up() {
         "x = [n * n for n in range(3)]\nstr(sum(x))".to_owned(),
         SCRIPT_NAME,
         Vec::new(),
-        CompileOptions::default(),
+        compile_options(),
     ) {
         let _ = run.run_no_limits(Vec::new());
     }
+}
+
+/// How a run ended: its `done` or `failed`, and the calls whose results it
+/// never read.
+pub(crate) struct Ended {
+    pub(crate) message: WorkerMessage,
+    /// The results the host may still send for this run: the worker drops
+    /// exactly these before the next `start` (K2 of the review of #285).
+    pub(crate) unread: BTreeSet<u64>,
 }
 
 /// Runs `code` and returns its `done` or `failed`.
@@ -88,7 +102,7 @@ pub(crate) fn run(
     limits: Limits,
     seed: u64,
     clock_ms: u64,
-) -> Result<WorkerMessage, Fatal> {
+) -> Result<Ended, Fatal> {
     let started = Instant::now();
     let memory = usize::try_from(limits.memory_bytes).unwrap_or(usize::MAX);
     // The allocator's ceiling sits above the interpreter's own limit, so a
@@ -96,6 +110,22 @@ pub(crate) fn run(
     // happens between the interpreter's checks.
     let _ = monty_alloc::set_hard_limit(memory_limit_with_headroom(Some(memory), false));
     let baseline = LIVE_MEMORY.load(Ordering::Relaxed);
+    // A script past one of the plan's pre-scan bounds is refused before it
+    // is parsed, naming the bound (#518); a tree deeper than the worker
+    // reads, before the interpreter sees it, naming its depth (#495).
+    let futures = FutureCalls::of(code);
+    if let Some(exceeded) = futures.past_bound() {
+        return Ok(Ended {
+            message: past_bound(exceeded),
+            unread: BTreeSet::new(),
+        });
+    }
+    if let Some(depth) = futures.too_deep() {
+        return Ok(Ended {
+            message: too_deep(depth),
+            unread: BTreeSet::new(),
+        });
+    }
     let mut script = Script {
         code,
         modules: Modules::parse(stubs),
@@ -105,23 +135,84 @@ pub(crate) fn run(
         max_suspensions: limits.suspensions,
         baseline,
         peak: 0,
+        futures,
+        unsent: Vec::new(),
+        outstanding: BTreeMap::new(),
+        buffered: Vec::new(),
     };
+    let message = execute(&mut script, limits, (seed, clock_ms), started)?;
+    Ok(Ended {
+        message,
+        unread: script.unread(),
+    })
+}
 
+/// The answer to a script the pre-scan refused at the plan's bounds,
+/// before it was parsed (#518): `past_bound`, with the bound it passed
+/// ([`callgate_proto::prescan::refusal_text`]) and nothing else. The host
+/// words it as the plan's own refusal for that bound, so a script has one
+/// answer whichever process scanned it.
+fn past_bound(exceeded: callgate_proto::prescan::Exceeded) -> WorkerMessage {
+    WorkerMessage::Failed {
+        kind: FailureKind::PastBound,
+        message: callgate_proto::prescan::refusal_text(
+            exceeded,
+            &callgate_proto::prescan::Bounds::PLAN,
+        ),
+        line: None,
+        partial_output: String::new(),
+        limit: None,
+    }
+}
+
+/// The answer to a script whose syntax tree is `depth` levels deep, deeper
+/// than [`crate::MAX_DEPTH`] (#495): `too_deep`, with the depth in decimal
+/// and nothing else. The host words it as the plan's own refusal, so a
+/// script has one answer whichever process measured it.
+fn too_deep(depth: usize) -> WorkerMessage {
+    WorkerMessage::Failed {
+        kind: FailureKind::TooDeep,
+        message: depth.to_string(),
+        line: None,
+        partial_output: String::new(),
+        limit: None,
+    }
+}
+
+/// [`run`]'s script, from its compilation to its end.
+fn execute(
+    script: &mut Script<'_>,
+    limits: Limits,
+    (seed, clock_ms): (u64, u64),
+    started: Instant,
+) -> Result<WorkerMessage, Fatal> {
+    let memory = usize::try_from(limits.memory_bytes).unwrap_or(usize::MAX);
     let runner = match MontyRun::new(
-        code.to_owned(),
+        script.code.to_owned(),
         SCRIPT_NAME,
         Vec::new(),
-        CompileOptions::default(),
+        compile_options(),
     ) {
         Ok(runner) => runner.with_os_policy(os_policy(seed, clock_ms)),
         Err(exception) => return Ok(script.failed(&exception, true)),
     };
+    // Every field is written out (no `..default()`), so a field a later
+    // Monty adds fails to compile here and a person decides its value. The
+    // tracker keeps `ResourceTracker::new`'s wall clock: monty-types'
+    // `cpu-clock` feature is compiled in, but nothing selects its clock.
     let tracker = ResourceTracker::new(ResourceLimits {
         max_feed_duration: Some(Duration::from_millis(limits.duration_ms)),
+        // A turn is the stretch between two host calls; the host's
+        // wall-time kill of the worker bounds it.
+        max_turn_duration: None,
         max_memory: Some(memory),
+        // Monty's own interval, `DEFAULT_GC_INTERVAL`.
+        gc_interval: None,
         max_recursion_depth: usize::try_from(limits.recursion_depth).unwrap_or(usize::MAX),
         max_suspensions: usize::try_from(limits.suspensions).unwrap_or(usize::MAX),
-        ..ResourceLimits::default()
+        // `SleepMode::Zero` (`os_policy`): no sleep is real, so none is
+        // counted.
+        max_total_sleep: None,
     });
     let mut progress = runner.start(
         Vec::new(),
@@ -164,17 +255,10 @@ pub(crate) fn run(
                 let result = script.modules.lookup(&lookup);
                 lookup.resume(result, PrintWriter::Callback(&mut script.printer))
             }
-            RunProgress::ResolveFutures(futures) => futures.abort(
-                MontyException::new(
-                    ExcType::NotImplementedError,
-                    Some(
-                        "awaiting several tool calls at once is not supported yet; call them one \
-                         after another"
-                            .into(),
-                    ),
-                ),
-                PrintWriter::Callback(&mut script.printer),
-            ),
+            RunProgress::ResolveFutures(futures) => match script.resolve(futures)? {
+                Step::Progress(progress) => *progress,
+                Step::End(message) => return Ok(message),
+            },
             RunProgress::Complete(_) => unreachable!("handled above"),
         };
     }
@@ -191,10 +275,27 @@ fn os_policy(seed: u64, clock_ms: u64) -> OsPolicy {
             unix_seconds,
             microsecond,
         },
+        // UTC, never the host's zone.
+        timezone: SandboxTimeZone::utc(),
         sleep: SleepMode::Zero,
         process_time: ProcessTime::Zero,
         random_start: RandomStart::Seed(RandomSeed::Int(seed.into())),
-        ..OsPolicy::default()
+    }
+}
+
+/// How the interpreter compiles a script, every field written out (no
+/// `..default()`), so a field a later Monty adds fails to compile here and
+/// a person decides its value.
+fn compile_options() -> CompileOptions {
+    CompileOptions {
+        // Monty's default: a failed `assert` names its operands' values,
+        // each cut to 120 bytes; the message is the script's own output.
+        assert_message_annotations: AssertMessageAnnotations::MaxBytes(
+            AssertMessageAnnotations::DEFAULT_MAX_BYTES,
+        ),
+        // Monty's default: a source over this many bytes is scanned for
+        // nesting before the parser reads it.
+        source_scan_threshold: SOURCE_SCAN_THRESHOLD,
     }
 }
 
@@ -210,6 +311,15 @@ struct Script<'c> {
     baseline: usize,
     /// Most live bytes above `baseline` seen at a suspension or the end.
     peak: usize,
+    /// The calls whose value is a future: gathered or awaited (EXE-006).
+    futures: FutureCalls,
+    /// Future calls made and not sent yet, by Monty's call id: they go as one
+    /// `calls` message when every task waits.
+    unsent: Vec<(u32, ToolCall)>,
+    /// Calls sent as futures and not answered yet: `seq` to call id.
+    outstanding: BTreeMap<u64, u32>,
+    /// Answers to futures that no task awaits yet, by call id.
+    buffered: Vec<(u32, ExtFunctionResult)>,
 }
 
 impl Script<'_> {
@@ -268,9 +378,20 @@ impl Script<'_> {
             _ => FailureKind::Runtime,
         };
         let _ = self.printer.flush();
+        // A name Monty found undefined, but that a module has as a tool,
+        // names the call it meant (the comments on #228): `f = list_issues`.
+        let hint = (exception.exc_type() == ExcType::NameError)
+            .then(|| {
+                message
+                    .strip_prefix("name '")
+                    .and_then(|rest| rest.strip_suffix("' is not defined"))
+                    .map(|name| self.modules.bare_name_hint(name))
+            })
+            .flatten()
+            .unwrap_or_default();
         WorkerMessage::Failed {
             kind,
-            message: bounded(&exception.summary()),
+            message: bounded(&format!("{}{hint}", exception.summary())),
             line: exception.traceback().last().map(|frame| frame.start.line),
             partial_output: String::new(),
             limit,
@@ -294,9 +415,11 @@ impl Script<'_> {
         let name = call.function_name.clone();
         let host = name == READ_OUTPUT;
         let refusal = if !host && !self.modules.is_function(&name) {
+            // A bare tool name names the call it meant (the comments on #228).
+            let hint = self.modules.bare_name_hint(&name);
             Some(MontyException::new(
                 ExcType::NameError,
-                Some(format!("`{name}` is not a tool this script may call")),
+                Some(format!("`{name}` is not a tool this script may call{hint}")),
             ))
         } else if !host && call.args.args().len() > 0 {
             Some(MontyException::new(
@@ -330,64 +453,216 @@ impl Script<'_> {
         };
         self.calls += 1;
         let seq = u64::from(self.calls);
+        let at = position(self.code, call.position.start);
+        // EXE-006: a gathered or awaited call is a future. Unless it is awaited
+        // at once with nothing else to run, it waits to go out with the rest
+        // of its batch, when every task waits on one.
+        let future = self
+            .futures
+            .contains(call.position.start, call.position.end);
+        if future && !call.allow_eager_await {
+            self.unsent.push((
+                call.call_id,
+                ToolCall {
+                    seq,
+                    tool: name,
+                    arguments,
+                    position: at,
+                },
+            ));
+            return Ok(Step::Progress(Box::new(
+                call.resume_pending(PrintWriter::Callback(&mut self.printer)),
+            )));
+        }
+        // The futures made before this call have lower `seq`s, and the host
+        // takes each `seq` in turn: they go first (K1 of the review of
+        // #285), and this call waits for room among the calls out.
+        if let Some(end) = self.flush()? {
+            return Ok(Step::End(end));
+        }
+        while u64::try_from(self.outstanding.len()).unwrap_or(u64::MAX) >= MAX_CALLS_IN_FLIGHT {
+            self.keep_next_result()?;
+        }
         let message = WorkerMessage::Call {
             seq,
             tool: name,
             arguments,
-            position: position(self.code, call.position.start),
+            position: at,
         };
-        match message.encode() {
-            Ok(frame) => write_frame(&frame)?,
-            // Too large for the protocol: the call is never sent (EXE-003).
-            Err(ProtocolError::TooLarge { max, .. }) => {
-                return Ok(Step::End(self.limit(
-                    LimitKind::MessageSize,
-                    format!(
-                        "a tool call's arguments are larger than the protocol's {} MiB message \
-                         limit",
-                        max / (1024 * 1024)
-                    ),
-                )));
-            }
-            Err(error) => return Err(error.into()),
+        if let Some(end) = self.send_calls(&message)? {
+            return Ok(Step::End(end));
         }
-        let outcome = match recv()? {
-            Some(HostMessage::Result {
-                seq: answered,
-                outcome,
-            }) if answered == seq => outcome,
-            Some(HostMessage::Result { seq: answered, .. }) => {
+        let outcome = self.await_result(seq)?;
+        let print = PrintWriter::Callback(&mut self.printer);
+        Ok(Step::Progress(Box::new(if future {
+            call.resume_eager(settled(outcome), print)
+        } else {
+            call.resume(result_of(outcome), print)
+        })))
+    }
+
+    /// Sends a `call` or `calls` message; the run's end instead when it is
+    /// too large for the protocol (EXE-003): nothing is sent for it.
+    fn send_calls(&mut self, message: &WorkerMessage) -> Result<Option<WorkerMessage>, Fatal> {
+        match message.encode() {
+            Ok(frame) => {
+                // What the script printed so far goes first, a line not yet
+                // ended included: the host keeps the output as it was when
+                // each call was made, and a run that a call ends prints only
+                // that much (D1 of the ruling on #291's replay).
+                self.printer.flush()?;
+                write_frame(&frame)?;
+                Ok(None)
+            }
+            Err(ProtocolError::TooLarge { max, .. }) => Ok(Some(self.limit(
+                LimitKind::MessageSize,
+                format!(
+                    "a tool call's arguments are larger than the protocol's {} MiB message limit",
+                    max / (1024 * 1024)
+                ),
+            ))),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// The host's next `result`, which must be for an outstanding call.
+    fn next_result(&mut self) -> Result<(u64, CallOutcome), Fatal> {
+        match recv()? {
+            Some(HostMessage::Result { seq, outcome }) => Ok((seq, outcome)),
+            Some(other) => Err(Fatal::Protocol(format!(
+                "`{}` while calls wait for their results",
+                other.kind()
+            ))),
+            None => Err(Fatal::Protocol(
+                "the host closed the channel while calls wait".into(),
+            )),
+        }
+    }
+
+    /// Call `seq`'s outcome. The host answers in `seq` order, so the results
+    /// of earlier futures may come first: they are kept for the task that
+    /// awaits them.
+    fn await_result(&mut self, seq: u64) -> Result<CallOutcome, Fatal> {
+        loop {
+            let (answered, outcome) = self.next_result()?;
+            if answered == seq {
+                return Ok(outcome);
+            }
+            let Some(call_id) = self.outstanding.remove(&answered) else {
                 return Err(Fatal::Protocol(format!(
                     "a result for call {answered} while call {seq} waits"
                 )));
-            }
-            Some(other) => {
-                return Err(Fatal::Protocol(format!(
-                    "`{}` while call {seq} waits for its result",
-                    other.kind()
+            };
+            self.buffered.push((call_id, result_of(outcome)));
+        }
+    }
+
+    /// Every task waits on a future (EXE-006): the answers kept for them go
+    /// in; else the futures not sent yet go as one `calls` message, at most
+    /// [`MAX_CALLS_IN_FLIGHT`] out at once (ruling 5 on #229: a gather of
+    /// more is a `script_error`, and nothing of it is sent), and the next
+    /// result is read.
+    fn resolve(&mut self, futures: ResolveFutures) -> Result<Step, Fatal> {
+        let pending: BTreeSet<u32> = futures.pending_call_ids().iter().copied().collect();
+        loop {
+            let (ready, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.buffered)
+                .into_iter()
+                .partition(|(call_id, _)| pending.contains(call_id));
+            self.buffered = kept;
+            if !ready.is_empty() {
+                return Ok(Step::Progress(Box::new(
+                    futures.resume(ready, PrintWriter::Callback(&mut self.printer)),
                 )));
             }
-            None => {
-                return Err(Fatal::Protocol(format!(
-                    "the host closed the channel while call {seq} waits"
-                )));
+            if let Some(end) = self.flush()? {
+                return Ok(Step::End(end));
             }
-        };
-        let result = match outcome {
-            CallOutcome::Value(value) => ExtFunctionResult::Return(to_monty(&value)),
-            CallOutcome::Error { kind, message } => {
-                let exc_type = match kind {
-                    CallErrorKind::Denied | CallErrorKind::ApprovalExpired => {
-                        ExcType::PermissionError
-                    }
-                    CallErrorKind::ToolError | CallErrorKind::Timeout => ExcType::RuntimeError,
-                };
-                ExtFunctionResult::Error(MontyException::new(exc_type, Some(message)))
+            if self.outstanding.is_empty() {
+                // A future no call of this worker made: never the case.
+                return Ok(Step::Progress(Box::new(futures.abort(
+                    MontyException::new(
+                        ExcType::RuntimeError,
+                        Some("the script waits on a call that was never made".into()),
+                    ),
+                    PrintWriter::Callback(&mut self.printer),
+                ))));
             }
+            self.keep_next_result()?;
+        }
+    }
+
+    /// Sends the futures not sent yet as one `calls` message, at most
+    /// [`MAX_CALLS_IN_FLIGHT`] out at once (ruling 5 on #229: a gather of
+    /// more is a `script_error`, and nothing of it is sent). The run's end
+    /// instead when they cannot go.
+    fn flush(&mut self) -> Result<Option<WorkerMessage>, Fatal> {
+        if self.unsent.is_empty() {
+            return Ok(None);
+        }
+        let out = u64::try_from(self.unsent.len() + self.outstanding.len()).unwrap_or(u64::MAX);
+        if out > MAX_CALLS_IN_FLIGHT {
+            let exception = MontyException::new(
+                ExcType::RuntimeError,
+                Some(format!(
+                    "the script awaits {out} tool calls at once; at most \
+                     {MAX_CALLS_IN_FLIGHT} can be out together, so gather fewer"
+                )),
+            );
+            return Ok(Some(self.failed(&exception, false)));
+        }
+        let unsent = std::mem::take(&mut self.unsent);
+        for (call_id, call) in &unsent {
+            self.outstanding.insert(call.seq, *call_id);
+        }
+        let message = WorkerMessage::Calls {
+            calls: unsent.into_iter().map(|(_, call)| call).collect(),
         };
-        Ok(Step::Progress(Box::new(
-            call.resume(result, PrintWriter::Callback(&mut self.printer)),
-        )))
+        self.send_calls(&message)
+    }
+
+    /// Reads the host's next result, for a future that is out, and keeps it
+    /// for the task that awaits it.
+    fn keep_next_result(&mut self) -> Result<(), Fatal> {
+        let (answered, outcome) = self.next_result()?;
+        let Some(call_id) = self.outstanding.remove(&answered) else {
+            return Err(Fatal::Protocol(format!(
+                "a result for call {answered}, which is not out"
+            )));
+        };
+        self.buffered.push((call_id, result_of(outcome)));
+        Ok(())
+    }
+
+    /// The calls sent whose results the run never read: when it ends with
+    /// some out (a gather that raised, its error caught), the host may
+    /// already have sent them (K2 of the review of #285).
+    pub(crate) fn unread(&self) -> BTreeSet<u64> {
+        self.outstanding.keys().copied().collect()
+    }
+}
+
+/// A call's outcome as the script gets it: its value, or the exception
+/// it raises.
+fn result_of(outcome: CallOutcome) -> ExtFunctionResult {
+    match settled(outcome) {
+        Ok(value) => ExtFunctionResult::Return(value),
+        Err(exception) => ExtFunctionResult::Error(exception),
+    }
+}
+
+/// [`result_of`] as a settled awaitable's value or exception.
+fn settled(outcome: CallOutcome) -> Result<MontyObject, MontyException> {
+    match outcome {
+        CallOutcome::Value(value) => Ok(to_monty(&value)),
+        CallOutcome::Error { kind, message } => {
+            let exc_type = match kind {
+                CallErrorKind::Denied | CallErrorKind::ApprovalExpired => ExcType::PermissionError,
+                CallErrorKind::ToolError | CallErrorKind::Timeout => ExcType::RuntimeError,
+                // Two keywords on one argument (#399), as Python says it.
+                CallErrorKind::TypeError => ExcType::TypeError,
+            };
+            Err(MontyException::new(exc_type, Some(message)))
+        }
     }
 }
 
@@ -502,6 +777,17 @@ fn read_output_arguments(args: &CallArgs) -> Result<Map<String, Value>, MontyExc
             ));
         }
     };
+    // The host takes no longer handle: one from the worker would be a
+    // protocol violation, which a script must not be able to cause (F1 of
+    // the review of the race fixes on #291).
+    if handle.len() > READ_OUTPUT_HANDLE_BYTES {
+        return Err(MontyException::new(
+            ExcType::ValueError,
+            Some(format!(
+                "read_output() handle must be at most {READ_OUTPUT_HANDLE_BYTES} bytes"
+            )),
+        ));
+    }
     let bytes = |name: &str, value: Option<monty_types::ObjectRef<'_>>, default: u64| match value {
         None => Ok(default),
         Some(value) if value.type_name() == "int" => value
@@ -534,18 +820,33 @@ fn read_output_arguments(args: &CallArgs) -> Result<Map<String, Value>, MontyExc
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Modules {
     modules: BTreeMap<String, BTreeSet<String>>,
+    /// The module names, in the order the stubs declare them.
+    order: Vec<String>,
+    /// For each module, its functions a script cannot call: their `def` has
+    /// [`DIRECT_ONLY_MARK`] or [`QUARANTINE_MARK`] on the line directly
+    /// above. The hint for a bare name leaves them out, and nothing else
+    /// reads this: a call to one still goes to the host, which refuses it
+    /// (B2 of the architect's review of #251, and the ruling on it).
+    marked: BTreeMap<String, BTreeSet<String>>,
 }
 
 impl Modules {
     /// The modules in `stubs`: each starts at a `# server: <name> · …` line,
-    /// and its functions are its top-level `def <name>(` lines.
+    /// and its functions are its top-level `def <name>(` lines. A mark counts
+    /// only as the whole line, at column 0, directly above such a line.
     fn parse(stubs: &str) -> Modules {
         let mut modules: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut marked: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut order = Vec::new();
         let mut current: Option<String> = None;
+        let mut above: Option<&str> = None;
         for line in stubs.lines() {
             if let Some(header) = line.strip_prefix("# server: ") {
                 let server = header.split(" · ").next().unwrap_or(header).trim();
                 let name = identifier(server);
+                if !modules.contains_key(&name) && name != HOST_MODULE {
+                    order.push(name.clone());
+                }
                 modules.entry(name.clone()).or_default();
                 current = Some(name);
             } else if let Some(rest) = line.strip_prefix("def ") {
@@ -558,13 +859,68 @@ impl Modules {
                         .entry(module.clone())
                         .or_default()
                         .insert(function.to_owned());
+                    if above
+                        .is_some_and(|above| above == DIRECT_ONLY_MARK || above == QUARANTINE_MARK)
+                    {
+                        marked
+                            .entry(module.clone())
+                            .or_default()
+                            .insert(function.to_owned());
+                    }
                 }
             }
+            above = Some(line);
         }
         // The name is callgate's own module (`callgate check` refuses such a
         // server); no stub takes it.
         modules.remove(HOST_MODULE);
-        Modules { modules }
+        marked.remove(HOST_MODULE);
+        Modules {
+            modules,
+            order,
+            marked,
+        }
+    }
+
+    /// What a script that called the bare name `name` meant: `; call it as
+    /// `<module>.<name>(...)``, or one of several, for every module with that
+    /// function, in stub order, up to five; empty when no module has it.
+    fn bare_name_hint(&self, name: &str) -> String {
+        match self.with_function(name).as_slice() {
+            [] => String::new(),
+            [one] => format!("; call it as `{one}.{name}(...)`"),
+            several => format!(
+                "; call it as one of {}",
+                several
+                    .iter()
+                    .map(|module| format!("`{module}.{name}(...)`"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        }
+    }
+
+    /// The modules that have a function `name` a script can call, for a
+    /// bare name a script called: in stub order, at most five; none for a
+    /// name with a module. A marked function is left out.
+    fn with_function(&self, name: &str) -> Vec<&str> {
+        if name.contains('.') {
+            return Vec::new();
+        }
+        self.order
+            .iter()
+            .filter(|module| {
+                self.modules
+                    .get(module.as_str())
+                    .is_some_and(|functions| functions.contains(name))
+                    && !self
+                        .marked
+                        .get(module.as_str())
+                        .is_some_and(|functions| functions.contains(name))
+            })
+            .take(5)
+            .map(String::as_str)
+            .collect()
     }
 
     /// Whether `name` (`module.function`) is a function of a module.
@@ -628,15 +984,23 @@ impl Modules {
     }
 
     /// What the worker answers for an operation Monty hands to the host.
+    ///
+    /// An import is answered from the host modules only, by its module name:
+    /// since Monty 1.5 it also sends a search path for a `.py` file, which the worker
+    /// never reads (scripts have no files), so any other module is not found.
     fn os_call(&self, call: &OsFunctionCall) -> ExtFunctionResult {
         match call {
-            OsFunctionCall::Import(name) if name == TOOLS_MODULE => {
+            OsFunctionCall::Import(import) if import.module == TOOLS_MODULE => {
                 ExtFunctionResult::Return(self.tools())
             }
-            OsFunctionCall::Import(name) => match self.module(name) {
+            OsFunctionCall::Import(import) => match self.module(&import.module) {
                 Some(module) => ExtFunctionResult::Return(module),
-                None => ExtFunctionResult::NotFound(name.clone()),
+                None => ExtFunctionResult::NotFound(import.module.clone()),
             },
+            // `typing.get_type_hints()` of a tool function (Monty 1.5 on): no
+            // hints, as Monty gives when a host does not handle it. A tool's
+            // types are in its stub, which `get_tool` shows.
+            OsFunctionCall::GetTypeHints(_) => ExtFunctionResult::Return(MontyObject::dict([])),
             OsFunctionCall::ImportStubs(names) => {
                 ExtFunctionResult::NotFound(names.first().cloned().unwrap_or_default())
             }
@@ -780,6 +1144,21 @@ def get_issue(
 def get_customer(*, id: str) -> Any: ...
 ";
 
+    /// The comments on #228: a bare tool name finds every module with that
+    /// function, in stub order.
+    #[test]
+    fn exe_005_a_bare_name_finds_its_modules_in_stub_order() {
+        let modules = Modules::parse(
+            "# server: zeta · 1 tool\ndef lookup(*, key: str) -> Any: ...\n\
+             # server: alpha · 2 tools\ndef lookup(*, key: str) -> Any: ...\n\
+             def other() -> Any: ...\n",
+        );
+        assert_eq!(modules.with_function("lookup"), ["zeta", "alpha"]);
+        assert_eq!(modules.with_function("other"), ["alpha"]);
+        assert!(modules.with_function("nothing").is_empty());
+        assert!(modules.with_function("alpha.lookup").is_empty());
+    }
+
     #[test]
     fn exe_002_stubs_name_the_modules_and_their_functions() {
         let modules = Modules::parse(STUBS);
@@ -824,6 +1203,120 @@ def get_customer(*, id: str) -> Any: ...
             !tools.contains("read_output"),
             "`tools` holds the host module: {tools}"
         );
+    }
+
+    /// Monty 1.5 and later (#228 step 2): an import is answered from the host modules
+    /// by its module name, and its file search path is never read, so a
+    /// module that is not a server's, `tools` or `callgate` is not found,
+    /// even with a search path; `typing.get_type_hints()` of a tool function
+    /// is `{}`, not an error.
+    #[test]
+    fn exe_002_imports_name_host_modules_only_and_type_hints_are_empty() {
+        let modules = Modules::parse(STUBS);
+        let import = |module: &str| {
+            modules.os_call(&OsFunctionCall::Import(monty_types::ImportArgs {
+                module: module.to_owned(),
+                search_path: vec!["/".to_owned(), "/tmp".to_owned()],
+            }))
+        };
+        for found in ["repo", "my_crm", "tools", HOST_MODULE] {
+            assert!(
+                matches!(import(found), ExtFunctionResult::Return(ref module) if module.type_name() == "module"),
+                "{found}"
+            );
+        }
+        for missing in ["os", "sys", "repo.list_issues", "secrets"] {
+            assert!(
+                matches!(import(missing), ExtFunctionResult::NotFound(ref name) if name == missing),
+                "{missing}"
+            );
+        }
+        let hints = modules.os_call(&OsFunctionCall::GetTypeHints(
+            monty_types::TypeHintsTarget::Function("repo.list_issues".to_owned()),
+        ));
+        let ExtFunctionResult::Return(hints) = hints else {
+            panic!("get_type_hints: {hints:?}");
+        };
+        assert_eq!(to_json(hints.as_ref()), serde_json::json!({}));
+    }
+
+    /// S2 (i) of the architect's read of #315: a module file planted in a
+    /// directory of the search path Monty sends is never read; the import is
+    /// not found.
+    #[test]
+    fn exe_002_a_module_file_on_the_search_path_is_never_imported() {
+        let dir =
+            std::env::temp_dir().join(format!("callgate-worker-planted-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a directory");
+        std::fs::write(dir.join("planted.py"), "X = 1\n").expect("a module file");
+        let found =
+            Modules::parse(STUBS).os_call(&OsFunctionCall::Import(monty_types::ImportArgs {
+                module: "planted".to_owned(),
+                search_path: vec![dir.display().to_string()],
+            }));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            matches!(found, ExtFunctionResult::NotFound(ref name) if name == "planted"),
+            "{found:?}"
+        );
+    }
+
+    /// S2 (ii) of the architect's read of #315: `open`, and the two OS
+    /// calls Monty 1.7 added (an exclusive creation and a write at an
+    /// offset), are refused as every other OS call is, and change no file:
+    /// none is created, and one that exists keeps its bytes (the re-review
+    /// of #315: a handler that wrote and then refused would pass a check of
+    /// the answer alone).
+    #[test]
+    fn exe_002_open_and_the_os_calls_monty_1_7_added_are_refused() {
+        let modules = Modules::parse(STUBS);
+        let dir =
+            std::env::temp_dir().join(format!("callgate-worker-written-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("a directory");
+        let kept = dir.join("kept");
+        std::fs::write(&kept, b"kept\n").expect("a file");
+        let listing = || {
+            let mut names: Vec<_> = std::fs::read_dir(&dir)
+                .expect("the directory")
+                .map(|entry| entry.expect("an entry").file_name())
+                .collect();
+            names.sort();
+            names
+        };
+        let before = listing();
+        for target in [dir.join("created"), kept.clone()] {
+            let path = || monty_types::MontyPath::from(target.display().to_string());
+            for call in [
+                OsFunctionCall::Open(monty_types::OpenCallArgs {
+                    path: path(),
+                    mode: monty_types::FileMode::Write(false),
+                }),
+                OsFunctionCall::CreateExclusive(monty_types::CreateExclusiveCallArgs {
+                    path: path(),
+                    mode: monty_types::FileMode::Write(false),
+                    permissions: 0o600,
+                }),
+                OsFunctionCall::WriteBytesAt(monty_types::WriteBytesAtArgs {
+                    path: path(),
+                    offset: 1,
+                    data: b"x".to_vec(),
+                }),
+            ] {
+                let answer = modules.os_call(&call);
+                let unchanged = (listing(), std::fs::read(&kept).ok());
+                assert!(
+                    matches!(answer, ExtFunctionResult::Error(ref error) if error.exc_type() == ExcType::PermissionError),
+                    "{call:?}: {answer:?}"
+                );
+                assert_eq!(
+                    unchanged,
+                    (before.clone(), Some(b"kept\n".to_vec())),
+                    "{call:?} changed a file"
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn args(positional: Vec<MontyObject>, keywords: Vec<(&str, MontyObject)>) -> CallArgs {
@@ -931,6 +1424,34 @@ def get_customer(*, id: str) -> Any: ...
     }
 
     #[test]
+    fn exe_004_read_output_refuses_a_handle_longer_than_the_host_takes() {
+        // F1 of the architect's review of the race fixes on #291: the host
+        // takes a handle of at most 128 bytes and reads a longer one as a
+        // worker that is not ours (a protocol violation). A script must not
+        // be able to cause that, so the worker refuses such a handle first:
+        // the script gets a `ValueError`, as for a bad `offset` or `limit`,
+        // and nothing is sent.
+        let read = |handle: String| {
+            read_output_arguments(&args(vec![MontyObject::string(handle)], vec![]))
+        };
+        let longest = "h".repeat(128);
+        let taken = read(longest.clone()).unwrap_or_else(|e| panic!("refused: {}", e.summary()));
+        assert_eq!(taken["handle"], Value::String(longest));
+        // Counted in bytes, as the host counts them: 64 two-byte
+        // characters are 128 bytes, 65 are 130.
+        assert!(read("é".repeat(64)).is_ok(), "64 two-byte characters");
+        for long in ["h".repeat(129), "é".repeat(65)] {
+            let error = read(long).expect_err("a handle over 128 bytes was taken");
+            assert_eq!(error.exc_type(), ExcType::ValueError, "{}", error.summary());
+            assert!(
+                error.summary().contains("handle must be at most 128 bytes"),
+                "{}",
+                error.summary()
+            );
+        }
+    }
+
+    #[test]
     fn exe_002_positions_count_lines_and_characters_from_1() {
         let code = "a = 1\nb = é(x)\n";
         assert_eq!(position(code, 0), Position { line: 1, column: 1 });
@@ -938,5 +1459,84 @@ def get_customer(*, id: str) -> Any: ...
         assert_eq!(position(code, call), Position { line: 2, column: 5 });
         assert_eq!(position(code, call + 1), Position { line: 2, column: 5 });
         assert_eq!(position(code, 10_000), Position { line: 3, column: 1 });
+    }
+
+    // --- B2 of the architect's review of #251: the stubs say it (the ruling on it)
+
+    /// Stubs with a function of each kind: two marked direct only, one
+    /// quarantined, and one owner of `lookup` that a script can call.
+    fn marked_stubs() -> String {
+        format!(
+            "# server: zeta · 3 tools\n\
+             {DIRECT_ONLY_MARK}\ndef lookup(*, key: str) -> Any: ...\n\
+             {DIRECT_ONLY_MARK}\ndef ping() -> Any: ...\n\
+             {QUARANTINE_MARK}\ndef held(**arguments) -> Any: ...\n\
+             # server: alpha · 1 tool\n\
+             def lookup(*, key: str) -> Any: ...\n"
+        )
+    }
+
+    /// Condition 2: both marks leave a function out of the hint. A bare name
+    /// whose only owners are marked gets no hint; with one marked and one
+    /// callable owner, the hint names the callable one only.
+    #[test]
+    fn exe_005_a_marked_function_is_left_out_of_the_hint() {
+        let modules = Modules::parse(&marked_stubs());
+        assert_eq!(modules.with_function("lookup"), ["alpha"]);
+        assert_eq!(
+            modules.bare_name_hint("lookup"),
+            "; call it as `alpha.lookup(...)`"
+        );
+        for only_marked in ["ping", "held"] {
+            assert!(
+                modules.with_function(only_marked).is_empty(),
+                "{only_marked}"
+            );
+            assert_eq!(modules.bare_name_hint(only_marked), "", "{only_marked}");
+        }
+    }
+
+    /// Condition 1: a mark counts only as the whole line, at column 0,
+    /// directly above a column-0 `def`; anywhere else it means nothing.
+    #[test]
+    fn exe_005_a_mark_anywhere_else_means_nothing() {
+        for mark in [DIRECT_ONLY_MARK, QUARANTINE_MARK] {
+            for above in [
+                format!("    {mark}\n"),
+                format!("{mark} \n"),
+                format!("{mark}.\n"),
+                format!("x = 1  {mark}\n"),
+                format!("{mark}\n\n"),
+                format!("{mark}\n    \"\"\"A docstring.\"\"\"\n"),
+            ] {
+                let stubs = format!(
+                    "# server: zeta · 1 tool\n{above}def lookup(*, key: str) -> Any: ...\n"
+                );
+                assert_eq!(
+                    Modules::parse(&stubs).with_function("lookup"),
+                    ["zeta"],
+                    "{above:?}"
+                );
+            }
+        }
+    }
+
+    /// Condition 3: the mark changes the hint and nothing else. A marked
+    /// function is still a function of its module, so a script's call to it
+    /// goes to the host, which refuses it (the gate is the rule); the
+    /// modules are those of the same stubs without the marks.
+    #[test]
+    fn exe_005_a_marked_function_is_still_called() {
+        let stubs = marked_stubs();
+        let modules = Modules::parse(&stubs);
+        for name in ["zeta.lookup", "zeta.ping", "zeta.held", "alpha.lookup"] {
+            assert!(modules.is_function(name), "{name}");
+        }
+        let unmarked = stubs
+            .replace(&format!("{DIRECT_ONLY_MARK}\n"), "")
+            .replace(&format!("{QUARANTINE_MARK}\n"), "");
+        let without = Modules::parse(&unmarked);
+        assert_eq!(modules.modules, without.modules);
+        assert_eq!(modules.order, without.order);
     }
 }

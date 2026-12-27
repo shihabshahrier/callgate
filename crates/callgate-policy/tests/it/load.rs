@@ -228,3 +228,19 @@ fn gat_002_gate_md_documents_what_the_loader_does() {
         );
     }
 }
+
+/// Item 3 of the architect's review of `2d47678b` on #289: a rule's id is on
+/// every grant offer it answers, so it has a cap. A policy with a longer id
+/// is refused at load, naming the rule.
+#[test]
+fn app_004_a_rule_id_past_its_cap_is_refused_at_load() {
+    use callgate_policy::MAX_RULE_ID_BYTES;
+    let at_cap = "r".repeat(MAX_RULE_ID_BYTES);
+    assert!(Policy::new(vec![rule(&at_cap, Verdict::Ask, &["*"], None)]).is_ok());
+    let past = "r".repeat(MAX_RULE_ID_BYTES + 1);
+    let Err(error) = Policy::new(vec![rule(&past, Verdict::Ask, &["*"], None)]) else {
+        panic!("a rule id of {} bytes loaded", MAX_RULE_ID_BYTES + 1);
+    };
+    assert_eq!(error.rule, past);
+    assert!(error.to_string().contains("bytes"), "{error}");
+}

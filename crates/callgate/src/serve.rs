@@ -10,11 +10,15 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::start::{Step, Steps};
+
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
 use callgate_gate::Gate;
 use callgate_gate::approvals::{KeyRing, KeyRingError};
-use callgate_journal::{Journal, JournalConfig, PendingTools, ResultKey, SqliteStore};
+use callgate_journal::{
+    Conversations, Journal, JournalConfig, PendingTools, ResultKey, SqliteStore,
+};
 use callgate_mcp::Dispatcher;
 use callgate_secrets::{ExposeSecret, SecretName, SecretStore, SecretString};
 
@@ -24,6 +28,7 @@ use crate::approvals::{Approver, Callback};
 use crate::calls::{Calls, RunIds};
 use crate::code::CodeMode;
 use crate::config::{ExposeMode, Loaded};
+use crate::observed::Observations;
 use crate::outputs::Outputs;
 use crate::passthrough::{Hybrid, Passthrough};
 use crate::pins::Pins;
@@ -32,10 +37,24 @@ use crate::script::Scripts;
 use crate::suspend::Suspensions;
 use crate::telemetry::Telemetry;
 use crate::tool_labels::ToolLabels;
+use crate::typecheck::TypeChecks;
 
 /// The secret that holds the journal MAC key: 32 random bytes, base64
 /// (data.md, "Redaction").
 pub const JOURNAL_MAC_SECRET: &str = "callgate.journal-mac";
+
+/// How long `stop` waits for observed types' queued samples to be stored
+/// (TYP-004).
+const STOP_SETTLE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How long `stop` waits, in all, for this process's run tasks to end (#383,
+/// criterion 7), from the moment the live waits are told to end. Measured
+/// on #388 with N runs waiting live, all concluding at once at the stop,
+/// on the dev box at a load of 17 to 19: the worst wait seen was 928 ms (64
+/// runs, `durability = "fsync"`); 301 ms with `process`, and 492 ms for 16
+/// runs with `fsync`.
+const STOP_RUNS: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// [`JOURNAL_MAC_SECRET`] as the `env` backend's variable.
 pub const JOURNAL_MAC_VARIABLE: &str = "CALLGATE_SECRET_CALLGATE_JOURNAL_MAC";
 
@@ -171,17 +190,55 @@ pub struct Service {
     parts: Option<Parts>,
 }
 
+/// A task that is stopped when this is dropped, or when [`abort`](Self::abort)
+/// is called.
+#[derive(Debug)]
+pub(crate) struct Aborting(tokio::task::JoinHandle<()>);
+
+impl Aborting {
+    /// Stops the task now.
+    pub(crate) fn abort(&self) {
+        self.0.abort();
+    }
+}
+
+impl Drop for Aborting {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct Parts {
     pub(crate) dispatcher: Arc<Dispatcher>,
     pub(crate) journal: Arc<Journal>,
-    /// The local callback's answer listener, when it runs (APP-005).
-    pub(crate) listener: Option<tokio::task::JoinHandle<()>>,
+    /// The local callback's answer listener, when it runs (APP-005),
+    /// stopped when these parts are dropped (R3 of the architect's read of
+    /// #562): a start that fails after it listens leaves nothing listening.
+    pub(crate) listener: Option<Aborting>,
     /// The span exporter, stopped after the servers (JRN-006).
     pub(crate) telemetry: Telemetry,
+    /// Observed types (TYP-004): every sample queued is stored before the
+    /// journal closes.
+    pub(crate) observations: Arc<Observations>,
+    /// The pending tools (CON-004), on a pool of their own in the journal's
+    /// store: closed before the journal, so the journal's last connection
+    /// is the store's last, and its close checkpoints the WAL and removes
+    /// `-wal` and `-shm` (#131, #378).
+    pub(crate) pending: Arc<PendingTools>,
     /// Where scripts that wait for a person are stored (APP-006): in code
     /// mode with an approval channel configured.
     pub(crate) suspensions: Option<Arc<Suspensions>>,
+    /// The sweep that ends refused stored runs while `serve` runs (R6 of
+    /// the re-check of #291), stopped first.
+    pub(crate) sweeper: Option<crate::script::Sweeper>,
+    /// The run tasks `stop` waits for, in code mode (#383, criterion 7).
+    pub(crate) run_tasks: Option<Arc<crate::script::RunTasks>>,
+    /// The slots scripts' plans are read in, in code mode (#567): a read
+    /// that waits when the stop begins gives up.
+    pub(crate) plan_reads: Option<Arc<crate::plan::PlanReads>>,
+    /// Set when `serve` begins its own shutdown (#350).
+    pub(crate) stopping: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Why `callgate serve` could not start, or did not stop cleanly. The
@@ -196,6 +253,13 @@ impl fmt::Display for ServeError {
 }
 
 impl std::error::Error for ServeError {}
+
+impl ServeError {
+    /// An error with `message`, for the operator.
+    pub(crate) fn new(message: String) -> ServeError {
+        ServeError(message)
+    }
+}
 
 /// The secret values `serve` loads, shared with what writes its logs, so
 /// every log line can be redacted (CRD-003, #103), and with the panic hook
@@ -243,24 +307,66 @@ impl Service {
         let size = loaded
             .pool_size
             .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, usize::from));
-        let (calls, parts) = open(loaded, redaction).await?;
+        // Both workers' paths and the type checker's, or `serve` does not
+        // start (F10 of the review of #372).
+        let schema_worker = schema_worker_path().map_err(ServeError)?;
+        let worker = worker_path().map_err(ServeError)?;
+        let typecheck = typecheck_path().map_err(ServeError)?;
+        // Each step that waits on something outside the process is held
+        // to its limit (#441; runtime.md, "Serve's start").
+        let steps = crate::start::Steps::new();
+        let (calls, mut parts) = open(loaded, redaction, schema_worker, &steps).await?;
         let surface: Arc<dyn callgate_mcp::Surface> = match expose {
-            ExposeMode::Passthrough => Arc::new(Passthrough::new(calls)),
+            ExposeMode::Passthrough => {
+                // Stored one-call runs whose request was refused meanwhile
+                // end before `serve` answers anything (#390), as a script's
+                // run does below.
+                if let Some(suspensions) = &parts.suspensions {
+                    steps
+                        .run(Step::Sweep, "passthrough", async {
+                            crate::script::end_refused_runs(&calls, suspensions).await;
+                            Ok(())
+                        })
+                        .await?;
+                    // And while it runs, as in the other modes (R6 of the
+                    // re-check of #291).
+                    parts.sweeper =
+                        crate::script::sweep_refused(calls.clone(), suspensions.clone());
+                }
+                Arc::new(Passthrough::new(calls))
+            }
             mode => {
                 // Pre-warmed (runtime.md, "Worker pool"): the first script
                 // finds the workers ready.
-                let mut scripts = Scripts::new(worker_path(), size, limits, outputs)
-                    .redacting(calls.shared_secrets());
+                // EXE-005: one checker per worker at most, the first one
+                // started now, as the workers are.
+                let checks = Arc::new(TypeChecks::new(typecheck, size));
+                let warming = checks.clone();
+                tokio::spawn(async move { warming.warm().await });
+                let mut scripts = Scripts::new(worker, size, limits, outputs)
+                    .redacting(calls.shared_secrets())
+                    .type_checking(checks)
+                    .sharing_tasks(calls.run_tasks());
                 if let Some(suspensions) = &parts.suspensions {
                     scripts = scripts.suspending(suspensions.clone());
                 }
                 let scripts = Arc::new(scripts);
+                parts.plan_reads = Some(scripts.plan_reads());
                 scripts.warm();
                 // Stored runs whose request was refused meanwhile (denied,
                 // or expired) end before `serve` answers anything, so no
                 // request finds one half-ended (A3 and A8 of the review of
                 // #280).
-                scripts.end_refused_runs(&calls).await;
+                steps
+                    .run(Step::Sweep, "code", async {
+                        scripts.end_refused_runs(&calls).await;
+                        Ok(())
+                    })
+                    .await?;
+                // And while it runs, without a resume: when a request is
+                // denied, and soon after one expires (R6 of the re-check of
+                // #291).
+                parts.sweeper = scripts.sweep_refused(calls.clone());
                 if mode == ExposeMode::Hybrid {
                     // The meta-tools, and the tools `[expose] direct` names
                     // (EXP-004).
@@ -276,6 +382,7 @@ impl Service {
                 }
             }
         };
+        steps.done();
         Ok(Service {
             front: FrontEnd::with_surface(surface),
             parts: Some(parts),
@@ -287,18 +394,77 @@ impl Service {
         self.front.clone()
     }
 
-    /// Stops the downstream servers, then waits until the journal has
-    /// stored every record, and closes it (its WAL checkpointed).
+    /// Says that `serve` is beginning its own shutdown, before it stops
+    /// serving: the calls it then cancels are not clients going away, so
+    /// an approval request one of them asked records no failure (#350).
+    /// From now on no run task starts (#383, criterion 7): a script's call
+    /// that would start a run, and a `resume_run` or a `requestState`
+    /// retry that would resume one, is answered `executor_unavailable`
+    /// ("callgate is stopping"), so the runs [`stop`](Self::stop) waits for
+    /// only end. `stop` says so too.
+    pub fn begin_stop(&self) {
+        if let Some(parts) = &self.parts {
+            let before = parts
+                .stopping
+                .swap(true, std::sync::atomic::Ordering::SeqCst);
+            if let Some(tasks) = &parts.run_tasks {
+                tasks.close();
+            }
+            // A script whose plan is not read yet is refused: its run ends
+            // before the stop's wait for run tasks ends (#567).
+            if let Some(reads) = &parts.plan_reads {
+                reads.stop();
+            }
+            // Once, when the stop begins: the tests of #383's criterion 7
+            // wait for this line before a call goes on.
+            if !before {
+                tracing::info!("serve is stopping: from now on no run starts or resumes");
+            }
+        }
+    }
+
+    /// Stops the downstream servers. Then each stored run that waits live
+    /// for a person stops waiting, and `stop` waits for every run task of
+    /// this process to end, its records stored and its row released, up
+    /// to `STOP_RUNS`; the next `serve` resumes a stored one at once (#383,
+    /// criterion 7). Then waits until the journal has stored every record,
+    /// and closes it (its WAL checkpointed).
     pub async fn stop(self) -> Result<(), ServeError> {
-        let Some(parts) = self.parts else {
+        self.begin_stop();
+        crate::script::hold_if_asked("stop_began").await;
+        let Some(mut parts) = self.parts else {
             return Ok(());
         };
+        if let Some(sweeper) = parts.sweeper.take() {
+            sweeper.stop().await;
+        }
         if let Some(listener) = &parts.listener {
             listener.abort();
         }
         parts.dispatcher.shutdown().await;
+        // Released only now (#383, criterion 3): the front end has stopped
+        // and the dispatcher has shut down for good, so a run sends nothing
+        // more (a call it makes from now on is refused with cause
+        // `stopping`, and no server starts again), and a call it had in
+        // flight has ended with its record. The live waits
+        // end, and the stop waits for every run task of this process to end
+        // (criterion 7): its end or suspension journaled, its conversation
+        // written, its row released. One deadline for the whole wait, from
+        // the moment the live waits are told to end (condition 2).
+        let deadline = tokio::time::Instant::now() + STOP_RUNS;
+        if let Some(suspensions) = &parts.suspensions {
+            suspensions.end_live_waits();
+        }
+        if let Some(tasks) = &parts.run_tasks {
+            tasks.wait_until(deadline).await;
+        }
         // What is queued is sent within a bound, and never holds the exit.
         parts.telemetry.stop().await;
+        // Samples queued before the stop are kept for the next start; a
+        // store that hangs never holds the exit past the bound.
+        let _ = tokio::time::timeout(STOP_SETTLE, parts.observations.settle()).await;
+        // Nothing records a pending tool once the servers are stopped.
+        parts.pending.close().await;
         parts
             .journal
             .close()
@@ -335,7 +501,7 @@ pub(crate) fn admit(
 
 /// Creates the directory of the journal at `path` when it is missing,
 /// readable only by this user (the journal holds call arguments).
-pub(crate) fn journal_dir(path: &Path) -> Result<(), String> {
+pub(crate) fn journal_dir(path: &Path, config: &Path) -> Result<(), String> {
     if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
         let mut builder = std::fs::DirBuilder::new();
         builder.recursive(true);
@@ -348,7 +514,10 @@ pub(crate) fn journal_dir(path: &Path) -> Result<(), String> {
             )
         })?;
     }
-    Ok(())
+    // Refused when others can reach callgate's own journal directory, or
+    // a store file is wider than 600 (#299), before anything is made in it.
+    let cwd = std::env::current_dir().unwrap_or_default();
+    crate::protected::journal_access(path, Some(config), &cwd)
 }
 
 /// The journal, the dispatcher and the gate `loaded` describes, as the
@@ -356,6 +525,8 @@ pub(crate) fn journal_dir(path: &Path) -> Result<(), String> {
 pub(crate) async fn open(
     loaded: Loaded,
     seen: Redaction,
+    schema_worker: PathBuf,
+    steps: &Steps,
 ) -> Result<(Arc<Calls>, Parts), ServeError> {
     // data.md: the MAC key is needed only when redaction can apply, the
     // approval key only when approvals are in use, and the result key only
@@ -365,26 +536,47 @@ pub(crate) async fn open(
     let approvals = loaded.needs_approval_key();
     let sealing = loaded.needs_result_key();
     let recording = loaded.records_results();
+    // #297 (I4): the paths no call may name, from where `serve` runs.
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let home = crate::config::home();
+    let protected =
+        crate::protected::Protected::of(&loaded, &cwd, home.as_deref()).gate_paths(&cwd, home);
     // One time source for everything `serve` dates (#266): run ids, the
     // journal, the worker's clock, approvals and spans.
     let clock = crate::clock::from_env();
     let secrets_loaded = seen.0;
-    let secrets = open_secrets(&loaded, &secrets_loaded, redaction || approvals || sealing).await?;
+    let secrets = steps
+        .run(
+            Step::Secrets,
+            "open",
+            open_secrets(&loaded, &secrets_loaded, redaction || approvals || sealing),
+        )
+        .await?;
     // The ring is read and checked now, so a missing, malformed or expired
     // key stops `serve` before it answers anything.
     let ring = match (&secrets, approvals) {
         (Some(store), true) => Some(Arc::new(
-            key_ring(
-                store.as_ref(),
-                APPROVAL_KEY,
-                crate::clock::now_ms(clock.as_ref()),
-            )
-            .await?,
+            steps
+                .run(
+                    Step::Secrets,
+                    "approval_key",
+                    key_ring(
+                        store.as_ref(),
+                        APPROVAL_KEY,
+                        crate::clock::now_ms(clock.as_ref()),
+                    ),
+                )
+                .await?,
         )),
         _ => None,
     };
-    let telemetry =
-        start_telemetry(&loaded, secrets.as_deref(), &secrets_loaded, clock.clone()).await?;
+    let telemetry = steps
+        .run(
+            Step::Secrets,
+            "telemetry",
+            start_telemetry(&loaded, secrets.as_deref(), &secrets_loaded, clock.clone()),
+        )
+        .await?;
 
     let resolved = crate::config::resolve(&loaded);
     let mut config = JournalConfig::default()
@@ -392,30 +584,55 @@ pub(crate) async fn open(
         .queue_capacity(resolved.queue_capacity)
         .write_timeout(resolved.write_timeout)
         .clock(clock.clone());
-    if let (Some(store), true) = (&secrets, redaction) {
-        config = config
-            .mac_key(journal_mac_key(store.as_ref()).await?)
-            .secret_values(secrets_loaded.clone());
+    let mac_key = match (&secrets, redaction) {
+        (Some(store), true) => Some(
+            steps
+                .run(
+                    Step::Secrets,
+                    "journal_mac_key",
+                    journal_mac_key(store.as_ref()),
+                )
+                .await?,
+        ),
+        _ => None,
+    };
+    if let Some(key) = mac_key {
+        config = config.mac_key(key).secret_values(secrets_loaded.clone());
     }
     // The result key seals recorded results, and runs that wait for a
     // person (APP-006).
     let mut result_key = None;
+    // The key a stored run's script MAC is made with (#341), derived from
+    // the result key, which every config that stores runs has.
+    let mut script_key = None;
     if let (Some(store), true) = (&secrets, sealing) {
-        let key = host_key_value(store.as_ref(), RESULT_KEY).await?;
+        let key = steps
+            .run(
+                Step::Secrets,
+                "result_key",
+                host_key_value(store.as_ref(), RESULT_KEY),
+            )
+            .await?;
         let bytes = decode_key(RESULT_KEY, key.expose_secret())?;
         config = config.result_key(ResultKey::new(bytes));
         result_key = Some(Arc::new(ResultKey::new(bytes)));
+        script_key = Some(crate::suspend::script_key(&bytes));
     }
     // The resume key signs the `requestState` that resumes a suspended run
     // (Q3 on #280), needed by the approval key's rule (OQ3 on #218).
     let resume_ring = match (&secrets, loaded.needs_resume_key()) {
         (Some(store), true) => Some(Arc::new(
-            key_ring(
-                store.as_ref(),
-                RESUME_KEY,
-                crate::clock::now_ms(clock.as_ref()),
-            )
-            .await?,
+            steps
+                .run(
+                    Step::Secrets,
+                    "resume_key",
+                    key_ring(
+                        store.as_ref(),
+                        RESUME_KEY,
+                        crate::clock::now_ms(clock.as_ref()),
+                    ),
+                )
+                .await?,
         )),
         _ => None,
     };
@@ -426,24 +643,39 @@ pub(crate) async fn open(
                 .into(),
         )
     })?;
-    let store = Arc::new(open_store(path, loaded.journal.durability).await?);
-    let journal = Arc::new(Journal::new(slowed(store.clone()), config));
+    let store = Arc::new(
+        steps
+            .run(
+                Step::Journal,
+                "store",
+                open_store(path, &loaded.path, loaded.journal.durability),
+            )
+            .await?,
+    );
+    // The WAL's Case 2 and Case 1 events are dated on the same clock (#378).
+    store.date_wal_events(clock.clone());
+    let observations = Observations::start(store.clone(), secrets_loaded.clone());
+    let journal = Arc::new(Journal::new(reads_fail(slowed(store.clone())), config));
     // APP-005: asks wait for a person, through the store the journal is in,
     // and go to the local callback when `channels` lists it.
     let callback = match (&secrets, &loaded.approvals.callback, approvals) {
         (Some(secret_store), Some(settings), true)
             if loaded.approvals.channels.iter().any(|c| c == "callback") =>
         {
-            let key = secret_store
-                .get(&settings.secret, None)
-                .await
-                .map_err(|error| {
-                    ServeError(format!(
-                        "cannot read the callback's secret, `secret:{}` ([approvals.callback] \
-                         secret): {error}",
-                        settings.secret
-                    ))
-                })?;
+            let key = steps
+                .run(Step::Secrets, "callback_secret", async {
+                    secret_store
+                        .get(&settings.secret, None)
+                        .await
+                        .map_err(|error| {
+                            ServeError(format!(
+                                "cannot read the callback's secret, `secret:{}` \
+                                 ([approvals.callback] secret): {error}",
+                                settings.secret
+                            ))
+                        })
+                })
+                .await?;
             Some(Arc::new(
                 Callback::new(&settings.url, settings.listen, key, clock.clone())
                     .map_err(ServeError)?,
@@ -464,10 +696,12 @@ pub(crate) async fn open(
                 journal.clone(),
                 loaded.approvals.short_wait,
             )
-            .clocked(clock.clone()),
+            .clocked(clock.clone())
+            .scripts_keyed(script_key),
         )),
         _ => None,
     };
+    let stopping = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let approver = ring.map(|ring| {
         let engine = crate::approvals::Approvals::new(
             ring,
@@ -475,7 +709,9 @@ pub(crate) async fn open(
             journal.clone(),
             loaded.approvals.timeout,
         )
-        .clocked(clock.clone());
+        .clocked(clock.clone())
+        .conversation_ttl(loaded.conversation_ttl)
+        .stopping_with(stopping.clone());
         let mut approver = Approver::new(Arc::new(engine), journal.clone());
         if let Some(resume_ring) = &resume_ring {
             approver = approver.resuming(resume_ring.clone());
@@ -488,32 +724,48 @@ pub(crate) async fn open(
         }
         Arc::new(approver)
     });
+    // Held in a guard from here on, so any error after this point stops it
+    // before the error returns (R3 of the architect's read of #562).
     let listener = match (&callback, &approver) {
         (Some(callback), Some(approver)) => callback
             .clone()
             .listen(approver.clone())
             .await
-            .map_err(ServeError)?,
+            .map_err(ServeError)?
+            .map(Aborting),
         _ => None,
     };
     // The pins of the servers' tools (CON-004): a lock that does not parse
     // stops `serve`, naming the file and the place.
-    let pending = PendingTools::open(path).await.map_err(|error| {
-        ServeError(format!(
-            "cannot open the journal at {}: {error}",
-            path.display()
-        ))
-    })?;
+    let pending = steps
+        .run(Step::Journal, "pins", async {
+            PendingTools::open_serving(path, &store)
+                .await
+                .map_err(|error| {
+                    ServeError(format!(
+                        "cannot open the journal at {}: {error}",
+                        path.display()
+                    ))
+                })
+        })
+        .await?;
+    let pending = Arc::new(pending);
     let pins = Arc::new(
         Pins::load(
             loaded.lock_path.clone(),
             loaded.lock_bound(),
-            Arc::new(pending),
+            pending.clone(),
         )
         .map_err(ServeError)?,
     );
 
     let listing_ttl_max = loaded.listing_ttl_max;
+    let listing_ttl_min = loaded.listing_ttl_min.clone();
+    // A run grant lasts at most a run's wall time and one wait for a
+    // person (R6 of the re-check of #289).
+    let run_grant_lasts =
+        std::time::Duration::from_millis(crate::config::resolve(&loaded).script.wall_ms)
+            + loaded.approvals.timeout;
     let (servers, excluded) = admit(&loaded.server_lists, loaded.servers);
     let names = servers
         .iter()
@@ -522,16 +774,57 @@ pub(crate) async fn open(
     let dispatcher = dispatcher(servers, secrets, &secrets_loaded, loaded.listing)?;
     // Budgets count in the journal's store, at `serve`'s one clock (GAT-007;
     // #266): a decision's `at_ms` and a window's `resets_at_ms` agree.
-    let ledger = crate::budgets::StoreLedger::new(store, clock.clone());
+    let ledger = crate::budgets::StoreLedger::new(store.clone(), clock.clone());
+    // Scoped grants (APP-004) are kept in the same store, so a conversation
+    // grant outlives a restart and applies on every replica.
+    let grants: Arc<dyn callgate_journal::GrantStore> = store.clone();
+    // The rows no grant needs any more (R6 of the re-check of #289):
+    // expired or not readable, from this or an earlier `serve`. A revoked
+    // row stays, granting nothing, until its own expiry, so its id is never
+    // made again (F1 of the review at `ad454994`). JRN-007's retention will
+    // sweep them too.
+    // A sweep that fails is said and the start goes on, as before; one
+    // that does not end ends the start, as the journal's other steps do.
+    steps
+        .run(Step::Journal, "grants", async {
+            match grants
+                .sweep_grants(callgate_proto::clock::now_ms(clock.as_ref()))
+                .await
+            {
+                Ok(0) => {}
+                Ok(swept) => tracing::info!(swept, "removed grants that had ended"),
+                Err(error) => tracing::warn!(error = %error, "ended grants could not be removed"),
+            }
+            Ok(())
+        })
+        .await?;
+    // Conversation taint (GAT-005) is kept in the same store, so it outlives
+    // a restart and every replica on the store shares it.
+    let conversations: Arc<dyn Conversations> = store;
+    #[cfg(feature = "test-hooks")]
+    let conversations = crate::test_store::from_env(conversations);
+    // #298: decision ids unique within the journal, across restarts and
+    // every process on the store.
+    let instance = crate::calls::gate_instance().map_err(ServeError)?;
     let gate = Gate::new(loaded.policy, journal.clone())
         .with_ledger(Arc::new(ledger))
-        .approvals(approvals);
+        .approvals(approvals)
+        .protecting(protected)
+        .offloading(Arc::new(crate::protected::BlockingThreads))
+        .instance(&instance);
     let labels = ToolLabels::new(loaded.labels, loaded.trusted_servers);
     let run_ids = RunIds::new(clock.clone()).map_err(|error| {
         ServeError(format!(
             "no operating-system randomness for run ids: {error}"
         ))
     })?;
+    let schemas = steps
+        .run(
+            Step::SchemaWorker,
+            "start",
+            start_schema_workers(schema_worker, secrets_loaded.clone()),
+        )
+        .await?;
     let calls = Calls::new(
         dispatcher.clone(),
         gate,
@@ -540,6 +833,7 @@ pub(crate) async fn open(
         run_ids,
         secrets_loaded,
         pins,
+        schemas,
     )
     .telemetry(telemetry.clone())
     .calling_modes(loaded.calling_modes)
@@ -548,14 +842,30 @@ pub(crate) async fn open(
     .labels(labels)
     .recording(recording)
     // CON-005: listings kept until they expire by `serve`'s clock, each at
-    // most `[limits] listing_ttl_max`.
-    .listing_cache(clock.clone(), listing_ttl_max)
+    // most `[limits] listing_ttl_max`, and a server's at least its
+    // `listing_ttl_min`.
+    .listing_cache(clock.clone(), listing_ttl_max, listing_ttl_min)
     .sizes(resolved.sizes)
-    .excluding(excluded);
+    .excluding(excluded)
+    .conversations(conversations, loaded.conversation_ttl, mac_key)
+    .grants(grants, run_grant_lasts)
+    .denials_per_conversation(loaded.denials_per_conversation)
+    // TYP-004: results teach the types of tools without an
+    // `outputSchema`, kept in the journal's store by pin.
+    .observing(observations.clone());
     let calls = match approver {
         Some(approver) => calls.with_approver(approver),
         None => calls,
     };
+    // A direct or passthrough call that waits for a person past the short
+    // wait is stored as a one-call run in the same store (#390).
+    let calls = match &suspensions {
+        Some(suspensions) => calls.storing(suspensions.clone()),
+        None => calls,
+    };
+    // Every mode's: a one-call run is a run task too (criterion 8 of #390),
+    // passthrough's included.
+    let run_tasks = Some(calls.run_tasks());
     Ok((
         Arc::new(calls),
         Parts {
@@ -563,7 +873,13 @@ pub(crate) async fn open(
             journal,
             listener,
             telemetry,
+            observations,
+            pending,
             suspensions,
+            sweeper: None,
+            run_tasks,
+            plan_reads: None,
+            stopping,
         },
     ))
 }
@@ -633,6 +949,16 @@ async fn start_telemetry(
     Telemetry::start(&settings.endpoint, headers, seen.clone(), clock).map_err(ServeError)
 }
 
+/// The secrets backend `backend` could not be opened: its store's own
+/// error, which holds no task's payload. Written apart from the open's
+/// task, whose `JoinError` must never be formatted (#43): `cargo xtask
+/// join-errors` reads the lines after a `spawn_blocking`.
+fn backend_failed(backend: &impl std::fmt::Display, failed: &impl std::fmt::Display) -> ServeError {
+    ServeError(format!(
+        "cannot open the `{backend}` secrets backend: {failed}"
+    ))
+}
+
 /// The secrets backend `loaded` names, when `needed`, with every value it
 /// hands out joining `seen`, so it is redacted from what the model gets and
 /// from the journal (CRD-003). Every secret the servers refer to is loaded
@@ -647,12 +973,21 @@ async fn open_secrets(
     if !needed {
         return Ok(None);
     }
-    let store = secrets_store(loaded, seen).map_err(|error| {
-        ServeError(format!(
-            "cannot open the `{}` secrets backend: {error}",
-            loaded.secrets.backend
-        ))
-    })?;
+    // The backend's open can block (a keychain on a locked keyring), so it
+    // runs on a blocking thread, and the start's limit holds it (#441).
+    let settings = loaded.secrets.clone();
+    let recorded = seen.clone();
+    // The task's `JoinError` is shown only as whether it panicked: its own
+    // text carries a panic's payload, which the hook never redacts (#43).
+    let opened = tokio::task::spawn_blocking(move || store_of(&settings, &recorded))
+        .await
+        .map_err(|joined| {
+            ServeError(format!(
+                "the secrets backend's open failed: {}",
+                callgate_proto::text::join_error_text(joined.is_panic())
+            ))
+        })?;
+    let store = opened.map_err(|failed| backend_failed(&loaded.secrets.backend, &failed))?;
     load_secrets(&loaded.servers, store.as_ref()).await?;
     seen.test_panic_after_loading();
     seen.test_log_after_loading();
@@ -665,7 +1000,15 @@ pub(crate) fn secrets_store(
     loaded: &Loaded,
     seen: &Arc<LoadedSecrets>,
 ) -> Result<Arc<dyn SecretStore>, callgate_secrets::SecretError> {
-    let backend = crate::secrets::open(&loaded.secrets)?;
+    store_of(&loaded.secrets, seen)
+}
+
+/// [`secrets_store`], from the `[secrets]` settings alone.
+fn store_of(
+    settings: &crate::config::SecretsSettings,
+    seen: &Arc<LoadedSecrets>,
+) -> Result<Arc<dyn SecretStore>, callgate_secrets::SecretError> {
+    let backend = crate::secrets::open(settings)?;
     Ok(Arc::new(Recording::new(
         backend.into_shared(),
         seen.clone(),
@@ -692,27 +1035,99 @@ pub(crate) fn dispatcher(
     ))
 }
 
-/// The `callgate-worker` binary scripts run in: `CALLGATE_WORKER` when it
-/// is set, otherwise the one next to this executable.
-pub(crate) fn worker_path() -> PathBuf {
-    if let Some(path) = std::env::var_os("CALLGATE_WORKER") {
-        return PathBuf::from(path);
-    }
-    let name = format!("callgate-worker{}", std::env::consts::EXE_SUFFIX);
-    std::env::current_exe()
-        .ok()
-        .and_then(|exe| exe.parent().map(|dir| dir.join(&name)))
-        .unwrap_or_else(|| PathBuf::from(name))
+/// The schema workers every compile and check of a server's schema runs in
+/// (#347, ADR-019): one started now, so `serve` does not start without
+/// one (criterion 11), and up to one per CPU, at most
+/// [`MAX_SCHEMA_WORKERS`](callgate_exec::MAX_SCHEMA_WORKERS), as calls need
+/// them. A worker's stderr is redacted before an error quotes it.
+pub(crate) async fn start_schema_workers(
+    schema_worker: PathBuf,
+    secrets: Arc<LoadedSecrets>,
+) -> Result<Arc<dyn callgate_catalog::SchemaCheck>, ServeError> {
+    let workers = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(callgate_exec::MAX_SCHEMA_WORKERS);
+    let sandbox = callgate_exec::Sandbox::new(schema_worker).redacting(secrets);
+    let pool = callgate_exec::SchemaPool::new(sandbox, workers);
+    pool.start().await.map_err(|error| {
+        ServeError(format!(
+            "the schema worker, callgate-schema-worker, cannot start: {error}. Every tool \
+             schema is checked in it, so callgate does not start without it: check that \
+             callgate-schema-worker {version} sits next to callgate (or set \
+             CALLGATE_SCHEMA_WORKER); from crates.io, `cargo install callgate-schema --version \
+             {version}`",
+            version = callgate_exec::SCHEMA_WORKER_VERSION
+        ))
+    })?;
+    Ok(Arc::new(pool))
 }
 
-/// Opens the journal database at `path`. Missing directories are created,
+/// The `callgate-schema-worker` binary schemas are compiled and checked in
+/// (#347): `CALLGATE_SCHEMA_WORKER` when it is set, otherwise the one next
+/// to this executable.
+pub fn schema_worker_path() -> Result<PathBuf, String> {
+    beside_this_binary("callgate-schema-worker", "CALLGATE_SCHEMA_WORKER")
+}
+
+/// `env` when it is set, else the binary `name` next to this executable.
+/// When callgate cannot find its own executable it says so (F10 of the
+/// review of #372): a bare name would resolve in the working directory,
+/// where anyone who can write a file there chooses what runs.
+fn beside_this_binary(name: &str, env: &str) -> Result<PathBuf, String> {
+    beside(std::env::var_os(env), std::env::current_exe(), name, env)
+}
+
+/// The path `set` (the variable `env`'s value), else the binary `name` in
+/// the directory of `exe`, this executable: an `Err` when `exe` is.
+fn beside(
+    set: Option<std::ffi::OsString>,
+    exe: std::io::Result<PathBuf>,
+    name: &str,
+    env: &str,
+) -> Result<PathBuf, String> {
+    if let Some(path) = set {
+        return Ok(PathBuf::from(path));
+    }
+    let file = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+    let exe = exe.map_err(|error| {
+        format!("cannot find callgate's own binary, so not {name} beside it: {error}; set {env}")
+    })?;
+    exe.parent().map(|dir| dir.join(&file)).ok_or_else(|| {
+        format!("callgate's own binary has no directory to find {name} in; set {env}")
+    })
+}
+
+/// The `callgate-worker` binary scripts run in: `CALLGATE_WORKER` when it
+/// is set, otherwise the one next to this executable.
+pub fn worker_path() -> Result<PathBuf, String> {
+    beside_this_binary("callgate-worker", "CALLGATE_WORKER")
+}
+
+/// The `callgate-typecheck` binary scripts are checked with (EXE-005):
+/// `CALLGATE_TYPECHECK` when it is set, otherwise the one next to this
+/// executable, as the worker's.
+pub(crate) fn typecheck_path() -> Result<PathBuf, String> {
+    beside_this_binary("callgate-typecheck", "CALLGATE_TYPECHECK")
+}
+
+/// Opens the journal database at `path`, the default one moved to its new
+/// name first (ruling (a) on #309). Missing directories are created,
 /// readable only by this user (the journal holds call arguments).
 async fn open_store(
     path: &Path,
+    config: &Path,
     durability: callgate_journal::Durability,
 ) -> Result<SqliteStore, ServeError> {
-    journal_dir(path).map_err(ServeError)?;
-    SqliteStore::open_with(path, durability)
+    // The old journal's move waits for its lock on the runtime, so the
+    // journal step's limit holds that wait too (R2 of the architect's read
+    // of #562).
+    crate::journal_store::migrate_waiting(path)
+        .await
+        .map_err(ServeError)?;
+    journal_dir(path, config).map_err(ServeError)?;
+    // As `serve` opens it: no commit runs a checkpoint; the WAL's
+    // checkpoint task does (#378).
+    SqliteStore::open_serving(path, durability)
         .await
         .map_err(|error| {
             ServeError(format!(
@@ -934,6 +1349,103 @@ fn slowed(store: Arc<SqliteStore>) -> Arc<dyn callgate_journal::Store> {
     store
 }
 
+/// `CALLGATE_TEST_READS_FAIL=<file>` (test-hooks builds only; #498): the
+/// journal store's entry reads fail while `<file>` exists, and its writes
+/// go on. A store that cannot be read, apart from an entry that does not
+/// decode, which is a chain that cannot be trusted.
+#[cfg(feature = "test-hooks")]
+fn reads_fail(store: Arc<dyn callgate_journal::Store>) -> Arc<dyn callgate_journal::Store> {
+    match std::env::var_os("CALLGATE_TEST_READS_FAIL") {
+        Some(path) => Arc::new(ReadsFail {
+            inner: store,
+            path: path.into(),
+        }),
+        None => store,
+    }
+}
+
+#[cfg(not(feature = "test-hooks"))]
+fn reads_fail(store: Arc<dyn callgate_journal::Store>) -> Arc<dyn callgate_journal::Store> {
+    store
+}
+
+/// A journal store whose entry reads fail while `path` exists (test-hooks
+/// builds only).
+#[cfg(feature = "test-hooks")]
+struct ReadsFail {
+    inner: Arc<dyn callgate_journal::Store>,
+    path: std::path::PathBuf,
+}
+
+#[cfg(feature = "test-hooks")]
+impl ReadsFail {
+    fn check(&self) -> Result<(), callgate_journal::StoreError> {
+        if self.path.exists() {
+            return Err(callgate_journal::StoreError::new(
+                "the journal cannot be read (CALLGATE_TEST_READS_FAIL)",
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(feature = "test-hooks")]
+#[async_trait::async_trait]
+impl callgate_journal::Store for ReadsFail {
+    async fn append(
+        &self,
+        entries: &[callgate_journal::Entry],
+    ) -> Result<(), callgate_journal::StoreError> {
+        self.inner.append(entries).await
+    }
+
+    async fn entries(
+        &self,
+        run_id: &str,
+    ) -> Result<Vec<callgate_journal::Entry>, callgate_journal::StoreError> {
+        self.check()?;
+        self.inner.entries(run_id).await
+    }
+
+    async fn entries_decoded(
+        &self,
+        run_id: &str,
+    ) -> Result<callgate_journal::DecodedEntries, callgate_journal::StoreError> {
+        self.check()?;
+        self.inner.entries_decoded(run_id).await
+    }
+
+    async fn append_with_results(
+        &self,
+        entries: &[callgate_journal::Entry],
+        results: &[callgate_journal::SealedResult],
+    ) -> Result<(), callgate_journal::StoreError> {
+        self.inner.append_with_results(entries, results).await
+    }
+
+    async fn append_held(
+        &self,
+        run_id: &str,
+        entries: &[callgate_journal::Entry],
+        results: &[callgate_journal::SealedResult],
+        held: &callgate_journal::Held,
+    ) -> Result<bool, callgate_journal::StoreError> {
+        self.inner.append_held(run_id, entries, results, held).await
+    }
+
+    async fn sealed_result(
+        &self,
+        run_id: &str,
+        sequence: u64,
+    ) -> Result<Option<Vec<u8>>, callgate_journal::StoreError> {
+        self.inner.sealed_result(run_id, sequence).await
+    }
+
+    async fn close(&self) {
+        self.inner.close().await;
+    }
+}
+
 /// A journal store whose every write waits 2 s first (test-hooks builds
 /// only).
 #[cfg(feature = "test-hooks")]
@@ -957,6 +1469,13 @@ impl callgate_journal::Store for SlowJournal {
         self.0.entries(run_id).await
     }
 
+    async fn entries_decoded(
+        &self,
+        run_id: &str,
+    ) -> Result<callgate_journal::DecodedEntries, callgate_journal::StoreError> {
+        self.0.entries_decoded(run_id).await
+    }
+
     async fn append_with_results(
         &self,
         entries: &[callgate_journal::Entry],
@@ -964,6 +1483,17 @@ impl callgate_journal::Store for SlowJournal {
     ) -> Result<(), callgate_journal::StoreError> {
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
         self.0.append_with_results(entries, results).await
+    }
+
+    async fn append_held(
+        &self,
+        run_id: &str,
+        entries: &[callgate_journal::Entry],
+        results: &[callgate_journal::SealedResult],
+        held: &callgate_journal::Held,
+    ) -> Result<bool, callgate_journal::StoreError> {
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        self.0.append_held(run_id, entries, results, held).await
     }
 
     async fn sealed_result(
@@ -1051,6 +1581,75 @@ mod tests {
         }
     }
 
+    /// R3 of the architect's read of #562: a start that fails after the
+    /// approval callback's listener started stops it before the error
+    /// returns, so a library caller of `serve`'s start is left with nothing
+    /// listening. The start fails at the schema worker, which comes after
+    /// the listener, with a schema worker path that does not exist.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ops_441_a_start_that_fails_after_the_callback_listens_stops_its_listener() {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let dir = tempfile::tempdir().expect("dir");
+        let listen = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|listener| listener.local_addr())
+            .expect("a free port");
+        let key = STANDARD.encode([5u8; 32]);
+        let secrets = dir.path().join("secrets.toml");
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .mode(0o600)
+            .open(&secrets)
+            .expect("secrets file");
+        write!(
+            file,
+            "\"{APPROVAL_KEY_SECRET}\" = \"{key}\"\n\"{RESUME_KEY_SECRET}\" = \"{key}\"\n\
+             \"{RESULT_KEY_SECRET}\" = \"{key}\"\n\"approvals-callback\" = \"cb-secret-441-r3\"\n"
+        )
+        .expect("write secrets");
+        drop(file);
+        let text = format!(
+            "version = 1\n\n[expose]\nmode = \"code\"\n\n[journal]\nstore = {journal:?}\n\n\
+             [secrets]\nbackend = \"file\"\nfile = {secrets:?}\n\n[approvals]\n\
+             channels = [\"mcp\", \"callback\"]\n\n[approvals.callback]\n\
+             url = \"http://127.0.0.1:9/approvals\"\nlisten = \"{listen}\"\n\
+             secret = \"secret:approvals-callback\"\n",
+            journal = format!("sqlite:{}", dir.path().join("journal.db").display()),
+            secrets = secrets.display().to_string(),
+        );
+        let config = dir.path().join("callgate.toml");
+        let loaded = crate::config::load(&config, text.as_bytes()).expect("a valid config");
+        let steps = Steps::new();
+        let opened = open(
+            loaded,
+            Redaction::default(),
+            dir.path().join("no-such-callgate-schema-worker"),
+            &steps,
+        )
+        .await;
+        let Err(error) = opened else {
+            panic!("the start did not fail at the schema worker");
+        };
+        assert!(error.to_string().contains("schema worker"), "{error}");
+        // Nothing listens on the callback's address any more.
+        let free_by = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            match tokio::net::TcpListener::bind(listen).await {
+                Ok(_) => break,
+                Err(bound) => {
+                    assert!(
+                        std::time::Instant::now() < free_by,
+                        "the callback still listens on {listen} after the start failed: {bound}"
+                    );
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            }
+        }
+    }
+
     /// data.md: a missing key is generated once and then reused, so MACs
     /// stay the same across restarts.
     #[tokio::test]
@@ -1124,5 +1723,30 @@ mod tests {
         let error = decode_mac_key(&short).expect_err("16 bytes");
         assert!(!error.to_string().contains(&short), "{error}");
         assert!(decode_mac_key("not base64!").is_err());
+    }
+
+    /// F10 of the review of #372: a worker's path is the variable's, else
+    /// the binary beside callgate's own; when callgate cannot find its own,
+    /// it is an error naming the variable, never a bare name the working
+    /// directory would resolve.
+    #[test]
+    fn gat_002_a_worker_is_never_found_by_a_bare_name() {
+        let name = "callgate-schema-worker";
+        let env = "CALLGATE_SCHEMA_WORKER";
+        assert_eq!(
+            beside(
+                Some("/opt/w".into()),
+                Err(std::io::Error::other("gone")),
+                name,
+                env
+            ),
+            Ok(PathBuf::from("/opt/w"))
+        );
+        let found =
+            beside(None, Ok(PathBuf::from("/usr/bin/callgate")), name, env).expect("beside");
+        assert_eq!(found.parent(), Some(std::path::Path::new("/usr/bin")));
+        let lost =
+            beside(None, Err(std::io::Error::other("gone")), name, env).expect_err("no bare name");
+        assert!(lost.contains(env), "{lost}");
     }
 }

@@ -54,13 +54,20 @@ pub(crate) async fn once<H: ClientHandler>(
     client: &RunningService<RoleClient, H>,
     params: CallToolRequestParams,
 ) -> CallToolResponse {
-    tokio::time::timeout(
-        std::time::Duration::from_secs(60),
-        client.peer().call_tool_once(params),
-    )
-    .await
-    .expect("an answer in time")
-    .expect("a tools/call answer")
+    once_within(client, params, std::time::Duration::from_secs(60)).await
+}
+
+/// [`once`] with its own bound, for a call whose work grows with the test's
+/// size (#497): the bound only stops a hang.
+pub(crate) async fn once_within<H: ClientHandler>(
+    client: &RunningService<RoleClient, H>,
+    params: CallToolRequestParams,
+    limit: std::time::Duration,
+) -> CallToolResponse {
+    tokio::time::timeout(limit, client.peer().call_tool_once(params))
+        .await
+        .expect("an answer in time")
+        .expect("a tools/call answer")
 }
 
 pub(crate) fn input_required(response: CallToolResponse) -> InputRequiredResult {
@@ -166,6 +173,42 @@ async fn app_005_a_2026_client_answers_input_required_and_the_call_is_made_once(
     assert_eq!(approvals.len(), 1, "{approvals:?}");
     assert_eq!(approvals[0]["channel"], "mcp", "{approvals:?}");
     assert_eq!(approvals[0]["approver"], "local", "{approvals:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tru_003_a_request_state_over_2048_characters_is_invalid_answer() {
+    // N2 of the design review of #370: a `requestState` longer than
+    // `MAX_REQUEST_STATE_CHARS` (2,048) is refused before it is decoded. A
+    // state callgate wrote, padded past the bound, gets `invalid_answer`,
+    // makes no call, and leaves the request waiting: the retry with the
+    // state as written is answered as usual, and the call is made once.
+    let setup = Setup::new("channels = [\"mcp\"]\ntimeout = \"60s\"", "");
+    let (child, client) = setup
+        .serve_with(answering_client(), Revision::V2026_07_28)
+        .await;
+    let asked = input_required(once(&client, refund()).await);
+    let (_, state) = the_request(&asked);
+    let padded = format!("{state}{}", "A".repeat(2_049 - state.len().min(2_048)));
+    assert!(
+        padded.len() > callgate::MAX_REQUEST_STATE_CHARS,
+        "{}",
+        padded.len()
+    );
+
+    let refused = complete(once(&client, retry(refund(), &padded, approve())).await);
+    assert_eq!(
+        code(&refused).as_deref(),
+        Some("invalid_answer"),
+        "{refused:?}"
+    );
+    assert_eq!(setup.received("refund"), 0, "made on a refused state");
+    setup.one_pending().await;
+
+    let result = complete(once(&client, retry(refund(), &state, approve())).await);
+    assert_ne!(result.is_error, Some(true), "{result:?}");
+    assert_eq!(texts(&result), "refunded");
+    assert_eq!(setup.received("refund"), 1, "made once");
+    stop(child, client).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

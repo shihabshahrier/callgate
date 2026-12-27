@@ -3,6 +3,7 @@
 //!
 //! The API these tests expect is listed in the pull request description.
 
+mod batch;
 mod catalog;
 mod framing;
 mod handshake;
@@ -10,4 +11,5 @@ mod round_trip;
 mod schema;
 mod strategies;
 mod text;
+mod tokens;
 mod wire;

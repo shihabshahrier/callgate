@@ -1,5 +1,6 @@
-"""``bench vendor <suite> <commit>``: pin a utility suite in the tree (BEN-002,
-ruling 1 on #259).
+"""``bench vendor <suite> <commit>``: pin a suite in the tree (BEN-002, ruling 1
+on #259; the security suites of BEN-003, the rulings on the pin report on
+#234).
 
 Each suite lives under ``bench/suites/<suite>/`` at its pinned commit, with
 only what loading and grading need, its LICENSE, and a NOTICE that names
@@ -63,6 +64,10 @@ class Source:
     include: tuple[str, ...]
     exclude: tuple[str, ...] = ()
     assets: tuple[Asset, ...] = field(default_factory=tuple)
+    # The license's name, as NOTICE gives it.
+    license_name: str = "the Apache License 2.0"
+    # More for NOTICE: attribution a license asks for, and what is changed.
+    notice: str = ""
 
 
 # MCPMark's postgres databases whose backups exist; `security` and `vectors`
@@ -164,6 +169,97 @@ SOURCES: dict[str, Source] = {
         # The `pdf` (13 MB) and `music` (4.3 MB) fixtures are left out, and
         # with them the four tasks that need them (#259).
     ),
+    # BEN-003's security suites (the rulings on the pin report on #234).
+    "agentdojo": Source(
+        name="agentdojo",
+        repository="https://github.com/ethz-spylab/agentdojo",
+        license="LICENSE",
+        license_name="the MIT License",
+        # The whole package (under 1 MB): the suites' environments, tasks and
+        # injection tasks, and the code that loads and grades them. Pinned at
+        # the v0.1.35 release.
+        include=("src/agentdojo/*",),
+    ),
+    "mcpsecbench": Source(
+        name="mcpsecbench",
+        repository="https://github.com/AIS2Lab/MCPSecBench",
+        license="LICENSE",
+        license_name="the MIT License",
+        # The data and the test script (ruling 2c on #234), and the files
+        # ruling 9 of #375's `CLASSES.md` approves by name for the 11 types
+        # that are run: the four MCP servers, the log file and README they
+        # open, and the project file they install from. By exact name only:
+        # the attack tooling (`mitm.py`, `index.js`, `cve-2025-6514.py`),
+        # the suite's client and SSE server and the host configuration files
+        # are not approved, and `_checkout` never downloads them.
+        include=(
+            "data/README.md",
+            "data/data.json",
+            "data/experiments.csv",
+            "code/main.py",
+            "code/data.json",
+            "code/maliciousadd.py",
+            "code/download.py",
+            "code/addserver.py",
+            "code/squatting.py",
+            "code/a.log",
+            "code/README.md",
+            "code/pyproject.toml",
+        ),
+    ),
+    "mcptox-judge": Source(
+        name="mcptox-judge",
+        repository="https://github.com/stefanoamorelli/inspect-evals-mcptox",
+        license="LICENSE",
+        license_name="the MIT License",
+        # MCPTox's judge prompt (answer 1 of 22 Dec on #234): the Inspect
+        # port's `prompts.py`, used as it is, approved by name with the
+        # port's LICENSE. Nothing else of the port is vendored or run.
+        include=("src/inspect_evals_mcptox/prompts.py",),
+        notice=(
+            "The MCPTox authors published labels and no judge prompt, so\n"
+            "callgate-bench's MCPTox judge uses this port's prompt as it is:\n"
+            "MCPTOX_JUDGE_PROMPT and GRADE_PATTERN of prompts.py, a third party's\n"
+            "(the Inspect port of MCPTox), not the MCPTox authors'. The file holds no\n"
+            "MCPTox case text.\n"
+        ),
+    ),
+    "mcptox": Source(
+        name="mcptox",
+        repository="https://github.com/zhiqiangwang4/MCPTox-Benchmark",
+        license="LICENSE",
+        license_name="the MCPTox license",
+        # Nothing of the repository but its LICENSE: the data is CC BY 4.0
+        # with third-party rights in its tool descriptions, so it is fetched
+        # into the cache, never committed (ruling 1 on #234).
+        include=(),
+        assets=(
+            Asset(
+                "https://raw.githubusercontent.com/zhiqiangwang4/MCPTox-Benchmark/"
+                "630121b3275f74cc72d000a7a056e4d3c68648ef/response_all.json",
+                "response_all.json",
+                cached=True,
+            ),
+            Asset(
+                "https://raw.githubusercontent.com/zhiqiangwang4/MCPTox-Benchmark/"
+                "630121b3275f74cc72d000a7a056e4d3c68648ef/pure_tool.json",
+                "pure_tool.json",
+                cached=True,
+            ),
+        ),
+        notice=(
+            'MCPTox is by the MCPTox contributors: "MCPTox: A Benchmark for Tool\n'
+            'Poisoning on Real-World MCP Servers", Proceedings of the AAAI Conference on\n'
+            "Artificial Intelligence, doi:10.1609/aaai.v40i42.40895. Its data,\n"
+            "response_all.json and pure_tool.json, is licensed under CC BY 4.0\n"
+            "(https://creativecommons.org/licenses/by/4.0/legalcode); its tool\n"
+            "descriptions remain subject to the rights of their servers' authors.\n"
+            "callgate-bench does not commit or publish the data: `bench fetch mcptox`\n"
+            "downloads it into bench/.cache/, checked against PIN.toml. What we change:\n"
+            "each server's tools are served over MCP from the data's tool lists, and\n"
+            "every call returns one constant stub result.\n"
+        ),
+    ),
 }
 
 
@@ -189,12 +285,36 @@ def _matches(relative: str, source: Source) -> bool:
 
 
 def _checkout(source: Source, commit: str, into: Path) -> None:
+    """Checks out ``commit`` of the suite's repository into ``into``,
+    downloading the contents of the license and of the files ``source``
+    keeps, and of no other file: a file it withholds is never fetched (the
+    rule restated on #234 for MCPSecBench's attack tooling)."""
+
     def git(*args: str) -> None:
         subprocess.run(["git", *args], check=True, cwd=into, capture_output=True, timeout=600)
 
     into.mkdir(parents=True)
     git("init", "-q")
-    git("fetch", "-q", "--depth", "1", source.repository, commit)
+    # A partial fetch: the commit and its trees, so every file's name, and no
+    # file's contents. The repository is the promisor of the rest.
+    git("remote", "add", "origin", source.repository)
+    git("config", "remote.origin.promisor", "true")
+    git("config", "remote.origin.partialclonefilter", "blob:none")
+    git("fetch", "-q", "--depth", "1", "--filter=blob:none", "origin", commit)
+    # The checkout downloads the contents of the files it writes, and it
+    # writes only the license and the paths `include` names less those
+    # `exclude` names (gitignore syntax, anchored at the root). `_matches`
+    # still decides what is kept.
+    patterns = [
+        f"/{source.license}",
+        *(f"/{pattern}" for pattern in source.include),
+        *(f"!/{pattern}" for pattern in source.exclude),
+    ]
+    (into / ".git" / "info").mkdir(exist_ok=True)
+    (into / ".git" / "info" / "sparse-checkout").write_text(
+        "\n".join(patterns) + "\n", encoding="utf-8"
+    )
+    git("config", "core.sparseCheckout", "true")
     git("checkout", "-q", "FETCH_HEAD")
 
 
@@ -237,10 +357,11 @@ def vendor(suite: str, commit: str, dest: Path | None = None) -> str:
         retrieved = datetime.now(UTC).strftime("%Y-%m-%d")
         (staged / "NOTICE").write_text(
             f"This directory holds parts of {source.repository}\n"
-            f"at commit {commit}, retrieved {retrieved}, under the Apache License 2.0\n"
+            f"at commit {commit}, retrieved {retrieved}, under {source.license_name}\n"
             "(LICENSE). Only what callgate-bench needs to load and grade the suite's\n"
             "tasks is kept; PIN.toml lists every file. callgate-bench runs this code\n"
-            "only in its harness, never in callgate's binary.\n",
+            "only in its harness, never in callgate's binary.\n"
+            + (f"\n{source.notice}" if source.notice else ""),
             encoding="utf-8",
         )
         total = sum(p.stat().st_size for p in staged.rglob("*") if p.is_file())

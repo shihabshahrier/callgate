@@ -12,16 +12,19 @@ rust-version = "1.99"
 [workspace.dependencies]
 # Workspace crates. Dependency direction (docs/architecture/overview.md):
 # proto <- policy <- gate <- (catalog, journal, secrets, exec, mcp) <- callgate <- cli.
-# The worker depends only on proto.
+# The worker depends only on proto and confine; so does the type checker.
 callgate = { path = "crates/callgate", version = "0.0.1" }
 callgate-catalog = { path = "crates/callgate-catalog", version = "0.0.1" }
+callgate-confine = { path = "crates/callgate-confine", version = "0.0.1" }
 callgate-exec = { path = "crates/callgate-exec", version = "0.0.1" }
 callgate-gate = { path = "crates/callgate-gate", version = "0.0.1" }
 callgate-journal = { path = "crates/callgate-journal", version = "0.0.1" }
 callgate-mcp = { path = "crates/callgate-mcp", version = "0.0.1" }
 callgate-policy = { path = "crates/callgate-policy", version = "0.0.1" }
 callgate-proto = { path = "crates/callgate-proto", version = "0.0.1" }
+callgate-schema = { path = "crates/callgate-schema", version = "0.0.1" }
 callgate-secrets = { path = "crates/callgate-secrets", version = "0.0.1" }
+callgate-typecheck = { path = "crates/callgate-typecheck", version = "0.0.1" }
 callgate-worker = { path = "crates/callgate-worker", version = "0.0.1" }
 
 # External crates. Each one arrives with the feature that needs it.
@@ -48,7 +51,7 @@ rpassword = "7.5.4"
 fs4 = { version = "1.1.0", default-features = false }
 # Output-schema validation (ADR-012): no remote or file `$ref` resolution, and
 # numbers as the workspace's arbitrary-precision serde_json holds them.
-jsonschema = { version = "0.60.2", default-features = false, features = ["arbitrary-precision"] }
+jsonschema = { version = "0.65.0", default-features = false, features = ["arbitrary-precision"] }
 base64 = "0.23.1"
 # Operating-system randomness: run ids and the journal MAC key (EXP-003).
 getrandom = "0.4.3"
@@ -58,7 +61,7 @@ getrandom = "0.4.3"
 chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["alloc", "zeroize"] }
 # Times in `callgate runs` (JRN-002): RFC 3339 in and out. Already in the
 # tree through Monty, with these features.
-jiff = { version = "0.2.38", default-features = false, features = ["std"] }
+jiff = { version = "1.0.3", default-features = false, features = ["std"] }
 # General Category and Default_Ignorable_Code_Point for the fail-safe view of
 # untrusted text (R7.3 on #241). Already in the tree through url and Monty.
 icu_properties = "2.4.0"
@@ -109,14 +112,39 @@ tracing = { version = "0.1.44", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["std", "registry", "fmt", "ansi", "env-filter"] }
 clap = "4.6.7"
 toml = { version = "1.1.8", default-features = false, features = ["std", "parse"] }
+# Protected paths compare NFKC-folded text (#297, the ruling on #309).
+unicode-ident = "1.0.27"
+unicode-normalization = "0.1.26"
 
 # The Tier 0 Python interpreter in the worker (EXE-002; runtime.md, ADR-006).
-monty = { version = "1.4.0", default-features = false }
-monty-types = { version = "1.4.0", default-features = false }
+# Exactly 1.7.0 (#228 step 2; the ruling of 2026-11-25): EXE-005's type
+# checker, `monty-type-checking` 1.7.0, pins `monty-types =1.7.0`, and the
+# checker and the runtime must agree on semantics. 1.5.0's checker built
+# only against salsa 0.28.2, which has RUSTSEC-2026-0308 (a use-after-free);
+# 1.7.0's builds against 0.28.5, the fixed release. A Monty upgrade moves
+# monty, monty-types, monty-alloc, monty-type-checking, the salsa pins and
+# the ruff pins below together (ADR-013).
+monty = { version = "=1.7.0", default-features = false }
+monty-types = { version = "=1.7.0", default-features = false }
+# EXE-005's type checker (`callgate-typecheck`; #228): `ty`, as Monty embeds
+# it, at Monty's version, with its typeshed built in.
+monty-type-checking = { version = "=1.7.0", default-features = false }
+# `monty-type-checking` 1.7.0 asks for salsa 0.28.5, but its `ty` 0.0.21
+# does not build against 0.28.6 (`cycle_initial` takes a fourth argument),
+# so the three salsa crates are pinned at 0.28.5 for the checker alone.
+# 0.28.5 is the first release without RUSTSEC-2026-0308.
+salsa = { version = "=0.28.5", default-features = false }
+salsa-macros = "=0.28.5"
+salsa-macro-rules = "=0.28.5"
+# A stack of a named size on a confined process's main thread, allocated
+# before it is confined: the worker's (#495) and the type checker's (ruling
+# 8044945570 on #251). Already in the lockfile, through the parser's
+# `stacker` feature.
+stacker = "0.1.25"
 # Integers of any size between JSON and the interpreter (the worker).
 num-bigint = "0.4.8"
 # The worker's global allocator, so Monty's memory limit holds (EXE-003).
-monty-alloc = { version = "1.4.0", default-features = false }
+monty-alloc = { version = "=1.7.0", default-features = false }
 # Worker confinement on Linux (ADR-007): a seccomp allowlist and Landlock
 # deny-all.
 seccompiler = { version = "0.5.0", default-features = false }
@@ -134,10 +162,14 @@ proptest = "1.12.0"
 rstest = "0.28.0"
 # Python's parser, pinned to the version Monty uses (ADR-013): the catalog's
 # tests check that generated stubs parse and define what they should
-# (TYP-001). Internal Astral crates, so exact versions.
-ruff_python_ast = "=0.0.14"
-ruff_python_parser = "=0.0.14"
-ruff_text_size = "=0.0.14"
+# (TYP-001), and the plan extractor parses scripts with it (APP-001).
+# Internal Astral crates, so exact versions. `stacker` grows the parser's
+# stack on the heap where a script recurses it deep (#486): named here, so
+# every crate that parses a script has it, not only those that build with
+# Monty.
+ruff_python_ast = "=0.0.21"
+ruff_python_parser = { version = "=0.0.21", features = ["stacker"] }
+ruff_text_size = "=0.0.21"
 # A descriptor without close-on-exec, for the sandbox test that a worker
 # inherits only stdin, stdout and stderr (EXE-002). Already in the lockfile.
 rustix = { version = "1.1.6", default-features = false, features = ["std"] }
@@ -173,4 +205,12 @@ opt-level = 3
 opt-level = 3
 
 [profile.dev.package.poly1305]
+opt-level = 3
+
+# The catalog's search is optimized in test builds too, for the same reason:
+# DIS-001's budget test (p99 under 5 ms over 5,000 tools) runs on every pull
+# request (#415), and a debug build of the search takes about 6 ms, every
+# batch alike, on a quiet box. Its index and scoring are the crate's own
+# code, with std's generic `HashMap` compiled in it.
+[profile.dev.package.callgate-catalog]
 opt-level = 3

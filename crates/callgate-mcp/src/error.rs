@@ -33,6 +33,17 @@ impl DispatchError {
         }
     }
 
+    /// A request to `server` once the dispatcher's shutdown has begun
+    /// (#383, criterion 7): no server starts and no lease is given, so
+    /// nothing was sent.
+    pub fn stopping(server: &str) -> Self {
+        Self::new(
+            "stopping",
+            Some(server),
+            "callgate is stopping, so it starts no server and sends nothing",
+        )
+    }
+
     /// `server` redirected to `url`, which its `[servers]` lists do not admit
     /// (CON-006).
     pub(crate) fn not_allowed(server: &str, url: &str) -> Self {

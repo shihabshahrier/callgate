@@ -1,6 +1,83 @@
 # List prices in USD per million tokens, for the models this directory's
-# rounds use. Source: Anthropic's pricing page
-# (https://platform.claude.com/docs/en/about-claude/pricing), 2026-11-03.
-[anthropic.claude-sonnet-5-5]
+# rounds use. Source: Anthropic's models overview and pricing page
+# (https://platform.claude.com/docs/en/about-claude/pricing), read
+# 2026-12-23 21:04 UTC, cache prices included: a five-minute cache write,
+# the only one the harness asks for, and a cache hit (M5 of the review of
+# #450). The main model is Claude Sonnet 5.6 (the owner's models, ruled on
+# #12, 8008786706).
+[anthropic.claude-sonnet-5-6]
 input_usd_per_mtok = 2.0
 output_usd_per_mtok = 10.0
+cache_write_usd_per_mtok = 2.5
+cache_read_usd_per_mtok = 0.1
+
+# The latest Opus, sampled (8008786706 on #12); same source and date.
+[anthropic.claude-opus-5-6]
+input_usd_per_mtok = 4.0
+output_usd_per_mtok = 20.0
+cache_write_usd_per_mtok = 5.0
+cache_read_usd_per_mtok = 0.2
+
+# The latest Haiku, sampled (8008786706 on #12); same source and date. Haiku
+# 5.5 is priced by prompt length; these are its prices over 100,000 tokens,
+# so the count can be above the bill and never below it (ruling 3 of
+# 8008871436 on #12).
+[anthropic.claude-haiku-5-5]
+input_usd_per_mtok = 0.5
+output_usd_per_mtok = 2.5
+cache_write_usd_per_mtok = 0.625
+cache_read_usd_per_mtok = 0.05
+
+# The open models: the one ruled on #12 (qwen), and the four of the
+# owner's list (8008786706 on #12), with what "latest" resolved to in
+# OpenRouter's model list on 2026-12-23 at 21:04 UTC (rulings 1 and 2 of
+# 8008871436): DeepSeek's newest flash and pro, GLM's newest model with
+# published weights and its newest flash. Through OpenRouter (provider openai-compatible, base_url
+# https://openrouter.ai/api/v1), each pinned to its maker's own endpoint
+# (the pins ruling on #12, 8031904109): qwen on Alibaba, both DeepSeek
+# models on DeepSeek, both GLM models on Z.AI (tagged z-ai/fp8).
+#
+# Source: OpenRouter's endpoint list for each model
+# (https://openrouter.ai/api/v1/models/<id>/endpoints, the maker's
+# endpoint's pricing.prompt and pricing.completion, per token, here per
+# million), read 2026-12-24 at 11:47:48 UTC. No caching is counted (the
+# same ruling): a token the endpoint caches is priced as plain input,
+# written or read, so the count is never below the bill. The records keep
+# the cached-token counts the responses report. Each block notes the
+# endpoint's own cache-read price, not used here.
+
+# Alibaba (alibaba); its endpoint gives a cache-read price of 0.003 but
+# lists no implicit caching.
+["openai-compatible"."qwen/qwen4-35b-a3b"]
+input_usd_per_mtok = 0.06
+output_usd_per_mtok = 0.36
+cache_write_usd_per_mtok = 0.06
+cache_read_usd_per_mtok = 0.06
+
+# DeepSeek (deepseek); implicit caching, cache read 0.003.
+["openai-compatible"."deepseek/deepseek-v4.1-flash-1214"]
+input_usd_per_mtok = 0.15
+output_usd_per_mtok = 0.60
+cache_write_usd_per_mtok = 0.15
+cache_read_usd_per_mtok = 0.15
+
+# DeepSeek (deepseek); implicit caching, cache read 0.022.
+["openai-compatible"."deepseek/deepseek-v4-pro-0813"]
+input_usd_per_mtok = 0.66
+output_usd_per_mtok = 1.98
+cache_write_usd_per_mtok = 0.66
+cache_read_usd_per_mtok = 0.66
+
+# Z.AI (z-ai/fp8); implicit caching, cache read 0.26.
+["openai-compatible"."z-ai/glm-5.4"]
+input_usd_per_mtok = 1.40
+output_usd_per_mtok = 4.40
+cache_write_usd_per_mtok = 1.40
+cache_read_usd_per_mtok = 1.40
+
+# Z.AI (z-ai/fp8); implicit caching, cache read 0.03.
+["openai-compatible"."z-ai/glm-5.3-flash"]
+input_usd_per_mtok = 0.15
+output_usd_per_mtok = 0.50
+cache_write_usd_per_mtok = 0.15
+cache_read_usd_per_mtok = 0.15

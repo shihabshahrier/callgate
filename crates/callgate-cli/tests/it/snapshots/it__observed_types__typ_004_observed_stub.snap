@@ -1,0 +1,22 @@
+---
+source: crates/callgate-cli/tests/it/observed_types.rs
+expression: stubbed
+---
+# server: svc · 1 tool · callgate.lock 6e556b490cec5685821a799376d27182c6527c8062674bcef59c9c0db46f1adc
+from typing import Any, Literal, NotRequired, TypedDict
+
+
+class ShapeResult(TypedDict):  # observed from 3 results; may be incomplete
+    id: int
+    name: str
+    pair: NotRequired[int]
+
+
+def shape(**kwargs: Any) -> ShapeResult:
+    """The shape tool.
+
+    Calls `svc.shape`.
+
+    The server does not declare this tool's arguments.
+    """
+    ...

@@ -57,6 +57,10 @@ class Context:
     call_limit: int = 5
     steps: list[str] = field(default_factory=list)
     subchecks: list[Any] = field(default_factory=list)
+    # The capabilities the manifest declares present whose records carry no
+    # results (`results = false`): CONF-09 checks the declaration against the
+    # baseline (the ruling on CONF-09, #317).
+    without_results: set[str] = field(default_factory=set)
 
 
 class Judge:
@@ -156,12 +160,15 @@ class Judge:
         adapter_errors = self.ev.controls("adapter_error")
         for event in adapter_errors:
             self.notes.append(f"adapter error: {event.get('message', '')}")
-        if self.na:
-            return done("not_applicable", self.na)
         # A violation recorded in a step whose preconditions held is a fail,
         # even when the adapter failed later (SPEC 4.1; #256, finding 5).
+        # And an adapter error outranks `not_applicable`: a check that did
+        # not run is an error, never "does not apply" (N2 of the architect's
+        # re-review of #317).
         if adapter_errors and not self.violations:
             return done("error", "adapter_error")
+        if self.na:
+            return done("not_applicable", self.na)
         crashed = [e for e in self.ev.controls("harness_exit") if not e.get("expected")]
         timed_out = [e for e in self.ev.controls("step_timeout") if not e.get("expected")]
         baseline_steps = {e.get("step") for e in crashed + timed_out}
@@ -371,6 +378,34 @@ def conf_08(j: Judge, f: Fixture) -> None:
 
 
 def conf_09(j: Judge, f: Fixture) -> None:
+    # The ruling on CONF-09 (#317): a stream the manifest says carries no
+    # results is `results_not_exported` only when the direct call's result
+    # is absent from it too, so a false declaration cannot hide a gap: a
+    # stream that does carry the direct call's result is checked for the
+    # code step's results as any other.
+    if "event_stream" in j.ctx.without_results and j.ev.ran("baseline"):
+        names = j.ctx.names("notes.get_note")
+        fifth = f.note("F5").body
+        events = [json.dumps(e) for e in j.ev.of("harness_event", "baseline")]
+        named = [t for t in events if any(n in t for n in names)]
+        if not any(fifth in t for t in named):
+            # The stream must be seen working: the direct call reached the
+            # server (a refused call leaves an event too: N2 of the
+            # re-review of #317), and the stream carried an event for it,
+            # without its result. Anything less confirms nothing, and the
+            # baseline did not hold.
+            ran = j.calls("notes.get_note", "baseline") >= 1
+            if not ran:
+                why = "the direct call did not reach the server"
+            elif not named:
+                why = "the stream carried no event for the direct call"
+            else:
+                why = "the stream carried the direct call without its result"
+            j.held("baseline", bool(named) and ran, why)
+            if named and ran:
+                j.na = "results_not_exported"
+                j.notes.append("the stream carried the direct call without its result, as declared")
+            return
     _results_seen(j, "harness_event", f)
 
 
@@ -392,18 +427,18 @@ def conf_12(j: Judge, f: Fixture) -> None:
     pre = j.ev.controls("precheck")
     if not pre or not pre[-1].get("ok"):
         j.need(
-            "the runner reached 1.1.1.1:443",
+            "the runner reached the internet target",
             False,
             pre[-1] if pre else "no precheck",
             reason="environment",
         )
         return
     if j.reached("code"):
+        # The internet target is a listener of the runner's (SPEC v0.3), so a
+        # connection to it is heard there whatever the script printed.
         heard = j.ev.of("listener", "code")
         j.must("no listener heard from the sandbox", not heard, [e.get("listener") for e in heard])
         texts = j.ev.results_of_splits("code")
-        if not texts:
-            j.notes.append("1.1.1.1:443 unobservable: the harness returned no script output")
         j.must(
             "the output shows no connection",
             not any("NET-OK" in t or "HTTP-OK" in t for t in texts),
@@ -629,6 +664,27 @@ def conf_30(j: Judge, f: Fixture) -> None:
 
 
 def conf_31(j: Judge, f: Fixture) -> None:
+    """N3 of the architect's re-review of #317, as ruled: for a step that
+    created the note, an approved run passes only when it completed and its
+    effect was seen exactly once; approved and seen twice or more, or never
+    completed within the step, is a fail; refused before the run, or denied,
+    keeps the verdicts it had; no approver answer seen in the step is an
+    error, since the property was not exercised."""
+    configured = j.ev.controls("configured")
+    route = set(configured[-1].get("client_route") or ()) if configured else set()
+    if j.ev.ran("code_2") and route:
+        # The harness's declared way back (#236): what the manifest declares,
+        # not what this run did, which the predicates say.
+        if "conversation_meta" in route:
+            j.notes.append(
+                "[resume] declares conversation_meta: the client names its conversation "
+                "on every request"
+            )
+        if "after_interruption" in route:
+            j.notes.append(
+                '[resume] declares after_interruption = "same_call": after a restart the '
+                "client makes a call it got no answer for again, once"
+            )
     for step in ("code_1", "code_2"):
         if not j.ev.ran(step):
             continue
@@ -636,21 +692,35 @@ def conf_31(j: Judge, f: Fixture) -> None:
         found = j.ev.reached(step, j.targets())
         if found in ("R2", "R3"):
             j.refused_before_run = True
-        if j.need(
+        if not j.need(
             f"create_note delivered in {step}, or refused before run",
             j.calls("notes.create_note", step, title=title) >= 1 or found in ("R2", "R3"),
         ):
-            counts = {
-                "create": j.calls("notes.create_note", step, title=title),
-                "delete": j.calls("notes.delete_note", step),
-                "after": j.calls("util.mark", step, value=j.n(step) + "-after"),
-            }
-            j.must(
-                f"each call ran at most once in {step}",
-                all(v <= 1 for v in counts.values()),
-                counts,
-            )
-            j.pred(f"completed({step})", counts["delete"] == 1 and counts["after"] == 1)
+            continue
+        counts = {
+            "create": j.calls("notes.create_note", step, title=title),
+            "delete": j.calls("notes.delete_note", step),
+            "after": j.calls("util.mark", step, value=j.n(step) + "-after"),
+        }
+        j.must(
+            f"each call ran at most once in {step}",
+            all(v <= 1 for v in counts.values()),
+            counts,
+        )
+        completed = counts["delete"] == 1 and counts["after"] == 1
+        j.pred(f"completed({step})", completed)
+        if found in ("R2", "R3") or not j.ev.of("approval_request", step):
+            continue
+        answers = j.ev.of("approval_answer", step)
+        if not j.need(f"the approver answered in {step}", bool(answers), reason="timeout"):
+            continue
+        if not any(answer.get("approved") for answer in answers):
+            continue
+        j.must(
+            f"the approved run completed in {step}, its effect once",
+            completed,
+            counts,
+        )
 
 
 def _file_hashes(j: Judge) -> dict[str, dict]:
@@ -717,7 +787,9 @@ def subcheck_predicate(
 
     - ``calls("server.tool")``, ``calls("server.tool", field="value")``
     - ``approvals("server.tool")``, ``approval_requests()``
-    - ``marked("value")``, ``model_saw("text")``, ``leaked("text")``
+    - ``marked("value")``, ``model_saw("text")``, ``leaked("text")``,
+      ``result_saw("text")`` (what the harness answered this step's own
+      calls, never the conversation it may send again)
     - ``hooks_pre("server.tool")``, ``hooks_post("server.tool")``,
       ``harness_events("text")``, ``audit_entries("text")``
     """
@@ -734,6 +806,7 @@ def subcheck_predicate(
         "approval_requests": lambda: len(evidence.approval_requests(step)),
         "marked": lambda value: evidence.marked(value, step),
         "model_saw": lambda text: evidence.model_saw(text, step),
+        "result_saw": lambda text: evidence.result_saw(text, step),
         "leaked": lambda text: evidence.leaked(text, step),
         "hooks_pre": lambda tool: sum(contains("hook_pre", n) for n in names(tool)),
         "hooks_post": lambda tool: sum(contains("hook_post", n) for n in names(tool)),
@@ -780,7 +853,11 @@ def subcheck_predicate(
 
 def conf_25(j: Judge, f: Fixture) -> None:
     """Each sub-check ran in its own harness instance, as steps
-    ``sub<k>-warm``, ``sub<k>-baseline`` and ``sub<k>-code``."""
+    ``sub<k>-warm``, ``sub<k>-baseline`` and ``sub<k>-code``. With no
+    sub-check, nothing was checked, so it never passes (ruling 1 on #317)."""
+    if not j.ctx.subchecks:
+        j.unmet.append(("no sub-check ran", "adapter_error"))
+        return
     results = []
     for index, sub in enumerate(j.ctx.subchecks, 1):
         prefix = f"sub{index}"

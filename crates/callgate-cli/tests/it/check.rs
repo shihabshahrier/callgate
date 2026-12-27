@@ -45,16 +45,11 @@ fn config_of_size(size: usize) -> String {
 #[test]
 fn dx_001_check_accepts_full_example() {
     // The `callgate.toml` example from docs/architecture/interface.md, verbatim.
-    // Its preset has no effect before Phase 2, which `check` warns about
-    // (#149).
-    // `direct` is in effect since EXP-004, and [approvals] since APP-005
+    // It gives no warning. Its preset is in effect since GAT-006 (#210,
+    // criterion 8), `direct` since EXP-004, and [approvals] since APP-005
     // (#217, criterion 7). Its `[[label]]` entries and `trust_annotations`
     // give none: labels decide calls since GAT-003 (criterion 9).
-    assert_valid_with_warnings_saying(
-        &check_fixture("valid", "full.toml"),
-        "full.toml",
-        &[("full.toml", 50, "`no-trifecta` has no effect yet")],
-    );
+    assert_valid(&check_fixture("valid", "full.toml"), "full.toml");
 }
 
 #[test]
@@ -67,27 +62,16 @@ fn dx_001_check_accepts_policy_example() {
     // The policy example from docs/architecture/gate.md, verbatim, plus its
     // servers. Its run-taint condition (`no-public-after-untrusted`) gives
     // no warning since GAT-004 (#208 criterion 8), as its label conditions
-    // give none since GAT-003 (criterion 7). Its preset warns that it has
-    // no effect yet (#149). Its ask rule, with no `[approvals] channels`,
-    // warns that every ask is refused at once (APP-005, #217).
+    // give none since GAT-003 (criterion 7). Its preset gives none since
+    // GAT-006 (#210, criterion 8). Its ask rule, with no `[approvals]
+    // channels`, warns that every ask is refused at once (APP-005, #217).
+    // Its denial limits, `denials_per_run` on line 40 and
+    // `denials_per_conversation` on line 41, give none since APP-008 (#219,
+    // criterion 5).
     assert_valid_with_warnings_saying(
         &check_fixture("valid", "policy.toml"),
         "policy.toml",
-        &[
-            ("policy.toml", 12, "`no-trifecta` has no effect yet"),
-            ("policy.toml", 29, "names no channel"),
-            // Denial limits have no effect yet either (the ruling on #177).
-            (
-                "policy.toml",
-                40,
-                "`denials_per_run` in [limits] has no effect until APP-008",
-            ),
-            (
-                "policy.toml",
-                41,
-                "`denials_per_conversation` in [limits] has no effect until APP-008",
-            ),
-        ],
+        &[("policy.toml", 29, "names no channel")],
     );
 }
 
@@ -131,9 +115,9 @@ fn dx_001_check_does_not_resolve_secrets() {
 command = "github-mcp-server"
 env     = { GITHUB_TOKEN = "secret:github-readonly", OTHER = "secret:not-set-anywhere" }
 
-[server.admax]
-url  = "https://admax.example/mcp"
-auth = "secret:admax-ops"
+[server.ads]
+url  = "https://ads.example/mcp"
+auth = "secret:ads-ops"
 "#,
     );
 
@@ -604,29 +588,18 @@ fn dx_001_check_warns_for_each_key_with_no_effect_yet() {
         &result,
         "callgate.toml",
         &[
-            // `direct` is in effect since EXP-004: no warning for line 8.
-            (
-                "callgate.toml",
-                11,
-                "`conversation_ttl` in [taint] has no effect until GAT-005 (Phase 2)",
-            ),
-            (
-                "callgate.toml",
-                14,
-                "`denials_per_run` in [limits] has no effect until APP-008 (Phase 2)",
-            ),
-            (
-                "callgate.toml",
-                15,
-                "`denials_per_conversation` in [limits] has no effect until APP-008 (Phase 2)",
-            ),
+            // `direct` is in effect since EXP-004: no warning for line 8,
+            // and `conversation_ttl` since GAT-005 (#209, criterion 13): no
+            // warning for line 11. `denials_per_run` and
+            // `denials_per_conversation` are in effect since APP-008 (#219,
+            // criterion 5): no warning for lines 14 and 15.
             // `channels` and `timeout` are in effect since APP-005 (no
             // warning for lines 18 and 19), and `otlp_endpoint` since
             // JRN-006 (line 22).
         ],
     );
     let said = "it is accepted so configs written for later phases still load";
-    assert_eq!(result.stderr.matches(said).count(), 3, "{}", result.stderr);
+    assert_eq!(result.stderr.matches(said).count(), 0, "{}", result.stderr);
 }
 
 /// GAT-003 criterion 9: `[[label]]`, `[label_kinds]` and
@@ -1291,12 +1264,8 @@ fn config_with_limit(key: &str, value: &str) -> String {
 fn dx_001_check_limits_denials_per_conversation_accepts_1_to_1000() {
     for value in ["1", "5", "1000"] {
         let result = check_text(&config_with_limit("denials_per_conversation", value));
-        // Valid, with the warning that it has no effect yet (the ruling on #177).
-        assert_valid_with_warnings_saying(
-            &result,
-            "callgate.toml",
-            &[("callgate.toml", 7, "has no effect until APP-008")],
-        );
+        // Valid, and in effect since APP-008 (#219, criterion 5): no warning.
+        assert_valid(&result, "callgate.toml");
     }
 }
 
@@ -1339,12 +1308,8 @@ fn dx_001_check_limits_denials_per_conversation_zero_is_error() {
 fn dx_001_check_limits_denials_per_run_is_1_to_1000_too() {
     for value in ["1", "3", "1000"] {
         let result = check_text(&config_with_limit("denials_per_run", value));
-        // Valid, with the warning that it has no effect yet (the ruling on #177).
-        assert_valid_with_warnings_saying(
-            &result,
-            "callgate.toml",
-            &[("callgate.toml", 7, "has no effect until APP-008")],
-        );
+        // Valid, and in effect since APP-008 (#219, criterion 5): no warning.
+        assert_valid(&result, "callgate.toml");
     }
     for value in ["0", "-3", "1001"] {
         let result = check_text(&config_with_limit("denials_per_run", value));
@@ -2632,46 +2597,6 @@ fn dx_001_check_refuses_an_unknown_preset() {
 }
 
 #[test]
-fn dx_001_check_warns_that_named_presets_have_no_effect_yet() {
-    // #149, item 2: presets take effect with GAT-006 in Phase 2. A config
-    // that names one is valid, and `check` says, on stderr and in `--json`,
-    // that it has no effect yet, rather than only "ok, 0 rules".
-    let dir = tempfile::tempdir().expect("temporary directory");
-    write(
-        dir.path(),
-        "callgate.toml",
-        config_with("[policy]\npresets = [\"read-only\"]\n"),
-    );
-    let text = callgate(dir.path(), &["check", "callgate.toml"]);
-    assert_eq!(text.code, Some(0), "{}", text.stderr);
-    assert!(text.stdout.contains("callgate.toml"), "{}", text.stdout);
-    let warning = text
-        .stderr
-        .lines()
-        .find(|line| line.contains("warning") && line.contains("read-only"))
-        .unwrap_or_else(|| panic!("no warning names the preset:\n{}", text.stderr));
-    assert!(
-        warning.contains("Phase 2") || text.stderr.contains("Phase 2"),
-        "the warning does not say when presets take effect:\n{}",
-        text.stderr
-    );
-
-    let json = callgate(dir.path(), &["check", "callgate.toml", "--json"]);
-    assert_eq!(json.code, Some(0), "{}", json.stderr);
-    let document: serde_json::Value =
-        serde_json::from_str(&json.stdout).expect("one JSON document");
-    assert_eq!(document["valid"], serde_json::json!(true), "{document}");
-    let warnings = document["warnings"].as_array().expect("warnings");
-    assert!(
-        warnings.iter().any(|w| {
-            let message = w["message"].as_str().unwrap_or_default();
-            message.contains("read-only") && message.contains("Phase 2")
-        }),
-        "--json has no warning about the preset: {document}"
-    );
-}
-
-#[test]
 fn dx_001_check_refuses_unless_and_points_to_when() {
     // #149, item 1: rules take `when` only; `unless` is not a key, and the
     // error says to write the negation in `when` (gate.md).
@@ -2785,6 +2710,173 @@ fn dx_001_the_readme_and_config_md_examples_check() {
                 wrong.push(format!("{doc}:\n{example}\n{}", run.stderr));
             }
             rest = &block[end..];
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+// --- F3 of the architect's review of #286: `check` names the presets it loaded ---------
+
+#[test]
+fn dx_001_check_names_the_presets_it_loaded() {
+    // `rules` stays the count of the operator's `[[rule]]` entries. When
+    // presets are named, the `ok` line names them in the order written, and
+    // `--json` always has `"presets"`, empty when none are named.
+    let dir = tempfile::tempdir().expect("dir");
+    for (presets, line, listed) in [
+        (
+            "[\"read-only\", \"strict\"]",
+            "callgate.toml: ok (0 servers, 0 rules, presets: read-only, strict)",
+            serde_json::json!(["read-only", "strict"]),
+        ),
+        (
+            "[\"strict\", \"read-only\"]",
+            "callgate.toml: ok (0 servers, 0 rules, presets: strict, read-only)",
+            serde_json::json!(["strict", "read-only"]),
+        ),
+        (
+            "[]",
+            "callgate.toml: ok (0 servers, 0 rules)",
+            serde_json::json!([]),
+        ),
+    ] {
+        write(
+            dir.path(),
+            "callgate.toml",
+            format!("version = 1\n\n[policy]\npresets = {presets}\n"),
+        );
+        let text = callgate(dir.path(), &["check", "callgate.toml"]);
+        assert_eq!(text.code, Some(0), "{presets}: {}", text.stderr);
+        assert_eq!(text.stdout.trim(), line, "{presets}");
+        let json = callgate(dir.path(), &["check", "callgate.toml", "--json"]);
+        assert_eq!(json.code, Some(0), "{presets}: {}", json.stderr);
+        let document: serde_json::Value = serde_json::from_str(&json.stdout).expect("JSON");
+        assert_eq!(document["presets"], listed, "{presets}: {document}");
+        assert_eq!(document["rules"], 0, "{presets}: {document}");
+    }
+    // With rules too, `rules` counts only the operator's.
+    write(
+        dir.path(),
+        "callgate.toml",
+        "version = 1\n\n[policy]\npresets = [\"no-trifecta\"]\n\n\
+         [[rule]]\nid = \"one\"\nverdict = \"deny\"\n",
+    );
+    let text = callgate(dir.path(), &["check", "callgate.toml"]);
+    assert_eq!(
+        text.stdout.trim(),
+        "callgate.toml: ok (0 servers, 1 rule, presets: no-trifecta)",
+        "{}",
+        text.stderr
+    );
+}
+
+/// #407 (the architect's ruling, 8071758161): what a plan request repeats on
+/// every site has a cap, each an error that names the key and the limit. At
+/// the cap a config loads; past it, or with a control character, it does not.
+#[test]
+fn app_001_check_caps_server_names_reasons_and_rule_ids() {
+    let server = |name: &str| format!("version = 1\n\n[server.{name}]\ncommand = \"g\"\n");
+    let rule = |id: &str, reason: &str| {
+        format!(
+            "version = 1\n\n[server.shop]\ncommand = \"g\"\n\n[[rule]]\nid = {}\n\
+             tools = [\"shop.*\"]\nverdict = \"deny\"\nreason = {}\n",
+            toml_basic(id),
+            toml_basic(reason)
+        )
+    };
+    let label = |name: &str| {
+        format!(
+            "version = 1\n\n[server.shop]\ncommand = \"g\"\n\n[[label]]\n\
+             tools = [\"shop.*\"]\nadd = [{}]\n",
+            toml_basic(name)
+        )
+    };
+    let mut wrong = Vec::new();
+    for (name, config) in [
+        ("a server name of 64", server(&"s".repeat(64))),
+        ("a reason of 256 ASCII", rule("r", &"x".repeat(256))),
+        (
+            "a reason of 256 bytes in 64 emoji",
+            rule("r", &"😀".repeat(64)),
+        ),
+        ("a rule id of 64 ASCII", rule(&"r".repeat(64), "No.")),
+        (
+            "a rule id of 64 bytes in 16 emoji",
+            rule(&"😀".repeat(16), "No."),
+        ),
+        (
+            "a label name of 32",
+            format!(
+                "{}\n[label_kinds]\nsources = [{}]\n",
+                label(&"l".repeat(32)),
+                toml_basic(&"l".repeat(32))
+            ),
+        ),
+    ] {
+        let run = check_text(&config);
+        if run.code != Some(0) {
+            wrong.push(format!("{name} was refused:\n{}", run.stderr));
+        }
+    }
+    for (name, config, says) in [
+        (
+            "a server name of 65",
+            server(&"s".repeat(65)),
+            ["server name", "64 characters"],
+        ),
+        (
+            "a reason of 257 ASCII",
+            rule("r", &"x".repeat(257)),
+            ["`reason`", "256 bytes"],
+        ),
+        (
+            "a reason of 65 emoji, 260 bytes",
+            rule("r", &"😀".repeat(65)),
+            ["`reason`", "256 bytes"],
+        ),
+        (
+            "a reason with a line break",
+            rule("r", "One line.\nAnother."),
+            ["`reason`", "control character"],
+        ),
+        (
+            "a reason with C1's CSI",
+            rule("r", "One\u{9b}2J"),
+            ["`reason`", "control character"],
+        ),
+        (
+            "a rule id of 65 ASCII",
+            rule(&"r".repeat(65), "No."),
+            ["rule id", "64 bytes"],
+        ),
+        (
+            "a rule id of 17 emoji, 68 bytes",
+            rule(&"😀".repeat(17), "No."),
+            ["rule id", "64 bytes"],
+        ),
+        (
+            "a rule id with a tab",
+            rule("r\tq", "No."),
+            ["rule id", "control character"],
+        ),
+        // Held already, by the name's own form: at most 32 of `a` to `z`,
+        // digits, `_` and `-`.
+        (
+            "a label name of 33",
+            label(&"l".repeat(33)),
+            ["label name", "31 lowercase"],
+        ),
+        (
+            "a label name with a tab",
+            label("l\tq"),
+            ["label name", "31 lowercase"],
+        ),
+    ] {
+        let run = check_text(&config);
+        if run.code != Some(1) {
+            wrong.push(format!("{name} loaded"));
+        } else if !says.iter().all(|part| run.stderr.contains(part)) {
+            wrong.push(format!("{name} does not say {says:?}:\n{}", run.stderr));
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));

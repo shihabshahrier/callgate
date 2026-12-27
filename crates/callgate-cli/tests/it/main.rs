@@ -2,8 +2,11 @@
 //! crate, see docs/engineering/testing.md).
 
 mod approval_answers;
+// APP-005, #428: `arguments_json` in the request body.
+mod approval_arguments_json;
 mod approval_channels;
 mod approval_expiry;
+mod approval_failures;
 mod approval_flows;
 mod approval_key;
 mod approval_mcp;
@@ -14,9 +17,16 @@ mod budgets;
 mod calling_modes;
 mod catalog_cache;
 mod check;
+#[cfg(unix)]
+mod checkpoints;
 mod closed_output;
 mod config_defaults;
 mod conventions;
+mod conversation_taint;
+mod corpus;
+mod decision_ids;
+mod denial_escalation;
+mod direct_waits;
 mod dispatch;
 mod doctor;
 mod downstream_revisions;
@@ -29,6 +39,7 @@ mod idempotency;
 mod init;
 mod isolation;
 mod json_errors;
+mod kept_output_floor;
 mod kept_result_taint;
 mod label_literals;
 mod labels;
@@ -37,19 +48,48 @@ mod message_bound;
 mod meta_tools;
 mod model_errors;
 mod numeric_secrets;
+mod observed_types;
+mod open_schemas;
+mod open_world;
 mod output;
+mod parallel_calls;
 mod passthrough;
+mod phase2_matrix;
 mod pinning;
+mod plan_preview;
+mod plan_wait_denials;
 mod policy_test;
+mod position_redaction;
+mod presets;
 mod progress;
+#[cfg(unix)]
+mod protected_paths;
 mod protocol_version;
 #[cfg(target_os = "linux")]
 mod readme;
 mod redteam;
+mod refused_sites;
+mod renamed_parameters;
+mod repeated_key_paths;
+mod repeated_keys;
+mod replay;
+mod resubmission;
 mod resume_key;
+mod retry_past_wait;
 mod run_taint;
 mod runs;
+mod runs_show_deciders;
+mod runtime_ask;
 mod schema;
+mod schema_serve;
+mod schema_worker;
+mod scoped_grants;
+mod site_markers;
+// Workers' scratch directories (EXE-003, #422).
+#[cfg(unix)]
+mod scratch_dirs;
+// The largest script `execute_code` takes (EXE-003, #486).
+mod script_size;
 mod secrets;
 mod serve;
 mod serve_logs;
@@ -58,10 +98,17 @@ mod server_lists;
 mod server_processes;
 mod size_controls;
 mod smoke;
+mod start_bounds;
+mod stopped_servers;
+mod store_modes;
+mod stub_budget;
 mod support;
 mod telemetry;
 mod time_source;
 mod tool_error_cuts;
 mod tools;
+mod typecheck;
+mod typecheck_confined;
+mod typecheck_valid;
 mod version;
 mod worker_paths;

@@ -51,6 +51,10 @@ class Client:
         if revision not in (V2025, V2026):
             raise ValueError(f"unsupported revision {revision!r}")
         self.revision = revision
+        #: Sent in `_meta` on every request, in either revision: how a
+        #: client names its conversation when its harness declares one
+        #: (`[resume] conversation_meta`, CONF-31, #236).
+        self.extra_meta: dict[str, Any] = {}
         self.on_notification: Callable[[dict], None] | None = None
         self._ids = itertools.count(1)
         self._pending: dict[Any, _Pending] = {}
@@ -88,7 +92,12 @@ class Client:
 
     def request(self, method: str, params: dict | None = None, timeout: float = 300.0) -> dict:
         params = dict(params or {})
-        if self.revision == V2026 and method != "server/discover":
+        if self.extra_meta:
+            params["_meta"] = {**dict(params.get("_meta") or {}), **self.extra_meta}
+        # 2026-07-28: every request carries the client's version and
+        # capabilities in `_meta`, `server/discover` included (callgate's MCP
+        # library refuses a discover without them, #317).
+        if self.revision == V2026:
             meta = dict(params.get("_meta") or {})
             meta[META_VERSION] = V2026
             meta[META_CAPABILITIES] = {}

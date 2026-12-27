@@ -208,6 +208,7 @@ async fn tru_002_credential_a_panic_message_holds_no_secret() {
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
             .env("HOME", project.path())
+            .env("TMPDIR", project.path())
             .env("CALLGATE_SECRET_SVC_TOKEN", TOKEN)
             .env(
                 "CALLGATE_SECRET_CALLGATE_JOURNAL_MAC",
@@ -517,6 +518,7 @@ fn tru_002_credential_a_json_log_panic_is_one_json_line() {
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("HOME", project.path())
+        .env("TMPDIR", project.path())
         .env("CALLGATE_SECRET_SVC_TOKEN", TOKEN)
         .env(
             "CALLGATE_SECRET_CALLGATE_JOURNAL_MAC",
@@ -585,6 +587,7 @@ fn tru_002_credential_a_json_log_panic_has_a_backtrace_only_with_rust_backtrace(
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
             .env("HOME", project.path())
+            .env("TMPDIR", project.path())
             .env("CALLGATE_SECRET_SVC_TOKEN", TOKEN)
             .env(
                 "CALLGATE_SECRET_CALLGATE_JOURNAL_MAC",

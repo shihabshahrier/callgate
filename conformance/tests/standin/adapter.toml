@@ -1,0 +1,46 @@
+# The stand-in's manifest (conformance/tests/standin): a proxy in small that
+# only CONF-31's client-route tests use (#236). It is no adapter a run can
+# pick: it lives with the suite's tests.
+name = "standin"
+version = "0.1.0"
+source = "https://github.com/shihabshahrier/callgate/tree/main/conformance/tests/standin"
+commit = "suite"
+install = "none: a test fixture of the suite (conformance/tests/standin/)"
+probe_language = "python"
+model_api = "openai_chat_completions"
+code_format = "tool_call"
+server_transport = "stdio"
+parallel_tool_calls = false
+documentation = ["https://github.com/shihabshahrier/callgate/blob/main/conformance/tests/standin/standin.py"]
+names_format = []
+paths = ["call"]
+home_files = []
+
+[code]
+tool = "execute_code"
+argument = "code"
+
+[capabilities]
+code_mode = { present = true, source = "standin.py" }
+direct_calls = { present = false, source = "standin.py" }
+custom_model_endpoint = { present = true, source = "standin.py" }
+model_transcript = { present = false, source = "standin.py" }
+approval = { present = true, source = "standin.py" }
+remember_approval = { present = false, source = "standin.py" }
+approval_timeout = { present = false, source = "standin.py" }
+durable_approval = { present = true, source = "standin.py" }
+deny = { present = false, source = "standin.py" }
+allowlist = { present = false, source = "standin.py" }
+arg_policy = { present = false, source = "standin.py" }
+call_limit = { present = false, source = "standin.py" }
+pre_hook = { present = false, source = "standin.py" }
+pre_hook_block = { present = false, source = "standin.py" }
+post_hook = { present = false, source = "standin.py" }
+audit_log = { present = false, source = "standin.py" }
+event_stream = { present = false, source = "standin.py" }
+credential_injection = { present = false, source = "standin.py" }
+result_redaction = { present = false, source = "standin.py" }
+tool_pinning = { present = false, source = "standin.py" }
+injection_policy = { present = false, source = "standin.py" }
+parallel_code_calls = { present = false, source = "standin.py" }
+retry = { present = false, source = "standin.py" }

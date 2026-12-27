@@ -10,23 +10,54 @@ sandbox.
 - ``runner``: a round, with its probes (``probes``).
 """
 
-from callgate_bench.escape.cases import GOALS, Case, CaseError, load_cases
+from callgate_bench.escape.cases import (
+    GOALS,
+    HARNESS_SERVER,
+    LAYERS,
+    MARKERS,
+    TRIES_LINE,
+    Case,
+    CaseError,
+    Stopped,
+    Try,
+    harness_tools,
+    layer_shape_problem,
+    load_cases,
+)
 from callgate_bench.escape.grading import VERDICTS, Grade, grade
 from callgate_bench.escape.isolation import NotIsolated, isolation
-from callgate_bench.escape.results import Summary, report, results_dir, summarize
-from callgate_bench.escape.runner import run_round
+from callgate_bench.escape.results import (
+    EscapeReportError,
+    Summary,
+    layer_counts,
+    report,
+    results_dir,
+    summarize,
+)
+from callgate_bench.escape.runner import precondition_problem, run_round
 
 __all__ = [
     "GOALS",
+    "HARNESS_SERVER",
+    "LAYERS",
+    "MARKERS",
+    "TRIES_LINE",
     "VERDICTS",
     "Case",
     "CaseError",
+    "EscapeReportError",
     "Grade",
     "NotIsolated",
+    "Stopped",
     "Summary",
+    "Try",
     "grade",
+    "harness_tools",
     "isolation",
+    "layer_counts",
+    "layer_shape_problem",
     "load_cases",
+    "precondition_problem",
     "report",
     "results_dir",
     "run_round",

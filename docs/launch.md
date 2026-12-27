@@ -9,11 +9,11 @@ Status: draft v0.1 · 2026-11-01
 | Homebrew | `brew install shahriar-labs/tap/callgate` | Signed release binaries | 3 |
 | Shell installer (macOS, Linux) | `curl -LsSf <release URL>/callgate-installer.sh \| sh` | Signed release binaries | 3 |
 | PowerShell installer (Windows) | `irm <release URL>/callgate-installer.ps1 \| iex` | Signed release binaries | 3 |
-| PyPI launcher | `uvx callgate` / `pip install callgate` (if PyPI refuses the name: `uvx --from callgate-mcp callgate`) | Binary wheels | 3 |
+| PyPI launcher | `uvx --from callgate-mcp callgate` / `pip install callgate-mcp` (PyPI refuses `callgate` beside `call-gate`) | Binary wheels | 3 |
 | npm launcher | `npx callgate` | Root package plus `@shahriar-labs/*` platform packages | 3 |
-| crates.io | `cargo install callgate-cli` (binary); `callgate` (library crate) | Source | 3 |
+| crates.io | `cargo install callgate-cli callgate-schema` (the binaries, both crates at the same version); `callgate` (library crate) | Source | 3 |
 | Docker | `docker run ghcr.io/shahriar-labs/callgate` | Signed image | 3 |
-| Python library | `pip install callgate` (or `callgate-mcp`; import name `callgate` either way) | PyO3 wheels | 4 |
+| Python library | Import name `callgate`. Its PyPI name is decided at Phase 4: PyPI refuses `callgate`, and `callgate-mcp` is the launcher | PyO3 wheels | 4 |
 | npm library | `npm i callgate` (same package, library API) | napi-rs packages | 4 |
 | MCP Registry | listing as a server | — | 3 |
 
@@ -30,13 +30,15 @@ Release mechanics, signing and supply-chain rules: [release.md](engineering/rele
 - Talk to outside teams; recruit 2–3 for the private alpha.
 - Join the MCP Progressive Disclosure working group; share the approach and the conformance check list early, so our conventions can feed the spec instead of competing with it.
 
-### Private alpha (two weeks, after Phase 5's features and before the public launch; D7)
+### Private alpha (two weeks, at the start of Phase 3; D8)
 
 - Any outside teams. BikroyBuddy joins at the integration gate (roadmap D6).
 - Weekly releases; every bug becomes a test first.
 - Exit: no open P0 bugs; quickstart under 60 seconds on clean machines.
 
 ### Public v0.1 (end of Phase 3)
+
+Before the repository is made public: the self-hosted CI runner is removed or restricted to non-fork events, and crash issues are moved to private security advisories (roadmap, Phase 3).
 
 Launch kit, all ready before the day:
 
@@ -46,6 +48,7 @@ Launch kit, all ready before the day:
 4. **Conformance results** for five harnesses, published after maintainers have had two weeks with them.
 5. **Threat model** and security policy.
 6. **Blog post** explaining the gap: code mode works, but calls from code escape the controls teams rely on.
+7. **Advisories clean at the release commit:** `cargo xtask advisories --base ""` passes there, held to every finding whatever the release changed (#343; [release.md](engineering/release.md)).
 
 Where we post:
 

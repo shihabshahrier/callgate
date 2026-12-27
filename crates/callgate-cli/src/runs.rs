@@ -6,7 +6,7 @@
 //! untrusted text.
 
 use std::fmt::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -28,9 +28,10 @@ callgate serve writes it. A run's status is ok, error, denied, waiting (for an
 approval), running (not ended yet), abandoned (not ended, though its wall-time
 limit and a minute have passed: callgate stopped before it could end it),
 interrupted (a run that waited for an approval and went on, past its wall-time
-limit and 30 seconds with no end: resume_run continues it) or expired (its
-approval request expired with nobody answering). A run whose request a person
-denied is denied.
+limit and 30 seconds with no end: resume_run continues it), expired (its
+approval request expired with nobody answering) or closed (one of its approval
+requests is missing from the store, and callgate stopped while it ended the
+run). A run whose request a person denied is denied.
 
 Exit status:
   0  done
@@ -87,6 +88,7 @@ pub(crate) fn command() -> Command {
                             "abandoned",
                             "interrupted",
                             "expired",
+                            "closed",
                         ])
                         .help("Only runs with this status"),
                 )
@@ -189,7 +191,7 @@ pub(crate) fn run(args: &ArgMatches, output: Output) -> ExitCode {
     let result = runtime.block_on(async {
         let (reader, path) = open(args, output).await?;
         let done = match name {
-            "list" => list(&reader, sub, output).await,
+            "list" => list(&reader, sub, output).await.map(|()| ExitCode::SUCCESS),
             _ => show(&reader, sub, output).await,
         };
         // A store error names no file: say which journal it is.
@@ -206,7 +208,7 @@ pub(crate) fn run(args: &ArgMatches, output: Output) -> ExitCode {
         })
     });
     match result {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(failure) => fail(&what, &failure, output),
     }
 }
@@ -225,9 +227,24 @@ fn fail(what: &str, failure: &Failure, output: Output) -> ExitCode {
     ExitCode::FAILURE
 }
 
+/// The file a command that only reads the journal at `path` opens: the
+/// default journal under its old name when only that exists, with a note on
+/// stderr that `serve` will move it (ruling Q6 on #280, on #309). Nothing
+/// is moved. `runs`, `tools diff` and `accept`, and `approvals list` use it.
+pub(crate) fn reading_path(path: &Path, output: Output) -> Result<PathBuf, String> {
+    let reading = callgate::journal_store::for_reading(path)?;
+    if let Some(note) = &reading.note
+        && !output.quiet
+    {
+        err!("note: {}", escape::line(note));
+    }
+    Ok(reading.path)
+}
+
 /// The journal `--store` or the config names, opened read-only, and its path.
 async fn open(args: &ArgMatches, output: Output) -> Result<(Reader, PathBuf), Failure> {
-    let path = journal_path(args, output)?;
+    let (path, config) = journal_path(args, output)?;
+    let path = reading_path(&path, output).map_err(|error| Failure::new(code::IO_ERROR, error))?;
     if !path.exists() {
         return Err(Failure::new(
             code::JOURNAL_MISSING,
@@ -238,13 +255,14 @@ async fn open(args: &ArgMatches, output: Output) -> Result<(Reader, PathBuf), Fa
             ),
         ));
     }
-    let reader = runs::open(&path)
+    let reader = runs::open(&path, config.as_deref())
         .await
         .map_err(|error| Failure::new(code::IO_ERROR, error.to_string()))?;
     Ok((reader, path))
 }
 
-fn journal_path(args: &ArgMatches, output: Output) -> Result<PathBuf, Failure> {
+/// The journal to read, and the config it came from, if any.
+fn journal_path(args: &ArgMatches, output: Output) -> Result<(PathBuf, Option<PathBuf>), Failure> {
     let cwd = std::env::current_dir().map_err(|error| {
         Failure::new(
             code::IO_ERROR,
@@ -253,6 +271,7 @@ fn journal_path(args: &ArgMatches, output: Output) -> Result<PathBuf, Failure> {
     })?;
     if let Some(store) = args.get_one::<String>("store") {
         return config::journal_path(store, &cwd)
+            .map(|path| (path, None))
             .ok_or_else(|| Failure::new(code::JOURNAL_MISSING, "--store must be sqlite:<path>"));
     }
     let flag = args.get_one::<PathBuf>("config").map(PathBuf::as_path);
@@ -260,12 +279,14 @@ fn journal_path(args: &ArgMatches, output: Output) -> Result<PathBuf, Failure> {
         Ok((path, _)) => path,
         // No config: the default journal, as serve would write it.
         Err(_) => {
-            return config::default_journal_path().ok_or_else(|| {
-                Failure::new(
-                    code::JOURNAL_MISSING,
-                    "no config and no user data directory: pass --store sqlite:<path>",
-                )
-            });
+            return config::default_journal_path()
+                .map(|path| (path, None))
+                .ok_or_else(|| {
+                    Failure::new(
+                        code::JOURNAL_MISSING,
+                        "no config and no user data directory: pass --store sqlite:<path>",
+                    )
+                });
         }
     };
     let name = path.display().to_string();
@@ -278,12 +299,13 @@ fn journal_path(args: &ArgMatches, output: Output) -> Result<PathBuf, Failure> {
             format!("{name} is not a valid config; pass --store to read a journal anyway"),
         )
     })?;
-    loaded.journal.path.ok_or_else(|| {
+    let journal = loaded.journal.path.ok_or_else(|| {
         Failure::new(
             code::JOURNAL_MISSING,
             format!("{name} names no journal, and no user data directory is known"),
         )
-    })
+    })?;
+    Ok((journal, Some(path)))
 }
 
 async fn list(reader: &Reader, args: &ArgMatches, output: Output) -> Result<(), Failure> {
@@ -398,7 +420,9 @@ fn indented(text: &str) -> String {
     out
 }
 
-async fn show(reader: &Reader, args: &ArgMatches, output: Output) -> Result<(), Failure> {
+/// `callgate runs show`: prints the run, marked when its journal does not
+/// verify, which is exit 1 (#425).
+async fn show(reader: &Reader, args: &ArgMatches, output: Output) -> Result<ExitCode, Failure> {
     let prefix = args.get_one::<String>("id").expect("clap requires an id");
     let id = match runs::find(reader, prefix)
         .await
@@ -422,28 +446,141 @@ async fn show(reader: &Reader, args: &ArgMatches, output: Output) -> Result<(), 
             return Err(Failure::new(code::AMBIGUOUS_RUN, message));
         }
     };
-    let detail = runs::show(reader, &id, now_ms())
+    let Some(detail) = runs::show(reader, &id, now_ms())
         .await
         .map_err(|error| Failure::new(code::IO_ERROR, error.to_string()))?
-        .ok_or_else(|| {
-            Failure::new(
+    else {
+        // A grant's revocation is a chain of its own, keyed by the grant's
+        // id (F9 of the review of #289). Any other id with entries is a
+        // run's, whatever they now say (#425).
+        let (revoked, chain) = runs::revocation(reader, &id)
+            .await
+            .map_err(|error| Failure::new(code::IO_ERROR, error.to_string()))?;
+        if revoked.is_none() && chain.broken.is_none() {
+            return Err(Failure::new(
                 code::RUN_NOT_FOUND,
                 format!("run `{}` has no entries", escape::line(&id)),
-            )
-        })?;
+            ));
+        }
+        if output.json {
+            outln!(
+                "{}",
+                escape::json(
+                    &json!({"grant_id": id, "revoked": revoked, "chain": chain.json()}).to_string()
+                )
+            );
+        } else if !output.quiet {
+            out!("{}", marked(&format!("grant {id}"), &chain));
+            outln!("grant    {}", escape::line(&id));
+            match &revoked {
+                Some(revoked) => outln!(
+                    "revoked  by {} at {}",
+                    escape::line(revoked["revoker"].as_str().unwrap_or("-")),
+                    escape::line(revoked["at"].as_str().unwrap_or("-")),
+                ),
+                // Left out, as the line above says (#425).
+                None => outln!("revoked  its record is not shown"),
+            }
+        }
+        return Ok(verdict(&[(format!("grant {id}"), &chain)], output));
+    };
     if output.json {
         outln!("{}", escape::json(&detail.json().to_string()));
     } else if !output.quiet {
         out!("{}", show_text(&detail));
     }
-    Ok(())
+    let mut chains = vec![(format!("run {id}"), &detail.chain)];
+    let grants = detail.grant_chains.iter();
+    chains.extend(grants.map(|(grant, chain)| (format!("grant {grant}"), chain)));
+    Ok(verdict(&chains, output))
+}
+
+/// What does not verify in the journal of `what`: the first place that
+/// fails and why, and nothing any entry holds.
+fn unverified(what: &str, broken: &runs::ChainPlace) -> String {
+    format!(
+        "the journal of {} does not verify: entry {}: {}",
+        escape::line(what),
+        broken.entry,
+        broken.reason
+    )
+}
+
+/// The text view's lines for a chain that does not verify: the first place
+/// it fails, then each entry left out; empty for one that does.
+fn marked(what: &str, chain: &runs::ChainView) -> String {
+    let mut out = String::new();
+    if let Some(broken) = &chain.broken {
+        let _ = writeln!(out, "{}", unverified(what, broken));
+        for left_out in &chain.left_out {
+            let _ = writeln!(
+                out,
+                "not shown: entry {}: {}",
+                left_out.entry, left_out.reason
+            );
+        }
+    }
+    out
+}
+
+/// The exit status of what was shown, with a line on stderr for the first
+/// of `chains` that does not verify, under the code `callgate replay`
+/// refuses such a run with (#425): whoever takes exit 0 for "these are the
+/// records" must not get it for records that do not verify.
+fn verdict(chains: &[(String, &runs::ChainView)], output: Output) -> ExitCode {
+    let broken = chains
+        .iter()
+        .find_map(|(what, chain)| Some((what, chain.broken.as_ref()?)));
+    let Some((what, broken)) = broken else {
+        return ExitCode::SUCCESS;
+    };
+    errln!(
+        "callgate runs show: {}: {}: {}",
+        output.label("error"),
+        code::RESULTS_UNREADABLE,
+        unverified(what, broken)
+    );
+    ExitCode::FAILURE
+}
+
+/// The text view's line for an ask a later decision answered: its rules,
+/// its code, its decision id, and the plan that did not answer it (#528).
+fn asked_line(asked: &callgate::runs::AskedView) -> String {
+    let mut parts = Vec::new();
+    if !asked.rules.is_empty() {
+        parts.push(format!("rules {}", escape::line(&asked.rules.join(", "))));
+    }
+    if let Some(code) = &asked.code {
+        parts.push(format!("code {}", escape::line(code)));
+    }
+    if let Some(id) = &asked.decision_id {
+        parts.push(format!("decision {}", escape::line(id)));
+    }
+    let mut line = parts.join(", ");
+    if let Some(plan) = &asked.plan {
+        line.push_str(&plan_missed(plan));
+    }
+    line
+}
+
+/// `, plan <approval_id> <state>`: the run's approved plan, on an ask it
+/// did not answer, and why (#528; APP-001).
+fn plan_missed(plan: &callgate::runs::PlanMissView) -> String {
+    format!(
+        ", plan {} {}",
+        escape::line(plan.approval_id.as_deref().unwrap_or("-")),
+        escape::line(plan.state.as_deref().unwrap_or("-"))
+    )
 }
 
 /// The text view of one run: the run, its script, each call with its
 /// decision and result, then its output and status.
 fn show_text(detail: &Detail) -> String {
     let summary = &detail.summary;
-    let mut out = String::new();
+    let mut out = marked(&format!("run {}", summary.id), &detail.chain);
+    for (grant, chain) in &detail.grant_chains {
+        out.push_str(&marked(&format!("grant {grant}"), chain));
+    }
     let _ = writeln!(out, "run      {}", escape::line(&summary.id));
     let _ = writeln!(
         out,
@@ -473,8 +610,10 @@ fn show_text(detail: &Detail) -> String {
     );
     if let Some(script) = &detail.script {
         let hash = escape::line(detail.script_hash.as_deref().unwrap_or("-"));
+        // The stored script's own length: a store can hold scripts cut at
+        // 1 MiB (before #580) and at 64 KiB.
         let cut = detail.script_cut.map_or_else(String::new, |bytes| {
-            format!(", its first 1 MiB of {bytes} bytes")
+            format!(", its first {} bytes of {bytes} bytes", script.len())
         });
         let _ = writeln!(out, "\nscript (sha256 {hash}{cut}):");
         out.push_str(&indented(script));
@@ -520,7 +659,28 @@ fn show_text(detail: &Detail) -> String {
                         .collect();
                     let _ = write!(line, ", labels {}", escape::line(&labels.join(", ")));
                 }
+                // An ask the run's approved plan did not answer (#528).
+                if let Some(plan) = &decision.plan {
+                    line.push_str(&plan_missed(plan));
+                }
                 let _ = writeln!(out, "     decision   {line}");
+                // Who or what decided it (#528): what allowed an allow; on
+                // any other verdict, the approval request its record names
+                // (the one that refused it, or one whose approval a budget
+                // then overruled: so `request`, not "decided by").
+                if let Some(allowed_by) = &decision.allowed_by {
+                    let mut line = escape::line(allowed_by);
+                    if let Some(id) = decision.grant_id.as_ref().or(decision.approval_id.as_ref()) {
+                        let _ = write!(line, " {}", escape::line(id));
+                    }
+                    let _ = writeln!(out, "     allowed by {line}");
+                } else if let Some(approval_id) = &decision.approval_id {
+                    let _ = writeln!(out, "     request    {}", escape::line(approval_id));
+                }
+                // The ask it answered (#528; cli.md, `asked`).
+                if let Some(asked) = &decision.asked {
+                    let _ = writeln!(out, "     asked      {}", asked_line(asked));
+                }
             }
             None => {
                 let _ = writeln!(out, "     decision   none: refused before the gate");
@@ -576,6 +736,24 @@ fn show_text(detail: &Detail) -> String {
     }
     if let Some(code) = &detail.rejected {
         let _ = write!(status, " (rejected: {})", escape::line(code));
+    } else if let Some(code) = &detail.code {
+        let _ = write!(status, " ({})", escape::line(code));
+    }
+    if !detail.refused_sites.is_empty() {
+        let _ = writeln!(out, "\nrefused before it ran:");
+        for refused in &detail.refused_sites {
+            let line = refused["site"]["line"].as_u64().unwrap_or(0);
+            let tool = escape::line(refused["tool"].as_str().unwrap_or("-"));
+            let why = match (refused["code"].as_str(), refused["rule"].as_str()) {
+                (Some("protected_path"), _) => "names a protected path".to_owned(),
+                (_, Some(rule)) => format!("denied by rule {}", escape::line(rule)),
+                (_, None) => "allowed by no rule".to_owned(),
+            };
+            let _ = writeln!(out, "  line {line}  {tool}  {why}");
+            if let Some(more) = refused["more"].as_u64() {
+                let _ = writeln!(out, "  (and {more} more)");
+            }
+        }
     }
     if !detail.approvals.is_empty() || !detail.approvals_invalid.is_empty() {
         let _ = writeln!(out, "\napprovals:");
@@ -610,6 +788,51 @@ fn show_text(detail: &Detail) -> String {
             );
         }
     }
+    if !detail.grants.is_empty() || !detail.grants_invalid.is_empty() {
+        let _ = writeln!(out, "\ngrants:");
+        let field = |value: &Value, key: &str| escape::line(value[key].as_str().unwrap_or("-"));
+        for grant in &detail.grants {
+            let constraints = grant["constraints"]
+                .as_object()
+                .map_or_else(|| "any arguments".to_owned(), escape::constraints);
+            let _ = writeln!(
+                out,
+                "  {}  allow {} where {constraints}, for this {}, until {}, by {} via {}",
+                field(grant, "grant_id"),
+                field(grant, "tool"),
+                field(grant, "scope"),
+                grant["expires_at"]
+                    .as_str()
+                    .map_or_else(|| "the run's end".to_owned(), escape::line),
+                field(grant, "approver"),
+                field(grant, "channel"),
+            );
+            if grant["revoked"].is_object() {
+                let _ = writeln!(
+                    out,
+                    "    revoked by {} at {}",
+                    field(&grant["revoked"], "revoker"),
+                    field(&grant["revoked"], "at"),
+                );
+            }
+        }
+        for invalid in &detail.grants_invalid {
+            let _ = writeln!(
+                out,
+                "  {}  a grant row failed its seal and granted nothing",
+                field(invalid, "grant_id"),
+            );
+        }
+    }
+    if let Some(plan) = &detail.plan {
+        // APP-001: `plan: skipped (no_channel)`.
+        let _ = writeln!(
+            out,
+            "\nplan: {} ({})",
+            escape::line(plan["state"].as_str().unwrap_or("-")),
+            escape::line(plan["cause"].as_str().unwrap_or("-"))
+        );
+    }
     if !detail.states.is_empty() {
         // `awaiting_call_approval at 2026-…, suspended at 2026-…, running at …`
         let states: Vec<String> = detail
@@ -628,6 +851,40 @@ fn show_text(detail: &Detail) -> String {
             "
 states: {}",
             states.join(", ")
+        );
+    }
+    if !detail.joined.is_empty() {
+        // A resubmission of its script joined it (#341): `<time> from <conversation>`.
+        let joined: Vec<String> = detail
+            .joined
+            .iter()
+            .map(|join| {
+                let at = join["at_ms"]
+                    .as_u64()
+                    .and_then(callgate::runs::rfc3339)
+                    .unwrap_or_else(|| "-".to_owned());
+                let mut line = format!(
+                    "{} from {}",
+                    escape::line(&at),
+                    escape::line(join["conversation"].as_str().unwrap_or("-"))
+                );
+                // Past 100 rows a run's joins are counted on its last one
+                // (F7 of the review of #368).
+                if let Some(more) = join["count"].as_u64().filter(|count| *count > 1) {
+                    let _ = write!(line, " (and {} more)", more - 1);
+                }
+                line
+            })
+            .collect();
+        let _ = writeln!(out, "\njoined: {}", joined.join(", "));
+    }
+    if let Some(type_check) = &detail.type_check {
+        // EXE-005: `type check: unchecked (timeout)`.
+        let _ = writeln!(
+            out,
+            "\ntype check: {} ({})",
+            escape::line(type_check["state"].as_str().unwrap_or("-")),
+            escape::line(type_check["cause"].as_str().unwrap_or("-"))
         );
     }
     if detail.unknown_entries > 0 {

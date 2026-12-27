@@ -10,7 +10,7 @@ readme = "README.md"
 keywords = ["mcp", "agents", "policy", "sandbox", "cli"]
 categories = ["command-line-utilities", "development-tools"]
 # The tests read ../../docs and fixtures; the published crate ships the tool only.
-include = ["src/**/*", "README.md"]
+include = ["src/**/*", "README.md", "LICENSE", "NOTICE", "licenses/*"]
 
 [[bin]]
 name = "callgate"
@@ -25,10 +25,17 @@ name = "callgate-worker"
 path = "src/worker.rs"
 doc = false
 
+[[bin]]
+name = "callgate-typecheck"
+path = "src/typecheck.rs"
+doc = false
+
 [dependencies]
 callgate.workspace = true
 # The worker's code, for the `callgate-worker` binary (#112).
 callgate-worker.workspace = true
+# The type checker's code, for the `callgate-typecheck` binary (EXE-005).
+callgate-typecheck.workspace = true
 clap.workspace = true
 # `secrets set`'s no-echo prompt on a terminal.
 rpassword.workspace = true
@@ -60,6 +67,9 @@ nix = { workspace = true, features = ["fs"] }
 assert_cmd.workspace = true
 # The gate's own canonical hash of a call's arguments (JRN-001, GAT-001).
 callgate-gate.workspace = true
+# APP-001's property test (#403, criterion 5) writes a call by the stub
+# generator's own table of a tool's parameter names.
+callgate-catalog.workspace = true
 # GAT-008: `policy test` and `explain` decide as `Gate::check` over the same
 # policy, built in the test.
 callgate-policy.workspace = true

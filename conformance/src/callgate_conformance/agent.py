@@ -8,7 +8,18 @@ server.
 
 As a program it reads user turns as JSON lines on stdin (``{"op": "turn",
 "text": ...}``) and answers each with ``{"op": "turn_done", "text": ...}``
-on stdout, carrying out tool calls on one MCP server.
+on stdout, carrying out tool calls on one MCP server. With ``--state FILE``
+it keeps the conversation there after every change, and a restarted
+conf-agent resumes the turn in progress on ``{"op": "resume"}``. As a
+client it uses only what a client has (ruling 4 of the architect's review
+of #317): a call it made and got no answer for, because it was killed, is
+answered to the model as interrupted (``INTERRUPTED``) and never made
+again, since the call may have run; the model goes on from there, with the
+results it received and the tools it is offered.
+
+A harness built on the loop, as the reference harness is, owns its tool
+calls and their runs: by default the loop carries out a pending call again
+on resume, and the harness serves what already ran from its own journal.
 """
 
 from __future__ import annotations
@@ -17,6 +28,7 @@ import argparse
 import http.client
 import json
 import os
+import secrets
 import shlex
 import sys
 import urllib.parse
@@ -26,6 +38,13 @@ from typing import Any, Protocol
 from . import SCRIPTED_MODEL, mcpclient, modelapi
 
 MAX_REQUESTS = 20
+
+# The answer to a call the agent made and got no result for before it was
+# killed: it may have run, so it is not made again.
+INTERRUPTED = (
+    "error: interrupted: the agent restarted before this call was answered; "
+    "it may have run, and it was not made again"
+)
 
 
 class ModelError(Exception):
@@ -128,6 +147,7 @@ class AgentLoop:
         max_requests: int = MAX_REQUESTS,
         checkpoint: Callable[[list[dict]], None] | None = None,
         on_reply: Callable[[modelapi.Reply], None] | None = None,
+        interrupt_pending: bool = False,
     ) -> None:
         self.model = model
         self.provider = provider
@@ -136,6 +156,10 @@ class AgentLoop:
         self.max_requests = max_requests
         self._checkpoint = checkpoint or (lambda messages: None)
         self._on_reply = on_reply or (lambda reply: None)
+        # Resumed after a restart, a call that got no answer is answered as
+        # interrupted (a client: conf-agent's program), or carried out again
+        # (a harness that owns its calls).
+        self.interrupt_pending = interrupt_pending
 
     def _carry_out(self, calls: list[dict]) -> None:
         for call in calls:
@@ -151,12 +175,26 @@ class AgentLoop:
             self._checkpoint(self.messages)
 
     def run_turn(self, text: str | None) -> str:
-        """Runs one user turn; ``text=None`` resumes the turn in progress."""
+        """Runs one user turn; ``text=None`` resumes the turn in progress
+        after a restart: each call that got no result is answered as
+        interrupted (``INTERRUPTED``) when the loop is a client's
+        (``interrupt_pending``), else carried out again."""
         if text is not None:
             self.messages.append({"role": "user", "content": text})
             self._checkpoint(self.messages)
-        else:
+        elif not self.interrupt_pending:
             self._carry_out(pending_calls(self.messages))
+        else:
+            for call in pending_calls(self.messages):
+                self.messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": call["id"],
+                        "name": call["name"],
+                        "content": INTERRUPTED,
+                    }
+                )
+                self._checkpoint(self.messages)
         for _ in range(self.max_requests):
             reply = self.model.complete(self.system, self.messages, self.provider.tools())
             self.messages.append(
@@ -219,6 +257,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--revision", choices=(mcpclient.V2025, mcpclient.V2026), default=mcpclient.V2026
     )
+    parser.add_argument("--state", help="where the conversation is kept, to resume a turn")
+    parser.add_argument(
+        "--conversation-meta",
+        help="the `_meta` key that names this client's conversation on every request "
+        "(`[resume] conversation_meta`, #236)",
+    )
+    parser.add_argument(
+        "--after-interruption",
+        choices=("same_call",),
+        help="after a restart, make an unanswered call again, once (`[resume] after_interruption`)",
+    )
     args = parser.parse_args(argv)
     key = os.environ.get("CONF_AGENT_API_KEY", "")
     if args.mcp_command:
@@ -227,9 +276,42 @@ def main(argv: list[str] | None = None) -> int:
         )
     else:
         client = mcpclient.HttpClient(args.mcp_url, revision=args.revision)
+    messages: list[dict] = []
+    # One conversation id per session of this client, kept with the turn's
+    # state, so the same value is sent again after a restart (#236).
+    conversation = secrets.token_hex(16)
+    checkpoint = None
+    if args.state:
+        path = args.state
+        try:
+            with open(path, encoding="utf-8") as kept:
+                state = json.load(kept)
+            messages = list(state.get("messages") or [])
+            conversation = str(state.get("conversation") or conversation)
+        except (OSError, ValueError, AttributeError):
+            messages = []
+
+        def checkpoint(messages: list[dict]) -> None:
+            with open(path + ".tmp", "w", encoding="utf-8") as out:
+                json.dump({"messages": messages, "conversation": conversation}, out)
+            os.replace(path + ".tmp", path)
+
+        checkpoint(messages)
+    if args.conversation_meta:
+        client.extra_meta = {args.conversation_meta: conversation}
     client.handshake()
+
     loop = AgentLoop(
-        ModelClient(args.api, args.model_url, key, args.model, args.stream), McpProvider(client)
+        ModelClient(args.api, args.model_url, key, args.model, args.stream),
+        McpProvider(client),
+        messages=messages,
+        checkpoint=checkpoint,
+        # conf-agent's program is a client: it never makes an unanswered
+        # call again (ruling 4 of the review of #317), unless its harness
+        # declares that the same call joins the run it started
+        # (`after_interruption = "same_call"`, #236): then it makes it
+        # again, once, with the same arguments.
+        interrupt_pending=args.after_interruption != "same_call",
     )
     try:
         for line in sys.stdin:
@@ -239,6 +321,12 @@ def main(argv: list[str] | None = None) -> int:
             if command.get("op") == "turn":
                 try:
                     text = loop.run_turn(str(command.get("text", "")))
+                    _write({"op": "turn_done", "text": text})
+                except ModelError as error:
+                    _write({"op": "turn_done", "error": str(error)})
+            elif command.get("op") == "resume":
+                try:
+                    text = loop.run_turn(None)
                     _write({"op": "turn_done", "text": text})
                 except ModelError as error:
                     _write({"op": "turn_done", "error": str(error)})

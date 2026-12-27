@@ -92,23 +92,48 @@ impl Setup {
 
     /// `callgate.toml` with `servers` and `rest` (rules, presets).
     fn config(&self, servers: &str, rest: &str) {
+        self.config_at(&self.project.path().join("callgate.toml"), servers, rest);
+    }
+
+    /// The same, written at `path`.
+    fn config_at(&self, path: &Path, servers: &str, rest: &str) {
+        // The journal in a directory of its own: one beside the config
+        // shares the project's directory, which `doctor` warns of (ruling
+        // (B) on #297).
+        let state = self.project.path().join("state");
+        std::fs::create_dir_all(&state).expect("the journal's directory");
+        // callgate's own journal directory is the user's alone, or every
+        // command that opens the store refuses it (#299).
+        #[cfg(unix)]
+        std::fs::set_permissions(
+            &state,
+            <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700),
+        )
+        .expect("chmod 700");
         let config = format!(
             "version = 1\n\n[secrets]\nbackend = \"env\"\n\n[journal]\nstore = {:?}\n\n{servers}\n{rest}",
-            format!(
-                "sqlite:{}",
-                self.project.path().join("journal.db").display()
-            )
+            format!("sqlite:{}", state.join("journal.db").display())
         );
-        callgate_testkit::home::write_config_with(
-            &self.project.path().join("callgate.toml"),
-            &config,
-            &[("web", &self.web)],
-        );
+        callgate_testkit::home::write_config_with(path, &config, &[("web", &self.web)]);
     }
 
     /// A healthy config: both servers, and a rule for each.
     fn healthy(&self) {
         self.config(
+            &format!("{}\n{}", self.svc(), self.web()),
+            "[[rule]]\nid      = \"reads\"\ntools   = [\"svc.ping\", \"web.fetch\"]\nverdict = \"allow\"\n",
+        );
+    }
+
+    /// The healthy config where `callgate init` puts it: callgate's own
+    /// config directory, which is protected whole. A config beside the
+    /// project shares its directory, which `doctor` warns of (the ruling
+    /// on #309).
+    fn healthy_default(&self) {
+        let path = self.home.path().join(".config/callgate/callgate.toml");
+        std::fs::create_dir_all(path.parent().expect("a directory")).expect("the directory");
+        self.config_at(
+            &path,
             &format!("{}\n{}", self.svc(), self.web()),
             "[[rule]]\nid      = \"reads\"\ntools   = [\"svc.ping\", \"web.fetch\"]\nverdict = \"allow\"\n",
         );
@@ -215,7 +240,7 @@ fn sandbox_when_working() -> &'static str {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn dx_005_a_healthy_setup_passes_every_check() {
     let setup = Setup::new().await;
-    setup.healthy();
+    setup.healthy_default();
     setup.wired();
     let (run, checks) = setup.report(&[]);
     assert_eq!(run.code, Some(0), "{}\n{}", run.stdout, run.stderr);
@@ -1849,4 +1874,539 @@ async fn dx_005_each_keychain_secret_is_read_once() {
         "doctor read the keychain {} times for 2 secrets and the journal MAC key",
         reads.load(Ordering::SeqCst)
     );
+}
+
+// --- #346: a wildcard label entry that makes writes count as reads --------------------------
+
+/// A server `crm` with `tools`, each `(name, readOnlyHint)`; `None` leaves
+/// the hint out.
+fn crm(tools: &[(&str, Option<bool>)]) -> StdioMock {
+    let listed: Vec<Value> = tools
+        .iter()
+        .map(|(name, read_only)| {
+            let mut tool = json!({"name": name, "description": format!("The {name} tool."),
+                                  "inputSchema": {"type": "object"}});
+            if let Some(read_only) = read_only {
+                tool["annotations"] = json!({"readOnlyHint": read_only});
+            }
+            tool
+        })
+        .collect();
+    StdioMock::new(
+        &Scenario::from_json(&json!({"name": "crm", "tools": listed}).to_string()).expect("crm"),
+    )
+}
+
+/// `doctor --json`'s checks for a config serving `server` with `labels`.
+fn doctor_with(setup: &Setup, server: &StdioMock, labels: &str) -> Vec<Value> {
+    let args: Vec<String> = server.args().iter().map(|a| format!("{a:?}")).collect();
+    let state = setup.project.path().join("state");
+    std::fs::create_dir_all(&state).expect("the journal's directory");
+    // callgate's own journal directory is the user's alone, or every
+    // command that opens the store refuses it (#299), as in `config_at`.
+    #[cfg(unix)]
+    std::fs::set_permissions(
+        &state,
+        <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700),
+    )
+    .expect("chmod 700");
+    let config = format!(
+        "version = 1\n\n[secrets]\nbackend = \"env\"\n\n[journal]\nstore = {:?}\n\n\
+         [server.crm]\ncommand = {:?}\nargs    = [{}]\n\n{labels}\n\
+         [[rule]]\nid      = \"all\"\nverdict = \"allow\"\n",
+        format!("sqlite:{}", state.join("journal.db").display()),
+        server.program().display().to_string(),
+        args.join(", "),
+    );
+    callgate_testkit::home::write_config_with(
+        &setup.project.path().join("callgate.toml"),
+        &config,
+        &[("crm", server)],
+    );
+    setup.report(&[]).1
+}
+
+/// The policy check's `wildcard_reads`, as `doctor --json` lists them: the
+/// fields the architect's ruling of 03:51 on #346 names, as they landed.
+fn wildcard_reads(checks: &[Value]) -> Value {
+    checks
+        .iter()
+        .find(|check| check["name"] == "policy")
+        .map(|check| check["details"]["wildcard_reads"].clone())
+        .unwrap_or_else(|| panic!("no policy check: {checks:#?}"))
+}
+
+/// The checks that warn and name `pattern`.
+fn warnings_naming<'a>(checks: &'a [Value], pattern: &str) -> Vec<&'a Value> {
+    checks
+        .iter()
+        .filter(|check| check["status"] == "warn" && check.to_string().contains(pattern))
+        .collect()
+}
+
+const CRM: [(&str, Option<bool>); 3] = [
+    ("delete_customer", None),
+    ("email_customer", Some(false)),
+    ("list_customers", Some(true)),
+];
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dx_005_doctor_warns_when_a_wildcard_entry_makes_writes_reads() {
+    // `crm.*` with only `private`: every `crm` tool counts as a read. The
+    // server does not mark two of them read-only (one says nothing, one
+    // says false), so `doctor` warns once, naming those two and not the
+    // read-only one, with the way out.
+    let setup = Setup::new().await;
+    setup.wired();
+    let server = crm(&CRM);
+    let checks = doctor_with(
+        &setup,
+        &server,
+        "[[label]]\ntools = [\"crm.*\"]\nadd   = [\"private\"]\n",
+    );
+    let warned = warnings_naming(&checks, "crm.*");
+    assert_eq!(warned.len(), 1, "one warning for the entry: {checks:#?}");
+    let warning = warned[0].to_string();
+    for named in ["crm.delete_customer", "crm.email_customer"] {
+        assert!(warning.contains(named), "{named} is not named: {warning}");
+    }
+    assert!(
+        !warning.contains("crm.list_customers"),
+        "a read-only tool is named: {warning}"
+    );
+    assert!(
+        warning.contains("when"),
+        "the way out is not given: {warning}"
+    );
+    // `--json`: the three tools the entry covers, the two unmarked, named.
+    assert_eq!(
+        wildcard_reads(&checks),
+        json!([{
+            "pattern": "crm.*",
+            "count": 3,
+            "unmarked": 2,
+            "tools": ["crm.delete_customer", "crm.email_customer"],
+        }]),
+        "{checks:#?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dx_005_doctor_warns_once_for_each_wildcard_entry() {
+    let setup = Setup::new().await;
+    setup.wired();
+    let server = crm(&CRM);
+    let checks = doctor_with(
+        &setup,
+        &server,
+        "[[label]]\ntools = [\"crm.*\"]\nadd   = [\"private\"]\n\n\
+         [[label]]\ntools = [\"crm.email_*\"]\nadd   = [\"untrusted\"]\n",
+    );
+    assert_eq!(warnings_naming(&checks, "crm.*").len(), 1, "{checks:#?}");
+    let both: Vec<&Value> = checks
+        .iter()
+        .filter(|c| c.to_string().contains("crm.*") && c.to_string().contains("crm.email_*"))
+        .collect();
+    assert_eq!(both.len(), 1, "each entry is warned of: {checks:#?}");
+    // A tool the more specific entry labels is that entry's, as `serve`
+    // resolves it: `crm.*` covers the other two, one of them unmarked.
+    assert_eq!(
+        wildcard_reads(&checks),
+        json!([
+            {
+                "pattern": "crm.*",
+                "count": 2,
+                "unmarked": 1,
+                "tools": ["crm.delete_customer"],
+            },
+            {
+                "pattern": "crm.email_*",
+                "count": 1,
+                "unmarked": 1,
+                "tools": ["crm.email_customer"],
+            },
+        ]),
+        "{checks:#?}"
+    );
+}
+
+#[rstest::rstest]
+#[case::an_exact_name("[[label]]\ntools = [\"crm.delete_customer\"]\nadd   = [\"private\"]\n")]
+#[case::a_sink_named("[[label]]\ntools = [\"crm.*\"]\nadd   = [\"private\", \"write\"]\n")]
+#[case::a_when_entry(
+    "[[label]]\ntools = [\"crm.*\"]\nwhen  = 'args.x == 1'\nadd   = [\"private\"]\n"
+)]
+#[case::only_read_only_tools("[[label]]\ntools = [\"crm.list_*\"]\nadd   = [\"private\"]\n")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dx_005_doctor_does_not_warn_of_an_entry_the_operator_meant(#[case] labels: &str) {
+    // An exact name, an entry with a sink, a `when` entry, and an entry
+    // whose every tool is marked `readOnlyHint: true` (read whatever
+    // `trust_annotations` says) give no warning.
+    let setup = Setup::new().await;
+    setup.wired();
+    let server = crm(&CRM);
+    let checks = doctor_with(&setup, &server, labels);
+    let warned: Vec<&Value> = checks
+        .iter()
+        .filter(|c| c["status"] == "warn" && c.to_string().contains("crm."))
+        .collect();
+    assert!(warned.is_empty(), "{labels}: {warned:#?}");
+}
+
+#[rstest::rstest]
+#[case::six_tools_one_more(6)]
+#[case::seven_tools_two_more(7)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dx_005_doctor_names_at_most_five_tools_sorted_with_the_count_of_the_rest(
+    #[case] count: usize,
+) {
+    // #346's criterion: 6 unmarked tools give 5 named "and 1 more". The
+    // server lists them in reverse, so the five named are the first sorted.
+    let setup = Setup::new().await;
+    setup.wired();
+    let all = ["a", "b", "c", "d", "e", "f", "g"];
+    let tools: Vec<(&str, Option<bool>)> = all[..count].iter().rev().map(|n| (*n, None)).collect();
+    let server = crm(&tools);
+    let checks = doctor_with(
+        &setup,
+        &server,
+        "[[label]]\ntools = [\"crm.*\"]\nadd   = [\"private\"]\n",
+    );
+    let warned = warnings_naming(&checks, "crm.*");
+    assert_eq!(warned.len(), 1, "{checks:#?}");
+    let warning = warned[0].to_string();
+    for first in &all[..5] {
+        assert!(
+            warning.contains(&format!("`crm.{first}`")),
+            "crm.{first} is not named: {warning}"
+        );
+    }
+    for rest in &all[5..count] {
+        assert!(
+            !warning.contains(&format!("`crm.{rest}`")),
+            "crm.{rest} is named: {warning}"
+        );
+    }
+    let more = format!("{} more", count - 5);
+    assert!(
+        warning.contains(&more),
+        "the count of the rest ({more:?}) is not given: {warning}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dx_005_a_hostile_tool_name_reaches_no_terminal_raw() {
+    // #346's criterion: each name in the warning is escaped as untrusted
+    // text is. A server's tool name with control, bidi and invisible
+    // characters (which `serve`'s listing leaves out, cli.md, `tools`)
+    // must not reach stdout or stderr raw, escaped or left out; the
+    // warning still names the plain unmarked tool beside it.
+    let setup = Setup::new().await;
+    setup.wired();
+    let hostile = format!("wipe{HOSTILE}");
+    let server = crm(&[
+        (hostile.as_str(), None),
+        ("email_customer", Some(false)),
+        ("list_customers", Some(true)),
+    ]);
+    let checks = doctor_with(
+        &setup,
+        &server,
+        "[[label]]\ntools = [\"crm.*\"]\nadd   = [\"private\"]\n",
+    );
+    let warned = warnings_naming(&checks, "crm.*");
+    assert_eq!(warned.len(), 1, "one warning for the entry: {checks:#?}");
+    assert!(
+        warned[0].to_string().contains("crm.email_customer"),
+        "{}",
+        warned[0]
+    );
+    // The ruling of 03:51 on #346: a tool `serve` leaves out is neither
+    // named nor counted. The entry covers the two usable tools, one of
+    // them unmarked.
+    assert_eq!(
+        wildcard_reads(&checks),
+        json!([{
+            "pattern": "crm.*",
+            "count": 2,
+            "unmarked": 1,
+            "tools": ["crm.email_customer"],
+        }]),
+        "{checks:#?}"
+    );
+    let warning = warned[0].to_string();
+    for counted in ["its 2 tools", "1 of them"] {
+        assert!(warning.contains(counted), "{counted:?} is not in {warning}");
+    }
+    let mut problems = Vec::new();
+    for args in [vec!["--timeout", "2s"], vec!["--timeout", "2s", "--json"]] {
+        let run = setup.doctor(&args, &[]);
+        for (stream, text) in [("stdout", &run.stdout), ("stderr", &run.stderr)] {
+            let raw = raw_chars(text);
+            if !raw.is_empty() {
+                problems.push(format!("doctor {} ({stream}): raw {raw:?}", args.join(" ")));
+            }
+        }
+    }
+    assert!(problems.is_empty(), "{}", problems.join("\n"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dx_005_the_wildcard_warning_keeps_doctor_at_exit_0() {
+    // #346's criterion: the warning does not change the exit code rules
+    // `doctor` has for warnings (cli.md: exit 0 when no check fails,
+    // warnings allowed), with or without `--json`.
+    let setup = Setup::new().await;
+    setup.wired();
+    let server = crm(&CRM);
+    doctor_with(
+        &setup,
+        &server,
+        "[[label]]\ntools = [\"crm.*\"]\nadd   = [\"private\"]\n",
+    );
+    let (json, checks) = setup.report(&[]);
+    assert_eq!(warnings_naming(&checks, "crm.*").len(), 1, "{checks:#?}");
+    let failed: Vec<&Value> = checks.iter().filter(|c| c["status"] == "fail").collect();
+    assert!(failed.is_empty(), "a check fails: {failed:#?}");
+    assert_eq!(json.code, Some(0), "doctor --json: {}", json.stderr);
+    let text = setup.doctor(&["--timeout", "2s"], &[]);
+    assert_eq!(
+        text.code,
+        Some(0),
+        "doctor: {}\n{}",
+        text.stdout,
+        text.stderr
+    );
+}
+
+// --- the architect's review of #286 (F2): criterion 8, doctor's half -------------------
+//
+// Appended to crates/callgate-cli/tests/it/doctor.rs. `doctor` has its own
+// policy check (`policy_check` in crates/callgate/src/doctor.rs), with its
+// own lint and its own skip of preset rules; no test runs it with a preset
+// callgate has.
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gat_006_doctor_takes_a_preset_without_a_warning() {
+    let setup = Setup::new().await;
+    setup.wired();
+    // Where `callgate init` puts it, callgate's own config directory: one
+    // beside the project shares its directory, which `doctor` warns of
+    // (the ruling on #309), as `healthy_default` does.
+    let path = setup.home.path().join(".config/callgate/callgate.toml");
+    std::fs::create_dir_all(path.parent().expect("a directory")).expect("the directory");
+    setup.config_at(
+        &path,
+        &setup.svc(),
+        "[policy]\npresets = [\"no-trifecta\"]\n\n[approvals]\nchannels = [\"terminal\"]\n",
+    );
+    let (_, checks) = setup.report(&[]);
+    let policy = check(&checks, "policy");
+    // `no-trifecta/base` allows every tool by design: not a lint warning.
+    assert_eq!(policy["status"], "ok", "{policy}");
+    assert_eq!(
+        policy["details"]["presets"],
+        json!(["no-trifecta"]),
+        "{policy}"
+    );
+    assert_eq!(policy["details"]["broad_allows"], json!([]), "{policy}");
+    assert_eq!(policy["details"]["rules"], json!(3), "{policy}");
+    assert!(
+        policy["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("no-trifecta")),
+        "the preset is not named: {policy}"
+    );
+}
+
+/// EXE-005 (C1 of the architect's review of #251): `doctor` starts the
+/// type checker as `serve` starts it and checks a trivial script with it,
+/// in the sandbox check. Its path and the time it took are in the
+/// details. One that does not start leaves every script unchecked (they
+/// still run, and the gate still checks every call), so the sandbox check
+/// warns, naming why, with the fix.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exe_005_doctor_starts_the_type_checker_as_serve_does() {
+    let setup = Setup::new().await;
+    setup.healthy();
+    setup.wired();
+    let (run, checks) = setup.report(&[]);
+    assert_eq!(run.code, Some(0), "{}\n{}", run.stdout, run.stderr);
+    let sandbox = check(&checks, "sandbox");
+    assert_eq!(sandbox["status"], "ok", "{sandbox}");
+    assert!(
+        sandbox["details"]["type_checker"]
+            .as_str()
+            .is_some_and(|path| path.ends_with("callgate-typecheck")),
+        "the type checker's path is not in the details: {sandbox}"
+    );
+    assert!(
+        sandbox["details"]["type_check_ms"].is_u64(),
+        "the type check's time is not in the details: {sandbox}"
+    );
+
+    // One that exits at once: a warning, with why and the fix.
+    let broken = setup.project.path().join("broken-typecheck");
+    std::fs::write(&broken, "#!/bin/sh\nexit 1\n").expect("script");
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&broken, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    }
+    let (run, checks) = setup.report(&[("CALLGATE_TYPECHECK", &broken.display().to_string())]);
+    assert_eq!(run.code, Some(0), "a warning fails nothing: {}", run.stderr);
+    let sandbox = check(&checks, "sandbox");
+    assert_eq!(sandbox["status"], "warn", "{sandbox}");
+    let message = sandbox["message"].as_str().expect("message");
+    assert!(
+        message.contains("the type checker, callgate-typecheck, did not start")
+            && message.contains("scripts run unchecked"),
+        "{message}"
+    );
+    assert!(
+        sandbox["fix"]
+            .as_str()
+            .is_some_and(|fix| fix.contains("CALLGATE_TYPECHECK")),
+        "{sandbox}"
+    );
+}
+
+/// #490 (the ruling's `doctor` line): a stdio mock named `name` with one
+/// tool, `ping`, and `extra` scenario fields (`list_result`, `revision`).
+fn listed_mock(name: &str, extra: Value) -> StdioMock {
+    let mut definition = json!({
+        "name": name,
+        "tools": [{"name": "ping", "description": "Answers pong.",
+                   "inputSchema": {"type": "object"}}],
+        "responses": {"ping": {"text": "pong"}}
+    });
+    if let (Some(base), Value::Object(more)) = (definition.as_object_mut(), extra) {
+        base.extend(more);
+    }
+    StdioMock::new(&Scenario::from_json(&definition.to_string()).expect("a scenario"))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dx_005_doctor_notes_a_server_listed_on_every_request() {
+    // The ruling on #490: in the `servers` check, a server whose listing
+    // came with `ttlMs: 0`, sent (`zeroed`) or filled by rmcp on 2026-07-28
+    // (`filled`), and that has no `listing_ttl_min`, gets a note on its
+    // line: it is listed again on every request, and `listing_ttl_min`
+    // keeps its listing. The check's status is unchanged. No note for a
+    // server with the key (`keyed`), with a `ttlMs` above 0 (`hinted`), or
+    // with none on 2025-11-25, which is kept to the cap (`legacy`).
+    //
+    // In `--json` the note is a field of the server's entry; the proposed
+    // name is `listed_on_every_request`, `true` on a noted entry. The test
+    // takes a missing field or `false` as no note.
+    let setup = Setup::new().await;
+    let servers = [
+        (
+            "zeroed",
+            listed_mock("zeroed", json!({"list_result": {"ttlMs": 0}})),
+            "",
+        ),
+        ("filled", listed_mock("filled", json!({})), ""),
+        (
+            "keyed",
+            listed_mock("keyed", json!({"list_result": {"ttlMs": 0}})),
+            "listing_ttl_min = \"10m\"\n",
+        ),
+        (
+            "hinted",
+            listed_mock("hinted", json!({"list_result": {"ttlMs": 600_000}})),
+            "",
+        ),
+        (
+            "legacy",
+            listed_mock("legacy", json!({"revision": "2025-11-25"})),
+            "",
+        ),
+    ];
+    let entries: String = servers
+        .iter()
+        .map(|(name, mock, keys)| {
+            let args: Vec<String> = mock.args().iter().map(|a| format!("{a:?}")).collect();
+            format!(
+                "[server.{name}]\ncommand = {:?}\nargs    = [{}]\n{keys}\n",
+                mock.program().display().to_string(),
+                args.join(", ")
+            )
+        })
+        .collect();
+    let tools: Vec<String> = servers
+        .iter()
+        .map(|(name, _, _)| format!("\"{name}.ping\""))
+        .collect();
+    let path = setup.home.path().join(".config/callgate/callgate.toml");
+    std::fs::create_dir_all(path.parent().expect("a directory")).expect("the directory");
+    setup.config_at(
+        &path,
+        &entries,
+        &format!(
+            "[[rule]]\nid      = \"reads\"\ntools   = [{}]\nverdict = \"allow\"\n",
+            tools.join(", ")
+        ),
+    );
+    let noted = ["zeroed", "filled"];
+
+    // `--json`: the field on each answering server's entry.
+    let (_run, checks) = setup.report(&[]);
+    let check = check(&checks, "servers").clone();
+    assert_eq!(
+        check["status"], "ok",
+        "the note changed the status: {check:#}"
+    );
+    for (name, _, _) in &servers {
+        let entry = check["details"]["servers"]
+            .as_array()
+            .and_then(|all| all.iter().find(|e| e["name"] == *name))
+            .unwrap_or_else(|| panic!("no entry for {name}: {check:#}"));
+        assert_eq!(entry["status"], "ok", "{name}: {entry}");
+        let field = &entry["listed_on_every_request"];
+        if noted.contains(name) {
+            assert_eq!(field, &json!(true), "{name} is not noted: {entry}");
+        } else {
+            assert!(
+                field.is_null() || field == &json!(false),
+                "{name} is noted: {entry}"
+            );
+        }
+    }
+
+    // Text: the note is on the server's part of the `servers` line, the
+    // part from its name to the next server's.
+    let run = setup.doctor(&["--timeout", "2s"], &[]);
+    let line = run
+        .stdout
+        .lines()
+        .find(|line| line.split_whitespace().nth(1) == Some("servers"))
+        .unwrap_or_else(|| panic!("no servers line: {}", run.stdout))
+        .to_owned();
+    assert!(line.starts_with("ok "), "{line}");
+    let mut starts: Vec<(usize, &str)> = servers
+        .iter()
+        .map(|(name, _, _)| {
+            let at = line
+                .find(&format!("{name} ("))
+                .unwrap_or_else(|| panic!("{name} is not on the servers line: {line}"));
+            (at, *name)
+        })
+        .collect();
+    starts.sort_unstable();
+    for (index, (at, name)) in starts.iter().enumerate() {
+        let end = starts.get(index + 1).map_or(line.len(), |(next, _)| *next);
+        let part = &line[*at..end];
+        if noted.contains(name) {
+            assert!(
+                part.contains("listing_ttl_min") && part.contains("every request"),
+                "{name} has no note: {part:?}\n{line}"
+            );
+        } else {
+            assert!(
+                !part.contains("listing_ttl_min") && !part.contains("every request"),
+                "{name} is noted: {part:?}\n{line}"
+            );
+        }
+    }
 }

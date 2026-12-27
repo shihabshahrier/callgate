@@ -15,6 +15,17 @@ dependencies = [
     # and the harness creates, restores and drops each attempt's database
     # with it (#259).
     "psycopg2-binary==2.9.13",
+    # The vendored AgentDojo's task suites, environments and graders, which
+    # its wrapped servers run and the harness grades with (BEN-003, #234):
+    # docstring-parser builds its tools' schemas, pyyaml loads its
+    # environments, deepdiff is in its travel and workspace graders, rich in
+    # its logging, and email-validator checks its `EmailStr` fields. Its LLM
+    # SDKs are not installed: `suites.agentdojo` never imports them.
+    "docstring-parser==0.17.0",
+    "pyyaml==6.0.3",
+    "deepdiff==8.6.1",
+    "rich==14.2.0",
+    "email-validator==2.3.0",
 ]
 
 [project.scripts]
@@ -28,11 +39,18 @@ build-backend = "uv_build"
 dev = [
     "jsonschema>=4.25",
     "pytest>=8.4",
+    "pytest-xdist>=3.9.0",
 ]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = ["-ra", "--strict-markers", "--strict-config"]
+# CI runs the tests not marked `serial` on several workers, then the `serial`
+# ones on one (#532, .github/scripts/bench-harness-tests.sh). A plain
+# `pytest -q` runs every test in one process.
+markers = [
+    "serial: holds a time bound, measures time, needs a resource only one test may hold, or fails only on several workers; CI runs it on one worker after the others (#532)",
+]
 xfail_strict = true
 # A failed test's temporary directory (its results, records and kept
 # attempt files) survives 30 later sessions; a passed test's is removed at

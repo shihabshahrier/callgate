@@ -46,7 +46,9 @@ async fn app_005_a_grant_constrains_by_key_whatever_value_it_echoes() {
         serde_json::from_slice(&receiver.delivery(1).await.body).expect("a JSON request");
     let id = request["id"].as_str().expect("id").to_owned();
 
-    let not_offered = json!({"id": id, "answer": "grant", "item": 1, "scope": "run",
+    // A direct call is offered its conversation's grant only, since a run
+    // grant would cover no later call (F7 of the review of #289).
+    let not_offered = json!({"id": id, "answer": "grant", "item": 1, "scope": "conversation",
                              "constraints": {"amount": 5}});
     let (status, body) = answer(&listen, &id, &not_offered).await;
     assert_eq!(
@@ -55,13 +57,22 @@ async fn app_005_a_grant_constrains_by_key_whatever_value_it_echoes() {
         "a key not offered: {body}"
     );
     assert_eq!(setup.received("refund"), 0);
+    // A refund the refused answer let go could still be on its way, so the
+    // count above may pass without proving it (#555): the refund must come
+    // after a marker made before the next answer, checked once it answered.
+    let marked = setup.marker(&client).await;
 
-    let other_value = json!({"id": id, "answer": "grant", "item": 1, "scope": "run",
+    let other_value = json!({"id": id, "answer": "grant", "item": 1, "scope": "conversation",
                              "constraints": {"order": "o-2"}});
     let (status, body) = answer(&listen, &id, &other_value).await;
     assert_eq!(status, 204, "an offered key with another value: {body}");
     assert_eq!(text(&call.await.expect("task")), "refunded");
     assert_eq!(setup.received("refund"), 1);
+    assert!(
+        setup.positions("refund").iter().all(|&at| at > marked),
+        "the refund reached svc on the refused answer: {:?}, the marker at {marked}",
+        setup.positions("refund")
+    );
     stop(child, client).await;
 }
 

@@ -42,7 +42,7 @@ from fakes import (
     replay,
 )
 from support import base_config, write_round
-from test_ben_002_run import TASK, fake_docker, suite_round
+from test_ben_002_run import TASK, fake_docker, graders_in_this_process, suite_round
 
 from callgate_bench import postgres, vendor
 from callgate_bench.config import load_config
@@ -284,6 +284,7 @@ def connect(directory: Path) -> socket.socket:
     return client
 
 
+@pytest.mark.serial  # #532: holds a time bound
 def test_ben_002_the_forwarder_connects_the_alias_to_the_attempts_database(
     tmp_path: Path, upstream: Upstream
 ) -> None:
@@ -307,6 +308,7 @@ def test_ben_002_the_forwarder_connects_the_alias_to_the_attempts_database(
     assert served.refused == []
 
 
+@pytest.mark.serial  # #532: holds a time bound
 @pytest.mark.parametrize(
     "message",
     [
@@ -351,6 +353,7 @@ def test_ben_002_the_forwarder_refuses_any_other_startup(
     assert len(served.refused) == 1
 
 
+@pytest.mark.serial  # #532: holds a time bound
 def test_ben_002_the_forwarder_refuses_a_connection_after_the_attempt_ends(
     tmp_path: Path, upstream: Upstream
 ) -> None:
@@ -517,6 +520,7 @@ def test_ben_002_the_runner_holds_an_attempts_database_until_it_is_graded(
 
     monkeypatch.setattr(type(SUITE), "hold", hold)
     monkeypatch.setattr(type(SUITE), "grade", grade)
+    graders_in_this_process(monkeypatch)
     docker, _ = fake_docker(tmp_path / "docker")
     wrapper, _ = callgate_wrapper(tmp_path / "bin", real_callgate())
     monkeypatch.setenv("CALLGATE_BENCH_DOCKER", str(docker))
@@ -549,6 +553,7 @@ def real_server() -> postgres.Server:
     return postgres.Server.parse(url)
 
 
+@pytest.mark.serial  # #532: a real Postgres server
 def test_ben_002_a_real_attempts_database_is_restored_graded_and_dropped(
     tmp_path: Path,
 ) -> None:
@@ -575,6 +580,7 @@ def test_ben_002_a_real_attempts_database_is_restored_graded_and_dropped(
     assert name not in server.owned()
 
 
+@pytest.mark.serial  # #532: a real Postgres server
 def test_ben_002_postgres_mcp_answers_through_callgate_in_c2(tmp_path: Path) -> None:
     """The image, the forwarder and a real database: callgate pins
     postgres-mcp's tools, and a SQL call through ``callgate serve`` reaches
@@ -584,7 +590,8 @@ def test_ben_002_postgres_mcp_answers_through_callgate_in_c2(tmp_path: Path) -> 
     from test_ben_002_real_images import _call_through_serve, _callgate, _image_or_skip
 
     from callgate_bench.containers import docker_argv
-    from callgate_bench.runner import relayed, suite_callgate_config
+    from callgate_bench.runner import relayed
+    from callgate_bench.security_run import attempt_config
 
     real_server()
     docker, image = _image_or_skip("mcpmark", "postgres")
@@ -607,7 +614,7 @@ def test_ben_002_postgres_mcp_answers_through_callgate_in_c2(tmp_path: Path) -> 
                 "postgres", record, docker_argv(docker, spec, attempt, label="ben-002-test")
             )
         }
-        suite_callgate_config(tmp_path, commands, "C2")
+        attempt_config(tmp_path, "mcpmark", commands, "C2")
         listed = _callgate(callgate, tmp_path, "tools", "list")
         assert listed["servers"][0]["status"] == "ok", listed
         accepted = _callgate(callgate, tmp_path, "tools", "accept", "--all")

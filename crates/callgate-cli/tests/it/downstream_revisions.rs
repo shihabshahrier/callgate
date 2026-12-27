@@ -165,6 +165,7 @@ async fn serve(dir: &Path) -> (Child, Client) {
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("HOME", dir)
+        .env("TMPDIR", dir)
         .env("XDG_CONFIG_HOME", dir.join(".config"))
         .env("XDG_DATA_HOME", dir.join(".local/share"))
         .stdin(Stdio::piped())
@@ -305,7 +306,7 @@ async fn con_001_a_server_of_each_2025_revision_works_in_both_modes(
 // --- criterion 2: nothing a later revision adds is assumed -----------------------------------
 
 #[rstest]
-#[case::r2025_03_26("2025-03-26", "seven", "-> Any")]
+#[case::r2025_03_26("2025-03-26", "seven", "-> str")]
 #[case::r2025_06_18("2025-06-18", "{\"n\":7}", "-> ReportResult")]
 #[case::r2025_11_25("2025-11-25", "{\"n\":7}", "-> ReportResult")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -316,7 +317,9 @@ async fn con_001_before_2025_06_18_a_result_is_read_from_its_content_only(
 ) {
     // `structuredContent` and `outputSchema` arrived in 2025-06-18. A
     // 2025-03-26 server that sends them anyway is read as its revision
-    // allows: the result from `content`, and the stub's result unknown.
+    // allows: the result from `content`, and the stub's result typed only
+    // by what the tool returned (TYP-004: one text result, `str`), never by
+    // the `outputSchema` the revision does not have.
     let svc = Svc::start(version, Transport::Stdio).await;
     let dir = tempfile::tempdir().expect("dir");
     config(dir.path(), "code", &svc);
