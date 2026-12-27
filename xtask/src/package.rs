@@ -979,22 +979,23 @@ pub const THIRD_PARTY_NOTICES: &str = "THIRD-PARTY-NOTICES";
 /// The largest file `verify` reads out of an archive to compare it.
 const VERIFY_READ_LIMIT: u64 = 16 * 1024 * 1024;
 
-/// Reads an archive for `verify`: prints a JSON object with its file
-/// listing (`names`) and, in hex, the bytes of each `THIRD-PARTY-NOTICES`
-/// in it and of an npm package's `package/package.json` (`files`). A zip
+/// Reads an archive for `verify`: prints a JSON object with each regular
+/// file's size (`sizes`) and first four bytes in hex (`heads`), and, in hex,
+/// the bytes of each `THIRD-PARTY-NOTICES` in it and of an npm package's
+/// `package/package.json` (`files`). A symbolic link (a tar's, or a zip
+/// member whose mode says so), a hard link or a directory is skipped. A zip
 /// (a wheel) or a tar.gz (the rest); Python reads both without another
 /// dependency here.
 const READ_ARCHIVE: &str = r#"
-import json, sys, tarfile, zipfile
+import json, stat, sys, tarfile, zipfile
 path, limit = sys.argv[1], int(sys.argv[2])
 def wanted(name):
     return name.rsplit("/", 1)[-1] == "THIRD-PARTY-NOTICES" or name == "package/package.json"
-names, files, sizes, heads = [], {}, {}, {}
+files, sizes, heads = {}, {}, {}
 if zipfile.is_zipfile(path):
     with zipfile.ZipFile(path) as archive:
         for info in archive.infolist():
-            names.append(info.filename)
-            if info.is_dir():
+            if info.is_dir() or stat.S_ISLNK(info.external_attr >> 16):
                 continue
             sizes[info.filename] = info.file_size
             with archive.open(info) as member:
@@ -1006,7 +1007,6 @@ if zipfile.is_zipfile(path):
 else:
     with tarfile.open(path) as archive:
         for member in archive.getmembers():
-            names.append(member.name)
             if not member.isfile():
                 continue
             sizes[member.name] = member.size
@@ -1015,14 +1015,14 @@ else:
                 if member.size > limit:
                     sys.exit(member.name + " is too large to compare")
                 files[member.name] = archive.extractfile(member).read().hex()
-json.dump({"names": names, "files": files, "sizes": sizes, "heads": heads}, sys.stdout)
+json.dump({"files": files, "sizes": sizes, "heads": heads}, sys.stdout)
 "#;
 
-/// What `verify` reads of an archive: its listing, the files
-/// [`READ_ARCHIVE`] takes out of it, and each regular file's size and
-/// first four bytes, by their path in the archive.
+/// What `verify` reads of an archive: each regular file's size and first
+/// four bytes, and the files [`READ_ARCHIVE`] takes out of it, by their path
+/// in the archive. A symbolic link, a hard link or a directory is not read:
+/// a wanted file is held only as a regular file (8107898561 on #547).
 struct ArchiveContents {
-    names: Vec<String>,
     files: std::collections::BTreeMap<String, Vec<u8>>,
     sizes: std::collections::BTreeMap<String, u64>,
     heads: std::collections::BTreeMap<String, Vec<u8>>,
@@ -1075,11 +1075,6 @@ fn read_archive(path: &Path) -> Option<ArchiveContents> {
         .ok()
         .filter(|output| output.status.success())?;
     let read: Value = serde_json::from_slice(&output.stdout).ok()?;
-    let names = read["names"]
-        .as_array()?
-        .iter()
-        .map(|name| name.as_str().map(str::to_owned))
-        .collect::<Option<Vec<_>>>()?;
     let mut files = std::collections::BTreeMap::new();
     for (name, hex) in read["files"].as_object()? {
         files.insert(name.clone(), from_hex(hex.as_str()?)?);
@@ -1093,7 +1088,6 @@ fn read_archive(path: &Path) -> Option<ArchiveContents> {
         heads.insert(name.clone(), from_hex(hex.as_str()?)?);
     }
     Some(ArchiveContents {
-        names,
         files,
         sizes,
         heads,
@@ -1181,9 +1175,11 @@ fn verify_failures(root: &Path, path: &Path) -> Vec<String> {
     } else {
         ""
     };
+    // A wanted file is held only as a regular file: a link, a hard link or a
+    // directory of its name is not a copy (8107898561 on #547).
     let names: Vec<&str> = contents
-        .names
-        .iter()
+        .sizes
+        .keys()
         .filter_map(|name| name.strip_prefix(prefix))
         .filter(|name| !name.is_empty())
         .collect();
