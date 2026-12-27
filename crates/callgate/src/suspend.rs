@@ -465,6 +465,9 @@ pub(crate) struct StoredAs {
     pub(crate) approval_id: String,
     /// Its sealed state's [`SuspendedRow::mark`].
     pub(crate) mark: Vec<u8>,
+    /// The `live_until_ms` it was stored with: what the live run's own
+    /// claim of it carries (#589).
+    pub(crate) live_until_ms: u64,
 }
 
 /// A stored run a claimer took ([`Suspensions::take_seen`]).
@@ -1003,10 +1006,11 @@ impl Suspensions {
     /// 1 of the architect's amendments, 8112903064). The lock only ever
     /// shortens a hold: one whose time passed is claimed as before. `None`
     /// when the row, read now, has a live hold in force that is neither
-    /// proved gone nor this process's own run: a row stored again meanwhile,
-    /// waiting on the same request, is not taken under the process running
-    /// it (the question of the architect's read 8116596634).
-    async fn proven(&self, run_id: &str) -> Option<Proven> {
+    /// proved gone nor the live run's own (`own_live`, the deadline it
+    /// stored the row with): no claim is tried then. The claim's own
+    /// statement holds the same rule, so a row stored again after this read
+    /// is not taken either (8117966185, point 3).
+    async fn proven(&self, run_id: &str, own_live: Option<u64>) -> Option<Proven> {
         let Ok(Some(row)) = self.store.suspended(run_id).await else {
             return Some(Proven::default());
         };
@@ -1014,7 +1018,7 @@ impl Suspensions {
         let holder = row.holder.as_deref();
         let live = now < row.live_until_ms;
         let holder_gone = live && self.gone(holder);
-        let own = holder == Some(self.claimer.as_str()) || self.runs_here(run_id);
+        let own = own_live == Some(row.live_until_ms);
         if live && !holder_gone && !own {
             return None;
         }
@@ -1177,14 +1181,37 @@ impl Suspensions {
         run_id: &str,
         approval_id: &str,
     ) -> Result<Option<(SuspendedRow, Claimer)>, StoreError> {
+        self.take_as(run_id, approval_id, None).await
+    }
+
+    /// [`take`](Self::take), for the live run's own claim of the row it
+    /// stored with `live_until_ms` ([`Suspend::claim`]): the one claim that
+    /// takes a row whose live hold is in force without proving it gone
+    /// (#589; 8117966185, point 3).
+    pub(crate) async fn take_own(
+        &self,
+        run_id: &str,
+        approval_id: &str,
+        live_until_ms: u64,
+    ) -> Result<Option<(SuspendedRow, Claimer)>, StoreError> {
+        self.take_as(run_id, approval_id, Some(live_until_ms)).await
+    }
+
+    async fn take_as(
+        &self,
+        run_id: &str,
+        approval_id: &str,
+        own_live: Option<u64>,
+    ) -> Result<Option<(SuspendedRow, Claimer)>, StoreError> {
         let claimer = self.journal.claimer(run_id);
-        let Some(proven) = self.proven(run_id).await else {
+        let Some(proven) = self.proven(run_id, own_live).await else {
             return Ok(None);
         };
         let claim = Claim {
             claimer: self.claimer.clone(),
             now_ms: self.now_ms(),
             proven,
+            own_live,
         };
         let taken = self
             .store
@@ -1206,13 +1233,14 @@ impl Suspensions {
         approval_id: &str,
     ) -> Result<Option<Taken>, StoreError> {
         let claimer = self.journal.claimer(run_id);
-        let Some(proven) = self.proven(run_id).await else {
+        let Some(proven) = self.proven(run_id, None).await else {
             return Ok(None);
         };
         let claim = Claim {
             claimer: self.claimer.clone(),
             now_ms: self.now_ms(),
             proven,
+            own_live: None,
         };
         let taken = self
             .store
@@ -1285,11 +1313,12 @@ impl Suspensions {
         let claimer = self.journal.claimer(run_id);
         // The guard is `take`'s; an end claims as before, its store
         // statement comparing what it must.
-        let proven = self.proven(run_id).await.unwrap_or_default();
+        let proven = self.proven(run_id, None).await.unwrap_or_default();
         let claim = Claim {
             claimer: self.claimer.clone(),
             now_ms: self.now_ms(),
             proven,
+            own_live: None,
         };
         let claimed = if unless_live {
             self.store.claim_to_end_unless_live(run_id, &claim).await?
@@ -1622,6 +1651,7 @@ impl Suspensions {
         }
         Ok(Some(StoredAs {
             mark: row.mark().to_vec(),
+            live_until_ms: row.live_until_ms,
             approval_id: row.approval_id,
         }))
     }
@@ -2150,9 +2180,22 @@ impl<'a> Suspend<'a> {
     /// claimed elsewhere, so it stays stored for its next continuation (D
     /// of the review of #419).
     pub(crate) async fn claim(&self, approval_id: &str) -> Result<bool, StoreError> {
-        self.suspensions
-            .take(&self.snapshot.run_id, approval_id)
-            .await
+        // Its own claim, of the row it stored: it carries the deadline it
+        // stored the row with (#589).
+        let own_live = self.stored.stored_here().map(|stored| stored.live_until_ms);
+        let taken = match own_live {
+            Some(live) => {
+                self.suspensions
+                    .take_own(&self.snapshot.run_id, approval_id, live)
+                    .await
+            }
+            None => {
+                self.suspensions
+                    .take(&self.snapshot.run_id, approval_id)
+                    .await
+            }
+        };
+        taken
             .map(|taken| {
                 // The run's end is kept under this claim (rule 3 of B).
                 taken
@@ -3090,7 +3133,13 @@ mod tests {
                 suspend.store("apr_1", 2, &asked).await.expect("stored");
             }
             let (row, _claimer) = suspensions
-                .take("run_01", "apr_1")
+                // The run's own claim, with the deadline it stored the row
+                // with (#589).
+                .take_own(
+                    "run_01",
+                    "apr_1",
+                    stored.stored_here().expect("stored").live_until_ms,
+                )
                 .await
                 .expect("take")
                 .expect("claimed");
@@ -3126,7 +3175,13 @@ mod tests {
             .await
             .expect("stored");
         let (row, _claimer) = suspensions
-            .take("run_01", "apr_1")
+            // The run's own claim, with the deadline it stored the row
+            // with (#589).
+            .take_own(
+                "run_01",
+                "apr_1",
+                stored.stored_here().expect("stored").live_until_ms,
+            )
             .await
             .expect("take")
             .expect("claimed");
@@ -3737,7 +3792,8 @@ mod tests {
     /// whose holder is alive (its lock file held here, through another open
     /// file) is taken neither by `take` nor by `take_seen`, and stays as it
     /// was. The same row is taken once `live_until_ms` has passed, and by
-    /// the process that runs it itself.
+    /// the live run's own claim, which carries the deadline it stored the
+    /// row with (8117966185, point 3).
     #[tokio::test]
     async fn app_006_589_a_live_hold_not_proved_gone_is_not_taken() {
         let dir = tempfile::tempdir().expect("dir");
@@ -3781,12 +3837,13 @@ mod tests {
                     assert!(taken.is_some(), "not taken past its live_until_ms");
                 }
                 _ => {
-                    let _running = suspensions.running_here(&run_id);
+                    // The live run's own claim, carrying the deadline it
+                    // stored the row with (8117966185, point 3).
                     let taken = suspensions
-                        .take_seen(&run_id, "apr_1")
+                        .take_own(&run_id, "apr_1", 50_000)
                         .await
-                        .expect("take_seen");
-                    assert!(taken.is_some(), "its own run not taken by the process");
+                        .expect("take_own");
+                    assert!(taken.is_some(), "the live run's own claim was refused");
                 }
             }
         }
@@ -4573,7 +4630,13 @@ mod tests {
             assert_ne!(first.live_until_ms, 0, "{again}: the run is not live");
             if again {
                 let b = of(&b, &b_stored);
+                // B stands in for another process: it claims A's row once
+                // A's live hold has passed (#589), and stores it again in
+                // A's millisecond.
+                let at = clock.0.load(std::sync::atomic::Ordering::SeqCst);
+                clock.at(at.max(first.live_until_ms));
                 assert_eq!(b.claim(&approval).await, Ok(true));
+                clock.at(at);
                 assert_eq!(b.store_again(&approval, 1).await, Ok(true));
                 let second = row(run).await;
                 assert_eq!(second.live_until_ms, first.live_until_ms, "one time");

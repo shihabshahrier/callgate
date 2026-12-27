@@ -214,6 +214,11 @@ pub struct Claim {
     pub now_ms: u64,
     /// The holds of the row that this claimer proved gone (#589).
     pub proven: Proven,
+    /// For the live run's own claim of the row it stored, the
+    /// `live_until_ms` it stored the row with: a claim takes a row whose
+    /// live hold is in force only with that hold proved gone, or as that
+    /// run's own claim (point 3 of the architect's read 8117966185).
+    pub own_live: Option<u64>,
 }
 
 /// The holds of a stored row whose process its claimer proved gone, by an
@@ -242,6 +247,17 @@ impl Proven {
                 row.claimer.as_deref() == Some(gone.claimer.as_str())
                     && row.lease_until_ms == gone.lease_until_ms
             })
+    }
+
+    /// Whether `row`'s live hold lets `claim` take it: none is in force,
+    /// its holder is proved gone as read, or `claim` is the live run's own
+    /// (8117966185, point 3).
+    fn live_free(&self, row: &SuspendedRow, claim: &Claim) -> bool {
+        row.live_until_ms <= claim.now_ms
+            || self.holder.as_ref().is_some_and(|(holder, live)| {
+                row.holder.as_deref() == Some(holder.as_str()) && row.live_until_ms == *live
+            })
+            || claim.own_live == Some(row.live_until_ms)
     }
 
     /// Whether `row` still holds the `live_until_ms` proved gone, when one
@@ -1096,7 +1112,7 @@ impl SuspendedStore for MemoryStore {
             // A row that keeps its answer ended: never claimed again (M2).
             let free = row.answer.is_none()
                 && claim.proven.lease_free(row, claim.now_ms)
-                && claim.proven.holder_as_read(row);
+                && claim.proven.live_free(row, claim);
             (free && row.approval_id == approval_id).then(|| {
                 // Whether it was claimed before, under the same lock.
                 let again = row.taken;
@@ -1256,7 +1272,13 @@ fn row_of(row: &sqlx::sqlite::SqliteRow) -> Result<SuspendedRow, StoreError> {
     let wall_ms: i64 = row.try_get("wall_ms").map_err(bad)?;
     let lease: i64 = row.try_get("lease_until_ms").map_err(bad)?;
     let live: i64 = row.try_get("live_until_ms").map_err(bad)?;
-    let bound: Option<i64> = row.try_get("holder_live_ms").unwrap_or(None);
+    // A value that is not an integer is no binding; a column missing from
+    // the read is an error, never a row with no holder (8117966185, 4).
+    let bound: Option<i64> = match row.try_get::<Option<i64>, _>("holder_live_ms") {
+        Ok(bound) => bound,
+        Err(error @ sqlx::Error::ColumnNotFound(_)) => return Err(bad(error)),
+        Err(_) => None,
+    };
     Ok(SuspendedRow {
         run_id: row.try_get("run_id").map_err(bad)?,
         user: row.try_get("user").map_err(bad)?,
@@ -1451,7 +1473,9 @@ impl SuspendedStore for SqliteStore {
              WHERE run_id = ?1 AND approval_id = ?2 AND answer IS NULL
                  AND (taken = 0 OR lease_until_ms <= ?3
                       OR (claimer = ?4 AND lease_until_ms = ?5))
-                 AND (?6 IS NULL OR (holder = ?6 AND holder_live_ms = live_until_ms AND live_until_ms = ?7))",
+                 AND (typeof(live_until_ms) != 'integer' OR live_until_ms <= ?3
+                      OR (holder = ?6 AND holder_live_ms = live_until_ms AND live_until_ms = ?7)
+                      OR live_until_ms = ?8)",
         )
         .bind(run_id)
         .bind(approval_id)
@@ -1462,6 +1486,7 @@ impl SuspendedStore for SqliteStore {
             .bind(lease)
             .bind(holder)
             .bind(live)
+            .bind(claim.own_live.map(int))
             .fetch_optional(&mut *transaction)
             .await
             .map_err(sql)?;
@@ -1478,7 +1503,9 @@ impl SuspendedStore for SqliteStore {
              WHERE run_id = ?1 AND approval_id = ?2 AND answer IS NULL
                  AND (taken = 0 OR lease_until_ms <= ?4
                       OR (claimer = ?6 AND lease_until_ms = ?7))
-                 AND (?8 IS NULL OR (holder = ?8 AND holder_live_ms = live_until_ms AND live_until_ms = ?9))
+                 AND (typeof(live_until_ms) != 'integer' OR live_until_ms <= ?4
+                      OR (holder = ?8 AND holder_live_ms = live_until_ms AND live_until_ms = ?9)
+                      OR live_until_ms = ?10)
              RETURNING run_id, user, approval_id, sequence, taken, sealed, answer, wall_ms,
                  claimer, lease_until_ms, live_until_ms, holder, holder_live_ms",
         )
@@ -1493,6 +1520,7 @@ impl SuspendedStore for SqliteStore {
             .bind(lease)
             .bind(holder)
             .bind(live)
+            .bind(claim.own_live.map(int))
             .fetch_optional(&mut *transaction)
             .await
             .map_err(sql)?;
@@ -2940,6 +2968,7 @@ mod tests {
             claimer: who.to_owned(),
             now_ms,
             proven,
+            own_live: None,
         };
         let live = SuspendedRow {
             holder: Some("srv_h".to_owned()),
@@ -2979,7 +3008,12 @@ mod tests {
             .take_suspended(
                 "run_1",
                 "apr_1",
-                &proving("srv_b", 20, gone(Some(("srv_a", lease_a)), None)),
+                // Both holds in force, each proved gone (8117966185, 3).
+                &proving(
+                    "srv_b",
+                    20,
+                    gone(Some(("srv_a", lease_a)), Some(("srv_h", 50_000))),
+                ),
             )
             .await
             .expect("take");
@@ -3101,6 +3135,7 @@ mod tests {
                 claim: None,
                 holder: Some(("srv_h".to_owned(), 60_000)),
             },
+            own_live: None,
         };
         assert_eq!(
             store
@@ -3143,12 +3178,12 @@ mod tests {
     /// nor is the live run's own, and stays as it was; once the hold has
     /// passed, any claim takes it.
     async fn takes_a_live_hold_only_past_its_bound(store: &dyn SuspendedStore) {
-        let live = SuspendedRow {
+        let live_row = SuspendedRow {
             holder: Some("srv_h".to_owned()),
             live_until_ms: 50_000,
             ..row("run_1", "apr_1")
         };
-        store.put_suspended(&live).await.expect("put");
+        store.put_suspended(&live_row).await.expect("put");
         let before = store.suspended("run_1").await.expect("peek");
         assert_eq!(
             store
@@ -3159,6 +3194,28 @@ mod tests {
             "a live hold was taken with no proof"
         );
         assert_eq!(store.suspended("run_1").await.expect("peek"), before);
+        // The live run's own claim carries the deadline it stored the row
+        // with; with another, it is not its own.
+        let own = |live| Claim {
+            claimer: "srv_h".to_owned(),
+            now_ms: 10,
+            own_live: Some(live),
+            ..Default::default()
+        };
+        for (run_id, live, takes) in [("run_2", 50_000, true), ("run_3", 49_999, false)] {
+            store
+                .put_suspended(&SuspendedRow {
+                    run_id: run_id.to_owned(),
+                    ..live_row.clone()
+                })
+                .await
+                .expect("put");
+            let taken = store
+                .take_suspended(run_id, "apr_1", &own(live))
+                .await
+                .expect("take");
+            assert_eq!(taken.is_some(), takes, "{run_id}");
+        }
         assert!(
             store
                 .take_suspended("run_1", "apr_1", &claim("srv_b", 50_000))

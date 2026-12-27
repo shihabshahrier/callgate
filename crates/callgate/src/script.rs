@@ -3790,9 +3790,20 @@ pub(crate) async fn take(
     let run_id = row.run_id.as_str();
     match suspensions.take_seen(run_id, &row.approval_id).await {
         Ok(Some(taken)) => Ok(taken),
+        // From the row read again (#589; the reviewer's finding 2 of
+        // 8117857783, ruled in 8117966185): `unknown_run` only for a row
+        // that is not there and a run with no end.
         Ok(None) => Err(match suspensions.peek(run_id).await {
             Ok(Some(row)) if row.taken => answer_claimed(calls, suspensions, row, from).await,
-            _ => error_result(&unknown_run()),
+            Ok(Some(row)) if row.answer.is_some() => {
+                answer_kept(calls, suspensions, &row, from).await
+            }
+            // Stored again under this resume, for this request or another:
+            // the client's next `resume_run` reads it afresh.
+            Ok(Some(row)) => still_running(suspensions, &row, suspensions.now_ms()),
+            _ => ended_answer(calls, run_id)
+                .await
+                .unwrap_or_else(|| error_result(&unknown_run())),
         }),
         Err(error) => {
             tracing::warn!(run_id, error = %error, "a stored run could not be claimed");
@@ -9004,8 +9015,17 @@ mod tests {
         // Every other one of the first 1,000, claimed by a claimer that
         // stopped.
         for n in (0..1_000).step_by(2) {
+            // Each run's own claim, with the deadline it stored its row
+            // with (#589).
+            let run = format!("run_{n:05}");
+            let live = suspensions
+                .peek(&run)
+                .await
+                .expect("peek")
+                .expect("the row")
+                .live_until_ms;
             let taken = suspensions
-                .take(&format!("run_{n:05}"), &format!("apr_{n:05}"))
+                .take_own(&run, &format!("apr_{n:05}"), live)
                 .await
                 .expect("take");
             assert!(taken.is_some(), "run_{n:05} was not taken");
@@ -12155,6 +12175,32 @@ mod tests {
         }
     }
 
+    /// Claims `run`'s row for its request through `suspend`, as a stand-in
+    /// for another process: with the clock past the live hold of whoever
+    /// stored the row last, then set back (#589: no claim takes a row whose
+    /// live hold is in force, unproved, unless it is the live run's own).
+    async fn claim_past_live(
+        suspend: &Suspend<'_>,
+        run: &Refusable,
+    ) -> Result<bool, callgate_journal::StoreError> {
+        use std::sync::atomic::Ordering::SeqCst;
+
+        use callgate_journal::SuspendedStore as _;
+
+        let now = run.clock.0.load(SeqCst);
+        let live = run
+            .rows
+            .suspended(&run.run_id)
+            .await
+            .ok()
+            .flatten()
+            .map_or(0, |row| row.live_until_ms);
+        run.clock.0.store(now.max(live), SeqCst);
+        let claimed = suspend.claim(&run.request).await;
+        run.clock.0.store(now, SeqCst);
+        claimed
+    }
+
     /// Item 2 of the architect's read of #519 (8083933200), criterion 12: a
     /// runner frees only the row as it stored it. Runner A stores its run
     /// waiting on request R, then stalls before it says that it stopped. B
@@ -12183,7 +12229,7 @@ mod tests {
                     floor: &[],
                     resume_run: true,
                 };
-                assert_eq!(suspend.claim(&run.request).await, Ok(true), "{apart:?}");
+                assert_eq!(claim_past_live(&suspend, &run).await, Ok(true), "{apart:?}");
                 assert_eq!(
                     suspend.store_again(&run.request, 2).await,
                     Ok(true),
@@ -12238,7 +12284,7 @@ mod tests {
                 floor: &[],
                 resume_run: true,
             };
-            assert_eq!(suspend.claim(&run.request).await, Ok(true), "{at}");
+            assert_eq!(claim_past_live(&suspend, &run).await, Ok(true), "{at}");
             assert_eq!(suspend.store_again(&run.request, 2).await, Ok(true), "{at}");
             if at == 1 {
                 frees(at).await;

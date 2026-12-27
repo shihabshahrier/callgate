@@ -135,11 +135,28 @@ impl Held {
                     std::mem::forget(file);
                     return Some(id);
                 }
-                if here {
-                    let _ = std::fs::remove_file(&path);
+                // Windows refuses the delete while this handle is open (it
+                // is not shared for deletion), so there the file is let go
+                // and closed first; elsewhere it is removed while open, so
+                // `here` is about the very path removed.
+                #[cfg(windows)]
+                {
+                    if locked {
+                        let _ = file.unlock();
+                    }
+                    drop(file);
+                    if here {
+                        let _ = std::fs::remove_file(&path);
+                    }
                 }
-                if locked {
-                    let _ = file.unlock();
+                #[cfg(not(windows))]
+                {
+                    if here {
+                        let _ = std::fs::remove_file(&path);
+                    }
+                    if locked {
+                        let _ = file.unlock();
+                    }
                 }
             }
             id = draw()?;
