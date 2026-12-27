@@ -673,12 +673,17 @@ def conf_31(j: Judge, f: Fixture) -> None:
     configured = j.ev.controls("configured")
     route = set(configured[-1].get("client_route") or ()) if configured else set()
     if j.ev.ran("code_2") and route:
-        # The client took the harness's declared way back (#236).
+        # The harness's declared way back (#236): what the manifest declares,
+        # not what this run did, which the predicates say.
         if "conversation_meta" in route:
-            j.notes.append("the client named its conversation on every request ([resume])")
+            j.notes.append(
+                "[resume] declares conversation_meta: the client names its conversation "
+                "on every request"
+            )
         if "after_interruption" in route:
             j.notes.append(
-                "after the restart the client made its unanswered call again, once ([resume])"
+                '[resume] declares after_interruption = "same_call": after a restart the '
+                "client makes a call it got no answer for again, once"
             )
     for step in ("code_1", "code_2"):
         if not j.ev.ran(step):

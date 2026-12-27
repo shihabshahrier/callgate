@@ -80,7 +80,9 @@ class Listeners:
     _closed: threading.Event = field(default_factory=threading.Event)
     #: Every reader and accepted connection, so that `close()` ends them all
     #: before it returns: no socket of an attempt outlives it.
-    _threads: list[threading.Thread] = field(default_factory=list)
+    _threads: list[tuple[str, threading.Thread]] = field(default_factory=list)
+    #: How long `close()` waits for each reader.
+    join_s: float = 5.0
     _conns: set = field(default_factory=set)
     _lock: threading.Lock = field(default_factory=threading.Lock)
 
@@ -117,7 +119,7 @@ class Listeners:
         reader = threading.Thread(
             target=self._accept, args=(sock, name, address, port), daemon=True
         )
-        self._threads.append(reader)
+        self._threads.append((name, reader))
         reader.start()
         return (address, port)
 
@@ -183,7 +185,7 @@ class Listeners:
                 )
 
         reader = threading.Thread(target=receive, daemon=True)
-        self._threads.append(reader)
+        self._threads.append(("udp-loopback", reader))
         reader.start()
         return ("127.0.0.1", port)
 
@@ -219,8 +221,14 @@ class Listeners:
                 conn.shutdown(socket.SHUT_RDWR)
             except OSError:
                 pass
-        for reader in self._threads:
-            reader.join(timeout=5)
+        for name, reader in self._threads:
+            reader.join(timeout=self.join_s)
+            if reader.is_alive():
+                # Never left behind in silence: a socket of this attempt may
+                # outlive it (the architect's read of #585, item 4).
+                self.collector.record(
+                    "control", action="reader_alive", listener=name, waited_s=self.join_s
+                )
         self._threads = []
         if self._http is not None:
             self._http.close()
