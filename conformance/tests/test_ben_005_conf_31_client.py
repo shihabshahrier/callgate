@@ -99,12 +99,32 @@ def test_ben_005_conf_31_without_a_declaration_nothing_changes(tmp_path: Path) -
     assert creates(check) == 1
 
 
-def test_ben_005_conf_31_a_declaration_without_its_quote_is_refused(tmp_path: Path) -> None:
-    adapter = standin(
-        tmp_path,
-        'conversation_meta = { key = "io.conformance/conversation", source = "standin.py" }',
-    )
-    with pytest.raises(ManifestError, match="quote"):
+@pytest.mark.parametrize(
+    ("entry", "missing"),
+    [
+        (entry, missing)
+        for entry in ("conversation_meta", "after_interruption")
+        for missing in ("key", "source", "quote")
+    ],
+)
+def test_ben_005_conf_31_a_declaration_without_one_of_its_keys_is_refused(
+    tmp_path: Path, entry: str, missing: str
+) -> None:
+    # The tester's ask 3: each declaration is refused without its value
+    # (`key` or `value`), its `source` or its `quote`.
+    fields = {
+        "conversation_meta": {"key": "io.conformance/conversation"},
+        "after_interruption": {"value": "same_call"},
+    }[entry]
+    fields = {**fields, "source": "standin.py", "quote": "a quote"}
+    name = "key" if missing == "key" else missing
+    if name == "key":
+        fields.pop("key" if entry == "conversation_meta" else "value")
+    else:
+        fields.pop(name)
+    body = ", ".join(f"{k} = {json.dumps(v)}" for k, v in fields.items())
+    adapter = standin(tmp_path, f"{entry} = {{ {body} }}")
+    with pytest.raises(ManifestError):
         conf_31(tmp_path, adapter)
 
 

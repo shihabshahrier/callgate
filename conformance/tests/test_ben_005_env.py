@@ -394,6 +394,39 @@ def test_ben_005_env_a_harness_check_that_raises_stops_the_run(tmp_path: Path) -
     assert "environment" in said and "could not run" in said, said
 
 
+def test_ben_005_env_a_harness_checks_warnings_are_kept_in_the_evidence(tmp_path: Path) -> None:
+    # The architect's ruling on the tester's finding (8111812824): a `warn`
+    # stops nothing, but a published result shows it. The `doctor` control
+    # event lists each warned check, and the document the harness printed is
+    # kept with the first check's attempt.
+    import json as _json
+
+    from callgate_conformance.adapters import Timing
+    from callgate_conformance.runner import Runner, RunOptions
+    from callgate_conformance.selftest import REFHARNESS, SELFTEST_INTERNET
+
+    options = RunOptions(
+        adapter=REFHARNESS,
+        out=tmp_path / "out",
+        seed=7,
+        checks=["CONF-01"],
+        repetitions=1,
+        timing=Timing(0.05),
+        require_vm=False,
+        doctor=True,
+        internet=SELFTEST_INTERNET,
+        selftest={"doctor_warns": "`secrets`: a short secret"},
+    )
+    out = Runner(options).run()
+    attempt = out / "raw/CONF-01/r0/a0"
+    events = [
+        _json.loads(line) for line in (attempt / "events.jsonl").read_text().splitlines() if line
+    ]
+    doctor = [e for e in events if e.get("action") == "doctor"]
+    assert doctor and doctor[0].get("warned") == ["`secrets`: a short secret"], doctor
+    assert (attempt / "doctor.json").is_file()
+
+
 def test_ben_005_env_the_vm_gives_conf_12_its_internet_target() -> None:
     # SPEC v0.3, section 7.4 (#236, item 2): before the suite runs, root
     # puts 192.0.2.1/32 (TEST-NET-1) on a dummy interface and lets the

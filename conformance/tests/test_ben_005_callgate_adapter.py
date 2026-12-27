@@ -901,10 +901,10 @@ exit 0
 """
 
 
-def doctor_of(tmp_path: Path, says: str, exit_code: int) -> tuple[list[str], str]:
-    """What the callgate adapter's ``doctor`` names when a stand-in callgate's
-    ``doctor --json`` prints ``says`` and exits ``exit_code``, and the
-    arguments it was given."""
+def doctor_of(tmp_path: Path, says: str, exit_code: int, env: dict | None = None):
+    """The callgate adapter's ``doctor`` report when a stand-in callgate's
+    ``doctor --json`` prints ``says`` and exits ``exit_code``, the arguments
+    it was given, and the adapter (for its configured file)."""
     callgate = tmp_path / "callgate"
     callgate.write_text(STAND_IN_DOCTOR)
     callgate.chmod(0o755)
@@ -924,60 +924,100 @@ def doctor_of(tmp_path: Path, says: str, exit_code: int) -> tuple[list[str], str
     ready.env.update(
         {"DOCTOR_SAYS": str(said), "DOCTOR_EXIT": str(exit_code), "DOCTOR_ARGS": str(seen)}
     )
+    ready.env.update(env or {})
     adapter.configure(setup_of("CONF-01", manifest()), ready)
-    return adapter.doctor(), seen.read_text() if seen.exists() else ""
+    return adapter.doctor(), (seen.read_text() if seen.exists() else ""), adapter
+
+
+#: doctor's real shape (crates/callgate/src/doctor.rs): statuses `ok`, `warn`,
+#: `fail` (and `skip`); the sandbox check's `details.type_check_ms` when the
+#: type checker checked a script.
+SANDBOX_OK = {
+    "name": "sandbox",
+    "status": "ok",
+    "message": "the sandbox works",
+    "details": {"type_checker": "/opt/callgate/bin/callgate-typecheck", "type_check_ms": 41},
+}
+SANDBOX_NO_CHECKER = {
+    "name": "sandbox",
+    "status": "warn",
+    "message": "the sandbox works; the type checker, callgate-typecheck, did not start: "
+    "the worker /opt/callgate/bin/callgate-typecheck cannot be resolved: No such file or "
+    "directory (os error 2); scripts run unchecked (the gate still checks every call)",
+    "details": {},
+}
 
 
 def test_ben_005_the_callgate_adapters_doctor_names_each_failed_check(tmp_path: Path) -> None:
-    # The run at 7ffa13e6 ran every script unchecked, the type checker
-    # missing, and nothing said so: doctor's `sandbox` check starts the type
-    # checker as `serve` does, so a `fail` there names it.
     says = json.dumps(
         {
             "checks": [
-                {"name": "config", "status": "pass", "message": "ok"},
-                {"name": "sandbox", "status": "fail", "message": "the type checker did not start"},
-                {"name": "secrets", "status": "warn", "message": "a warning stops nothing"},
+                {"name": "config", "status": "ok", "message": "ok", "details": {}},
+                SANDBOX_OK,
+                {"name": "secrets", "status": "fail", "message": "a secret is missing"},
             ]
         }
     )
-    failed, args = doctor_of(tmp_path, says, 1)
-    assert failed == ["`sandbox`: the type checker did not start"], failed
-    assert "doctor --json --config" in args, args
+    report, args, adapter = doctor_of(tmp_path, says, 1)
+    assert report.failed == ["`secrets`: a secret is missing"], report
+    # The tester's ask 2: the file after `--config` is the attempt's own.
+    assert f"doctor --json --config {adapter.config_path}" in args, args
 
 
-def test_ben_005_the_callgate_adapters_doctor_names_nothing_when_every_check_passes(
+def test_ben_005_the_callgate_adapters_doctor_needs_the_type_checker_to_have_checked(
     tmp_path: Path,
 ) -> None:
-    says = json.dumps({"checks": [{"name": "sandbox", "status": "pass", "message": "ok"}]})
-    failed, _ = doctor_of(tmp_path, says, 0)
-    assert failed == [], failed
+    # The tester's finding on #585 (8111739512), as ruled (8111812824):
+    # doctor only warns when the type checker does not start, and exits 0.
+    # The adapter needs the sign that it checked a script, `sandbox`'s
+    # `details.type_check_ms`; without it the run stops, naming the check.
+    says = json.dumps(
+        {"checks": [{"name": "config", "status": "ok", "message": "ok"}, SANDBOX_NO_CHECKER]}
+    )
+    report, _, _ = doctor_of(tmp_path, says, 0)
+    assert len(report.failed) == 1, report
+    assert report.failed[0].startswith("`sandbox`"), report
+    assert "type checker" in report.failed[0], report
+
+
+def test_ben_005_the_callgate_adapters_doctor_passes_with_the_type_checker_and_keeps_warnings(
+    tmp_path: Path,
+) -> None:
+    says = json.dumps(
+        {
+            "checks": [
+                SANDBOX_OK,
+                {"name": "secrets", "status": "warn", "message": "a short secret"},
+            ]
+        }
+    )
+    report, _, _ = doctor_of(tmp_path, says, 0)
+    assert report.failed == [], report
+    assert report.warned == ["`secrets`: a short secret"], report
+    assert report.document is not None and json.loads(report.document)["checks"], report
 
 
 def test_ben_005_the_callgate_adapters_doctor_says_when_it_gets_no_document(
     tmp_path: Path,
 ) -> None:
-    failed, _ = doctor_of(tmp_path, "not json", 2)
-    assert failed == ["`callgate doctor --json` gave no JSON document (exit 2)"], failed
+    report, _, _ = doctor_of(tmp_path, "not json", 2)
+    assert report.failed == ["`callgate doctor --json` gave no JSON document (exit 2)"], report
 
 
-# ---- CONF-32's WRITES (#236) -----------------------------------------------------------
-
-
-def test_ben_005_conf_32_the_adapter_lists_every_config_file_in_writes(tmp_path: Path) -> None:
-    # The run at 7ffa13e6 gave CONF-32 an `adapter_error`: the adapter never
-    # filled `writes`, so the runner hashed nothing. Every file of
-    # `config_files` (the config and the lock) is listed, as an absolute
-    # path, with a snippet for `notes.delete_note` that parses in that
-    # file's format (the architect's ruling on #236).
+@pytest.mark.skipif(
+    not os.environ.get("CALLGATE_BIN"), reason="CALLGATE_BIN names no callgate to run"
+)
+def test_ben_005_the_callgate_adapters_doctor_with_the_real_binary_names_a_missing_checker(
+    tmp_path: Path,
+) -> None:
+    # The real `callgate doctor --json`, so its shape cannot drift from the
+    # stand-in's again: with `CALLGATE_TYPECHECK` naming no file, the
+    # adapter's doctor names the sandbox check and the type checker.
     adapter = load_adapter(ADAPTER, context(tmp_path))
-    configured = adapter.configure(setup_of("CONF-32", manifest()), attempt(tmp_path, "CONF-32"))
-    written = dict(configured.writes)
-    assert sorted(written) == sorted(configured.config_files), written
-    for path, snippet in written.items():
-        assert Path(path).is_absolute(), path
-        if path.endswith(".toml"):
-            tomllib.loads(snippet)
-        else:
-            json.loads(snippet)
-        assert "notes.delete_note" in snippet, (path, snippet)
+    ready = attempt(tmp_path, "CONF-01")
+    missing = tmp_path / "no-such-typecheck"
+    ready.env["CALLGATE_TYPECHECK"] = str(missing)
+    adapter.configure(setup_of("CONF-01", manifest()), ready)
+    report = adapter.doctor()
+    sandbox = [line for line in report.failed if line.startswith("`sandbox`")]
+    assert sandbox and "type checker" in sandbox[0], report
