@@ -5735,36 +5735,25 @@ fn con_002_undo_refuses_when_an_imported_goose_key_is_back() {
 }
 
 /// `--undo` writes only a file that parses with the original entries and
-/// every other value as it is now. In each case the `callgate` entry's
-/// lines are as `init` wrote them and no imported key is back, but the
-/// original entries put back in their place would not be goose's
-/// extensions: goose's own entry moved two spaces deeper (the file no
-/// longer parses), or a top-level key `other:` put in above `callgate`
-/// (the file parses, and the entries would land under `other`). Both are
-/// `servers_changed` (ruling 2; 8114147416).
-#[rstest::rstest]
-#[case::two_spaces_deeper(false)]
-#[case::under_another_top_level_key(true)]
-fn con_002_undo_refuses_when_gooses_entries_moved_to_another_indentation(
-    #[case] under_other: bool,
-) {
+/// every other value as it is now. Here the `callgate` entry's lines are as
+/// `init` wrote them and no imported key is back, but a top-level key
+/// `other:` was put in above `callgate`: the file parses, and the original
+/// entries put back in its place would land under `other`, not under
+/// `extensions`. `servers_changed` (ruling 2; 8114147416). A file that no
+/// longer parses is `invalid_client_file`, in
+/// `con_002_undo_of_a_goose_file_that_no_longer_parses_is_invalid_client_file`.
+#[test]
+fn con_002_undo_refuses_when_the_callgate_entry_is_under_another_key() {
     let machine = Machine::new().with_goose(&format!("{GOOSE_BUILTIN}{GOOSE_SERVERS}"));
     let imported = machine.init(&[]);
     assert_eq!(imported.code, Some(0), "{}", imported.stderr);
     let rewired = std::fs::read_to_string(machine.goose()).expect("read");
-    let edited = if under_other {
-        assert_eq!(rewired.matches("\n  callgate:").count(), 1, "{rewired}");
-        let edited = rewired.replacen("\n  callgate:", "\nother:\n  callgate:", 1);
-        let whole = yaml_json(&edited);
-        assert!(whole["other"].get("callgate").is_some(), "{edited}");
-        assert!(whole["extensions"].get("callgate").is_none(), "{edited}");
-        edited
-    } else {
-        let deeper: String = GOOSE_BUILTIN.lines().map(|l| format!("  {l}\n")).collect();
-        assert_eq!(rewired.matches(GOOSE_BUILTIN).count(), 1, "{rewired}");
-        rewired.replacen(GOOSE_BUILTIN, &deeper, 1)
-    };
-    std::fs::write(machine.goose(), &edited).expect("the entries move");
+    assert_eq!(rewired.matches("\n  callgate:").count(), 1, "{rewired}");
+    let edited = rewired.replacen("\n  callgate:", "\nother:\n  callgate:", 1);
+    let whole = yaml_json(&edited);
+    assert!(whole["other"].get("callgate").is_some(), "{edited}");
+    assert!(whole["extensions"].get("callgate").is_none(), "{edited}");
+    std::fs::write(machine.goose(), &edited).expect("the entry moves");
 
     assert_goose_undo_refused(&machine, &edited);
 }
@@ -6180,19 +6169,35 @@ fn con_002_gooses_system_file_is_warned_about() {
 
 // --- goose: the architect's read of b94795c1 (8114147416) -------------------------------
 
+/// Whether `text` is one YAML document a reader takes.
+fn parses_as_yaml(text: &str) -> bool {
+    use saphyr::{LoadableYamlNode, YamlOwned};
+    YamlOwned::load_from_str(text).is_ok_and(|documents| documents.len() == 1)
+}
+
 /// A goose file that no longer parses when `--undo` runs gets the code the
 /// other clients get today for a file that no longer parses:
 /// `invalid_client_file`, naming the file, and nothing is restored, the
-/// backup kept (8114147416).
-#[test]
-fn con_002_undo_of_a_goose_file_that_no_longer_parses_is_invalid_client_file() {
+/// backup kept (8114147416). The file is parsed before anything else is
+/// checked (8114901937): a line broken after the entries, and goose's own
+/// entry moved two spaces deeper with the `callgate` lines as `init` wrote
+/// them.
+#[rstest::rstest]
+#[case::a_line_after_the_entries(false)]
+#[case::gooses_own_entry_two_spaces_deeper(true)]
+fn con_002_undo_of_a_goose_file_that_no_longer_parses_is_invalid_client_file(#[case] deeper: bool) {
     let machine = Machine::new().with_goose(&format!("{GOOSE_BUILTIN}{GOOSE_SERVERS}"));
     let imported = machine.init(&[]);
     assert_eq!(imported.code, Some(0), "{}", imported.stderr);
-    let edited = format!(
-        "{}GOOSE_EXTRA: [unclosed\n",
-        std::fs::read_to_string(machine.goose()).expect("read")
-    );
+    let rewired = std::fs::read_to_string(machine.goose()).expect("read");
+    let edited = if deeper {
+        let deeper: String = GOOSE_BUILTIN.lines().map(|l| format!("  {l}\n")).collect();
+        assert_eq!(rewired.matches(GOOSE_BUILTIN).count(), 1, "{rewired}");
+        rewired.replacen(GOOSE_BUILTIN, &deeper, 1)
+    } else {
+        format!("{rewired}GOOSE_EXTRA: [unclosed\n")
+    };
+    assert!(!parses_as_yaml(&edited), "it still parses:\n{edited}");
     std::fs::write(machine.goose(), &edited).expect("the file is broken");
 
     let undone = machine.init(&["--undo", "--json"]);
