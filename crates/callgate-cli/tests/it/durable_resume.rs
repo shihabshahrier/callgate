@@ -1535,8 +1535,9 @@ async fn app_006_a_request_state_retry_resumes_the_stored_run_after_a_kill() {
     // #280): the uninterrupted output, its run id, `ping` served from its
     // record and `refund` sent once.
     //
-    // Killed within the short wait, the row keeps its wall-time deadline:
-    // no row tells a dead process from a live one, so until the deadline
+    // Killed within the short wait, with its lock file removed (#589,
+    // criterion 3), the row keeps its wall-time deadline: nothing tells a
+    // dead process from a live one, so until the deadline
     // passes the retry answers `run_resuming`, retryable no later than the
     // deadline, and resumes nothing (the ruling on F2 of the re-check of
     // #291, option 1). Once the clock is past it, the same retry resumes
@@ -1566,6 +1567,9 @@ async fn app_006_a_request_state_retry_resumes_the_stored_run_after_a_kill() {
             0,
             "{short_wait}: sent before its approval"
         );
+        // With no lock file left, nothing proves the killed `serve` gone, so
+        // its hold lasts to its bound as before (#589, criterion 3).
+        without_lock_files(&setup);
 
         let (child, client) = setup.serve_as(answering_client(), &[]).await;
         if short_wait == "5m" {
@@ -1638,6 +1642,9 @@ async fn app_006_resume_run_after_a_kill_within_the_short_wait_waits_for_the_dea
     kill(child, client).await;
     started.abort();
     assert_eq!(setup.received("refund"), 0, "sent before its approval");
+    // With no lock file left, nothing proves the killed `serve` gone, so
+    // its hold lasts to the deadline as before (#589, criterion 3).
+    without_lock_files(&setup);
 
     let (child, client) = setup.serve(&[]).await;
     setup.approve(&approval);
@@ -1669,6 +1676,20 @@ async fn app_006_resume_run_after_a_kill_within_the_short_wait_waits_for_the_dea
     assert_eq!(setup.calls(), expected_calls, "the downstream log");
     assert_eq!(setup.received("refund"), 1, "the refund");
     sent_at_most_once(&setup, &run_id, "resume_run").await;
+}
+
+// --- #589: a hold whose process is proven gone ends at once ---------------------------------
+
+/// Removes every `serve`'s lock file (`held/` beside the journal), so that
+/// nothing proves a row's holder gone, and the time bounds stand (#589,
+/// criterion 3: the file is missing).
+fn without_lock_files(setup: &Setup) {
+    let held = setup.path().join("held");
+    if let Ok(entries) = std::fs::read_dir(&held) {
+        for entry in entries.flatten() {
+            std::fs::remove_file(entry.path()).expect("remove a lock file");
+        }
+    }
 }
 
 // --- #383: a stored run that its process stopped is free at once ---------------------------
@@ -3019,6 +3040,9 @@ async fn app_006_a_kill_during_the_replay_is_resumed_after_the_claims_lease() {
     });
     wait_for("the refund at the server", || setup.received("refund") == 1).await;
     kill(child, client).await;
+    // With no lock file left, nothing proves the killed `serve` gone, so
+    // its hold lasts to its bound as before (#589, criterion 3).
+    without_lock_files(&setup);
 
     let (child, client) = setup.serve(&[]).await;
     let early = resume(&client, &run_id).await;
@@ -3417,6 +3441,9 @@ async fn app_006_a_request_state_retry_within_the_lease_is_told_to_retry_later()
         () = wait_for("the refund at the server", || setup.received("refund") == 1) => {}
     }
     kill(child, client).await;
+    // With no lock file left, nothing proves the killed `serve` gone, so
+    // its hold lasts to its bound as before (#589, criterion 3).
+    without_lock_files(&setup);
 
     let (child, client) = setup.serve_as(answering_client(), &[]).await;
     let within = answered(once(&client, retry(execute(SEEDED), &state, approve())).await);
@@ -5408,6 +5435,9 @@ async fn exe_006_a_kill_during_the_replay_of_two_approved_calls() {
     })
     .await;
     kill(child, client).await;
+    // With no lock file left, nothing proves the killed `serve` gone, so
+    // its hold lasts to its bound as before (#589, criterion 3).
+    without_lock_files(&setup);
 
     let (child, client) = setup.serve(&[]).await;
     let early = resume(&client, &run_id).await;
