@@ -811,6 +811,7 @@ dependencies = [
  "getrandom 0.4.3",
  "http",
  "libc",
+ "nix",
  "proptest",
  "reqwest",
  "rmcp",

@@ -279,11 +279,13 @@ fn shape(what: &str) -> Vec<u8> {
 
 /// Starts this process's peak resident memory (`VmHWM`) again from what it
 /// holds now (building the input is not the scan's cost), and returns it.
+#[cfg(target_os = "linux")]
 fn reset_peak() -> u64 {
     std::fs::write("/proc/self/clear_refs", "5").expect("reset VmHWM");
     peak()
 }
 
+#[cfg(target_os = "linux")]
 fn peak() -> u64 {
     let status = std::fs::read_to_string("/proc/self/status").expect("status");
     let line = status
@@ -296,6 +298,31 @@ fn peak() -> u64 {
         .and_then(|n| n.parse().ok())
         .expect("kB");
     kib * 1_024
+}
+
+/// macOS has no way to start the peak again, so this is what the process
+/// holds now (`ps`, in KiB). The peak since the process began, less this,
+/// counts the building of the input too: it can say the scan took more than
+/// it did, never less (#601).
+#[cfg(target_os = "macos")]
+fn reset_peak() -> u64 {
+    let out = std::process::Command::new("ps")
+        .args(["-o", "rss=", "-p", &std::process::id().to_string()])
+        .output()
+        .expect("run ps");
+    let kib: u64 = String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse()
+        .expect("ps gives the resident size in KiB");
+    kib * 1_024
+}
+
+/// The process's peak resident memory: `ru_maxrss`, in bytes on macOS.
+#[cfg(target_os = "macos")]
+fn peak() -> u64 {
+    use nix::sys::resource::{UsageWho, getrusage};
+    let usage = getrusage(UsageWho::RUSAGE_SELF).expect("getrusage");
+    u64::try_from(usage.max_rss()).expect("a size")
 }
 
 fn memory_of(what: &str) {
