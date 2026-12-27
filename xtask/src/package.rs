@@ -3221,32 +3221,31 @@ else:
         };
         // Each command alone: a code span, or a part between shell
         // separators.
-        line.split(|c: char| matches!(c, ';' | '|' | '&' | '`' | '(' | ')'))
-            .any(|command| {
-                let words: Vec<&str> = command
-                    .split_whitespace()
-                    .map(|word| word.trim_matches(|c| matches!(c, '"' | '\'' | ',')))
-                    .filter(|word| !word.is_empty())
-                    .collect();
-                words.iter().enumerate().any(|(at, word)| {
-                    let rest = &words[at + 1..];
-                    let installs =
-                        ((word.ends_with("pip") || word.ends_with("pip3") || *word == "pipx")
-                            && rest.first() == Some(&"install"))
-                            || (*word == "uv"
-                                && rest.first() == Some(&"tool")
-                                && rest.get(1) == Some(&"install"));
-                    if installs && rest.iter().any(|w| project(w)) {
-                        return true;
+        line.split([';', '|', '&', '`', '(', ')']).any(|command| {
+            let words: Vec<&str> = command
+                .split_whitespace()
+                .map(|word| word.trim_matches(|c| matches!(c, '"' | '\'' | ',')))
+                .filter(|word| !word.is_empty())
+                .collect();
+            words.iter().enumerate().any(|(at, word)| {
+                let rest = &words[at + 1..];
+                let installs =
+                    ((word.ends_with("pip") || word.ends_with("pip3") || *word == "pipx")
+                        && rest.first() == Some(&"install"))
+                        || (*word == "uv"
+                            && rest.first() == Some(&"tool")
+                            && rest.get(1) == Some(&"install"));
+                if installs && rest.iter().any(|w| project(w)) {
+                    return true;
+                }
+                *word == "uvx"
+                    && match rest.iter().position(|w| *w == "--from") {
+                        Some(from) => rest.get(from + 1),
+                        None => rest.iter().find(|w| !w.starts_with('-')),
                     }
-                    *word == "uvx"
-                        && match rest.iter().position(|w| *w == "--from") {
-                            Some(from) => rest.get(from + 1),
-                            None => rest.iter().find(|w| !w.starts_with('-')),
-                        }
-                        .is_some_and(|w| project(w))
-                })
+                    .is_some_and(|w| project(w))
             })
+        })
     }
 
     /// #451, ruling 4: `THIRD-PARTY-NOTICES` is committed once, at the
