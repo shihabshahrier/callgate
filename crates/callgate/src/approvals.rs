@@ -6498,6 +6498,100 @@ mod tests {
         }
     }
 
+    /// #614: a plan item's record says `"redacted": true` when anything in
+    /// its site is shown redacted, whatever hid it. Here a dynamic keyword
+    /// is the only thing hidden: by a path that names it, by one that goes
+    /// below it, or because its expression holds a loaded secret. Such a
+    /// site binds nothing, so no MAC says it either. With nothing hidden the
+    /// item has no such field.
+    #[tokio::test]
+    async fn jrn_001_a_plan_item_whose_only_hidden_value_is_a_dynamic_keyword_says_redacted() {
+        struct Loaded;
+        impl callgate_journal::SecretValues for Loaded {
+            fn redact(&self, value: &Value) -> Value {
+                match value {
+                    Value::String(text) => {
+                        Value::String(text.replace(LITERAL_571, "[REDACTED:key]"))
+                    }
+                    Value::Array(items) => {
+                        Value::Array(items.iter().map(|item| self.redact(item)).collect())
+                    }
+                    Value::Object(map) => Value::Object(
+                        map.iter()
+                            .map(|(key, item)| (key.clone(), self.redact(item)))
+                            .collect(),
+                    ),
+                    other => other.clone(),
+                }
+            }
+
+            fn partial_suffix(&self, _text: &str) -> usize {
+                0
+            }
+        }
+        let secret = format!("name + '{LITERAL_571}'");
+        let (paths, loaded) = (
+            |path: &'static str| JournalConfig::default().redact([path]).mac_key([5; 32]),
+            JournalConfig::default()
+                .secret_values(Arc::new(Loaded))
+                .mac_key([5; 32]),
+        );
+        let mut wrong = Vec::new();
+        for (case, config, item, hidden) in [
+            (
+                "a path below it",
+                paths("args.user.password"),
+                dynamic_user(&a_dict()),
+                true,
+            ),
+            (
+                "a path that names it",
+                paths("args.user"),
+                dynamic_user("name"),
+                true,
+            ),
+            (
+                "a loaded secret in it",
+                loaded.clone(),
+                dynamic_user(&secret),
+                true,
+            ),
+            (
+                "one name, a path below it",
+                paths("args.user.password"),
+                dynamic_user("name"),
+                false,
+            ),
+            ("no secret in it", loaded, dynamic_user("name + 'x'"), false),
+        ] {
+            for (name, fixture) in fixtures_with(config).await {
+                let pending = fixture
+                    .engine
+                    .request_plan("run_1", vec![item.clone()], SUMMARY, "code", NOW_MS)
+                    .await
+                    .expect("requested");
+                let id = &pending.approval_id;
+                let answered = fixture
+                    .engine
+                    .answer(id, Answer::Deny, "local", "terminal", NOW_MS + 1_000)
+                    .await;
+                assert_eq!(answered, Ok(()), "{case} ({name})");
+                journal_decided(&fixture, id, NOW_MS + 1_000).await;
+                let records = fixture.records("run_1").await;
+                let (_, approval) = records
+                    .iter()
+                    .find(|(kind, _)| *kind == EntryKind::Approval)
+                    .unwrap_or_else(|| panic!("{case} ({name}): no record: {records:?}"));
+                let item = &approval["items"][0];
+                assert!(!item.to_string().contains(LITERAL_571), "{case}: {item}");
+                if item.get("redacted") != hidden.then_some(&json!(true)) {
+                    wrong.push(format!("{case} ({name}): {item}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
     /// #571's rule for a position the stub names (#512): it is redacted as
     /// that property's keyword, so a path below the property reaches below
     /// it too.

@@ -736,12 +736,40 @@ async fn jrn_001_a_refused_sites_dynamic_argument_holds_no_literal_a_path_points
         json!({"to": "dynamic(n)", "user": "[redacted]"})
     );
     assert!(!sites[0].to_string().contains(rest), "{}", sites[0]);
+    // The one thing hidden at the site, and its record says so (#614).
+    assert_eq!(sites[0]["redacted"], true, "{}", sites[0]);
     let literal = format!("{first}{rest}");
     for (kind, data) in &entries {
         let data = data.to_string();
         assert!(!data.contains(&literal), "the literal in {kind}: {data}");
     }
     assert!(!answer.to_string().contains(rest), "{answer}");
+}
+
+/// #614: a refused site's record says `redacted: true` when a dynamic
+/// keyword is the one thing hidden there, here since its expression holds a
+/// loaded secret, and has no such field when nothing is hidden.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_001_a_refused_site_says_redacted_only_when_something_was_hidden() {
+    for (note, hidden) in [
+        (format!("n + 'key {APPROVAL_KEY}'"), true),
+        ("n + 'rent'".to_owned(), false),
+    ] {
+        let setup = Setup::new();
+        setup
+            .run(&format!(
+                "n = bank.look()\nbank.pay(to='mallory', note={note})\n"
+            ))
+            .await;
+        let (_, entries) = the_run(&setup).await;
+        let sites = refused_sites(&entries);
+        assert_eq!(sites.len(), 1, "{sites:?}");
+        let text = sites[0].to_string();
+        assert!(!text.contains(APPROVAL_KEY), "a loaded secret: {text}");
+        assert_eq!(text.contains("REDACTED"), hidden, "{text}");
+        let said = sites[0].get("redacted");
+        assert_eq!(said, hidden.then_some(&json!(true)), "{text}");
+    }
 }
 
 /// Criterion 4: `callgate replay` says of a run with the record what it says
