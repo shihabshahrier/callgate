@@ -38,6 +38,12 @@
 //! A process that leaves the group (`setsid`, a double fork into a group of
 //! its own) is not ended.
 //!
+//! Every registered group is also entered into [`ENTERED`], a registry the
+//! kill of an exit with no stop reads ([`kill_all_now`], #385): a panic on
+//! `main` or `serve`'s early-end deadline exits at once, so no destructor
+//! and no stop ends the servers. A group leaves it in [`forget`], which
+//! comes before its leader's reap, so a number read there is still ours.
+//!
 //! Windows has no process groups; a job object is the equivalent, and is
 //! left to the Phase 3 platform work. There a server's own process is ended
 //! (`kill_on_drop`), not its children.
@@ -46,6 +52,8 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+use callgate_proto::slots::{SLOTS, Slots};
 
 /// How long a server has to exit after its input closes, and its group to
 /// end after SIGTERM, before the next step.
@@ -68,6 +76,10 @@ static GROUPS: Mutex<BTreeMap<i32, Entry>> = Mutex::new(BTreeMap::new());
 
 /// Numbers dispatchers (as owners) and registrations (as tokens).
 static NUMBERS: AtomicU64 = AtomicU64::new(1);
+
+/// The registered groups' numbers, for [`kill_all_now`] (#385): entered
+/// with their registration, gone with it.
+static ENTERED: Slots = Slots::new();
 
 /// The leaders callgate holds, by the token of their group's registration
 /// (#152). A leader leaves only when it is reaped, after its group's last
@@ -245,7 +257,20 @@ impl ProcessGroup {
         }
         let id = i32::try_from(pid?).ok().filter(|id| *id > 1)?;
         let token = next_number();
-        groups().insert(id, Entry { owner, token });
+        let mut groups = groups();
+        if !ENTERED.enter(id) && ENTERED.first_full() {
+            tracing::warn!(
+                group = id,
+                "the registry of server groups for an exit with no stop is full \
+                 ({SLOTS}); a group not in it is ended only by a stop"
+            );
+        }
+        // A registration this one replaces (its number reused while it was
+        // still registered) leaves the registry: one entry per number.
+        if groups.insert(id, Entry { owner, token }).is_some() {
+            ENTERED.leave(id);
+        }
+        drop(groups);
         Some(Self {
             handle: Handle { id, token },
         })
@@ -442,7 +467,34 @@ fn forget(handle: Handle) {
         .is_some_and(|entry| entry.token == handle.token)
     {
         groups.remove(&handle.id);
+        ENTERED.leave(handle.id);
     }
+}
+
+/// SIGKILL to every server group registered now, at once (#385): for an
+/// exit that runs no stop and no destructor, a panic on `main` or `serve`'s
+/// early-end deadline. It reads [`ENTERED`] and takes no lock, allocates
+/// nothing and awaits nothing, so it can run in a panic hook whatever lock
+/// another thread holds. Its children die with a group; a process that
+/// left the group (`setsid`) does not.
+pub fn kill_all_now() {
+    ENTERED.each(kill_now);
+}
+
+/// SIGKILL to group `id`, without the checks of [`ours`]: a number in
+/// [`ENTERED`] is one whose leader has not been reaped.
+fn kill_now(id: i32) {
+    // Unit tests never signal a real group this way: a fake one records it.
+    #[cfg(test)]
+    if fake::get(id).is_some() {
+        fake::lock(&fake::SENT).push((id, "KILL-NOW"));
+    }
+    #[cfg(all(unix, not(test)))]
+    if let Some(pid) = pid(id) {
+        let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+    }
+    #[cfg(all(not(unix), not(test)))]
+    let _ = id;
 }
 
 /// Whether `handle`'s group may be signalled now: the checks of the module
@@ -1087,6 +1139,28 @@ mod tests {
             vec!["TERM"],
             "A was signalled after settle saw it gone"
         );
+    }
+
+    /// #385's children (condition 3 of the architect's 8109934029): the
+    /// kill on an exit that runs no stop reaches a registered group, and
+    /// once the group has left the registry (as `end` and `settle` make it
+    /// leave, through `forget`), its number gets nothing. Unit tests never
+    /// signal a real group this way; a fake one records it.
+    #[tokio::test]
+    async fn dx_001_after_a_group_has_left_the_kill_sends_nothing_to_its_number() {
+        let _serial = SERIAL.lock().await;
+        let a = 900_000_385;
+        fake_set(a, true, Some(true));
+        let ga = group(a, owner());
+        kill_all_now();
+        let while_registered = fake_sent(a);
+        forget(ga.handle);
+        kill_all_now();
+        let after = fake_sent(a);
+        fake_clear(&[a]);
+        drop(ga);
+        assert_eq!(while_registered, vec!["KILL-NOW"], "a registered group");
+        assert_eq!(after, vec!["KILL-NOW"], "a group that left was signalled");
     }
 
     /// A leader reaped while children remain (ESRCH from `getpgid`) is

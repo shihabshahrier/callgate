@@ -95,6 +95,7 @@ mod script_size;
 mod secrets;
 mod serve;
 mod serve_logs;
+mod serve_panics;
 mod serve_secrets;
 mod server_lists;
 mod server_processes;
