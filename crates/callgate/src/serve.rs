@@ -28,6 +28,7 @@ use crate::approvals::{Approver, Callback};
 use crate::calls::{Calls, RunIds};
 use crate::code::CodeMode;
 use crate::config::{ExposeMode, Loaded};
+use crate::lifetime::{Ended, FirstEnd, Lifetime};
 use crate::observed::Observations;
 use crate::outputs::Outputs;
 use crate::passthrough::{Hybrid, Passthrough};
@@ -42,6 +43,31 @@ use crate::typecheck::TypeChecks;
 /// The secret that holds the journal MAC key: 32 random bytes, base64
 /// (data.md, "Redaction").
 pub const JOURNAL_MAC_SECRET: &str = "callgate.journal-mac";
+
+/// The members of `serve`'s set that its start makes (#385; the
+/// architect's order on #385, 8109693850): each task kept for the whole
+/// life of `serve` that nothing recovers where it runs. The HTTP listener
+/// is added by `serve`'s loop, the journal's writer and checkpoint
+/// supervisor by the journal (#385, rows 6 and 7a).
+fn members(lifetime: &Lifetime, parts: &Parts) {
+    if let Some(listener) = &parts.listener {
+        lifetime.add("the approval callback's listener", listener.ended().wait());
+    }
+    if let Some(sweeper) = &parts.sweeper {
+        lifetime.add("the sweep of the stored runs", sweeper.ended().wait());
+    }
+    if let Some(exporter) = parts.telemetry.ended() {
+        lifetime.add("the telemetry exporter", exporter.wait());
+    }
+    lifetime.add(
+        "the observed types' writer",
+        parts.observations.writer_ended().wait(),
+    );
+    lifetime.add(
+        "the servers' health checks",
+        parts.dispatcher.health_checks_ended(),
+    );
+}
 
 /// How long `stop` waits for observed types' queued samples to be stored
 /// (TYP-004).
@@ -188,23 +214,42 @@ impl HostKey {
 pub struct Service {
     front: FrontEnd,
     parts: Option<Parts>,
+    /// The tasks `serve` keeps for its whole life that are not recovered
+    /// where they run: one that ends before the stop ends `serve` (#385).
+    lifetime: Lifetime,
+    /// Where the set's first end is read, until `serve`'s loop takes it.
+    first_end: std::sync::Mutex<Option<FirstEnd>>,
 }
 
 /// A task that is stopped when this is dropped, or when [`abort`](Self::abort)
-/// is called.
+/// is called. Its end is watched ([`Ended`]), never awaited on its handle,
+/// so it can be a member of `serve`'s set (#385).
 #[derive(Debug)]
-pub(crate) struct Aborting(tokio::task::JoinHandle<()>);
+pub(crate) struct Aborting {
+    abort: tokio::task::AbortHandle,
+    ended: Ended,
+}
 
 impl Aborting {
+    pub(crate) fn new(task: tokio::task::JoinHandle<()>) -> Self {
+        let (abort, ended) = Ended::watch(task);
+        Aborting { abort, ended }
+    }
+
     /// Stops the task now.
     pub(crate) fn abort(&self) {
-        self.0.abort();
+        self.abort.abort();
+    }
+
+    /// Its end: `true` when it panicked.
+    pub(crate) fn ended(&self) -> Ended {
+        self.ended.clone()
     }
 }
 
 impl Drop for Aborting {
     fn drop(&mut self) {
-        self.0.abort();
+        self.abort.abort();
     }
 }
 
@@ -383,10 +428,29 @@ impl Service {
             }
         };
         steps.done();
+        let (lifetime, first_end) = Lifetime::new();
+        members(&lifetime, &parts);
         Ok(Service {
             front: FrontEnd::with_surface(surface),
             parts: Some(parts),
+            lifetime,
+            first_end: std::sync::Mutex::new(Some(first_end)),
         })
+    }
+
+    /// The set of tasks this service keeps for its whole life (#385): `serve`
+    /// adds its front end's (the HTTP listener), and reads the first end
+    /// from [`first_end`](Self::first_end).
+    pub fn lifetime(&self) -> &Lifetime {
+        &self.lifetime
+    }
+
+    /// Where the set's first end is read: once, by `serve`'s loop.
+    pub fn first_end(&self) -> Option<FirstEnd> {
+        self.first_end
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
     }
 
     /// The front end to serve. Clones share the service.
@@ -733,7 +797,7 @@ pub(crate) async fn open(
             .listen(approver.clone())
             .await
             .map_err(ServeError)?
-            .map(Aborting),
+            .map(Aborting::new),
         _ => None,
     };
     // The pins of the servers' tools (CON-004): a lock that does not parse

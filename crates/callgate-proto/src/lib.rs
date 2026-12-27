@@ -19,6 +19,7 @@ pub mod errors;
 pub mod prescan;
 pub mod python;
 pub mod schema;
+pub mod slots;
 pub mod text;
 pub mod trace;
 pub mod tree;

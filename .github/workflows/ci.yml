@@ -314,28 +314,36 @@ jobs:
     permissions:
       contents: read
     steps:
+      # The default checkout: on a pull request, the merge of its head into
+      # main, the tree every other job tests, with the history that holds
+      # the base (#625). A head older than main's deny.toml does not fail
+      # for an advisory main already ignores.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
-      # This job checks out the head, which may be older than disk-use.sh,
-      # so its lines cannot fail the job.
       - name: Measure the disk use from here (#534)
-        run: bash .github/scripts/disk-use.sh start || true
+        run: bash .github/scripts/disk-use.sh start
       - name: Install toolchain from rust-toolchain.toml
         run: rustup toolchain install
       - uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
         with:
           tool: cargo-deny@0.20.2
           fallback: none
+      # On a pull request the checkout is the merge, so the base is its first
+      # parent (#625): the event's base can be older (a pull request keeps
+      # the base of its last push), and main's commits in between would
+      # count as the pull request's own change.
+      - name: The merge's first parent is the base
+        if: github.event_name == 'pull_request'
+        run: echo "BASE_SHA=$(git rev-parse --verify 'HEAD^1')" >> "$GITHUB_ENV"
+      # On a push or a dispatch the step above does not run, so there is no
+      # base, and every finding fails the job, as the header says and as before.
       - name: Advisories, failing a pull request only when it changes dependencies
         run: cargo xtask advisories --base "$BASE_SHA"
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
       - name: Peak disk use
         if: always()
-        run: bash .github/scripts/disk-use.sh report || true
+        run: bash .github/scripts/disk-use.sh report
 
   # The harness conformance suite (BEN-005, #236): each self-test runs the
   # reference harness end to end. The two harnesses' lint is here too.
@@ -424,15 +432,17 @@ jobs:
     permissions:
       contents: read
     steps:
+      # The default checkout (#625): on a pull request, the merge of its head
+      # into main. The scripts it lints and tests are then the ones this
+      # workflow, which is main's merged with the head's, lists, so a head
+      # older than a script test main gained does not fail for that. The
+      # full history holds every commit of base..head for the DCO check.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          ref: ${{ github.event.pull_request.head.sha }}
           fetch-depth: 0
-      # This job checks out the head, which may be older than disk-use.sh,
-      # so its lines cannot fail the job.
       - name: Measure the disk use from here (#534)
-        run: bash .github/scripts/disk-use.sh start || true
+        run: bash .github/scripts/disk-use.sh start
       - name: Lint and test the DCO check
         run: |
           shellcheck .github/scripts/*.sh
@@ -443,8 +453,10 @@ jobs:
         run: |
           shellcheck scripts/*.sh
           scripts/box-nightly.test.sh
+          scripts/hosted-fuzz.test.sh
           python3 -I scripts/box-nightly-report.test.py
           scripts/phase1-gate.test.sh
+          scripts/phase2-gate.test.sh
       # A push to `main` or a dispatch has no pull request, so no range to
       # check: the job still lints and tests the scripts, and skips this.
       - name: Every commit has a matching Signed-off-by
@@ -455,7 +467,7 @@ jobs:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
       - name: Peak disk use
         if: always()
-        run: bash .github/scripts/disk-use.sh report || true
+        run: bash .github/scripts/disk-use.sh report
 
   # Changelog fragments (changelog.d/README.md; workflow.md, "Definition of done").
   changelog:
@@ -465,28 +477,33 @@ jobs:
     permissions:
       contents: read
     steps:
+      # The default checkout (#625): on a pull request, the merge of its head
+      # into main, so main's commands run against the files they were
+      # written for. The base is the merge's first parent (below).
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
-      # This job checks out the head, which may be older than disk-use.sh,
-      # so its lines cannot fail the job.
       - name: Measure the disk use from here (#534)
-        run: bash .github/scripts/disk-use.sh start || true
+        run: bash .github/scripts/disk-use.sh start
       - name: Install toolchain from rust-toolchain.toml
         run: rustup toolchain install
       - name: Every fragment is well formed
         run: cargo xtask changelog --check
+      # On a pull request the checkout is the merge, so the base is its first
+      # parent (#625): the event's base can be older (a pull request keeps
+      # the base of its last push), and main's commits in between would
+      # count as the pull request's own change.
+      - name: The merge's first parent is the base
+        if: github.event_name == 'pull_request'
+        run: echo "BASE_SHA=$(git rev-parse --verify 'HEAD^1')" >> "$GITHUB_ENV"
       # Dependabot's pull requests change only lockfiles and pins, and add no fragment.
       - name: A change to crates/ adds a fragment
         if: github.event_name == 'pull_request' && github.event.pull_request.user.login != 'dependabot[bot]'
         run: cargo xtask changelog --check --base "$BASE_SHA"
-        env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
       - name: Peak disk use
         if: always()
-        run: bash .github/scripts/disk-use.sh report || true
+        run: bash .github/scripts/disk-use.sh report
 
   # The Rust tests, from the build job's archive, one hash partition per
   # shard. nextest.toml's setup scripts run cargo build, so a shard runs a

@@ -1087,8 +1087,9 @@ async fn sandbox_check(limits: &ScriptLimits, backend: Option<&str>) -> Check {
             "sandbox",
             Status::Warn,
             format!(
-                "{message}; on macOS a script that escapes the interpreter can read the \
-                 arguments and environment of your other processes (KERN_PROCARGS2)"
+                "{message}; on macOS a script that escapes the interpreter, or a server's \
+                 schema that takes over the schema worker, can read the arguments and \
+                 environment of your other processes (KERN_PROCARGS2)"
             ),
         )
         .fix(if backend == Some("keychain") {

@@ -9,15 +9,44 @@
 use std::backtrace::{Backtrace, BacktraceStatus};
 use std::io::Write as _;
 use std::panic::PanicHookInfo;
+use std::sync::OnceLock;
+use std::thread::ThreadId;
 
 use serde_json::{Map, Value};
 
-/// Installs the hook, for every command.
+/// The thread that installed the hook: `main` (#385).
+static MAIN: OnceLock<ThreadId> = OnceLock::new();
+
+/// Installs the hook, for every command. Called on `main`, whose thread it
+/// records: a panic there ends the process once its line is written
+/// (#385). So no `catch_unwind` may be added on `main`: nothing there may
+/// expect to go on after a panic.
 pub(crate) fn install() {
+    let _ = MAIN.set(std::thread::current().id());
     std::panic::set_hook(Box::new(hook));
 }
 
 fn hook(info: &PanicHookInfo<'_>) {
+    said(info);
+    // A panic on the main thread ends the process here, its line written
+    // (#385). Unwinding it would drop tokio's runtime, which waits for its
+    // threads: the blocking thread that reads a client's stdin, or the
+    // workers of a runtime that panicked while it built ("OS can't spawn
+    // worker thread"). `serve` would hang, its client waiting on a stream
+    // that never closes. The exit status is a panic's, 101. A panic on any
+    // other thread unwinds as before: tokio catches a task's. `main` is
+    // known by the id `install` recorded, not by a thread's name.
+    if MAIN.get() == Some(&std::thread::current().id()) {
+        // No destructor runs after `exit`: the servers' groups are killed
+        // here, their children with them (#385, criterion 4).
+        callgate::kill_children();
+        let _ = std::io::stderr().flush();
+        std::process::exit(101);
+    }
+}
+
+/// The panic's line, redacted, as the hook writes it.
+fn said(info: &PanicHookInfo<'_>) {
     let payload = info.payload();
     let message = payload
         .downcast_ref::<&str>()

@@ -401,6 +401,14 @@ fn steps(base: &str, head: &str, xtask: &str, bench: bool, zizmor_online: bool) 
         &[],
     ));
     steps.push(command(
+        "dco: test the hosted nightly's quiet fuzz run",
+        minutes(5),
+        "scripts/hosted-fuzz.test.sh",
+        &[],
+        None,
+        &[],
+    ));
+    steps.push(command(
         "dco: test the box nightly's reporter",
         minutes(5),
         "python3",
@@ -412,6 +420,14 @@ fn steps(base: &str, head: &str, xtask: &str, bench: bool, zizmor_online: bool) 
         "dco: test the Phase 1 gate run",
         minutes(5),
         "scripts/phase1-gate.test.sh",
+        &[],
+        None,
+        &[],
+    ));
+    steps.push(command(
+        "dco: test the Phase 2 gate run",
+        minutes(5),
+        "scripts/phase2-gate.test.sh",
         &[],
         None,
         &[],
@@ -905,9 +921,9 @@ mod tests {
         // Each Linux job's measure of its own disk use (#534, criterion 7).
         "bash .github/scripts/disk-use.sh start",
         "bash .github/scripts/disk-use.sh report",
-        // In the jobs that check out the head, which may lack the script.
-        "bash .github/scripts/disk-use.sh start || true",
-        "bash .github/scripts/disk-use.sh report || true",
+        // On a pull request, the merge's first parent as the base of
+        // `changelog` and `advisories` (#625); locally the caller gives it.
+        "echo \"BASE_SHA=$(git rev-parse --verify 'HEAD^1')\" >> \"$GITHUB_ENV\"",
         "rustup toolchain install",
         "rustup toolchain install nightly-2026-10-31 --profile minimal",
         "cargo +nightly-2026-10-31 install --locked cargo-fuzz@0.13.2",

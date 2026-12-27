@@ -5,6 +5,11 @@
 //!
 //! - `list` shows the pending requests; `--json` prints a JSON array of
 //!   `{"id", "kind", "run_id", "expires_at", "items": [{"item", "tool"}]}`.
+//!   A pending request whose row the store cannot read (#588) is
+//!   `{"id", "unreadable"}` there, or `{"id": null, "rowid", "unreadable"}`
+//!   when its id is no approval id, and `list` then exits 1 with
+//!   `approval_unreadable` on stderr. `watch` names each such row on stderr
+//!   once.
 //! - `approve <id>` and `deny <id>` print the id. A run id is refused with
 //!   a hint naming the run's pending approval.
 //! - `watch` shows each new request as APP-003 renders it, escaped, and
@@ -24,7 +29,7 @@ use std::time::Duration;
 
 use callgate::AnswerForm;
 use callgate::config;
-use callgate::terminal::{Refusal, Shown, Terminal};
+use callgate::terminal::{Refusal, Shown, Terminal, UnreadableRequest};
 use clap::{Arg, ArgMatches, Command, value_parser};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
@@ -49,8 +54,10 @@ approval key, the secret callgate.approval-key, which serve signs with.
 Exit status:
   0    done; for watch, its input ended
   1    no such approval (unknown_approval), it is decided already
-       (approval_decided), the answer is refused (invalid_answer), the config
-       is not valid, or the store, the key or watch's input cannot be read
+       (approval_decided), the answer is refused (invalid_answer), a request
+       cannot be read from the store (approval_unreadable; list shows the
+       others all the same), the config is not valid, or the store, the key or
+       watch's input cannot be read
   2    usage error
   130  watch --json: stopped by Ctrl-C (143: by SIGTERM)";
 
@@ -130,7 +137,7 @@ pub(crate) fn run(args: &ArgMatches, output: Output) -> ExitCode {
             );
         }
     };
-    let result: Result<Option<crate::Stop>, Refusal> = runtime.block_on(async {
+    let result: Result<Ended, Refusal> = runtime.block_on(async {
         let mut loaded = load(args, output)?;
         // `list` only reads the journal: an old default one is read where it
         // is (ruling Q6 on #280, on #309). `approve` and `deny` write it, so
@@ -145,7 +152,7 @@ pub(crate) fn run(args: &ArgMatches, output: Output) -> ExitCode {
         }
         let terminal = Terminal::open(&loaded).await?;
         match name {
-            "list" => list(&terminal, output).await.map(|()| None),
+            "list" => list(&terminal, output).await,
             "approve" | "deny" => {
                 let id = sub.get_one::<String>("id").expect("clap requires the id");
                 terminal.decide(id, name == "approve").await?;
@@ -157,23 +164,53 @@ pub(crate) fn run(args: &ArgMatches, output: Output) -> ExitCode {
                 } else if !output.quiet {
                     outln!("{}", escape::line(id));
                 }
-                Ok(None)
+                Ok(Ended::Done)
             }
-            _ if output.json => watch_json(&terminal).await,
-            _ => watch(&terminal).await.map(|()| None),
+            _ if output.json => watch_json(&terminal, output)
+                .await
+                .map(|stop| stop.map_or(Ended::Done, Ended::Stopped)),
+            _ => watch(&terminal, output).await.map(|()| Ended::Done),
         }
     });
     // A signal can end `watch --json` while its read of stdin waits on a
     // thread of the runtime's: the exit does not wait for that read.
     runtime.shutdown_background();
     match result {
-        Ok(None) => ExitCode::SUCCESS,
-        Ok(Some(stop)) => {
+        Ok(Ended::Done) => ExitCode::SUCCESS,
+        // The array on stdout is the one document, so this is on stderr only.
+        Ok(Ended::Unreadable(count)) => {
+            let requests = if count == 1 { "request" } else { "requests" };
+            let message = format!("{count} pending {requests} cannot be read from the store");
+            say(&what, &refusal(UNREADABLE, message), output);
+            ExitCode::FAILURE
+        }
+        Ok(Ended::Stopped(stop)) => {
             let message = format!("stopped by {}", stop.name());
             fail(&what, &refusal(code::INTERRUPTED, message), output);
             ExitCode::from(stop.status())
         }
         Err(failure) => fail(&what, &failure, output),
+    }
+}
+
+/// The code of a pending request whose row the store cannot read (#588).
+const UNREADABLE: &str = "approval_unreadable";
+
+/// How a command that did not fail ended.
+enum Ended {
+    Done,
+    /// `watch --json`, by a signal.
+    Stopped(crate::Stop),
+    /// `list`, with this many requests it could not read among those shown.
+    Unreadable(usize),
+}
+
+/// `request`'s row, as `list` and `watch` name it: by its id when that has
+/// an approval id's shape, else by its number in the table.
+fn named(request: &UnreadableRequest) -> String {
+    match &request.approval_id {
+        Some(id) => escape::line(id),
+        None => format!("rowid {}", request.rowid),
     }
 }
 
@@ -185,9 +222,8 @@ fn refusal(code: &'static str, message: String) -> Refusal {
     }
 }
 
-/// Prints `failure` on stderr, its code first, and with `--json` as the
-/// one document.
-fn fail(what: &str, failure: &Refusal, output: Output) -> ExitCode {
+/// Prints `failure` on stderr, its code first.
+fn say(what: &str, failure: &Refusal, output: Output) {
     errln!(
         "{what}: {}: {}: {}",
         output.label("error"),
@@ -197,6 +233,12 @@ fn fail(what: &str, failure: &Refusal, output: Output) -> ExitCode {
     if let Some(hint) = &failure.hint {
         errln!("  {}: {}", output.label("hint"), escape::line(hint));
     }
+}
+
+/// Prints `failure` on stderr ([`say`]), and with `--json` as the one
+/// document.
+fn fail(what: &str, failure: &Refusal, output: Output) -> ExitCode {
+    say(what, failure, output);
     if output.json {
         let document = json!({"error": {"code": failure.code, "message": failure.message}});
         outln!("{}", escape::json(&document.to_string()));
@@ -233,19 +275,33 @@ fn load(args: &ArgMatches, output: Output) -> Result<config::Loaded, Refusal> {
     })
 }
 
-async fn list(terminal: &Terminal, output: Output) -> Result<(), Refusal> {
+async fn list(terminal: &Terminal, output: Output) -> Result<Ended, Refusal> {
     let pending = terminal.pending().await?;
+    let unreadable = terminal.unreadable().await?;
+    let ended = match unreadable.len() {
+        0 => Ended::Done,
+        count => Ended::Unreadable(count),
+    };
     if output.json {
-        let listed: Vec<Value> = pending.iter().map(|listed| listed.json()).collect();
+        let damaged = unreadable.iter().map(|request| match &request.approval_id {
+            Some(id) => json!({"id": id, "unreadable": request.why.as_str()}),
+            None => {
+                json!({"id": null, "rowid": request.rowid, "unreadable": request.why.as_str()})
+            }
+        });
+        let listed: Vec<Value> = pending
+            .iter()
+            .map(|listed| listed.json())
+            .chain(damaged)
+            .collect();
         outln!("{}", escape::json(&Value::Array(listed).to_string()));
-        return Ok(());
+        return Ok(ended);
     }
     if output.quiet {
-        return Ok(());
+        return Ok(ended);
     }
-    if pending.is_empty() {
+    if pending.is_empty() && unreadable.is_empty() {
         outln!("no pending approvals");
-        return Ok(());
     }
     for listed in &pending {
         outln!(
@@ -257,21 +313,60 @@ async fn list(terminal: &Terminal, output: Output) -> Result<(), Refusal> {
             escape::line(&listed.tools.join(", "))
         );
     }
+    for request in &unreadable {
+        outln!(
+            "{}  cannot be read: {}",
+            named(request),
+            request.why.as_str()
+        );
+    }
+    Ok(ended)
+}
+
+/// What `watch` has shown already: requests by id, and rows it could not
+/// read by their number in the table.
+#[derive(Default)]
+struct Seen {
+    requests: HashSet<String>,
+    unreadable: HashSet<i64>,
+}
+
+/// Says on stderr, once for the life of a `watch`, that a pending request's
+/// row cannot be read (#588): an operator who watches would wait for it
+/// otherwise. Never on stdout, which holds requests to answer only.
+async fn say_unreadable(
+    terminal: &Terminal,
+    seen: &mut Seen,
+    output: Output,
+) -> Result<(), Refusal> {
+    for request in terminal.unreadable().await? {
+        if !seen.unreadable.insert(request.rowid) {
+            continue;
+        }
+        let message = format!(
+            "a pending request cannot be read ({}): {}",
+            request.why.as_str(),
+            named(&request)
+        );
+        if output.json {
+            let document = json!({"code": UNREADABLE, "message": message});
+            errln!("{}", escape::json(&document.to_string()));
+        } else {
+            errln!("{UNREADABLE}: {message}");
+        }
+    }
     Ok(())
 }
 
 /// The requests `seen` has not shown yet, marked shown.
-async fn new_requests(
-    terminal: &Terminal,
-    seen: &mut HashSet<String>,
-) -> Result<Vec<Shown>, Refusal> {
+async fn new_requests(terminal: &Terminal, seen: &mut Seen) -> Result<Vec<Shown>, Refusal> {
     let shown = terminal.shown().await?;
     // Test-hooks builds: a test can hold `watch` here, with what this read
     // found in hand (`hold:new_requests`; criterion 3 of #412).
     callgate::terminal::hold_if_asked("new_requests").await;
     Ok(shown
         .into_iter()
-        .filter(|shown| seen.insert(shown.id.clone()))
+        .filter(|shown| seen.requests.insert(shown.id.clone()))
         .collect())
 }
 
@@ -302,13 +397,13 @@ fn reader_ended(
 /// `watch --json`: requests out, answers in, until stdin ends (`None`) or
 /// Ctrl-C or SIGTERM stops it (#412). Either is taken only between answers,
 /// so an answer being applied is finished first, whole.
-async fn watch_json(terminal: &Terminal) -> Result<Option<crate::Stop>, Refusal> {
+async fn watch_json(terminal: &Terminal, output: Output) -> Result<Option<crate::Stop>, Refusal> {
     // Biased, the stop branch first: it is polled, so the signal handlers
     // are installed, before any request is printed, and a program that has
     // read one can signal `watch` and get its status.
     let stop = crate::stop_signal();
     tokio::pin!(stop);
-    let mut seen = HashSet::new();
+    let mut seen = Seen::default();
     let (sender, mut answers) = mpsc::channel(16);
     let reader = tokio::spawn(read_lines(tokio::io::stdin(), sender));
     let mut ticker = tokio::time::interval(WATCH_EVERY);
@@ -328,6 +423,7 @@ async fn watch_json(terminal: &Terminal) -> Result<Option<crate::Stop>, Refusal>
                 }
             }
             _ = ticker.tick() => {
+                say_unreadable(terminal, &mut seen, output).await?;
                 let shown = new_requests(terminal, &mut seen).await?;
                 // Once the reader is done, nothing can answer a request, so
                 // none is printed (criterion 3 of #412): the loop answers
@@ -417,11 +513,12 @@ async fn answer_line(terminal: &Terminal, line: Line) -> Result<(), Refusal> {
 }
 
 /// `watch`: each new request shown, escaped, and asked about.
-async fn watch(terminal: &Terminal) -> Result<(), Refusal> {
-    let mut seen = HashSet::new();
+async fn watch(terminal: &Terminal, output: Output) -> Result<(), Refusal> {
+    let mut seen = Seen::default();
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     outln!("watching for approval requests; Ctrl-C stops");
     loop {
+        say_unreadable(terminal, &mut seen, output).await?;
         for shown in new_requests(terminal, &mut seen).await? {
             outln!();
             out!("{}", escape::text(&shown.text));

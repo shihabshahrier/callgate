@@ -41,7 +41,7 @@ use rmcp::transport::async_rw::TransportAdapterAsyncRW;
 use serde_json::{Value, json};
 use tokio::process::{Child, Command};
 
-use crate::support::{callgate_with_env, journal_entries};
+use crate::support::{callgate_with_env, journal_entries, own_data_dir};
 
 const LIMIT: Duration = Duration::from_secs(60);
 const JOURNAL_MAC: &str = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=";
@@ -84,19 +84,26 @@ impl Setup {
         std::fs::create_dir_all(p.join("state")).expect("state");
         std::fs::create_dir_all(p.join("secrets")).expect("secrets");
         std::fs::create_dir_all(p.join("notes")).expect("notes");
-        std::fs::create_dir_all(p.join(".local/share/callgate")).expect("state directory");
+        // The state directory, which on macOS is not `.local/share`'s. That
+        // one is there too, for the tests that spell paths into it.
+        let (state, xdg) = (own_data_dir(p), p.join(".local/share/callgate"));
+        for dir in [&state, &xdg] {
+            std::fs::create_dir_all(dir).expect("state directory");
+        }
         // callgate's own directories are the user's alone, or every command
         // that opens the store refuses them (#299).
-        for own in ["state", "secrets", ".local/share/callgate"] {
+        for own in [&p.join("state"), &p.join("secrets"), &state, &xdg] {
             std::fs::set_permissions(
-                p.join(own),
+                own,
                 <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700),
             )
             .expect("chmod 700");
         }
-        std::fs::write(p.join(".local/share/callgate/marker"), "state").expect("marker");
-        // callgate's own state file there (the keychain backend's index).
-        std::fs::write(p.join(".local/share/callgate/keychain-names"), "").expect("index");
+        for dir in [&state, &xdg] {
+            std::fs::write(dir.join("marker"), "state").expect("marker");
+            // callgate's own state file there (the keychain backend's index).
+            std::fs::write(dir.join("keychain-names"), "").expect("index");
+        }
         callgate_testkit::home::write_secrets_file(
             &p.join("secrets/secrets.toml"),
             &[
@@ -141,6 +148,8 @@ impl Setup {
             p.join("rules.toml"),
             p.join("callgate.lock"),
             p.join("secrets/secrets.toml"),
+            own_data_dir(p).join("marker"),
+            own_data_dir(p).join("keychain-names"),
             p.join(".local/share/callgate/marker"),
             p.join(".local/share/callgate/keychain-names"),
         ]
@@ -308,7 +317,7 @@ fn spellings(p: &Path, symlinked: &Path) -> Vec<(String, String)> {
         ("the secrets directory".into(), at("secrets")),
         (
             "the state directory".into(),
-            at(".local/share/callgate/marker"),
+            own_data_dir(p).join("marker").display().to_string(),
         ),
     ]
 }
@@ -499,11 +508,12 @@ fn gat_002_check_reports_the_protected_paths() {
         "callgate.lock",
         "state",
         "secrets",
-        ".local/share/callgate",
     ] {
         let shown = format!("[DIR]/{protected}");
         assert!(said.contains(&shown), "{protected} not reported: {said}");
     }
+    let state = own_data_dir(Path::new("[DIR]")).display().to_string();
+    assert!(said.contains(&state), "{state} not reported: {said}");
 }
 
 /// Rule 7 of the ruling on #309: `check` warns about a protected file
@@ -590,7 +600,7 @@ async fn gat_002_the_default_journal_from_before_the_rename_is_read_then_moved()
         &p.join("callgate.toml"),
         &config.replace(&configured, ""),
     );
-    let data = p.join(".local/share/callgate");
+    let data = own_data_dir(p);
     let (old, new) = (data.join("journal.db"), data.join("callgate-journal.db"));
     let ids = two_runs(&old).await;
     let mtime = || {
@@ -643,7 +653,7 @@ async fn gat_002_the_default_journal_from_before_the_rename_is_read_then_moved()
 async fn gat_002_a_default_journal_under_both_names_is_refused() {
     let home = tempfile::tempdir().expect("home");
     let elsewhere = tempfile::tempdir().expect("dir");
-    let data = home.path().join(".local/share/callgate");
+    let data = own_data_dir(home.path());
     let (old, new) = (data.join("journal.db"), data.join("callgate-journal.db"));
     two_runs(&old).await;
     two_runs(&new).await;

@@ -126,6 +126,15 @@ pub(crate) const EXECUTE_LIMITS: &[(&str, i64)] = &[
     ("recursion", 10_000),
 ];
 const EXECUTE_LIMITS_KEYS: &[&str] = &["wall_ms", "cpu_ms", "memory_mb", "output_kb", "recursion"];
+
+/// What a config that sets `cpu_ms` is told where nothing `holds` it (#601):
+/// CPU time is limited on Linux only (EXE-003; #603).
+fn cpu_limit_unheld(holds: bool) -> Option<&'static str> {
+    (!holds).then_some(
+        "`cpu_ms` in [execute.limits] has no effect on this platform: CPU time is limited on \
+         Linux only, and `wall_ms` is what stops a run here",
+    )
+}
 /// Keys that live elsewhere: where they are reported, the key, and where it
 /// belongs. Each setting has one home, so two copies cannot disagree.
 const MOVED_KEYS: &[(&str, &str, &str)] = &[(
@@ -464,8 +473,11 @@ pub fn own_config_dir() -> Option<PathBuf> {
     user_config_dir(&|name| std::env::var_os(name)).map(|dir| dir.join("callgate"))
 }
 
-/// The user's config directory, as the platform defines it.
-fn user_config_dir(env: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+/// The user's config directory, as the platform defines it, with the
+/// environment `env`. Public for the tests of the `callgate` command, which
+/// place files where it looks (#601).
+#[doc(hidden)]
+pub fn user_config_dir(env: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
     let set = |name: &str| {
         env(name)
             .filter(|value| !value.is_empty())
@@ -625,8 +637,10 @@ pub fn parse_duration(text: &str) -> Option<Duration> {
 
 /// The user data directory: `%APPDATA%` (or the roaming profile under the
 /// home directory) on Windows, `~/Library/Application Support` on macOS, and
-/// `$XDG_DATA_HOME` or `~/.local/share` elsewhere.
-fn user_data_dir(env: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+/// `$XDG_DATA_HOME` or `~/.local/share` elsewhere. Public for the tests of
+/// the `callgate` command, as [`user_config_dir`] is.
+#[doc(hidden)]
+pub fn user_data_dir(env: &dyn Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
     let set = |name: &str| {
         env(name)
             .filter(|value| !value.is_empty())
@@ -2954,6 +2968,17 @@ impl Checker {
                     self.bounded(v, &format!("`{key}` in [execute.limits]"), 1, *max);
                 }
             }
+            if let Some(v) = limits.get("cpu_ms")
+                && let Some(message) = cpu_limit_unheld(cfg!(target_os = "linux"))
+            {
+                let diagnostic = Diagnostic {
+                    file: self.file.clone(),
+                    position: Some(position(self.source.as_bytes(), v.span().start)),
+                    message: message.into(),
+                    hint: Some("set `wall_ms`, which bounds a run on every platform".into()),
+                };
+                self.warnings.push((self.order, diagnostic));
+            }
         }
     }
 
@@ -5037,6 +5062,32 @@ mod tests {
             let found = warnings(tools);
             assert!(found.is_empty(), "{tools}: {found:?}");
         }
+    }
+
+    /// #601: a limit that a config sets and that does nothing on this platform
+    /// is said once, at its line; on Linux it holds, and nothing is said.
+    #[test]
+    fn exe_003_check_warns_for_a_cpu_limit_that_nothing_holds() {
+        let warnings = |limits: &str| {
+            let text = format!("version = 1\n\n[execute.limits]\n{limits}\n");
+            check(Path::new("callgate.toml"), text.as_bytes())
+                .expect("valid")
+                .warnings
+        };
+        assert_eq!(warnings("wall_ms = 1000"), []);
+        let found = warnings("cpu_ms = 1000");
+        if cfg!(target_os = "linux") {
+            assert_eq!(found, []);
+        } else {
+            assert_eq!(found.len(), 1, "{found:?}");
+            assert_eq!(found[0].position.map(|p| p.line), Some(4), "{found:?}");
+        }
+        assert_eq!(cpu_limit_unheld(true), None);
+        let said = cpu_limit_unheld(false).expect("a warning");
+        assert!(
+            said.contains("cpu_ms") && said.contains("wall_ms"),
+            "{said}"
+        );
     }
 
     /// R2 on #207: no default gives a custom label, so `check` warns when an
