@@ -198,4 +198,40 @@ mod tests {
         });
         assert_eq!(entered(&slots), Vec::<i32>::new(), "a slot was lost");
     }
+
+    #[test]
+    fn dx_001_a_number_entered_again_takes_the_slot_it_left() {
+        // The architect's condition 2 on the children (8109934029): a
+        // child that is probed leaves, and enters again into the same slot
+        // if it still runs, so a full registry cannot lose it meanwhile.
+        let slots = Slots::new();
+        assert!(slots.enter(41) && slots.enter(43));
+        let at = slots.leave_slot(41).expect("41 was entered");
+        assert_eq!(entered(&slots), vec![43]);
+        assert!(slots.enter_at(at, 41), "the slot it left was free");
+        assert_eq!(entered(&slots), vec![41, 43], "41 is back in its slot");
+        assert_eq!(slots.leave_slot(42), None, "42 was never entered");
+        assert_eq!(slots.leave_slot(1), None);
+    }
+
+    #[test]
+    fn dx_001_a_slot_taken_meanwhile_sends_the_number_to_another() {
+        // The slot was taken while the number was out: it enters any free
+        // slot instead, and a full registry refuses it as `enter` does.
+        let slots = Slots::new();
+        assert!(slots.enter(41) && slots.enter(43));
+        let at = slots.leave_slot(41).expect("41 was entered");
+        assert!(slots.enter(50), "50 takes the slot 41 left");
+        assert!(slots.enter_at(at, 41));
+        assert_eq!(entered(&slots), vec![50, 43, 41]);
+        assert!(!slots.enter_at(at, 1), "1 is never entered");
+        let full = Slots::new();
+        let last = 2 + i32::try_from(SLOTS).expect("slots") - 1;
+        for id in 2..=last {
+            assert!(full.enter(id));
+        }
+        let at = full.leave_slot(9).expect("9 was entered");
+        assert!(full.enter(5_000));
+        assert!(!full.enter_at(at, 9), "a full registry took one more");
+    }
 }

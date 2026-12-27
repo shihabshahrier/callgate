@@ -778,3 +778,103 @@ async fn dx_001_a_health_check_that_panics_stops_its_server_and_says_so() {
     let _ = child.wait().await;
     reading.abort();
 }
+
+// ---- the executor's children (#385, criterion 4; the children PR) ----------------------
+
+/// `pid`'s parent and the CPU time it has used, in clock ticks (user and
+/// system), from `/proc/<pid>/stat`.
+fn parent_and_cpu(pid: u32) -> Option<(u32, u64)> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let after: Vec<&str> = stat[stat.rfind(')')? + 1..].split_whitespace().collect();
+    // After the name: state, parent, ..., utime (field 14, 11th here) and
+    // stime (field 15).
+    let user: u64 = after.get(11)?.parse().ok()?;
+    let system: u64 = after.get(12)?.parse().ok()?;
+    Some((after.get(1)?.parse().ok()?, user + system))
+}
+
+/// Waits until a `callgate-worker` whose parent runs in `dir` (the `serve`
+/// started there) has used 0.3 s of CPU time, at most 60 s, then writes its
+/// pid to `file`, which the panic waits for (`CALLGATE_TEST_PANIC_AFTER`).
+/// Its pid, or `None` if no worker got that busy.
+async fn busy_worker(dir: std::path::PathBuf, file: std::path::PathBuf) -> Option<u32> {
+    let began = Instant::now();
+    while began.elapsed() < Duration::from_secs(60) {
+        for entry in std::fs::read_dir("/proc").expect("/proc").flatten() {
+            let Some(pid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|n| n.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            let named = std::fs::read_to_string(format!("/proc/{pid}/comm"))
+                .is_ok_and(|name| name.trim() == "callgate-worker");
+            if !named {
+                continue;
+            }
+            let Some((parent, ticks)) = parent_and_cpu(pid) else {
+                continue;
+            };
+            let ours =
+                std::fs::read_link(format!("/proc/{parent}/cwd")).is_ok_and(|cwd| cwd == dir);
+            if ours && ticks >= 30 {
+                std::fs::write(&file, pid.to_string()).expect("write the busy worker's pid");
+                return Some(pid);
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    None
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dx_001_a_worker_mid_run_ends_with_a_panic_on_main() {
+    // Criterion 4 for the executor (#385, the design note 8109879593): a
+    // worker in a long computation reads nothing, so it does not see its
+    // input close when `serve` exits; it would run on to its run's limits.
+    // The client's script loops; once a worker has used 0.3 s of CPU on it,
+    // the test lets the panic come (`CALLGATE_TEST_PANIC_AFTER`). The hook
+    // kills every registered child before it exits: the busy worker is not
+    // running 2 s after `serve` ended.
+    let dir = tempfile::tempdir().expect("dir");
+    config(dir.path(), "code", "");
+    let busy = dir.path().join("busy.pid");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_callgate"));
+    command.args(["serve", "--stdio"]);
+    serve(&mut command, dir.path());
+    command
+        .env("CALLGATE_TEST_PANIC", "serving")
+        .env("CALLGATE_TEST_PANIC_AFTER", &busy);
+    let watching = tokio::spawn(busy_worker(
+        dir.path().canonicalize().expect("the dir's path"),
+        busy.clone(),
+    ));
+    let messages = calling("execute_code", json!({"code": "while True:\n    pass\n"}));
+    let ended = run_with(command, Duration::from_secs(90), &messages).await;
+    let worker = watching.await.expect("the watcher");
+    // A failure leaves nothing behind.
+    for pid in &ended.left {
+        let _ = std::process::Command::new("kill")
+            .args(["-s", "KILL", "--", &pid.to_string()])
+            .status();
+    }
+    assert_eq!(ended.status.code(), Some(101), "{}", ended.stderr());
+    let worker = worker.unwrap_or_else(|| {
+        panic!(
+            "no worker ran the script for 0.3 s of CPU within 60 s\n{}",
+            ended.stderr()
+        )
+    });
+    assert!(
+        ended.started.contains_key(&worker),
+        "the busy worker {worker} was not seen running: {:?}",
+        ended.started
+    );
+    assert!(
+        ended.left.is_empty(),
+        "still running 2 s after serve ended: {:?} (the busy worker: {worker})\n{}",
+        ended.left,
+        ended.stderr()
+    );
+}
