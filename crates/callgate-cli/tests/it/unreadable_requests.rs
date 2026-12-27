@@ -38,6 +38,48 @@ const LIMIT: Duration = Duration::from_secs(60);
 /// object counted: serde_json reads 127, and the row adds 4 around them.
 const BOUND: usize = 123;
 
+/// The most levels serde_json reads.
+const SERDE_JSON_READS: usize = 127;
+
+/// How deep JSON `text` nests, its strings passed over.
+fn depth(text: &str) -> usize {
+    let (mut open, mut most, mut in_string, mut escaped) = (0_usize, 0, false, false);
+    for byte in text.bytes() {
+        match byte {
+            _ if escaped => escaped = false,
+            b'\\' if in_string => escaped = true,
+            b'"' => in_string = !in_string,
+            b'[' | b'{' if !in_string => {
+                open += 1;
+                most = most.max(open);
+            }
+            b']' | b'}' if !in_string => open -= 1,
+            _ => {}
+        }
+    }
+    most
+}
+
+/// Request `id`'s row text, as the store holds it.
+async fn stored_text(setup: &Setup, id: &str) -> String {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(setup.path().join("journal.db"))
+                .read_only(true),
+        )
+        .await
+        .expect("open the store");
+    let text = sqlx::query_scalar("SELECT data FROM approvals WHERE approval_id = ?1")
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .expect("the row's text");
+    pool.close().await;
+    text
+}
+
 /// `levels` lists, one in the other.
 fn lists(levels: usize) -> String {
     format!("{}{}", "[".repeat(levels), "]".repeat(levels))
@@ -206,6 +248,10 @@ async fn app_005_arguments_at_the_bound_are_asked_about(#[case] path: Path) {
     let (child, client) = setup.serve().await;
     let call = path.refund(&client, BOUND);
     let id = id_of(&setup.one_pending().await);
+    // Where [`BOUND`] comes from: the row callgate stored nests as deep as
+    // serde_json reads, and no deeper.
+    let row = stored_text(&setup, &id).await;
+    assert_eq!(depth(&row), SERDE_JSON_READS, "{path:?}: the row's levels");
     if matches!(path, Path::Plan | Path::AllowedSite) {
         // The plan's one site is a literal; a value this deep is past what a
         // script's own call may hold, so only the request is this test's.
