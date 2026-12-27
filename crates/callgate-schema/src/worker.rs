@@ -36,11 +36,13 @@ pub const MEMORY_BYTES: usize = 512 * 1024 * 1024;
 
 /// The worker's limits: 1 GiB of address space, a backstop on Linux above
 /// [`MEMORY_BYTES`] for what the count does not see (the 256 MiB stack,
-/// the binary, the allocator's slack), and on macOS from 15.4 only, over
-/// what the worker has mapped when it confines itself (#584); the CPU
-/// seconds over its life, a backstop too, since the host bounds each
-/// request by the worker's CPU time and retires a worker by its age before
-/// this.
+/// the binary, the allocator's slack), and on macOS from 15.4 only, in an
+/// arm64 build, over what the worker has mapped when it confines itself,
+/// before `on_deep_stack` maps its thread's stack (#584). An allocation
+/// the backstop refuses ends the worker as the count does
+/// ([`crate::held`]). Then the CPU seconds over its life, a backstop too,
+/// since the host bounds each request by the worker's CPU time and retires
+/// a worker by its age before this.
 pub const LIMITS: callgate_confine::Limits = callgate_confine::Limits {
     address_space_bytes: 1024 * 1024 * 1024,
     cpu_seconds: callgate_proto::schema::SCHEMA_WORKER_CPU_SECONDS,

@@ -1,10 +1,14 @@
 //! What the schema worker holds (F2 of the architect's review of #372): a
 //! global allocator that counts the heap the worker holds and ends it, with
 //! [`EXIT_MEMORY`], before it would hold more than its limit
-//! ([`set_limit`]). It is the memory bound on every platform: macOS
-//! enforces no `RLIMIT_AS`, and on Linux `RLIMIT_AS` stays as a backstop
-//! above it (`worker::LIMITS`). The host reads the exit status, never the
-//! worker's words, to name the limit.
+//! ([`set_limit`]). It is the memory bound on every platform, with
+//! `RLIMIT_AS` as a backstop above it (`worker::LIMITS`; on macOS from 15.4
+//! in an arm64 build, #584). An allocation the system refuses, as the
+//! address space does past its backstop, ends the worker with
+//! [`EXIT_MEMORY`] too: it is the same limit, met before the count (#584,
+//! 8131134508), and a null handed back would make Rust abort the worker,
+//! which the host does not read as a limit. The host reads the exit
+//! status, never the worker's words, to name the limit.
 //!
 //! Each allocation is charged what the system allocator is likely to use
 //! for it ([`charge`]), not only the bytes asked for, so many small
@@ -84,6 +88,78 @@ fn over() -> ! {
     std::process::abort()
 }
 
+/// Ends the process at once with [`EXIT_MEMORY`] for an allocation of
+/// `size` bytes that the system refused while the count was under the
+/// limit, after one line on stderr that says so and what was held: no
+/// unwinding, no exit handlers and no allocation, from inside the
+/// allocator.
+#[cfg(unix)]
+#[allow(unsafe_code)]
+fn refused(size: usize) -> ! {
+    let mut line = Line::new();
+    line.push(b"callgate-schema-worker: the system refused an allocation of ");
+    line.decimal(size);
+    line.push(b" bytes, with ");
+    line.decimal(held());
+    line.push(b" bytes held\n");
+    let said = line.bytes();
+    // SAFETY: as in `over`: `write` reads `said.len()` bytes of a live
+    // buffer on this stack, and `_exit` does not return.
+    unsafe {
+        libc::write(2, said.as_ptr().cast(), said.len());
+        libc::_exit(i32::from(EXIT_MEMORY))
+    }
+}
+
+#[cfg(not(unix))]
+fn refused(_size: usize) -> ! {
+    std::process::abort()
+}
+
+/// A line of at most 160 bytes on the stack, for [`refused`]: written to
+/// with no allocation, and cut at its end.
+struct Line {
+    bytes: [u8; 160],
+    len: usize,
+}
+
+impl Line {
+    const fn new() -> Self {
+        Self {
+            bytes: [0; 160],
+            len: 0,
+        }
+    }
+
+    fn push(&mut self, more: &[u8]) {
+        for &byte in more {
+            if let Some(slot) = self.bytes.get_mut(self.len) {
+                *slot = byte;
+                self.len += 1;
+            }
+        }
+    }
+
+    /// `n` in decimal.
+    fn decimal(&mut self, mut n: usize) {
+        let mut digits = [0u8; 20];
+        let mut at = digits.len();
+        loop {
+            at -= 1;
+            digits[at] = b'0' + (n % 10) as u8;
+            n /= 10;
+            if n == 0 {
+                break;
+            }
+        }
+        self.push(&digits[at..]);
+    }
+
+    fn bytes(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
+}
+
 // SAFETY: every method passes its arguments to the system allocator
 // unchanged and returns what it returned, so the `GlobalAlloc` contract is
 // `System`'s; the count around each call only adds and subtracts.
@@ -95,6 +171,7 @@ unsafe impl GlobalAlloc for Counted {
         let pointer = unsafe { System.alloc(layout) };
         if pointer.is_null() {
             give(charge(layout.size()));
+            refused(layout.size());
         }
         pointer
     }
@@ -105,6 +182,7 @@ unsafe impl GlobalAlloc for Counted {
         let pointer = unsafe { System.alloc_zeroed(layout) };
         if pointer.is_null() {
             give(charge(layout.size()));
+            refused(layout.size());
         }
         pointer
     }
@@ -123,10 +201,11 @@ unsafe impl GlobalAlloc for Counted {
         // SAFETY: the caller's contract for `realloc`, passed on.
         let moved = unsafe { System.realloc(pointer, layout, new_size) };
         if moved.is_null() {
-            // Failed: the old block stands, and so does its charge.
+            // Refused: the old block stands, and so does its charge.
             if new > old {
                 give(new - old);
             }
+            refused(new_size);
         } else if new < old {
             give(old - new);
         }

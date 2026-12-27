@@ -34,3 +34,7 @@
   on a worker started for that limit, in a place of the pool, and the place gets an ordinary
   worker after it (`WorkerPool::run_resumed_started_by`). A new run above the pool's limit is
   still refused.
+- A schema worker whose allocation the system refuses before its own 512 MiB count, as the
+  address-space backstop can on macOS, now ends as its memory limit (exit status 7), not by
+  abort: the compile is tried once more in a fresh worker, and a second limit refuses the
+  schema, as on Linux.
