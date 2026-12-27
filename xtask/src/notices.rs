@@ -1793,8 +1793,27 @@ fn crates_by_text(notices: &str) -> BTreeMap<String, BTreeSet<String>> {
     by
 }
 
-/// The crates whose index line or texts differ between `committed` and
-/// `generated`.
+/// Each crate of a `THIRD-PARTY-NOTICES` text and the lines the file has
+/// for it above its texts (where each text comes from).
+fn crate_lines(notices: &str) -> BTreeMap<String, BTreeSet<String>> {
+    let mut by: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut in_users = false;
+    for line in notices.lines() {
+        if line.starts_with("==== text ") && line.ends_with(" ====") {
+            in_users = true;
+        } else if in_users && line == BLOCK_RULE {
+            in_users = false;
+        } else if in_users && let Some((krate, said)) = line.trim_start().split_once(':') {
+            by.entry(krate.to_owned())
+                .or_default()
+                .insert(said.trim().to_owned());
+        }
+    }
+    by
+}
+
+/// The crates whose index line, texts, or lines above their texts differ
+/// between `committed` and `generated`.
 fn differing_crates(committed: &str, generated: &str) -> Vec<String> {
     // The index is the part before the texts; a text may hold ", under ".
     let index = |text: &str| -> BTreeMap<String, String> {
@@ -1809,6 +1828,7 @@ fn differing_crates(committed: &str, generated: &str) -> Vec<String> {
     };
     let (old_index, new_index) = (index(committed), index(generated));
     let (old_texts, new_texts) = (crates_by_text(committed), crates_by_text(generated));
+    let (old_lines, new_lines) = (crate_lines(committed), crate_lines(generated));
     let mut names: BTreeSet<&String> = old_index.keys().chain(new_index.keys()).collect();
     names.extend(old_texts.keys().chain(new_texts.keys()));
     let mut out = Vec::new();
@@ -1820,6 +1840,9 @@ fn differing_crates(committed: &str, generated: &str) -> Vec<String> {
             (Some(a), Some(b)) if a != b => Some(format!("{name}: under {a} in the file, {b} now")),
             _ if old_texts.get(name) != new_texts.get(name) => {
                 Some(format!("{name}: its texts differ"))
+            }
+            _ if old_lines.get(name) != new_lines.get(name) => {
+                Some(format!("{name}: what the file says of its texts differs"))
             }
             _ => None,
         };
