@@ -8665,3 +8665,106 @@ async fn app_006_a_retry_on_another_serve_the_moment_the_client_is_told_claims_t
     );
     assert_eq!(setup.received("refund"), 1);
 }
+
+/// How a wait with no time to wait (`short_wait = "0s"`) ends with an answer
+/// all the same: what is done to the store, or the clock, between the
+/// request going out and the wait's one read of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Meanwhile {
+    /// The store cannot read the request, though it is there.
+    Unavailable,
+    /// The request's hour passes.
+    Expired,
+    /// The request's row is damaged, and its hour passes.
+    Unreadable,
+}
+
+/// The ruling 8129675489 on #588 (the reviewer's finding on #605's merge),
+/// what was left of #405's criterion 1: a call or a plan that goes on with
+/// an answer after its request was handed out with no live wait takes that
+/// request back, whatever the answer is. The channel holds the request for
+/// the run's teardown, and this run has none: it goes on. So the client gets
+/// the call's result, never `input_required` for a request that is over, and
+/// no teardown is counted past its limit.
+///
+/// The request is held out (`sent_out`) for a second, in which the channel
+/// reads it as pending and holds it.
+#[rstest::rstest]
+#[case::a_calls_unavailable(false, Meanwhile::Unavailable)]
+#[case::a_calls_expiry(false, Meanwhile::Expired)]
+#[case::a_calls_unreadable_row(false, Meanwhile::Unreadable)]
+#[case::a_plans_expiry(true, Meanwhile::Expired)]
+#[case::a_plans_unreadable_row(true, Meanwhile::Unreadable)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_wait_that_goes_on_with_an_answer_takes_its_request_back(
+    #[case] plan: bool,
+    #[case] meanwhile: Meanwhile,
+) {
+    let setup = Setup::with_channels(MCP, "0s", false, "");
+    let asks = if plan {
+        execute(SEEDED)
+    } else {
+        // The plan's request goes out from a `serve` of its own: the stage
+        // holds once, and is for the call's.
+        let (child, client) = setup.serve_as(answering_client(), &[]).await;
+        let past_plan = seeded_plan(&client).await;
+        stop(child, client).await;
+        past_plan
+    };
+    let (holds, hook) = hold_hook(&setup, "sent_out");
+    let log = setup.path().join("serve.log");
+    let (child, client) = setup
+        .serve_logged_as(answering_client(), &[("CALLGATE_TEST_STORE", &hook)], &log)
+        .await;
+    let mut asking = Box::pin(once(&client, asks));
+    unanswered_while_held(asking.as_mut(), &holds, "sent_out").await;
+    let (approval, run_id) = setup.one_pending().await;
+    let away = "ALTER TABLE approvals RENAME COLUMN data TO data_away";
+    match meanwhile {
+        Meanwhile::Unavailable => edit_store(setup.path(), away, &[]).await,
+        Meanwhile::Expired => {}
+        Meanwhile::Unreadable => {
+            let damage = "UPDATE approvals SET data = '{' WHERE approval_id = ?1";
+            edit_store(setup.path(), damage, &[&approval]).await;
+        }
+    }
+    if meanwhile != Meanwhile::Unavailable {
+        // Past the request's hour.
+        setup.set_clock("2031-05-06T08:30:00Z");
+    }
+    release_stage(&holds, "sent_out");
+    let answer = asking.await;
+    stop(child, client).await;
+    let what = format!("plan: {plan}, {meanwhile:?}, run {run_id}");
+    if let rmcp::model::CallToolResponse::InputRequired(asked) = &answer {
+        panic!("{what}: the client was asked again: {asked:?}");
+    }
+    let answer = serde_json::to_value(complete(answer)).expect("json");
+    let said = answer.to_string();
+    let code = match meanwhile {
+        Meanwhile::Unavailable => "approval_unavailable",
+        Meanwhile::Expired | Meanwhile::Unreadable => "approval_expired",
+    };
+    assert!(said.contains(code), "{what}: {said}");
+    assert_eq!(setup.received("refund"), 0, "{what}: the refund was sent");
+    let text = std::fs::read_to_string(&log).expect("the log");
+    assert!(
+        !text.contains("before its row was free"),
+        "{what}: a teardown was counted: {text}"
+    );
+}
+
+/// Runs `sql` on the store in `dir`, on a connection of the test's own.
+async fn edit_store(dir: &Path, sql: &'static str, binds: &[&str]) {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(dir.join("journal.db")))
+        .await
+        .expect("open the store");
+    let mut query = sqlx::query(sql);
+    for bind in binds {
+        query = query.bind((*bind).to_owned());
+    }
+    query.execute(&pool).await.expect(sql);
+    pool.close().await;
+}
