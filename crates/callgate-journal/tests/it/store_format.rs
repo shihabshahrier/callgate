@@ -6,12 +6,20 @@
 //! it was (the architect's rulings on #531, points 2 to 4). A store made
 //! before this has 0 there: it is read as format 1, and only a writer
 //! stamps it.
+//!
+//! The stores are in WAL mode: a write lands in `journal.db-wal`, and the
+//! main file changes only at a checkpoint. So "left as it was" is asserted
+//! on both, the WAL first: it is absent or empty, then the main file has
+//! its bytes. A close may checkpoint between the two reads; with the WAL
+//! read first, one of them always shows a write (the architect's read
+//! 8117023122, point 1). A third way in is `PendingTools::open`, which
+//! opens the same file read-write and makes its own table (point 3).
 
 use std::path::Path;
 use std::sync::Arc;
 
 use callgate_journal::{
-    Journal, JournalConfig, JournalReader, RunQuery, STORE_FORMAT, SqliteStore, Store,
+    Journal, JournalConfig, JournalReader, PendingTools, RunQuery, STORE_FORMAT, SqliteStore, Store,
 };
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 
@@ -67,6 +75,87 @@ fn newer() -> i64 {
     i64::from(STORE_FORMAT) + 1
 }
 
+/// The store's WAL file.
+fn wal(path: &Path) -> std::path::PathBuf {
+    std::path::PathBuf::from(format!("{}-wal", path.display()))
+}
+
+/// Asserts that the store's WAL is absent or empty: nothing was written
+/// that a checkpoint has not yet put in the main file (point 1).
+fn assert_wal_empty(path: &Path) {
+    match std::fs::metadata(wal(path)) {
+        Ok(meta) => assert_eq!(meta.len(), 0, "the refused store's WAL was written"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => panic!("the WAL cannot be read: {error}"),
+    }
+}
+
+/// A newer store that does not look like this build's (point 2): a real
+/// store, with the pending tools' table too, switched to `journal_mode =
+/// DELETE`, its `table` renamed, and its format one past this build's. A
+/// build that ran a pragma or its schema before the check would make the
+/// WAL, change the file or make `table` again.
+async fn newer_store_not_like_this_builds(path: &Path, table: &str) {
+    real_store(path).await;
+    let pending = PendingTools::open(path)
+        .await
+        .expect("the pending tools' table");
+    pending.close().await;
+    drop(pending);
+    let pool = connect(path).await;
+    let (mode,): (String,) = sqlx::query_as("PRAGMA journal_mode = DELETE")
+        .fetch_one(&pool)
+        .await
+        .expect("journal_mode");
+    assert_eq!(mode, "delete");
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "ALTER TABLE {table} RENAME TO {table}_newer"
+    )))
+    .execute(&pool)
+    .await
+    .expect("rename the table");
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "PRAGMA user_version = {}",
+        newer()
+    )))
+    .execute(&pool)
+    .await
+    .expect("set user_version");
+    pool.close().await;
+    assert!(!wal(path).exists(), "a DELETE-mode store has a WAL");
+}
+
+/// The store's table names. Read with a connection that sets no
+/// `journal_mode`, so a DELETE-mode store stays one.
+async fn tables(path: &Path) -> Vec<String> {
+    let pool = connect(path).await;
+    let names: Vec<(String,)> =
+        sqlx::query_as("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+            .fetch_all(&pool)
+            .await
+            .expect("the tables");
+    pool.close().await;
+    names.into_iter().map(|(name,)| name).collect()
+}
+
+/// After a refusal of the store made by
+/// [`newer_store_not_like_this_builds`]: no WAL was made, the file has its
+/// bytes, and `table` is still absent under its old name.
+async fn assert_untouched(path: &Path, before: &[u8], table: &str) {
+    assert!(!wal(path).exists(), "the refused store got a WAL");
+    let after = std::fs::read(path).expect("the store's bytes");
+    assert!(after == before, "the refused store's file changed");
+    let names = tables(path).await;
+    assert!(
+        !names.iter().any(|name| name == table),
+        "{table} was made again: {names:?}"
+    );
+    assert!(
+        names.iter().any(|name| *name == format!("{table}_newer")),
+        "{table}_newer is gone: {names:?}"
+    );
+}
+
 /// Whether `text` holds `n` as a number of its own, not as part of a
 /// longer one.
 fn names_number(text: &str, n: i64) -> bool {
@@ -81,6 +170,10 @@ fn assert_names_both_formats(message: &str, path: &Path) {
         message.contains(&path.display().to_string()),
         "the store's path is not named: {message}"
     );
+    // The numbers are looked for with the store's directory taken out: a
+    // temporary directory's name can hold a lone digit (point 5).
+    let dir = path.parent().expect("the store's directory");
+    let message = &message.replace(&dir.display().to_string(), "");
     assert!(
         names_number(message, newer()),
         "the store's format, {}, is not named: {message}",
@@ -111,6 +204,7 @@ async fn jrn_001_the_read_write_open_refuses_a_newer_store_and_leaves_its_file_a
     let opened = SqliteStore::open(&path).await;
     let serving = SqliteStore::open_serving(&path, callgate_journal::Durability::default()).await;
 
+    assert_wal_empty(&path);
     let after = std::fs::read(&path).expect("the store's bytes");
     match opened {
         Ok(_) => panic!("a store of format {} was opened", newer()),
@@ -134,6 +228,7 @@ async fn jrn_001_the_reader_refuses_a_newer_store_and_leaves_its_file_as_it_was(
 
     let opened = JournalReader::open(&path).await;
 
+    assert_wal_empty(&path);
     let after = std::fs::read(&path).expect("the store's bytes");
     match opened {
         Ok(_) => panic!("a store of format {} was opened to read", newer()),
@@ -167,6 +262,7 @@ async fn jrn_001_an_unversioned_store_is_read_as_the_first_format_and_only_a_wri
         .await
         .expect("its runs");
     drop(reader);
+    assert_wal_empty(&path);
     let after_reading = std::fs::read(&path).expect("the store's bytes");
     let read_version = user_version(&path).await;
 
@@ -184,4 +280,93 @@ async fn jrn_001_an_unversioned_store_is_read_as_the_first_format_and_only_a_wri
         1,
         "the writer did not stamp it 1"
     );
+}
+
+#[tokio::test]
+async fn jrn_001_the_read_write_open_runs_nothing_before_the_check() {
+    // Point 2 of 8117023122: a newer store in `journal_mode = DELETE`, with
+    // `journal_entries` renamed. Refused by both read-write opens, it keeps
+    // its bytes, gets no WAL, and has no `journal_entries` made again: the
+    // check is the first statement, before any pragma and any schema.
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let path = dir.path().join("journal.db");
+    newer_store_not_like_this_builds(&path, "journal_entries").await;
+    let before = std::fs::read(&path).expect("the store's bytes");
+
+    let opened = SqliteStore::open(&path).await;
+    let serving = SqliteStore::open_serving(&path, callgate_journal::Durability::default()).await;
+
+    assert_untouched(&path, &before, "journal_entries").await;
+    match opened {
+        Ok(_) => panic!("a store of format {} was opened", newer()),
+        Err(error) => assert_names_both_formats(&error.to_string(), &path),
+    }
+    match serving {
+        Ok(_) => panic!("a store of format {} was opened to serve", newer()),
+        Err(error) => assert_names_both_formats(&error.to_string(), &path),
+    }
+}
+
+#[tokio::test]
+async fn jrn_001_the_pending_tools_open_refuses_a_newer_store_and_leaves_its_file_as_it_was() {
+    // Point 3 of 8117023122: `PendingTools::open` is a third way in, for
+    // `callgate tools`. It refuses a newer store as the other two do.
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let path = dir.path().join("journal.db");
+    real_store(&path).await;
+    let pending = PendingTools::open(&path)
+        .await
+        .expect("the pending tools' table");
+    pending.close().await;
+    drop(pending);
+    set_user_version(&path, newer()).await;
+    let before = std::fs::read(&path).expect("the store's bytes");
+
+    let opened = PendingTools::open(&path).await;
+
+    assert_wal_empty(&path);
+    let after = std::fs::read(&path).expect("the store's bytes");
+    match opened {
+        Ok(_) => panic!(
+            "a store of format {} was opened for its pending tools",
+            newer()
+        ),
+        Err(error) => assert_names_both_formats(&error.to_string(), &path),
+    }
+    assert!(after == before, "the refused store's file changed");
+    assert_eq!(user_version(&path).await, newer());
+}
+
+#[tokio::test]
+async fn jrn_001_the_pending_tools_open_runs_nothing_before_the_check() {
+    // Points 2 and 3: the pending tools' open, on a newer DELETE-mode store
+    // whose `pending_tools` is renamed, makes no WAL, changes no byte and
+    // does not make `pending_tools` again.
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let path = dir.path().join("journal.db");
+    newer_store_not_like_this_builds(&path, "pending_tools").await;
+    let before = std::fs::read(&path).expect("the store's bytes");
+
+    let opened = PendingTools::open(&path).await;
+
+    assert_untouched(&path, &before, "pending_tools").await;
+    match opened {
+        Ok(_) => panic!(
+            "a store of format {} was opened for its pending tools",
+            newer()
+        ),
+        Err(error) => assert_names_both_formats(&error.to_string(), &path),
+    }
+}
+
+#[tokio::test]
+async fn jrn_001_a_store_only_the_pending_tools_made_records_the_builds_format() {
+    // Point 3: `PendingTools::open` is a writer, so a store it alone made
+    // records this build's format, as any new store does.
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let path = dir.path().join("journal.db");
+    let pending = PendingTools::open(&path).await.expect("a new store");
+    pending.close().await;
+    drop(pending);
+    assert_eq!(user_version(&path).await, i64::from(STORE_FORMAT));
 }

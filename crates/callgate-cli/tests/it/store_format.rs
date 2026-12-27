@@ -5,6 +5,12 @@
 //! the store's file keeps its bytes. `serve` refuses at its store step,
 //! before it answers `initialize` (the architect's rulings on #531, points 1
 //! to 3).
+//!
+//! The store is in WAL mode, so "nothing is written" is asserted on its
+//! WAL first (absent or empty) and then on the main file's bytes (the
+//! architect's read 8117023122, point 1). `callgate tools` opens the store
+//! through the pending tools, a third way in (point 3), and `doctor` fails
+//! its `config` check on a newer store (point 4).
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -27,6 +33,11 @@ const COMMANDS: &[&[&str]] = &[
     &["approvals", "deny", "apr_0000000001"],
     &["approvals", "watch"],
     &["grants", "revoke", "grt_0000000001"],
+    &["tools", "accept", "svc.read"],
+    &["tools", "list"],
+    &["tools", "search", "read"],
+    &["tools", "show", "svc.read"],
+    &["tools", "diff"],
     &["runs", "list"],
     &["runs", "show", "run_0000000001"],
     &["replay", "run_0000000001"],
@@ -100,6 +111,16 @@ impl Setup {
         std::fs::read(self.store()).expect("the store's bytes")
     }
 
+    /// Whether the store's WAL is absent or empty.
+    fn wal_is_empty(&self) -> bool {
+        let wal = PathBuf::from(format!("{}-wal", self.store().display()));
+        match std::fs::metadata(&wal) {
+            Ok(meta) => meta.len() == 0,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+            Err(error) => panic!("the WAL cannot be read: {error}"),
+        }
+    }
+
     fn callgate(&self, args: &[&str]) -> Run {
         callgate_with_env(
             self.path(),
@@ -123,6 +144,11 @@ fn names_both_formats(text: &str, store: &Path) -> Result<(), String> {
     if !text.contains(&store.display().to_string()) {
         return Err(format!("the store's path is not named: {text}"));
     }
+    // The numbers are looked for with the store's directory taken out, the
+    // config's path in it too: a temporary directory's name can hold a lone
+    // digit (point 5).
+    let dir = store.parent().expect("the store's directory");
+    let text = &text.replace(&dir.display().to_string(), "");
     if !names_number(text, newer) {
         return Err(format!("the store's format, {newer}, is not named: {text}"));
     }
@@ -158,6 +184,10 @@ async fn jrn_001_every_command_that_opens_the_store_refuses_a_newer_one_and_writ
                 "{name} --json: exit {:?}, code {code}: {}{}",
                 json.code, json.stdout, json.stderr
             ));
+        }
+        if !setup.wal_is_empty() {
+            wrong.push(format!("{name}: the store's WAL was written"));
+            break;
         }
         if setup.bytes() != before {
             wrong.push(format!("{name}: the store's file changed"));
@@ -223,5 +253,38 @@ async fn jrn_001_serve_refuses_a_newer_store_before_it_answers_initialize() {
     );
     assert_eq!(status.code(), Some(1), "{err}");
     names_both_formats(&err, &setup.store()).unwrap_or_else(|why| panic!("{why}"));
+    assert!(setup.wal_is_empty(), "the store's WAL was written");
     assert!(setup.bytes() == before, "the store's file changed");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn jrn_001_doctor_fails_its_config_check_on_a_newer_store_and_writes_nothing() {
+    // Point 4 of 8117023122: `doctor` on a newer store. Its `config` check
+    // is `fail`, as for a `callgate.lock` that does not parse, since
+    // `serve` would not start. The message names the store's path and both
+    // formats, the fix says to use the callgate that wrote the store or a
+    // newer one, and the command exits 1 with `checks_failed`. The store is
+    // as it was.
+    let setup = Setup::newer_store().await;
+    let before = setup.bytes();
+    let run = setup.callgate(&["doctor", "--json", "--timeout", "10s"]);
+    assert!(setup.wal_is_empty(), "the store's WAL was written");
+    assert!(setup.bytes() == before, "the store's file changed");
+    assert_eq!(run.code, Some(1), "{}\n{}", run.stdout, run.stderr);
+    let document: Value = serde_json::from_str(&run.stdout)
+        .unwrap_or_else(|e| panic!("not JSON ({e}): {}\n{}", run.stdout, run.stderr));
+    assert_eq!(document["error"]["code"], "checks_failed", "{document}");
+    let config = document["checks"]
+        .as_array()
+        .and_then(|checks| checks.iter().find(|check| check["name"] == "config"))
+        .cloned()
+        .unwrap_or_else(|| panic!("no config check: {document}"));
+    assert_eq!(config["status"], "fail", "{config}");
+    let message = config["message"].as_str().unwrap_or_default();
+    names_both_formats(message, &setup.store()).unwrap_or_else(|why| panic!("{why}"));
+    let fix = config["fix"].as_str().unwrap_or_default();
+    assert!(
+        fix.contains("newer"),
+        "the fix does not say to use the callgate that wrote the store or a newer one: {config}"
+    );
 }
