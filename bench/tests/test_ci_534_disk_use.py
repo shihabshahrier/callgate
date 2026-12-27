@@ -63,29 +63,18 @@ def test_ci_534_every_job_of_the_pass_reports_its_peak_disk_use() -> None:
         assert runs.count(START + tail) == 1 and runs.count(REPORT + tail) == 1, (name, runs)
 
 
-def test_ci_534_a_job_that_checks_out_the_head_passes_without_the_script(
-    tmp_path: Path,
-) -> None:
-    # The reviewer's 8117846958: advisories, dco and changelog check out the
-    # pull request's head, and a branch made before #595 has no
-    # disk-use.sh, so `bash .github/scripts/disk-use.sh start` would exit 127
-    # and fail the job. Each of their disk-use lines, run as the runner runs
-    # a step, in a tree without the script, exits 0.
-    heads = {n: j for n, j in jobs().items() if n != "platforms" and checks_out_the_head(j)}
-    assert heads, "no job checks out the head"
-    for name, job in heads.items():
-        lines = [s["run"] for s in job["steps"] if "disk-use.sh" in s.get("run", "")]
-        assert len(lines) == 2, (name, lines)
-        for line in lines:
-            done = subprocess.run(
-                ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", line],
-                cwd=tmp_path,
-                env={"PATH": os.environ["PATH"]},
-                capture_output=True,
-                text=True,
-                timeout=30,
-            )
-            assert done.returncode == 0, (name, line, done.returncode, done.stderr)
+def test_ci_625_no_job_of_the_pass_checks_out_the_head() -> None:
+    # #625: a job that checked out the pull request's head ran main's
+    # command lines (the workflow comes from the merge) against the head's
+    # files, so a head older than a script main lists failed (#622's
+    # hosted-fuzz.test.sh on #577). Every job of the pass takes the default
+    # checkout, the merge, which holds disk-use.sh, so no job needs its
+    # disk-use lines to forgive a missing script. The DCO check still reads
+    # the pull request's own commits, base..head.
+    heads = sorted(n for n, j in jobs().items() if n != "platforms" and checks_out_the_head(j))
+    assert heads == [], heads
+    dco = next(s for s in jobs()["dco"]["steps"] if "dco-check.sh" in s.get("run", ""))
+    assert dco["env"]["HEAD_SHA"] == "${{ github.event.pull_request.head.sha }}", dco
 
 
 def run(tmp_path: Path, *args: str, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
