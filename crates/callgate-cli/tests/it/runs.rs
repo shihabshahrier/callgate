@@ -2456,6 +2456,98 @@ async fn jrn_002_a_run_whose_start_is_gone_is_shown_as_a_run(
     }
 }
 
+/// The reviewer's finding on #587 (8114133372), as ruled (8114185603): when
+/// the store refuses a run's start and takes what comes after, the run's end
+/// is entry 0. callgate wrote it, and its hash holds, so it is shown: the run
+/// is not `running`. Its start is missing, so the chain is still marked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn jrn_002_a_run_whose_start_was_not_stored_shows_its_end() {
+    use callgate_journal::{Journal, JournalReader, RunEnd, RunFinished, RunRecord, SqliteStore};
+    let setup = Setup::new();
+    let id = "run_01STARTREFUSED0000000A";
+    let store = SqliteStore::open(setup.journal()).await.expect("store");
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(sqlx::sqlite::SqliteConnectOptions::new().filename(setup.journal()))
+        .await
+        .expect("open the journal");
+    let refuse = "CREATE TRIGGER no_start BEFORE INSERT ON journal_entries \
+                  WHEN NEW.kind = 'run_started' BEGIN SELECT RAISE(ABORT, 'no space'); END";
+    sqlx::query(refuse).execute(&pool).await.expect(refuse);
+    pool.close().await;
+    let journal = Journal::new(std::sync::Arc::new(store), system_clocked());
+    let start = RunRecord::new(id, "python").mode("code").client("c");
+    journal.run_started(start).await;
+    let refused = journal.flush().await;
+    assert!(refused.is_err(), "the start was stored");
+    let end = RunFinished::new(id, RunEnd::Failed).code("journal_error");
+    journal.run_finished(end).await;
+    let _ = journal.close().await;
+
+    let reader = JournalReader::open(setup.journal()).await.expect("reader");
+    let read = reader.run(id, u64::MAX / 4).await.expect("it is read");
+    let (row, chain) = read.expect("it is a run");
+    assert_eq!(row.status, "error", "{row:?}");
+    assert!(row.ended_ms.is_some(), "{row:?}");
+    let kinds: Vec<_> = chain.entries.iter().map(|entry| entry.kind).collect();
+    assert_eq!(kinds, [callgate_journal::EntryKind::RunFinished]);
+    assert_eq!(chain.left_out, [], "its end is left out");
+
+    let shown = setup.callgate(&["runs", "show", id, "--json"]);
+    assert_eq!(shown.code, Some(1), "{}\n{}", shown.stdout, shown.stderr);
+    let document: Value = serde_json::from_str(&shown.stdout).expect("one JSON document");
+    assert_eq!(document["run"]["status"], "error", "{document}");
+    assert_eq!(document["run"]["code"], "journal_error", "{document}");
+    assert_eq!(document["run"]["client"], Value::Null, "{document}");
+    let marked = json!({"verified": false, "entry": 0, "reason": "wrong_kind"});
+    assert_eq!(document["chain"], marked, "{document}");
+
+    let text = setup.callgate(&["runs", "show", id]);
+    assert_eq!(text.code, Some(1), "{}\n{}", text.stdout, text.stderr);
+    let first = text.stdout.lines().next().unwrap_or_default();
+    let said = format!("the journal of run {id} does not verify: entry 0: wrong_kind");
+    assert_eq!(first, said, "{}", text.stdout);
+    let status = text.stdout.lines().find(|line| line.starts_with("status"));
+    assert!(
+        status.is_some_and(|line| line.contains("error")),
+        "{}",
+        text.stdout
+    );
+    assert!(!text.stdout.contains("not shown"), "{}", text.stdout);
+}
+
+/// The overlap in that ruling, settled (8114213882): a revocation has no
+/// place in a run's chain, entry 0 included, so it is left out though its
+/// hash holds, and no part of it is printed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn jrn_002_a_revocation_for_a_runs_start_is_left_out_though_its_hash_holds() {
+    use callgate_journal::{GrantRevoked, Journal, SqliteStore};
+    let setup = Setup::new();
+    let id = "run_01REVOKEDSTART0000000A";
+    let store = SqliteStore::open(setup.journal()).await.expect("store");
+    let journal = Journal::new(std::sync::Arc::new(store), system_clocked());
+    let revoked = GrantRevoked {
+        grant_id: id.to_owned(),
+        revoker: "FORGED".to_owned(),
+        at_ms: 1,
+    };
+    journal.grant_revoked(revoked).await;
+    journal.close().await.expect("it is stored");
+
+    let shown = setup.callgate(&["runs", "show", id, "--json"]);
+    let text = setup.callgate(&["runs", "show", id]);
+    for run in [&shown, &text] {
+        assert_eq!(run.code, Some(1), "{}\n{}", run.stdout, run.stderr);
+        for said in [&run.stdout, &run.stderr] {
+            assert!(!said.contains("FORGED"), "it is printed: {said}");
+        }
+    }
+    let document: Value = serde_json::from_str(&shown.stdout).expect("one JSON document");
+    let chain = json!({"verified": false, "entry": 0, "reason": "wrong_kind",
+                       "left_out": [{"entry": 0, "reason": "wrong_kind"}]});
+    assert_eq!(document["chain"], chain, "{document}");
+}
+
 /// The tester's ask on #587 (8111782743): with two entries changed,
 /// `left_out` holds every entry that is left out, and `entry` is the first
 /// thing wrong, a fault that verifies in front of a left-out entry included.
