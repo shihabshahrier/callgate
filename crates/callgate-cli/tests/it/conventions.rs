@@ -42,6 +42,8 @@ fn commands() -> Vec<(Vec<String>, bool)> {
     found.sort();
     let names: Vec<String> = found.iter().map(|(c, _)| c.join(" ")).collect();
     for expected in [
+        "bench run",
+        "bench report",
         "check",
         "secrets set",
         "secrets list",
@@ -104,12 +106,23 @@ fn dx_001_every_command_has_help_with_the_shared_flags() {
     }
 }
 
+/// Commands whose arguments after their name are another program's
+/// (#40: everything after `bench run` or `bench report` goes to the
+/// harness unchanged). An unknown flag of the wrapper's own comes before
+/// the name.
+const PASSED_ON: [&str; 2] = ["bench run", "bench report"];
+
 #[test]
 fn dx_001_an_unknown_flag_is_a_usage_error_on_every_command() {
     let dir = tempfile::tempdir().expect("dir");
     for (command, _) in commands() {
-        let words: Vec<&str> = command.iter().map(String::as_str).collect();
-        let result = callgate(dir.path(), &args(&words, &["--no-such-flag"]));
+        let mut words: Vec<&str> = command.iter().map(String::as_str).collect();
+        if PASSED_ON.contains(&command.join(" ").as_str()) {
+            words.insert(words.len() - 1, "--no-such-flag");
+        } else {
+            words.push("--no-such-flag");
+        }
+        let result = callgate(dir.path(), &words);
         assert_eq!(
             result.code,
             Some(2),
