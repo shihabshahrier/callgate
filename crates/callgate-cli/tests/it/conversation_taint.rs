@@ -1258,11 +1258,15 @@ async fn gat_005_an_id_holding_a_secret_is_keyed_by_its_mac() {
         );
     }
     assert_eq!(keys[0], keys[1]);
-    let store = std::fs::read(setup.path().join("journal.db")).expect("the store");
-    assert!(
-        !store.windows(TOKEN.len()).any(|w| w == TOKEN.as_bytes()),
-        "the secret is in the store"
-    );
+    // The store's main file and its WAL: a write still in the WAL is not in
+    // the main file until a checkpoint (#531, 8117052734).
+    for name in ["journal.db", "journal.db-wal"] {
+        let bytes = std::fs::read(setup.path().join(name)).unwrap_or_default();
+        assert!(
+            !bytes.windows(TOKEN.len()).any(|w| w == TOKEN.as_bytes()),
+            "the secret is in the store, in {name}"
+        );
+    }
 }
 
 // --- criterion 12: an unreadable taint fails closed --------------------------------------

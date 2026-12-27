@@ -905,11 +905,15 @@ async fn jrn_005_output_the_journal_keeps_redacted_is_not_printed_by_replay() {
     let code = "t = 'svc-token-' + 'jrn-005-' + '8c41d2'\nprint('token:', t)\n";
     let (run_id, output) = record(&setup, code).await;
     assert!(!output.contains(TOKEN), "the live output: {output}");
-    let journal = std::fs::read(setup.path().join("journal.db")).expect("journal");
-    assert!(
-        !journal.windows(TOKEN.len()).any(|w| w == TOKEN.as_bytes()),
-        "the journal holds the token"
-    );
+    // The store's main file and its WAL: a write still in the WAL is not in
+    // the main file until a checkpoint (#531, 8117052734).
+    for name in ["journal.db", "journal.db-wal"] {
+        let bytes = std::fs::read(setup.path().join(name)).unwrap_or_default();
+        assert!(
+            !bytes.windows(TOKEN.len()).any(|w| w == TOKEN.as_bytes()),
+            "the journal holds the token, in {name}"
+        );
+    }
     for args in [vec![run_id.as_str()], vec![run_id.as_str(), "--json"]] {
         let replayed = setup.replay(RESULT_KEY, &[], &args);
         let printed = format!("{}{}", replayed.stdout, replayed.stderr);
