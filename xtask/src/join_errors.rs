@@ -492,6 +492,34 @@ fn allowed(handle: JoinHandle<()>) {
     }
 
     #[test]
+    fn crd_003_a_binding_ended_by_a_question_mark_holds_the_tasks_output() {
+        // #385, on the merge of #562's fix into this branch: a `let` whose
+        // statement ends with `?` binds the task's own output, since the `?`
+        // took the `JoinError` off, so a later `map_err` on it is no use of
+        // a join's error. The same binding with no `?` still holds the
+        // join's result, and its error is still found. (The guard keeps the
+        // names of join results for the whole file, so the second function
+        // binds another name.)
+        let source = r#"
+fn open() -> Result<Store, ServeError> {
+    let opened = tokio::task::spawn_blocking(move || store_of(&settings))
+        .await
+        .map_err(|joined| {
+            ServeError(format!("failed: {}", join_error_text(joined.is_panic())))
+        })?;
+    let store = opened.map_err(|failed| backend_failed(&backend, &failed))?;
+    Ok(store)
+}
+fn kept() -> String {
+    let waited = tokio::task::spawn_blocking(move || store_of(&settings))
+        .await;
+    waited.map_err(|failed| failed.to_string()).err().unwrap_or_default()
+}
+"#;
+        assert_eq!(lines(&violations(source)), [14]);
+    }
+
+    #[test]
     fn crd_003_the_helper_an_ignored_error_and_tests_pass() {
         let source = r#"
 fn start() {
