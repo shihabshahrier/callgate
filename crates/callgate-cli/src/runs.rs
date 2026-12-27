@@ -257,7 +257,13 @@ async fn open(args: &ArgMatches, output: Output) -> Result<(Reader, PathBuf), Fa
     }
     let reader = runs::open(&path, config.as_deref())
         .await
-        .map_err(|error| Failure::new(code::IO_ERROR, error.to_string()))?;
+        .map_err(|error| {
+            let code = match error.code() {
+                "store_newer" => code::STORE_NEWER,
+                _ => code::IO_ERROR,
+            };
+            Failure::new(code, error.to_string())
+        })?;
     Ok((reader, path))
 }
 

@@ -9,6 +9,8 @@ pub(crate) const CONFIG_INVALID: &str = "config_invalid";
 /// Shared: a file or directory callgate needs cannot be read, or one of its
 /// own files cannot be written.
 pub(crate) const IO_ERROR: &str = "io_error";
+/// Shared: the store's format is newer than this callgate reads (#531).
+pub(crate) const STORE_NEWER: &str = "store_newer";
 /// Shared: Ctrl-C or SIGTERM stopped the command, which cleaned up first
 /// (`doctor`; `serve` exits 0 on them).
 pub(crate) const INTERRUPTED: &str = "interrupted";
@@ -120,6 +122,7 @@ pub(crate) const STORE: &[&str] = &[
 pub(crate) const ALL: &[&str] = &[
     CONFIG_INVALID,
     IO_ERROR,
+    STORE_NEWER,
     NOTHING_TO_IMPORT,
     CONFIG_EXISTS,
     FILE_CHANGED,

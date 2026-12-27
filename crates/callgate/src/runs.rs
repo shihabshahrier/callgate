@@ -26,11 +26,39 @@ pub const MAX_MATCHES: usize = 20;
 
 /// The journal could not be read.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RunsError(String);
+pub struct RunsError {
+    message: String,
+    code: &'static str,
+}
+
+impl RunsError {
+    /// An `io_error` with `message`.
+    fn io(message: String) -> Self {
+        Self {
+            message,
+            code: "io_error",
+        }
+    }
+
+    /// `io_error`, or `store_newer` for a store of a newer format (#531;
+    /// cli.md, "Shared conventions").
+    pub fn code(&self) -> &'static str {
+        self.code
+    }
+}
+
+/// The CLI code of a store that did not open, by its error's type (#531).
+pub(crate) fn open_code(error: &StoreError) -> &'static str {
+    if error.is_newer() {
+        "store_newer"
+    } else {
+        "io_error"
+    }
+}
 
 impl fmt::Display for RunsError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.message)
     }
 }
 
@@ -38,7 +66,10 @@ impl std::error::Error for RunsError {}
 
 impl From<StoreError> for RunsError {
     fn from(error: StoreError) -> Self {
-        Self(error.to_string())
+        Self {
+            code: open_code(&error),
+            message: error.to_string(),
+        }
     }
 }
 
@@ -48,18 +79,16 @@ impl From<StoreError> for RunsError {
 /// (#299).
 pub async fn open(path: &Path, config: Option<&Path>) -> Result<JournalReader, RunsError> {
     if !path.exists() {
-        return Err(RunsError(format!(
+        return Err(RunsError::io(format!(
             "there is no journal at {}",
             path.display()
         )));
     }
     let cwd = std::env::current_dir().unwrap_or_default();
-    crate::protected::journal_access(path, config, &cwd).map_err(RunsError)?;
-    JournalReader::open(path).await.map_err(|error| {
-        RunsError(format!(
-            "cannot read the journal {}: {error}",
-            path.display()
-        ))
+    crate::protected::journal_access(path, config, &cwd).map_err(RunsError::io)?;
+    JournalReader::open(path).await.map_err(|error| RunsError {
+        code: open_code(&error),
+        message: format!("cannot read the journal {}: {error}", path.display()),
     })
 }
 

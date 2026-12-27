@@ -161,24 +161,11 @@ pub async fn checks(flag: Option<&Path>, cwd: &Path, timeout: Duration) -> Vec<C
     checks.push(sandbox);
     match config {
         Config::Loaded { loaded } => {
-            // `serve`'s type checks paused (C1 of the review of #251; A-7
-            // of its delta read, the ruling 8043458653).
-            if let Some(pause) = type_check_pause(&loaded).await {
-                let now = crate::clock::now_ms(crate::clock::from_env().as_ref());
-                warn_type_check_pause(&mut checks[1], &pause, now);
-            }
-            // Runs left suspended with nothing to resume them (Q4 on #280).
-            if let Some(stranded) = stranded_runs(&loaded).await {
-                warn_stranded(&mut checks[0], stranded);
-            }
-            // Runs whose replay stopped mid-way (A2 of the review of #280).
-            let now = crate::clock::now_ms(crate::clock::from_env().as_ref());
-            if let Some(interrupted) = interrupted_runs(&loaded, now).await {
-                warn_interrupted(&mut checks[0], interrupted);
-            }
-            // The journal's WAL: its size, and what kept it bounded (#378).
-            if let Some(wal) = wal_state(&loaded).await {
-                note_wal(&mut checks[0], &wal, now);
+            // What the journal's store says; one of a newer format is not
+            // read (#531).
+            match store_newer(&loaded).await {
+                Some(refused) => fail_store_newer(&mut checks[0], &refused),
+                None => note_store(&mut checks, &loaded).await,
             }
             // Each `secret:` reference is read once, within `timeout`
             // (#133): on macOS every keychain read can prompt, and a backend
@@ -206,6 +193,30 @@ pub async fn checks(flag: Option<&Path>, cwd: &Path, timeout: Duration) -> Vec<C
         }
     }
     checks
+}
+
+/// Notes on `checks`, the config and sandbox checks, what the journal's
+/// store says.
+async fn note_store(checks: &mut [Check], loaded: &Loaded) {
+    // `serve`'s type checks paused (C1 of the review of #251; A-7
+    // of its delta read, the ruling 8043458653).
+    if let Some(pause) = type_check_pause(loaded).await {
+        let now = crate::clock::now_ms(crate::clock::from_env().as_ref());
+        warn_type_check_pause(&mut checks[1], &pause, now);
+    }
+    // Runs left suspended with nothing to resume them (Q4 on #280).
+    if let Some(stranded) = stranded_runs(loaded).await {
+        warn_stranded(&mut checks[0], stranded);
+    }
+    // Runs whose replay stopped mid-way (A2 of the review of #280).
+    let now = crate::clock::now_ms(crate::clock::from_env().as_ref());
+    if let Some(interrupted) = interrupted_runs(loaded, now).await {
+        warn_interrupted(&mut checks[0], interrupted);
+    }
+    // The journal's WAL: its size, and what kept it bounded (#378).
+    if let Some(wal) = wal_state(loaded).await {
+        note_wal(&mut checks[0], &wal, now);
+    }
 }
 
 /// Found in DX-001's order, and valid by `callgate check`'s validator.
@@ -315,6 +326,35 @@ fn config_check(flag: Option<&Path>, cwd: &Path) -> (Check, Config) {
             )
         }
     }
+}
+
+/// Why the journal's store cannot be read by this callgate, when its format
+/// is newer than it reads (#531). `None` for a store it reads, one that does
+/// not exist yet, and one that cannot be opened for another reason, which
+/// the notes that read it say.
+async fn store_newer(loaded: &Loaded) -> Option<callgate_journal::StoreError> {
+    let path = loaded.journal.path.as_deref()?;
+    if !path.exists() {
+        return None;
+    }
+    callgate_journal::JournalReader::open(path)
+        .await
+        .err()
+        .filter(callgate_journal::StoreError::is_newer)
+}
+
+/// Fails `check`, the config check: `serve` refuses to start on the store
+/// that `refused` names (#531).
+fn fail_store_newer(check: &mut Check, refused: &callgate_journal::StoreError) {
+    let _ = write!(check.message, "; {refused}");
+    check.status = Status::Fail;
+    let fix = "use the callgate that wrote the journal's store, or a newer one, or name another \
+               store in `[journal] store`; `serve` and every command that opens the store refuse \
+               it until then";
+    check.fix = Some(match check.fix.take() {
+        Some(earlier) => format!("{earlier}; {fix}"),
+        None => fix.to_owned(),
+    });
 }
 
 /// Why stored script runs are stranded in passthrough with a channel: it

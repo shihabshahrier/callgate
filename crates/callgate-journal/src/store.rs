@@ -227,6 +227,9 @@ pub struct StoreError {
     /// Refused because an entry's index is stored already
     /// ([`index_taken`](Self::index_taken)).
     index_taken: bool,
+    /// The store's format is newer than this build reads
+    /// ([`newer`](Self::newer)).
+    newer: bool,
 }
 
 /// Why the store at `path` may not be opened (#299, as ruled): one of its
@@ -308,6 +311,7 @@ impl StoreError {
             message: message.into(),
             undecodable: false,
             index_taken: false,
+            newer: false,
         }
     }
 
@@ -317,6 +321,7 @@ impl StoreError {
             message: message.into(),
             undecodable: true,
             index_taken: false,
+            newer: false,
         }
     }
 
@@ -337,6 +342,7 @@ impl StoreError {
             message: message.into(),
             undecodable: false,
             index_taken: true,
+            newer: false,
         }
     }
 
@@ -344,6 +350,30 @@ impl StoreError {
     /// taken ([`index_taken`](Self::index_taken)).
     pub fn is_index_taken(&self) -> bool {
         self.index_taken
+    }
+
+    /// The store at `path` refused at its open, because it has format
+    /// `found` and this build reads none past
+    /// [`STORE_FORMAT`](crate::STORE_FORMAT) (#531). Nothing in it was read
+    /// or changed.
+    pub(crate) fn newer(path: &Path, found: i64) -> Self {
+        Self {
+            message: format!(
+                "the store {} has format {found}, and this callgate reads formats up to {}: use \
+                 the callgate that wrote it, or a newer one",
+                path.display(),
+                crate::STORE_FORMAT
+            ),
+            undecodable: false,
+            index_taken: false,
+            newer: true,
+        }
+    }
+
+    /// Whether the store's format is newer than this build reads: the
+    /// CLI's `store_newer`.
+    pub fn is_newer(&self) -> bool {
+        self.newer
     }
 }
 
@@ -576,7 +606,7 @@ pub struct SqliteStore {
 /// How long a write waits for the database's write lock: in SQLite's busy
 /// handler, and for this process's write turn (S3 of the design review of
 /// #376). It is sqlx's default, stated.
-const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+pub(crate) const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// In tests, the most a write refused for want of the write turn may take:
 /// the busy time the tests open with (250 ms), with room for a loaded
@@ -800,6 +830,9 @@ impl SqliteStore {
     ) -> Result<SqliteStore, StoreError> {
         private_store(path)?;
         create_private(path)?;
+        // Before `journal_mode` and the schema: a newer store is refused as
+        // it is (#531).
+        crate::format::check(path, busy).await?;
         let options = SqliteConnectOptions::new()
             .filename(path)
             .create_if_missing(true)
@@ -836,6 +869,7 @@ impl SqliteStore {
             .connect_with(options.clone())
             .await
             .map_err(sql)?;
+        crate::format::stamp(&pool, path).await?;
         for statement in schema() {
             sqlx::query(statement).execute(&pool).await.map_err(sql)?;
         }
@@ -1439,7 +1473,8 @@ const RUNS_ONE_BEFORE: &str = runs_query!(
 
 impl JournalReader {
     /// Opens the journal at `path` read-only. A file that does not exist is
-    /// an error, and is not created.
+    /// an error, and is not created; so is a store of a newer format
+    /// ([`StoreError::is_newer`]).
     pub async fn open(path: impl AsRef<Path>) -> Result<JournalReader, StoreError> {
         private_store(path.as_ref())?;
         let options = SqliteConnectOptions::new()
@@ -1451,6 +1486,9 @@ impl JournalReader {
             .connect_with(options)
             .await
             .map_err(sql)?;
+        // The first statement on the store: a newer one is not read, and an
+        // unstamped one stays so (#531).
+        crate::format::check_open(&pool, path.as_ref()).await?;
         Ok(JournalReader { pool })
     }
 

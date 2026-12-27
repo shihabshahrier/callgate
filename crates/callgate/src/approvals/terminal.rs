@@ -29,8 +29,8 @@ const CHANNEL: &str = "terminal";
 /// hint. Messages name ids, never arguments.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Refusal {
-    /// `unknown_approval`, `approval_decided`, `invalid_answer` or
-    /// `io_error`.
+    /// `unknown_approval`, `approval_decided`, `invalid_answer`,
+    /// `store_newer` or `io_error`.
     pub code: &'static str,
     /// What went wrong.
     pub message: String,
@@ -133,7 +133,7 @@ impl Terminal {
             .map_err(|problem| Refusal::new("io_error", problem))?;
         let store = SqliteStore::open(&path).await.map_err(|error| {
             Refusal::new(
-                "io_error",
+                crate::runs::open_code(&error),
                 format!("cannot open the journal at {}: {error}", path.display()),
             )
         })?;

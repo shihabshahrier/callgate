@@ -73,6 +73,7 @@ impl From<GrantsError> for Failure {
         let code = match error.code {
             "journal_missing" => code::JOURNAL_MISSING,
             "unknown_grant" => code::UNKNOWN_GRANT,
+            "store_newer" => code::STORE_NEWER,
             _ => code::IO_ERROR,
         };
         Failure {

@@ -27,6 +27,7 @@ mod approvals;
 mod chain;
 pub mod checkpoint;
 mod conversations;
+mod format;
 mod grants;
 pub mod hold;
 mod observed;
@@ -66,6 +67,7 @@ pub use conversations::{
     ConversationDenials, ConversationRead, Conversations, KEPT_REFUSED, PlanCount, alive_after,
     touch_margin_ms,
 };
+pub use format::STORE_FORMAT;
 pub use grants::{
     GrantRow, GrantStore, GrantsRead, MALFORMED_GRANT, Reseal, RevokeSeal, Revoked, Sealing,
 };
@@ -112,12 +114,6 @@ const WRITE_TIMEOUT_RANGE: (Duration, Duration) =
 /// holds, is cut on a character boundary and marked; its `script_hash` is
 /// of the whole.
 pub use callgate_proto::MAX_SCRIPT_BYTES;
-
-/// The store format this build writes, and the highest it reads: kept in
-/// the store's `PRAGMA user_version`, 0 there read as 1 (#531, rulings 2 to
-/// 4). The tester's red step declares it so the tests compile; the builder
-/// owns it and the check.
-pub const STORE_FORMAT: u32 = 1;
 
 /// Recorded results up to this size are sealed on the caller's task; a
 /// larger one is sealed on a blocking thread, so no async thread spends long
