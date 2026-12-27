@@ -741,6 +741,7 @@ dependencies = [
 name = "callgate-exec"
 version = "0.0.1"
 dependencies = [
+ "callgate-confine",
  "callgate-gate",
  "callgate-proto",
  "landlock",

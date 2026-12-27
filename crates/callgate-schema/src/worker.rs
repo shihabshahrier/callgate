@@ -36,7 +36,8 @@ pub const MEMORY_BYTES: usize = 512 * 1024 * 1024;
 
 /// The worker's limits: 1 GiB of address space, a backstop on Linux above
 /// [`MEMORY_BYTES`] for what the count does not see (the 256 MiB stack,
-/// the binary, the allocator's slack), and not enforced on macOS; the CPU
+/// the binary, the allocator's slack), and on macOS from 15.4 only, over
+/// what the worker has mapped when it confines itself (#584); the CPU
 /// seconds over its life, a backstop too, since the host bounds each
 /// request by the worker's CPU time and retires a worker by its age before
 /// this.

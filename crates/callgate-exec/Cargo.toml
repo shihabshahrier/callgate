@@ -12,6 +12,10 @@ readme = "README.md"
 include = ["src/**/*", "README.md", "LICENSE", "NOTICE", "licenses/*"]
 
 [dependencies]
+# The rule by which a macOS kernel release gets the workers' address-space
+# limit (#584), which `doctor` and `check` read, and the release itself: the
+# workers' own code, so host and worker go by one function.
+callgate-confine.workspace = true
 callgate-gate.workspace = true
 callgate-proto.workspace = true
 # Tool arguments and results, and probe reports.

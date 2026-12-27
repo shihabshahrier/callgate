@@ -490,6 +490,16 @@ fn check(path: &Path, default: bool, output: Output) -> ExitCode {
                 .ok()
                 .map(|loaded| callgate::protected::Protected::of(&loaded, &cwd, home.as_deref()));
             let mut warnings = summary.warnings.clone();
+            // #584, the ruling 8128469216: a macOS before 15.4 bounds no
+            // worker's address space.
+            if let Some(unbounded) = callgate::doctor::unbounded_address_space() {
+                warnings.push(Diagnostic {
+                    file: None,
+                    position: None,
+                    message: unbounded.message,
+                    hint: Some(unbounded.fix.to_owned()),
+                });
+            }
             // Rule 7 of the ruling on #309: a short protected name refuses
             // every call whose text holds its letters and digits.
             for (file, skeleton) in protected.iter().flat_map(|p| p.short_names()) {

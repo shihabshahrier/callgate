@@ -158,6 +158,10 @@ pub async fn checks(flag: Option<&Path>, cwd: &Path, timeout: Duration) -> Vec<C
     if sandbox.status != Status::Fail {
         note_type_checker(&mut sandbox).await;
     }
+    // A macOS before 15.4 bounds no worker's address space (#584).
+    if let Some(unbounded) = unbounded_address_space() {
+        warn_unbounded_address_space(&mut sandbox, &unbounded);
+    }
     checks.push(sandbox);
     match config {
         Config::Loaded { loaded } => {
@@ -416,6 +420,79 @@ async fn type_check_pause(loaded: &Loaded) -> Option<callgate_journal::PauseSeen
 /// clock: what the record can support and no more (the ruling
 /// 8043458653). A warning, unless it fails already, with the fix, and the
 /// pause in `details`.
+/// A macOS before 15.4, where nothing bounds what a worker holds outside
+/// its memory limit (#584, the ruling 8128469216): what `doctor`'s sandbox
+/// check and `callgate check` each say once.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnboundedAddressSpace {
+    /// The kernel's release.
+    pub release: String,
+    /// What is not bounded there, that macOS 15.4 or later bounds it, and
+    /// why callgate sets no limit before it.
+    pub message: String,
+    /// The fix.
+    pub fix: &'static str,
+}
+
+/// [`UnboundedAddressSpace`] when this kernel is a macOS before 15.4
+/// (Darwin 24.4), by the rule the workers confine themselves by
+/// (`callgate_confine::address_space_rule`). A release that does not parse
+/// gets nothing here: the workers refuse to start on it, and the sandbox
+/// check fails with their reason. A test-hooks build takes the release from
+/// `CALLGATE_TEST_KERNEL_RELEASE`, on every platform; a normal build reads
+/// macOS's own and has none elsewhere.
+#[must_use]
+pub fn unbounded_address_space() -> Option<UnboundedAddressSpace> {
+    let release = kernel_release()?;
+    let unbounded = callgate_exec::address_space_rule(&release)
+        == Some(callgate_exec::AddressSpaceRule::Unbounded);
+    unbounded.then(|| UnboundedAddressSpace {
+        message: format!(
+            "this macOS (kernel release {release}) does not bound what a worker holds outside \
+             its memory limit, such as the stack of code a script parses while it runs; \
+             macOS 15.4 or later does (before it, an exec under an address-space limit can \
+             panic the kernel, so callgate sets none)"
+        ),
+        fix: "update to macOS 15.4 or later to bound each worker's address space",
+        release,
+    })
+}
+
+/// The kernel's release, where it decides the workers' address-space
+/// limit: on macOS, or as `CALLGATE_TEST_KERNEL_RELEASE` gives it in a
+/// test-hooks build.
+fn kernel_release() -> Option<String> {
+    #[cfg(feature = "test-hooks")]
+    if let Ok(release) = std::env::var("CALLGATE_TEST_KERNEL_RELEASE") {
+        return Some(release);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        callgate_exec::kernel_release().ok()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        None
+    }
+}
+
+/// The sandbox check, told that this macOS bounds no worker's address
+/// space: its message and fix say so, and an `ok` becomes `warn`.
+fn warn_unbounded_address_space(check: &mut Check, unbounded: &UnboundedAddressSpace) {
+    let _ = write!(check.message, "; {}", unbounded.message);
+    if check.status == Status::Ok {
+        check.status = Status::Warn;
+    }
+    check.fix = Some(match check.fix.take() {
+        Some(earlier) => format!("{earlier}; {}", unbounded.fix),
+        None => unbounded.fix.to_owned(),
+    });
+    if let Value::Object(details) = &mut check.details {
+        details.insert("kernel_release".into(), json!(unbounded.release));
+        details.insert("address_space".into(), json!("unbounded"));
+    }
+}
+
 fn warn_type_check_pause(check: &mut Check, pause: &callgate_journal::PauseSeen, now_ms: u64) {
     let until = pause
         .until_ms

@@ -7,9 +7,11 @@
 //! 1. every descriptor above stderr is closed, whatever the host passed;
 //! 2. resource limits: no new processes (not on macOS, where Seatbelt
 //!    denies them), no core files, no more than the three standard
-//!    descriptors, a bounded address space (not on macOS) and CPU time. On
-//!    Linux the address-space limit is checked from both sides once set
-//!    (#584): the room under it is where the limit says it is;
+//!    descriptors, a bounded address space and CPU time. On macOS the
+//!    address space is bounded from Darwin 24.4 (macOS 15.4) only, counted
+//!    from what the process has mapped by then ([`address_space_rule`]).
+//!    Once set, the address-space limit is checked from both sides (#584):
+//!    the room under it is where the limit says it is;
 //! 3. on Linux, `no_new_privs`, Landlock with every file-system and network
 //!    access handled and none allowed (and signals and abstract sockets
 //!    scoped), then a seccomp allowlist: reading stdin, writing stdout and
@@ -37,8 +39,9 @@ pub mod space;
 /// A worker's resource limits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
-    /// The address space it may use, in bytes (`RLIMIT_AS`; not on macOS,
-    /// where the kernel does not enforce it).
+    /// The address space it may use, in bytes (`RLIMIT_AS`). On macOS it
+    /// is counted on top of what the process has mapped when it confines
+    /// itself, and only from Darwin 24.4 ([`address_space_rule`]).
     pub address_space_bytes: u64,
     /// The CPU seconds over its life (`RLIMIT_CPU`): a backstop, since the
     /// host bounds each request on its own.
@@ -125,7 +128,9 @@ fn limit_resources(limits: Limits) -> Result<(), ConfineError> {
     #[cfg(not(target_os = "macos"))]
     set(Resource::RLIMIT_AS, limits.address_space_bytes, "RLIMIT_AS")?;
     #[cfg(target_os = "linux")]
-    check_address_space(limits.address_space_bytes)?;
+    check_address_space(limits.address_space_bytes, linux_size)?;
+    #[cfg(target_os = "macos")]
+    macos::limit_address_space(limits.address_space_bytes)?;
     // No new processes (for a non-root user; seccomp covers root on Linux).
     // nix has no RLIMIT_NPROC on macOS, where the Seatbelt profile denies
     // `process-fork` instead.
@@ -135,15 +140,45 @@ fn limit_resources(limits: Limits) -> Result<(), ConfineError> {
 }
 
 /// How far from the room left under the address-space limit the
-/// self-check's two mappings are (#584, condition 3 of 8115414003): 8 MiB.
-/// Linux compares the limit with the same count that `/proc/self/status`
-/// gives as `VmSize`, so the reading itself is exact. What the process
-/// maps between that reading and the second mapping (one small file and
-/// its buffer, on the heap) is far less than the margin. The margin is
-/// small beside the smallest room a worker has (some 70 MiB, at a
-/// `memory_mb` of 1).
+/// self-check's two mappings are (#584, condition 3 of 8115414003).
+///
+/// Linux, 8 MiB: the kernel compares the limit with the same count that
+/// `/proc/self/status` gives as `VmSize`, so the reading itself is exact.
+/// What the process maps between that reading and the second mapping (one
+/// small file and its buffer, on the heap) is far less than the margin.
+/// The margin is small beside the smallest room a worker has (some 70 MiB,
+/// at a `memory_mb` of 1).
 #[cfg(target_os = "linux")]
 pub const SELF_CHECK_MARGIN: u64 = 8 << 20;
+
+/// macOS, 16 MiB: the kernel compares the limit with the map's size, which
+/// `proc_pidinfo` gives as `pti_virtual_size`; the architect's probe on
+/// macOS 27 found the two equal to within one 8 MiB step (8115414003). Its
+/// pages are 16 KiB, and a reading that Rosetta adjusts (the x86_64 build
+/// on arm64) may differ by more: a reading off by more than the margin
+/// fails the start, as a self-check that fails must. The smallest room any
+/// of the three processes has on macOS is some 460 MiB (the script worker
+/// at a `memory_mb` of 1, in release).
+#[cfg(target_os = "macos")]
+pub const SELF_CHECK_MARGIN: u64 = 16 << 20;
+
+/// The self-check's name in a failure.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const SELF_CHECK: &str = "the address-space limit's self-check";
+
+/// Linux: the size of this process's address space, as the kernel counts
+/// it against `RLIMIT_AS` (`VmSize`).
+#[cfg(target_os = "linux")]
+fn linux_size() -> Result<u64, ConfineError> {
+    let status = std::fs::read_to_string("/proc/self/status").map_err(|e| failed(SELF_CHECK, e))?;
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmSize:"))
+        .and_then(|rest| rest.trim().strip_suffix(" kB"))
+        .and_then(|kib| kib.trim().parse::<u64>().ok())
+        .and_then(|kib| kib.checked_mul(1024))
+        .ok_or_else(|| failed(SELF_CHECK, "no VmSize in /proc/self/status"))
+}
 
 /// Checks that the address-space limit just set holds where it should
 /// (#584, condition 3 of 8115414003), from both sides: a mapping
@@ -151,22 +186,18 @@ pub const SELF_CHECK_MARGIN: u64 = 8 << 20;
 /// and one that much larger is refused. One side alone would pass a
 /// limit the kernel does not enforce, or a reading of the process's size
 /// that is too low; either way the process would not be bounded where it
-/// says. The process's size is what the limit counts, `VmSize`.
-#[cfg(target_os = "linux")]
-fn check_address_space(limit: u64) -> Result<(), ConfineError> {
+/// says. `size` reads the process's size as the limit counts it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn check_address_space(
+    limit: u64,
+    size: fn() -> Result<u64, ConfineError>,
+) -> Result<(), ConfineError> {
     use std::num::NonZeroUsize;
 
     use space::{Mapping, try_map};
 
-    let what = "the address-space limit's self-check";
-    let status = std::fs::read_to_string("/proc/self/status").map_err(|e| failed(what, e))?;
-    let size = status
-        .lines()
-        .find_map(|line| line.strip_prefix("VmSize:"))
-        .and_then(|rest| rest.trim().strip_suffix(" kB"))
-        .and_then(|kib| kib.trim().parse::<u64>().ok())
-        .and_then(|kib| kib.checked_mul(1024))
-        .ok_or_else(|| failed(what, "no VmSize in /proc/self/status"))?;
+    let what = SELF_CHECK;
+    let size = size()?;
     let room = limit
         .checked_sub(size)
         .filter(|room| *room > 2 * SELF_CHECK_MARGIN)
@@ -216,6 +247,63 @@ fn check_address_space(limit: u64) -> Result<(), ConfineError> {
     }
 }
 
+/// What a macOS kernel release allows for the address-space limit (#584,
+/// the ruling 8128469216).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddressSpaceRule {
+    /// Darwin 24.4 (macOS 15.4) or later: the limit is set and checked.
+    Bounded,
+    /// An older release: no limit is set, which is a named platform limit
+    /// (`doctor` and `check` say so). An exec under a limit can panic its
+    /// kernel.
+    Unbounded,
+}
+
+/// The first Darwin release whose kernel fails an exec that does not fit
+/// under `RLIMIT_AS`, where older ones panic: 24.4, macOS 15.4
+/// (xnu-11417.101.15).
+pub const BOUNDED_FROM: (u64, u64) = (24, 4);
+
+/// The rule for the kernel release `release`, as `kern.osrelease` (and
+/// `uname -r`) gives it: three decimal numbers, each written without a
+/// leading zero, parsed strictly. It is an allow rule: only the releases
+/// known to be safe, from [`BOUNDED_FROM`], get the limit. `None` for a
+/// string that does not parse, on which a process does no work: no real
+/// Mac gives one, and a wrong guess must not set the limit where an exec
+/// under it is not safe.
+#[must_use]
+pub fn address_space_rule(release: &str) -> Option<AddressSpaceRule> {
+    let number = |part: &str| {
+        let digits = !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+        let leading_zero = part.len() > 1 && part.starts_with('0');
+        (digits && !leading_zero)
+            .then(|| part.parse::<u64>().ok())
+            .flatten()
+    };
+    let mut parts = release.split('.');
+    let major = number(parts.next()?)?;
+    let minor = number(parts.next()?)?;
+    number(parts.next()?)?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(if (major, minor) >= BOUNDED_FROM {
+        AddressSpaceRule::Bounded
+    } else {
+        AddressSpaceRule::Unbounded
+    })
+}
+
+/// macOS: this kernel's release, from the `kern.osrelease` sysctl, which
+/// is what `uname -r` prints. Darwin's `uname()` also reads
+/// `kern.hostname`, which the workers' Seatbelt profile refuses, so it
+/// would fail inside the sandbox; `kern.osrelease` is on the profile's
+/// list.
+#[cfg(target_os = "macos")]
+pub fn kernel_release() -> Result<String, ConfineError> {
+    macos::kernel_release()
+}
+
 #[cfg(not(unix))]
 fn limit_resources(_limits: Limits) -> Result<(), ConfineError> {
     Err(ConfineError(
@@ -229,6 +317,120 @@ fn limit_resources(_limits: Limits) -> Result<(), ConfineError> {
 fn limit_descriptors() -> Result<(), ConfineError> {
     use nix::sys::resource::{Resource, setrlimit};
     setrlimit(Resource::RLIMIT_NOFILE, 3, 3).map_err(|e| failed("RLIMIT_NOFILE", e))
+}
+
+/// macOS's address-space limit (#584). By the XNU source, macOS enforces
+/// `RLIMIT_AS` from macOS 12: `setrlimit` hands it to the VM map
+/// (`vm_map_set_size_limit`, which refuses a limit below the map's size),
+/// and `vm_map_enter` fails any new mapping past it (`mmap` then returns
+/// `ENOMEM`; the process goes on). It counts the whole map's virtual size,
+/// reservations included, hundreds of GiB at a process's start, so the
+/// limit is set relative to it. Two ways round it do not go through
+/// `vm_map_enter`, and a confined process can use neither:
+/// `mach_vm_remap`, a Mach call that our code never makes and a script
+/// cannot make; and out-of-line memory in a Mach message, which no service
+/// can send it under the `(deny default)` Seatbelt profile.
+#[cfg(target_os = "macos")]
+mod macos {
+    use nix::sys::resource::{Resource, setrlimit};
+
+    use super::{
+        AddressSpaceRule, ConfineError, SELF_CHECK, address_space_rule, check_address_space, failed,
+    };
+
+    /// The address-space limit on macOS (#584, the ruling 8128469216), by
+    /// the kernel's release: from Darwin 24.4, `bytes` on top of what the
+    /// process has mapped now, soft and hard limits equal, then the
+    /// two-sided self-check; on an older release none; on a release that
+    /// does not parse, the process stops.
+    pub(super) fn limit_address_space(bytes: u64) -> Result<(), ConfineError> {
+        let release = kernel_release()?;
+        match address_space_rule(&release) {
+            None => Err(failed(
+                "the kernel's release",
+                format!("{release:?} is not three decimal numbers"),
+            )),
+            Some(AddressSpaceRule::Unbounded) => Ok(()),
+            Some(AddressSpaceRule::Bounded) => {
+                let mapped = size()?;
+                let limit = mapped.checked_add(bytes).ok_or_else(|| {
+                    failed("RLIMIT_AS", format!("{mapped} + {bytes} bytes overflows"))
+                })?;
+                // The Seatbelt profile still allows this process to exec its
+                // own binary (`sandbox-exec` needs that rule to start it), so
+                // an exec can come after this limit. From Darwin 24.4 that is
+                // safe: in xnu-11417.101.15 (macOS 15.4), `vm_map_exec` logs a
+                // reserved region that does not fit under the limit and
+                // fails, so the exec fails (`osfmk/vm/vm_map.c`), where
+                // xnu-11215.81.4 (macOS 15.3) panics there. The limit is
+                // inherited across the exec (`bsd/kern/kern_exec.c` sets the
+                // new image's map from `RLIMIT_AS`), and the new image runs
+                // under the same profile.
+                setrlimit(Resource::RLIMIT_AS, limit, limit).map_err(|e| failed("RLIMIT_AS", e))?;
+                check_address_space(limit, size)
+            }
+        }
+    }
+
+    /// The kernel's release, from `kern.osrelease`.
+    #[allow(unsafe_code)]
+    pub(super) fn kernel_release() -> Result<String, ConfineError> {
+        let what = "the kernel's release (kern.osrelease)";
+        let mut buffer = [0_u8; 256];
+        let mut length = buffer.len();
+        // SAFETY: the name is a NUL-terminated literal; `buffer` is writable
+        // for `length` bytes, which the call reads first and then sets to
+        // what it wrote; no new value is given (`newp` null, `newlen` 0).
+        let done = unsafe {
+            libc::sysctlbyname(
+                c"kern.osrelease".as_ptr(),
+                buffer.as_mut_ptr().cast(),
+                &raw mut length,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if done != 0 {
+            return Err(failed(what, std::io::Error::last_os_error()));
+        }
+        let written = buffer.get(..length).unwrap_or_default();
+        let text = written.strip_suffix(b"\0").unwrap_or(written);
+        String::from_utf8(text.to_vec()).map_err(|_| failed(what, "not UTF-8"))
+    }
+
+    /// The size of this process's address space as the kernel counts it
+    /// against `RLIMIT_AS`: the map's size, `pti_virtual_size`.
+    #[allow(unsafe_code)]
+    fn size() -> Result<u64, ConfineError> {
+        let mut info = std::mem::MaybeUninit::<libc::proc_taskinfo>::zeroed();
+        let wanted = i32::try_from(std::mem::size_of::<libc::proc_taskinfo>())
+            .map_err(|e| failed(SELF_CHECK, e))?;
+        // SAFETY: `info` is writable for `wanted` bytes, the size of the
+        // structure `PROC_PIDTASKINFO` fills, and this process's own pid
+        // is always valid.
+        let got = unsafe {
+            libc::proc_pidinfo(
+                libc::getpid(),
+                libc::PROC_PIDTASKINFO,
+                0,
+                info.as_mut_ptr().cast(),
+                wanted,
+            )
+        };
+        if got != wanted {
+            return Err(failed(
+                SELF_CHECK,
+                format!(
+                    "proc_pidinfo gave {got} bytes of {wanted}: {}",
+                    std::io::Error::last_os_error()
+                ),
+            ));
+        }
+        // SAFETY: `proc_pidinfo` filled all `wanted` bytes, and every field
+        // of the structure is an integer, so any bytes are a valid value.
+        let info = unsafe { info.assume_init() };
+        Ok(info.pti_virtual_size)
+    }
 }
 
 #[cfg(target_os = "linux")]

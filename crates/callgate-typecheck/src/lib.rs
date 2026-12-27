@@ -40,8 +40,9 @@ pub use check::Checker;
 /// lines, peaks at 261 MiB resident, under a third of it (the ruling on
 /// #251's 1 MiB finding). The limit is about 5.3 times an ordinary check. The host replaces a checker past half of the 768 MiB
 /// in resident memory (`callgate`'s `MEMORY_MARK_BYTES`, 384 MiB), which
-/// the stack's unused pages do not count in, after its check. macOS does
-/// not enforce the address space.
+/// the stack's unused pages do not count in, after its check. On macOS
+/// the address space is bounded from 15.4 only, over what the checker has
+/// mapped when it confines itself (#584).
 /// The CPU seconds cover its life; the host's budget per check comes
 /// first, and replaces it.
 pub const LIMITS: callgate_confine::Limits = callgate_confine::Limits {

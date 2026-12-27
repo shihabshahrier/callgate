@@ -12,6 +12,12 @@
   and code a script parses while it runs takes room too. A parse that runs into a guard page
   of the parser's stack first still ends as `internal_error` (#599). Either way only that run
   ends, and the worker is replaced.
+- On macOS 15.4 and later (Darwin 24.4) the script worker, the type checker and the schema
+  worker now each have an address-space limit, the number each has on Linux counted from what
+  it has mapped when it confines itself, checked from both sides once set (#584). Before
+  macOS 15.4 none is set, since an exec under a limit can panic those kernels and the Seatbelt
+  profile allows one exec: nothing bounds what a worker holds outside its memory limit there,
+  and `callgate doctor` and `callgate check` say so.
 
 ### Changed
 
@@ -19,4 +25,6 @@
   stops it before it is ready. `callgate-worker probe` is unchanged. `callgate_exec`'s
   `PoolOptions` has a `memory_mb` (256 by default), and a pool refuses a run with a larger
   memory limit (`ExecError::MemoryAbovePool`). A run whose worker ran out of memory has
-  `worker_out_of_memory` set on `RunOutcome::Failed`.
+  `worker_out_of_memory` set on `RunOutcome::Failed`. `callgate_confine::address_space_rule`
+  gives the rule by which a macOS kernel release gets the limit, and `callgate_exec`
+  re-exports it.

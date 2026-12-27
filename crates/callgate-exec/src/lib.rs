@@ -50,3 +50,11 @@ pub use scratch::sweep_scratch_as;
 #[cfg(not(unix))]
 pub fn release_scratch() {}
 pub use support::{LANDLOCK_ABI, Support, support};
+
+/// The kernel's release, as the workers read it.
+#[cfg(target_os = "macos")]
+pub use callgate_confine::kernel_release;
+/// Whether a macOS kernel release bounds the workers' address space
+/// (#584): the rule the workers confine themselves by, for `doctor` and
+/// `check`.
+pub use callgate_confine::{AddressSpaceRule, BOUNDED_FROM, address_space_rule};
