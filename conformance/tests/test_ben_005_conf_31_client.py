@@ -123,8 +123,9 @@ def test_ben_005_conf_31_a_declaration_without_one_of_its_keys_is_refused(
     else:
         fields.pop(name)
     body = ", ".join(f"{k} = {json.dumps(v)}" for k, v in fields.items())
+    expected = ("key" if entry == "conversation_meta" else "value") if missing == "key" else missing
     adapter = standin(tmp_path, f"{entry} = {{ {body} }}")
-    with pytest.raises(ManifestError):
+    with pytest.raises(ManifestError, match=f"`{expected}`"):
         conf_31(tmp_path, adapter)
 
 

@@ -1021,3 +1021,30 @@ def test_ben_005_the_callgate_adapters_doctor_with_the_real_binary_names_a_missi
     report = adapter.doctor()
     sandbox = [line for line in report.failed if line.startswith("`sandbox`")]
     assert sandbox and "type checker" in sandbox[0], report
+
+
+@pytest.mark.skipif(
+    not os.environ.get("CALLGATE_BIN"), reason="CALLGATE_BIN names no callgate to run"
+)
+def test_ben_005_the_callgate_adapters_doctor_with_the_real_checker_names_no_sandbox(
+    tmp_path: Path,
+) -> None:
+    # Item 2 of the architect's read of #585 (8112157516): with the real
+    # type checker beside the binary, the sandbox check gives its sign, so a
+    # rename of `type_check_ms` in doctor.rs shows here first. Not
+    # `failed == []`: the attempt's servers are not running in this test.
+    adapter = load_adapter(ADAPTER, context(tmp_path))
+    ready = attempt(tmp_path, "CONF-01")
+    adapter.configure(setup_of("CONF-01", manifest()), ready)
+    report = adapter.doctor()
+    assert not [line for line in report.failed if line.startswith("`sandbox`")], report
+
+
+def test_ben_005_the_callgate_adapters_doctor_takes_no_bool_for_the_checkers_time(
+    tmp_path: Path,
+) -> None:
+    # Item 3: `true` is an `int` in Python, but not the number the ruling
+    # asks for.
+    sandbox = {**SANDBOX_OK, "details": {"type_check_ms": True}}
+    report, _, _ = doctor_of(tmp_path, json.dumps({"checks": [sandbox]}), 0)
+    assert [line for line in report.failed if line.startswith("`sandbox`")], report
