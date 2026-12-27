@@ -144,6 +144,17 @@ impl Setup {
         handler: H,
         revision: Revision,
     ) -> (Child, RunningService<RoleClient, H>) {
+        self.serve_env(handler, revision, &[]).await
+    }
+
+    /// [`serve_with`](Self::serve_with), with `envs` set too: a test hook,
+    /// for one.
+    pub(crate) async fn serve_env<H: ClientHandler>(
+        &self,
+        handler: H,
+        revision: Revision,
+        envs: &[(&str, &str)],
+    ) -> (Child, RunningService<RoleClient, H>) {
         let dir = self.path();
         let mut command = Command::new(env!("CARGO_BIN_EXE_callgate"));
         command
@@ -162,6 +173,7 @@ impl Setup {
         for (key, value) in Setup::env() {
             command.env(key, value);
         }
+        command.envs(envs.iter().copied());
         let mut child = command.spawn().expect("start callgate serve");
         let transport =
             IntoTransport::<RoleClient, std::io::Error, TransportAdapterAsyncRW>::into_transport((
@@ -359,14 +371,23 @@ pub(crate) fn call_in_background_with(
 
 /// A script on a task of its own.
 pub(crate) fn script_in_background(client: &Client, code: &str) -> tokio::task::JoinHandle<Answer> {
+    tool_in_background(client, "execute_code", json!({"code": code}))
+}
+
+/// callgate's own `tool` with `arguments`, on a task of its own.
+pub(crate) fn tool_in_background(
+    client: &Client,
+    tool: &'static str,
+    arguments: Value,
+) -> tokio::task::JoinHandle<Answer> {
     let peer = client.peer().clone();
-    let Value::Object(arguments) = json!({"code": code}) else {
+    let Value::Object(arguments) = arguments else {
         unreachable!()
     };
     tokio::spawn(async move {
         let answer = tokio::time::timeout(
             LIMIT,
-            peer.call_tool(CallToolRequestParams::new("execute_code").with_arguments(arguments)),
+            peer.call_tool(CallToolRequestParams::new(tool).with_arguments(arguments)),
         )
         .await
         .expect("an answer in time");
