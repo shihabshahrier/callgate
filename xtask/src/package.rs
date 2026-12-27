@@ -2468,8 +2468,8 @@ else:
         }
     }
 
-    /// #451, ruling 2: the `.crate`s, the sdist and the root npm package
-    /// ship no compiled dependency, so they pass without
+    /// #451, ruling 2: the `.crate`s, a `.tar.gz` with no binary in it and
+    /// the root npm package ship no compiled dependency, so they pass without
     /// `THIRD-PARTY-NOTICES`; a wheel and a platform package do not.
     #[test]
     fn exe_005_verify_asks_for_the_third_party_notices_only_where_a_binary_is() {
@@ -2642,7 +2642,7 @@ else:
     }
 
     /// #538's release archive: a binary and the license files in one top
-    /// directory; `verify` reads it as an sdist by its name.
+    /// directory; `verify` reads it as a release archive by its name.
     const RELEASE: Kind = Kind {
         name: "callgate-x86_64-unknown-linux-gnu.tar.gz",
         files: &[],
@@ -2780,7 +2780,7 @@ else:
     /// looking. An archive of any kind with a member whose first bytes are
     /// an executable's must carry `THIRD-PARTY-NOTICES` equal to the root's,
     /// whatever its file name or its `package.json` says. The two archives
-    /// the reviewer made: #538's release archive, read as an sdist by its
+    /// the reviewer made: #538's release archive, read as one by its
     /// name, and an npm package with `bin/callgate` and no `os` or `cpu`;
     /// and a crate with a binary in it.
     #[test]
@@ -2891,7 +2891,7 @@ else:
 
     /// The architect's ruling 8107511683 on #547, a note of the reviewer's
     /// read: a copy of `THIRD-PARTY-NOTICES` anywhere in an artifact of any
-    /// kind is equal to the root's, the sdist's and a crate's included, and
+    /// kind is equal to the root's, a `.tar.gz`'s and a crate's included, and
     /// one outside where the kind keeps license files too.
     #[test]
     fn exe_005_verify_compares_every_copy_of_the_third_party_notices() {
@@ -3201,7 +3201,7 @@ else:
                 }
             }
         }
-        for job in ["check", "binary", "wheel", "sdist"] {
+        for job in ["check", "binary", "wheel"] {
             assert!(uploading.contains(job), "no archive upload found in {job}");
         }
         assert_eq!(
