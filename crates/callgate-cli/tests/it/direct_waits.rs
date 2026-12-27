@@ -9847,6 +9847,46 @@ async fn app_008_an_unreadable_request_that_expires_live_counts_its_denial(
     assert!(shown.contains(&line), "{tool}: {shown}");
 }
 
+/// Point 4 of the design note on #588 (8115880067): a request ended by
+/// someone else, its row damaged, while its plan or its call waits live. The
+/// waiter goes by the state column: a denial refuses the call as any denial
+/// does, an approval whose token nobody can read permits nothing, and the
+/// waiter writes the request's one record.
+#[rstest::rstest]
+#[case::plan_denied("denied", "approval_denied", "execute_code", json!({"code": PLANNED}))]
+#[case::call_denied("denied", "approval_denied", "call_tool", json!({"tool": "svc.refund", "arguments": {"order": "o-1"}}))]
+#[case::call_approved("approved", "approval_unavailable", "call_tool", json!({"tool": "svc.refund", "arguments": {"order": "o-1"}}))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_005_an_unreadable_request_ended_elsewhere_answers_by_its_column(
+    #[case] state: &str,
+    #[case] code: &str,
+    #[case] tool: &str,
+    #[case] arguments: Value,
+) {
+    let setup = Setup::new("code", "30s");
+    let (child, client) = setup.serve().await;
+    let answer = call_within(LIMIT, &client, Some("c1"), tool, arguments);
+    let ended = async {
+        let pending = setup.wait_pending(1).await;
+        let id = pending[0]["id"].as_str().expect("id").to_owned();
+        let run = pending[0]["run_id"].as_str().expect("run_id").to_owned();
+        let end = "UPDATE approvals SET data = '{FORGED', state = ?2 WHERE approval_id = ?1";
+        assert_eq!(edit_store(setup.path(), end, &[&id, state]).await, 1);
+        (run, id)
+    };
+    let (answer, (run, id)) = tokio::join!(answer, ended);
+    stop(child, client).await;
+    assert_eq!(code_of(&answer), code, "{tool}: {answer}");
+    assert_eq!(setup.called("refund"), 0, "{tool}: it was sent");
+    let entries = verified_chain(setup.path(), &run).await;
+    let of_request = records_of(&entries, &id);
+    assert_eq!(of_request.len(), 1, "{tool}: one record: {of_request:?}");
+    let (kind, record) = of_request[0];
+    let invalid = callgate_journal::EntryKind::ApprovalInvalid;
+    assert_eq!(kind, invalid, "{tool}: {record}");
+    assert_eq!(record["reason"], "undecodable", "{tool}: {record}");
+}
+
 /// Criterion 8 of #588 (the end of its own run closes a damaged row): of a
 /// batch's two requests one has no row, which ends the run, and the other's
 /// row cannot be read. The run ends once, and the damaged request is closed
