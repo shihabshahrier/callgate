@@ -78,6 +78,11 @@ pub trait Store: Send + Sync {
     }
     /// Releases what the store holds open; nothing is stored after it.
     async fn close(&self) {}
+    /// The tasks the store keeps until it is closed, as
+    /// [`Journal::tasks`](crate::Journal::tasks) gives them.
+    fn tasks(&self) -> Vec<(&'static str, crate::TaskEnd)> {
+        Vec::new()
+    }
 }
 
 /// What [`Store::entries_decoded`] read of a run (#498).
@@ -2073,6 +2078,13 @@ impl Store for SqliteStore {
     /// WAL counts kept for a later write, once, and closes the bound's
     /// connection; then closes every other. The last one to close
     /// checkpoints the WAL and removes `-wal` and `-shm` (#131).
+    fn tasks(&self) -> Vec<(&'static str, crate::TaskEnd)> {
+        self.checkpoints
+            .iter()
+            .map(|checkpoints| ("journal checkpoints", checkpoints.ended()))
+            .collect()
+    }
+
     async fn close(&self) {
         if let Some(checkpoints) = &self.checkpoints {
             checkpoints.stop().await;

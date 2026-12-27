@@ -34,6 +34,7 @@ mod pending;
 mod results;
 mod store;
 mod suspended;
+mod task;
 
 pub use approvals::{ApprovalItem, ApprovalRow, ApprovalState, ApprovalStore, GrantExpiry};
 
@@ -74,6 +75,8 @@ pub use pending::{PendingKind, PendingTool, PendingTools};
 pub use results::{
     MAX_RESULT_BYTES, RESULT_KEY_SECRET, ResultError, ResultKey, STUBS_SEQUENCE, SealedResult,
 };
+use task::{Ended, Watched};
+
 pub use store::{
     CounterCharge, CounterState, Counters, DEFAULT_WALL_MS, DecodedEntries, Durability, GRACE_MS,
     JournalReader, MemoryStore, PauseSeen, RunEntries, RunQuery, RunRow, SqliteStore, Store,
@@ -83,6 +86,7 @@ pub use suspended::{
     AlsoWaits, Claim, ConversationRun, Held, LEASE_GRACE_MS, MAX_JOIN_CANDIDATES, MAX_JOINS_SHOWN,
     MAX_STATE_BYTES, SuspendedJoin, SuspendedRow, SuspendedScript, SuspendedStore,
 };
+pub use task::TaskEnd;
 
 use chain::{entry_hash, hex, hex_sha256};
 
@@ -1360,6 +1364,8 @@ pub struct Journal {
     store: Arc<dyn Store>,
     /// What the writer redacts with, for [`Journal::bind_arguments`].
     config: JournalConfig,
+    /// When and how the writer's task ended.
+    writer: Ended,
 }
 
 impl fmt::Debug for Journal {
@@ -1399,6 +1405,9 @@ struct Shared {
     unreported_error: Mutex<Option<String>>,
 }
 
+/// What every waiter and every run is told once the writer has ended.
+const WRITER_STOPPED: &str = "the journal writer stopped";
+
 /// The claims a process's records of stored runs are written under
 /// ([`Journal::under_claim`]).
 #[derive(Default)]
@@ -1412,6 +1421,8 @@ struct Claims {
     /// ([`Journal::claimer`]). A run's claim, a lost one too, is forgotten
     /// once the last is done, and never before.
     at_work: HashMap<String, usize>,
+    /// The writer has ended (#385): nothing more is held for a claimer.
+    writer_gone: bool,
 }
 
 /// A claimer of a stored run at work in this process, from before it claims
@@ -1513,9 +1524,10 @@ impl Claims {
     }
 
     /// The claim being let go of that run `run_id`'s records wait for: none
-    /// once this process claimed the run anew.
+    /// once this process claimed the run anew, or once the writer has ended,
+    /// so a record goes to the queue, which drops it.
     fn leaving(&mut self, run_id: &str) -> Option<&mut Leaving> {
-        if self.under.contains_key(run_id) {
+        if self.writer_gone || self.under.contains_key(run_id) {
             return None;
         }
         self.leaving
@@ -1552,12 +1564,47 @@ impl Shared {
     /// took a slot.
     fn push(&self, item: Item, holds_slot: bool) {
         let mut queue = lock(&self.queue);
+        if queue.gone {
+            // Dropped, and its waiter, if it has one, is told so.
+            return;
+        }
         if holds_slot {
             queue.records += 1;
         }
         queue.items.push_back(item);
         drop(queue);
         self.wake.notify_one();
+    }
+
+    /// Whether the writer has ended: nothing is stored any more.
+    fn writer_gone(&self) -> bool {
+        lock(&self.queue).gone
+    }
+
+    /// The writer's task has ended, however it did (#385): nothing queued,
+    /// held for a claimer, or queued later is stored, and each waiter of it
+    /// is told so, at once, by its sender being dropped. It is not started
+    /// again: after a panic between a write and its bookkeeping, what the
+    /// writer knew of the chains may be wrong.
+    ///
+    /// It runs in a `Drop`, so nothing in it panics, and it holds the locks
+    /// in the order the others take them, claims before queue. The writer
+    /// holds neither here: its own guards are gone with its task's state.
+    fn writer_ended(&self) {
+        let mut claims = lock(&self.claims);
+        let mut queue = lock(&self.queue);
+        claims.writer_gone = true;
+        queue.gone = true;
+        let queued = std::mem::take(&mut queue.items);
+        let held: Vec<_> = claims
+            .leaving
+            .iter_mut()
+            .map(|leaving| std::mem::take(&mut leaving.items))
+            .collect();
+        drop(queue);
+        drop(claims);
+        self.slots.close();
+        drop((queued, held));
     }
 
     /// Run `run_id`'s records are no longer written under `held`.
@@ -1604,6 +1651,8 @@ struct Queue {
     /// markers hold none).
     records: usize,
     closed: bool,
+    /// The writer has ended: what is pushed is dropped.
+    gone: bool,
 }
 
 enum Item {
@@ -1822,12 +1871,31 @@ impl Journal {
             unmatched_calls: HashMap::new(),
             asked: HashMap::new(),
         };
-        tokio::spawn(writer.run());
+        let at_end = {
+            let shared = shared.clone();
+            move || shared.writer_ended()
+        };
+        let (task, writer) = Watched::new(writer.run(), at_end);
+        tokio::spawn(task);
         Journal {
             shared,
             store,
             config,
+            writer,
         }
+    }
+
+    /// The tasks this journal keeps for its whole life, by name, each with a
+    /// future that ends when the task has, `true` when it panicked (#385).
+    /// None is started again, and a process should not go on without one:
+    /// once the writer has ended nothing is recorded, so every call is
+    /// refused, and once the checkpoints' supervisor has, a checkpoint task
+    /// that ends is not replaced. They end in order when the journal is
+    /// closed or dropped, so stop waiting before that.
+    pub fn tasks(&self) -> Vec<(&'static str, TaskEnd)> {
+        let mut tasks = vec![("journal writer", self.writer.wait())];
+        tasks.extend(self.store.tasks());
+        tasks
     }
 
     /// `text` redacted, then cut at `max` characters ending with `…`, the
@@ -2440,7 +2508,7 @@ impl Journal {
     /// Waits until every record queued before this call is stored. Reports a
     /// store error that happened since the last flush.
     pub async fn flush(&self) -> Result<(), JournalError> {
-        self.stored_all(|_| true).await;
+        self.stored_all(|_| true).await?;
         self.unreported()
     }
 
@@ -2449,14 +2517,14 @@ impl Journal {
     /// before, and not for records held until a claimer, itself among them,
     /// let go.
     pub async fn flush_leaving(&self) -> Result<(), JournalError> {
-        self.stored_all(|_| false).await;
+        self.stored_all(|_| false).await?;
         self.unreported()
     }
 
     /// [`flush_leaving`](Self::flush_leaving), a store error left for
     /// [`flush`](Self::flush) to report.
     pub async fn wait_leaving(&self) {
-        self.stored_all(|_| false).await;
+        let _ = self.stored_all(|_| false).await;
     }
 
     /// The store error no `flush` reported yet.
@@ -2469,11 +2537,17 @@ impl Journal {
 
     /// Waits until every record queued before this call is stored, or
     /// failed, and those held for a run `held_too` names, whose claimer
-    /// lets go of it now.
-    async fn stored_all(&self, held_too: impl Fn(&str) -> bool) {
+    /// lets go of it now. An error, at once, when the writer has ended or
+    /// ends meanwhile: no one knows what of them is stored.
+    async fn stored_all(&self, held_too: impl Fn(&str) -> bool) -> Result<(), JournalError> {
         let mut waits = Vec::new();
         {
             let mut claims = lock(&self.shared.claims);
+            // Read under the claims' lock, so no flush is held for a
+            // claimer once the writer's end has dropped what was.
+            if claims.writer_gone {
+                return Err(JournalError::failed(WRITER_STOPPED));
+            }
             for leaving in &mut claims.leaving {
                 if held_too(&leaving.run_id) && !leaving.items.is_empty() {
                     let (done, wait) = oneshot::channel();
@@ -2486,8 +2560,10 @@ impl Journal {
             waits.push(wait);
         }
         for wait in waits {
-            let _ = wait.await;
+            wait.await
+                .map_err(|_| JournalError::failed(WRITER_STOPPED))?;
         }
+        Ok(())
     }
 
     /// Waits until every record queued before this call is stored, or
@@ -2498,7 +2574,7 @@ impl Journal {
     /// [`flush`](Self::flush) to report, and the run's mark for
     /// [`ensure_writable`](Self::ensure_writable).
     pub async fn wait_stored(&self) {
-        self.stored_all(|_| true).await;
+        let _ = self.stored_all(|_| true).await;
     }
 
     /// Waits until every record queued before this call is stored, as
@@ -2507,7 +2583,7 @@ impl Journal {
     /// error is left for `flush` to report: a stored run is released only
     /// once its own records are stored (#383).
     pub async fn flush_run(&self, run_id: &str) -> Result<(), JournalError> {
-        self.stored_all(|held| held == run_id).await;
+        self.stored_all(|held| held == run_id).await?;
         self.ensure_writable(run_id)
     }
 
@@ -2541,10 +2617,14 @@ impl Journal {
     }
 
     /// `Err(journal_error)` once a record of `run_id` was not stored (a store
-    /// error, a timeout, or a decision with no call record before it). The run
-    /// manager checks this before each dispatch: no audit, no action.
+    /// error, a timeout, or a decision with no call record before it), and
+    /// for every run once the writer has ended: which records went with it is
+    /// not known. The run manager checks this before each dispatch: no audit,
+    /// no action.
     pub fn ensure_writable(&self, run_id: &str) -> Result<(), JournalError> {
-        if lock(&self.shared.failed_runs).contains(run_id) {
+        if self.shared.writer_gone() {
+            Err(JournalError::failed(WRITER_STOPPED))
+        } else if lock(&self.shared.failed_runs).contains(run_id) {
             Err(JournalError::failed(format!(
                 "the journal could not store a record of run {run_id}"
             )))
@@ -2588,7 +2668,8 @@ impl Journal {
                 self.queue_was_full();
                 match self.shared.slots.acquire().await {
                     Ok(permit) => permit,
-                    // The semaphore is never closed.
+                    // Closed: the writer has ended, so what the caller
+                    // pushes is dropped and its run is not writable.
                     Err(_) => return,
                 }
             }
@@ -2679,7 +2760,7 @@ impl DecisionLog for Journal {
         match stored.await {
             Ok(Ok(())) => Ok(()),
             Ok(Err(message)) => Err(LogError::new(message)),
-            Err(_) => Err(LogError::new("the journal writer stopped")),
+            Err(_) => Err(LogError::new(WRITER_STOPPED)),
         }
     }
 }
@@ -2826,6 +2907,9 @@ impl Writer {
     /// Builds and stores the entries of `records`, one append per run, and
     /// per claim the run's records are written under.
     async fn write(&mut self, records: Vec<(String, u64, Body, Option<Box<Held>>)>) {
+        if !records.is_empty() && hold::hold_if_asked(hold::WRITER_PANIC).await {
+            panic!("the journal's writer panics, as a test asked");
+        }
         #[cfg(feature = "test-hooks")]
         hold_approval_storing(&records).await;
         let mut groups: Vec<Group> = Vec::new();

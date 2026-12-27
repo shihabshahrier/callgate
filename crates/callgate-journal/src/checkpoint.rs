@@ -1273,6 +1273,7 @@ impl Shared {
 pub(crate) struct Checkpointer {
     stop: watch::Sender<bool>,
     supervisor: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    ended: crate::task::Ended,
 }
 
 impl Checkpointer {
@@ -1294,10 +1295,17 @@ impl Checkpointer {
             page,
             last_restart: None,
         };
+        let (supervisor, ended) = crate::task::Watched::new(supervisor.run(conn), || {});
         Ok(Self {
             stop,
-            supervisor: tokio::sync::Mutex::new(Some(tokio::spawn(supervisor.run(conn)))),
+            supervisor: tokio::sync::Mutex::new(Some(tokio::spawn(supervisor))),
+            ended,
         })
+    }
+
+    /// Ends once the supervisor has: `true` when it panicked (#385).
+    pub(crate) fn ended(&self) -> crate::TaskEnd {
+        self.ended.wait()
     }
 
     /// Stops the task and its supervisor: a checkpoint in flight finishes,
@@ -1342,6 +1350,14 @@ async fn connect(
     Ok((conn, u64::try_from(page).unwrap_or(4096)))
 }
 
+/// The supervisor's stage: held and released, it panics (#385).
+async fn panic_if_asked() -> std::convert::Infallible {
+    if hold_if_asked(CheckpointStage::SupervisorPanic.name()).await {
+        panic!("the journal's checkpoint supervisor panics, as a test asked");
+    }
+    std::future::pending().await
+}
+
 /// Owns the task: when it ends while the store is open (a panic, or its
 /// connection lost), says so once, at once, and starts it again on a new
 /// connection, at once unless it last did so within [`WARN_EVERY`]
@@ -1372,7 +1388,11 @@ impl Supervisor {
                 turn: self.turn.clone(),
                 stopped: self.stopped.clone(),
             };
-            let ended = tokio::spawn(task.run()).await;
+            let mut task = tokio::spawn(task.run());
+            let ended = tokio::select! {
+                ended = &mut task => ended,
+                never = panic_if_asked() => match never {},
+            };
             if *self.stopped.borrow() {
                 if let Err(joined) = ended {
                     tracing::warn!(

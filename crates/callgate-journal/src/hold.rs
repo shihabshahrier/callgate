@@ -59,6 +59,9 @@ pub enum CheckpointStage {
     /// ([`hold_each_time`]), so a task the supervisor started again holds
     /// here at its first trigger, which shows that it runs.
     Panic,
+    /// While the supervisor waits for its task: held and released, the
+    /// supervisor panics, and the task goes on without one (#385).
+    SupervisorPanic,
     /// The supervisor's wait before it starts an ended task again, when
     /// there is one (its last restart was within a minute; the first
     /// restart has none): while this stage is named, the wait is for
@@ -99,6 +102,7 @@ impl CheckpointStage {
             Self::Trigger => "trigger",
             Self::Quiet => "quiet",
             Self::Panic => "panic",
+            Self::SupervisorPanic => "supervisor_panic",
             Self::TaskRestart => "task_restart",
             Self::BoundJob => "bound_job",
             Self::BoundCheckpoint => "bound_checkpoint",
@@ -107,6 +111,11 @@ impl CheckpointStage {
         }
     }
 }
+
+/// The journal writer's stage, before it writes a batch that holds a
+/// record: held and released, the writer panics, with the batch taken and
+/// nothing of it stored (#385).
+pub const WRITER_PANIC: &str = "writer_panic";
 
 /// The longest a stage holds when its release never comes.
 #[cfg(feature = "test-hooks")]
