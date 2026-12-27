@@ -136,7 +136,7 @@ fn grant_expiry_bytes(approval_id: &str, item: u32, grant_id: &str, expires_at_m
 const PLAN_CLAIM: u32 = 0;
 
 /// What a plan request keeps beside its items (APP-001).
-#[derive(Clone)]
+#[cfg_attr(test, derive(Clone))]
 struct PlanParts {
     sites: Vec<PlanItemSite>,
     summary: PlanSummary,
@@ -684,7 +684,7 @@ fn offer_cost(
 
 /// What a request is written from, before the size rule
 /// ([`Approvals::prepare_parts`]).
-#[derive(Clone)]
+#[cfg_attr(test, derive(Clone))]
 struct Parts {
     approval_id: String,
     expires_at_ms: u64,
@@ -699,14 +699,26 @@ struct Parts {
     offering: Vec<usize>,
 }
 
-/// The bytes of the body that asks about `row`.
-fn body_bytes(row: &ApprovalRow) -> usize {
-    body::request_body(row).to_string().len()
+/// A request as written, with the size of the body that asks about it,
+/// measured once.
+struct Written {
+    text: String,
+    row: ApprovalRow,
+    bytes: usize,
 }
 
-/// Whether the body that asks about `row` is within the callback's limit.
-fn fits(row: &ApprovalRow) -> bool {
-    body_bytes(row) <= callback::MAX_REQUEST_BYTES
+impl Written {
+    /// [`write_request`] of `parts`, measured.
+    fn of(parts: &Parts, resume: ResumeLine) -> Self {
+        let (text, row) = write_request(parts, resume);
+        let bytes = body::request_body(&row).to_string().len();
+        Self { text, row, bytes }
+    }
+
+    /// Whether the body is within the callback's limit.
+    fn fits(&self) -> bool {
+        self.bytes <= callback::MAX_REQUEST_BYTES
+    }
 }
 
 impl Parts {
@@ -729,16 +741,36 @@ impl Parts {
     /// (`sites_cut`), which a retry's comparison reads
     /// ([`Approvals::plan_matches`]).
     fn first(&self, shown: usize) -> Parts {
-        let mut first = self.clone();
-        first.request.items.truncate(shown);
-        first.items.truncate(shown);
-        first.details.truncate(shown);
-        first.args.truncate(shown);
-        first.offering.retain(|index| *index < shown);
-        if let Some(plan) = &mut first.plan {
-            plan.sites.truncate(shown);
-            plan.summary.sites_shown = shown;
-        }
+        let mut first = Parts {
+            approval_id: self.approval_id.clone(),
+            expires_at_ms: self.expires_at_ms,
+            request: Request {
+                approval_id: self.request.approval_id.clone(),
+                run_id: self.request.run_id.clone(),
+                user: self.request.user.clone(),
+                expires_at_ms: self.request.expires_at_ms,
+                items: self.request.items[..shown].to_vec(),
+            },
+            plan: self.plan.as_ref().map(|plan| PlanParts {
+                sites: plan.sites[..shown].to_vec(),
+                summary: PlanSummary {
+                    sites_shown: shown,
+                    ..plan.summary
+                },
+                script: plan.script.clone(),
+            }),
+            items: self.items[..shown].to_vec(),
+            details: self.details[..shown].to_vec(),
+            args: self.args[..shown].to_vec(),
+            kind: self.kind,
+            now_ms: self.now_ms,
+            offering: self
+                .offering
+                .iter()
+                .copied()
+                .filter(|index| *index < shown)
+                .collect(),
+        };
         for detail in &mut first.details {
             detail["plan"]["sites_shown"] = json!(shown);
             detail["plan"]["sites_cut"] = json!(self.items.len() - shown);
@@ -761,7 +793,7 @@ fn first_sites(
     parts: &Parts,
     bytes: usize,
     resume: ResumeLine,
-) -> Result<(Parts, (String, ApprovalRow)), RequestError> {
+) -> Result<(Parts, Written), RequestError> {
     let mut found = None;
     let limit = callback::MAX_REQUEST_BYTES;
     // The most sites that fit and the fewest that do not, with their bytes.
@@ -776,10 +808,10 @@ fn first_sites(
             (shown + (limit - shown_bytes) / each).clamp(shown + 1, past - 1)
         };
         let first = parts.first(tried);
-        let written = write_request(&first, resume);
-        let bytes = body_bytes(&written.1);
+        let written = Written::of(&first, resume);
+        let bytes = written.bytes;
         let before = past - shown;
-        if bytes <= limit {
+        if written.fits() {
             (shown, shown_bytes) = (tried, bytes);
             found = Some((first, written));
         } else {
@@ -1473,8 +1505,8 @@ impl Approvals {
         resume: ResumeLine,
     ) -> Result<Pending, RequestError> {
         let mut parts = self.prepare_parts(run_id, kind, items, plan, now_ms)?;
-        let mut written = write_request(&parts, resume);
-        if !fits(&written.1) {
+        let mut written = Written::of(&parts, resume);
+        if !written.fits() {
             // The most items, in order, whose offers the body holds. Each
             // offer adds its own bytes, so they are priced from the pieces
             // the text and the body write (its line, escaped as JSON, its
@@ -1494,9 +1526,12 @@ impl Approvals {
                     )
                 })
                 .collect();
-            parts.offer_first(0);
-            written = write_request(&parts, resume);
-            let mut used = body_bytes(&written.1) + LEFT_OUT_LINE_BYTES;
+            // With no offer to leave out, it is written already.
+            if !parts.offering.is_empty() {
+                parts.offer_first(0);
+                written = Written::of(&parts, resume);
+            }
+            let mut used = written.bytes + LEFT_OUT_LINE_BYTES;
             let mut keep = 0;
             for cost in &costs {
                 if used + cost > callback::MAX_REQUEST_BYTES {
@@ -1507,8 +1542,8 @@ impl Approvals {
             }
             while keep > 0 {
                 parts.offer_first(keep);
-                written = write_request(&parts, resume);
-                if fits(&written.1) {
+                written = Written::of(&parts, resume);
+                if written.fits() {
                     break;
                 }
                 // The price was short: one offer fewer. A guard that no test
@@ -1521,16 +1556,15 @@ impl Approvals {
                 keep -= 1;
                 if keep == 0 {
                     parts.offer_first(0);
-                    written = write_request(&parts, resume);
+                    written = Written::of(&parts, resume);
                 }
             }
             // Past the limit with no offer: a plan shows its first sites.
-            let bytes = body_bytes(&written.1);
-            if bytes > callback::MAX_REQUEST_BYTES && parts.plan.is_some() {
-                (parts, written) = first_sites(&parts, bytes, resume)?;
+            if !written.fits() && parts.plan.is_some() {
+                (parts, written) = first_sites(&parts, written.bytes, resume)?;
             }
         }
-        let (text, mut row) = written;
+        let Written { text, mut row, .. } = written;
         self.seal_row(&mut row, &parts.args);
         Ok(Pending {
             approval_id: parts.approval_id,
@@ -4355,7 +4389,7 @@ mod tests {
     }
 
     /// The body's length when only the items in `keep` keep their offers.
-    fn body_with(_: &Approvals, parts: &Parts, keep: &[usize]) -> (String, usize) {
+    fn body_with(parts: &Parts, keep: &[usize]) -> (String, usize) {
         let mut parts = parts.clone();
         for index in &parts.offering {
             if let Value::Object(fields) = &mut parts.details[*index] {
@@ -4381,7 +4415,7 @@ mod tests {
             let engine = &fixture.engine;
             let parts = priced_parts(engine).await;
             assert_eq!(parts.offering, [0, 1, 2], "{name}");
-            let (_, none) = body_with(engine, &parts, &[]);
+            let (_, none) = body_with(&parts, &[]);
             for index in &parts.offering {
                 let cost = offer_cost(
                     &parts.request,
@@ -4390,7 +4424,7 @@ mod tests {
                     &parts.details[*index],
                     *index,
                 );
-                let (_, only) = body_with(engine, &parts, &[*index]);
+                let (_, only) = body_with(&parts, &[*index]);
                 assert!(
                     only - none <= cost,
                     "{name}: item {}'s offer adds {} bytes, priced {cost}",
@@ -4408,7 +4442,7 @@ mod tests {
         for (name, fixture) in fixtures().await {
             let engine = &fixture.engine;
             let parts = priced_parts(engine).await;
-            let (text, _) = body_with(engine, &parts, &[]);
+            let (text, _) = body_with(&parts, &[]);
             assert!(
                 text.contains(
                     "No site offers a grant: the request is at its size limit (3 left out)"
@@ -4416,7 +4450,7 @@ mod tests {
                 "{name}: {text}"
             );
             assert!(!text.contains("Sites after 0"), "{name}: {text}");
-            let (text, _) = body_with(engine, &parts, &[0]);
+            let (text, _) = body_with(&parts, &[0]);
             assert!(
                 text.contains(
                     "Sites after 1 offer no grant: the request is at its size limit (2 left out)"
