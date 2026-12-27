@@ -304,6 +304,7 @@ def scan_processes(key: bytes, seen: list[str], hits: list[str]) -> None:
                 hits.append(f"pid {pid} {part}: {line[-160:]}")
 
 
+@pytest.mark.serial  # #532: holds a time bound
 @pytest.mark.skipif(sys.platform != "linux", reason="scans /proc")
 @pytest.mark.parametrize("provider", PROVIDERS)
 def test_ben_001_run_a_key_never_leaves_the_request_header(

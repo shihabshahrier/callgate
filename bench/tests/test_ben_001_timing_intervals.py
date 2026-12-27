@@ -351,6 +351,7 @@ def _raw(out: Path, reference: dict[str, Any]) -> list[dict[str, Any]]:
     return [json.loads(line) for line in data.splitlines() if line]
 
 
+@pytest.mark.serial  # #532: measures time
 def test_ben_001_timing_a_records_callgate_ms_is_from_runs_shows_result_times(
     tmp_path: Path,
 ) -> None:
