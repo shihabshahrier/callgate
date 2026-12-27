@@ -17,8 +17,8 @@
 //! (`fuzz/seeds/*/bool_key_not_utf8`, and `*/rawvalue_depth_bomb`, 1,800
 //! deep). The two targets behind callgate's scan (`server_messages`,
 //! `client_messages`) skip what it refuses, so theirs is
-//! `rawvalue_depth_127`: the deepest the scan passes, for serde_json to
-//! read.
+//! `rawvalue_depth_127`: within the scan's nesting bound, and refused for
+//! its key since #588, so serde_json never reads such an object there.
 
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};

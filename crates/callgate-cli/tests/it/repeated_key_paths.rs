@@ -1549,17 +1549,21 @@ async fn tru_003_the_http_front_end_reads_a_body_at_its_bound_and_refuses_one_by
 
 // --- serde_json's own key for a number (#588, criterion 3) --------------------------------
 
-/// Objects that hold the key: first, alone, not first, and escaped.
-const NUMBER_KEY_OBJECTS: [&str; 4] = [
+/// Objects that hold the key: first, alone, not first, and escaped. Then
+/// serde_json's key for a raw value, and a name it may add: the rule is the
+/// prefix (the architect's ruling 8128717952).
+const PRIVATE_KEY_OBJECTS: [&str; 6] = [
     r#"{"$serde_json::private::Number":"12"}"#,
     r#"{"$serde_json::private::Number":"12","a":1}"#,
     r#"{"a":1,"$serde_json::private::Number":"x"}"#,
     r#"{"a":1,"\u0024serde_json::private::Number":"12"}"#,
+    r#"{"$serde_json::private::RawValue":"[1]"}"#,
+    r#"{"a":1,"$serde_json::private::Next":0}"#,
 ];
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tru_003_a_servers_answer_with_the_number_key_is_refused_on_each_transport() {
-    for object in NUMBER_KEY_OBJECTS {
+    for object in PRIVATE_KEY_OBJECTS {
         let result = format!(
             r#"{{"content":[{{"type":"text","text":"pong"}}],"structuredContent":{{"k":{object}}}}}"#
         );
@@ -1623,7 +1627,7 @@ async fn tru_003_a_clients_call_with_the_number_key_is_refused_on_each_front() {
     let mut wrong = Vec::new();
 
     let mut session = Session::start(project.serve_command()).await;
-    for (n, object) in NUMBER_KEY_OBJECTS.iter().enumerate() {
+    for (n, object) in PRIVATE_KEY_OBJECTS.iter().enumerate() {
         let id = 10 + n;
         session.send(&call(id, object)).await;
         let answer = session
@@ -1641,7 +1645,7 @@ async fn tru_003_a_clients_call_with_the_number_key_is_refused_on_each_front() {
     session.stop().await;
 
     let (mut child, authority) = serve_http(&project).await;
-    for object in NUMBER_KEY_OBJECTS {
+    for object in PRIVATE_KEY_OBJECTS {
         let (status, body) = post(&authority, "", call(7, object).as_bytes()).await;
         let answer: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
         if status != 400 || answer["error"]["code"] != -32600 || answer["id"] != 7 {

@@ -8,6 +8,10 @@ use callgate_mcp::{refusal, refuse_lines};
 use serde_json::{Value, json};
 
 const KEY: &str = "$serde_json::private::Number";
+/// What every key serde_json keeps for itself starts with (the architect's
+/// ruling 8128717952): the rule is this prefix.
+const PREFIX: &str = "$serde_json::private::";
+const RAW_VALUE: &str = "$serde_json::private::RawValue";
 
 /// `object` in a client's call, in a server's answer, and deep inside one.
 fn messages(object: &str) -> [String; 4] {
@@ -34,24 +38,42 @@ fn messages(object: &str) -> [String; 4] {
 #[test]
 fn tru_003_a_message_with_serde_jsons_number_key_is_refused() {
     let mut wrong = Vec::new();
-    for (what, object) in [
-        ("alone, with a number", format!(r#"{{"{KEY}":"12"}}"#)),
-        ("alone, with text", format!(r#"{{"{KEY}":"x"}}"#)),
-        ("first", format!(r#"{{"{KEY}":"12","a":1}}"#)),
-        ("not first", format!(r#"{{"a":1,"{KEY}":"x"}}"#)),
+    let escaped = KEY
+        .bytes()
+        .map(|b| format!("\\u{b:04X}"))
+        .collect::<String>();
+    for (what, object, named) in [
+        ("alone, with a number", format!(r#"{{"{KEY}":"12"}}"#), KEY),
+        ("alone, with text", format!(r#"{{"{KEY}":"x"}}"#), KEY),
+        ("first", format!(r#"{{"{KEY}":"12","a":1}}"#), KEY),
+        ("not first", format!(r#"{{"a":1,"{KEY}":"x"}}"#), KEY),
         (
             "its first character escaped",
             r#"{"\u0024serde_json::private::Number":"12"}"#.to_owned(),
+            KEY,
         ),
         (
             "every character escaped",
-            format!(
-                r#"{{"a":1,"{}":"12"}}"#,
-                KEY.bytes()
-                    .map(|b| format!("\\u{b:04X}"))
-                    .collect::<String>()
-            ),
+            format!(r#"{{"a":1,"{escaped}":"12"}}"#),
+            KEY,
         ),
+        (
+            "the raw value's key",
+            format!(r#"{{"{RAW_VALUE}":"[1]"}}"#),
+            RAW_VALUE,
+        ),
+        (
+            "the raw value's key, not first",
+            format!(r#"{{"a":1,"{RAW_VALUE}":"[1]"}}"#),
+            RAW_VALUE,
+        ),
+        (
+            "a name serde_json may add",
+            format!(r#"{{"a":1,"{PREFIX}Next":0}}"#),
+            PREFIX,
+        ),
+        ("a longer name", format!(r#"{{"{KEY}s":"12"}}"#), PREFIX),
+        ("the prefix alone", format!(r#"{{"{PREFIX}":0}}"#), PREFIX),
     ] {
         for message in messages(&object) {
             match refusal(message.as_bytes()) {
@@ -59,7 +81,10 @@ fn tru_003_a_message_with_serde_jsons_number_key_is_refused() {
                 Some(refused) => {
                     let reason = refused.reason(None);
                     // Its own reason, not a repeated key's or the nesting's.
-                    if reason.contains("repeats") || reason.contains("nests") {
+                    if reason.contains("repeats")
+                        || reason.contains("nests")
+                        || !reason.contains(named)
+                    {
                         wrong.push(format!("{what}: {reason}"));
                     }
                 }
@@ -75,7 +100,7 @@ fn tru_003_text_like_the_number_key_and_numbers_pass() {
         format!(r#"{{"a":"{KEY}"}}"#),
         format!(r#"{{"a":["{KEY}",{{"b":"{KEY}"}}]}}"#),
         format!(r#"{{"a":"{{\"{KEY}\":\"12\"}}"}}"#),
-        format!(r#"{{"{KEY}s":1,"{}":2,"$":3}}"#, &KEY[..KEY.len() - 1]),
+        r#"{"serde_json::private::Number":1,"$serde_json::privat":2,"$":3}"#.to_owned(),
         r#"{"a":[0,-1,1.5,1e400,123456789012345678901234567890]}"#.to_owned(),
     ] {
         for message in messages(&object) {

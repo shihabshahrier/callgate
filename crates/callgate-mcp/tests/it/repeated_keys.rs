@@ -28,13 +28,15 @@ fn seeds() -> Vec<(String, Vec<u8>)> {
 fn tru_003_the_repeated_key_seeds_are_refused() {
     // The fuzz targets keep their round-trip invariant with no carve-out:
     // every `repeated_key_*` seed is refused by the scan, as is every
-    // `number_key_*` seed (#588), and every other seed passes it.
+    // `number_key_*` and `rawvalue_*` seed, which hold a key serde_json
+    // keeps for itself (#588), and every other seed passes it.
     let mut wrong = Vec::new();
     for (name, bytes) in seeds() {
-        let repeats = name
-            .rsplit('/')
-            .next()
-            .is_some_and(|f| f.starts_with("repeated_key") || f.starts_with("number_key"));
+        let repeats = name.rsplit('/').next().is_some_and(|f| {
+            ["repeated_key", "number_key", "rawvalue"]
+                .iter()
+                .any(|refused| f.starts_with(refused))
+        });
         match (repeats, repeated_key(&bytes)) {
             (true, None) => wrong.push(format!("{name}: not refused")),
             (false, Some(key)) => wrong.push(format!("{name}: refused for {key:?}")),

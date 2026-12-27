@@ -107,11 +107,11 @@ pub fn now<F: std::future::Future>(future: F) -> F::Output {
     }
 }
 
-/// Whether an object of `data`, one JSON value, holds serde_json's own key
-/// for a number (#588). A serde visitor cannot tell: it is given every real
+/// Whether an object of `data`, one JSON value, holds a key serde_json keeps
+/// for itself: one that starts with `$serde_json::private::` (#588). A serde visitor cannot tell: it is given every real
 /// number as a map with that key. So this reads the text: a string with a
 /// colon after it is a key.
-pub fn holds_number_key(data: &[u8]) -> bool {
+pub fn holds_private_key(data: &[u8]) -> bool {
     let mut at = 0;
     while let Some(quote) = data[at..].iter().position(|b| *b == b'"') {
         let start = at + quote;
@@ -123,7 +123,7 @@ pub fn holds_number_key(data: &[u8]) -> bool {
         let next = data[at..].iter().find(|b| !b.is_ascii_whitespace());
         if next == Some(&b':')
             && serde_json::from_slice::<String>(&data[start..at])
-                .is_ok_and(|key| key == "$serde_json::private::Number")
+                .is_ok_and(|key| key.starts_with("$serde_json::private::"))
         {
             return true;
         }
