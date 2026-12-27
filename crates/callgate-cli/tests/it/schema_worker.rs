@@ -804,9 +804,9 @@ async fn gat_002_serve_refuses_to_start_without_a_schema_worker_and_doctor_says_
     let worker = Path::new(env!("CARGO_BIN_EXE_callgate")).with_file_name("callgate-worker");
     let run = |args: &[&str]| {
         let dir = setup.path();
-        std::process::Command::new("timeout")
-            .arg("20")
-            .arg(&alone)
+        // Its own time limit: macOS has no `timeout` program (#601).
+        assert_cmd::Command::new(&alone)
+            .timeout(Duration::from_secs(20))
             .args(args)
             .current_dir(dir)
             .env_clear()
@@ -816,14 +816,14 @@ async fn gat_002_serve_refuses_to_start_without_a_schema_worker_and_doctor_says_
             .env("XDG_CONFIG_HOME", dir.join(".config"))
             .env("XDG_DATA_HOME", dir.join(".local/share"))
             .env("CALLGATE_WORKER", &worker)
-            .stdin(Stdio::null())
             .output()
             .expect("run callgate")
     };
     let served = run(&["serve", "--stdio"]);
     let said = String::from_utf8_lossy(&served.stderr);
     assert!(
-        !served.status.success() && served.status.code() != Some(124),
+        // No code: the time limit killed it.
+        !served.status.success() && served.status.code().is_some(),
         "serve did not refuse to start: {:?}\n{said}",
         served.status
     );
