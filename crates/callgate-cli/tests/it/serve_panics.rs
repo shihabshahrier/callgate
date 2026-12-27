@@ -440,3 +440,157 @@ async fn dx_001_serves_set_holds_every_task_it_keeps_for_its_life() {
         assert_eq!(joined, expected, "{args:?}: {said}");
     }
 }
+
+// ---- children (#385, criterion 4; the design note 8109879593) --------------------------
+
+/// A stand-in server that outlives its input's end, with its `[server.svc]`
+/// table. It writes its pid to `server.pid` in `dir`, ignores SIGTERM,
+/// leaves a child of its own (`sleep`, whose pid it writes to `child.pid`),
+/// and runs the testkit server `svc` (`"$@"`). When `svc` ends on EOF, it
+/// goes on. The table's `args` hold `svc`'s scenario, so the lock pins its
+/// tool.
+fn lingering(dir: &Path) -> (StdioMock, String) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let svc = server();
+    let script = dir.join("lingering.sh");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\necho $$ > '{dir}/server.pid'\ntrap '' TERM\n\
+             sleep 3600 < /dev/null > /dev/null 2>&1 &\necho $! > '{dir}/child.pid'\n\
+             \"$@\"\nwhile :; do sleep 1; done\n",
+            dir = dir.display()
+        ),
+    )
+    .expect("write the stand-in");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let args: Vec<String> = std::iter::once(svc.program().display().to_string())
+        .chain(svc.args().iter().cloned())
+        .collect();
+    let table = format!(
+        "[server.svc]\ncommand = {:?}\nargs = {args:?}\n",
+        script.display().to_string()
+    );
+    (svc, table)
+}
+
+/// The stand-in's pid and its child's, as it wrote them.
+fn lingering_pids(dir: &Path) -> Vec<u32> {
+    ["server.pid", "child.pid"]
+        .iter()
+        .map(|name| {
+            std::fs::read_to_string(dir.join(name))
+                .unwrap_or_else(|error| panic!("the stand-in wrote no {name}: {error}"))
+                .trim()
+                .parse()
+                .expect("a pid")
+        })
+        .collect()
+}
+
+/// [`keyed`], with `servers` (the `[server.*]` tables) after it.
+fn keyed_with(dir: &Path, servers: &str) {
+    keyed(dir);
+    let path = dir.join("callgate.toml");
+    let text = std::fs::read_to_string(&path).expect("the config") + "\n" + servers;
+    callgate_testkit::home::write_config(&path, &text);
+}
+
+/// The rule that lets `svc.ping` through, for a `[server.svc]` table.
+const PING_ALLOWED: &str = "[[rule]]\nid = \"ping\"\ntools = [\"svc.ping\"]\nverdict = \"allow\"\n";
+
+/// A client's first messages: `initialize`, then a call of `tool` with
+/// `arguments`, which starts the server it reaches.
+fn calling(tool: &str, arguments: Value) -> [Value; 3] {
+    [
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+               "params": {"protocolVersion": "2025-11-25", "capabilities": {},
+                          "clientInfo": {"name": "serve-panics", "version": "1"}}}),
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+               "params": {"name": tool, "arguments": arguments}}),
+    ]
+}
+
+/// The stand-in and its child were seen running, and neither is 2 s after
+/// `serve` ended. A failure leaves nothing behind: what is left is killed
+/// first, the stand-in with its group (it leads one).
+fn lingering_ended(ended: &Ended, dir: &Path) {
+    let pids = lingering_pids(dir);
+    for pid in &ended.left {
+        let target = if *pid == pids[0] {
+            format!("-{pid}")
+        } else {
+            pid.to_string()
+        };
+        let _ = std::process::Command::new("kill")
+            .args(["-s", "KILL", "--", &target])
+            .status();
+    }
+    for pid in &pids {
+        assert!(
+            ended.started.contains_key(pid),
+            "the stand-in's {pid} was not seen running: {:?}\n{}",
+            ended.started,
+            ended.stderr()
+        );
+    }
+    assert!(
+        ended.left.is_empty(),
+        "still running 2 s after serve ended: {:?} (the stand-in and its child: {pids:?})\n{}",
+        ended.left,
+        ended.stderr()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dx_001_a_server_that_outlives_its_input_ends_with_a_panic_on_main() {
+    // Criterion 4 (#385): a panic on `main` exits at once, so no destructor
+    // and no stop ends the servers. A server that goes on after its input
+    // closes, ignoring SIGTERM, with a child of its own, would be left
+    // running. The client's call starts it; the panic waits until it runs
+    // (`CALLGATE_TEST_PANIC_AFTER`). The hook kills every registered server
+    // group before it exits, the child with it.
+    let dir = tempfile::tempdir().expect("dir");
+    let (_svc, table) = lingering(dir.path());
+    config(
+        dir.path(),
+        "passthrough",
+        &format!("{table}\n{PING_ALLOWED}"),
+    );
+    let mut command = Command::new(env!("CARGO_BIN_EXE_callgate"));
+    command.args(["serve", "--stdio"]);
+    serve(&mut command, dir.path());
+    command
+        .env("CALLGATE_TEST_PANIC", "serving")
+        .env("CALLGATE_TEST_PANIC_AFTER", dir.path().join("child.pid"));
+    let messages = calling("svc__ping", json!({}));
+    let ended = run_with(command, Duration::from_secs(30), &messages).await;
+    assert_eq!(ended.status.code(), Some(101), "{}", ended.stderr());
+    lingering_ended(&ended, dir.path());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dx_001_a_server_that_outlives_its_input_ends_with_serves_early_end() {
+    // Criterion 4 for the early end: the client's call starts the
+    // stand-in, then the sweep's loop panics (it waits until the stand-in
+    // runs). `serve` begins its stop, and its deadline exits 1 s after the
+    // line, while the stop still waits out the stand-in's grace. The
+    // deadline kills every registered server group before it exits.
+    let dir = tempfile::tempdir().expect("dir");
+    let (_svc, table) = lingering(dir.path());
+    keyed_with(dir.path(), &format!("{table}\n{PING_ALLOWED}"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_callgate"));
+    command.args(["serve", "--stdio"]);
+    serve(&mut command, dir.path());
+    command
+        .envs(KEYS)
+        .env("CALLGATE_TEST_STORE", "panic:sweep-loop")
+        .env("CALLGATE_TEST_PANIC_AFTER", dir.path().join("child.pid"));
+    let messages = calling("call_tool", json!({"tool": "svc.ping", "arguments": {}}));
+    let ended = run_with(command, Duration::from_secs(30), &messages).await;
+    assert_eq!(ended.status.code(), Some(1), "{}", ended.stderr());
+    ended.the_line("the sweep of the stored runs stopped: the task panicked");
+    lingering_ended(&ended, dir.path());
+}

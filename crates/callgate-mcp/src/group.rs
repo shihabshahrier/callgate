@@ -1086,6 +1086,28 @@ mod tests {
         );
     }
 
+    /// #385's children (condition 3 of the architect's 8109934029): the
+    /// kill on an exit that runs no stop reaches a registered group, and
+    /// once the group has left the registry (as `end` and `settle` make it
+    /// leave, through `forget`), its number gets nothing. Unit tests never
+    /// signal a real group this way; a fake one records it.
+    #[tokio::test]
+    async fn dx_001_after_a_group_has_left_the_kill_sends_nothing_to_its_number() {
+        let _serial = SERIAL.lock().await;
+        let a = 900_000_385;
+        fake_set(a, true, Some(true));
+        let ga = group(a, owner());
+        kill_all_now();
+        let while_registered = fake_sent(a);
+        forget(ga.handle);
+        kill_all_now();
+        let after = fake_sent(a);
+        fake_clear(&[a]);
+        drop(ga);
+        assert_eq!(while_registered, vec!["KILL-NOW"], "a registered group");
+        assert_eq!(after, vec!["KILL-NOW"], "a group that left was signalled");
+    }
+
     /// A leader reaped while children remain (ESRCH from `getpgid`) is
     /// still signalled, which #138's wrapper case needs.
     #[tokio::test]
