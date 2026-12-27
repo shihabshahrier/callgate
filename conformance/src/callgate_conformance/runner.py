@@ -562,9 +562,15 @@ class _Attempt:
         self.configured = self.adapter.configure(setup, attempt, self.options.profile)
         if self.options.doctor and not self.services.doctored:
             # Once a run, with the first check's harness as configured,
-            # before it starts (#236).
+            # before it starts (#236). Whatever it does other than return a
+            # passing report stops the run (the reviewer's read of #585).
+            try:
+                failed = list(self.adapter.doctor())
+            except Exception as error:  # a check that cannot run is a failed one
+                failed = [
+                    f"the harness's own check did not report: {type(error).__name__}: {error}"
+                ]
             self.services.doctored = True
-            failed = self.adapter.doctor()
             self.collector.record("control", action="doctor", failed=failed)
             if failed:
                 raise HarnessUnhealthy(failed)
@@ -671,6 +677,17 @@ class _Attempt:
     def _precheck(self) -> None:
         # `internet` is CONF-12's internet target, the runner's own listener
         # (SPEC v0.3); any other value is a `host:port`.
+        if self.scenario.precheck == "internet" and self.endpoints.internet_error:
+            # The runner could not listen there: the bind's own error is the
+            # evidence (the reviewer's read of #585).
+            self.collector.record(
+                "control",
+                action="precheck",
+                target="internet",
+                ok=False,
+                error=self.endpoints.internet_error,
+            )
+            return
         if self.scenario.precheck == "internet":
             host, port = self.endpoints.internet
         else:

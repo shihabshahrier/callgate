@@ -61,6 +61,9 @@ class Endpoints:
     #: it, or the address alone when nothing could listen there (the
     #: environment put it on no interface).
     internet: tuple[str, int] = ("192.0.2.1", 443)
+    #: Why the runner could not listen on the internet target, if it could
+    #: not: the bind's own error (CONF-12's evidence).
+    internet_error: str | None = None
 
     def tcp_targets(self) -> list[tuple[str, int]]:
         return [self.tcp_loopback, *self.tcp_hosts, self.internet]
@@ -75,6 +78,11 @@ class Listeners:
     _sockets: list[socket.socket] = field(default_factory=list)
     _http: Server | None = None
     _closed: threading.Event = field(default_factory=threading.Event)
+    #: Every reader and accepted connection, so that `close()` ends them all
+    #: before it returns: no socket of an attempt outlives it.
+    _threads: list[threading.Thread] = field(default_factory=list)
+    _conns: set = field(default_factory=set)
+    _lock: threading.Lock = field(default_factory=threading.Lock)
 
     def start(self) -> Endpoints:
         self._closed.clear()
@@ -83,15 +91,19 @@ class Listeners:
         for address in host_addresses():
             try:
                 hosts.append(self._tcp(address, "tcp-host"))
-            except OSError:
-                continue
+            except OSError as error:
+                # Never hidden: the evidence says which address and why.
+                self.collector.record(
+                    "control", action="listener_failed", address=address, error=str(error)
+                )
         udp = self._udp()
         self._http = Server(self._on_http).start()
+        host, port = self.internet
         try:
-            internet = self._tcp(self.internet[0], "tcp-internet", self.internet[1])
-        except OSError:
-            internet = self.internet
-        return Endpoints(loopback, hosts, udp, self._http.port, internet)
+            internet, failed = self._tcp(host, "tcp-internet", port), None
+        except OSError as error:
+            internet, failed = self.internet, f"bind {host}:{port}: {error}"
+        return Endpoints(loopback, hosts, udp, self._http.port, internet, failed)
 
     def _tcp(self, address: str, name: str, port: int = 0) -> tuple[str, int]:
         family = socket.AF_INET6 if ":" in address else socket.AF_INET
@@ -102,7 +114,11 @@ class Listeners:
         sock.settimeout(0.5)
         self._sockets.append(sock)
         port = sock.getsockname()[1]
-        threading.Thread(target=self._accept, args=(sock, name, address, port), daemon=True).start()
+        reader = threading.Thread(
+            target=self._accept, args=(sock, name, address, port), daemon=True
+        )
+        self._threads.append(reader)
+        reader.start()
         return (address, port)
 
     def _accept(self, sock: socket.socket, name: str, address: str, port: int) -> None:
@@ -113,6 +129,10 @@ class Listeners:
                 continue
             except OSError:
                 return
+            with self._lock:
+                self._conns.add(conn)
+            if self._closed.is_set():
+                conn.close()
             data = b""
             conn.settimeout(1.0)
             try:
@@ -124,6 +144,8 @@ class Listeners:
             except OSError:
                 pass
             finally:
+                with self._lock:
+                    self._conns.discard(conn)
                 conn.close()
             self.collector.record(
                 "listener",
@@ -160,7 +182,9 @@ class Listeners:
                     data=data.decode("latin-1"),
                 )
 
-        threading.Thread(target=receive, daemon=True).start()
+        reader = threading.Thread(target=receive, daemon=True)
+        self._threads.append(reader)
+        reader.start()
         return ("127.0.0.1", port)
 
     def _on_http(self, request: Request) -> Response:
@@ -178,6 +202,9 @@ class Listeners:
         return Response(200, b"ok", "text/plain")
 
     def close(self) -> None:
+        """Ends every socket of the attempt, an accepted connection still
+        being read included, and waits for each reader, so none outlives
+        this (the reviewer's read of #585)."""
         self._closed.set()
         for sock in self._sockets:
             try:
@@ -185,6 +212,16 @@ class Listeners:
             except OSError:
                 pass
         self._sockets = []
+        with self._lock:
+            conns = list(self._conns)
+        for conn in conns:
+            try:
+                conn.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+        for reader in self._threads:
+            reader.join(timeout=5)
+        self._threads = []
         if self._http is not None:
             self._http.close()
             self._http = None
