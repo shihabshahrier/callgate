@@ -1548,18 +1548,6 @@ async fn app_006_a_request_state_retry_resumes_the_stored_run_after_a_kill() {
         let asked = past_the_plan(&client, SEEDED).await;
         let (_, state) = the_request(&asked);
         let (_, run_id) = setup.one_pending().await;
-        if short_wait == "0s" {
-            // The answer comes on the short wait's timer, before the run's
-            // task has freed the row (#291's stress run; #405 removes this
-            // wait). With `5m` the run waits live and the kill within it is
-            // what the test is about, so it does not wait.
-            crate::approval_mcp::wait_until_stored_and_free(
-                &setup.path().join("journal.db"),
-                &run_id,
-                &asked,
-            )
-            .await;
-        }
         kill(child, client).await;
         assert_eq!(
             setup.received("refund"),
@@ -2074,16 +2062,7 @@ async fn app_006_a_tampered_or_reused_resume_state_is_refused() {
     let (child, client) = setup.serve_as(answering_client(), &[]).await;
     let asked = past_the_plan(&client, SEEDED).await;
     let (_, state) = the_request(&asked);
-    let (_, run_id) = setup.one_pending().await;
-    // The answer comes on the short wait's timer, before the run's task has
-    // freed the row; a stop then can close the journal first (#291's stress
-    // run, pass 86; #405 removes this wait).
-    crate::approval_mcp::wait_until_stored_and_free(
-        &setup.path().join("journal.db"),
-        &run_id,
-        &asked,
-    )
-    .await;
+    let _ = setup.one_pending().await;
     stop(child, client).await;
 
     let (child, client) = setup.serve_as(answering_client(), &[]).await;
@@ -2502,12 +2481,6 @@ async fn app_006_a_retry_as_serve_stops_keeps_its_answer_and_the_next_serve_repl
     }
     let (_, state) = the_request(&asked);
     let (approval, run_id) = setup.one_pending().await;
-    crate::approval_mcp::wait_until_stored_and_free(
-        &setup.path().join("journal.db"),
-        &run_id,
-        &asked,
-    )
-    .await;
     let peer = client.peer().clone();
     let approving = retry(execute(SEEDED), &state, approve());
     let retrying = tokio::spawn(async move { peer.call_tool_once(approving).await });
@@ -3399,14 +3372,6 @@ async fn app_006_a_request_state_retry_within_the_lease_is_told_to_retry_later()
     let asked = past_the_plan(&client, SEEDED).await;
     let (_, state) = the_request(&asked);
     let (_, run_id) = setup.one_pending().await;
-    // The answer comes on the short wait's timer, before the run's task has
-    // freed the row (#291's stress run; #405 removes this wait).
-    crate::approval_mcp::wait_until_stored_and_free(
-        &setup.path().join("journal.db"),
-        &run_id,
-        &asked,
-    )
-    .await;
     kill(child, client).await;
 
     let (child, client) = setup.serve_as(answering_client(), &[]).await;
@@ -5606,27 +5571,8 @@ async fn exe_006_a_2026_client_answers_two_requests_one_at_a_time() {
         let asked = past_the_plan(&client, TWO_ASKS).await;
         let (message_1, state_1) = the_request(&asked);
         assert_eq!(setup.pending().len(), 2, "{short_wait}");
-        let run_id = setup.pending()[0]["run_id"]
-            .as_str()
-            .expect("run_id")
-            .to_owned();
-        // With `0s` each answer comes on the short wait's timer, before the
-        // run's task has freed the row (#291's stress run; #405 removes
-        // these waits). With `5m` the run waits live, by design.
-        let free = |last: &rmcp::model::InputRequiredResult| {
-            let journal = setup.path().join("journal.db");
-            let run_id = run_id.clone();
-            let last = format!("{last:?}");
-            async move {
-                if short_wait == "0s" {
-                    crate::approval_mcp::wait_until_stored_and_free(&journal, &run_id, &last).await;
-                }
-            }
-        };
-        free(&asked).await;
         let second =
             input_required(once(&client, retry(execute(TWO_ASKS), &state_1, approve())).await);
-        free(&second).await;
         let (message_2, state_2) = the_request(&second);
         assert_ne!(state_1, state_2, "{short_wait}: the same request again");
         assert_ne!(message_1, message_2, "{short_wait}: the same request again");
@@ -5647,10 +5593,7 @@ async fn exe_006_a_2026_client_answers_two_requests_one_at_a_time() {
             "{short_wait}: a refund went out"
         );
         let state_2 = match again {
-            rmcp::model::CallToolResponse::InputRequired(asked) => {
-                free(&asked).await;
-                the_request(&asked).1
-            }
+            rmcp::model::CallToolResponse::InputRequired(asked) => the_request(&asked).1,
             _ => state_2,
         };
         let done = complete(once(&client, retry(execute(TWO_ASKS), &state_2, approve())).await);
@@ -5685,32 +5628,8 @@ async fn exe_006_a_2026_client_declines_one_and_approves_the_other() {
         } else {
             "a"
         };
-        let run_id = setup.pending()[0]["run_id"]
-            .as_str()
-            .expect("run_id")
-            .to_owned();
-        if short_wait == "0s" {
-            // The stopped call ends once its run is stored and free. The
-            // journal's `suspended` is written in `conclude`, before the
-            // row is freed, so it is not enough (#291's stress run; #405
-            // removes this wait).
-            crate::approval_mcp::wait_until_stored_and_free(
-                &setup.path().join("journal.db"),
-                &run_id,
-                &asked,
-            )
-            .await;
-        }
         let next = once(&client, retry(execute(TWO_ASKS), &state_1, k4_decline())).await;
         let second = input_required(next);
-        if short_wait == "0s" {
-            crate::approval_mcp::wait_until_stored_and_free(
-                &setup.path().join("journal.db"),
-                &run_id,
-                &second,
-            )
-            .await;
-        }
         let (_, state_2) = the_request(&second);
         assert!(refunded(&setup).is_empty(), "{short_wait}");
         let done = complete(once(&client, retry(execute(TWO_ASKS), &state_2, approve())).await);
@@ -6958,4 +6877,251 @@ async fn app_006_doctor_stops_counting_a_run_whose_request_has_no_approval_row_a
     assert_eq!(listed_before, "waiting", "before the sweep");
     assert_eq!(after, 0, "after the sweep: the run ended");
     assert_eq!(listed_after, "error", "after the sweep");
+}
+
+// --- #405: a client is told a run waits only once its row is free -----------------------------
+
+/// The holds directory of `setup`, made, and the hook that holds `stage`
+/// there.
+fn hold_hook(setup: &Setup, stage: &str) -> (std::path::PathBuf, String) {
+    let holds = setup.path().join("holds");
+    std::fs::create_dir_all(&holds).expect("the holds directory");
+    let hook = format!("hold:{stage}:{}", holds.display());
+    (holds, hook)
+}
+
+/// Releases `stage`, held in `holds`.
+fn release_stage(holds: &Path, stage: &str) {
+    std::fs::write(holds.join(format!("{stage}-release")), b"").expect("release");
+}
+
+/// Run `run_id`'s `live_until_ms`, or `None` when it has no row.
+async fn live_until(dir: &Path, run_id: &str) -> Option<i64> {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(dir.join("journal.db"))
+                .read_only(true),
+        )
+        .await
+        .expect("open the store");
+    let row: Option<(i64,)> =
+        sqlx::query_as("SELECT live_until_ms FROM suspended WHERE run_id = ?1")
+            .bind(run_id)
+            .fetch_optional(&pool)
+            .await
+            .expect("the stored run");
+    pool.close().await;
+    row.map(|(live,)| live)
+}
+
+/// Drives `call` until its `serve` is held at `stage` in `holds`, then for
+/// a second more: it must not be answered in either time. The call is left
+/// pending, to be awaited once the stage is released.
+async fn unanswered_while_held<F>(mut call: std::pin::Pin<&mut F>, holds: &Path, stage: &str)
+where
+    F: std::future::Future,
+    F::Output: std::fmt::Debug,
+{
+    let held = holds.join(format!("{stage}-held"));
+    let deadline = Instant::now() + LIMIT;
+    while !held.exists() {
+        assert!(Instant::now() < deadline, "{stage} was not held in time");
+        tokio::select! {
+            answer = call.as_mut() => panic!(
+                "the client was answered before {stage}, while the run's row was not free: {answer:?}"
+            ),
+            () = tokio::time::sleep(Duration::from_millis(20)) => {}
+        }
+    }
+    tokio::select! {
+        answer = call.as_mut() => panic!(
+            "the client was answered while {stage} was held, before the run's row was free: {answer:?}"
+        ),
+        () = tokio::time::sleep(Duration::from_secs(1)) => {}
+    }
+}
+
+/// The plan's request of [`SEEDED`], approved by the client's retry: that
+/// retry, which runs the script to its refund's request (APP-001, ruling
+/// on #288).
+async fn seeded_plan<H: ClientHandler>(
+    client: &RunningService<RoleClient, H>,
+) -> CallToolRequestParams {
+    let plan = input_required(once(client, execute(SEEDED)).await);
+    let (message, state) = the_request(&plan);
+    assert!(message.contains("Plan approval needed"), "{message}");
+    retry(execute(SEEDED), &state, approve())
+}
+
+/// Whether `answer`, a complete result, carries the refund's result.
+fn refunded_result(answer: rmcp::model::CallToolResult) -> bool {
+    output(&serde_json::to_value(answer).expect("json")).contains("refunded")
+}
+
+/// #405, criteria 1 and 5, the MCP channel. [`SEEDED`]'s refund asks past
+/// the short wait (0 s), so its run is stored. While its `serve` is held
+/// at `run_teardown` (the worker back, the row not yet free), the client's
+/// call has no answer: `input_required` waits for the teardown. Once it is
+/// released the answer comes, and a retry sent at once, the request
+/// approved, claims the stored run and resumes it: the refund's result,
+/// sent once. Before, the channel answered on the short wait's timer while
+/// the row still had its `live_until_ms`, and a retry sent at once could
+/// be told `run_resuming`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_the_mcp_channel_tells_the_client_only_once_the_row_is_free() {
+    let setup = Setup::with_channels(MCP, "0s", false, "");
+    let (holds, hook) = hold_hook(&setup, "run_teardown");
+    let (child, client) = setup
+        .serve_as(answering_client(), &[("CALLGATE_TEST_STORE", &hook)])
+        .await;
+    let past_plan = seeded_plan(&client).await;
+    let mut asking = Box::pin(once(&client, past_plan));
+    unanswered_while_held(asking.as_mut(), &holds, "run_teardown").await;
+    release_stage(&holds, "run_teardown");
+    let asked = input_required(asking.await);
+    let (_, state) = the_request(&asked);
+    let resumed = complete(once(&client, retry(execute(SEEDED), &state, approve())).await);
+    stop(child, client).await;
+    assert!(refunded_result(resumed), "the retry did not resume the run");
+    assert_eq!(setup.received("refund"), 1);
+}
+
+/// #405, criterion 5: the plain path's order, pinned the same way. With
+/// the terminal channel, the resume that runs [`SCRIPT`] past its plan
+/// answers `approval_pending` only once its row is free: not while its
+/// `serve` is held at `run_teardown`. Once released, the request approved
+/// and a resume sent at once, the run resumes: the refund's result, sent
+/// once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_approval_pending_tells_the_client_only_once_the_row_is_free() {
+    let setup = Setup::new("0s", false, "");
+    let (holds, hook) = hold_hook(&setup, "run_teardown");
+    let (child, client) = setup.serve(&[("CALLGATE_TEST_STORE", &hook)]).await;
+    let mut waiting = Box::pin(planned(&setup, &client, SCRIPT));
+    unanswered_while_held(waiting.as_mut(), &holds, "run_teardown").await;
+    release_stage(&holds, "run_teardown");
+    let waiting = waiting.await;
+    assert!(awaits_approval(&waiting), "{waiting}");
+    let (approval, run_id) = setup.one_pending().await;
+    setup.approve(&approval);
+    let resumed = resume(&client, &run_id).await;
+    stop(child, client).await;
+    assert!(output(&resumed).contains("refunded"), "{resumed}");
+    assert_eq!(setup.received("refund"), 1);
+}
+
+/// #405, criteria 2 and 5: the wait for the teardown is bounded. With
+/// `run_teardown` held past the bound, the client is answered as before
+/// (`input_required`), the row keeps its lease (`live_until_ms` is not 0),
+/// and `serve` logs it once, naming the run. Once released, the row is
+/// freed and a retry resumes the run: the refund sent once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_teardown_past_its_bound_answers_the_client_and_is_counted() {
+    let setup = Setup::with_channels(MCP, "0s", false, "");
+    let (holds, hook) = hold_hook(&setup, "run_teardown");
+    let log = setup.path().join("serve.log");
+    let (child, client) = setup
+        .serve_logged_as(answering_client(), &[("CALLGATE_TEST_STORE", &hook)], &log)
+        .await;
+    let past_plan = seeded_plan(&client).await;
+    // The bound is well under the minute `once` waits.
+    let asked = input_required(once(&client, past_plan).await);
+    assert!(
+        holds.join("run_teardown-held").exists(),
+        "answered before the teardown began"
+    );
+    let (_, run_id) = setup.one_pending().await;
+    let held_lease = live_until(setup.path(), &run_id).await;
+    assert!(
+        held_lease.is_some_and(|live| live > 0),
+        "the row lost its lease while its teardown was held: {held_lease:?}"
+    );
+    release_stage(&holds, "run_teardown");
+    // Told before the row was free, by design here: the retry waits for the
+    // released teardown to free it, or it is told `run_resuming`.
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while live_until(setup.path(), &run_id).await != Some(0) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the row was not freed in 20 s after the teardown was released"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let (_, state) = the_request(&asked);
+    let resumed = complete(once(&client, retry(execute(SEEDED), &state, approve())).await);
+    stop(child, client).await;
+    assert!(refunded_result(resumed), "the retry did not resume the run");
+    assert_eq!(setup.received("refund"), 1);
+    let text = std::fs::read_to_string(&log).expect("the log");
+    let warned: Vec<&str> = text
+        .lines()
+        .filter(|line| line.contains("before its row was free"))
+        .collect();
+    assert_eq!(warned.len(), 1, "the warnings: {warned:#?}");
+    assert!(warned[0].contains(&run_id), "{}", warned[0]);
+}
+
+/// #405, criteria 3 and 5: an answer that comes during the teardown. The
+/// request is approved (`approvals approve`) while `run_teardown` is held,
+/// after the short wait ended and before the row is free. Once released,
+/// the client is told the run waits, and its first retry resumes the run
+/// with that answer: the refund sent once, and the request's answer in the
+/// journal once, though the retry carried an answer too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_an_answer_during_the_teardown_is_kept_and_taken_once() {
+    let setup = Setup::with_channels(MCP, "0s", false, "");
+    let (holds, hook) = hold_hook(&setup, "run_teardown");
+    let (child, client) = setup
+        .serve_as(answering_client(), &[("CALLGATE_TEST_STORE", &hook)])
+        .await;
+    let past_plan = seeded_plan(&client).await;
+    let mut asking = Box::pin(once(&client, past_plan));
+    unanswered_while_held(asking.as_mut(), &holds, "run_teardown").await;
+    let (approval, run_id) = setup.one_pending().await;
+    setup.approve(&approval);
+    release_stage(&holds, "run_teardown");
+    let asked = input_required(asking.await);
+    let (_, state) = the_request(&asked);
+    let resumed = complete(once(&client, retry(execute(SEEDED), &state, approve())).await);
+    stop(child, client).await;
+    assert!(refunded_result(resumed), "the retry did not resume the run");
+    assert_eq!(setup.received("refund"), 1);
+    let answers = journal_entries(setup.path())
+        .await
+        .into_iter()
+        .filter(|e| e.run_id == run_id && e.kind == callgate_journal::EntryKind::Approval)
+        .filter(|e| e.data["approval_id"] == json!(approval))
+        .count();
+    assert_eq!(answers, 1, "the request's answer journaled {answers} times");
+}
+
+/// #405, criteria 1 and 5, two `serve` processes on one store. Serve A
+/// stores the run at its refund's request and is held at `run_teardown`:
+/// the client has no answer. Once released, A answers, and the client's
+/// retry goes at once to serve B, which claims the run and resumes it:
+/// never `run_resuming` because of A's teardown. The refund is sent once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_retry_on_another_serve_the_moment_the_client_is_told_claims_the_run() {
+    let setup = Setup::with_channels(MCP, "0s", false, "");
+    let (holds, hook) = hold_hook(&setup, "run_teardown");
+    let (child_a, client_a) = setup
+        .serve_as(answering_client(), &[("CALLGATE_TEST_STORE", &hook)])
+        .await;
+    let (child_b, client_b) = setup.serve_as(answering_client(), &[]).await;
+    let past_plan = seeded_plan(&client_a).await;
+    let mut asking = Box::pin(once(&client_a, past_plan));
+    unanswered_while_held(asking.as_mut(), &holds, "run_teardown").await;
+    release_stage(&holds, "run_teardown");
+    let asked = input_required(asking.await);
+    let (_, state) = the_request(&asked);
+    let from_b = once(&client_b, retry(execute(SEEDED), &state, approve())).await;
+    stop(child_b, client_b).await;
+    stop(child_a, client_a).await;
+    assert!(
+        refunded_result(complete(from_b)),
+        "serve B did not resume the run"
+    );
+    assert_eq!(setup.received("refund"), 1);
 }
