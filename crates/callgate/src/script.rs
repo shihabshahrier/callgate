@@ -13967,6 +13967,25 @@ mod tests {
         );
     }
 
+    /// Condition 6 of the ruling on #584: a script the interpreter stops at
+    /// its own memory limit keeps today's words, errors.md's first
+    /// `limit_exceeded` example, to the byte. (The worker that ran out of
+    /// memory has the second, through `serve`, in the CLI's tests.)
+    #[test]
+    fn exe_003_the_interpreters_memory_answer_is_errors_md_golden() {
+        let limits = ScriptLimits {
+            memory_mb: 64,
+            ..ScriptLimits::default()
+        };
+        let memory = Failure {
+            limit: Some(LimitKind::Memory),
+            ..failure(FailureKind::Limit, "MemoryError", None)
+        };
+        let text = texts(&failed("run_1", &memory, &limits, none_shown(&limits), &[]))[0].clone();
+        eprintln!("GOLDEN limit_exceeded (memory)\n{text}");
+        assert_eq!(text, crate::suspend::errors_md_example("limit_exceeded", 1));
+    }
+
     /// A limit's message names the configured value, and the partial output
     /// is cut at `output_kb`, with a handle to the rest.
     #[test]

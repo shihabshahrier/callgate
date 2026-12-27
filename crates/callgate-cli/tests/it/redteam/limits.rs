@@ -1720,6 +1720,12 @@ async fn exe_003_text_a_script_parses_while_it_runs_ends_as_the_memory_limit(#[c
         !text.contains("used more than"),
         "the answer says what is not known on this path: {text}"
     );
+    // Its golden: errors.md's second `limit_exceeded` example, to the byte
+    // (the first text block, a single line).
+    assert_eq!(
+        text.lines().next(),
+        Some(errors_md_example("limit_exceeded", 2).as_str())
+    );
     session.good("print('after')", "after").await;
     session.stop().await;
     assert_eq!(limits_recorded(setup.dir.path()).await, ["memory"]);
@@ -1841,4 +1847,24 @@ async fn exe_003_the_interpreters_memory_limit_keeps_its_words() {
         "{text}"
     );
     assert!(!text.contains("parses while it runs"), "{text}");
+}
+
+/// Example `n` (from 1) of errors.md's section on `code`, for golden tests
+/// (condition 6 of 8115414003: errors.md has both memory answers; the
+/// interpreter's is `script.rs`'s, with no line, as errors.md shows it).
+fn errors_md_example(code: &str, n: usize) -> String {
+    let errors = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../docs/reference/errors.md"),
+    )
+    .expect("errors.md");
+    let section = errors
+        .split("\n### ")
+        .find(|section| section.starts_with(&format!("{code}\n")))
+        .unwrap_or_else(|| panic!("errors.md has a {code} section"));
+    section
+        .split("```text\n")
+        .nth(n)
+        .and_then(|example| example.split("\n```").next())
+        .unwrap_or_else(|| panic!("errors.md's {code} has example {n}"))
+        .to_owned()
 }
