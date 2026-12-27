@@ -2426,19 +2426,38 @@ const UNBOUNDED_MACOS: &str = "this macOS (kernel release 24.3.0) does not bound
 const UNBOUNDED_MACOS_FIX: &str =
     "update to macOS 15.4 or later to bound each worker's address space";
 
+/// The ruling 8130926689 on #584: the warning for a macOS build of callgate
+/// for x86_64, which sets no limit on any release, for the release
+/// `24.4.0`. Its golden, to the byte: which build it is, what is not
+/// bounded, which build bounds it, and why this one does not.
+const UNBOUNDED_X86_64: &str = "this callgate is a build for x86_64, which does not bound what \
+                                a worker holds outside its memory limit on macOS (kernel \
+                                release 24.4.0), such as the stack of code a script parses \
+                                while it runs; an arm64 build does, on macOS 15.4 or later \
+                                (under Rosetta 2 the kernel refuses the limit an x86_64 worker \
+                                sets, and none has run on an Intel Mac, so callgate sets none)";
+/// Its fix, to the byte.
+const UNBOUNDED_X86_64_FIX: &str = "on Apple silicon, use the darwin-arm64 build of callgate, on \
+                                    macOS 15.4 or later, to bound each worker's address space; \
+                                    no build bounds it on an Intel Mac yet";
+
 /// #584, item 3 of the ruling 8128469216: on a macOS before 15.4,
 /// `doctor`'s sandbox check says once that nothing bounds what a worker
-/// holds outside its memory limit, with why and the fix. A warning alone
-/// does not fail doctor. From 15.4 it says nothing of it. A test-hooks
-/// build takes the release from `CALLGATE_TEST_KERNEL_RELEASE`, on every
-/// platform, so the text is held where the tests run; a normal build reads
-/// only the kernel's.
+/// holds outside its memory limit, with why and the fix, and its details
+/// name the reason (the ruling 8130926689). A warning alone does not fail
+/// doctor. From 15.4 it says nothing of it. A test-hooks build takes the
+/// release from `CALLGATE_TEST_KERNEL_RELEASE` and the build's architecture
+/// from `CALLGATE_TEST_ARCH`, on every platform, so the text is held where
+/// the tests run; a normal build reads only the kernel's and its own.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn exe_003_doctor_warns_once_on_a_macos_that_cannot_bound_a_worker() {
     let setup = Setup::new().await;
     setup.healthy();
     setup.wired();
-    let (run, checks) = setup.report(&[("CALLGATE_TEST_KERNEL_RELEASE", "24.3.0")]);
+    let (run, checks) = setup.report(&[
+        ("CALLGATE_TEST_KERNEL_RELEASE", "24.3.0"),
+        ("CALLGATE_TEST_ARCH", "aarch64"),
+    ]);
     assert_eq!(
         run.code,
         Some(0),
@@ -2451,6 +2470,12 @@ async fn exe_003_doctor_warns_once_on_a_macos_that_cannot_bound_a_worker() {
     assert_eq!(message.matches(UNBOUNDED_MACOS).count(), 1, "{sandbox}");
     let fix = sandbox["fix"].as_str().unwrap_or_default();
     assert_eq!(fix.matches(UNBOUNDED_MACOS_FIX).count(), 1, "{sandbox}");
+    assert!(!message.contains("x86_64"), "one reason: {sandbox}");
+    let details = &sandbox["details"];
+    assert_eq!(details["address_space"], "unbounded", "{sandbox}");
+    assert_eq!(details["reason"], "release", "{sandbox}");
+    assert_eq!(details["kernel_release"], "24.3.0", "{sandbox}");
+    assert_eq!(details["architecture"], "aarch64", "{sandbox}");
     for other in checks.iter().filter(|c| c["name"] != "sandbox") {
         assert!(
             !other.to_string().contains("15.4"),
@@ -2458,11 +2483,67 @@ async fn exe_003_doctor_warns_once_on_a_macos_that_cannot_bound_a_worker() {
         );
     }
 
-    let (_, checks) = setup.report(&[("CALLGATE_TEST_KERNEL_RELEASE", "24.4.0")]);
+    let (_, checks) = setup.report(&[
+        ("CALLGATE_TEST_KERNEL_RELEASE", "24.4.0"),
+        ("CALLGATE_TEST_ARCH", "aarch64"),
+    ]);
     for each in &checks {
         assert!(
             !each.to_string().contains("15.4"),
             "a macOS that bounds its workers is not warned of: {each}"
+        );
+    }
+}
+
+/// The ruling 8130926689 on #584: a macOS build of callgate for x86_64 sets
+/// no address-space limit on any release, so `doctor`'s sandbox check
+/// warns once with that reason, its fix, and `"reason": "architecture"` in
+/// its details: on 24.4.0, and on 24.3.0, where the release would be a
+/// reason too and only the build's is given. Off macOS (no kernel release)
+/// it says nothing of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exe_003_doctor_warns_once_on_an_x86_64_macos_build() {
+    let setup = Setup::new().await;
+    setup.healthy();
+    setup.wired();
+    for release in ["24.4.0", "24.3.0"] {
+        let (run, checks) = setup.report(&[
+            ("CALLGATE_TEST_KERNEL_RELEASE", release),
+            ("CALLGATE_TEST_ARCH", "x86_64"),
+        ]);
+        assert_eq!(run.code, Some(0), "{release}: {}", run.stderr);
+        let sandbox = check(&checks, "sandbox");
+        assert_eq!(sandbox["status"], "warn", "{release}: {sandbox}");
+        let golden = UNBOUNDED_X86_64.replace("24.4.0", release);
+        let message = sandbox["message"].as_str().unwrap_or_default();
+        assert_eq!(message.matches(&golden).count(), 1, "{sandbox}");
+        assert!(
+            !message.contains("this macOS (kernel"),
+            "one reason: {sandbox}"
+        );
+        let fix = sandbox["fix"].as_str().unwrap_or_default();
+        assert_eq!(fix.matches(UNBOUNDED_X86_64_FIX).count(), 1, "{sandbox}");
+        assert!(!fix.contains(UNBOUNDED_MACOS_FIX), "one fix: {sandbox}");
+        let details = &sandbox["details"];
+        assert_eq!(details["address_space"], "unbounded", "{sandbox}");
+        assert_eq!(details["reason"], "architecture", "{sandbox}");
+        assert_eq!(details["kernel_release"], release, "{sandbox}");
+        assert_eq!(details["architecture"], "x86_64", "{sandbox}");
+        for other in checks.iter().filter(|c| c["name"] != "sandbox") {
+            assert!(
+                !other.to_string().contains("x86_64"),
+                "only the sandbox check says it: {other}"
+            );
+        }
+    }
+
+    let (_, checks) = setup.report(&[("CALLGATE_TEST_ARCH", "x86_64")]);
+    let sandbox = check(&checks, "sandbox");
+    assert!(sandbox["details"]["address_space"].is_null(), "{sandbox}");
+    for each in &checks {
+        assert!(
+            !each.to_string().contains("Rosetta"),
+            "no macOS, no warning: {each}"
         );
     }
 }
@@ -2498,7 +2579,10 @@ fn exe_003_check_warns_once_on_a_macos_that_cannot_bound_a_worker() {
         callgate_with_env(
             project.path(),
             home.path(),
-            &[("CALLGATE_TEST_KERNEL_RELEASE", release)],
+            &[
+                ("CALLGATE_TEST_KERNEL_RELEASE", release),
+                ("CALLGATE_TEST_ARCH", "aarch64"),
+            ],
             &["check", "--json", "callgate.toml"],
         )
     };
@@ -2531,6 +2615,45 @@ fn exe_003_check_warns_once_on_a_macos_that_cannot_bound_a_worker() {
         !run.stdout.contains("15.4") && !run.stderr.contains("15.4"),
         "{}\n{}",
         run.stdout,
+        run.stderr
+    );
+}
+
+/// The ruling 8130926689 on #584: `callgate check` says once that an x86_64
+/// macOS build bounds no worker, with its fix as the hint, on stderr and in
+/// `--json`, on a release that would otherwise get the limit.
+#[test]
+fn exe_003_check_warns_once_on_an_x86_64_macos_build() {
+    let project = tempfile::tempdir().expect("project");
+    let home = tempfile::tempdir().expect("home");
+    std::fs::write(project.path().join("callgate.toml"), "version = 1\n").expect("config");
+    let run = callgate_with_env(
+        project.path(),
+        home.path(),
+        &[
+            ("CALLGATE_TEST_KERNEL_RELEASE", "24.4.0"),
+            ("CALLGATE_TEST_ARCH", "x86_64"),
+        ],
+        &["check", "--json", "callgate.toml"],
+    );
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    let document: Value = serde_json::from_str(&run.stdout).expect("one JSON document");
+    assert_eq!(document["valid"], true, "{document}");
+    let warnings: Vec<&Value> = document["warnings"]
+        .as_array()
+        .map(|all| {
+            all.iter()
+                .filter(|w| w.to_string().contains("x86_64"))
+                .collect()
+        })
+        .unwrap_or_default();
+    assert_eq!(warnings.len(), 1, "{document}");
+    assert_eq!(warnings[0]["message"], UNBOUNDED_X86_64, "{document}");
+    assert_eq!(warnings[0]["hint"], UNBOUNDED_X86_64_FIX, "{document}");
+    assert_eq!(
+        run.stderr.matches(UNBOUNDED_X86_64).count(),
+        1,
+        "{}",
         run.stderr
     );
 }

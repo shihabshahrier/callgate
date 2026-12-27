@@ -538,33 +538,25 @@ mod linux {
 mod tests {
     use super::{AddressSpaceRule, address_space_rule};
 
-    /// #584, item 6 of the ruling 8128469216: on macOS the address-space
-    /// limit goes by the kernel's release, three decimal numbers parsed
-    /// strictly. Darwin 24.4 (macOS 15.4) and later get the limit and its
-    /// self-check. An older release gets none, which is today's behaviour
-    /// there. A string that does not parse stops the process, so that a
-    /// wrong guess never sets the limit where an exec under it can panic
-    /// the kernel. `24.10.0` and `9.8.0` sort otherwise as text than as
-    /// numbers, so a rule that compared text fails on them (the tester's
-    /// nit on `d9d2189b`). The rule is a plain function, so this runs
-    /// everywhere.
+    /// #584, item 6 of the ruling 8128469216 and the ruling 8130926689: on
+    /// macOS the address-space limit goes by the build's architecture and
+    /// the kernel's release, three decimal numbers parsed strictly. Only an
+    /// aarch64 build on Darwin 24.4 (macOS 15.4) or later gets the limit and
+    /// its self-check. An aarch64 build on an older release gets none, which
+    /// is today's behaviour there, and a release that does not parse stops
+    /// the process, so that a wrong guess never sets the limit where an exec
+    /// under it can panic the kernel. A build for any other architecture
+    /// gets none, whatever the release: under Rosetta 2 `setrlimit` refuses
+    /// the limit an x86_64 worker sets (`EINVAL`, run 52172548734), and no
+    /// Intel Mac has run it. `24.10.0` and `9.8.0` sort otherwise as text
+    /// than as numbers, so a rule that compared text fails on them (the
+    /// tester's nit on `d9d2189b`). The rule is a plain function, so this
+    /// runs everywhere.
     #[test]
     fn exe_003_the_macos_address_space_limit_goes_by_the_kernel_release() {
-        for release in ["24.4.0", "24.6.0", "24.10.0", "25.0.0", "27.0.0"] {
-            assert_eq!(
-                address_space_rule(release),
-                Some(AddressSpaceRule::Bounded),
-                "{release:?}"
-            );
-        }
-        for release in ["24.3.0", "23.6.0", "22.1.0", "21.6.0", "9.8.0"] {
-            assert_eq!(
-                address_space_rule(release),
-                Some(AddressSpaceRule::Unbounded),
-                "{release:?}"
-            );
-        }
-        for release in [
+        const BOUNDED: [&str; 5] = ["24.4.0", "24.6.0", "24.10.0", "25.0.0", "27.0.0"];
+        const OLDER: [&str; 5] = ["24.3.0", "23.6.0", "22.1.0", "21.6.0", "9.8.0"];
+        const NOT_PARSED: [&str; 10] = [
             "",
             "24",
             "24.x.0",
@@ -575,8 +567,41 @@ mod tests {
             " 24.4.0",
             "+24.4.0",
             "024.4.0",
+        ];
+        for release in BOUNDED {
+            assert_eq!(
+                address_space_rule("aarch64", release),
+                Some(AddressSpaceRule::Bounded),
+                "{release:?}"
+            );
+        }
+        for release in OLDER {
+            assert_eq!(
+                address_space_rule("aarch64", release),
+                Some(AddressSpaceRule::UnboundedRelease),
+                "{release:?}"
+            );
+        }
+        for release in NOT_PARSED {
+            assert_eq!(address_space_rule("aarch64", release), None, "{release:?}");
+        }
+        // An allow rule: every architecture but aarch64, with any release.
+        for arch in [
+            "x86_64",
+            "x86",
+            "arm",
+            "powerpc64",
+            "",
+            "aarch64 ",
+            "AARCH64",
         ] {
-            assert_eq!(address_space_rule(release), None, "{release:?}");
+            for release in BOUNDED.iter().chain(&OLDER).chain(&NOT_PARSED) {
+                assert_eq!(
+                    address_space_rule(arch, release),
+                    Some(AddressSpaceRule::UnboundedArchitecture),
+                    "{arch:?} {release:?}"
+                );
+            }
         }
     }
 }

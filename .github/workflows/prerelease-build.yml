@@ -138,34 +138,45 @@ jobs:
           printf 'version = 2\n' > bad.toml
           status=0; "$bin" check bad.toml || status=$?
           test "$status" = 1
-      # #584: from macOS 15.4 each worker and type checker sets its own
+      # #584: from macOS 15.4 each arm64 worker and type checker sets its own
       # address-space limit and checks it from both sides, and a size read
-      # wrongly stops it before it is ready. `--version` and `check` start
-      # neither; doctor's sandbox check starts a script worker and a type
-      # checker, under Rosetta 2 for darwin-x64, and must have set the limit.
-      # With no config the config check fails, so doctor's exit status is not
-      # the test.
+      # wrongly stops it before it is ready. An x86_64 build sets none (the
+      # kernel refuses it under Rosetta 2; #623). `--version` and `check`
+      # start neither; doctor's sandbox check starts a script worker and a
+      # type checker, under Rosetta 2 for darwin-x64. Each platform has its
+      # own allow list. With no config the config check fails, so doctor's
+      # exit status is not the test.
       - name: Smoke test real workers (doctor's sandbox check)
         if: startsWith(matrix.platform, 'darwin-')
         run: |
           bin="$PWD/target/$TARGET/release/$EXE"
-          echo "kernel release: $(uname -r)"
+          echo "kernel release: $(uname -r), machine: $(uname -m)"
           mkdir doctor-smoke && cd doctor-smoke
           status=0; "$bin" doctor --json > doctor.json || status=$?
           echo "doctor exit $status"
           cat doctor.json
-          python3 -I - doctor.json <<'EOF'
+          python3 -I - doctor.json "$PLATFORM" <<'EOF'
           import json, sys
           checks = {c["name"]: c for c in json.load(open(sys.argv[1]))["checks"]}
+          platform = sys.argv[2]
           sandbox = checks["sandbox"]
           print("sandbox:", sandbox["status"], "-", sandbox["message"])
-          assert sandbox["status"] in ("ok", "warn"), "a worker did not start: " + sandbox["message"]
           details = sandbox.get("details") or {}
-          assert "type_check_ms" in details, "the type checker did not check a script"
-          # These runners are macOS 15.4 or later: the workers set their
-          # limit and check it, so an unbounded address space is a misread
-          # release, and the self-check never ran.
-          assert details.get("address_space") != "unbounded", "no address-space limit was set: " + sandbox["message"]
+          assert "type_check_ms" in details, "the type checker did not check a script: " + sandbox["message"]
+          if platform == "darwin-arm64":
+              # These runners are macOS 15.4 or later: an arm64 worker sets
+              # its limit and checks it, so an unbounded address space is a
+              # misread release, and the self-check never ran.
+              assert sandbox["status"] in ("ok", "warn"), "a worker did not start: " + sandbox["message"]
+              assert details.get("address_space") != "unbounded", "no address-space limit was set: " + sandbox["message"]
+          elif platform == "darwin-x64":
+              # An x86_64 build sets no limit on any macOS (#623): the
+              # workers start without it, and doctor warns with that reason.
+              assert sandbox["status"] == "warn", "not the x86_64 warning: " + sandbox["message"]
+              assert details.get("address_space") == "unbounded", "an x86_64 build set a limit: " + sandbox["message"]
+              assert details.get("reason") == "architecture", "not the x86_64 reason: " + sandbox["message"]
+          else:
+              sys.exit("no smoke rule for " + platform)
           EOF
       # The tests fake platforms and signals with Unix tools; Windows runs the smoke step.
       - name: Test the npm launcher

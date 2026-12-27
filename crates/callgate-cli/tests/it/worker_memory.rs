@@ -488,7 +488,7 @@ fn exe_003_a_stack_segment_the_bound_refuses_ends_the_worker_as_out_of_memory() 
 /// Darwin 24.4 (macOS 15.4) or later, where the worker sets its own
 /// address-space limit (#584, the ruling 8128469216). Read here on its own,
 /// not through the product's rule.
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 fn macos_release() -> (String, bool) {
     let output = Command::new("uname").arg("-r").output().expect("uname -r");
     let release = String::from_utf8_lossy(&output.stdout).trim().to_owned();
@@ -509,8 +509,9 @@ fn macos_release() -> (String, bool) {
 /// No limit is set before the worker starts: before macOS 15.4 an exec
 /// under one can panic the kernel (#601, rule 3), so the worker's own limit
 /// is the cap (#349). Before Darwin 24.4 nothing bounds such a parse, so
-/// the test does not start it there and says why.
-#[cfg(target_os = "macos")]
+/// the test does not start it there and says why. Only an aarch64 build
+/// sets the limit (the ruling 8130926689), so it builds on no other.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 #[test]
 fn exe_003_a_macos_worker_bounds_deep_text_from_macos_15_4() {
     let (release, bounded) = macos_release();
