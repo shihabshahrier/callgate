@@ -138,7 +138,10 @@ def test_ci_534_the_report_gives_the_peak_over_the_start_and_stops_the_sampler(
     line = "disk use: peak 500 MiB over the 1000 MiB in use at the start; 777 MiB free at the end"
     assert reported.stdout == line + "\n"
     assert (tmp_path / "summary").read_text() == line + "\n"
-    # The sampler is gone (a zombie of a reaped child reads as gone too).
+    # The sampler is gone. Its parent, the start's shell, has exited, so once
+    # killed it is reaped by PID 1 (on the hosted runners no job runs in a
+    # container, and PID 1 reaps); `kill(pid, 0)` would still find a zombie
+    # that nothing reaped.
     time.sleep(0.3)
     with pytest.raises(ProcessLookupError):
         os.kill(sampler, 0)
