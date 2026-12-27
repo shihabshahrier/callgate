@@ -117,6 +117,10 @@ impl CheckpointStage {
 /// nothing of it stored (#385).
 pub const WRITER_PANIC: &str = "writer_panic";
 
+/// [`WRITER_PANIC`], before a batch that holds a call's result or a run's
+/// end: what was decided is stored, and what came of it is lost.
+pub const WRITER_PANIC_END: &str = "writer_panic_end";
+
 /// The longest a stage holds when its release never comes.
 #[cfg(feature = "test-hooks")]
 const HOLD_AT_MOST: std::time::Duration = std::time::Duration::from_secs(120);

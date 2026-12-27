@@ -2904,7 +2904,11 @@ impl Writer {
     /// Builds and stores the entries of `records`, one append per run, and
     /// per claim the run's records are written under.
     async fn write(&mut self, records: Vec<(String, u64, Body, Option<Box<Held>>)>) {
-        if !records.is_empty() && hold::hold_if_asked(hold::WRITER_PANIC).await {
+        let ends = |body: &Body| matches!(body, Body::Result(_) | Body::RunFinished(_));
+        if (!records.is_empty() && hold::hold_if_asked(hold::WRITER_PANIC).await)
+            || (records.iter().any(|(_, _, body, _)| ends(body))
+                && hold::hold_if_asked(hold::WRITER_PANIC_END).await)
+        {
             panic!("the journal's writer panics, as a test asked");
         }
         #[cfg(feature = "test-hooks")]
