@@ -79,7 +79,7 @@ use super::answer::{
     AnswerForm, MAX_ANSWER_BYTES, Scope, Verdict, item_numbers, offer, offered_scopes,
 };
 use super::ask::Approver;
-use super::{Answer, AnswerError, decided_how};
+use super::{Answer, AnswerError, Found};
 
 /// Who answers through the client, until team mode (ruling 5 on #217).
 const APPROVER: &str = "local";
@@ -169,6 +169,10 @@ impl Waiting {
 /// ended for its client while it drove a call ([`McpChannel::keep`]).
 pub(crate) struct McpChannel {
     waiting: Mutex<HashMap<String, Vec<Waiting>>>,
+    /// The run of each request handed to a client, and when the request
+    /// expires: whose taint a retry's answer joins, when the request's row
+    /// can no longer be read (#588).
+    runs: Mutex<HashMap<String, (String, u64)>>,
     /// How long a call that has ended is kept at least: [`KEEP_ENDED`].
     keep_ended: u64,
     /// How many clients were told their run waits before its row was free,
@@ -180,6 +184,7 @@ impl Default for McpChannel {
     fn default() -> Self {
         Self {
             waiting: Mutex::default(),
+            runs: Mutex::default(),
             keep_ended: KEEP_ENDED,
             told_early: AtomicU64::new(0),
         }
@@ -202,6 +207,23 @@ impl McpChannel {
             calls.retain(|waiting| waiting.kept(now_ms, self.keep_ended));
             !calls.is_empty()
         });
+        // Past every call kept for the request: one whose row cannot be read
+        // ends at its expiry, and is kept for `keep_ended` after.
+        let waiting = lock(&self.waiting);
+        lock(&self.runs).retain(|id, (_, expires_at_ms)| {
+            waiting.contains_key(id) || now_ms < expires_at_ms.saturating_add(self.keep_ended)
+        });
+    }
+
+    /// Notes that `row`'s request is handed to a client.
+    pub(crate) fn handed(&self, row: &ApprovalRow) {
+        let asked = (row.run_id.clone(), row.expires_at_ms);
+        lock(&self.runs).insert(row.approval_id.clone(), asked);
+    }
+
+    /// The run request `id`, handed to a client by this process, is for.
+    fn asked_for(&self, id: &str) -> Option<String> {
+        lock(&self.runs).get(id).map(|(run_id, _)| run_id.clone())
     }
 
     /// Keeps `waiting` for the next retry that answers request `id`, beside
@@ -888,6 +910,15 @@ impl Approver {
         let run_id = match self.engine().row(id).await {
             Ok(Some(row)) => row.run_id,
             Ok(None) => return Err(withheld()),
+            // The run it asked for, as this process handed it out (#588):
+            // the call's end reaches its client though the row cannot be
+            // read.
+            Err(error) if error.unreadable().is_some() => {
+                match self.mcp().and_then(|mcp| mcp.asked_for(id)) {
+                    Some(run_id) => run_id,
+                    None => return Err(unreadable()),
+                }
+            }
             Err(error) => {
                 tracing::warn!(error = %error, "an approval request cannot be read");
                 return Err(withheld());
@@ -921,11 +952,14 @@ impl Approver {
     /// `approval_decided`, or `unknown_approval` when there is no such
     /// request.
     async fn ended(&self, id: &str, now_ms: u64) -> CallToolResult {
-        match self.engine().row(id).await {
-            Ok(Some(row)) if row.state != ApprovalState::Pending || row.expires_at_ms <= now_ms => {
-                decided(&row, now_ms)
+        match self.engine().find(id).await {
+            Ok(Some(found))
+                if found.state() != ApprovalState::Pending || found.expires_at_ms() <= now_ms =>
+            {
+                decided(&found, now_ms)
             }
-            Ok(Some(_)) => refusal("no call waits for this answer"),
+            Ok(Some(Found::Unreadable(_))) => unreadable(),
+            Ok(Some(Found::Read(_))) => refusal("no call waits for this answer"),
             Ok(None) => unknown(),
             Err(error) => {
                 tracing::warn!(error = %error, "an approval request cannot be read");
@@ -1364,8 +1398,14 @@ impl Approver {
             ));
         }
         let engine = self.engine();
-        let row = match engine.row(id).await {
-            Ok(Some(row)) => row,
+        let row = match engine.find(id).await {
+            Ok(Some(Found::Read(row))) => row,
+            Ok(Some(Found::Unreadable(_))) => {
+                return match engine.to_answer(id, engine.now_ms()).await {
+                    Err(AnswerError::Decided(_) | AnswerError::Expired) => Ok(Took::Decided),
+                    _ => Err(refused(unreadable(), false)),
+                };
+            }
             Ok(None) => return Err(refused(unknown(), false)),
             Err(error) => {
                 tracing::warn!(error = %error, "an approval request cannot be read");
@@ -1417,6 +1457,7 @@ impl Approver {
                 true,
             )),
             Err(AnswerError::Refused(why)) => Err(refused(refusal(&why), false)),
+            Err(AnswerError::Unreadable) => Err(refused(unreadable(), false)),
             Err(AnswerError::Store(error)) => {
                 tracing::warn!(error = %error, "an answer could not be stored");
                 Err(refused(
@@ -1491,6 +1532,15 @@ impl Approver {
         let now = engine.now_ms();
         let row = match engine.row(approval_id).await {
             Ok(row) => row?,
+            // Ended or past its expiry by its columns, the retry goes on
+            // and learns how the plan ended; till then the plan takes no
+            // answer (#588).
+            Err(error) if error.unreadable().is_some() => {
+                let waits = error.unreadable().is_some_and(|request| {
+                    request.state == ApprovalState::Pending && request.expires_at_ms > now
+                });
+                return waits.then(unreadable);
+            }
             Err(error) => {
                 tracing::warn!(approval_id, error = %error, "a plan's request cannot be read");
                 return Some(error_result(&crate::suspend::store_unavailable(run_id)));
@@ -1970,9 +2020,21 @@ fn unknown() -> CallToolResult {
     ))
 }
 
-/// `approval_decided`, saying how `row` was decided at `now_ms`.
-fn decided(row: &ApprovalRow, now_ms: u64) -> CallToolResult {
-    let how = decided_how(row, now_ms);
+/// `approval_unreadable` (#588): the request is pending, and its row cannot
+/// be read, so it takes no answer.
+fn unreadable() -> CallToolResult {
+    error_result(&ModelError::new(
+        ErrorCode::ApprovalUnreadable,
+        "The approval request cannot be read from callgate's store, so this answer was not taken.",
+        "The request's row in the store is damaged. It ends when it expires, and its call is then \
+         refused.",
+        "Do not answer it again; tell the user that `callgate approvals list` names it.",
+    ))
+}
+
+/// `approval_decided`, saying how request `found` was decided at `now_ms`.
+fn decided(found: &Found, now_ms: u64) -> CallToolResult {
+    let how = found.decided_how(now_ms);
     let mut chars = how.chars();
     let how: String = chars
         .next()

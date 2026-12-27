@@ -697,6 +697,7 @@ pub(crate) async fn open(
                 loaded.approvals.short_wait,
             )
             .clocked(clock.clone())
+            .held_beside(Some(path))
             .scripts_keyed(script_key),
         )),
         _ => None,
