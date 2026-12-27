@@ -167,8 +167,9 @@ struct PlanItemSite {
     position_names: Vec<Option<String>>,
     /// Its tool's stub table ([`PlanItem::parameters`]).
     parameters: Vec<(String, String)>,
-    /// Whether the request shows one of its positions or mappings redacted
-    /// (#512), set with them by [`shown_plan_arguments`].
+    /// Whether the request shows anything of it redacted, a keyword, a
+    /// position or a mapping, whatever hid it (#512, #614), set with them by
+    /// [`shown_plan_arguments`].
     redacted: bool,
 }
 
@@ -223,7 +224,7 @@ fn shown_plan_arguments(
             journal.bind_arguments_hiding(&asked.arguments, &hide)
         })
         .collect::<Result<Vec<Shown>, NoMacKey>>()?;
-    for ((shown, _, keys), site) in bound.iter_mut().zip(sites) {
+    for ((shown, args, keys), site) in bound.iter_mut().zip(sites) {
         let names: Vec<String> = site
             .dynamic
             .iter()
@@ -251,7 +252,11 @@ fn shown_plan_arguments(
         }
         // Its positions and mappings (#403), redacted as its keywords are
         // (#512), a dynamic one's expression cut only once it is redacted.
-        let mut redacted = false;
+        // Its keywords bind by MAC exactly when their redaction hid one, by
+        // a path, a hidden keyword or a loaded value. The binding itself is
+        // not recorded for a site with a dynamic argument, so the flag is
+        // (#614).
+        let mut redacted = matches!(args, BoundArgs::Mac(_));
         for (index, unnamed) in site.site.positional.iter_mut().enumerate() {
             let name = site.position_names.get(index).cloned().flatten();
             let how = name.as_deref().map_or(Unkeyed::Unnamed, Unkeyed::Named);
@@ -1591,8 +1596,9 @@ impl Approvals {
                     // without them is one from before #403.
                     fields.insert("positional".into(), unnamed_json(&site.positional));
                     fields.insert("mapping".into(), unnamed_json(&site.mapping));
-                    // Whether one of them is shown redacted, which its
-                    // record says (#512); only when one is.
+                    // Whether anything of the site is shown redacted, which
+                    // its record says (#512); only when something is. The
+                    // name is from when its keywords were not counted (#614).
                     if *redacted {
                         fields.insert("unkeyed_redacted".into(), json!(true));
                     }
