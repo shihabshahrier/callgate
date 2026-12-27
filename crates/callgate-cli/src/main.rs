@@ -744,7 +744,7 @@ fn serve(
                 }
                 service.begin_stop();
             };
-            let served = match http {
+            match http {
                 // On a signal the session is cancelled (#138, #140): calls in
                 // flight get their answers if they finish within rmcp's 2 s
                 // drain (when the client leaves instead, rmcp gives them up to
@@ -763,8 +763,7 @@ fn serve(
                     }
                     Err(err) => Err(err),
                 },
-            };
-            served
+            }
         };
         // The servers stop and the journal is flushed even when serving failed.
         let stopped = service.stop().await;

@@ -253,24 +253,6 @@ impl Drop for Aborting {
     }
 }
 
-/// A task that is stopped when this is dropped, or when [`abort`](Self::abort)
-/// is called.
-#[derive(Debug)]
-pub(crate) struct Aborting(tokio::task::JoinHandle<()>);
-
-impl Aborting {
-    /// Stops the task now.
-    pub(crate) fn abort(&self) {
-        self.0.abort();
-    }
-}
-
-impl Drop for Aborting {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
-
 #[derive(Debug)]
 pub(crate) struct Parts {
     pub(crate) dispatcher: Arc<Dispatcher>,
