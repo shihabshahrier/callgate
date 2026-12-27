@@ -54,6 +54,7 @@ mod open_world;
 mod output;
 mod parallel_calls;
 mod passthrough;
+mod phase2_matrix;
 mod pinning;
 mod plan_preview;
 mod plan_wait_denials;
