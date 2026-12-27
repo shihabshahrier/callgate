@@ -9799,3 +9799,102 @@ async fn app_008_an_unreadable_requests_expiry_is_not_recorded_by_a_claimer_past
     let denials = denials_counted(setup.path()).await;
     assert_eq!(denials - before, counted, "{kind:?}: the denials");
 }
+
+/// The request's column `state`, as the store holds it.
+async fn state_column(dir: &Path, id: &str) -> String {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(dir.join("journal.db"))
+                .read_only(true),
+        )
+        .await
+        .expect("open the store");
+    let state = sqlx::query_scalar("SELECT state FROM approvals WHERE approval_id = ?1")
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .expect("the request");
+    pool.close().await;
+    state
+}
+
+/// Point 4 of the design note on #588 (8115880067): a call and a plan whose
+/// request's row is damaged while they wait live. The waiter holds the
+/// tool, so the expiry counts one denial, a plan's too, and its one record
+/// does not say otherwise. `runs show` tells the request apart from an
+/// answer's token.
+#[rstest::rstest]
+#[case::plan("execute_code", json!({"code": PLANNED}))]
+#[case::call("call_tool", json!({"tool": "svc.refund", "arguments": {"order": "o-1"}}))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_an_unreadable_request_that_expires_live_counts_its_denial(
+    #[case] tool: &str,
+    #[case] arguments: Value,
+) {
+    let setup = Setup::new("code", "30s");
+    let (child, client) = setup.serve().await;
+    let before = denials_counted(setup.path()).await;
+    let answer = call_within(LIMIT, &client, Some("c1"), tool, arguments);
+    let damaged = async {
+        let pending = setup.wait_pending(1).await;
+        let id = pending[0]["id"].as_str().expect("id").to_owned();
+        let run = pending[0]["run_id"].as_str().expect("run_id").to_owned();
+        let damage =
+            "UPDATE approvals SET data = '{FORGED', expires_at_ms = 1 WHERE approval_id = ?1";
+        assert_eq!(edit_store(setup.path(), damage, &[&id]).await, 1);
+        (run, id)
+    };
+    let (answer, (run, id)) = tokio::join!(answer, damaged);
+    stop(child, client).await;
+    assert_eq!(code_of(&answer), "approval_expired", "{tool}: {answer}");
+    assert_eq!(setup.called("refund"), 0, "{tool}: it was sent");
+    let after = denials_counted(setup.path()).await;
+    assert_eq!(after - before, 1, "{tool}: the denials");
+    let entries = verified_chain(setup.path(), &run).await;
+    let of_request = records_of(&entries, &id);
+    assert_eq!(of_request.len(), 1, "{tool}: one record: {of_request:?}");
+    let (kind, record) = of_request[0];
+    let invalid = callgate_journal::EntryKind::ApprovalInvalid;
+    assert_eq!(kind, invalid, "{tool}: {record}");
+    assert_eq!(record["reason"], "undecodable", "{tool}: {record}");
+    assert_eq!(record.get("denial_counted"), None, "{tool}: {record}");
+    let shown = setup
+        .command(&["runs", "show", &run])
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .expect("callgate runs show");
+    let shown = String::from_utf8_lossy(&shown.stdout).into_owned();
+    let line = format!("{id}  the request could not be read and ended: undecodable\n");
+    assert!(shown.contains(&line), "{tool}: {shown}");
+}
+
+/// Criterion 8 of #588 (the end of its own run closes a damaged row): of a
+/// batch's two requests one has no row, which ends the run, and the other's
+/// row cannot be read. The run ends once, and the damaged request is closed
+/// by its column, with no record, as one that reads is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_runs_end_closes_its_unreadable_request() {
+    let setup = Setup::new("code", "0s");
+    let (child, client) = setup.serve().await;
+    setup.past_plans(&client, "c1", TWO_REFUNDS).await;
+    let pending = setup.wait_pending(2).await;
+    let run = pending[0]["run_id"].as_str().expect("run_id").to_owned();
+    let id = |n: usize| pending[n]["id"].as_str().expect("id").to_owned();
+    let (gone, damaged) = (id(0), id(1));
+    setup.suspended(&run).await;
+    remove_request(setup.path(), &gone).await;
+    let damage = "UPDATE approvals SET data = '{FORGED' WHERE approval_id = ?1";
+    assert_eq!(edit_store(setup.path(), damage, &[&damaged]).await, 1);
+    let answer = resume_run(&client, Some("c1"), &run).await;
+    stop(child, client).await;
+    request_missing(&answer, "the resume");
+    assert_eq!(state_column(setup.path(), &damaged).await, "closed");
+    let entries = verified_chain(setup.path(), &run).await;
+    let of_request = records_of(&entries, &damaged);
+    assert!(of_request.is_empty(), "{of_request:?}");
+    assert_eq!(ends(setup.path(), &run).await.len(), 1, "one end");
+    assert_eq!(setup.called("refund"), 0, "it was sent");
+}

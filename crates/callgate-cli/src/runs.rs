@@ -830,6 +830,31 @@ mod tests {
         assert_eq!(indented("a\u{202e}b"), "  a\\u{202e}b\n");
     }
 
+    /// Item 4 of the design read of #588: a request that ended unread is not
+    /// told as an answer's token, and a denial nobody counted is told.
+    #[test]
+    fn jrn_002_an_unreadable_requests_line_is_its_own() {
+        let line = |reason: &str, counted: Option<bool>| {
+            let mut record = json!({"approval_id": "apr_1", "reason": reason});
+            if let Some(counted) = counted {
+                record["denial_counted"] = json!(counted);
+            }
+            invalid_approval(&record)
+        };
+        for word in ["undecodable", "wrong_type"] {
+            let said = format!("apr_1  the request could not be read and ended: {word}");
+            assert_eq!(line(word, None), said);
+            assert_eq!(
+                line(word, Some(false)),
+                format!("{said}; its denial was not counted")
+            );
+        }
+        assert_eq!(
+            line("tampered", None),
+            "apr_1  an answer's token authorized nothing: tampered"
+        );
+    }
+
     #[test]
     fn jrn_002_times_and_durations_for_people() {
         assert_eq!(when(1_793_662_801_123), "2026-11-02 23:40:01");

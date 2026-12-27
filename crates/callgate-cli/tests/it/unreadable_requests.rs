@@ -22,16 +22,18 @@
 use std::process::Stdio;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use callgate_testkit::Client;
 use callgate_testkit::model::Answer;
 use callgate_testkit::stdio::{Scenario, StdioMock};
+use callgate_testkit::{Client, Revision};
 use rmcp::model::CallToolRequestParams;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, BufReader};
 
 use crate::approval_flows::{
-    Setup, call_in_background, call_in_background_with, id_of, script_in_background, stop, text,
+    Setup, answer, call_in_background, call_in_background_with, callback_setup, free_port, id_of,
+    receiver, script_in_background, stop, text,
 };
+use crate::approval_mcp as mcp;
 use crate::support::Run;
 
 const LIMIT: Duration = Duration::from_secs(60);
@@ -639,5 +641,64 @@ async fn app_005_an_expiry_column_that_is_no_time_is_due() {
     let shown = setup.callgate(&["runs", "list", "--json"]);
     assert_eq!(shown.code, Some(0), "{}", shown.stderr);
     says_nothing_of_it(&shown);
+    stop(child, client).await;
+}
+
+/// Criterion 4 for the callback: an answer to a damaged row that is pending
+/// is refused 409 `approval_unreadable`, and once it expired, as any late
+/// answer, 409 `approval_decided`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_005_the_callback_refuses_an_answer_to_a_damaged_request() {
+    let receiver = receiver(0).await;
+    let listen = format!("127.0.0.1:{}", free_port());
+    let setup = callback_setup(&receiver, &listen, "[\"callback\"]", "10s");
+    let (child, client) = setup.serve().await;
+    let call = call_in_background(&client, "refund");
+    let delivered = receiver.delivery(1).await;
+    let request: Value = serde_json::from_slice(&delivered.body).expect("a JSON request");
+    let id = id_of(&request);
+    let damage = "UPDATE approvals SET data = '{FORGED' WHERE approval_id = ?1";
+    on_store(&setup, damage, &id).await;
+    let yes = json!({"id": id, "answer": "approve"});
+    let (status, body) = answer(&listen, &id, &yes).await;
+    let refused = (409, json!("approval_unreadable"));
+    assert_eq!((status, body["code"].clone()), refused, "{body}");
+    assert!(!body.to_string().contains("FORGED"), "{body}");
+    let ended = answered(call).await;
+    assert_eq!(ended.error_code().as_deref(), Some("approval_expired"));
+    let (status, body) = answer(&listen, &id, &yes).await;
+    let late = (409, json!("approval_decided"));
+    assert_eq!((status, body["code"].clone()), late, "{body}");
+    assert_eq!(setup.received("refund"), 0);
+    stop(child, client).await;
+}
+
+/// Criterion 4 for the MCP channel: a retry that answers a damaged row that
+/// is pending is refused `approval_unreadable`, and once it expired the
+/// client gets its call's result, `approval_expired`, as for any request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_005_an_mcp_answer_to_a_damaged_request_is_refused() {
+    let setup = Setup::new("channels = [\"mcp\"]\ntimeout = \"10s\"", "");
+    let (child, client) = setup
+        .serve_with(mcp::answering_client(), Revision::V2026_07_28)
+        .await;
+    let asked = mcp::input_required(mcp::once(&client, mcp::refund()).await);
+    let (_, state) = mcp::the_request(&asked);
+    let id = id_of(&setup.one_pending().await);
+    let damage = "UPDATE approvals SET data = '{FORGED' WHERE approval_id = ?1";
+    on_store(&setup, damage, &id).await;
+    let (_, expires_at_ms) = stored_row(&setup, &id).await;
+    let yes = || mcp::retry(mcp::refund(), &state, mcp::approve());
+    let refused = mcp::complete(mcp::once(&client, yes()).await);
+    let code = mcp::code(&refused);
+    assert_eq!(code.as_deref(), Some("approval_unreadable"), "{refused:?}");
+    assert!(!mcp::texts(&refused).contains("FORGED"), "{refused:?}");
+    let past = u64::try_from(expires_at_ms).expect("a time") + 500;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).expect("now");
+    tokio::time::sleep(Duration::from_millis(past).saturating_sub(now)).await;
+    let late = mcp::complete(mcp::once(&client, yes()).await);
+    let code = mcp::code(&late);
+    assert_eq!(code.as_deref(), Some("approval_expired"), "{late:?}");
+    assert_eq!(setup.received("refund"), 0);
     stop(child, client).await;
 }

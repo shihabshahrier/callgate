@@ -1568,6 +1568,43 @@ mod tests {
     }
 
     /// An entry of `kind` holding `data`: all [`let_out`] reads of it.
+    /// Items 2 and 3 of the design read of #588: an `approval_invalid`
+    /// record ends a request only when its reason is one of the two words
+    /// for a row that cannot be read, and no reason of a token's is one of
+    /// them, so the two are told apart by the word.
+    #[test]
+    fn app_005_only_an_unreadable_rows_record_ends_its_request() {
+        use callgate_gate::approvals::Invalid;
+        // Matched exhaustively: a new reason is added here, and checked.
+        let next = |reason: Invalid| match reason {
+            Invalid::Malformed => Some(Invalid::UnknownKey),
+            Invalid::UnknownKey => Some(Invalid::ExpiredKey),
+            Invalid::ExpiredKey => Some(Invalid::WrongBinding),
+            Invalid::WrongBinding => Some(Invalid::Expired),
+            Invalid::Expired => Some(Invalid::AlreadyUsed),
+            Invalid::AlreadyUsed => Some(Invalid::Tampered),
+            Invalid::Tampered => None,
+        };
+        let tokens: Vec<Invalid> =
+            std::iter::successors(Some(Invalid::Malformed), |reason| next(*reason)).collect();
+        assert_eq!(tokens.len(), 7);
+        let record =
+            |kind, reason: &str| entry(kind, json!({"approval_id": "apr_1", "reason": reason}));
+        for reason in tokens {
+            let entries = [record(EntryKind::ApprovalInvalid, reason.as_str())];
+            assert!(requests_recorded(&entries).is_empty(), "{reason}");
+        }
+        for word in Unreadable::ALL {
+            let entries = [record(EntryKind::ApprovalInvalid, word.as_str())];
+            assert!(requests_recorded(&entries).contains("apr_1"), "{word:?}");
+            // Of that kind alone.
+            let entries = [record(EntryKind::Decision, word.as_str())];
+            assert!(requests_recorded(&entries).is_empty(), "{word:?}");
+        }
+        let entries = [record(EntryKind::Approval, "")];
+        assert!(requests_recorded(&entries).contains("apr_1"));
+    }
+
     fn entry(kind: EntryKind, data: Value) -> Entry {
         Entry {
             run_id: RUN.to_owned(),
