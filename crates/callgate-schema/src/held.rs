@@ -158,4 +158,84 @@ mod tests {
         drop(block);
         assert!(held() < before + (1 << 20), "{} after {before}", held());
     }
+
+    /// Set for the child process of the test below.
+    #[cfg(target_os = "linux")]
+    const REFUSED_CHILD: &str = "CALLGATE_TEST_SCHEMA_REFUSED_CHILD";
+
+    /// #584, the cause in 8131134508 and (a) of the ruling 8131229995: an
+    /// allocation the system refuses while the count is under its limit
+    /// ends the process with [`EXIT_MEMORY`], as one past the count does.
+    /// On macOS the address space can refuse a block before the count
+    /// reaches 512 MiB, and a null handed back made Rust abort the worker
+    /// (SIGABRT), which the host does not read as the limit. The process
+    /// says on stderr, in numbers only, the size refused and what it held,
+    /// and Rust's own words for an abort never come. The child is this
+    /// test binary, run again for the test after this one: it sets its own
+    /// `RLIMIT_AS` to its size and 64 MiB more, then asks for 256 MiB with
+    /// no count limit set, so only the address space refuses it. Linux
+    /// only: no test on macOS sets an address-space limit (#601, rule 3);
+    /// there the evidence is the hosted run of
+    /// `gat_002_a_compile_that_passes_a_limit_is_tried_once_more_in_a_fresh_worker`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn gat_002_an_allocation_the_system_refuses_ends_the_process_as_its_memory_limit() {
+        let ended = std::process::Command::new(std::env::current_exe().expect("this test binary"))
+            .args([
+                "--exact",
+                "held::tests::gat_002_the_child_that_the_system_refuses_an_allocation",
+                "--nocapture",
+                "--test-threads",
+                "1",
+            ])
+            .env(REFUSED_CHILD, "1")
+            .output()
+            .expect("the child runs");
+        let stderr = String::from_utf8_lossy(&ended.stderr);
+        assert_eq!(
+            ended.status.code(),
+            Some(i32::from(EXIT_MEMORY)),
+            "{:?}\n{stderr}",
+            ended.status
+        );
+        let said = "callgate-schema-worker: the system refused an allocation of 268435456 bytes, \
+                    with ";
+        let line = stderr
+            .lines()
+            .find(|line| line.starts_with(said))
+            .unwrap_or_else(|| panic!("{stderr}"));
+        let held = line
+            .strip_prefix(said)
+            .and_then(|rest| rest.strip_suffix(" bytes held"))
+            .unwrap_or_else(|| panic!("{line}"));
+        assert!(
+            held.parse::<usize>().is_ok_and(|held| held < 64 << 20),
+            "{line}"
+        );
+        assert!(!stderr.contains("memory allocation of"), "{stderr}");
+    }
+
+    /// The child of the test above; with no [`REFUSED_CHILD`] it does
+    /// nothing.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn gat_002_the_child_that_the_system_refuses_an_allocation() {
+        use nix::sys::resource::{Resource, setrlimit};
+
+        if std::env::var_os(REFUSED_CHILD).is_none() {
+            return;
+        }
+        let status = std::fs::read_to_string("/proc/self/status").expect("its status");
+        let size_kib: u64 = status
+            .lines()
+            .find_map(|line| line.strip_prefix("VmSize:"))
+            .and_then(|rest| rest.trim().strip_suffix("kB"))
+            .and_then(|kib| kib.trim().parse().ok())
+            .unwrap_or_else(|| panic!("no VmSize: {status}"));
+        let limit = size_kib * 1024 + (64 << 20);
+        setrlimit(Resource::RLIMIT_AS, limit, limit).expect("RLIMIT_AS");
+        let mut block: Vec<u8> = Vec::new();
+        let reserved = block.try_reserve_exact(256 << 20);
+        panic!("256 MiB came back under a limit 64 MiB above its size: {reserved:?}");
+    }
 }
