@@ -461,8 +461,9 @@ fn refused(setup: &Setup, key: &str, run_id: &str, code: &str) -> Value {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn jrn_005_a_script_cut_at_1_mib_is_refused() {
-    // Since #486 `execute_code` refuses a script past 1 MiB and journals
-    // its start cut at 1 MiB (`script_truncated`); the refusal names the
+    // Since #486 `execute_code` refuses a script past `MAX_SCRIPT_BYTES`
+    // (64 KiB since #580, 1 MiB before) and journals its start cut there
+    // (`script_truncated`); the refusal names the
     // run in its details.
     let setup = Setup::new("code", true, "", "");
     let code = format!("# {}\nprint('long')\n", "x".repeat(1_100_000));
@@ -475,6 +476,63 @@ async fn jrn_005_a_script_cut_at_1_mib_is_refused() {
         .as_str()
         .unwrap_or_else(|| panic!("no run_id: {answer}"));
     refused(&setup, RESULT_KEY, run_id, "script_truncated");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_005_runs_show_and_replay_name_the_bytes_the_journal_kept_of_a_cut_script() {
+    // The reviewer's finding 2 of 8114954764 on #580, taken in the
+    // architect's 8114999768: a store can hold scripts cut at 1 MiB (before
+    // #580) and at 64 KiB (since), so `callgate runs show` and `callgate
+    // replay` name the stored script's own length, never a constant. A
+    // 100,000-byte script is refused and its start stored cut at 65,536
+    // bytes: both name 65,536 bytes kept of 100,000, and neither says 1 MiB.
+    // In the same store, a start an earlier build cut at 1 MiB (1,048,576
+    // bytes kept of 1,100,000) is named by its own length too.
+    const KEPT: usize = callgate_proto::MAX_SCRIPT_BYTES;
+    const WHOLE: usize = 100_000;
+    const OLD_KEPT: usize = 1 << 20;
+    const OLD_WHOLE: usize = 1_100_000;
+    let setup = Setup::new("code", true, "", "");
+    let head = "print('long')\n# ";
+    let code = format!("{head}{}\n", "x".repeat(WHOLE - head.len() - 1));
+    assert_eq!(code.len(), WHOLE);
+    let (child, client) = setup.serve().await;
+    let answer = call(&client, "execute_code", json!({"code": code})).await;
+    stop(child, client).await;
+    let structured = &answer["structuredContent"];
+    assert_eq!(structured["code"], "limit_exceeded", "{answer}");
+    let run_id = structured["details"]["run_id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no run_id: {answer}"))
+        .to_owned();
+    let (old_id, _) = record(&setup, "print(svc.ping())\n").await;
+    rewrite(setup.path(), &old_id, true, |rows| {
+        assert_eq!(rows[0].0, "run_started");
+        rows[0].1["script"] = json!("#".repeat(OLD_KEPT));
+        rows[0].1["script_truncated"] = json!(true);
+        rows[0].1["script_bytes"] = json!(OLD_WHOLE);
+    })
+    .await;
+    for (id, kept, whole) in [
+        (run_id.as_str(), KEPT, WHOLE),
+        (old_id.as_str(), OLD_KEPT, OLD_WHOLE),
+    ] {
+        let shown = callgate_with_env(setup.path(), setup.path(), &[], &["runs", "show", id]);
+        assert_eq!(shown.code, Some(0), "{}{}", shown.stdout, shown.stderr);
+        let line = shown
+            .stdout
+            .lines()
+            .find(|line| line.starts_with("script (sha256 "))
+            .unwrap_or_else(|| panic!("runs show prints no script line:\n{}", shown.stdout));
+        let document = refused(&setup, RESULT_KEY, id, "script_truncated");
+        let refusal = document["error"]["message"].as_str().unwrap_or_default();
+        for (what, text) in [("runs show", line), ("replay", refusal)] {
+            for part in [format!("first {kept} bytes"), format!("{whole} bytes")] {
+                assert!(text.contains(&part), "{what}: {part}: {text}");
+            }
+            assert!(!text.contains("MiB"), "{what} names a constant: {text}");
+        }
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -883,23 +941,21 @@ async fn jrn_005_recorded_limits_past_the_configs_bounds_are_refused() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn exe_003_replay_refuses_a_start_whose_script_is_past_1_mib() {
-    // #486 (ruling 8045829884): `execute_code` takes at most 1 MiB, and
-    // `callgate replay` refuses a start that records a longer script, with
-    // the same constant (`MAX_SCRIPT_BYTES`). Only a rewritten, re-chained
-    // store holds one (threat-model B5). It is refused before a worker
-    // starts, naming the script's size and the limit.
-    const MAX: usize = 1024 * 1024;
+async fn exe_003_replay_refuses_a_start_whose_script_is_past_the_byte_bound() {
+    // #486 (ruling 8045829884): `execute_code` takes at most
+    // `MAX_SCRIPT_BYTES` (64 KiB since #580, 1 MiB before), and `callgate
+    // replay` refuses a start that records a longer script, with the same
+    // constant. A store an earlier build wrote holds one whose chain holds
+    // (up to 1 MiB, kept whole), and so does a rewritten, re-chained store
+    // (threat-model B5). Replay cannot tell the two apart, so its refusal
+    // (the architect's 8114999768 on #580, the reviewer's finding 1 of
+    // 8114954764) says only what it sees: a script of N bytes, longer than
+    // the bytes this build runs. It never says the journal was changed, for
+    // any N; the chain's own check is what says that. It is refused before
+    // a worker starts.
+    const MAX: usize = callgate_proto::MAX_SCRIPT_BYTES;
     let setup = Setup::new("code", true, "", "");
     let (run_id, _) = record(&setup, "print(svc.ping())\n").await;
-    let head = "print(svc.ping())\n# ";
-    let script = format!("{head}{}\n", "x".repeat(MAX + 1 - head.len() - 1));
-    assert_eq!(script.len(), MAX + 1);
-    rewrite(setup.path(), &run_id, true, |rows| {
-        assert_eq!(rows[0].0, "run_started");
-        rows[0].1["script"] = json!(script);
-    })
-    .await;
     let marker = setup.path().join("worker-started");
     let wrapper = setup.path().join("worker.sh");
     std::fs::write(
@@ -916,21 +972,40 @@ async fn exe_003_replay_refuses_a_start_whose_script_is_past_1_mib() {
     )
     .expect("chmod");
     let worker = wrapper.display().to_string();
-    let (code, document, said) =
-        replay_json(&setup, &[("CALLGATE_WORKER", worker.as_str())], &run_id);
-    assert_eq!(code, Some(1), "{said}");
-    assert_eq!(document["error"]["code"], "results_unreadable", "{said}");
-    let message = document["error"]["message"].as_str().unwrap_or_default();
-    for part in [
-        format!("of {} bytes", MAX + 1),
-        format!("past the {MAX} bytes"),
-    ] {
-        assert!(message.contains(&part), "{part}: {said}");
+    // One byte past the bound, and one byte past what a build before #580
+    // kept whole.
+    for bytes in [MAX + 1, (1 << 20) + 1] {
+        let head = "print(svc.ping())\n# ";
+        let script = format!("{head}{}\n", "x".repeat(bytes - head.len() - 1));
+        assert_eq!(script.len(), bytes);
+        rewrite(setup.path(), &run_id, true, |rows| {
+            assert_eq!(rows[0].0, "run_started");
+            rows[0].1["script"] = json!(script);
+        })
+        .await;
+        let (code, document, said) =
+            replay_json(&setup, &[("CALLGATE_WORKER", worker.as_str())], &run_id);
+        assert_eq!(code, Some(1), "{bytes}: {said}");
+        assert_eq!(
+            document["error"]["code"], "results_unreadable",
+            "{bytes}: {said}"
+        );
+        let message = document["error"]["message"].as_str().unwrap_or_default();
+        for part in [
+            format!("a script of {bytes} bytes"),
+            format!("longer than the {MAX} bytes this build runs"),
+        ] {
+            assert!(message.contains(&part), "{bytes}: {part}: {said}");
+        }
+        assert!(
+            !said.contains("changed"),
+            "{bytes}: the refusal says the journal was changed: {said}"
+        );
+        assert!(
+            !marker.exists(),
+            "{bytes}: a worker was started for a script past the byte bound"
+        );
     }
-    assert!(
-        !marker.exists(),
-        "a worker was started for a script past 1 MiB"
-    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

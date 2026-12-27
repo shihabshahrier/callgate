@@ -397,6 +397,10 @@ impl Calls {
         let Some(stored) = stored.stored_here() else {
             return;
         };
+        // The test stage `run_teardown`, as a script's run holds it: the
+        // call is back, and its row is not yet marked as run by no process
+        // (#405).
+        crate::approvals::terminal::hold_if_asked("run_teardown").await;
         match self.journal().flush_run(run_id).await {
             Ok(()) => suspensions.not_running(run_id, &stored).await,
             Err(error) => tracing::warn!(

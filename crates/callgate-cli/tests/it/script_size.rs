@@ -1,13 +1,14 @@
-//! EXE-003 (#486; the architect's ruling 8045617870 on #251): the largest
-//! script `execute_code` takes is 1 MiB (`MAX_SCRIPT_BYTES`, 1,048,576
-//! bytes of its `code` as UTF-8, after JSON decoding). A longer one is
-//! refused with `limit_exceeded`, naming the limit (`script_bytes`), its
-//! value and the script's size, before its plan and before any worker:
-//! none of its tool calls is made. Exactly 1 MiB runs. Both fronts share
-//! the one check, so it is tested on stdio and on HTTP.
+//! EXE-003 (#486; the architect's ruling 8045617870 on #251, and 8110750378
+//! on #580): the largest script `execute_code` takes is 64 KiB
+//! (`MAX_SCRIPT_BYTES`, 65,536 bytes of its `code` as UTF-8, after JSON
+//! decoding; 1 MiB before #580). A longer one is refused with
+//! `limit_exceeded`, naming the limit (`script_bytes`), its value and the
+//! script's size, before its plan and before any worker: none of its tool
+//! calls is made. Exactly the bound runs. Both fronts share the one check,
+//! so it is tested on stdio and on HTTP.
 //!
 //! The journal records the refused run as it records a script whose plan
-//! is refused: `run_started`, with the script cut at 1 MiB and marked
+//! is refused: `run_started`, with the script cut at the bound and marked
 //! `script_truncated`, then `run_finished` with state `failed` and the
 //! answer's code.
 
@@ -32,7 +33,7 @@ use crate::support::journal_entries;
 const LIMIT: Duration = Duration::from_secs(120);
 
 /// The largest script, in bytes.
-const MAX: usize = 1024 * 1024;
+const MAX: usize = callgate_proto::MAX_SCRIPT_BYTES;
 
 /// The terminal approval channel, so that `serve` reads every script's
 /// plan before it runs (APP-001's preview).
@@ -244,29 +245,29 @@ fn script(bytes: usize) -> String {
 fn refusal(bytes: usize) -> String {
     format!(
         "limit_exceeded: The script was not run: it is {bytes} bytes, more than the {MAX} \
-         bytes (1 MiB) a script may have (`script_bytes`). callgate refuses a script this long \
+         bytes (64 KiB) a script may have (`script_bytes`). callgate refuses a script this long \
          before it reads its tool calls or runs any of it; the limit is not a setting. Send a \
-         shorter script: keep large data out of its text, or split the work into several \
-         scripts."
+         shorter script: pass larger data to a tool directly, not in the script's text, or \
+         split the work into several scripts."
     )
 }
 
-/// Checks the answers to a script of 1 MiB and one of 1 MiB and a byte on
+/// Checks the answers to a script at the bound and one a byte past it on
 /// `client`; the second's run id.
 async fn check_the_bound(setup: &Setup, client: &Client, wrong: &mut Vec<String>) -> String {
     let fits = execute(client, &script(MAX)).await;
     if fits.failed() || !fits.text().contains("fetched") {
-        wrong.push(format!("1 MiB: {}", cut(&fits.text())));
+        wrong.push(format!("the bound: {}", cut(&fits.text())));
     }
     let made = setup.calls();
     let over = execute(client, &script(MAX + 1)).await;
     let value = over.value().unwrap_or(Value::Null);
     if !over.failed() {
-        wrong.push(format!("1 MiB + 1 ran: {}", cut(&over.text())));
+        wrong.push(format!("the bound + 1 ran: {}", cut(&over.text())));
     }
     let Answer::Result(result) = &over else {
         wrong.push(format!(
-            "1 MiB + 1: not a tool result: {}",
+            "the bound + 1: not a tool result: {}",
             cut(&over.text())
         ));
         return String::new();
@@ -278,18 +279,18 @@ async fn check_the_bound(setup: &Setup, client: &Client, wrong: &mut Vec<String>
         .map(|text| text.text.clone())
         .unwrap_or_default();
     if first != refusal(MAX + 1) {
-        wrong.push(format!("1 MiB + 1: the text is {first:?}"));
+        wrong.push(format!("the bound + 1: the text is {first:?}"));
     }
     if value["code"] != "limit_exceeded"
         || value["details"]["limit"] != "script_bytes"
         || value["details"]["limit_bytes"] != MAX
         || value["details"]["script_bytes"] != MAX + 1
     {
-        wrong.push(format!("1 MiB + 1: the structured answer is {value}"));
+        wrong.push(format!("the bound + 1: the structured answer is {value}"));
     }
     if setup.calls() != made {
         wrong.push(format!(
-            "1 MiB + 1: svc got {} calls from the refused script",
+            "the bound + 1: svc got {} calls from the refused script",
             setup.calls() - made
         ));
     }
@@ -304,7 +305,7 @@ fn cut(text: &str) -> String {
 }
 
 /// What the journal holds for the refused run: its start keeps the first
-/// 1 MiB, marked cut with the whole script's size, and its end is
+/// `MAX` bytes, marked cut with the whole script's size, and its end is
 /// `failed` with the answer's code.
 async fn check_the_record(setup: &Setup, run_id: &str, wrong: &mut Vec<String>) {
     let entries = journal_entries(setup.path()).await;
@@ -331,7 +332,7 @@ async fn check_the_record(setup: &Setup, run_id: &str, wrong: &mut Vec<String>) 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn exe_003_a_script_of_1_mib_runs_and_one_byte_more_is_refused_on_stdio() {
+async fn exe_003_a_script_at_the_byte_bound_runs_and_one_byte_more_is_refused_on_stdio() {
     let setup = Setup::new();
     let (child, client) = setup.serve_stdio().await;
     let mut wrong = Vec::new();
@@ -344,7 +345,7 @@ async fn exe_003_a_script_of_1_mib_runs_and_one_byte_more_is_refused_on_stdio() 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn exe_003_a_script_of_1_mib_runs_and_one_byte_more_is_refused_on_http() {
+async fn exe_003_a_script_at_the_byte_bound_runs_and_one_byte_more_is_refused_on_http() {
     let setup = Setup::new();
     let (child, client) = setup.serve_http().await;
     let mut wrong = Vec::new();
@@ -455,7 +456,7 @@ async fn approval_requests(dir: &Path) -> Result<i64, sqlx::Error> {
 
 /// Point 4 of the tester's read of #494 (8054744989): the cap comes before
 /// the plan. `svc`'s tools are `ask` and a terminal channel reads every
-/// plan. At 1 MiB the scan refuses a list nested past 200 levels with
+/// plan. At the bound the scan refuses a list nested past 200 levels with
 /// `script_error`. One byte more, that script and one whose plan would ask
 /// are each refused with `limit_exceeded`, before the plan: no approval
 /// request is raised, no `script_error` is answered, `svc` gets no call, and
@@ -468,7 +469,10 @@ async fn exe_003_a_script_past_the_cap_is_refused_before_its_plan_asks_or_its_sc
     let scanned = execute(&client, &past_the_scan(MAX)).await;
     let value = scanned.value().unwrap_or(Value::Null);
     if value["code"] != "script_error" {
-        wrong.push(format!("1 MiB past the scan: {}", cut(&scanned.text())));
+        wrong.push(format!(
+            "the bound, past the scan: {}",
+            cut(&scanned.text())
+        ));
     }
     let mut refused = Vec::new();
     for (row, code) in [
@@ -478,7 +482,7 @@ async fn exe_003_a_script_past_the_cap_is_refused_before_its_plan_asks_or_its_sc
         let over = execute(&client, &code).await;
         let value = over.value().unwrap_or(Value::Null);
         if value["code"] != "limit_exceeded" || value["details"]["script_bytes"] != MAX + 1 {
-            wrong.push(format!("{row}, 1 MiB + 1: {}", cut(&over.text())));
+            wrong.push(format!("{row}, the bound + 1: {}", cut(&over.text())));
         }
         if let Some(run_id) = value["details"]["run_id"].as_str() {
             refused.push(run_id.to_owned());

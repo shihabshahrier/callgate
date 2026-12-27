@@ -610,8 +610,10 @@ fn show_text(detail: &Detail) -> String {
     );
     if let Some(script) = &detail.script {
         let hash = escape::line(detail.script_hash.as_deref().unwrap_or("-"));
+        // The stored script's own length: a store can hold scripts cut at
+        // 1 MiB (before #580) and at 64 KiB.
         let cut = detail.script_cut.map_or_else(String::new, |bytes| {
-            format!(", its first 1 MiB of {bytes} bytes")
+            format!(", its first {} bytes of {bytes} bytes", script.len())
         });
         let _ = writeln!(out, "\nscript (sha256 {hash}{cut}):");
         out.push_str(&indented(script));

@@ -51,6 +51,8 @@ jobs:
           - repeated_keys
           - journal_entry
           - plan_extract
+          - plan_token_soup
+          - stub_sections
           - approval_token
           - key_ring
           - request_state

@@ -644,6 +644,8 @@ dependencies = [
  "futures-util",
  "libfuzzer-sys",
  "rmcp",
+ "ruff_python_ast",
+ "ruff_python_parser",
  "serde",
  "serde_json",
  "sse-stream",

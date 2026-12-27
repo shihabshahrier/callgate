@@ -67,7 +67,8 @@ pub(crate) const HOLDS_SECRET: &str = "holds_secret";
 /// `replay`: the run ran no script, a direct or passthrough call (JRN-005,
 /// OQ2 on #222).
 pub(crate) const NOT_A_SCRIPT_RUN: &str = "not_a_script_run";
-/// `replay`: the journal kept the run's script cut at 1 MiB.
+/// `replay`: the journal kept the run's script cut, at its first
+/// `MAX_SCRIPT_BYTES` (64 KiB since #580, 1 MiB before).
 pub(crate) const SCRIPT_TRUNCATED: &str = "script_truncated";
 /// `replay`: the journal kept the run's script redacted.
 pub(crate) const SCRIPT_REDACTED: &str = "script_redacted";

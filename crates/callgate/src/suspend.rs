@@ -2119,6 +2119,13 @@ impl<'a> Suspend<'a> {
         self.suspensions.short_wait()
     }
 
+    /// Whether the run is stored waiting with no live wait: its short wait
+    /// is 0 s, so its worker goes back as soon as it asks, and its client
+    /// is told it waits only once its row is free (#405).
+    pub(crate) fn stores_at_once(&self) -> bool {
+        self.short_wait().is_zero()
+    }
+
     /// The run's live wait for a person, from now: its short wait, or
     /// until `serve` stops (#383).
     pub(crate) fn live_wait(&self) -> LiveWait {
@@ -2337,7 +2344,7 @@ pub(crate) fn still_runs_call(run_id: &str, retry_after_ms: u64) -> ModelError {
 /// result." It names no time at 0, and says "in 1 second" for one (point
 /// 2 of the architect's ruling on #396, 8006709357). The wait itself is in
 /// `details.retry_after_ms`.
-fn again_in(again: &str, retry_after_ms: u64) -> String {
+pub(crate) fn again_in(again: &str, retry_after_ms: u64) -> String {
     match retry_after_ms.div_ceil(1000) {
         0 => format!("{again} to get its result."),
         1 => format!("{again} in 1 second to get its result."),
