@@ -113,7 +113,7 @@ expression: schema
         },
         {
           "const": "past_bound",
-          "description": "The script is past one of the pre-scan's bounds, the plan's\n([`prescan::Bounds::PLAN`]), so it was neither parsed nor run (#518):\n`message` is the bound's name and the count it reached,\n`<bound> <count>` ([`prescan::refusal_text`]).",
+          "description": "The script is past one of the pre-scan's bounds, the plan's\n([`prescan::Bounds::PLAN`]), so it was neither parsed nor run (#518):\n`message` is the bound's name and one more than the bound it\npassed, `<bound> <count>` ([`prescan::refusal_text`]).",
           "type": "string"
         }
       ]
