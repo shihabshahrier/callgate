@@ -65,8 +65,8 @@ use callgate_gate::approvals::{
 };
 use callgate_journal::{
     ApprovalInvalid, ApprovalItem, ApprovalRecord, ApprovalRecordItem, ApprovalRow, ApprovalState,
-    ApprovalStore, DeliveryFailed, GrantExpiry, Journal, NoMacKey, PlanCounts, SiteRecord,
-    StoreError,
+    ApprovalStore, DeliveryFailed, GrantExpiry, Journal, NoMacKey, PlanCounts, RefusedSite,
+    SiteRecord, StoreError,
 };
 use serde_json::{Value, json};
 
@@ -450,6 +450,85 @@ fn unnamed_json(unnamed: &[Unnamed]) -> Value {
             .map(|unnamed| json!({"value": unnamed.value, "dynamic": unnamed.dynamic}))
             .collect(),
     )
+}
+
+/// The `site_refused` records of run `run_id`'s script, which each of
+/// `sites`, by line, refused at its preview (#510): its arguments shown and
+/// bound as a plan's request shows and binds them. At most
+/// [`MAX_LISTED_SITES`], as a request lists; the last says how many more
+/// there were.
+pub(crate) fn refused_sites(
+    journal: &Journal,
+    run_id: &str,
+    sites: Vec<crate::plan::RefusingSite>,
+) -> Vec<RefusedSite> {
+    let left_out = sites.len().saturating_sub(MAX_LISTED_SITES);
+    let mut records: Vec<RefusedSite> = sites
+        .into_iter()
+        .take(MAX_LISTED_SITES)
+        .map(|refusing| {
+            let (asked, part) = PlanItemSite::of(refusing.item);
+            let (items, mut parts) = ([asked], [part]);
+            // Arguments with anything to redact and no MAC key to bind them
+            // by. `serve` never gets here (condition 4 of the read of #526):
+            // `[journal] redact` or a server's secret makes
+            // `Loaded::needs_journal_mac` true, and `serve` then stops at
+            // its start when `journal_mac_key` gives no key. It gives the
+            // journal its secret values only with that key, so without one
+            // there is nothing to redact. An embedder's journal can be
+            // built otherwise: none of its arguments is recorded, and no
+            // name of one, which could hold what was to be redacted.
+            let (arguments, args) = match shown_plan_arguments(journal, &items, &mut parts) {
+                Ok(shown) => shown
+                    .into_iter()
+                    .next()
+                    .map_or((json!({}), None), |(shown, args, _)| (shown, Some(args))),
+                Err(error) => {
+                    tracing::warn!(run_id, error = %error, "a refused call site is recorded with no arguments");
+                    let part = &mut parts[0];
+                    part.dynamic.clear();
+                    part.site.positional.clear();
+                    part.site.mapping.clear();
+                    (json!({}), None)
+                }
+            };
+            let ([asked], [part]) = (items, parts);
+            RefusedSite {
+                run_id: run_id.to_owned(),
+                tool: asked.tool,
+                arguments,
+                args: args.filter(|_| part.literal),
+                code: if refusing.protected {
+                    "protected_path"
+                } else {
+                    "denied"
+                }
+                .to_owned(),
+                rules: asked.rules,
+                rule: asked.rule,
+                policy_hash: asked.policy_hash,
+                site: SiteRecord {
+                    line: part.site.line as u64,
+                    column: part.site.column as u64,
+                    context: part.site.context,
+                    depends: part.site.depends,
+                    bound: part.site.bound,
+                    dynamic: part.dynamic,
+                    literal: part.literal,
+                    positional: array_of(&unnamed_json(&part.site.positional)),
+                    mapping: array_of(&unnamed_json(&part.site.mapping)),
+                    redacted: part.redacted,
+                },
+                more: None,
+            }
+        })
+        .collect();
+    if left_out > 0
+        && let Some(last) = records.last_mut()
+    {
+        last.more = Some(left_out as u64);
+    }
+    records
 }
 
 /// What a plan's bounds keep of its sites, in order (ruling 9 of the review

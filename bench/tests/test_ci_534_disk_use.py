@@ -39,6 +39,12 @@ def jobs() -> dict[str, Any]:
     return yaml.safe_load(CI.read_text())["jobs"]
 
 
+def checks_out_the_head(job: dict[str, Any]) -> bool:
+    """A job whose checkout names a ref: the pull request's head, not its
+    merge with main, which is where the workflow comes from."""
+    return "ref" in job["steps"][0].get("with", {})
+
+
 def test_ci_534_every_job_of_the_pass_reports_its_peak_disk_use() -> None:
     for name, job in jobs().items():
         if name == "platforms":
@@ -46,12 +52,40 @@ def test_ci_534_every_job_of_the_pass_reports_its_peak_disk_use() -> None:
         steps = job["steps"]
         runs = [step.get("run") for step in steps]
         assert "actions/checkout@" in steps[0].get("uses", ""), name
-        assert runs[1] == START, (name, runs[1])
+        # A head older than the script has no disk-use.sh, and its lines must
+        # not fail the job there (the reviewer's 8117846958).
+        tail = " || true" if checks_out_the_head(job) else ""
+        assert runs[1] == START + tail, (name, runs[1])
         # `pass`'s last step is its rule, so it reports just before it.
         at = len(steps) - (2 if name == "pass" else 1)
-        assert runs[at] == REPORT, (name, runs)
+        assert runs[at] == REPORT + tail, (name, runs)
         assert steps[at].get("if") == "always()", (name, steps[at])
-        assert runs.count(START) == 1 and runs.count(REPORT) == 1, (name, runs)
+        assert runs.count(START + tail) == 1 and runs.count(REPORT + tail) == 1, (name, runs)
+
+
+def test_ci_534_a_job_that_checks_out_the_head_passes_without_the_script(
+    tmp_path: Path,
+) -> None:
+    # The reviewer's 8117846958: advisories, dco and changelog check out the
+    # pull request's head, and a branch made before #595 has no
+    # disk-use.sh, so `bash .github/scripts/disk-use.sh start` would exit 127
+    # and fail the job. Each of their disk-use lines, run as the runner runs
+    # a step, in a tree without the script, exits 0.
+    heads = {n: j for n, j in jobs().items() if n != "platforms" and checks_out_the_head(j)}
+    assert heads, "no job checks out the head"
+    for name, job in heads.items():
+        lines = [s["run"] for s in job["steps"] if "disk-use.sh" in s.get("run", "")]
+        assert len(lines) == 2, (name, lines)
+        for line in lines:
+            done = subprocess.run(
+                ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", line],
+                cwd=tmp_path,
+                env={"PATH": os.environ["PATH"]},
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            assert done.returncode == 0, (name, line, done.returncode, done.stderr)
 
 
 def run(tmp_path: Path, *args: str, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
@@ -104,7 +138,10 @@ def test_ci_534_the_report_gives_the_peak_over_the_start_and_stops_the_sampler(
     line = "disk use: peak 500 MiB over the 1000 MiB in use at the start; 777 MiB free at the end"
     assert reported.stdout == line + "\n"
     assert (tmp_path / "summary").read_text() == line + "\n"
-    # The sampler is gone (a zombie of a reaped child reads as gone too).
+    # The sampler is gone. Its parent, the start's shell, has exited, so once
+    # killed it is reaped by PID 1 (on the hosted runners no job runs in a
+    # container, and PID 1 reaps); `kill(pid, 0)` would still find a zombie
+    # that nothing reaped.
     time.sleep(0.3)
     with pytest.raises(ProcessLookupError):
         os.kill(sampler, 0)

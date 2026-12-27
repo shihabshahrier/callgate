@@ -94,7 +94,9 @@ fn nested(head: &str, middle: &str, tail: &str, n: usize) -> String {
 
 #[test]
 fn app_001_a_deep_tree_is_torn_down_without_recursion_or_a_leak() {
-    // Shape 1 at the largest script: the deepest tree a script can make.
+    // Shape 1 at the largest script, the byte bound (64 KiB since #580; 1 MiB
+    // before): the deepest tree a script can make, two levels for each
+    // three-byte step.
     let shape_1 = format!("x = a{}\n", ".. ".repeat((MAX_SCRIPT_BYTES - 7) / 3));
     assert!(shape_1.len() <= MAX_SCRIPT_BYTES);
     // Each kind of node that holds others, nested deep.
@@ -107,7 +109,7 @@ fn app_001_a_deep_tree_is_torn_down_without_recursion_or_a_leak() {
     // profiles.
     let strings = 5_000;
     let mut kinds = vec![
-        ("shape 1 at 1 MiB", shape_1),
+        ("shape 1 at the byte bound", shape_1),
         ("unary", nested("-", "1", "", deep)),
         ("binary", format!("x = 1{}\n", " + 1".repeat(deep))),
         ("calls", format!("x = f{}\n", "()".repeat(deep))),
@@ -410,8 +412,8 @@ fn app_001_a_deep_tree_is_torn_down_without_recursion_or_a_leak() {
                 before
             ));
         }
-        if *kind == "shape 1 at 1 MiB" && depth < 500_000 {
-            wrong.push(format!("shape 1 at 1 MiB is only {depth} deep"));
+        if *kind == "shape 1 at the byte bound" && depth < (MAX_SCRIPT_BYTES - 7) / 3 * 2 {
+            wrong.push(format!("shape 1 at the byte bound is only {depth} deep"));
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));

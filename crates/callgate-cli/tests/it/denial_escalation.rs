@@ -4006,12 +4006,6 @@ async fn asked_in_protocol(
         .into_iter()
         .find(|run| !before.contains(run))
         .expect("a new script run");
-    crate::approval_mcp::wait_until_stored_and_free(
-        &setup.path().join("journal.db"),
-        &run_id,
-        &asked,
-    )
-    .await;
     (run_id, state)
 }
 
@@ -4503,12 +4497,6 @@ async fn app_008_a_retry_of_a_request_its_run_went_past_does_not_take_the_next_r
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     };
-    crate::approval_mcp::wait_until_stored_and_free(
-        &setup.path().join("journal.db"),
-        &run_id,
-        &resumed,
-    )
-    .await;
     assert_eq!(setup.received("refund"), 1, "X's refund was not sent once");
     answer_in(&listen, &y, "deny", "Y").await;
     refusal_kept(&setup, &run_id, "the run, ended on Y").await;
@@ -4894,15 +4882,6 @@ async fn app_008_a_retry_that_reads_its_run_again_acts_only_on_the_request_it_na
     let (message, state_a) = the_request(&asked_a);
     assert!(!message.contains("Plan approval needed"), "{message}");
     let run_id = the_script_run(&setup).await;
-    // The answer comes on the short wait's timer, before the run's task has
-    // freed the row: a retry sent at once can find the run still running
-    // (#291's stress run, the ruling there; #405 removes this wait).
-    crate::approval_mcp::wait_until_stored_and_free(
-        &setup.path().join("journal.db"),
-        &run_id,
-        &asked_a,
-    )
-    .await;
     let send_a = |client: &RunningService<RoleClient, ClientConfig>| {
         let peer = client.peer().clone();
         let retried = retry(execute(TWO_ASKS_APART), &state_a, approve());
@@ -5006,27 +4985,14 @@ async fn app_008_a_retry_that_loses_its_claim_to_a_later_request_is_told_its_own
         })
     };
 
-    // The answer comes on the short wait's timer, before the run's task has
-    // freed the row (#291's stress run; #405 removes these waits).
-    crate::approval_mcp::wait_until_stored_and_free(
-        &setup.path().join("journal.db"),
-        &run_id,
-        &asked_a,
-    )
-    .await;
     let r2 = spawn(&client_x, &state_a);
     reached(&hold.join("claim_take-held"), "R2's take").await;
     let asked_b = input_required(spawn(&client_y, &state_a).await.expect("R1"));
     let (_, state_b) = the_request(&asked_b);
     assert_ne!(state_b, state_a, "R1's replay did not ask B");
-    // B's ask waits live for the short wait, then stores the run: R3 is
-    // sent once it is stored and free, and unclaimed.
-    crate::approval_mcp::wait_until_stored_and_free(
-        &setup.path().join("journal.db"),
-        &run_id,
-        &asked_b,
-    )
-    .await;
+    // B's ask stores the run at once (a short wait of 0 s), and its
+    // `input_required` comes only once the row is free (#405): R3, sent
+    // then, finds the run unclaimed.
     let deadline = std::time::Instant::now() + Duration::from_secs(20);
     while claimed(&setup, &run_id).await != Some(false) {
         assert!(

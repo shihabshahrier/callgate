@@ -1,0 +1,1 @@
+{"dup": {"tools": [[{"name": "x", "inputSchema": {"type": "object", "properties": {}}}, false], [{"name": "x", "inputSchema": {"type": "object", "properties": {}}}, true], [{"name": "x-", "inputSchema": {"type": "object", "properties": {}}}, false], [{"name": "x_", "inputSchema": {"type": "object", "properties": {}}}, false]], "notes": [], "lock": null}}

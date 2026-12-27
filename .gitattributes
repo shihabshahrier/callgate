@@ -1,2 +1,6 @@
 # Vendored benchmark suites (BEN-002, ruling 1 on #259).
 bench/suites/** linguist-vendored
+
+# THIRD-PARTY-NOTICES keeps its bytes on every platform: each artifact's copy
+# is compared with it byte for byte, and some texts in it have CRLF (#451).
+THIRD-PARTY-NOTICES -text

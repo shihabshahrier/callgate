@@ -635,6 +635,41 @@ async fn app_006_a_resubmission_after_a_restart_finds_the_stored_run() {
     assert_eq!(setup.runs().await.len(), 1, "a second run started");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_589_a_joining_call_claims_a_dead_holders_run_at_once() {
+    // #589, criterion 2 and case 4 of the tester's list: `serve` A is killed
+    // (SIGKILL) while the first call waits live, and the request is
+    // approved. After a restart the same script, sent again in its
+    // conversation, joins the stored run, and A's lock ended with A: the
+    // call claims the run at once and runs it. The call made before the ask
+    // is not made again, the refund is made once, and there is one run.
+    let setup = Setup::new("5m");
+    let (child, client) = setup.serve().await;
+    let peer = client.peer().clone();
+    let lost = tokio::spawn(async move {
+        let _ = peer
+            .call_tool(params("execute_code", json!({"code": SCRIPT}), Some("c1")))
+            .await;
+    });
+    let pending = setup.wait_pending(1).await;
+    kill(child, client).await;
+    let _ = lost.await;
+    crate::support::until_let_go(setup.path(), &pending[0].1).await;
+    setup.approve(&pending[0].0).await;
+
+    let (child, client) = setup.serve().await;
+    let joined = submit(&setup, &client, Some("c1"), SCRIPT).await;
+    stop(child, client).await;
+    assert!(output(&joined).contains("done"), "{joined}");
+    assert_eq!(
+        setup.called("ping"),
+        1,
+        "the call before the ask was made again"
+    );
+    assert_eq!(setup.called("refund"), 1, "the refund");
+    assert_eq!(setup.runs().await.len(), 1, "a second run started");
+}
+
 // --- criteria 4 and 5: what is not joined --------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2434,6 +2469,176 @@ async fn app_001_an_approved_plan_wait_runs_its_script_once_by_resume_run() {
     assert_ne!(new_run, run, "a finished run was joined: {anew}");
     assert_ne!(new_requests, requests, "{anew}");
     assert_eq!(made(&setup), (1, 1), "the new script ran before its plan");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_001_an_approved_plan_wait_whose_read_passes_its_bound_ends_nothing_and_runs_once_later()
+ {
+    // #567: approved, the stored wait's `resume_run` reads its plan again
+    // in a slot, which the test stage `plan_read` holds past the type
+    // check's bound (10 s). Nothing ends and no worker runs: its claimer
+    // has journaled and counted the plan's answer, stores its records,
+    // ends its claim at once and answers `run_resuming` with
+    // `retry_after_ms` 0 (the architect's ruling 8102432248). Released, the
+    // same `resume_run` claims the run again at once and runs the script
+    // once, under the plan, to its end; the journal holds the plan's answer
+    // once.
+    let setup = Setup::new("0s");
+    let stages = setup.path().join("stages");
+    std::fs::create_dir_all(&stages).expect("the stages' directory");
+    let release = stages.join("plan_read-release");
+    let hold = format!("hold:plan_read:{}", stages.display());
+    let (child, client) = setup.serve_with(&[("CALLGATE_TEST_STORE", &hold)]).await;
+    // The script's own read goes through; the resume's is held.
+    std::fs::write(&release, b"").expect("release");
+    let (run, requests) = pending_run(&send(&client, Some("c1"), PLANNED).await);
+    setup.approve(&requests[0]).await;
+    std::fs::remove_file(&release).expect("hold the next read");
+    let refused = call(&client, Some("c1"), "resume_run", json!({"run_id": run})).await;
+    let before = made(&setup);
+    std::fs::write(&release, b"").expect("release");
+    let resumed = call(&client, Some("c1"), "resume_run", json!({"run_id": run})).await;
+    stop(child, client).await;
+    assert_eq!(code_of(&refused), "run_resuming", "{refused}");
+    assert_eq!(
+        refused["structuredContent"]["details"]["retry_after_ms"],
+        json!(0),
+        "{refused}"
+    );
+    assert!(
+        refused
+            .to_string()
+            .contains("its script could not be read again in time"),
+        "{refused}"
+    );
+    assert_eq!(before, (0, 0), "a worker ran before its plan was read");
+    ran(&resumed, &run);
+    assert_eq!(made(&setup), (1, 1), "the script ran twice");
+    assert_eq!(
+        refunds_allowed_by(setup.path(), &run).await,
+        [json!("plan")]
+    );
+    let approvals = crate::support::journal_entries(setup.path())
+        .await
+        .into_iter()
+        .filter(|e| e.run_id == run && e.kind == callgate_journal::EntryKind::Approval)
+        .count();
+    assert_eq!(approvals, 1, "the plan's answer is journaled once");
+}
+
+/// The bytes process `pid` maps now (`VmSize`).
+#[cfg(target_os = "linux")]
+fn mapped_bytes(pid: u32) -> u64 {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).expect("serve's status");
+    let kib: u64 = status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmSize:"))
+        .expect("VmSize")
+        .trim()
+        .trim_end_matches(" kB")
+        .trim()
+        .parse()
+        .expect("kB");
+    kib << 10
+}
+
+/// Process `pid`'s soft limit on its address space, as `/proc` gives it:
+/// a number of bytes, or `unlimited`.
+#[cfg(target_os = "linux")]
+fn address_space_limit(pid: u32) -> String {
+    let limits = std::fs::read_to_string(format!("/proc/{pid}/limits")).expect("serve's limits");
+    limits
+        .lines()
+        .find_map(|line| line.strip_prefix("Max address space"))
+        .and_then(|rest| rest.split_whitespace().next())
+        .expect("the address space's soft limit")
+        .to_owned()
+}
+
+/// Sets process `pid`'s soft limit on its address space to `soft` (bytes,
+/// or `unlimited`). The hard limit stays as it is.
+#[cfg(target_os = "linux")]
+fn limit_address_space(pid: u32, soft: &str) {
+    let status = std::process::Command::new("prlimit")
+        .arg(format!("--pid={pid}"))
+        .arg(format!("--as={soft}:"))
+        .status()
+        .expect("prlimit");
+    assert!(status.success(), "prlimit --as={soft}: {status}");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_001_an_approved_plan_whose_second_read_cannot_start_its_thread_keeps_its_approval() {
+    // #567, finding 2 of the second read of #580 (8110535021), and the
+    // architect's ruling 8110750378: approved, the stored wait's
+    // `resume_run` reads its plan again, on a thread of
+    // `callgate_proto::STACK_BYTES` that cannot start, because `serve`'s
+    // address space is held to what it maps now and half that stack more.
+    // A read that did not start is "not read", never a script error: the
+    // script and its plan did not change, so nothing ends, no worker
+    // runs, the person's approval stays, and the call is answered
+    // `run_resuming` with a retry, logged once at error level. With the
+    // hold lifted, the same `resume_run` runs the script once, under the
+    // plan, to its end; the journal holds the plan's answer once.
+    let setup = Setup::new("0s");
+    let log = setup.path().join("serve.log");
+    let mut child = setup
+        .command(&["serve", "--stdio"])
+        // One allocator arena, so that new arenas do not take the room the
+        // hold leaves (glibc).
+        .env("MALLOC_ARENA_MAX", "1")
+        .stdin(Stdio::piped())
+        .stderr(std::fs::File::create(&log).expect("log file"))
+        .spawn()
+        .expect("start callgate serve");
+    let transport =
+        IntoTransport::<RoleClient, std::io::Error, TransportAdapterAsyncRW>::into_transport((
+            child.stdout.take().expect("stdout"),
+            child.stdin.take().expect("stdin"),
+        ));
+    let client = tokio::time::timeout(
+        LIMIT,
+        rmcp::serve_client_with_lifecycle((), transport, Revision::V2026_07_28.lifecycle()),
+    )
+    .await
+    .expect("handshake in time")
+    .expect("handshake with callgate serve --stdio");
+    let pid = child.id().expect("serve's pid");
+    let (run, requests) = pending_run(&send(&client, Some("c1"), PLANNED).await);
+    setup.approve(&requests[0]).await;
+    let room = (callgate_proto::STACK_BYTES / 2) as u64;
+    let unheld = address_space_limit(pid);
+    limit_address_space(pid, &(mapped_bytes(pid) + room).to_string());
+    let refused = call(&client, Some("c1"), "resume_run", json!({"run_id": run})).await;
+    let before = made(&setup);
+    let held_log = std::fs::read_to_string(&log).expect("log");
+    limit_address_space(pid, &unheld);
+    let resumed = call(&client, Some("c1"), "resume_run", json!({"run_id": run})).await;
+    stop(child, client).await;
+    assert_eq!(code_of(&refused), "run_resuming", "{refused}");
+    assert!(
+        refused["structuredContent"]["details"]["retry_after_ms"].is_u64(),
+        "no retry: {refused}"
+    );
+    assert_eq!(before, (0, 0), "a worker ran before its plan was read");
+    let errors: Vec<&str> = held_log
+        .lines()
+        .filter(|line| line.contains("ERROR"))
+        .collect();
+    assert_eq!(errors.len(), 1, "logged once at error level: {held_log}");
+    ran(&resumed, &run);
+    assert_eq!(made(&setup), (1, 1), "the script ran twice");
+    assert_eq!(
+        refunds_allowed_by(setup.path(), &run).await,
+        [json!("plan")]
+    );
+    let approvals = crate::support::journal_entries(setup.path())
+        .await
+        .into_iter()
+        .filter(|e| e.run_id == run && e.kind == callgate_journal::EntryKind::Approval)
+        .count();
+    assert_eq!(approvals, 1, "the plan's answer is journaled once");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
