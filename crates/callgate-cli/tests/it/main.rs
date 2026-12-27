@@ -107,5 +107,6 @@ mod tools;
 mod typecheck;
 mod typecheck_confined;
 mod typecheck_valid;
+mod unpassed_methods;
 mod version;
 mod worker_paths;
