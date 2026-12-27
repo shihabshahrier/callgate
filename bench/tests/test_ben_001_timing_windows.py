@@ -103,6 +103,7 @@ def test_ben_001_timing_efficiency_clips_to_the_attempts_windows() -> None:
     assert (efficiency["callgate_ms"], efficiency["approval_wait_ms"]) == (0, 200), efficiency
 
 
+@pytest.mark.serial  # #532: measures time
 def test_ben_001_timing_the_runner_records_each_tool_calls_window(tmp_path: Path) -> None:
     run = _dogfood(tmp_path, tasks=_single_tasks(1))
     (record,) = run.records()
@@ -235,6 +236,7 @@ class _Session:
         raise self.error
 
 
+@pytest.mark.serial  # #532: holds a time bound; measures time
 @pytest.mark.parametrize(
     "error",
     [RuntimeError("the transport broke"), __import__("asyncio").CancelledError()],
