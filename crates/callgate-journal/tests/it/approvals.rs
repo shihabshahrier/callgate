@@ -175,6 +175,59 @@ async fn app_003_requests_expiring_at_once_all_expire() {
     }
 }
 
+/// A request that expired stays expired in the store, and nothing more is
+/// taken from it: a second expiry and a close take nothing, no answer is
+/// taken and no delivery failure counted, it is not listed as pending, and
+/// it reads expired at the time it expired. The later calls come at a time
+/// before its expiry too, so only its stored state can refuse them. (#600:
+/// an expiry that returned the expired row but left the request pending in
+/// the store passed every test.)
+async fn an_expired_request_takes_nothing_more(store: Arc<dyn ApprovalStore>, name: &str) {
+    let row = pending("apr_1", 5_000);
+    store.insert_approval(&row).await.expect("insert");
+    let expired = store
+        .expire_approval("apr_1", 6_000)
+        .await
+        .expect("expire")
+        .unwrap_or_else(|| panic!("{name}: the request was not expired at its expiry"));
+    assert_eq!(expired.state, ApprovalState::Expired, "{name}");
+    assert_eq!(expired.decided_ms, Some(6_000), "{name}");
+
+    for now in [1_000, 7_000] {
+        let again = store.expire_approval("apr_1", now).await.expect("expire");
+        assert!(again.is_none(), "{name}: expired again at {now}: {again:?}");
+        let closed = store.close_approval("apr_1", now).await.expect("close");
+        assert!(closed.is_none(), "{name}: closed at {now}: {closed:?}");
+    }
+    let late = decided(&row, ApprovalState::Approved, "terminal");
+    assert!(
+        !store.decide_approval(&late, 1_000).await.expect("decide"),
+        "{name}: an expired request took an answer"
+    );
+    let counted = store
+        .note_delivery_failure("apr_1", "mcp", 16)
+        .await
+        .expect("count");
+    assert_eq!(counted, None, "{name}: a failure was counted");
+    let listed = store.pending_approvals(1_000).await.expect("list");
+    assert!(listed.is_empty(), "{name}: listed as pending: {listed:?}");
+
+    let stored = store.approval("apr_1").await.expect("read").expect("row");
+    assert_eq!(stored.state, ApprovalState::Expired, "{name}");
+    assert_eq!(stored.decided_ms, Some(6_000), "{name}");
+    assert_eq!(stored.approver, None, "{name}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn app_003_an_expired_request_takes_nothing_more() {
+    an_expired_request_takes_nothing_more(Arc::new(MemoryStore::new()), "memory").await;
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let sqlite = SqliteStore::open(dir.path().join("journal.db"))
+        .await
+        .expect("open");
+    an_expired_request_takes_nothing_more(Arc::new(sqlite), "sqlite").await;
+}
+
 // --- #588: a row that no read takes back ------------------------------------------------------
 
 /// `levels` lists, one in the other.
