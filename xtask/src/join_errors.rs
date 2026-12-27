@@ -5,8 +5,11 @@
 //!
 //! A source scan of the workspace's production code (`crates/*/src`, test
 //! modules left out). Each place a task's result is had (a `JoinError`
-//! named, `join_next().await`, `join_all().await`, `spawn_blocking(`, or
-//! `.await` on a `JoinHandle`) opens a window of the next lines. In it, an
+//! named, `join_next().await`, `join_all().await`, `spawn_blocking(`,
+//! rmcp's `RunningService::waiting()`, `cancel()` or `close_with_timeout(`
+//! awaited, or `.await` on a `JoinHandle` or on one of those calls' futures
+//! held by name, also selected as `&mut name`) opens a window of the next
+//! lines (#385, row 1). In it, an
 //! error bound by name (`Err(error)`, or a closure's `|error|`) must not be
 //! formatted: `{error}`, `{error:?}`, `error.to_string()`, or passed to a
 //! format macro (`, error)`). A line that calls `join_error_text` is fine.
@@ -132,8 +135,15 @@ fn production(source: &str) -> Vec<&str> {
     lines
 }
 
-/// Names that hold a `JoinHandle`: declared with the type, or set from a
-/// spawn.
+/// The calls of rmcp's `RunningService` whose future gives a task's
+/// `JoinError` (rmcp 3.9: `waiting`, `close`, `close_with_timeout`,
+/// `cancel`). `close()` is left out: the workspace calls no rmcp `close`,
+/// and a store's or a connection's `close().await` is no task's (#385).
+const RMCP_JOINS: [&str; 3] = [".waiting()", ".cancel()", ".close_with_timeout("];
+
+/// Names that hold a `JoinHandle`: declared with the type, set from a
+/// spawn, or set from one of [`RMCP_JOINS`] (`let waiting =
+/// running.waiting();`, #385).
 fn handles(lines: &[&str]) -> Vec<String> {
     let mut names = Vec::new();
     for line in lines {
@@ -157,6 +167,14 @@ fn handles(lines: &[&str]) -> Vec<String> {
         {
             names.extend(last_ident(name.trim().trim_start_matches("mut ")));
         }
+        if let Some(rest) = line.strip_prefix("let ")
+            && let Some((name, value)) = rest.split_once('=')
+            && RMCP_JOINS
+                .iter()
+                .any(|call| value.trim_end().trim_end_matches(';').ends_with(call))
+        {
+            names.extend(last_ident(name.trim().trim_start_matches("mut ")));
+        }
     }
     names
 }
@@ -166,9 +184,12 @@ fn is_join_site(line: &str, handles: &[String]) -> bool {
         || line.contains("join_next().await")
         || line.contains("join_all().await")
         || line.contains("spawn_blocking(")
-        || handles
-            .iter()
-            .any(|name| line.contains(&format!("{name}.await")))
+        || RMCP_JOINS.iter().any(|call| {
+            line.contains(&format!("{call}.await")) || call.ends_with('(') && line.contains(call)
+        })
+        || handles.iter().any(|name| {
+            line.contains(&format!("{name}.await")) || line.contains(&format!("&mut {name}"))
+        })
 }
 
 /// The names `line` binds an error to: `Err(name)` and `|name|`. An

@@ -792,14 +792,17 @@ impl MockServer {
             .freeze_after_calls(self.inner.freeze_after_calls);
         let recorder = self.inner.recorder.clone();
         let name = self.inner.name.clone();
+        // The start's error first: it is the server's own, not the session
+        // task's, which `waiting()` gives and this drops. The join-errors
+        // guard reads the lines after that call (#385).
         match self.clone().serve(transport).await {
-            Ok(running) => {
-                let _ = running.waiting().await;
-            }
             Err(error) => {
                 let message = format!("mock server {name}: connection failed: {error}");
                 eprintln!("{message}");
                 recorder.record_server_error(message);
+            }
+            Ok(running) => {
+                let _ = running.waiting().await;
             }
         }
     }
