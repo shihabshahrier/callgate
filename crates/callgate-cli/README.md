@@ -7,9 +7,9 @@ The `callgate` command-line tool. [callgate](https://github.com/shihabshahrier/c
 ## Install
 
 ```sh
-cargo install callgate-cli     # from source
+cargo install callgate-cli callgate-schema   # from source, both at the same version
 uvx --from callgate-mcp callgate --version   # Python launcher (binary wheel)
-npx callgate --version         # npm launcher
+npx callgate --version                       # npm launcher
 ```
 
 ## Use
