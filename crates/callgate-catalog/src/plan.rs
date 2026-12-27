@@ -335,17 +335,46 @@ impl std::fmt::Display for PlanError {
 
 impl std::error::Error for PlanError {}
 
-/// The plan of `source`, a script that can call `tools`. A script longer
-/// than [`callgate_proto::MAX_SCRIPT_BYTES`] is refused first, before any
-/// lexer runs, whatever the caller checked: the plan thread's stack and
-/// memory rest on that bound (the architect's ruling 8110750378 on #580).
-/// Then it is scanned, an early exit, and parsed, walked and dropped on a
-/// thread of its own with a [`STACK_BYTES`] stack.
-pub fn extract(source: &str, tools: &Tools) -> Result<Plan, PlanError> {
-    callgate_proto::prescan::within_bytes(source).map_err(PlanError::past)?;
-    prescan_at(source, &Bounds::PLAN)?;
+/// The plan of `source`, a script that can call `tools`, or why it has
+/// none; `Err` when the plan thread could not start, which says nothing of
+/// the script (finding 2 of the second read of #580, and the architect's
+/// ruling 8110750378 on it). A script longer than
+/// [`callgate_proto::MAX_SCRIPT_BYTES`] is refused first, before any lexer
+/// runs, whatever the caller checked: the plan thread's stack and memory
+/// rest on that bound (the same ruling). Then it is scanned, an early exit,
+/// and parsed, walked and dropped on a thread of its own with a
+/// [`STACK_BYTES`] stack.
+pub fn read(source: &str, tools: &Tools) -> Result<Result<Plan, PlanError>, Unstarted> {
+    if let Err(refused) = callgate_proto::prescan::within_bytes(source)
+        .map_err(PlanError::past)
+        .and_then(|()| prescan_at(source, &Bounds::PLAN))
+    {
+        return Ok(Err(refused));
+    }
     on_plan_thread(source, tools)
 }
+
+/// [`read`] for the tests, the fuzz targets and the examples: a plan
+/// thread that cannot start panics here, where `serve` answers that the
+/// script was not read.
+pub fn extract(source: &str, tools: &Tools) -> Result<Plan, PlanError> {
+    read(source, tools).unwrap_or_else(|unstarted| panic!("{unstarted}"))
+}
+
+/// A plan thread that could not start: the system refused its stack or
+/// the thread. It says nothing of the script, which was not read, and the
+/// same script may be read again (ruling 8110750378 on #580). Its text is
+/// the system's error, which holds nothing of the script.
+#[derive(Debug)]
+pub struct Unstarted(std::io::Error);
+
+impl std::fmt::Display for Unstarted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the plan thread could not start: {}", self.0)
+    }
+}
+
+impl std::error::Error for Unstarted {}
 
 /// The extractor below its byte bound, for the tests: the scan at
 /// `bounds`, then the plan thread, with no byte check. It reaches the
@@ -353,11 +382,12 @@ pub fn extract(source: &str, tools: &Tools) -> Result<Plan, PlanError> {
 /// first since #580 (the architect's ruling 8110750378): a script within
 /// 64 KiB holds neither 1,000,000 syntax nodes nor 100,000 tokens, and few
 /// of the shapes that chain 10,000 operators. With the scan's bounds
-/// raised it reaches the measured depth bound alone.
+/// raised it reaches the measured depth bound alone. A plan thread that
+/// cannot start panics.
 #[cfg(test)]
 fn extract_within(source: &str, tools: &Tools, bounds: &Bounds) -> Result<Plan, PlanError> {
     prescan_at(source, bounds)?;
-    on_plan_thread(source, tools)
+    on_plan_thread(source, tools).unwrap_or_else(|unstarted| panic!("{unstarted}"))
 }
 
 /// [`extract_here`] on the extractor's own thread, past the scan.
@@ -367,26 +397,23 @@ fn extract_within(source: &str, tools: &Tools, bounds: &Bounds) -> Result<Plan, 
 /// tree, of a partial tree on a syntax error and of anything that owns a
 /// subtree, happen on it, and its stack holds the most tokens a script
 /// within the byte bound just checked can have. What crosses back is the
-/// plan, or a [`PlanError`], which holds no tree.
-fn on_plan_thread(source: &str, tools: &Tools) -> Result<Plan, PlanError> {
+/// plan, or a [`PlanError`], which holds no tree; or [`Unstarted`], when
+/// the thread could not start (its stack could not be mapped, say), which
+/// is no answer about the script.
+fn on_plan_thread(source: &str, tools: &Tools) -> Result<Result<Plan, PlanError>, Unstarted> {
     std::thread::scope(|scope| {
-        std::thread::Builder::new()
+        let thread = std::thread::Builder::new()
             .name("callgate-plan".into())
             .stack_size(STACK_BYTES)
             .spawn_scoped(scope, || extract_here(source, tools))
-            .map_err(|error| PlanError::Syntax {
+            .map_err(Unstarted)?;
+        Ok(thread.join().unwrap_or_else(|_| {
+            Err(PlanError::Syntax {
                 line: 1,
                 column: 1,
-                message: format!("cannot start the extractor: {error}"),
-            })?
-            .join()
-            .unwrap_or_else(|_| {
-                Err(PlanError::Syntax {
-                    line: 1,
-                    column: 1,
-                    message: "the extractor stopped".into(),
-                })
+                message: "the extractor stopped".into(),
             })
+        }))
     })
 }
 

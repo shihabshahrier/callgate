@@ -32,7 +32,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
-use callgate_catalog::plan::{Argument, Context, Kind, Plan, PlanError, Site, Tools, extract};
+use callgate_catalog::plan::{Argument, Context, Kind, Plan, PlanError, Site, Tools};
 use callgate_gate::approvals::{PlanSite, PlanSummary, Source, Taint, Unnamed};
 use callgate_gate::{Call, Previewed, RunState};
 use callgate_policy::labels::{LabelUse, split};
@@ -104,12 +104,14 @@ impl PlanReads {
     /// script runs. The thread keeps its slot until it ends, past either; a
     /// caller that stops waiting (its client gone) gives back a slot it
     /// waits for, and its thread, once it has one, keeps it only until it
-    /// ends.
+    /// ends. `Ok(Err)` for a read that ended with no answer, [`Ended`]: no
+    /// `JoinError` leaves here, since its text carries a panic's message
+    /// (#43's rule; point 3 of the architect's read of #580).
     async fn read<T: Send + 'static>(
         &self,
         bound: Duration,
         read: impl FnOnce() -> T + Send + 'static,
-    ) -> Result<Result<T, tokio::task::JoinError>, Unread> {
+    ) -> Result<Result<T, Ended>, Unread> {
         let deadline = tokio::time::Instant::now() + bound;
         let waited = tokio::select! {
             biased;
@@ -132,9 +134,23 @@ impl PlanReads {
         tokio::select! {
             biased;
             () = self.stopped() => Err(Unread::Stopping),
-            read = tokio::time::timeout_at(deadline, thread) => read.map_err(|_| Unread::Late),
+            read = tokio::time::timeout_at(deadline, thread) => match read {
+                Ok(read) => Ok(read.map_err(|error| Ended {
+                    panicked: error.is_panic(),
+                })),
+                Err(_) => Err(Unread::Late),
+            },
         }
     }
+}
+
+/// A plan read whose thread ended with no answer: it panicked, or its task
+/// was cancelled. What a log line may say of it is
+/// [`callgate_proto::text::join_error_text`]'s, never the panic's message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Ended {
+    /// Whether the read panicked.
+    pub(crate) panicked: bool,
 }
 
 /// Why a script's plan was not read, for a reason of `serve`'s and not of
@@ -148,6 +164,11 @@ pub(crate) enum Unread {
     Late,
     /// `serve`'s stop has begun.
     Stopping,
+    /// The plan thread could not start: the system refused its stack or
+    /// the thread (finding 2 of the second read of #580, and the
+    /// architect's ruling 8110750378 on it). Logged once, at error level,
+    /// where it happens.
+    Unstarted,
 }
 
 /// Why a script has no plan.
@@ -178,6 +199,13 @@ pub(crate) fn unread_script(run_id: &str, unread: Unread) -> ModelError {
             "Nothing ran and nothing was sent.",
             "Run the script again.",
         ),
+        Unread::Unstarted => ModelError::new(
+            ErrorCode::ExecutorUnavailable,
+            "callgate could not start the thread that reads a script's tool calls, so the script \
+             did not start.",
+            "Nothing ran and nothing was sent.",
+            "Run the script again.",
+        ),
     };
     error.details(json!({"run_id": run_id}))
 }
@@ -201,6 +229,14 @@ pub(crate) fn unread_again(
             format!("Run {run_id} was not resumed: its script could not be read again in time."),
             "A run's plan is read again before it goes on, and callgate reads only a few \
              scripts at once; nothing was run or sent from here.",
+            crate::suspend::again_in(again, retry_after_ms),
+        )
+        .details(json!({"run_id": run_id, "retry_after_ms": retry_after_ms})),
+        Unread::Unstarted => ModelError::new(
+            ErrorCode::RunResuming,
+            format!("Run {run_id} was not resumed: its script could not be read again."),
+            "A run's plan is read again before it goes on, and callgate could not start the \
+             thread that reads it; nothing was run or sent from here.",
             crate::suspend::again_in(again, retry_after_ms),
         )
         .details(json!({"run_id": run_id, "retry_after_ms": retry_after_ms})),
@@ -279,14 +315,26 @@ pub(crate) async fn analyze(
     }
     let source = code.to_owned();
     // Parsing is CPU work, off the async threads, in a slot; it runs on a
-    // thread of its own with a large stack, inside `extract`.
-    let read = reads.read(bound(wall_ms), move || extract(&source, &tools));
+    // thread of its own with a large stack, inside `read`.
+    let read = reads.read(bound(wall_ms), move || {
+        callgate_catalog::plan::read(&source, &tools)
+    });
     let plan: Plan = match read.await.map_err(NoPlan::Unread)? {
-        Ok(plan) => plan?,
-        Err(error) => {
+        Ok(Ok(plan)) => plan?,
+        // Not read, for a reason of `serve`'s (ruling 8110750378 on #580):
+        // the same script may be read again.
+        Ok(Err(unstarted)) => {
+            tracing::error!(run_id, error = %unstarted, "a script's plan was not read");
+            return Err(NoPlan::Unread(Unread::Unstarted));
+        }
+        Err(Ended { panicked }) => {
             // A panic in the extractor is a bug; the script does not run
             // without its plan.
-            tracing::error!(run_id, error = %error, "a script's plan could not be extracted");
+            tracing::error!(
+                run_id,
+                error = callgate_proto::text::join_error_text(panicked),
+                "a script's plan could not be extracted"
+            );
             return Ok(Decided::Rejected(unextracted(run_id)));
         }
     };
@@ -1034,7 +1082,10 @@ mod read_tests {
 
     use tokio::sync::oneshot;
 
-    use super::{MOST_PLAN_READS, PlanReads, Unread, bound};
+    use callgate_proto::errors::ErrorCode;
+    use serde_json::json;
+
+    use super::{MOST_PLAN_READS, PlanReads, Unread, bound, unread_again, unread_script};
 
     /// Longer than any wait here should take.
     const LONG: Duration = Duration::from_secs(30);
@@ -1096,6 +1147,33 @@ mod read_tests {
         let read = reads.read(LONG, || -> u32 { panic!("a bug") }).await;
         assert!(read.expect("not refused").is_err(), "the panic is told");
         until_free(&reads, 2).await;
+    }
+
+    /// Finding 2 of the second read of #580, and the architect's ruling
+    /// 8110750378: a plan thread that could not start is "not read", never
+    /// a script error. A new script gets `executor_unavailable`, with only
+    /// its run; a run taken up again gets `run_resuming`, with a retry.
+    #[test]
+    fn app_001_a_plan_thread_that_could_not_start_is_answered_as_not_read() {
+        let new = unread_script("run_1", Unread::Unstarted);
+        assert_eq!(new.code(), ErrorCode::ExecutorUnavailable);
+        assert!(
+            new.message().contains("could not start the thread"),
+            "{}",
+            new.message()
+        );
+        assert_eq!(new.details_value(), Some(&json!({"run_id": "run_1"})));
+        let again = unread_again("run_1", Unread::Unstarted, 250, "Make the same call again");
+        assert_eq!(again.code(), ErrorCode::RunResuming);
+        assert!(
+            again.message().contains("could not be read again"),
+            "{}",
+            again.message()
+        );
+        assert_eq!(
+            again.details_value(),
+            Some(&json!({"run_id": "run_1", "retry_after_ms": 250}))
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
