@@ -147,6 +147,7 @@ def test_ben_003_no_dogfood_pin_starts_a_binary_the_round_did_not_hash() -> None
 # ---- callgate's log ---------------------------------------------------------------------------
 
 
+@pytest.mark.usefixtures("no_listing_before")
 def test_ben_003_a_log_over_its_bound_is_a_harness_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, run_cli
 ) -> None:

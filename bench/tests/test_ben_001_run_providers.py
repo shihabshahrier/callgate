@@ -128,6 +128,7 @@ def test_ben_001_run_a_tool_call_then_a_final_answer(tmp_path: Path, provider: s
     assert isinstance(efficiency["latency_ms"], int) and efficiency["latency_ms"] >= 0
 
 
+@pytest.mark.serial  # #532: holds a time bound; measures time
 def test_ben_001_run_retries_a_429_when_retry_after_says(tmp_path: Path, provider: str) -> None:
     task = a_task()
     # retry-after: 3, against the 1 s a retry without it waits: the bound,
@@ -146,6 +147,7 @@ def test_ben_001_run_retries_a_429_when_retry_after_says(tmp_path: Path, provide
     assert record["efficiency"]["round_trips"] == 2
 
 
+@pytest.mark.serial  # #532: holds a time bound; measures time
 def test_ben_001_run_backs_off_between_retries(tmp_path: Path, provider: str) -> None:
     # Two 429s without retry-after, then success: each wait is longer than
     # the one before. The runner waits 1 s, then 2 s, between the arrivals;
@@ -230,6 +232,7 @@ def test_ben_001_run_stops_at_the_turn_cap(tmp_path: Path, provider: str) -> Non
 UNANSWERED_FOR_S = 120
 
 
+@pytest.mark.serial  # #532: holds a time bound; measures time
 def test_ben_001_run_gives_up_on_a_request_past_its_timeout(tmp_path: Path, provider: str) -> None:
     # #523: timed from the stand-in model receiving the request to the
     # attempt's end, so no process start is in it. With a 1 s request

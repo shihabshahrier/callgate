@@ -139,6 +139,7 @@ def test_ben_004_run_container_refuses_without_the_schema_worker(tmp_path: Path)
     assert "--bin callgate-schema-worker" in done.stderr, "the build line does not build it"
 
 
+@pytest.mark.serial  # #532: writes under the repository's bench/results
 @pytest.mark.parametrize("given", [False, True], ids=["beside_callgate", "at_its_variable"])
 def test_ben_004_run_container_mounts_the_schema_worker_read_only(
     tmp_path: Path, given: bool

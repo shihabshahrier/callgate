@@ -265,14 +265,52 @@ impl Setup {
         assert_eq!(run.code, Some(0), "approvals {verb}: {}", run.stderr);
     }
 
-    /// The `tools/call` requests `shop` received, as `tool` names.
+    /// The `tools/call` requests `shop` received, as `tool` names, but
+    /// [`marker`](Self::marker)'s.
     fn received(&self) -> Vec<String> {
+        self.calls_at().into_iter().map(|(_, tool)| tool).collect()
+    }
+
+    /// The `tools/call` requests `shop` received, but
+    /// [`marker`](Self::marker)'s: where each came in `shop`'s log, and its
+    /// tool (#555).
+    fn calls_at(&self) -> Vec<(usize, String)> {
         self.shop
             .requests()
             .into_iter()
-            .filter(|r| r.method == "tools/call")
-            .filter_map(|r| r.tool)
+            .filter(|r| r.method == "tools/call" && r.arguments != Some(marker_arguments()))
+            .filter_map(|r| Some((r.index, r.tool?)))
             .collect()
+    }
+
+    /// A marker in `shop`'s log (#555, after #488's rule for a count that
+    /// must be 0): a direct `list_orders`, which is allowed and goes out at
+    /// once, with arguments of its own; it waits for the answer, so the call
+    /// is in the log, and returns where it came. A call that comes after the
+    /// marker in the log reached `shop` after this moment.
+    async fn marker(&self, client: &Client) -> usize {
+        let Value::Object(arguments) =
+            json!({"tool": "shop.list_orders", "arguments": marker_arguments()})
+        else {
+            unreachable!()
+        };
+        let answer = tokio::time::timeout(
+            LIMIT,
+            client.call_tool(CallToolRequestParams::new("call_tool").with_arguments(arguments)),
+        )
+        .await
+        .expect("the marker's answer in time")
+        .expect("the marker's result");
+        assert_ne!(answer.is_error, Some(true), "the marker: {answer:?}");
+        let marked: Vec<usize> = self
+            .shop
+            .requests()
+            .into_iter()
+            .filter(|r| r.arguments == Some(marker_arguments()))
+            .map(|r| r.index)
+            .collect();
+        assert_eq!(marked.len(), 1, "the marker reached shop once: {marked:?}");
+        marked[0]
     }
 
     /// `runs show <run_id> --json`.
@@ -281,6 +319,11 @@ impl Setup {
         assert_eq!(run.code, Some(0), "runs show: {}", run.stderr);
         serde_json::from_str(&run.stdout).expect("runs show --json")
     }
+}
+
+/// The arguments of [`Setup::marker`]'s call: a page no script asks for.
+fn marker_arguments() -> Value {
+    json!({"page": 555})
 }
 
 async fn stop(mut child: Child, client: Client) {
@@ -373,11 +416,24 @@ async fn app_001_one_request_lists_every_site_before_any_call() {
         "the first request is the plan: {request}"
     );
     let before = setup.received();
+    // A call sent before the answer could still be on its way, so `before`
+    // may be empty without proving it (#555): every call must come after a
+    // marker made before the answer, checked once the script ended.
+    let marked = setup.marker(&client).await;
     setup.answer("approve", request["id"].as_str().expect("id"));
     let answer = script.await.expect("the script's task");
     let _ = watch.start_kill();
     stop(child, client).await;
 
+    let early: Vec<(usize, String)> = setup
+        .calls_at()
+        .into_iter()
+        .filter(|(at, _)| *at < marked)
+        .collect();
+    assert!(
+        early.is_empty(),
+        "calls reached shop before the answer: {early:?}, the marker at {marked}"
+    );
     assert_eq!(request["kind"], "plan", "{request}");
     let verdicts: Vec<(u64, String)> = items(&request)
         .iter()
@@ -1123,6 +1179,14 @@ async fn app_001_bikroybuddys_leak_script_raises_one_request() {
     assert_eq!(request["kind"], "plan", "{request}");
     assert_eq!(items(&request).len(), 3, "{request}");
     assert!(before.is_empty(), "{before:?}");
+    // A call sent before the denial could still have been on its way when
+    // `before` was read (#555); once serve stopped, every call it sent is
+    // in shop's log, so none was sent.
+    let ever = setup.received();
+    assert!(
+        ever.is_empty(),
+        "a call of the denied plan reached shop: {ever:?}"
+    );
     assert!(later.is_err(), "a second request: {later:?}");
 }
 

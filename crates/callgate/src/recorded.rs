@@ -138,7 +138,8 @@ const READ_OUTPUT: &str = "callgate.read_output";
 /// The chain of a run a claimer holds: read once under its claim, verified,
 /// with no end in it. Its entries are private, and [`read_chain`] is the
 /// only one that makes one, which only `script::claimed_chain` calls (A of
-/// the architect's delta read of #466 at `30ecad76`): a claimer that has
+/// the architect's delta read of #466 at `30ecad76`), and a plan's retry of
+/// a run with no row, before it claims the plan (#435, part 4): a claimer that has
 /// one knows its run has not ended, and one that has none has been answered.
 /// So no code that replays, sends or ends a claimed run asks again.
 #[derive(Debug)]
@@ -180,7 +181,8 @@ pub(crate) enum ChainRead {
 
 /// Reads run `run_id`'s chain, once, and says which of the four it is.
 /// Journals nothing. Only for the claimer of the run
-/// (`script::claimed_chain`).
+/// (`script::claimed_chain`), or, for a run with no row to claim, the plan's
+/// retry that goes on to claim its plan (`Scripts::run_planned`).
 pub(crate) async fn read_chain(journal: &Journal, run_id: &str) -> ChainRead {
     let (entries, broken) = match verdict(journal, run_id).await {
         Ok(read) => read,
@@ -223,14 +225,26 @@ pub(crate) async fn read_end(journal: &Journal, run_id: &str) -> EndRead {
 }
 
 /// Run `run_id`'s entries as read, with why they do not verify; or why they
-/// cannot be read.
+/// cannot be read. An entry that was read and does not decode (an unknown
+/// `kind`, `data` that is not JSON) is a chain that cannot be trusted, not
+/// one that cannot be read: the entries that do decode are what it holds,
+/// and they say whether the run ended (#498).
 async fn verdict(journal: &Journal, run_id: &str) -> Result<(Vec<Entry>, Option<String>), String> {
-    let entries = journal
-        .entries(run_id)
+    let read = journal
+        .entries_decoded(run_id)
         .await
         .map_err(|error| error.to_string())?;
-    let broken = verify_chain(&entries).err().map(|error| error.to_string());
-    Ok((entries, broken))
+    if read.undecodable > 0 {
+        let error = format!(
+            "{} of run {run_id}'s journal entries do not decode",
+            read.undecodable
+        );
+        return Ok((read.entries, Some(error)));
+    }
+    let broken = verify_chain(&read.entries)
+        .err()
+        .map(|error| error.to_string());
+    Ok((read.entries, broken))
 }
 
 /// Whether `entries` hold a run's end.

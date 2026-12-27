@@ -70,6 +70,7 @@ def _hold(env: dict[str, str] | None = None) -> subprocess.Popen:
     return process
 
 
+@pytest.mark.serial  # #532: holds a time bound
 def test_ben_001_a_second_paid_process_on_one_ledger_sends_nothing(tmp_path: Path) -> None:
     write_ledger(home(), 0.0)
     holder = _hold()
@@ -87,6 +88,7 @@ def test_ben_001_a_second_paid_process_on_one_ledger_sends_nothing(tmp_path: Pat
     assert sent, "nothing ran once the holder was gone"
 
 
+@pytest.mark.serial  # #532: holds a time bound
 def test_ben_001_ledger_add_takes_the_lock_too(tmp_path: Path) -> None:
     from test_ben_001_ledger import paid_round as run
 
