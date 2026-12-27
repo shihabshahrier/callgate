@@ -1885,6 +1885,37 @@ mod tests {
     use crate::hold::STORE_HOOK;
     use crate::store::wal_path;
 
+    /// The supervisor panics while its task runs (#385, row 7a): its end
+    /// says so, and the store still closes.
+    #[tokio::test]
+    async fn jrn_001_a_supervisor_that_panics_says_so_and_the_store_closes() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let hooks = dir.path().join("hooks");
+        std::fs::create_dir(&hooks).expect("the hooks directory");
+        STORE_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(format!("hold:supervisor_panic:{}", hooks.display()));
+        });
+        let store = crate::SqliteStore::open_serving(
+            dir.path().join("journal.db"),
+            crate::Durability::default(),
+        )
+        .await
+        .expect("open");
+        let end = || {
+            let tasks = crate::Store::tasks(&store);
+            let [(_, end)] = <[_; 1]>::try_from(tasks).ok().expect("one task");
+            end
+        };
+        std::fs::write(hooks.join("supervisor_panic-release"), b"").expect("the release");
+        let limit = std::time::Duration::from_secs(5);
+        let panicked = tokio::time::timeout(limit, end()).await;
+        assert_eq!(panicked, Ok(true), "the supervisor's end");
+        let closed = tokio::time::timeout(limit, crate::Store::close(&store)).await;
+        assert_eq!(closed, Ok(()), "the store's close");
+        assert_eq!(tokio::time::timeout(limit, end()).await, Ok(true));
+        STORE_HOOK.with(|hook| *hook.borrow_mut() = None);
+    }
+
     /// The `task_late` stage (#461): named and not released, a reader event
     /// of any age counts as younger than `TASK_LATE`, so `late()` never
     /// answers `WithoutEffect` for it; released, `TASK_LATE` has passed

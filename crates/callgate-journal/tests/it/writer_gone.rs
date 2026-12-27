@@ -247,3 +247,81 @@ async fn jrn_001_a_writer_that_is_gone_frees_what_waits_for_a_claimer() {
     journal.settle_claim("run_2", &held, LetGo::Released);
     is_the_journals("after", within("after", journal.flush_run("run_2")).await);
 }
+
+/// The end of `journal`'s task `name`: whether it panicked.
+fn end_of(journal: &Journal, name: &str) -> callgate_journal::TaskEnd {
+    let mut tasks = journal.tasks();
+    let names: Vec<_> = tasks.iter().map(|(name, _)| *name).collect();
+    let at = names.iter().position(|named| *named == name);
+    tasks
+        .remove(at.unwrap_or_else(|| panic!("no task {name}: {names:?}")))
+        .1
+}
+
+const WRITER: &str = "journal writer";
+
+/// `Journal::tasks` says that the writer panicked, to one that waited and
+/// to one that comes after.
+#[tokio::test]
+async fn jrn_001_the_writers_end_says_that_it_panicked() {
+    let (store, journal) = journal().await;
+    let before = waiting(end_of(&journal, WRITER)).await;
+    end_writer(&store, &journal).await;
+    assert!(within("the end", before).await.expect("the end"));
+    assert!(within("the end", end_of(&journal, WRITER)).await);
+}
+
+/// A writer that was cancelled, here with its runtime, did not panic; its
+/// waiters are answered all the same.
+#[test]
+fn jrn_001_a_cancelled_writer_did_not_panic() {
+    let runtime = || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("a runtime")
+    };
+    let first = runtime();
+    let (_store, journal) = first.block_on(journal());
+    let end = end_of(&journal, WRITER);
+    drop(first);
+    runtime().block_on(async {
+        assert!(!within("the end", end).await, "cancelled, not panicked");
+        is_the_journals("flush", within("flush", journal.flush()).await);
+        let permitted = permitted(journal.clone(), "run_1", 1);
+        assert!(!within("a decision", permitted).await);
+    });
+}
+
+/// A writer that ends because its journal was dropped did not panic, and
+/// stored what was queued.
+#[tokio::test]
+async fn jrn_001_an_orderly_end_of_the_writer_is_no_panic() {
+    let store = Arc::new(callgate_journal::MemoryStore::new());
+    let journal = Journal::new(store.clone(), JournalConfig::default());
+    assert_eq!(journal.tasks().len(), 1, "a memory store has no task");
+    let end = end_of(&journal, WRITER);
+    journal.call(call("run_1", 1)).await;
+    drop(journal);
+    assert!(!within("the end", end).await);
+    assert_eq!(store.entries("run_1").await.expect("entries").len(), 1);
+}
+
+/// The checkpoints' supervisor is a task of a store `serve` opened, and
+/// its orderly end, at the store's close, is no panic.
+#[tokio::test]
+async fn jrn_001_an_orderly_end_of_the_checkpoints_is_no_panic() {
+    let dir = tempfile::tempdir().expect("dir");
+    let store = callgate_journal::SqliteStore::open_serving(
+        dir.path().join("journal.db"),
+        callgate_journal::Durability::default(),
+    )
+    .await
+    .expect("open");
+    let journal = Journal::new(Arc::new(store), JournalConfig::default());
+    let names: Vec<_> = journal.tasks().iter().map(|(name, _)| *name).collect();
+    assert_eq!(names, [WRITER, "journal checkpoints"]);
+    let end = end_of(&journal, "journal checkpoints");
+    within("close", journal.close()).await.expect("close");
+    assert!(!within("the end", end).await);
+}
