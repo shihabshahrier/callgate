@@ -2569,17 +2569,15 @@ async fn exe_003_a_script_past_a_pre_scan_bound_ends_alike_with_or_without_a_pla
             format!("x = a{}\n", ".b".repeat(10_001)),
             "chains more than 10000 operators",
         ),
-        // Four groups of 7,000 additions, each closed under the next: no
-        // level holds more than 7,000 operators at once and the nesting is
-        // 4, but each closed group lies under what follows it, so the
+        // Three groups of 8,000 additions, each closed under the next: no
+        // level holds more than 8,000 operators at once and the nesting is
+        // 3, but each closed group lies under what follows it, so the
         // scan's estimate passes 22,000 (prescan.rs, "Depth"). The plan
-        // answers it as nesting too deep.
+        // answers it as nesting too deep. 48,012 bytes, within the byte
+        // bound (the tester's shape, 8111288206 on #517).
         (
             "the depth estimate",
-            format!(
-                "x = ((((1{}\n",
-                format!("{})", " + 1".repeat(7_000)).repeat(4)
-            ),
+            format!("x = (((1{}\n", format!("{})", "+1".repeat(8_000)).repeat(3)),
             "more than 200 levels of brackets and blocks, or a syntax tree more than 22000 \
              levels deep",
         ),
