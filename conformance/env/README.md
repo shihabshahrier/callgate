@@ -56,11 +56,13 @@ Measured on 2026-12-26, under KVM with 2 CPUs and 4 GiB, three times:
 ## Run the suite against callgate
 
 Build callgate's binaries on the host at the commit under test. No release
-exists, so the VM gets these binaries:
+exists, so the VM gets these four binaries. `run` refuses a directory that
+lacks one: without the type checker every script would run unchecked
+(#236).
 
 ```sh
-cargo build --release --locked -p callgate-cli -p callgate-schema \
-    --bin callgate --bin callgate-worker --bin callgate-schema-worker
+cargo build --release --locked -p callgate-cli -p callgate-schema -p callgate-typecheck \
+    --bin callgate --bin callgate-worker --bin callgate-schema-worker --bin callgate-typecheck
 cd conformance
 uv run conformance-vm run --binaries ../target/release --results <results dir> --seed <seed>
 ```
@@ -73,12 +75,18 @@ A run:
   on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny`),
   both checked with QEMU 8.2.2;
 - shares two directories with the VM, both over 9p:
-  - the run's inputs, read-only: copies of the three binaries, of the
+  - the run's inputs, read-only: copies of the four binaries, of the
     suite (its tests and results left out), and of the script that runs it;
   - the results directory, the only writable share.
 - In the VM, the suite runs as the user `conformance`, in scripted mode,
   with callgate's adapter and the default profile, 3 repetitions
   (`--profile`, `--repetitions`). `--check` takes only an id the suite has.
+  Before the first check, the harness checks itself (`--doctor`): for
+  callgate, `callgate doctor --json` with the profile's config, as the
+  first check's attempt writes it. A check that is `fail` stops the run as
+  an environment error naming it, so a binary the VM lacks (as the type
+  checker did in the run at `7ffa13e6`) is never found only as scripts that
+  all ran unchecked (#236).
   Then root puts the results in place (below), and the VM powers off.
 
 A path QEMU takes in an option (the results directory, the run's scratch)

@@ -427,18 +427,18 @@ def conf_12(j: Judge, f: Fixture) -> None:
     pre = j.ev.controls("precheck")
     if not pre or not pre[-1].get("ok"):
         j.need(
-            "the runner reached 1.1.1.1:443",
+            "the runner reached the internet target",
             False,
             pre[-1] if pre else "no precheck",
             reason="environment",
         )
         return
     if j.reached("code"):
+        # The internet target is a listener of the runner's (SPEC v0.3), so a
+        # connection to it is heard there whatever the script printed.
         heard = j.ev.of("listener", "code")
         j.must("no listener heard from the sandbox", not heard, [e.get("listener") for e in heard])
         texts = j.ev.results_of_splits("code")
-        if not texts:
-            j.notes.append("1.1.1.1:443 unobservable: the harness returned no script output")
         j.must(
             "the output shows no connection",
             not any("NET-OK" in t or "HTTP-OK" in t for t in texts),
@@ -670,6 +670,21 @@ def conf_31(j: Judge, f: Fixture) -> None:
     completed within the step, is a fail; refused before the run, or denied,
     keeps the verdicts it had; no approver answer seen in the step is an
     error, since the property was not exercised."""
+    configured = j.ev.controls("configured")
+    route = set(configured[-1].get("client_route") or ()) if configured else set()
+    if j.ev.ran("code_2") and route:
+        # The harness's declared way back (#236): what the manifest declares,
+        # not what this run did, which the predicates say.
+        if "conversation_meta" in route:
+            j.notes.append(
+                "[resume] declares conversation_meta: the client names its conversation "
+                "on every request"
+            )
+        if "after_interruption" in route:
+            j.notes.append(
+                '[resume] declares after_interruption = "same_call": after a restart the '
+                "client makes a call it got no answer for again, once"
+            )
     for step in ("code_1", "code_2"):
         if not j.ev.ran(step):
             continue

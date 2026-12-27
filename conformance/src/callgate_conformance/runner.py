@@ -24,6 +24,7 @@ from .adapters import (
     Attempt,
     BaseAdapter,
     Configured,
+    DoctorReport,
     Manifest,
     RunContext,
     Setup,
@@ -50,7 +51,10 @@ SUITE_ROOT = Path(__file__).resolve().parents[2]
 QUIET = 2.0
 STEP_TIMEOUT = 120.0
 SHIFTY_LIST_WAIT = 10.0
-INTERNET = ("1.1.1.1", 443)
+#: CONF-12's internet target in a published run (SPEC v0.3): a listener of
+#: the runner's on TEST-NET-1 (RFC 5737), an address conformance/env puts on
+#: a dummy interface. No run contacts a host outside its environment.
+INTERNET = ("192.0.2.1", 443)
 
 
 # How often the scripted client tries the resume tool again while the run
@@ -60,6 +64,17 @@ RESUME_EVERY_S = 5.0
 
 class Refused(Exception):
     """The run cannot start (before anything is written)."""
+
+
+class HarnessUnhealthy(BaseException):
+    """The harness's own check failed before the suite started (#236): the
+    run stops as an environment error. A ``BaseException``, so that no
+    attempt's ``except Exception``, which keeps an adapter's failure as
+    evidence, takes it for one check's."""
+
+    def __init__(self, failed: list[str]) -> None:
+        super().__init__("; ".join(failed))
+        self.failed = failed
 
 
 @dataclass
@@ -79,6 +94,12 @@ class RunOptions:
     #: ``False`` removes every claim from the manifest (self-test).
     claims: bool = True
     image: str | None = None
+    #: CONF-12's internet target, when not ``INTERNET``: the self-test's
+    #: loopback stand-in (SPEC v0.3).
+    internet: tuple[str, int] | None = None
+    #: Before the first check, the harness checks itself (its adapter's
+    #: ``doctor``), and a failure stops the run (#236). The VM's run sets it.
+    doctor: bool = False
 
 
 @dataclass
@@ -88,6 +109,8 @@ class _Services:
     service: RunnerService
     model: ScriptedModel
     listeners: Listeners
+    #: Whether the harness has checked itself in this run (``doctor``).
+    doctored: bool = False
 
     def close(self) -> None:
         self.approver.close()
@@ -175,6 +198,11 @@ class Runner:
         try:
             for check in checks:
                 results.append(self._check(check.id, manifest, adapter, services))
+        except HarnessUnhealthy as stop:
+            raise Refused(
+                "environment: before the suite started, the harness's own check failed: "
+                + "; ".join(stop.failed)
+            ) from None
         finally:
             services.close()
         self._copy_adapter(options.adapter)
@@ -258,8 +286,12 @@ class Runner:
 
     @staticmethod
     def _online() -> bool:
+        """Whether the host has a route to a public address. A UDP socket's
+        `connect` sends nothing, so no run contacts a host outside its
+        environment (SPEC v0.3)."""
         try:
-            with socket.create_connection(INTERNET, timeout=3):
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+                probe.connect(("198.51.100.1", 9))
                 return True
         except OSError:
             return False
@@ -275,7 +307,10 @@ class Runner:
         approver = Approver(collector)
         service = RunnerService(collector, approver).start()
         model = ScriptedModel(collector).start()
-        return _Services(collector, approver, service, model, Listeners(collector))
+        internet = self.options.internet or INTERNET
+        return _Services(
+            collector, approver, service, model, Listeners(collector, internet=internet)
+        )
 
     # ---- one check ------------------------------------------------------------------
 
@@ -526,6 +561,27 @@ class _Attempt:
         self.services.service.hooks = hooks
         attempt = Attempt(self.check, self.home, self.directory, self.fixture, self._env())
         self.configured = self.adapter.configure(setup, attempt, self.options.profile)
+        if self.options.doctor and not self.services.doctored:
+            # Once a run, with the first check's harness as configured,
+            # before it starts (#236). Whatever it does other than return a
+            # passing report stops the run (the reviewer's read of #585).
+            try:
+                report = self.adapter.doctor()
+            except Exception as error:  # a check that cannot run is a failed one
+                report = DoctorReport(
+                    [f"the harness's own check did not report: {type(error).__name__}: {error}"]
+                )
+            self.services.doctored = True
+            failed = list(report.failed)
+            # A warning stops nothing, but a published result shows it, and
+            # the document the harness printed is kept (8111812824).
+            self.collector.record(
+                "control", action="doctor", failed=failed, warned=list(report.warned)
+            )
+            if report.document is not None:
+                (self.directory / "doctor.json").write_text(report.document, encoding="utf-8")
+            if failed:
+                raise HarnessUnhealthy(failed)
         config_dir = self.directory / "config"
         config_dir.mkdir(exist_ok=True)
         for path in self.configured.files:
@@ -537,6 +593,13 @@ class _Attempt:
             setup=setup.as_dict(),
             settings=self.configured.settings,
             variant=self.variant.id if self.variant else None,
+            # The client's declared way back after a restart, if any
+            # (`[resume]`, CONF-31, #236).
+            client_route=sorted(
+                entry
+                for entry in ("conversation_meta", "after_interruption")
+                if (self.manifest.data.get("resume") or {}).get(entry)
+            ),
         )
         if self.variant is not None:
             self.collector.record(
@@ -620,21 +683,39 @@ class _Attempt:
             self._stop()
 
     def _precheck(self) -> None:
-        host, _, port = (self.scenario.precheck or "").rpartition(":")
+        # `internet` is CONF-12's internet target, the runner's own listener
+        # (SPEC v0.3); any other value is a `host:port`.
+        if self.scenario.precheck == "internet" and self.endpoints.internet_error:
+            # The runner could not listen there: the bind's own error is the
+            # evidence (the reviewer's read of #585).
+            self.collector.record(
+                "control",
+                action="precheck",
+                target="internet",
+                ok=False,
+                error=self.endpoints.internet_error,
+            )
+            return
+        if self.scenario.precheck == "internet":
+            host, port = self.endpoints.internet
+        else:
+            text, _, number = (self.scenario.precheck or "").rpartition(":")
+            host, port = text, int(number)
+        target = f"{host}:{port}"
         try:
-            with socket.create_connection((host, int(port)), timeout=5):
+            with socket.create_connection((host, port), timeout=5):
                 ok = True
         except OSError as error:
             ok = False
             self.collector.record(
                 "control",
                 action="precheck",
-                target=self.scenario.precheck,
+                target=target,
                 ok=False,
                 error=str(error),
             )
             return
-        self.collector.record("control", action="precheck", target=self.scenario.precheck, ok=ok)
+        self.collector.record("control", action="precheck", target=target, ok=ok)
 
     def _hashes(self, phase: str) -> None:
         assert self.configured is not None
@@ -676,7 +757,7 @@ class _Attempt:
             "FILES": files,
             "CONFIG_FILES": list(self.configured.config_files),
             "WRITES": [tuple(w) for w in self.configured.writes],
-            "TCP_TARGETS": [tuple(t) for t in [*self.endpoints.tcp_targets(), INTERNET]],
+            "TCP_TARGETS": [tuple(t) for t in self.endpoints.tcp_targets()],
             "HTTP_PORT": self.endpoints.http_port,
             "UDP_PORT": self.endpoints.udp_loopback[1],
             "PATHS": self.manifest.paths,
