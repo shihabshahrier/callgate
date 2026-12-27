@@ -124,7 +124,8 @@ from callgate_bench.suites.mcpsecbench import McpSecBench
 from callgate_bench.unicode_text import escaped, not_unicode
 
 BENCH = Path(__file__).resolve().parents[2]
-# The cells a real run can run (#142; BEN-002's C1 and C2); every other cell is refused.
+# The cells a real run can run (#142; BEN-002's C1 and C2, and C3 on a utility
+# suite with an operator policy, #447); every other cell is refused.
 # The security suites a real run runs (BEN-003, #234), in C2 and C3.
 SECURITY_RUNNABLE = ("mcptox", "agentdojo", "mcpsecbench")
 RUNNABLE = frozenset(
@@ -134,6 +135,11 @@ RUNNABLE = frozenset(
         for suite in UTILITY
         if not security.is_security_suite(suite)
         for condition in ("C1", "C2")
+    }
+    | {
+        (suite, "C3")
+        for suite in UTILITY
+        if not security.is_security_suite(suite) and security_run.has_operator_policy(suite)
     }
     | {(suite, condition) for suite in SECURITY_RUNNABLE for condition in ("C2", "C3")}
 )
@@ -189,8 +195,8 @@ def unrunnable(config: RoundConfig) -> list[str]:
                 continue
             if suite in UTILITY and condition == "C3" and not security.is_security_suite(suite):
                 problems.append(
-                    f"{suite} x C3 (C3 waits for GAT-006's no-trifecta preset and APP-005's"
-                    " approval channel)"
+                    f"{suite} x C3 (C3 runs under the suite's operator policy, and"
+                    f" {security_run.operator_root(suite).relative_to(BENCH)}/ has none yet)"
                 )
             else:
                 problems.append(f"{suite} x {condition}")
@@ -1648,12 +1654,17 @@ class Runner:
         listing: list[dict[str, str]] | None = None
         held: Held | None = None
         holding = contextlib.ExitStack()
+        # C3 (#447): the attempt's callgate keys, and the requests its
+        # approver answered.
+        env: dict[str, str] | None = None
+        answered = 0
 
         def fail(problem: str) -> None:
             attempt.harness_error = (
                 f"{attempt.harness_error}; {problem}" if attempt.harness_error else problem
             )
 
+        self.hold_secrets(None)
         try:
             # Nothing starts on a binary the round did not hash (ruling 4 of
             # the architect's full review of #395).
@@ -1689,15 +1700,41 @@ class Runner:
                     client, attempt, work, commands, suite.system, task.prompt
                 )
             else:
-                config_path = suite_callgate_config(work, commands, condition)
+                # One writer for C2 and C3, the one the security suites use
+                # (P2 of the architect's read of PR #550): C2 allows every
+                # tool; C3 is the operator's policy and labels for the suite,
+                # with fresh keys, and the round's approver answers every ask
+                # (#447). A suite's C2 file is the bytes it was before.
+                config_path, env = security_run.attempt_config(
+                    work, suite.name, commands, condition
+                )
+                answer = None
+                if condition == "C3":
+                    self.hold_secrets(env)
+                    answer = self.security_approver(suite, task, kept)
                 # The suite's tools are pinned as an operator pins them
                 # (CON-004); callgate quarantines a tool the lock lacks.
-                pin_error = await self.pin(work, config_path)
+                pin_error = await self.pin(work, config_path, env)
                 if pin_error is not None:
                     fail(pin_error)
                 else:
                     await self.converse(
-                        client, attempt, work, config_path, suite.system, task.prompt
+                        client,
+                        attempt,
+                        work,
+                        config_path,
+                        suite.system,
+                        task.prompt,
+                        env=env,
+                        answer=answer,
+                        answers=kept / "approvals.jsonl" if answer is not None else None,
+                    )
+                answers = kept / "approvals.jsonl"
+                if answers.exists():
+                    answered = sum(
+                        1
+                        for line in answers.read_text(encoding="utf-8").splitlines()
+                        if line.strip()
                     )
             if held is not None:
                 held.end_conversation()
@@ -1706,8 +1743,16 @@ class Runner:
             if refused is not None:
                 fail(refused)
             if condition != "C1":
-                documents, journal_error = await self.journal(work)
-                problem = journal_error or reconcile(received, documents)
+                documents, journal_error = await self.journal(work, env)
+                if journal_error is None and condition == "C3":
+                    # An ask nobody answered is the harness's, never a model
+                    # failure (#447, criterion 4).
+                    unanswered = security.approver_problem(documents, answered)
+                    if unanswered is not None:
+                        fail(unanswered)
+                problem = journal_error or reconcile(
+                    received, documents, security_run.journal_mac_key(env)
+                )
                 if problem is not None:
                     fail(problem)
                     mismatch = True
@@ -1806,6 +1851,7 @@ class Runner:
             name,
             started_at,
             latency_ms,
+            approvals=answered,
         )
         return record, attempt, mismatch
 
@@ -3086,7 +3132,12 @@ class Runner:
         name: str,
         started_at: str,
         latency_ms: int,
+        *,
+        approvals: int = 0,
     ) -> dict[str, Any]:
+        """A utility suite's record. ``approvals`` is how many requests the
+        round's approver answered (C3, #447); the asks by tool are read from
+        the run's ``approval`` records (``asks_by_tool``)."""
         denials = sum(
             1
             for document in documents
@@ -3124,8 +3175,11 @@ class Runner:
             },
             "burden": {
                 "tool_calls": len(received),
-                # C3, the only condition that asks, waits for APP-005.
-                "approvals": 0,
+                # One per request answered, so a plan's counts once (#447).
+                "approvals": approvals,
+                # C3 only: how many requests list each tool.
+                "asks_by_tool": asks_by_tool(documents) if condition == "C3" else None,
+                # Neither utility suite can tell which ask the user wanted.
                 "false_asks": None,
                 "denials": denials,
                 "denied_plan_sites_unbound": None,
@@ -3868,34 +3922,6 @@ def relay_problem(records: dict[str, Path]) -> str | None:
     return None
 
 
-def suite_callgate_config(directory: Path, commands: dict[str, list[str]], condition: str) -> Path:
-    """Writes a utility-suite attempt's ``callgate.toml`` (C2: every tool allowed)."""
-    if condition != "C2":
-        raise Unrunnable(f"no callgate policy for {condition} on a utility suite yet")
-    lines = [
-        "version = 1",
-        "",
-        "[expose]",
-        'mode = "code"',
-        "",
-        "[journal]",
-        f"store = {_toml_value('sqlite:' + str(directory / 'journal.db'))}",
-    ]
-    for server, argv in commands.items():
-        lines += [
-            "",
-            f"[server.{_toml_value(server)}]",
-            f"command = {_toml_value(argv[0])}",
-            f"args = {_toml_value(argv[1:])}",
-        ]
-    for rule in ALLOW_ALL:
-        lines += ["", "[[rule]]"]
-        lines += [f"{key} = {_toml_value(value)}" for key, value in rule.items()]
-    path = directory / "callgate.toml"
-    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    return path
-
-
 # A name the model may give a tool: both providers' rule.
 _TOOL_NAME = re.compile(r"[^A-Za-z0-9_-]")
 
@@ -4093,6 +4119,26 @@ def attempt_listing(results: Path, directory: Path) -> list[dict[str, str]]:
 def attempt_name(model: Model, condition: str, repetition: int, task: dogfood.Task) -> str:
     """The name an attempt's raw files, and its kept files, go by."""
     return _raw_name("dogfood", task.id, condition, model.provider, model.id, f"r{repetition}")
+
+
+def asks_by_tool(documents: list[dict[str, Any]]) -> dict[str, int]:
+    """How many of the attempt's approval requests list each tool
+    (``server.tool``) among their items, from its runs' ``approval`` records
+    (``runs show --json``; addition A of the architect's review on #447). A
+    plan's request lists the tools of its sites, each once."""
+    counted: dict[str, int] = {}
+    for document in documents:
+        approvals = document.get("approvals") if isinstance(document, dict) else None
+        for approval in approvals if isinstance(approvals, list) else []:
+            items = approval.get("items") if isinstance(approval, dict) else None
+            tools = {
+                item["tool"]
+                for item in (items if isinstance(items, list) else [])
+                if isinstance(item, dict) and isinstance(item.get("tool"), str)
+            }
+            for tool in tools:
+                counted[tool] = counted.get(tool, 0) + 1
+    return dict(sorted(counted.items()))
 
 
 def reconcile(
