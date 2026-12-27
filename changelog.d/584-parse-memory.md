@@ -28,3 +28,7 @@
   `worker_out_of_memory` set on `RunOutcome::Failed`. `callgate_confine::address_space_rule`
   gives the rule by which a macOS kernel release gets the limit, and `callgate_exec`
   re-exports it.
+- A stored run resumed after `memory_mb` was lowered keeps the limit it started with: it runs
+  on a worker started for that limit, in a place of the pool, and the place gets an ordinary
+  worker after it (`WorkerPool::run_resumed_started_by`). A new run above the pool's limit is
+  still refused.

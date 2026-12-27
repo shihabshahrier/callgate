@@ -2001,8 +2001,11 @@ impl Scripts {
         let run_id = row.run_id.as_str();
         let start_by = crate::suspend::start_by_ms(row.lease_until_ms, duration_ms);
         crate::approvals::terminal::hold_if_asked("worker_waiting").await;
+        // A stored run keeps the memory limit it started with, on a worker
+        // started for it when `memory_mb` was lowered since (the ruling
+        // 8130567338 on #584).
         let outcome = pool
-            .run_started_by(request, &host, past_ms(suspensions, start_by))
+            .run_resumed_started_by(request, &host, past_ms(suspensions, start_by))
             .await;
         let outcome = match outcome {
             Ok(Some(outcome)) => Ok(outcome),

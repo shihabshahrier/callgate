@@ -71,7 +71,8 @@ pub struct PoolOptions {
     /// The largest memory limit a run of the pool may have, in MiB. Each
     /// worker is started with it (`--memory-mb`) and confines itself to an
     /// address space that follows it (#584), so a run that asks for more is
-    /// refused ([`ExecError::MemoryAbovePool`]).
+    /// refused ([`ExecError::MemoryAbovePool`]). A resumed run keeps the
+    /// limit it started with: [`WorkerPool::run_resumed_started_by`].
     pub memory_mb: u64,
 }
 
@@ -206,6 +207,35 @@ impl Inner {
         }
         started
     }
+
+    /// Starts a worker for a resumed run's own memory limit, `memory_mb`
+    /// MiB, and records the start. It is not counted in `starting`: the
+    /// place it takes is already counted as busy, and its ordinary worker
+    /// stays there until this one is ready.
+    async fn start_for_resumed(&self, memory_mb: u64) -> Result<Worker, ExecError> {
+        let began = Instant::now();
+        let started = self.sandbox.spawn_for(memory_mb).await;
+        let mut state = self.state();
+        match &started {
+            Ok(_) => {
+                state.metrics.started += 1;
+                state.metrics.last_start = began.elapsed();
+            }
+            Err(_) => state.metrics.start_failures += 1,
+        }
+        started
+    }
+}
+
+/// The memory limit, in MiB, of the worker a resumed run with a stored
+/// limit of `memory_bytes` runs on (condition 3 of the ruling 8130567338 on
+/// #584): the limit in whole MiB, rounded up, so the worker's room is never
+/// below the run's own ceiling; `None` outside 1 to
+/// [`callgate_proto::MAX_MEMORY_MB`], as `replay` holds a recorded one, and
+/// then no worker starts.
+pub(crate) fn resumed_memory_mb(memory_bytes: u64) -> Option<u64> {
+    Some(memory_bytes.div_ceil(1024 * 1024))
+        .filter(|mb| (1..=callgate_proto::MAX_MEMORY_MB).contains(mb))
 }
 
 /// A worker start counted in `starting`, from the count until
@@ -337,6 +367,10 @@ pub struct PooledWorker {
     worker: Option<Worker>,
     /// Why it may not serve another run, if it may not.
     kill: Option<Kill>,
+    /// Started for a resumed run's own memory limit, not the pool's: it
+    /// serves that run only, and the place gets an ordinary worker after it
+    /// (condition 5 of the ruling 8130567338 on #584).
+    own_limit: bool,
 }
 
 impl PooledWorker {
@@ -345,6 +379,7 @@ impl PooledWorker {
             inner: inner.clone(),
             worker: Some(worker),
             kill: None,
+            own_limit: false,
         }
     }
 
@@ -369,7 +404,7 @@ impl Drop for PooledWorker {
         state.metrics.busy -= 1;
         let kill = self.kill.or((!alive).then_some(Kill::Crash));
         match kill {
-            None if worker.runs < self.inner.options.max_runs => {
+            None if !self.own_limit && worker.runs < self.inner.options.max_runs => {
                 state.idle.push_back(worker);
                 drop(state);
                 self.inner.returned.notify_one();
@@ -443,6 +478,73 @@ impl WorkerPool {
             pooled = self.checkout_clean(host) => pooled?,
         };
         Ok(Some(self.run_on(pooled, request, host).await))
+    }
+
+    /// [`run_started_by`](Self::run_started_by), for a resumed run: one that
+    /// was stored and keeps the limits it started with (data.md). Within
+    /// the pool's memory limit it is that. Above it, after `memory_mb` was
+    /// lowered while the run waited, it runs on a worker started for its
+    /// own limit (the ruling 8130567338 on #584):
+    ///
+    /// - in a place of the pool, checked out as any run's, so no more runs
+    ///   than the pool's size execute at once;
+    /// - the wait for the place and the worker's start both before
+    ///   `give_up`: `Ok(None)` when it ends first, and the run never
+    ///   started, with the place's ordinary worker kept;
+    /// - for its limit in whole MiB, rounded up, from 1 to 4096 MiB, and no
+    ///   worker at all outside that;
+    /// - after the run the place gets an ordinary worker again.
+    ///
+    /// A new run above the pool's limit is still refused by
+    /// [`Executor::run`] and [`run_started_by`](Self::run_started_by).
+    ///
+    /// # Errors
+    ///
+    /// As [`Executor::run`], and [`ExecError::MemoryAbovePool`] for a
+    /// stored limit past 4096 MiB.
+    pub async fn run_resumed_started_by<H: ToolHost>(
+        &self,
+        request: RunRequest,
+        host: &H,
+        give_up: impl Future<Output = ()>,
+    ) -> Result<Option<RunOutcome>, ExecError> {
+        if self.fits(&request).is_ok() {
+            return self.run_started_by(request, host, give_up).await;
+        }
+        let memory_bytes = request.limits.memory_bytes;
+        let Some(memory_mb) = resumed_memory_mb(memory_bytes) else {
+            return Err(ExecError::MemoryAbovePool {
+                memory_bytes,
+                memory_mb: self.inner.options.memory_mb,
+            });
+        };
+        let pooled = tokio::select! {
+            biased;
+            () = give_up => return Ok(None),
+            pooled = self.checkout_for(host, memory_mb) => pooled?,
+        };
+        Ok(Some(self.run_on(pooled, request, host).await))
+    }
+
+    /// A place of the pool, for a run of `host` with a memory limit of
+    /// `memory_mb` MiB, above the pool's. The place's ordinary worker stays
+    /// in it, idle, until a worker for `memory_mb` is ready, then is killed
+    /// and replaced by it. Dropped before that (a give-up, a failed start),
+    /// the place goes back to the pool with its ordinary worker.
+    async fn checkout_for<H: ToolHost>(
+        &self,
+        host: &H,
+        memory_mb: u64,
+    ) -> Result<PooledWorker, ExecError> {
+        let mut pooled = self.checkout_clean(host).await?;
+        let own = self.inner.start_for_resumed(memory_mb).await?;
+        // The ordinary worker is killed as it is dropped (`kill_on_drop`),
+        // and counted as replaced; the place is still counted as busy, with
+        // this run's worker in it.
+        drop(std::mem::replace(pooled.worker(), own));
+        self.inner.state().metrics.recycled += 1;
+        pooled.own_limit = true;
+        Ok(pooled)
     }
 
     /// Refuses `request` when it may use more memory than the pool's
