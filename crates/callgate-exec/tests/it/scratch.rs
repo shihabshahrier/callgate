@@ -371,3 +371,119 @@ async fn exe_003_a_home_and_its_workers_directories_are_owner_only() {
     }
     drop(pool);
 }
+
+/// How long a worker or a pool may take to start, or a replacement to end.
+const START_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// After `release_scratch`, which `main` calls as the process ends, a worker
+/// that asks for a directory under a root gets none: its start fails, and
+/// nothing is made under the root, not even a home. A start that comes then
+/// (a type checker still being started, the pool replacing a killed worker)
+/// would otherwise make a home that nothing removes (#633).
+#[tokio::test]
+async fn exe_003_no_worker_gets_a_directory_after_the_release() {
+    let root = tempfile::tempdir().expect("a root");
+    callgate_exec::release_scratch();
+    let sandbox = Sandbox::new(worker_path()).scratch_root(root.path());
+    let started = tokio::time::timeout(START_LIMIT, sandbox.probe(Probe::Fork))
+        .await
+        .expect("the start ended in time");
+    assert!(
+        started.is_err(),
+        "a worker started after the release: {started:?}"
+    );
+    assert_eq!(
+        names(root.path()),
+        Vec::<String>::new(),
+        "a start after the release made something"
+    );
+}
+
+/// A worker's directory that is there at the release and cannot be removed
+/// (here, not empty) keeps its home and the home's lock: only a directory
+/// that is already gone counts as removed (#633).
+#[tokio::test]
+async fn exe_003_a_workers_directory_that_cannot_be_removed_keeps_its_home() {
+    let root = tempfile::tempdir().expect("a root");
+    let sandbox = Sandbox::new(worker_path()).scratch_root(root.path());
+    let pool = tokio::time::timeout(START_LIMIT, WorkerPool::start(sandbox, 1))
+        .await
+        .expect("the pool started in time")
+        .expect("the pool started");
+    let homes = names(root.path());
+    assert_eq!(homes.len(), 1, "{homes:?}");
+    let home = root.path().join(&homes[0]);
+    let workers: Vec<String> = names(&home)
+        .into_iter()
+        .filter(|name| name.starts_with("callgate-worker-"))
+        .collect();
+    assert_eq!(workers.len(), 1, "{:?}", names(&home));
+    let kept = home.join(&workers[0]).join("kept");
+    File::create(&kept).expect("a file in the worker's directory");
+    callgate_exec::release_scratch();
+    assert!(kept.exists(), "a file in a worker's directory was removed");
+    assert!(
+        home.join("lock").exists(),
+        "the home's lock went while a worker's directory stayed: {:?}",
+        names(&home)
+    );
+    drop(pool);
+}
+
+/// The pool's replacement of a killed worker is a start in the background,
+/// like the type checker's (#633). After the release, a run that passes its
+/// limit has its worker killed; the replacement's start then fails, and the
+/// root stays empty, with no idle worker in the pool.
+#[tokio::test]
+async fn exe_003_a_pools_replacement_after_the_release_makes_nothing() {
+    use callgate_exec::{DEFAULT_LIMITS, RunOutcome, RunRequest};
+    use callgate_proto::{Language, Limits};
+
+    let root = tempfile::tempdir().expect("a root");
+    let sandbox = Sandbox::new(worker_path()).scratch_root(root.path());
+    let pool = tokio::time::timeout(START_LIMIT, WorkerPool::start(sandbox, 1))
+        .await
+        .expect("the pool started in time")
+        .expect("the pool started");
+    callgate_exec::release_scratch();
+    assert_eq!(
+        names(root.path()),
+        Vec::<String>::new(),
+        "the release left something"
+    );
+    let host = crate::pool::RecordingHost::default();
+    let limits = Limits {
+        duration_ms: 200,
+        ..DEFAULT_LIMITS
+    };
+    let request =
+        RunRequest::new("run-1", Language::Python, "while True:\n    pass\n").limits(limits);
+    let outcome = tokio::time::timeout(START_LIMIT, pool.run(request, &host))
+        .await
+        .expect("the run ended in time")
+        .expect("it ran");
+    assert!(matches!(&outcome, RunOutcome::Failed { .. }), "{outcome:?}");
+    let until = std::time::Instant::now() + START_LIMIT;
+    let metrics = loop {
+        let metrics = pool.metrics();
+        if metrics.starting == 0 || std::time::Instant::now() > until {
+            break metrics;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    };
+    assert_eq!(
+        (
+            metrics.killed_limit,
+            metrics.starting,
+            metrics.idle,
+            metrics.start_failures
+        ),
+        (1, 0, 0, 1),
+        "{metrics:?}"
+    );
+    assert_eq!(
+        names(root.path()),
+        Vec::<String>::new(),
+        "the replacement made something after the release"
+    );
+}

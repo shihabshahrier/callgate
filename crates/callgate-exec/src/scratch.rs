@@ -287,6 +287,8 @@ fn remove_home(root: BorrowedFd<'_>, name: &OsStr, home: BorrowedFd<'_>, euid: u
             Err(_) => others = true,
         }
     }
+    #[cfg(test)]
+    tests::between_list_and_removals();
     for entry in names {
         if entry == b"." || entry == b".." || entry == LOCK.as_bytes() {
             continue;
@@ -372,4 +374,79 @@ fn owner_only() -> fs::Permissions {
 
 fn euid() -> u32 {
     rustix::process::geteuid().as_raw()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::path::Path;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    use super::{WorkerDir, release_scratch, worker_dir};
+
+    thread_local! {
+        /// What a home's removal on this thread runs between its list of
+        /// the home and its removals, once: the place where another
+        /// thread's drop of a worker's directory can land (#633).
+        static BETWEEN: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn between_list_and_removals() {
+        if let Some(hook) = BETWEEN.with(|between| between.borrow_mut().take()) {
+            hook();
+        }
+    }
+
+    /// The names under `root`, sorted.
+    fn names(root: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(root)
+            .expect("list the root")
+            .map(|entry| {
+                entry
+                    .expect("an entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// The race of #633, without load: `release_scratch` lists the home;
+    /// then, before it removes what it listed, another thread drops a
+    /// worker's directory, which removes the directory and finds the home
+    /// already taken from the registry. The release meets the directory
+    /// gone, and that counts as removed: the home and its lock go. (Before,
+    /// it counted as something it could not remove, so the home and its
+    /// lock stayed, and nothing removed them after.) Like the scratch
+    /// tests of `tests/it`, this needs a process of its own, as nextest
+    /// runs it: `release_scratch` is the process's.
+    #[test]
+    fn exe_003_a_workers_directory_dropped_while_the_release_lists_its_home_leaves_no_home() {
+        let scratch = tempfile::tempdir().expect("a root");
+        let root = std::fs::canonicalize(scratch.path()).expect("its canonical path");
+        let held = worker_dir(&root).expect("a worker's directory");
+        let dir = held.path().to_path_buf();
+        assert!(dir.is_dir(), "{}", dir.display());
+        let (send, receive) = mpsc::channel::<WorkerDir>();
+        let dropper = std::thread::spawn(move || drop(receive.recv().expect("the held directory")));
+        BETWEEN.with(|between| {
+            *between.borrow_mut() = Some(Box::new(move || {
+                send.send(held).expect("hand the directory over");
+                let until = Instant::now() + Duration::from_secs(10);
+                while dir.exists() && Instant::now() < until {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }));
+        });
+        release_scratch();
+        dropper.join().expect("the drop ended");
+        assert_eq!(
+            names(&root),
+            Vec::<String>::new(),
+            "a release that met a worker's directory already gone kept the home"
+        );
+    }
 }
