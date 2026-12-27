@@ -273,8 +273,19 @@ pub enum PlanError {
     TooManySites,
     /// It has more than [`MAX_NODES`] syntax nodes.
     TooLarge,
-    /// It has more tokens than [`callgate_proto::MAX_TOKENS`] (#567).
+    /// It has more tokens than [`callgate_proto::MAX_TOKENS`] (#567). No
+    /// script within [`callgate_proto::MAX_SCRIPT_BYTES`] gets here: such a
+    /// script holds at most `MAX_SCRIPT_BYTES + MAX_SCRIPT_BYTES / 3 + 4`
+    /// tokens. It stays so that [`PlanError::past`] answers every bound of
+    /// the scan, whose token count still holds a server's stub section
+    /// (the architect's ruling 8110750378 on #580, as amended by
+    /// 8110955972).
     TooManyTokens,
+    /// It is longer than [`callgate_proto::MAX_SCRIPT_BYTES`]: refused
+    /// before any lexer runs (ruling 8110750378 on #580). The host refuses
+    /// such a script first, with `limit_exceeded`, so a model sees this only
+    /// if a caller skipped that.
+    TooManyBytes,
 }
 
 impl PlanError {
@@ -286,6 +297,7 @@ impl PlanError {
             Exceeded::Nesting | Exceeded::Depth => PlanError::TooDeep,
             Exceeded::Operators | Exceeded::Postfix => PlanError::TooLong,
             Exceeded::Tokens => PlanError::TooManyTokens,
+            Exceeded::Bytes => PlanError::TooManyBytes,
         }
     }
 }
@@ -312,20 +324,37 @@ impl std::fmt::Display for PlanError {
             Self::TooManyTokens => {
                 write!(f, "it has more than {} tokens", callgate_proto::MAX_TOKENS)
             }
+            Self::TooManyBytes => write!(
+                f,
+                "it is longer than {} bytes",
+                callgate_proto::MAX_SCRIPT_BYTES
+            ),
         }
     }
 }
 
 impl std::error::Error for PlanError {}
 
-/// The plan of `source`, a script that can call `tools`. Parsed, walked and
-/// dropped on a thread of its own with a [`STACK_BYTES`] stack.
+/// The plan of `source`, a script that can call `tools`. A script longer
+/// than [`callgate_proto::MAX_SCRIPT_BYTES`] is refused first, before any
+/// lexer runs, whatever the caller checked: the plan thread's stack and
+/// memory rest on that bound (the architect's ruling 8110750378 on #580).
+/// Then it is scanned, an early exit, and parsed, walked and dropped on a
+/// thread of its own with a [`STACK_BYTES`] stack.
 pub fn extract(source: &str, tools: &Tools) -> Result<Plan, PlanError> {
-    extract_within(source, tools, &Bounds::PLAN)
+    callgate_proto::prescan::within_bytes(source).map_err(PlanError::past)?;
+    prescan_at(source, &Bounds::PLAN)?;
+    on_plan_thread(source, tools)
 }
 
-/// [`extract`] with the scan at `bounds`: the plan's own in every caller
-/// but the tests, which raise them to reach the measured bound alone.
+/// The extractor below its byte bound, for the tests: the scan at
+/// `bounds`, then the plan thread, with no byte check. It reaches the
+/// walk's own bounds, and the scan's, with texts the byte bound refuses
+/// first since #580 (the architect's ruling 8110750378): a script within
+/// 64 KiB holds neither 1,000,000 syntax nodes nor 100,000 tokens, and few
+/// of the shapes that chain 10,000 operators. With the scan's bounds
+/// raised it reaches the measured depth bound alone.
+#[cfg(test)]
 fn extract_within(source: &str, tools: &Tools, bounds: &Bounds) -> Result<Plan, PlanError> {
     prescan_at(source, bounds)?;
     on_plan_thread(source, tools)
@@ -336,9 +365,9 @@ fn extract_within(source: &str, tools: &Tools, bounds: &Bounds) -> Result<Plan, 
 /// The tree never leaves this thread (condition 1 of the ruling on #567's
 /// design note): the parse, the walk, the measure and every drop of the
 /// tree, of a partial tree on a syntax error and of anything that owns a
-/// subtree, happen on it, and its stack is sized from the token bound the
-/// scan has just held. What crosses back is the plan, or a [`PlanError`],
-/// which holds no tree.
+/// subtree, happen on it, and its stack holds the most tokens a script
+/// within the byte bound just checked can have. What crosses back is the
+/// plan, or a [`PlanError`], which holds no tree.
 fn on_plan_thread(source: &str, tools: &Tools) -> Result<Plan, PlanError> {
     std::thread::scope(|scope| {
         std::thread::Builder::new()

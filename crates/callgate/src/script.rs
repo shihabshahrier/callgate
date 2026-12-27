@@ -8374,19 +8374,20 @@ pub(crate) struct Failure<'a> {
 }
 
 /// The refusal of a script of `bytes` bytes, more than [`MAX_SCRIPT_BYTES`]
-/// (#486; ruling 8045617870 on #251): `limit_exceeded`, naming the limit,
-/// its value and the script's size.
+/// (#486; ruling 8045617870 on #251, and 8110750378 on #580): `limit_exceeded`,
+/// naming the limit, its value and the script's size, and saying that
+/// larger data goes to a tool directly.
 fn script_too_long(run_id: &str, bytes: usize) -> ModelError {
     ModelError::new(
         ErrorCode::LimitExceeded,
         format!(
             "The script was not run: it is {bytes} bytes, more than the {MAX_SCRIPT_BYTES} bytes \
-             (1 MiB) a script may have (`script_bytes`)."
+             (64 KiB) a script may have (`script_bytes`)."
         ),
         "callgate refuses a script this long before it reads its tool calls or runs any of it; \
          the limit is not a setting.",
-        "Send a shorter script: keep large data out of its text, or split the work into \
-         several scripts.",
+        "Send a shorter script: pass larger data to a tool directly, not in the script's text, \
+         or split the work into several scripts.",
     )
     .details(json!({
         "run_id": run_id,

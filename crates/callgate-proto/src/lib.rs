@@ -48,25 +48,52 @@ pub const MAX_CALLS_IN_FLIGHT: u64 = 64;
 pub const MAX_MESSAGE_BYTES: usize = 8 * 1024 * 1024;
 
 /// Largest script `execute_code` takes, in bytes of its `code` as UTF-8
-/// (#486; the architect's ruling 8045617870 on #251): a longer one is
-/// refused with `limit_exceeded` before its plan, its check or any worker,
-/// and exactly this many is accepted. Not a setting: what the parser, the
-/// teardown and their memory are proven at. The journal stores a script
-/// of up to this many bytes whole.
-pub const MAX_SCRIPT_BYTES: usize = 1024 * 1024;
+/// (#486; the architect's ruling 8045617870 on #251, and 8110750378 on
+/// #580 as amended by 8110955972): a longer one is refused with
+/// `limit_exceeded` before its plan, its check or any worker, and exactly
+/// this many is accepted. Not a setting: what the parser's stack and its
+/// memory are proven at.
+///
+/// The proof rests on these bytes and on nothing the pre-scan counts: the
+/// parser lexes some of a script again (inside an f-string's code, and
+/// when it recovers from an error), so the scan and the parser can read
+/// one text as different tokens. However a text of `B` bytes is lexed,
+/// every token but a `Dedent` and those at the end covers at least one
+/// byte of its own, there is at most one `Dedent` for each `Indent`, whose
+/// line has at least three bytes (two on the last line), and the end adds
+/// at most an `Unknown`, a `Newline` and the end of the file. So the tokens
+/// under the parser's frames open at one time are at most `B + B/3 + 4`,
+/// within [`MAX_TOKENS`]. Every function that parses a script refuses a
+/// longer one itself, before any lexer runs (the plan's extractor,
+/// `tree`'s, the worker's and the type checker's), so the proof does not
+/// depend on its caller. The journal stores a script of up to this many
+/// bytes whole.
+pub const MAX_SCRIPT_BYTES: usize = 64 * 1024;
 
-/// The most tokens a script may have, as [`prescan`] counts them: `T` of
-/// #567. Every path that parses a script refuses one with more before the
-/// parse (`prescan::Bounds::PLAN`, which the plan's extractor and the
-/// worker read, and `prescan::Bounds::TYPE_CHECK`). The parser consumes a
-/// token in each of its recursions, so this bounds how deep it recurses,
-/// whatever construct nests: no list of shapes is needed.
+/// The most tokens the parser holds frames for at one time, for a script
+/// within [`MAX_SCRIPT_BYTES`]: `T` of #567, what [`STACK_BYTES`] is sized
+/// for. The parser consumes a token in each of its recursions, so this
+/// bounds how deep it recurses, whatever construct nests. A script cannot
+/// reach it (the `const` assertion below, from the byte bound's
+/// derivation), so no script is refused for its tokens. The pre-scan
+/// still counts tokens for a server's stub section, which is no script
+/// and has no byte bound of its own (`prescan::Bounds::TYPE_CHECK`): a
+/// section's text has valid syntax, and for such a text the scan and the
+/// parser read the same tokens.
 pub const MAX_TOKENS: usize = 100_000;
+
+// A script within the byte bound holds at most `B + B/3 + 4` tokens under
+// the parser's open frames (ruling 8110750378 as amended by 8110955972):
+// within `MAX_TOKENS`, so the stacks sized for it hold any script.
+const _: () = assert!(MAX_SCRIPT_BYTES + MAX_SCRIPT_BYTES / 3 + 4 <= MAX_TOKENS);
 
 /// The most stack one token can cost the parser, in bytes, the drops it
 /// makes while it parses included: the worst of #567's shapes, measured in
 /// each profile on a thread far larger than any need (the table on #567's
-/// pull request; `callgate-catalog`'s `stack_per_token` example).
+/// pull request; `callgate-catalog`'s `stack_per_token` example). It is
+/// chosen by `cfg!(debug_assertions)`, so a build with optimisation and
+/// debug assertions gets the debug figure, the larger one, which is the
+/// safe side.
 pub const STACK_A_TOKEN: usize = if cfg!(debug_assertions) { 4224 } else { 1888 };
 
 /// The stack every thread that parses a script runs on: the plan's
@@ -508,7 +535,7 @@ impl WorkerMessage {
     /// untrusted, so a mismatch would let it record a limit that was never
     /// hit, or hide which one was. A `too_deep` failure carries a depth past
     /// [`tree::MAX_DEPTH`] in canonical decimal, no deeper than a script
-    /// within the token bound can be ([`tree::DEEPEST`], #567), and no line
+    /// within the byte bound can be ([`tree::DEEPEST`], #567, #580), and no line
     /// or output: the script was not run, and the host words the answer
     /// from the depth alone (#495). A `past_bound` failure names one of the
     /// plan's pre-scan bounds and a count past it, read by

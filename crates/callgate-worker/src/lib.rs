@@ -36,10 +36,12 @@ pub(crate) const LIMITS: callgate_confine::Limits = callgate_confine::Limits {
 /// `ulimit -s` of whoever started `serve`, which the worker inherits.
 ///
 /// Both of the worker's parses, its gather's and Monty's, one after the
-/// other, run on it, and each holds a script of the token bound the worker
-/// scans for first ([`callgate_proto::MAX_TOKENS`]) at the most a token
-/// costs the parser, twice over, with what the parser drops while it
-/// parses (#567): 806 MiB in a debug build, 361 MiB in a release one. The
+/// other, run on it, and each holds [`callgate_proto::MAX_TOKENS`] tokens
+/// at the most a token costs the parser, twice over, with what the parser
+/// drops while it parses (#567): 806 MiB in a debug build, 361 MiB in a
+/// release one. A script longer than [`callgate_proto::MAX_SCRIPT_BYTES`]
+/// is refused before either, and one within it puts fewer tokens than that
+/// under the parser, however it is lexed (#580). The
 /// rest of a run needs less: measured on #495's twelve shapes, at most
 /// 20.2 MiB in a debug build (the walk of a valid tree at [`MAX_DEPTH`])
 /// and 2.0 MiB in a release one (Monty compiling 190 nested lambdas,

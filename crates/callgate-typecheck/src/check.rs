@@ -5,10 +5,14 @@
 //! - **Bounds first.** The token pre-scan (`callgate_proto::prescan`)
 //!   refuses a script that nests or chains past [`Bounds::TYPE_CHECK`]
 //!   before anything recurses over it: the checker would overflow its stack
-//!   or run for minutes. It refuses one with more tokens than the bound
-//!   too, before the parse: the checker's memory grows with them, and past
-//!   the bound it would not fit its address space (the ruling on #251's
-//!   1 MiB finding). Such a script is not checked, and runs unchecked.
+//!   or run for minutes. A script longer than
+//!   [`callgate_proto::MAX_SCRIPT_BYTES`] is refused before that, before
+//!   any lexer runs: the checker's stack and memory rest on its length (the
+//!   architect's ruling 8110750378 on #580). Such a script is not checked,
+//!   and runs unchecked. The scan's token bound holds a stub section, which
+//!   has no byte bound: the checker's memory grows with tokens, and past
+//!   the bound a section would not fit its address space (the ruling on
+//!   #251's 1 MiB finding).
 //!   Each stub section passes the same scan, measure and teardown before
 //!   its signatures are read or ty sees it, since its text comes from
 //!   server schemas: one past them is left out, and the others are checked
@@ -32,7 +36,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use callgate_proto::prescan::{Bounds, prescan};
+use callgate_proto::prescan::{Bounds, prescan, within_bytes};
 use callgate_proto::python::{
     HOST_MODULE, READ_OUTPUT_LIMIT, StubSection, line_starts, stub_sections,
 };
@@ -75,7 +79,11 @@ impl std::fmt::Debug for Checker {
 }
 
 impl Checker {
-    /// The answer to `request`. The scan's bounds are a cheap first
+    /// The answer to `request`. A script longer than
+    /// [`callgate_proto::MAX_SCRIPT_BYTES`] is not checked, as `bounds`,
+    /// before any lexer runs, whatever the host checked: the checker's
+    /// stack and memory rest on that bound (the architect's ruling
+    /// 8110750378 on #580). The scan's bounds are then a cheap first
     /// refusal, not a guarantee: the parser builds a whole tree for a
     /// script with syntax errors too, as deep as its error recovery makes
     /// it (#486). So the tree is measured after the parse, without
@@ -84,7 +92,9 @@ impl Checker {
     /// deeper than the type check's depth bound is not checked. Every tree
     /// is taken apart without recursion (rules 1 and 2 of 8045485017).
     pub fn check(&mut self, request: &CheckRequest) -> CheckerMessage {
-        if prescan(&request.script, &Bounds::TYPE_CHECK).is_err() {
+        if within_bytes(&request.script).is_err()
+            || prescan(&request.script, &Bounds::TYPE_CHECK).is_err()
+        {
             return CheckerMessage::Unchecked {
                 cause: Unchecked::Bounds,
             };

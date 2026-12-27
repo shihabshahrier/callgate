@@ -36,19 +36,25 @@ pub(crate) struct FutureCalls {
     /// The script's tree depth, when it is deeper than [`crate::MAX_DEPTH`]
     /// (#495): such a tree is not walked, and the worker refuses the script.
     too_deep: Option<usize>,
-    /// The pre-scan's bound the script is past (#518): such a script is
-    /// never parsed, and the worker refuses it.
+    /// The bound the script is past: its byte bound, or one of the
+    /// pre-scan's (#518). Such a script is never parsed, and the worker
+    /// refuses it.
     past: Option<callgate_proto::prescan::Exceeded>,
 }
 
 impl FutureCalls {
-    /// The future calls of `code`. It is pre-scanned first, at the plan's
-    /// bounds (#518, `callgate_proto::prescan`): a script past one is never
-    /// parsed, and keeps the bound for the worker's answer. Otherwise it is
-    /// [`FutureCalls::read`].
+    /// The future calls of `code`. A script longer than
+    /// `callgate_proto::MAX_SCRIPT_BYTES` is refused first, before any lexer
+    /// runs, whatever the host checked: the worker's stack rests on that
+    /// bound (the architect's ruling 8110750378 on #580). It is then
+    /// pre-scanned at the plan's bounds (#518, `callgate_proto::prescan`),
+    /// an early exit. A script past either is never parsed, and keeps the
+    /// bound for the worker's answer. Otherwise it is [`FutureCalls::read`].
     pub(crate) fn of(code: &str) -> Self {
         let bounds = callgate_proto::prescan::Bounds::PLAN;
-        if let Err(exceeded) = callgate_proto::prescan::prescan(code, &bounds) {
+        if let Err(exceeded) = callgate_proto::prescan::within_bytes(code)
+            .and_then(|()| callgate_proto::prescan::prescan(code, &bounds))
+        {
             return Self {
                 past: Some(exceeded),
                 ..Self::default()
@@ -108,7 +114,8 @@ impl FutureCalls {
         self.too_deep
     }
 
-    /// The pre-scan's bound the script is past, when it is (#518).
+    /// The bound the script is past, when it is: its byte bound, or one of
+    /// the pre-scan's (#518).
     pub(crate) fn past_bound(&self) -> Option<callgate_proto::prescan::Exceeded> {
         self.past
     }

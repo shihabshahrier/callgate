@@ -5,7 +5,19 @@
 //! checkers recurse over the tree, so a script that nests or chains too deep
 //! can overflow their stack, which aborts the whole process, or keep them
 //! busy for minutes. The pre-scan is linear, needs no recursion, and refuses
-//! such a script first.
+//! the usual such shapes first, cheaply.
+//!
+//! **It is an early exit, and no safety property of a script rests on it**
+//! (the architect's ruling 8110750378 on #580, as amended by 8110955972).
+//! The scan reads the lexer's tokens, and the parser lexes some of a text
+//! again: inside an f-string's code, and when it recovers from an error.
+//! So the two can read one text as different tokens: after `x = f"""{"""`
+//! the rest of a script is one string to the scan and code to the parser.
+//! What holds a script's parse is its length: every function that parses a
+//! script refuses one longer than [`crate::MAX_SCRIPT_BYTES`] first, with
+//! [`within_bytes`], before any lexer runs, so the parser's stack and its
+//! memory rest on those bytes ([`crate::MAX_SCRIPT_BYTES`] has the
+//! derivation). After the parse, [`crate::tree::measure`] holds the depth.
 //!
 //! What it counts, from the lexer's tokens only:
 //! - **Nesting:** open brackets (`(`, `[`, `{`, an f-string) plus indented
@@ -60,11 +72,16 @@
 //!   [`Bounds::depth`] (#486).
 //!
 //! - **Tokens:** every token but a comment, a line break inside brackets or
-//!   on a blank line, and the end (the ruling on #251's 1 MiB finding). A
-//!   consumer's memory follows statements and tokens, not bytes: the type
-//!   checker holds about 2.4 MB a KiB of short statements, so a long string
-//!   literal or comment stays checked and a long run of statements does
-//!   not. The scan stops at the first token past the bound.
+//!   on a blank line, and the end (the ruling on #251's 1 MiB finding). It
+//!   bounds a server's stub section, which is no script and has no byte
+//!   bound of its own (`Bounds::TYPE_CHECK`): the type checker holds about
+//!   2.4 MB a KiB of short statements, so a section past it is left out.
+//!   The scan holds for a section because a section's text has valid
+//!   syntax, and for such a text the scan and the parser read the same
+//!   tokens: the parser re-lexes only on an error, or in a string that is
+//!   never closed. No script within the byte bound reaches the bound
+//!   (`MAX_SCRIPT_BYTES + MAX_SCRIPT_BYTES / 3 + 4` tokens at most). The
+//!   scan stops at the first token past it.
 //!
 //! The operator and chain counts are summed over the open brackets: a chain
 //! inside a call inside a chain deepens the tree by both. Every bound is
@@ -85,10 +102,11 @@ pub struct Bounds {
     /// The depth of the tree the parser builds: the scan's estimate is an
     /// early exit, and the caller measures the tree itself against it.
     pub depth: usize,
-    /// The tokens a script may have: every token but a comment, a line
-    /// break inside brackets or on a blank line, and the end. A consumer's
-    /// memory grows with statements and tokens, not bytes, so a long
-    /// string literal or a long comment is one token, or none.
+    /// The tokens a text may have: every token but a comment, a line break
+    /// inside brackets or on a blank line, and the end. A consumer's memory
+    /// grows with statements and tokens, not bytes, so a long string literal
+    /// or a long comment is one token, or none. It bounds a server's stub
+    /// section; no script within [`crate::MAX_SCRIPT_BYTES`] reaches it.
     pub tokens: usize,
 }
 
@@ -102,13 +120,12 @@ impl Bounds {
     /// size (`callgate_typecheck::STACK_BYTES`), proven against the deepest
     /// scripts these bounds admit (ruling 8044945570 on #251).
     ///
-    /// Its token bound is every parser's, [`crate::MAX_TOKENS`] (#567). It
-    /// also keeps the checker within its address space (the ruling on
-    /// #251's 1 MiB finding): the checker holds about 2.4 MB a KiB of short
-    /// statements, so a 1 MiB script of them would not fit. Past it a script
-    /// is not checked, as `bounds`, and counts no failure of the checker; as
-    /// the plan's and the worker's bound is the same, they refuse it, and it
-    /// does not run.
+    /// Its token bound, [`crate::MAX_TOKENS`] (#567), keeps the checker
+    /// within its address space on a server's stub section, which has no
+    /// byte bound (the ruling on #251's 1 MiB finding, and 8110955972 on
+    /// #580): the checker holds about 2.4 MB a KiB of short statements, and
+    /// a section past it is left out. A script is held by its byte bound
+    /// instead, checked before this scan.
     pub const TYPE_CHECK: Bounds = Bounds {
         nesting: 200,
         operators: 1000,
@@ -123,11 +140,11 @@ impl Bounds {
     /// is refused (fail closed). The depth bound is twice the chain bound
     /// and ten for each level of nesting, room for both chains at their
     /// bound under every level.
-    /// Its token bound, [`crate::MAX_TOKENS`], is what the proof rests on
-    /// (#567): a script of more tokens is never parsed, so the parser,
-    /// which consumes a token in each recursion, never recurses deeper than
-    /// the stack sized from it ([`crate::STACK_BYTES`]). The other bounds
-    /// are early refusals that keep the usual shapes cheap.
+    /// All of them are early refusals that keep the usual shapes cheap: the
+    /// parser's stack rests on the script's byte bound, checked first
+    /// ([`within_bytes`]), and its token bound, [`crate::MAX_TOKENS`], is
+    /// past what any script within that bound can reach (ruling 8110750378
+    /// on #580, as amended by 8110955972).
     pub const PLAN: Bounds = Bounds {
         nesting: 200,
         operators: 10_000,
@@ -148,8 +165,13 @@ pub enum Exceeded {
     Postfix,
     /// Its tree would be deeper than [`Bounds::depth`].
     Depth,
-    /// It has more tokens than [`Bounds::tokens`].
+    /// It has more tokens than [`Bounds::tokens`]. No script within
+    /// [`crate::MAX_SCRIPT_BYTES`] gets it; a stub section can.
     Tokens,
+    /// Its text is longer than [`crate::MAX_SCRIPT_BYTES`]: [`within_bytes`]
+    /// refuses it before any lexer runs, the scan's included, and the scan
+    /// itself never answers it (ruling 8110750378 on #580).
+    Bytes,
 }
 
 impl std::fmt::Display for Exceeded {
@@ -160,13 +182,14 @@ impl std::fmt::Display for Exceeded {
             Self::Postfix => "an expression chains too many attributes, calls or subscripts",
             Self::Depth => "its expressions nest too deep",
             Self::Tokens => "it has too many tokens",
+            Self::Bytes => "it is too long",
         })
     }
 }
 
 impl Exceeded {
     /// The bound's name, as a worker's refusal names it (#518): `nesting`,
-    /// `operators`, `postfix`, `depth` or `tokens`.
+    /// `operators`, `postfix`, `depth`, `tokens` or `bytes`.
     pub fn name(self) -> &'static str {
         match self {
             Self::Nesting => "nesting",
@@ -174,6 +197,7 @@ impl Exceeded {
             Self::Postfix => "postfix",
             Self::Depth => "depth",
             Self::Tokens => "tokens",
+            Self::Bytes => "bytes",
         }
     }
 
@@ -185,6 +209,7 @@ impl Exceeded {
             Self::Postfix,
             Self::Depth,
             Self::Tokens,
+            Self::Bytes,
         ]
         .into_iter()
         .find(|exceeded| exceeded.name() == name)
@@ -192,7 +217,8 @@ impl Exceeded {
 }
 
 impl Bounds {
-    /// The bound of these that `exceeded` names.
+    /// The bound of these that `exceeded` names. A script's byte bound,
+    /// [`crate::MAX_SCRIPT_BYTES`], is the same at every caller's bounds.
     pub fn of(&self, exceeded: Exceeded) -> usize {
         match exceeded {
             Exceeded::Nesting => self.nesting,
@@ -200,7 +226,24 @@ impl Bounds {
             Exceeded::Postfix => self.postfix,
             Exceeded::Depth => self.depth,
             Exceeded::Tokens => self.tokens,
+            Exceeded::Bytes => crate::MAX_SCRIPT_BYTES,
         }
+    }
+}
+
+/// A script's own bound, its length (the architect's ruling 8110750378 on
+/// #580, as amended by 8110955972): `Err(Exceeded::Bytes)` for a text
+/// longer than [`crate::MAX_SCRIPT_BYTES`]. Every function that parses a
+/// script calls it first, before any lexer runs, whatever its caller has
+/// checked: the plan's extractor, [`crate::tree::depth_of`], the worker's
+/// gather and the type checker's check. The parser's stack and memory rest
+/// on it. A server's stub section has no byte bound: the scan's token
+/// count holds it.
+pub fn within_bytes(source: &str) -> Result<(), Exceeded> {
+    if source.len() > crate::MAX_SCRIPT_BYTES {
+        Err(Exceeded::Bytes)
+    } else {
+        Ok(())
     }
 }
 
@@ -1419,6 +1462,44 @@ mod tests {
         assert_eq!(depth_of("x = 1 + 1 + 1 + 1\n"), 6);
         assert_eq!(depth_of(""), 1);
         assert_eq!(depth_of(&format!("x = {}1\n", "-".repeat(5_000))), 5_003);
+    }
+
+    /// The architect's ruling 8110750378 on #580: a script's own bound is
+    /// its length. Exactly [`crate::MAX_SCRIPT_BYTES`] is within it and one
+    /// byte more is not, whatever the text; [`crate::tree::depth_of`]
+    /// refuses the longer one before any lexer runs, and the bound has its
+    /// own name in a worker's refusal, which the host reads.
+    #[test]
+    fn exe_003_a_text_past_the_byte_bound_is_refused_before_any_lexer_runs() {
+        let at = "a\n".repeat(crate::MAX_SCRIPT_BYTES / 2);
+        assert_eq!(at.len(), crate::MAX_SCRIPT_BYTES);
+        assert_eq!(within_bytes(&at), Ok(()));
+        assert_eq!(crate::tree::depth_of(&at), Some(3));
+        for past in [
+            format!("{at} "),
+            "(".repeat(crate::MAX_SCRIPT_BYTES + 1),
+            format!(
+                "x = f\"\"\"{{\"\"\"\n{}",
+                "#".repeat(crate::MAX_SCRIPT_BYTES)
+            ),
+        ] {
+            assert_eq!(within_bytes(&past), Err(Exceeded::Bytes));
+            assert_eq!(crate::tree::depth_of(&past), None);
+        }
+        assert_eq!(Exceeded::Bytes.name(), "bytes");
+        assert_eq!(Exceeded::named("bytes"), Some(Exceeded::Bytes));
+        for bounds in [Bounds::PLAN, Bounds::TYPE_CHECK] {
+            assert_eq!(bounds.of(Exceeded::Bytes), crate::MAX_SCRIPT_BYTES);
+        }
+        let text = refusal_text(Exceeded::Bytes, &Bounds::PLAN);
+        assert_eq!(text, format!("bytes {}", crate::MAX_SCRIPT_BYTES + 1));
+        let most = crate::MAX_SCRIPT_BYTES + 1;
+        assert_eq!(
+            read_refusal(&text, &Bounds::PLAN, most),
+            Some(Exceeded::Bytes)
+        );
+        let within = format!("bytes {}", crate::MAX_SCRIPT_BYTES);
+        assert_eq!(read_refusal(&within, &Bounds::PLAN, most), None);
     }
 
     /// Rule 5 of 8045485017, its first fix: every `.` is a postfix step and

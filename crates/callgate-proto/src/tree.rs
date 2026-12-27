@@ -38,13 +38,14 @@ pub const MAX_DEPTH: usize = 22_000;
 
 /// The deepest tree [`measure`] can find in a script within the limits:
 /// what a worker's `too_deep` may name (#567, criterion 7). Every path
-/// refuses a script of more than [`crate::MAX_TOKENS`] tokens before it
-/// parses it, and a tree is about as deep as its script has tokens: the
-/// deepest of #567's 57 shapes at the token bound are `-` and `[`
-/// repeated, one level a token, with the module and the statement around
-/// them, `MAX_TOKENS + 2`. The bound is twice the token bound, as the
-/// stack's figure is doubled, so a shape found later that builds up to
-/// two levels a token is still named as it is.
+/// refuses a script longer than [`crate::MAX_SCRIPT_BYTES`] before any
+/// lexer runs (#580), and such a script puts fewer than
+/// [`crate::MAX_TOKENS`] tokens under the parser, however it is lexed. A
+/// tree is about as deep as its script has tokens: the deepest of #567's
+/// 58 shapes are `-` and `[` repeated, one level a token, with the module
+/// and the statement around them, tokens + 2. The bound is twice the token
+/// bound, as the stack's figure is doubled, so a shape found later that
+/// builds up to two levels a token is still named as it is.
 pub const DEEPEST: usize = 2 * crate::MAX_TOKENS;
 
 /// What [`measure`] found.
@@ -103,14 +104,19 @@ pub fn measure(module: &ModModule) -> Measured {
 /// piece. In a sanitizer build that overflowed libFuzzer's 8 MiB thread,
 /// on a script whose tree is 2,830 levels deep (#251). So call it on a
 /// stack the size of the product's, [`crate::STACK_BYTES`], which every
-/// thread that parses a script runs on, and only on a script within
-/// [`crate::MAX_TOKENS`] tokens, which that stack is sized for (#567).
-pub fn depth_of(source: &str) -> usize {
+/// thread that parses a script runs on.
+///
+/// `None` for a text longer than [`crate::MAX_SCRIPT_BYTES`], which that
+/// stack is not sized for: it is refused before any lexer runs, as every
+/// function that parses a script refuses it ([`crate::prescan::within_bytes`];
+/// the architect's ruling 8110750378 on #580).
+pub fn depth_of(source: &str) -> Option<usize> {
+    crate::prescan::within_bytes(source).ok()?;
     let parsed =
         ruff_python_parser::parse_unchecked_source(source, ruff_python_ast::PySourceType::Python);
     let depth = measure(parsed.syntax()).depth;
     teardown(parsed.into_syntax());
-    depth
+    Some(depth)
 }
 
 /// Drops `module`'s tree without recursion, whatever its depth (rule 2 of
