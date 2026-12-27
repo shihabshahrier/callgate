@@ -1579,7 +1579,6 @@ mod tests {
         assert!(recorded.added_after_decision(9).is_empty());
     }
 
-    /// An entry of `kind` holding `data`: all [`let_out`] reads of it.
     /// Items 2 and 3 of the design read of #588: an `approval_invalid`
     /// record ends a request only when its reason is one of the two words
     /// for a row that cannot be read, and no reason of a token's is one of
@@ -1617,6 +1616,7 @@ mod tests {
         assert!(requests_recorded(&entries).contains("apr_1"));
     }
 
+    /// An entry of `kind` holding `data`: all [`let_out`] reads of it.
     fn entry(kind: EntryKind, data: Value) -> Entry {
         Entry {
             run_id: RUN.to_owned(),

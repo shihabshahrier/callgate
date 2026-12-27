@@ -9854,6 +9854,7 @@ async fn app_008_an_unreadable_request_that_expires_live_counts_its_denial(
 /// waiter writes the request's one record.
 #[rstest::rstest]
 #[case::plan_denied("denied", "approval_denied", "execute_code", json!({"code": PLANNED}))]
+#[case::plan_approved("approved", "approval_unavailable", "execute_code", json!({"code": PLANNED}))]
 #[case::call_denied("denied", "approval_denied", "call_tool", json!({"tool": "svc.refund", "arguments": {"order": "o-1"}}))]
 #[case::call_approved("approved", "approval_unavailable", "call_tool", json!({"tool": "svc.refund", "arguments": {"order": "o-1"}}))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
