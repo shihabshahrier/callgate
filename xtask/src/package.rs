@@ -388,10 +388,10 @@ pub fn check(root: &Path) -> ExitCode {
         "schema worker staged for the wheel",
         stage_schema_worker(root),
     );
-    // The wheel and the sdist take THIRD-PARTY-NOTICES as a license file
-    // (#451, ruling 4): staged beside pyproject.toml, never committed there.
+    // The wheel takes THIRD-PARTY-NOTICES as a license file (#451, ruling
+    // 4): staged beside pyproject.toml, never committed there.
     step(
-        "THIRD-PARTY-NOTICES staged for the wheel and the sdist",
+        "THIRD-PARTY-NOTICES staged for the wheel",
         fs::copy(
             root.join(THIRD_PARTY_NOTICES),
             root.join("crates/callgate-cli").join(THIRD_PARTY_NOTICES),
@@ -604,9 +604,9 @@ enum Artifact {
     /// A wheel: its license files in `<name>-<version>.dist-info/licenses/`
     /// (PEP 639).
     Wheel,
-    /// An sdist from `maturin sdist`: under its one top directory, either
-    /// there or beside the sdist's `pyproject.toml`.
-    Sdist,
+    /// A `.tar.gz` that is not a crate: #538's release archive, its license
+    /// files under its one top directory. There is no sdist (#602).
+    ReleaseArchive,
     /// An npm package, as `npm pack --dry-run --json` lists it (paths from
     /// the package's root): its license files at that root (answer 2 on
     /// #315).
@@ -669,12 +669,7 @@ fn kept_copies<'a>(kind: Artifact, paths: &[&'a str], file: &str) -> Vec<&'a str
             top(info) && info.ends_with(".dist-info") && rest == "licenses"
         }),
         Artifact::Npm => dir.is_empty(),
-        Artifact::Sdist => {
-            top(dir)
-                || paths
-                    .iter()
-                    .any(|path| path.strip_suffix("/pyproject.toml") == Some(dir))
-        }
+        Artifact::ReleaseArchive => top(dir),
     };
     paths
         .iter()
@@ -1102,7 +1097,7 @@ fn where_kept(kind: Artifact) -> &'static str {
     match kind {
         Artifact::Crate => "under its top directory",
         Artifact::Wheel => "in its .dist-info/licenses/",
-        Artifact::Sdist => "under its top directory or beside its pyproject.toml",
+        Artifact::ReleaseArchive => "under its top directory",
         Artifact::Npm => "at the package's root (package/)",
     }
 }
@@ -1114,7 +1109,7 @@ fn where_kept(kind: Artifact) -> &'static str {
 /// them empty, and in an artifact that holds a binary a
 /// `THIRD-PARTY-NOTICES` there. Any copy of `THIRD-PARTY-NOTICES`, wherever
 /// it is and whatever the kind, is byte-equal to the root's. The kind comes
-/// from the file name: `.crate`, `.whl`, `.tar.gz` (an sdist) and `.tgz`
+/// from the file name: `.crate`, `.whl`, `.tar.gz` (a release archive) and `.tgz`
 /// (an npm package). An artifact holds a binary when it is a wheel, an npm
 /// package whose `package.json` names an `os` or a `cpu`, or one with a
 /// member whose first bytes are an executable's ([`is_executable`]): the
@@ -1147,11 +1142,11 @@ fn verify_failures(root: &Path, path: &Path) -> Vec<String> {
     } else if name.ends_with(".tgz") {
         Artifact::Npm
     } else if name.ends_with(".tar.gz") {
-        Artifact::Sdist
+        Artifact::ReleaseArchive
     } else {
         return vec![format!(
             "{shown}: not an artifact `package verify` knows: a .crate, a wheel (.whl), \
-             an sdist (.tar.gz) or an npm package (.tgz)"
+             a release archive (.tar.gz) or an npm package (.tgz)"
         )];
     };
     let Some(contents) = read_archive(path) else {
@@ -1173,7 +1168,7 @@ fn verify_failures(root: &Path, path: &Path) -> Vec<String> {
         .collect();
     let binary = match kind {
         Artifact::Wheel => true,
-        Artifact::Crate | Artifact::Sdist => false,
+        Artifact::Crate | Artifact::ReleaseArchive => false,
         Artifact::Npm => {
             let manifest = contents
                 .files
