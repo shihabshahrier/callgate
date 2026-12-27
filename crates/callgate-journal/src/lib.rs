@@ -36,7 +36,10 @@ mod store;
 mod suspended;
 mod task;
 
-pub use approvals::{ApprovalItem, ApprovalRow, ApprovalState, ApprovalStore, GrantExpiry};
+pub use approvals::{
+    ApprovalItem, ApprovalRow, ApprovalState, ApprovalStore, GrantExpiry, Unreadable,
+    UnreadableRequest,
+};
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
@@ -84,7 +87,7 @@ pub use store::{
 };
 pub use suspended::{
     AlsoWaits, Claim, ConversationRun, Held, LEASE_GRACE_MS, MAX_JOIN_CANDIDATES, MAX_JOINS_SHOWN,
-    MAX_STATE_BYTES, SuspendedJoin, SuspendedRow, SuspendedScript, SuspendedStore,
+    MAX_STATE_BYTES, Proven, SuspendedJoin, SuspendedRow, SuspendedScript, SuspendedStore,
 };
 pub use task::TaskEnd;
 
@@ -965,6 +968,24 @@ pub struct ApprovalInvalid {
     pub reason: String,
 }
 
+/// The end of a request whose row cannot be read (#588; data.md, "Phase 2
+/// records"): an `approval_invalid` record in place of the `approval` one,
+/// which would need what the row held.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovalUnreadable {
+    /// The run that asked, as whoever ends the request knows it: never from
+    /// the row.
+    pub run_id: String,
+    /// The request's id.
+    pub approval_id: String,
+    /// Why its row cannot be read, the record's `reason`.
+    pub why: Unreadable,
+    /// The request refused its call, and that denial is counted nowhere:
+    /// only the row knew the tool. Recorded as `denial_counted: false`; else
+    /// the record has no such field, and says nothing of the count.
+    pub denial_uncounted: bool,
+}
+
 /// A request a channel could not deliver (APP-005; data.md, "Phase 2
 /// records"): one `approval_delivery_failed` record per failed attempt.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1746,6 +1767,7 @@ enum Body {
     ReadOutput(OutputRead),
     Approval(Box<ApprovalRecord>),
     ApprovalInvalid(ApprovalInvalid),
+    ApprovalUnreadable(ApprovalUnreadable),
     DeliveryFailed(DeliveryFailed),
     Decision(Box<Decision>, Stored),
     /// A call's outcome, sealed, for `results`: a row, not an entry.
@@ -2191,6 +2213,17 @@ impl Journal {
         let run_id = invalid.run_id.clone();
         self.enqueue_unclaimed(run_id, Body::ApprovalInvalid(invalid))
             .await;
+    }
+
+    /// Records the end of a request whose row cannot be read (#588), as
+    /// `approval_invalid`. It stands where the request's `approval` record
+    /// would, so it is queued as that one is, under the run's claim when
+    /// this process holds one: a claimer that outlived its lease leaves no
+    /// second one. Does not wait for the store; waits only while the queue
+    /// is full.
+    pub async fn approval_unreadable(&self, ended: ApprovalUnreadable) {
+        let run_id = ended.run_id.clone();
+        self.enqueue(run_id, Body::ApprovalUnreadable(ended)).await;
     }
 
     /// Records that run `run_id`'s script runs without its type check
@@ -3654,6 +3687,17 @@ impl Writer {
                 }),
                 None,
             ),
+            Body::ApprovalUnreadable(ended) => {
+                let mut data = json!({
+                    "approval_id": ended.approval_id,
+                    "reason": ended.why.as_str(),
+                    "at_ms": at_ms,
+                });
+                if ended.denial_uncounted {
+                    data["denial_counted"] = json!(false);
+                }
+                (EntryKind::ApprovalInvalid, data, None)
+            }
             Body::DeliveryFailed(failed) => (
                 EntryKind::ApprovalDeliveryFailed,
                 {
@@ -6075,6 +6119,7 @@ mod tests {
                     claimer: None,
                     lease_until_ms: 0,
                     live_until_ms: 0,
+                    holder: None,
                     sealed: vec![1],
                     answer: None,
                     also: Vec::new(),
@@ -6127,6 +6172,7 @@ mod tests {
         let claim = Claim {
             claimer: "srv_a".to_owned(),
             now_ms: NOW_MS,
+            ..Default::default()
         };
         assert!(store.claim_to_end("run_E", &claim).await.expect("claimed"));
         let held = Held {
@@ -6213,6 +6259,7 @@ mod tests {
                     claimer: None,
                     lease_until_ms: 0,
                     live_until_ms: 0,
+                    holder: None,
                     sealed: vec![1],
                     answer: None,
                     also: (1..requests.len())
@@ -6333,6 +6380,7 @@ mod tests {
                     claimer: None,
                     lease_until_ms: 0,
                     live_until_ms: 0,
+                    holder: None,
                     sealed: vec![1],
                     answer: None,
                     also: Vec::new(),
@@ -6360,6 +6408,7 @@ mod tests {
                 &Claim {
                     claimer: "srv_a".to_owned(),
                     now_ms: NOW_MS,
+                    ..Default::default()
                 },
             )
             .await
@@ -6519,6 +6568,7 @@ mod tests {
                     claimer: None,
                     lease_until_ms: 0,
                     live_until_ms: 0,
+                    holder: None,
                     sealed: vec![1],
                     answer: None,
                     also: Vec::new(),
@@ -6537,6 +6587,7 @@ mod tests {
             let claim = |now_ms: u64| Claim {
                 claimer: "srv_a".to_owned(),
                 now_ms,
+                ..Default::default()
             };
             if case != Row::NeverClaimed {
                 let taken = store
@@ -6672,6 +6723,7 @@ mod tests {
                     claimer: None,
                     lease_until_ms: 0,
                     live_until_ms: 0,
+                    holder: None,
                     sealed: vec![1],
                     answer: None,
                     also: other
@@ -6832,6 +6884,7 @@ mod tests {
                     claimer: None,
                     lease_until_ms: 0,
                     live_until_ms: 0,
+                    holder: None,
                     sealed: vec![1],
                     answer: None,
                     also: (1..requests.len())
@@ -7279,6 +7332,7 @@ mod tests {
                 claimer: None,
                 lease_until_ms: 0,
                 live_until_ms: 0,
+                holder: None,
                 sealed: vec![1],
                 answer: None,
                 also: Vec::new(),
@@ -7287,6 +7341,7 @@ mod tests {
             let claim = Claim {
                 claimer: "srv_a".to_owned(),
                 now_ms: 0,
+                ..Default::default()
             };
             row = store
                 .take_suspended(run, "apr_1", &claim)
@@ -7470,6 +7525,7 @@ mod tests {
             let claim = Claim {
                 claimer: "srv_a".to_owned(),
                 now_ms: 0,
+                ..Default::default()
             };
             let taken = store.take_suspended(run, "apr_1", &claim).await;
             let newer = taken.expect("claim").expect("the row").held();
@@ -7538,6 +7594,7 @@ mod tests {
         let claim = Claim {
             claimer: "srv_a".to_owned(),
             now_ms: 0,
+            ..Default::default()
         };
         let taken = store.take_suspended(run, "apr_1", &claim).await;
         let claimer = a.claimer(run);
@@ -7572,6 +7629,7 @@ mod tests {
             claimer: None,
             lease_until_ms: 0,
             live_until_ms: 0,
+            holder: None,
             sealed: vec![1],
             answer: None,
             also: Vec::new(),

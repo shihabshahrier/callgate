@@ -25,7 +25,9 @@ approval key, the secret callgate.approval-key, which serve signs with.
 Exit status:
   0    done; for watch, its input ended
   1    no such approval (unknown_approval), it is decided already
-       (approval_decided), the answer is refused (invalid_answer), the config
-       is not valid, or the store, the key or watch's input cannot be read
+       (approval_decided), the answer is refused (invalid_answer), a request
+       cannot be read from the store (approval_unreadable; list shows the
+       others all the same), the config is not valid, or the store, the key or
+       watch's input cannot be read
   2    usage error
   130  watch --json: stopped by Ctrl-C (143: by SIGTERM)

@@ -13,7 +13,7 @@ use sqlx::sqlite::{
     SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions, SqliteSynchronous,
 };
 
-use crate::approvals::MemoryApprovals;
+use crate::approvals::{MemoryApprovals, UnreadableRequest};
 use crate::chain::{is_grant_id, misplaced, stands_for_a_start};
 use crate::checkpoint::{Checkpointer, Shared, WalCounts};
 use crate::results::SealedResult;
@@ -228,12 +228,26 @@ pub struct PauseSeen {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoreError {
     message: String,
-    /// Why a row that was read does not decode; `None` for a store that
-    /// could not be read (N2 of the re-check of #368).
-    undecodable: Option<ChainFault>,
+    kind: StoreErrorKind,
+}
+
+/// What a [`StoreError`] says beside its message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum StoreErrorKind {
+    /// The store failed.
+    Failed,
+    /// A row was read and does not decode, and why, as opposed to a store
+    /// that could not be read (N2 of the re-check of #368).
+    Undecodable(ChainFault),
     /// Refused because an entry's index is stored already
-    /// ([`index_taken`](Self::index_taken)).
-    index_taken: bool,
+    /// ([`index_taken`](StoreError::index_taken)).
+    IndexTaken,
+    /// An approval request's row cannot be read (#588): what its columns
+    /// say.
+    Unreadable(Box<UnreadableRequest>),
+    /// An approval request's row was not written, since it would not read
+    /// back (#588).
+    Unstorable,
 }
 
 /// Why the store at `path` may not be opened (#299, as ruled): one of its
@@ -309,13 +323,16 @@ pub(crate) fn create_private(path: &Path) -> Result<(), StoreError> {
 }
 
 impl StoreError {
-    /// An error with this message.
-    pub fn new(message: impl Into<String>) -> Self {
+    fn of(message: impl Into<String>, kind: StoreErrorKind) -> Self {
         Self {
             message: message.into(),
-            undecodable: None,
-            index_taken: false,
+            kind,
         }
+    }
+
+    /// An error with this message.
+    pub fn new(message: impl Into<String>) -> Self {
+        Self::of(message, StoreErrorKind::Failed)
     }
 
     /// A row that was read and does not decode.
@@ -325,17 +342,47 @@ impl StoreError {
 
     /// [`undecodable`](Self::undecodable), a journal entry's, for `fault`.
     fn undecodable_as(fault: ChainFault, message: impl Into<String>) -> Self {
-        Self {
-            message: message.into(),
-            undecodable: Some(fault),
-            index_taken: false,
-        }
+        Self::of(message, StoreErrorKind::Undecodable(fault))
     }
 
     /// Whether a row was read and does not decode: retrying cannot help,
     /// as it can when the store could not be read.
     pub fn is_undecodable(&self) -> bool {
-        self.undecodable.is_some()
+        matches!(self.kind, StoreErrorKind::Undecodable(_))
+    }
+
+    /// `approval_unreadable`: the row of approval request `request` was
+    /// found and cannot be read (#588). The one error of every function that
+    /// needs what such a row held.
+    pub fn unreadable_request(request: UnreadableRequest) -> Self {
+        Self::of(
+            format!("approval_unreadable ({})", request.why.as_str()),
+            StoreErrorKind::Unreadable(Box::new(request)),
+        )
+    }
+
+    /// The approval request whose row cannot be read, by its columns: its
+    /// state and expiry, for the callers that end it or wait for it.
+    pub fn unreadable(&self) -> Option<&UnreadableRequest> {
+        match &self.kind {
+            StoreErrorKind::Unreadable(request) => Some(request),
+            _ => None,
+        }
+    }
+
+    /// An approval request's row that would not read back as it is, so
+    /// nothing was written (#588). It says nothing of what the row held.
+    pub fn unstorable() -> Self {
+        Self::of(
+            "an approval request that would not read back is not stored",
+            StoreErrorKind::Unstorable,
+        )
+    }
+
+    /// Whether a write was refused since the approval request's row would
+    /// not read back ([`unstorable`](Self::unstorable)).
+    pub fn is_unstorable(&self) -> bool {
+        self.kind == StoreErrorKind::Unstorable
     }
 
     /// An append refused, all of it, because one of its entries has an
@@ -345,17 +392,13 @@ impl StoreError {
     /// journal entry's index is such a conflict: a result stored twice is a
     /// plain error.
     pub fn index_taken(message: impl Into<String>) -> Self {
-        Self {
-            message: message.into(),
-            undecodable: None,
-            index_taken: true,
-        }
+        Self::of(message, StoreErrorKind::IndexTaken)
     }
 
     /// Whether the store refused an append because an entry's index was
     /// taken ([`index_taken`](Self::index_taken)).
     pub fn is_index_taken(&self) -> bool {
-        self.index_taken
+        self.kind == StoreErrorKind::IndexTaken
     }
 }
 
@@ -1098,7 +1141,7 @@ fn checked(id: &str, rows: &[sqlx::sqlite::SqliteRow]) -> Result<CheckedEntries,
                 why.map(|why| (ChainFault::WrongKind, why.to_owned()))
             }
             Err(error) => {
-                let Some(fault) = error.undecodable else {
+                let StoreErrorKind::Undecodable(fault) = error.kind else {
                     return Err(error);
                 };
                 Some((fault, error.message))
@@ -1144,6 +1187,9 @@ enum StoredRuns {
 #[derive(Debug, Clone)]
 pub struct JournalReader {
     pool: SqlitePool,
+    /// The claimers of stored runs proved gone (#589), as a JSON array: a
+    /// claim of theirs reads as past its lease, `interrupted`.
+    gone: String,
 }
 
 /// The condition that leaves out a stored run whose chain has its end: a
@@ -1174,7 +1220,8 @@ macro_rules! suspended_count {
              LEFT JOIN approvals AS a ON a.approval_id = s.approval_id
              WHERE (s.taken = 0 OR s.lease_until_ms = 0) AND s.answer IS NULL
                AND (a.approval_id IS NULL
-                    OR (a.state IN ('pending', 'approved') AND a.expires_at_ms > ?1))",
+                    OR (a.state NOT IN ('denied', 'expired', 'closed')
+                        AND typeof(a.expires_at_ms) = 'integer' AND a.expires_at_ms > ?1))",
             run_not_ended!()
             $(, $and)?
         )
@@ -1188,7 +1235,8 @@ macro_rules! suspended_count {
                                           WHERE run_id = s.run_id) AS r
                  LEFT JOIN approvals AS a ON a.approval_id = r.approval_id
                  WHERE a.approval_id IS NULL
-                    OR (a.state IN ('pending', 'approved') AND a.expires_at_ms > ?1))
+                    OR (a.state NOT IN ('denied', 'expired', 'closed')
+                        AND typeof(a.expires_at_ms) = 'integer' AND a.expires_at_ms > ?1))
                AND NOT EXISTS (
                  SELECT 1 FROM (SELECT approval_id FROM suspended WHERE run_id = s.run_id
                                 UNION ALL SELECT approval_id FROM suspended_requests
@@ -1371,6 +1419,7 @@ macro_rules! runs_query {
            -- of the architect's read of #396 at `e838de3c`).
            (held.run_id IS NOT NULL AND held.answer IS NULL) AS row_open,
            (held.taken = 1 AND held.lease_until_ms > 0) AS row_claimed,
+           held.claimer AS row_claimer,
            held.lease_until_ms AS row_lease
     FROM runs LEFT JOIN journal_entries AS last
         ON last.run_id = runs.run_id AND last.idx = runs.state_idx
@@ -1394,7 +1443,10 @@ macro_rules! runs_query {
         -- back by its claimer (`taken = 1` with a lease of 0, or a one-call
         -- run's row untaken again), waits for a resume, whatever state its
         -- last claimer journaled, and reads as its requests stand.
-        WHEN row_open AND row_claimed AND row_lease <= ?1 THEN 'interrupted'
+        -- A claim whose claimer is proved gone stopped too (#589).
+        WHEN row_open AND row_claimed
+            AND (row_lease <= ?1 OR row_claimer IN (SELECT value FROM json_each(?10)))
+            THEN 'interrupted'
         WHEN row_open AND row_claimed THEN 'running'
         WHEN row_open AND request_state = 'closed' THEN 'closed'
         WHEN row_open AND request_state = 'denied' THEN 'denied'
@@ -1487,13 +1539,17 @@ macro_rules! stored_requests {
                 CASE
                     WHEN SUM(a.state = 'closed') > 0 THEN 'closed'
                     WHEN SUM(a.approval_id IS NULL
-                             OR (a.state = 'pending' AND a.expires_at_ms > ?1)) > 0 THEN 'pending'
-                    WHEN SUM(a.state = 'approved' AND a.expires_at_ms > ?1) > 0 THEN 'approved'
+                             OR (a.state NOT IN ('approved', 'denied', 'expired', 'closed')
+                                 AND typeof(a.expires_at_ms) = 'integer'
+                                 AND a.expires_at_ms > ?1)) > 0 THEN 'pending'
+                    WHEN SUM(a.state = 'approved' AND typeof(a.expires_at_ms) = 'integer'
+                             AND a.expires_at_ms > ?1) > 0 THEN 'approved'
                     WHEN SUM(a.state = 'denied') > 0 THEN 'denied'
                     ELSE 'expired'
                 END AS request_state,
                 CASE WHEN SUM(a.approval_id IS NULL) > 0 THEN NULL
-                     ELSE MAX(a.expires_at_ms) END AS request_expires
+                     ELSE MAX(CASE typeof(a.expires_at_ms) WHEN 'integer'
+                              THEN a.expires_at_ms ELSE 0 END) END AS request_expires
             FROM (SELECT run_id, approval_id FROM suspended
                   UNION ALL SELECT run_id, approval_id FROM suspended_requests) AS r
             LEFT JOIN approvals AS a ON a.approval_id = r.approval_id
@@ -1503,13 +1559,20 @@ macro_rules! stored_requests {
 }
 
 /// The latest expiry of each run's plan requests (APP-001), from the
-/// `approvals` table.
+/// `approvals` table. SQLite fails a whole query that looks into one text
+/// that is no JSON, so a row's text is looked into only once it is known to
+/// be JSON (#588): a row that cannot be read hides no other.
 macro_rules! plan_requests {
     () => {
-        "LEFT JOIN (SELECT json_extract(data, '$.run_id') AS run_id,
+        "LEFT JOIN (SELECT json_extract(text, '$.run_id') AS run_id,
                        MAX(expires_at_ms) AS plan_expires
-                FROM approvals WHERE json_extract(data, '$.kind') = 'plan'
-                GROUP BY json_extract(data, '$.run_id'))
+                FROM (SELECT CASE WHEN typeof(data) = 'text' AND json_valid(data)
+                                  THEN data ELSE '{}' END AS text,
+                             CASE typeof(expires_at_ms) WHEN 'integer'
+                                  THEN expires_at_ms ELSE 0 END AS expires_at_ms
+                      FROM approvals)
+                WHERE json_extract(text, '$.kind') = 'plan'
+                GROUP BY json_extract(text, '$.run_id'))
          AS plan ON plan.run_id = runs.run_id"
     };
 }
@@ -1562,9 +1625,11 @@ const RUNS_ONE: &str = runs_query!(
 const RUNS_ALL_SINGLE: &str = runs_query!(
     every_entry!(),
     "LEFT JOIN (SELECT s.run_id,
-                       CASE WHEN a.state = 'approved' AND a.expires_at_ms <= ?1 THEN 'expired'
+                       CASE WHEN a.state = 'approved' AND (typeof(a.expires_at_ms) != 'integer'
+                                                           OR a.expires_at_ms <= ?1) THEN 'expired'
                             ELSE a.state END AS request_state,
-                       a.expires_at_ms AS request_expires
+                       CASE typeof(a.expires_at_ms) WHEN 'integer'
+                            THEN a.expires_at_ms ELSE 0 END AS request_expires
                 FROM suspended AS s JOIN approvals AS a ON a.approval_id = s.approval_id)
          AS req ON req.run_id = runs.run_id",
     plan_requests!(),
@@ -1575,9 +1640,11 @@ const RUNS_ALL_SINGLE: &str = runs_query!(
 const RUNS_ONE_SINGLE: &str = runs_query!(
     one_runs_entries!(),
     "LEFT JOIN (SELECT s.run_id,
-                       CASE WHEN a.state = 'approved' AND a.expires_at_ms <= ?1 THEN 'expired'
+                       CASE WHEN a.state = 'approved' AND (typeof(a.expires_at_ms) != 'integer'
+                                                           OR a.expires_at_ms <= ?1) THEN 'expired'
                             ELSE a.state END AS request_state,
-                       a.expires_at_ms AS request_expires
+                       CASE typeof(a.expires_at_ms) WHEN 'integer'
+                            THEN a.expires_at_ms ELSE 0 END AS request_expires
                 FROM suspended AS s JOIN approvals AS a ON a.approval_id = s.approval_id)
          AS req ON req.run_id = runs.run_id",
     plan_requests!(),
@@ -1589,7 +1656,8 @@ const RUNS_ALL_BEFORE: &str = runs_query!(
     "LEFT JOIN (SELECT NULL AS run_id, NULL AS request_state, NULL AS request_expires)
          AS req ON 0",
     "LEFT JOIN (SELECT NULL AS run_id, NULL AS plan_expires) AS plan ON 0",
-    "LEFT JOIN (SELECT NULL AS run_id, NULL AS answer, NULL AS taken, NULL AS lease_until_ms)
+    "LEFT JOIN (SELECT NULL AS run_id, NULL AS answer, NULL AS taken, NULL AS lease_until_ms,
+                       NULL AS claimer)
          AS held ON 0"
 );
 /// [`RUNS_ONE`], for a journal from before the store of suspended runs.
@@ -1598,7 +1666,8 @@ const RUNS_ONE_BEFORE: &str = runs_query!(
     "LEFT JOIN (SELECT NULL AS run_id, NULL AS request_state, NULL AS request_expires)
          AS req ON 0",
     "LEFT JOIN (SELECT NULL AS run_id, NULL AS plan_expires) AS plan ON 0",
-    "LEFT JOIN (SELECT NULL AS run_id, NULL AS answer, NULL AS taken, NULL AS lease_until_ms)
+    "LEFT JOIN (SELECT NULL AS run_id, NULL AS answer, NULL AS taken, NULL AS lease_until_ms,
+                       NULL AS claimer)
          AS held ON 0"
 );
 
@@ -1643,7 +1712,10 @@ impl JournalReader {
             .connect_with(options)
             .await
             .map_err(sql)?;
-        Ok(JournalReader { pool })
+        Ok(JournalReader {
+            pool,
+            gone: "[]".to_owned(),
+        })
     }
 
     /// Whether the journal was ever opened on this database: whether any
@@ -1668,7 +1740,14 @@ impl JournalReader {
             return Ok(Vec::new());
         }
         let stored_runs = self.stored_runs().await?;
-        Self::runs_on(&self.pool, query, stored_runs, &Hidden::default()).await
+        Self::runs_on(
+            &self.pool,
+            query,
+            stored_runs,
+            &Hidden::default(),
+            &self.gone,
+        )
+        .await
     }
 
     /// Run `run_id`'s row, its status judged at `now_ms`, and its entries,
@@ -1705,7 +1784,8 @@ impl JournalReader {
         let hidden = Hidden::of(&rows, &found)?;
         #[cfg(feature = "test-hooks")]
         pause_between_reads().await;
-        let runs = Self::runs_on(&mut *transaction, &query, stored_runs, &hidden).await?;
+        let runs =
+            Self::runs_on(&mut *transaction, &query, stored_runs, &hidden, &self.gone).await?;
         transaction.commit().await.map_err(sql)?;
         Ok(runs.into_iter().next().map(|row| (row, found)))
     }
@@ -1739,6 +1819,7 @@ impl JournalReader {
         query: &RunQuery,
         stored_runs: StoredRuns,
         hidden: &Hidden,
+        gone: &str,
     ) -> Result<Vec<RunRow>, StoreError> {
         let text = match (query.run_id.is_some(), stored_runs) {
             (true, StoredRuns::Several) => RUNS_ONE,
@@ -1749,19 +1830,20 @@ impl JournalReader {
             (false, StoredRuns::None) => RUNS_ALL_BEFORE,
         };
         let int = |n: u64| i64::try_from(n).unwrap_or(i64::MAX);
-        let mut statement = sqlx::query(text)
+        let statement = sqlx::query(text)
             .bind(int(query.now_ms))
             .bind(int(DEFAULT_WALL_MS))
             .bind(int(GRACE_MS))
             .bind(query.since_ms.map(int))
             .bind(query.status.as_deref())
-            .bind(i64::from(query.limit));
-        if let Some(id) = &query.run_id {
-            statement = statement
-                .bind(id)
-                .bind(serde_json::json!(hidden.rows).to_string())
-                .bind(hidden.no_start);
-        }
+            .bind(i64::from(query.limit))
+            // `?7` to `?9`, read only by the queries of one run: its id, the
+            // rows left out of it, and whether a start stands in front.
+            .bind(query.run_id.as_deref())
+            .bind(serde_json::json!(hidden.rows).to_string())
+            .bind(hidden.no_start)
+            // `?10`, the claimers proved gone (#589).
+            .bind(gone);
         let rows = statement.fetch_all(executor).await.map_err(sql)?;
         let count = |row: &sqlx::sqlite::SqliteRow, column: &str| {
             let n: Option<i64> = row.try_get(column).map_err(sql)?;
@@ -1922,14 +2004,42 @@ impl JournalReader {
         let count: i64 = sqlx::query_scalar(concat!(
             "SELECT COUNT(*) FROM suspended AS s
              WHERE s.taken = 1 AND s.answer IS NULL AND s.lease_until_ms > 0
-               AND s.lease_until_ms <= ?1",
+               AND (s.lease_until_ms <= ?1
+                    OR s.claimer IN (SELECT value FROM json_each(?2)))",
             run_not_ended!()
         ))
         .bind(i64::try_from(now_ms).unwrap_or(i64::MAX))
+        .bind(&self.gone)
         .fetch_one(&self.pool)
         .await
         .map_err(sql)?;
         Ok(u64::try_from(count).unwrap_or(0))
+    }
+
+    /// The claimers of stored runs whose claim may hold: taken, with no
+    /// answer and a lease above 0 (#589). The caller proves which are gone
+    /// and says so ([`proving_gone`](Self::proving_gone)).
+    pub async fn claimers(&self) -> Result<Vec<String>, StoreError> {
+        if !self.has_suspended_table().await? {
+            return Ok(Vec::new());
+        }
+        sqlx::query_scalar(
+            "SELECT DISTINCT claimer FROM suspended
+             WHERE taken = 1 AND answer IS NULL AND lease_until_ms > 0
+               AND claimer IS NOT NULL",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(sql)
+    }
+
+    /// This reader, with `gone`, the claimers proved gone (#589): `runs`
+    /// and `doctor` read a claim of theirs as past its lease, and write
+    /// nothing (criterion 5).
+    #[must_use]
+    pub fn proving_gone(mut self, gone: &[String]) -> Self {
+        self.gone = serde_json::to_string(gone).unwrap_or_else(|_| "[]".to_owned());
+        self
     }
 
     /// Whether the journal has the store of suspended runs: one written

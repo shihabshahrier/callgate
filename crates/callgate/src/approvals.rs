@@ -65,9 +65,10 @@ use callgate_gate::approvals::{
 };
 use callgate_journal::{
     ApprovalInvalid, ApprovalItem, ApprovalRecord, ApprovalRecordItem, ApprovalRow, ApprovalState,
-    ApprovalStore, DeliveryFailed, GrantExpiry, Journal, NoMacKey, PlanCounts, RefusedSite,
-    SiteRecord, StoreError,
+    ApprovalStore, ApprovalUnreadable, DeliveryFailed, GrantExpiry, Journal, NoMacKey, PlanCounts,
+    RefusedSite, SiteRecord, StoreError, UnreadableRequest,
 };
+use callgate_proto::errors::{ErrorCode, ModelError};
 use serde_json::{Value, json};
 
 use crate::calls::LOCAL_USER;
@@ -694,9 +695,139 @@ pub(crate) struct Called<'c> {
     pub(crate) decision: Option<&'c str>,
 }
 
+/// The most levels the arguments a request is made for nest, their object
+/// counted (#588). serde_json reads 127 levels, and a request's row adds 4
+/// around the arguments: the row, its `items`, the item and its `detail`.
+/// One deeper would be stored as a row nothing reads back.
+pub(crate) const MAX_ASKED_DEPTH: usize = 127 - 4;
+
+/// Why nobody can be asked about a call's arguments (#588).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ArgumentsRefused {
+    /// The arguments for this tool nest this deep, past
+    /// [`MAX_ASKED_DEPTH`].
+    TooDeep { tool: String, depth: usize },
+    /// The request, or the approval it offers, would not read back from the
+    /// store as it is.
+    Unstorable,
+}
+
+impl ArgumentsRefused {
+    /// `invalid_arguments`, for `what` was not done, such as "`svc.refund`
+    /// was not called". Two numbers and a tool's name: nothing of the
+    /// arguments, and no cause.
+    pub(crate) fn error(&self, what: &str) -> ModelError {
+        let next = "Pass simpler arguments, with less nesting, or ask the user.";
+        match self {
+            Self::TooDeep { tool, depth } => ModelError::new(
+                ErrorCode::InvalidArguments,
+                format!(
+                    "{what}: the arguments for `{tool}` nest {depth} deep, too deep to ask a \
+                     person about."
+                ),
+                format!(
+                    "A call that needs a person's approval may have arguments that nest at most \
+                     {MAX_ASKED_DEPTH} deep."
+                ),
+                next,
+            ),
+            Self::Unstorable => ModelError::new(
+                ErrorCode::InvalidArguments,
+                format!(
+                    "{what}: the arguments cannot be stored and read back unchanged, so nobody \
+                     was asked about them."
+                ),
+                "A call that needs a person's approval is stored until it is answered.",
+                next,
+            ),
+        }
+    }
+}
+
+/// How deep `value` nests: 0 for a scalar.
+fn depth(value: &Value) -> usize {
+    match value {
+        Value::Array(items) => 1 + items.iter().map(depth).max().unwrap_or(0),
+        Value::Object(fields) => 1 + fields.values().map(depth).max().unwrap_or(0),
+        _ => 0,
+    }
+}
+
+/// Whether `value`'s text reads back as `value`.
+fn reads_back(value: &Value) -> bool {
+    serde_json::from_str::<Value>(&value.to_string()).is_ok_and(|read| read == *value)
+}
+
+/// Whether a person can be asked about a call of `tool` with `arguments`
+/// (#588): they nest at most [`MAX_ASKED_DEPTH`] deep and read back from the
+/// store unchanged, and so does each scalar one alone under its key. An offer
+/// holds scalar arguments only and a yes may grant any of them, so no answer
+/// can then write a row that does not read back. Checked for a call once its verdict is
+/// to ask, so a batch's other calls are asked about all the same, and for
+/// every item of a request as it is made, a plan's allowed sites too.
+pub(crate) fn askable(tool: &str, arguments: &Value) -> Result<(), ArgumentsRefused> {
+    let depth = depth(arguments);
+    if depth > MAX_ASKED_DEPTH {
+        return Err(ArgumentsRefused::TooDeep {
+            tool: tool.to_owned(),
+            depth,
+        });
+    }
+    let alone = |(key, value): (&String, &Value)| {
+        value.is_array() || value.is_object() || reads_back(&json!({key.as_str(): value}))
+    };
+    let grants = arguments
+        .as_object()
+        .is_none_or(|fields| fields.iter().all(alone));
+    if grants && reads_back(arguments) {
+        Ok(())
+    } else {
+        Err(ArgumentsRefused::Unstorable)
+    }
+}
+
+/// A request as the store gives it (#588): read, or a row that cannot be
+/// read, of which only its columns are known. Whoever needs a request's
+/// state and expiry alone asks this, so a damaged row ends as any does;
+/// whoever needs more must have the row that reads.
+#[derive(Debug, Clone)]
+pub(crate) enum Found {
+    Read(Box<ApprovalRow>),
+    Unreadable(UnreadableRequest),
+}
+
+impl Found {
+    pub(crate) fn state(&self) -> ApprovalState {
+        match self {
+            Self::Read(row) => row.state,
+            Self::Unreadable(request) => request.state,
+        }
+    }
+
+    pub(crate) fn expires_at_ms(&self) -> u64 {
+        match self {
+            Self::Read(row) => row.expires_at_ms,
+            Self::Unreadable(request) => request.expires_at_ms,
+        }
+    }
+
+    /// [`decided_how`] of either: nobody can tell the channel of a row that
+    /// cannot be read.
+    pub(crate) fn decided_how(&self, now_ms: u64) -> String {
+        match self {
+            Self::Read(row) => decided_how(row, now_ms),
+            Self::Unreadable(request) => {
+                how_decided(request.state, None, request.expires_at_ms, now_ms)
+            }
+        }
+    }
+}
+
 /// Why a request was not made.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum RequestError {
+    /// Nobody can be asked about a call's arguments (#588).
+    Arguments(ArgumentsRefused),
     /// The approval key ring cannot sign: its signing key has expired
     /// (finding 8 on #241). The message names the secret.
     Key(String),
@@ -742,6 +873,9 @@ pub(crate) enum AnswerError {
     /// (`invalid_answer`): it is refused whole, never narrowed (R8 of the
     /// re-check of #289). Callgate's words.
     Refused(String),
+    /// It is pending, and its row cannot be read (#588): it takes no answer,
+    /// and ends when it expires (`approval_unreadable`).
+    Unreadable,
     /// The store failed.
     Store(StoreError),
 }
@@ -765,8 +899,15 @@ pub(crate) enum PermitError {
 }
 
 impl From<StoreError> for RequestError {
+    /// The store's own check of a row is the last line of #588: refused
+    /// there, the request is refused for its arguments, never as a store
+    /// that failed.
     fn from(error: StoreError) -> Self {
-        Self::Store(error)
+        if error.is_unstorable() {
+            Self::Arguments(ArgumentsRefused::Unstorable)
+        } else {
+            Self::Store(error)
+        }
     }
 }
 
@@ -1243,6 +1384,48 @@ impl Approvals {
         self.store.approval(approval_id).await
     }
 
+    /// The request `approval_id` as far as the store can give it
+    /// ([`Found`]): an error only when the store itself cannot be read.
+    pub(crate) async fn find(&self, approval_id: &str) -> Result<Option<Found>, StoreError> {
+        match self.store.approval(approval_id).await {
+            Ok(row) => Ok(row.map(|row| Found::Read(Box::new(row)))),
+            Err(error) => match error.unreadable() {
+                Some(request) => Ok(Some(Found::Unreadable(request.clone()))),
+                None => Err(error),
+            },
+        }
+    }
+
+    /// The request `approval_id`, to answer it at `now_ms`: pending,
+    /// unexpired and read, or why it takes no answer. A row that cannot be
+    /// read says by its columns whether it was decided or expired first.
+    pub(crate) async fn to_answer(
+        &self,
+        approval_id: &str,
+        now_ms: u64,
+    ) -> Result<ApprovalRow, AnswerError> {
+        let found = self.find(approval_id).await?.ok_or(AnswerError::Unknown)?;
+        if found.state() != ApprovalState::Pending {
+            return Err(AnswerError::Decided(found.state()));
+        }
+        if found.expires_at_ms() <= now_ms {
+            return Err(AnswerError::Expired);
+        }
+        match found {
+            Found::Read(row) => Ok(*row),
+            Found::Unreadable(_) => Err(AnswerError::Unreadable),
+        }
+    }
+
+    /// The rows [`pending`](Self::pending) leaves out, pending at `now_ms`
+    /// by their columns, since they cannot be read (#588).
+    pub(crate) async fn unreadable(
+        &self,
+        now_ms: u64,
+    ) -> Result<Vec<UnreadableRequest>, StoreError> {
+        self.store.unreadable_approvals(now_ms).await
+    }
+
     /// Every request pending and unexpired at `now_ms`, oldest first.
     pub(crate) async fn pending(&self, now_ms: u64) -> Result<Vec<ApprovalRow>, StoreError> {
         self.store.pending_approvals(now_ms).await
@@ -1428,8 +1611,12 @@ impl Approvals {
             engine.prepare_plan(&run_id, items, summary, &script, now_ms, resumable)
         })
         .await
-        .map_err(|error| {
-            tracing::error!(error = %error, "a plan's approval request could not be built");
+        .map_err(|joined| {
+            // Only whether it panicked (#43, #385).
+            tracing::error!(
+                error = callgate_proto::text::join_error_text(joined.is_panic()),
+                "a plan's approval request could not be built"
+            );
             RequestError::Store(StoreError::new(
                 "the plan's approval request could not be built",
             ))
@@ -1535,6 +1722,11 @@ impl Approvals {
             }
             None => (items, bound),
         };
+        // The one place the bound is checked for what a request holds, on
+        // each path: every item kept, whatever its verdict (#588).
+        for (asked, (arguments, _, _)) in items.iter().zip(&bound) {
+            askable(&asked.tool, arguments).map_err(RequestError::Arguments)?;
+        }
         let request = Request {
             approval_id: approval_id.clone(),
             run_id: run_id.to_owned(),
@@ -1727,6 +1919,9 @@ impl Approvals {
         }
         let Written { text, mut row, .. } = written;
         self.seal_row(&mut row, &parts.args);
+        if !row.storable() {
+            return Err(RequestError::Arguments(ArgumentsRefused::Unstorable));
+        }
         Ok(Pending {
             approval_id: parts.approval_id,
             text,
@@ -1805,17 +2000,7 @@ impl Approvals {
         channel: &str,
         now_ms: u64,
     ) -> Result<(), AnswerError> {
-        let row = self
-            .store
-            .approval(approval_id)
-            .await?
-            .ok_or(AnswerError::Unknown)?;
-        if row.state != ApprovalState::Pending {
-            return Err(AnswerError::Decided(row.state));
-        }
-        if row.expires_at_ms <= now_ms {
-            return Err(AnswerError::Expired);
-        }
+        let row = self.to_answer(approval_id, now_ms).await?;
         let bindings = self
             .sealed(&row, now_ms)
             .await
@@ -1915,10 +2100,20 @@ impl Approvals {
         };
         decided.approver = Some(approver.to_owned());
         decided.channel = Some(channel.to_owned());
-        if !self.store.decide_approval(&decided, now_ms).await? {
+        let stored = match self.store.decide_approval(&decided, now_ms).await {
+            // Nothing was written: the request waits as it was (#588).
+            Err(error) if error.is_unstorable() => {
+                return Err(AnswerError::Refused(
+                    "the answer cannot be stored and read back unchanged, so it was not taken"
+                        .to_owned(),
+                ));
+            }
+            stored => stored?,
+        };
+        if !stored {
             // Someone else decided it meanwhile, or it expired.
-            let now = self.store.approval(approval_id).await?;
-            return Err(match now.map(|row| row.state) {
+            let now = self.find(approval_id).await?;
+            return Err(match now.map(|found| found.state()) {
                 Some(ApprovalState::Pending) => AnswerError::Expired,
                 Some(state) => AnswerError::Decided(state),
                 None => AnswerError::Unknown,
@@ -2322,6 +2517,84 @@ impl Approvals {
         Ok(true)
     }
 
+    /// [`expire`](Self::expire) for run `run_id`, which waits for the
+    /// request, whether or not its row can be read (#588). One that cannot
+    /// is expired by its columns, and its record says so
+    /// ([`journal_unreadable`](Self::journal_unreadable), which
+    /// `denial_uncounted` is for). `true` when it is expired now.
+    pub(crate) async fn expire_for(
+        &self,
+        run_id: &str,
+        approval_id: &str,
+        now_ms: u64,
+        denial_uncounted: bool,
+    ) -> Result<bool, StoreError> {
+        if self.expire(approval_id, now_ms).await? {
+            return Ok(true);
+        }
+        match self.find(approval_id).await? {
+            Some(Found::Unreadable(request)) if request.state == ApprovalState::Expired => {
+                self.journal_unreadable(run_id, approval_id, &request, denial_uncounted)
+                    .await;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    /// Journals the end of request `approval_id` of run `run_id`, whose row
+    /// cannot be read (#588): one `approval_invalid` record, where an
+    /// `approval` record would hold what the row said. Nothing for a request
+    /// still pending or closed, and nothing when the run's chain, with
+    /// everything this process queued for it stored first, holds the
+    /// request's record already: the claimer that ended the row may have
+    /// stopped before it wrote one, so whoever finds the row ended asks
+    /// here too. `denial_uncounted`: only the row knew the tool whose
+    /// refusal this is, so it is counted nowhere, and the record says so.
+    pub(crate) async fn journal_unreadable(
+        &self,
+        run_id: &str,
+        approval_id: &str,
+        request: &UnreadableRequest,
+        denial_uncounted: bool,
+    ) {
+        let Some(journal) = &self.journal else {
+            return;
+        };
+        if matches!(
+            request.state,
+            ApprovalState::Pending | ApprovalState::Closed
+        ) {
+            return;
+        }
+        journal.wait_stored().await;
+        match journal.entries(run_id).await {
+            Ok(entries) if crate::recorded::requests_recorded(&entries).contains(approval_id) => {
+                return;
+            }
+            Ok(_) => {}
+            // A second record is better than none.
+            Err(error) => {
+                tracing::warn!(run_id, error = %error, "a run's journal cannot be read; its request's end is journaled");
+            }
+        }
+        // The test stage `expiry_journaling`: the row is ended by its
+        // column, the chain holds no record, and none is queued yet.
+        terminal::hold_if_asked("expiry_journaling").await;
+        journal
+            .approval_unreadable(ApprovalUnreadable {
+                run_id: run_id.to_owned(),
+                approval_id: approval_id.to_owned(),
+                why: request.why,
+                denial_uncounted: denial_uncounted
+                    && matches!(
+                        request.state,
+                        ApprovalState::Denied | ApprovalState::Expired
+                    ),
+            })
+            .await;
+    }
+
     /// Request `approval_id`, if it is still pending, closed: stored
     /// [`Closed`](ApprovalState::Closed) at `now_ms`, whatever its expiry,
     /// with no `approval` record (item 5 of the review of #466; item 1 of the delta read at
@@ -2507,10 +2780,19 @@ pub(crate) fn why_of(detail: &Value) -> Vec<Taint> {
 }
 
 pub(crate) fn decided_how(row: &ApprovalRow, now_ms: u64) -> String {
-    match (row.state, row.channel.as_deref()) {
+    how_decided(row.state, row.channel.as_deref(), row.expires_at_ms, now_ms)
+}
+
+fn how_decided(
+    state: ApprovalState,
+    channel: Option<&str>,
+    expires_at_ms: u64,
+    now_ms: u64,
+) -> String {
+    match (state, channel) {
         (ApprovalState::Expired, _) => "it expired".to_owned(),
         (ApprovalState::Closed, _) => "it was closed, as its run ended".to_owned(),
-        (ApprovalState::Pending, _) if row.expires_at_ms <= now_ms => "it expired".to_owned(),
+        (ApprovalState::Pending, _) if expires_at_ms <= now_ms => "it expired".to_owned(),
         (ApprovalState::Pending, _) => "it is still pending".to_owned(),
         (state, Some(channel)) => {
             format!("it was {} through the {channel} channel", state.as_str())

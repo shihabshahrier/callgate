@@ -28,6 +28,7 @@ pub mod doctor;
 pub mod grants;
 
 pub mod journal_store;
+pub mod lifetime;
 
 pub mod policy_test;
 
@@ -49,6 +50,15 @@ pub mod bench;
 pub use callgate_exec::release_scratch;
 pub use callgate_mcp::{SERVER_STOP_GRACE, stop_all_servers};
 pub use redaction::redact_panic_message;
+
+/// Kills every child callgate keeps registered, at once and without waiting
+/// (#385, criterion 4), for an exit that runs no destructor and no stop: a
+/// panic on `main`, or `serve`'s early-end deadline. These are the stdio
+/// servers' process groups. It takes no lock, allocates nothing and awaits
+/// nothing.
+pub fn kill_children() {
+    callgate_mcp::kill_all_servers_now();
+}
 // TRU-003's fuzz target `meta_tool_arguments` parses as code mode does.
 #[doc(hidden)]
 pub use approvals::{
@@ -68,6 +78,7 @@ mod calls;
 pub mod clock;
 mod code;
 mod given_once;
+mod held;
 mod listing;
 mod observed;
 mod outputs;
@@ -99,7 +110,7 @@ pub mod secrets {
         hand_over_env_secrets,
     };
 
-    pub use crate::redaction::{hold_secret, test_panic};
+    pub use crate::redaction::{hold_secret, test_panic, test_panic_serving};
 
     use crate::config::SecretsSettings;
 

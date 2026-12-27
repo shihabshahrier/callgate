@@ -25,7 +25,7 @@ use callgate_testkit::stdio::{Scenario, StdioMock};
 use callgate_testkit::{HttpServer, MockServer, MockTool, Response};
 use serde_json::{Value, json};
 
-use crate::support::{Run, callgate_with_env};
+use crate::support::{Run, callgate_with_env, own_config_dir};
 
 const TOKEN: &str = "tok-CANARY-doctor-58a2";
 /// The journal MAC key, 32 bytes as base64, which `serve` needs with the
@@ -130,7 +130,7 @@ impl Setup {
     /// project shares its directory, which `doctor` warns of (the ruling
     /// on #309).
     fn healthy_default(&self) {
-        let path = self.home.path().join(".config/callgate/callgate.toml");
+        let path = own_config_dir(self.home.path()).join("callgate.toml");
         std::fs::create_dir_all(path.parent().expect("a directory")).expect("the directory");
         self.config_at(
             &path,
@@ -315,9 +315,12 @@ fn without_the_sandbox_line(text: &str) -> String {
     out
 }
 
-/// `text` with timings, the mock's port and the test's directories replaced.
+/// `text` with timings, the mock's port and the test's directories replaced;
+/// callgate's own config directory is written as Linux has it.
 fn normalize(text: &str, setup: &Setup) -> String {
+    let own_config = own_config_dir(setup.home.path()).display().to_string();
     let mut out = text
+        .replace(&own_config, "[HOME]/.config/callgate")
         .replace(&setup.home.path().display().to_string(), "[HOME]")
         .replace(setup.http.url(), "[WEB]")
         .replace(&setup.stdio.program().display().to_string(), "[SVC]");
@@ -2193,7 +2196,7 @@ async fn gat_006_doctor_takes_a_preset_without_a_warning() {
     // Where `callgate init` puts it, callgate's own config directory: one
     // beside the project shares its directory, which `doctor` warns of
     // (the ruling on #309), as `healthy_default` does.
-    let path = setup.home.path().join(".config/callgate/callgate.toml");
+    let path = own_config_dir(setup.home.path()).join("callgate.toml");
     std::fs::create_dir_all(path.parent().expect("a directory")).expect("the directory");
     setup.config_at(
         &path,
@@ -2338,7 +2341,7 @@ async fn dx_005_doctor_notes_a_server_listed_on_every_request() {
         .iter()
         .map(|(name, _, _)| format!("\"{name}.ping\""))
         .collect();
-    let path = setup.home.path().join(".config/callgate/callgate.toml");
+    let path = own_config_dir(setup.home.path()).join("callgate.toml");
     std::fs::create_dir_all(path.parent().expect("a directory")).expect("the directory");
     setup.config_at(
         &path,
