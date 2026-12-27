@@ -2533,6 +2533,34 @@ else:
     /// #451, ruling 5: a bare executable is never published, so `verify`
     /// refuses one (ELF, Mach-O, PE) and says it is not a publishable
     /// artifact.
+    /// #451, criterion 1: an npm package whose `package.json` is missing,
+    /// is not JSON or is not an object cannot say whether it holds a
+    /// binary, so it fails once, naming the artifact and the manifest.
+    #[test]
+    fn exe_005_verify_fails_on_an_npm_package_whose_manifest_it_cannot_read() {
+        let root = verify_root();
+        let dir = tempfile::tempdir().expect("an artifact directory");
+        for (name, manifest) in [
+            ("no-manifest-0.0.1.tgz", None),
+            ("not-json-0.0.1.tgz", Some("{not json")),
+            ("not-an-object-0.0.1.tgz", Some("[]")),
+        ] {
+            let path = dir.path().join(name);
+            let mut files = vec![("package/NOTICE".to_owned(), "callgate\n".to_owned())];
+            if let Some(manifest) = manifest {
+                files.push(("package/package.json".to_owned(), manifest.to_owned()));
+            }
+            write_archive(&path, &files);
+            let failures = verify_failures(root.path(), &path);
+            assert_eq!(failures.len(), 1, "{name}: {failures:?}");
+            assert!(
+                failures[0].contains(&path.display().to_string())
+                    && failures[0].contains("package/package.json"),
+                "{name}: {failures:?}"
+            );
+        }
+    }
+
     /// #451, criterion 1: `package verify` fails the job when an artifact
     /// lacks a file, and passes when every artifact holds its files, so a
     /// release job's step stops before the upload.
