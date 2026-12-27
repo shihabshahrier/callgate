@@ -9,6 +9,7 @@ gives an adapter and expects back.
 from __future__ import annotations
 
 import importlib.util
+import os
 import re
 import subprocess
 import sys
@@ -673,6 +674,17 @@ def files_digest(root: Path, exclude: tuple[str, ...] = ()) -> str:
         digest.update(str(path.relative_to(root)).encode() + b"\0")
         digest.update(path.read_bytes() + b"\0")
     return digest.hexdigest()
+
+
+def suite_commit(path: Path) -> str | None:
+    """The suite's commit: in a checkout, its HEAD; in a copy, which the VM
+    of ``conformance/env/`` runs (SPEC 7.4), the commit the host copied it
+    from, given in ``CONFORMANCE_SUITE_COMMIT`` as 40 hex digits."""
+    commit = git_commit(path)
+    if commit is not None:
+        return commit
+    given = os.environ.get("CONFORMANCE_SUITE_COMMIT", "")
+    return given if re.fullmatch(r"[0-9a-f]{40}", given) else None
 
 
 def git_commit(path: Path) -> str | None:

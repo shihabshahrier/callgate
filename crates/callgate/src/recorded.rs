@@ -233,14 +233,26 @@ pub(crate) async fn read_end(journal: &Journal, run_id: &str) -> EndRead {
 }
 
 /// Run `run_id`'s entries as read, with why they do not verify; or why they
-/// cannot be read.
+/// cannot be read. An entry that was read and does not decode (an unknown
+/// `kind`, `data` that is not JSON) is a chain that cannot be trusted, not
+/// one that cannot be read: the entries that do decode are what it holds,
+/// and they say whether the run ended (#498).
 async fn verdict(journal: &Journal, run_id: &str) -> Result<(Vec<Entry>, Option<String>), String> {
-    let entries = journal
-        .entries(run_id)
+    let read = journal
+        .entries_decoded(run_id)
         .await
         .map_err(|error| error.to_string())?;
-    let broken = verify_chain(&entries).err().map(|error| error.to_string());
-    Ok((entries, broken))
+    if read.undecodable > 0 {
+        let error = format!(
+            "{} of run {run_id}'s journal entries do not decode",
+            read.undecodable
+        );
+        return Ok((read.entries, Some(error)));
+    }
+    let broken = verify_chain(&read.entries)
+        .err()
+        .map(|error| error.to_string());
+    Ok((read.entries, broken))
 }
 
 /// Whether `entries` hold a run's end.

@@ -53,6 +53,7 @@ def post(url: str, body: dict) -> tuple[int, dict]:
         return error.code, json.loads(error.read())
 
 
+@pytest.mark.serial  # #532: holds a time bound; measures time
 def test_fakes_a_delayed_answer_is_recorded_when_the_fake_closes() -> None:
     # The read of #525 (8079427616): a `Delay` still waiting when the fake
     # closes stops, and its request records the status and response it
@@ -90,6 +91,7 @@ def test_fakes_every_recording_is_there(provider: str, name: str) -> None:
     assert set(recorded) == {"status", "headers", "body"}
 
 
+@pytest.mark.serial  # #532: holds a time bound
 def test_fakes_the_fake_answers_as_both_providers() -> None:
     model = replay(
         Call("call_tool", {"tool": "notes.add", "arguments": {"title": "x"}}),
@@ -128,6 +130,7 @@ def test_fakes_the_fake_answers_as_both_providers() -> None:
     assert [r.status for r in requests] == [200, 200, 200, 200, 429]
 
 
+@pytest.mark.serial  # #532: holds a time bound
 def test_fakes_a_reset_serves_half_the_answer_then_closes() -> None:
     # The request counts as served (status 200, billed by ``usage``), and the
     # client gets an incomplete body.

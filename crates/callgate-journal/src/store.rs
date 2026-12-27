@@ -23,8 +23,23 @@ use crate::{Entry, EntryKind};
 pub trait Store: Send + Sync {
     /// Stores `entries` (all of one run, in order), all or none.
     async fn append(&self, entries: &[Entry]) -> Result<(), StoreError>;
-    /// Every entry of `run_id`, in index order.
+    /// Every entry of `run_id`, in index order. A stored entry that does
+    /// not decode fails the read as [`StoreError::undecodable`] (#498).
     async fn entries(&self, run_id: &str) -> Result<Vec<Entry>, StoreError>;
+    /// Every entry of `run_id` that decodes, in index order, and how many
+    /// stored entries of it did not (#498): what a reader goes on that must
+    /// tell a chain it cannot trust from one it cannot read, and whether the
+    /// entries that do decode hold the run's end. A store that holds its
+    /// entries decoded has none that do not.
+    async fn entries_decoded(&self, run_id: &str) -> Result<DecodedEntries, StoreError> {
+        let entries = self.entries(run_id).await?;
+        let head = entries.last().map(|last| (last.index, last.hash.clone()));
+        Ok(DecodedEntries {
+            entries,
+            undecodable: 0,
+            head,
+        })
+    }
     /// Stores `entries` and the sealed `results` (all of one run), all or
     /// none (JRN-004). A store that keeps no recorded results refuses any.
     async fn append_with_results(
@@ -63,6 +78,19 @@ pub trait Store: Send + Sync {
     }
     /// Releases what the store holds open; nothing is stored after it.
     async fn close(&self) {}
+}
+
+/// What [`Store::entries_decoded`] read of a run (#498).
+#[derive(Debug, Clone, PartialEq)]
+pub struct DecodedEntries {
+    /// The entries that decode, in index order.
+    pub entries: Vec<Entry>,
+    /// How many stored entries of the run did not decode.
+    pub undecodable: usize,
+    /// The index and hash of the run's last stored entry, whether it
+    /// decodes or not: where the next entry goes, so a run whose chain
+    /// holds an entry that does not decode can still be ended (#498).
+    pub head: Option<(u64, String)>,
 }
 
 /// One counter a call is checked against (GAT-007): its key, the calls it
@@ -925,23 +953,54 @@ pub(crate) fn sql(error: sqlx::Error) -> StoreError {
     StoreError::new(error.to_string())
 }
 
-/// `row` of `journal_entries` as an [`Entry`].
-fn entry(row: &sqlx::sqlite::SqliteRow) -> Result<Entry, StoreError> {
-    let kind: String = row.try_get("kind").map_err(sql)?;
-    entry_of(row, EntryKind::from_str(&kind).map_err(StoreError::new)?)
+/// What the next entry's `prev_hash` is after a stored entry whose `hash`
+/// does not decode (#498, the head rule of the architect's answer on
+/// #530): a fixed word that no hash is, since a hash is hex. It claims
+/// nothing: the chain is untrusted already, and the marker only lets the
+/// run's end be written past that entry. A chain that holds it never
+/// verifies.
+pub const UNDECODABLE_HASH: &str = "undecodable";
+
+/// Column `name` of `row`. A value SQLite returns that does not decode as
+/// `T` (a BLOB in a `TEXT` column, text in an `INTEGER` one: SQLite keeps
+/// either) is [`StoreError::undecodable`], as a row that does not make an
+/// entry is; an error from SQLite itself is a store failure (#498,
+/// condition 2 of the architect's read of #530).
+fn column<'r, T>(row: &'r sqlx::sqlite::SqliteRow, name: &str) -> Result<T, StoreError>
+where
+    T: sqlx::Decode<'r, sqlx::Sqlite> + sqlx::Type<sqlx::Sqlite>,
+{
+    row.try_get(name).map_err(|error| match error {
+        sqlx::Error::ColumnDecode { .. } | sqlx::Error::Decode(_) => {
+            StoreError::undecodable(error.to_string())
+        }
+        error => sql(error),
+    })
 }
 
-/// `row`, whose kind is `kind`, as an [`Entry`].
+/// `row` of `journal_entries` as an [`Entry`]. A row whose `kind` this
+/// build does not know, or whose column does not decode ([`column`]), is
+/// [`StoreError::undecodable`] (#498).
+fn entry(row: &sqlx::sqlite::SqliteRow) -> Result<Entry, StoreError> {
+    let kind: String = column(row, "kind")?;
+    entry_of(
+        row,
+        EntryKind::from_str(&kind).map_err(StoreError::undecodable)?,
+    )
+}
+
+/// `row`, whose kind is `kind`, as an [`Entry`]. A negative index, or
+/// `data` that is not JSON, is [`StoreError::undecodable`] (#498).
 fn entry_of(row: &sqlx::sqlite::SqliteRow, kind: EntryKind) -> Result<Entry, StoreError> {
-    let index: i64 = row.try_get("idx").map_err(sql)?;
-    let data: String = row.try_get("data").map_err(sql)?;
+    let index: i64 = column(row, "idx")?;
+    let data: String = column(row, "data")?;
     Ok(Entry {
-        run_id: row.try_get("run_id").map_err(sql)?,
-        index: u64::try_from(index).map_err(|_| StoreError::new("negative entry index"))?,
+        run_id: column(row, "run_id")?,
+        index: u64::try_from(index).map_err(|_| StoreError::undecodable("negative entry index"))?,
         kind,
-        data: serde_json::from_str(&data).map_err(|e| StoreError::new(e.to_string()))?,
-        prev_hash: row.try_get("prev_hash").map_err(sql)?,
-        hash: row.try_get("hash").map_err(sql)?,
+        data: serde_json::from_str(&data).map_err(|e| StoreError::undecodable(e.to_string()))?,
+        prev_hash: column(row, "prev_hash")?,
+        hash: column(row, "hash")?,
     })
 }
 
@@ -1568,7 +1627,7 @@ impl JournalReader {
             unknown: 0,
         };
         for row in &rows {
-            let kind: String = row.try_get("kind").map_err(sql)?;
+            let kind: String = column(row, "kind")?;
             match EntryKind::from_str(&kind) {
                 Ok(kind) => found.entries.push(entry_of(row, kind)?),
                 Err(_) => found.unknown += 1,
@@ -1950,6 +2009,49 @@ impl Store for SqliteStore {
         rows.iter().map(entry).collect()
     }
 
+    async fn entries_decoded(&self, run_id: &str) -> Result<DecodedEntries, StoreError> {
+        let rows = sqlx::query(
+            "SELECT run_id, idx, kind, data, prev_hash, hash FROM journal_entries
+             WHERE run_id = ? ORDER BY idx",
+        )
+        .bind(run_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(sql)?;
+        let mut read = DecodedEntries {
+            entries: Vec::with_capacity(rows.len()),
+            undecodable: 0,
+            head: None,
+        };
+        for row in &rows {
+            // The head is the last row whose index decodes, whatever its
+            // other columns hold, so the next entry goes past it: with its
+            // hash, or the marker when that does not decode. A row whose
+            // index does not decode moves nothing; in the key it equals no
+            // integer, so nothing collides with it (the head rule of the
+            // architect's answer on #530).
+            let index = match column::<i64>(row, "idx") {
+                Ok(index) => u64::try_from(index).ok(),
+                Err(error) if error.is_undecodable() => None,
+                Err(error) => return Err(error),
+            };
+            if let Some(index) = index {
+                let hash = match column::<String>(row, "hash") {
+                    Ok(hash) => hash,
+                    Err(error) if error.is_undecodable() => UNDECODABLE_HASH.to_owned(),
+                    Err(error) => return Err(error),
+                };
+                read.head = Some((index, hash));
+            }
+            match entry(row) {
+                Ok(entry) => read.entries.push(entry),
+                Err(error) if error.is_undecodable() => read.undecodable += 1,
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(read)
+    }
+
     async fn sealed_result(
         &self,
         run_id: &str,
@@ -2268,6 +2370,120 @@ mod tests {
         let mut named: Vec<&str> = journal_tables().collect();
         named.sort_unstable();
         assert_eq!(made, named);
+    }
+
+    /// #498, criterion 1: an entry the store reads and cannot decode (an
+    /// unknown `kind`, `data` that is not JSON) is `undecodable`, which a
+    /// retry cannot help; a store that cannot be read (its table is gone) is
+    /// a plain failure. The memory store holds its entries decoded already,
+    /// so it has no stored row that could fail to decode.
+    #[tokio::test]
+    async fn jrn_004_an_entry_that_does_not_decode_reads_as_undecodable() {
+        for (case, kind, data) in [
+            ("an unknown kind", "a_kind_of_a_later_build", "{}"),
+            ("data that is not JSON", "run_state", "{not json"),
+        ] {
+            let dir = tempfile::tempdir().expect("dir");
+            let store = SqliteStore::open(&dir.path().join("journal.db"))
+                .await
+                .expect("store");
+            sqlx::query(
+                "INSERT INTO journal_entries (run_id, idx, kind, data, prev_hash, hash) \
+                 VALUES ('run_A', 0, 'run_started', '{}', NULL, 'h0'), \
+                        ('run_A', 1, ?, ?, 'h0', 'h1')",
+            )
+            .bind(kind)
+            .bind(data)
+            .execute(&store.pool)
+            .await
+            .expect("insert");
+            let error = Store::entries(&store, "run_A").await.expect_err(case);
+            assert!(error.is_undecodable(), "{case}: {error}");
+            // The reader `runs show` uses leaves an unknown kind out, as
+            // before; `data` that is not JSON is undecodable there too.
+            if kind == "run_state" {
+                let error = store.entries("run_A").await.expect_err(case);
+                assert!(error.is_undecodable(), "{case}, the reader: {error}");
+            }
+        }
+        let dir = tempfile::tempdir().expect("dir");
+        let store = SqliteStore::open(&dir.path().join("journal.db"))
+            .await
+            .expect("store");
+        for statement in [
+            "DROP TRIGGER journal_entries_no_update",
+            "DROP TRIGGER journal_entries_no_delete",
+            "DROP TABLE journal_entries",
+        ] {
+            sqlx::query(statement)
+                .execute(&store.pool)
+                .await
+                .expect(statement);
+        }
+        let error = Store::entries(&store, "run_A").await.expect_err("no table");
+        assert!(!error.is_undecodable(), "a store failure: {error}");
+    }
+
+    /// Condition 2 of the architect's read of #530 (8084980942), and its
+    /// head rule (8085005356): SQLite keeps a BLOB in a `TEXT` column, and
+    /// text or a BLOB in an `INTEGER` one. A row SQLite returns that does
+    /// not make an entry is undecodable, like an unknown `kind`: a `kind`,
+    /// `data` or `hash` that is a BLOB, and an `idx` that is one. Each is
+    /// undecodable through `Store::entries`; `entries_decoded` counts it
+    /// and still returns. The head: a row whose `idx` decodes is the head
+    /// whatever its other columns hold, with the hash marker when its
+    /// `hash` does not decode, so the next entry goes past it; a row whose
+    /// `idx` does not decode moves nothing (in the key, a BLOB is never
+    /// equal to an integer, so nothing collides with it).
+    #[tokio::test]
+    async fn jrn_004_a_column_of_the_wrong_type_reads_as_undecodable() {
+        for (case, row, head) in [
+            (
+                "a `kind` that is a BLOB",
+                "('run_A', 1, X'6162', '{}', 'h0', 'h1')",
+                (1, "h1"),
+            ),
+            (
+                "`data` that is a BLOB",
+                "('run_A', 1, 'run_state', X'7b7d', 'h0', 'h1')",
+                (1, "h1"),
+            ),
+            (
+                "a last `hash` that is a BLOB",
+                "('run_A', 1, 'run_state', '{}', 'h0', X'6831')",
+                (1, "undecodable"),
+            ),
+            (
+                "an `idx` that is a BLOB",
+                "('run_A', X'01', 'run_state', '{}', 'h0', 'h1')",
+                (0, "h0"),
+            ),
+            // Gap 2 of tester 2's read of #530: an index no entry can have.
+            (
+                "a negative `idx`",
+                "('run_A', -1, 'run_state', '{}', 'h0', 'h1')",
+                (0, "h0"),
+            ),
+        ] {
+            let dir = tempfile::tempdir().expect("dir");
+            let store = SqliteStore::open(&dir.path().join("journal.db"))
+                .await
+                .expect("store");
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "INSERT INTO journal_entries (run_id, idx, kind, data, prev_hash, hash) \
+                 VALUES ('run_A', 0, 'run_started', '{{}}', NULL, 'h0'), {row}"
+            )))
+            .execute(&store.pool)
+            .await
+            .expect(case);
+            let error = Store::entries(&store, "run_A").await.expect_err(case);
+            assert!(error.is_undecodable(), "{case}: {error}");
+            let read = store.entries_decoded("run_A").await.expect(case);
+            assert_eq!(read.undecodable, 1, "{case}");
+            assert_eq!(read.entries.len(), 1, "{case}: {:?}", read.entries);
+            assert_eq!(read.entries[0].index, 0, "{case}");
+            assert_eq!(read.head, Some((head.0, head.1.to_owned())), "{case}");
+        }
     }
 
     /// #300 (D2): a journal `serve` made, with a run in it, that lost its
