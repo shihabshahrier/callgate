@@ -3,10 +3,115 @@
 //! text must be a fixed point: were it not, an honest run would end as one
 //! whose chain cannot be trusted, and no retry would help.
 
-use callgate_gate::canonical_json;
-use callgate_journal::entry_data;
+use std::sync::Arc;
+
+use callgate_gate::{Call, Gate, RunState, canonical_json};
+use callgate_journal::{
+    CallRecord, Entry, EntryKind, Journal, JournalConfig, MemoryStore, RunEnd, RunFinished,
+    RunRecord, SqliteStore, Store, entry_data, verify_chain,
+};
+use callgate_policy::{Policy, Rule, Verdict};
 use proptest::prelude::*;
-use serde_json::Value;
+use serde_json::{Value, json};
+
+/// The key serde_json writes its own numbers under. An object that holds it
+/// first does not read back as the object it is.
+const NUMBER_KEY: &str = "$serde_json::private::Number";
+
+/// The reviewer's value (8111689537 on #587): it parses, and its canonical
+/// text, where the key sorts first, does not.
+fn unreadable() -> Value {
+    let text = format!(r#"{{"a":1,"{NUMBER_KEY}":"x"}}"#);
+    serde_json::from_str(&text).expect("it parses")
+}
+
+fn entry(index: u64, data: Value, prev_hash: Option<String>) -> Entry {
+    Entry {
+        run_id: "run_1".to_owned(),
+        index,
+        kind: EntryKind::RunState,
+        data,
+        prev_hash,
+        hash: format!("{index:064x}"),
+    }
+}
+
+/// The writer checks its own text (ruling 8111787331): an entry whose text
+/// no read would take back is refused, and nothing it came with is stored.
+/// The refusal says nothing the entry holds, and is no chain that cannot be
+/// trusted: what is stored is whole.
+async fn refuses_what_no_read_takes_back(store: &impl Store) {
+    let first = entry(0, json!({"state": "running"}), None);
+    let second = entry(1, unreadable(), Some(first.hash.clone()));
+    let error = store
+        .append(&[first.clone(), second])
+        .await
+        .expect_err("an entry no read takes back was stored");
+    assert!(!error.to_string().contains("private"), "{error}");
+    assert!(!error.is_undecodable(), "{error}");
+    let stored = store.entries("run_1").await.expect("the run is read");
+    assert_eq!(stored, [], "part of the write was stored");
+    store.append(&[first]).await.expect("the store goes on");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn jrn_001_an_entry_no_read_takes_back_is_not_stored() {
+    let dir = tempfile::tempdir().expect("dir");
+    let store = SqliteStore::open(dir.path().join("journal.db")).await;
+    refuses_what_no_read_takes_back(&store.expect("store")).await;
+    refuses_what_no_read_takes_back(&MemoryStore::default()).await;
+}
+
+/// The same through the journal: the call is refused before it could be
+/// sent, its run is the one that is told, and another run whose records
+/// wait in the same batch is stored whole.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn jrn_001_a_call_no_read_would_take_back_fails_only_its_run() {
+    let dir = tempfile::tempdir().expect("dir");
+    let store = SqliteStore::open(dir.path().join("journal.db")).await;
+    let store = Arc::new(store.expect("store"));
+    let journal = Arc::new(Journal::new(store.clone(), JournalConfig::default()));
+    for run in ["run_1", "run_2"] {
+        journal.run_started(RunRecord::new(run, "python")).await;
+    }
+    journal.flush().await.expect("both started");
+
+    let args = unreadable();
+    let (call, other) = (
+        CallRecord::new("run_1", 1, "svc.refund", args.clone()),
+        CallRecord::new("run_2", 1, "svc.refund", json!({"a": 1})),
+    );
+    journal.call(call).await;
+    journal.call(other).await;
+    let policy = Policy::new(vec![Rule::new("allow-all", Verdict::Allow)]).expect("policy");
+    let gate = Gate::new(policy, journal.clone());
+    // Whatever the gate says, a call is sent only while its run is writable
+    // (data.md, "Journal": no audit, no action), which is asked after it.
+    let _ = gate
+        .check(
+            &Call::new("svc.refund", args).sequence(1),
+            &RunState::new("run_1"),
+        )
+        .await;
+    assert!(journal.ensure_writable("run_1").is_err(), "it is not told");
+    assert!(journal.ensure_writable("run_2").is_ok(), "the other is");
+    journal
+        .run_finished(RunFinished::new("run_2", RunEnd::Done))
+        .await;
+    let _ = journal.flush().await;
+
+    let failed = store.entries("run_1").await.expect("run_1 is read");
+    verify_chain(&failed).expect("what is stored of it is whole");
+    let whole = store.entries("run_2").await.expect("run_2 is read");
+    verify_chain(&whole).expect("the other run is whole");
+    let kinds: Vec<_> = whole.iter().map(|entry| entry.kind).collect();
+    let expected = [
+        EntryKind::RunStarted,
+        EntryKind::Call,
+        EntryKind::RunFinished,
+    ];
+    assert_eq!(kinds, expected);
+}
 
 /// A number literal: any JSON allows, and the forms where a reader that
 /// goes through a double, or through 64 bits, writes something else.
@@ -25,6 +130,34 @@ fn number() -> impl Strategy<Value = String> {
         ])
         .prop_map(str::to_owned),
     ]
+}
+
+/// The stand-in for [`NUMBER_KEY`] in a generated text: put in place once the
+/// text is read, since the reader takes the key for a number.
+const STAND_IN: &str = "number key";
+
+/// `value` with every key that is [`STAND_IN`] made [`NUMBER_KEY`].
+fn with_number_key(value: Value) -> Value {
+    match value {
+        Value::Array(items) => items.into_iter().map(with_number_key).collect(),
+        Value::Object(map) => {
+            let named = |(key, value)| {
+                let key = if key == STAND_IN {
+                    NUMBER_KEY.to_owned()
+                } else {
+                    key
+                };
+                (key, with_number_key(value))
+            };
+            Value::Object(map.into_iter().map(named).collect())
+        }
+        other => other,
+    }
+}
+
+/// A key: a string, and now and then [`NUMBER_KEY`]'s stand-in.
+fn key() -> impl Strategy<Value = String> {
+    prop_oneof![30 => string(), 1 => Just(format!("\"{STAND_IN}\""))]
 }
 
 /// A string literal: raw text with what must be escaped escaped, and
@@ -78,7 +211,7 @@ fn json_text() -> impl Strategy<Value = String> {
     leaf.prop_recursive(5, 40, 5, |inner| {
         let list = proptest::collection::vec(inner.clone(), 0..5)
             .prop_map(|items| format!("[{}]", items.join(" ,")));
-        let object = proptest::collection::vec((string(), inner), 0..5).prop_map(|members| {
+        let object = proptest::collection::vec((key(), inner), 0..5).prop_map(|members| {
             let members: Vec<_> = members
                 .into_iter()
                 .map(|(key, value)| format!("{key} : {value}"))
@@ -89,15 +222,30 @@ fn json_text() -> impl Strategy<Value = String> {
     })
 }
 
+/// Whether a store takes `data` as an entry's.
+fn is_stored(data: &Value) -> bool {
+    let runtime = tokio::runtime::Builder::new_current_thread();
+    let runtime = { runtime }.build().expect("runtime");
+    let store = MemoryStore::default();
+    let stored = runtime.block_on(store.append(&[entry(0, data.clone(), None)]));
+    stored.is_ok()
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(2_048))]
 
+    /// The writer's check passes exactly when the entry's text is read back
+    /// as that text, and it passes for every value without
+    /// [`NUMBER_KEY`]: no honest entry is refused.
     #[test]
     fn jrn_001_what_append_writes_is_read_back(text in json_text()) {
         let value: Value = serde_json::from_str(&text).expect("a JSON text");
+        let has_key = text.contains(STAND_IN);
+        let value = with_number_key(value);
         let written = canonical_json(&value);
         let read = entry_data(&written);
-        prop_assert!(read.is_ok(), "{read:?}: {written} is refused, of {text}");
-        prop_assert_eq!(canonical_json(&read.expect("read")), written);
+        let read_back = read.as_ref().is_ok_and(|read| canonical_json(read) == written);
+        prop_assert!(read_back || has_key, "{read:?}: {written} is refused, of {text}");
+        prop_assert_eq!(is_stored(&value), read_back, "{}", written);
     }
 }

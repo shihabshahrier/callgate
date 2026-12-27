@@ -2360,6 +2360,154 @@ async fn jrn_002_runs_show_marks_a_run_whose_journal_does_not_verify(
     }
 }
 
+/// The reviewer's finding on #587 (8111689537), as ruled (8111787331): the
+/// view follows the id asked for, never the kinds the store now holds. A
+/// run whose start is gone, or has another kind callgate knows, is shown as
+/// a run, with what the other entries say and nothing where its start would
+/// speak; a start under another kind is `wrong_kind`, and no part of it is
+/// printed as a call or as a revocation.
+#[rstest::rstest]
+#[case::deleted(
+    "DELETE FROM journal_entries WHERE run_id = ?1 AND idx = 0",
+    "wrong_index",
+    false
+)]
+#[case::a_call(
+    "UPDATE journal_entries SET kind = 'call' WHERE run_id = ?1 AND idx = 0",
+    "wrong_kind",
+    true
+)]
+#[case::a_revocation(
+    "UPDATE journal_entries SET kind = 'grant_revoked' WHERE run_id = ?1 AND idx = 0",
+    "wrong_kind",
+    true
+)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn jrn_002_a_run_whose_start_is_gone_is_shown_as_a_run(
+    #[case] change: &'static str,
+    #[case] reason: &str,
+    #[case] left_out: bool,
+) {
+    let setup = Setup::new();
+    let id = "run_01NOSTART000000000000A";
+    chain_of_three(&setup.journal(), id).await;
+    tamper(&setup.journal(), id, change).await;
+
+    let shown = setup.callgate(&["runs", "show", id, "--json"]);
+    assert_eq!(shown.code, Some(1), "{}\n{}", shown.stdout, shown.stderr);
+    let document: Value = serde_json::from_str(&shown.stdout).expect("one JSON document");
+    assert!(document.get("grant_id").is_none(), "a grant: {document}");
+    assert!(document.get("revoked").is_none(), "a grant: {document}");
+    assert_eq!(document["run"]["id"], id, "{document}");
+    let mut chain = json!({"verified": false, "entry": 0, "reason": reason});
+    if left_out {
+        chain["left_out"] = json!([{"entry": 0, "reason": reason}]);
+    }
+    assert_eq!(document["chain"], chain, "{document}");
+    // What the other entries say, and nothing the start would.
+    assert_eq!(document["run"]["status"], "ok", "{document}");
+    assert_eq!(document["output"], "1\n", "{document}");
+    assert_eq!(document["run"]["client"], Value::Null, "{document}");
+    assert_eq!(document["run"]["script"], Value::Null, "{document}");
+    assert_eq!(document["calls"], json!([]), "{document}");
+
+    let text = setup.callgate(&["runs", "show", id]);
+    assert_eq!(text.code, Some(1), "{}\n{}", text.stdout, text.stderr);
+    let first = text.stdout.lines().next().unwrap_or_default();
+    let said = format!("the journal of run {id} does not verify: entry 0: {reason}");
+    assert_eq!(first, said, "{}", text.stdout);
+    let line = |word: &str| text.stdout.lines().find(|line| line.starts_with(word));
+    assert!(line("run ").is_some_and(|line| line.contains(id)));
+    assert_eq!(line("started").map(|line| line.ends_with(" -")), Some(true));
+    for word in ["grant", "revoked"] {
+        assert_eq!(line(word), None, "{}", text.stdout);
+    }
+    assert_eq!(
+        line(&format!("not shown: entry 0: {reason}")).is_some(),
+        left_out,
+        "{}",
+        text.stdout
+    );
+    for run in [&shown, &text] {
+        assert_eq!(run.stderr.lines().count(), 1, "{}", run.stderr);
+        for part in ["results_unreadable", "entry 0", reason] {
+            assert!(run.stderr.contains(part), "no {part}: {}", run.stderr);
+        }
+        assert!(
+            !run.stdout.contains("print(1)"),
+            "the start: {}",
+            run.stdout
+        );
+    }
+}
+
+/// The tester's ask on #587 (8111782743): with two entries changed,
+/// `left_out` holds every entry that is left out, and `entry` is the first
+/// thing wrong, a fault that verifies in front of a left-out entry included.
+#[rstest::rstest]
+#[case::two_left_out(
+    [
+        "UPDATE journal_entries SET data = '{FORGED' WHERE run_id = ?1 AND idx = 0",
+        "UPDATE journal_entries SET data = '{\"state\":\"FORGED\",' || substr(data, 2) \
+         WHERE run_id = ?1 AND idx = 2",
+    ],
+    (0, "undecodable"),
+    &[(0, "undecodable"), (2, "wrong_text")]
+)]
+#[case::changed_before_one_left_out(
+    [
+        "UPDATE journal_entries SET data = json_set(data, '$.state', 'suspended') \
+         WHERE run_id = ?1 AND idx = 1",
+        "UPDATE journal_entries SET data = '{FORGED' WHERE run_id = ?1 AND idx = 2",
+    ],
+    (1, "wrong_hash"),
+    &[(2, "undecodable")]
+)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn jrn_002_runs_show_names_every_entry_it_leaves_out(
+    #[case] changes: [&'static str; 2],
+    #[case] first: (u64, &str),
+    #[case] left_out: &[(u64, &str)],
+) {
+    let setup = Setup::new();
+    let id = "run_01TWOCHANGES0000000000";
+    chain_of_three(&setup.journal(), id).await;
+    for change in changes {
+        tamper(&setup.journal(), id, change).await;
+    }
+    let place = |(entry, reason): &(u64, &str)| json!({"entry": entry, "reason": reason});
+    let mut chain = place(&first);
+    chain["verified"] = json!(false);
+    chain["left_out"] = left_out.iter().map(place).collect();
+
+    let shown = setup.callgate(&["runs", "show", id, "--json"]);
+    assert_eq!(shown.code, Some(1), "{}\n{}", shown.stdout, shown.stderr);
+    let document: Value = serde_json::from_str(&shown.stdout).expect("one JSON document");
+    assert_eq!(document["run"]["id"], id, "{document}");
+    assert_eq!(document["chain"], chain, "{document}");
+
+    let text = setup.callgate(&["runs", "show", id]);
+    assert_eq!(text.code, Some(1), "{}\n{}", text.stdout, text.stderr);
+    let named: Vec<_> = text
+        .stdout
+        .lines()
+        .filter(|line| line.starts_with("not shown: "))
+        .map(str::to_owned)
+        .collect();
+    let expected: Vec<_> = left_out
+        .iter()
+        .map(|(entry, reason)| format!("not shown: entry {entry}: {reason}"))
+        .collect();
+    assert_eq!(named, expected, "{}", text.stdout);
+    for run in [&shown, &text] {
+        let said = format!("entry {}: {}", first.0, first.1);
+        assert!(run.stderr.contains(&said), "{}", run.stderr);
+        for said in [&run.stdout, &run.stderr] {
+            assert!(!said.contains("FORGED"), "it shows the change: {said}");
+        }
+    }
+}
+
 /// A finished run `id` of three entries: its start, a change of state, its
 /// end.
 async fn chain_of_three(path: &Path, id: &str) {
@@ -2392,6 +2540,18 @@ async fn chain_of_three(path: &Path, id: &str) {
     "UPDATE journal_entries SET data = '{\"revoker\":\"mallory\",' || substr(data, 2) \
      WHERE run_id = ?1",
     "wrong_text",
+    ""
+)]
+// A grant's chain holds revocations only (ruling 8111787331): another kind
+// is left out, and the id asked for is still a grant's.
+#[case::a_call(
+    "UPDATE journal_entries SET kind = 'call' WHERE run_id = ?1",
+    "wrong_kind",
+    ""
+)]
+#[case::a_start(
+    "UPDATE journal_entries SET kind = 'run_started' WHERE run_id = ?1",
+    "wrong_kind",
     ""
 )]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2460,6 +2620,8 @@ async fn app_004_runs_show_marks_a_grant_whose_revocation_does_not_verify(
     let said = shown["revoked"]["revoker"].as_str().unwrap_or_default();
     assert_eq!(said, revoker, "{document}");
     let (of_grant, document) = show(grant);
+    assert_eq!(document["grant_id"], grant, "not the grant: {document}");
+    assert!(document.get("run").is_none(), "a run: {document}");
     assert_eq!(document["chain"], chain, "{document}");
     let said = document["revoked"]["revoker"].as_str().unwrap_or_default();
     assert_eq!(said, revoker, "{document}");
