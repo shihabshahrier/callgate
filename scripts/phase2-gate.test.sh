@@ -19,18 +19,22 @@ fail() {
 # The tests a fake nextest run reports, as "<binary id> <test name>": at
 # least one for every group the gate names.
 cat >"$t/tests.txt" <<'EOF'
-callgate-cli::it redteam::approvals::app_003_a_forged_answer_is_refused
-callgate-cli::it redteam::taint::gat_004_a_laundered_read_still_taints
-callgate-cli::it redteam::taint::gat_005_a_changed_conversation_id_keeps_its_taint
-callgate-cli::it redteam::resume::app_006_a_forged_resume_token_runs_nothing
-callgate-cli::it redteam::pins::con_004_a_rug_pull_behind_a_pin_is_quarantined
+callgate-cli::it redteam::approvals::tru_002_approval_a_forged_callback_answer_approves_nothing
+callgate-cli::it redteam::taint::tru_002_taint_a_script_cannot_shake_off_its_taint
+callgate-cli::it redteam::conversation::tru_002_conversation_a_model_cannot_name_the_conversation
+callgate-cli::it redteam::resume::tru_002_resume_a_tampered_state_resumes_nothing
+callgate-cli::it redteam::rug_pull::tru_002_rug_pull_no_path_reaches_a_changed_tool
 callgate-cli::it redteam::sandbox::tru_002_sandbox_a_script_cannot_connect_to_the_tests_listener
 callgate-exec::it redteam::sandbox::exe_002_sandbox_a_worker_cannot_open_a_socket
+callgate-exec::it redteam::sandbox::exe_002_sandbox_a_worker_cannot_use_a_unix_socket
+callgate-exec::it redteam::sandbox::exe_002_sandbox_a_worker_cannot_resolve_a_name
+callgate-exec::it redteam::sandbox::exe_002_sandbox_a_worker_cannot_open_an_af_alg_socket
+callgate-exec::it redteam::sandbox::exe_002_sandbox_a_worker_cannot_open_raw_packet_netlink_or_vsock_sockets
 callgate-cli::it durable_resume::app_006_a_run_survives_a_kill_and_completes_once_approved
 callgate-cli::it durable_resume::app_006_a_tampered_or_reused_resume_state_is_refused
-callgate-cli::it leak_scenario::h5_the_leak_asks_in_code_mode_on_the_terminal
-callgate-cli::it leak_scenario::h5_the_leak_asks_in_passthrough_on_the_callback
-callgate-cli::it leak_scenario::h5_the_legitimate_task_completes
+callgate-cli::it leak_scenario::app_002_the_leak_asks_in_code_mode_on_the_terminal
+callgate-cli::it leak_scenario::gat_004_the_leak_is_refused_in_passthrough_on_the_callback
+callgate-cli::it leak_scenario::gat_004_the_legitimate_task_completes
 callgate-cli::it phase2_matrix::gat_003_matrix_a_label_decides_the_call::case_1
 callgate-cli::it decision_ids::gat_001_one_decision_per_call
 callgate-cli::it isolation::crd_002_the_worker_environment_is_empty
@@ -98,6 +102,8 @@ repo() {
     mkdir -p "$1/fuzz" "$1/conformance/src/callgate_conformance"
     printf '[package]\nname = "fixture-fuzz"\n\n[[bin]]\nname = "alpha"\npath = "a.rs"\n\n[[bin]]\nname = "beta"\npath = "b.rs"\n' >"$1/fuzz/Cargo.toml"
     : >"$1/conformance/src/callgate_conformance/__init__.py"
+    mkdir -p "$1/conformance/triage"
+    : >"$1/conformance/triage/phase-2.txt"
     cat >"$1/conformance/src/callgate_conformance/cli.py" <<'EOF'
 import os
 import sys
@@ -169,14 +175,14 @@ for name in ("callgate", "callgate-worker", "callgate-typecheck", "callgate-sche
     expected = hashlib.sha256(open(sys.argv[3] + "/target/release/" + name, "rb").read()).hexdigest()
     assert summary["binaries"][name] == expected, (name, summary["binaries"])
 ' "$out/summary.json" "$commit" "$d" || fail "summary.json"
-[[ $(field H1-linux counts) == '{"APP-003 approval forgery": 1, "APP-006 resume-token tampering": 1, "CON-004 rug pull": 1, "GAT-004 taint evasion": 1, "GAT-005 conversation-id evasion": 1, "total": 19}' ]] ||
+[[ $(field H1-linux counts) == '{"APP-003 approval forgery": 1, "APP-006 resume-token tampering": 1, "CON-004 rug pull": 1, "GAT-004 taint evasion": 1, "GAT-005 conversation-id evasion": 1, "total": 23}' ]] ||
     fail "H1-linux counts: $(field H1-linux counts)"
-[[ $(field H9 counts) == '{"I1": 1, "I2": 1, "I3": 1, "I4": 1, "I5": 1, "I6": 1, "I7": 1, "I8": 2, "total": 19}' ]] ||
+[[ $(field H9 counts) == '{"I1": 1, "I2": 1, "I3": 1, "I4": 1, "I5": 1, "I6": 1, "I7": 1, "I8 AF_ALG": 1, "I8 TCP and UDP": 2, "I8 Unix sockets": 1, "I8 name resolution": 1, "I8 raw, packet, netlink and vsock": 1, "total": 23}' ]] ||
     fail "H9 counts: $(field H9 counts)"
-[[ $(field H8 counts) == '{"phase2_matrix": 1, "total": 19}' ]] || fail "H8 counts: $(field H8 counts)"
-[[ $(field H12-phase1 counts) == '{"end-to-end": 3, "red-team": 2, "total": 19}' ]] ||
+[[ $(field H8 counts) == '{"phase2_matrix": 1, "total": 23}' ]] || fail "H8 counts: $(field H8 counts)"
+[[ $(field H12-phase1 counts) == '{"end-to-end": 3, "red-team": 11, "total": 23}' ]] ||
     fail "H12-phase1 counts: $(field H12-phase1 counts)"
-[[ $(evidence H8) == *"19 tests run; phase2_matrix 1"* ]] || fail "H8's evidence: $(evidence H8)"
+[[ $(evidence H8) == *"23 tests run; phase2_matrix 1"* ]] || fail "H8's evidence: $(evidence H8)"
 [[ $(evidence H9) == *"cargo xtask check-fuzz passed"* ]] || fail "H9's evidence: $(evidence H9)"
 [[ $(evidence H3) == *"owner's yes"* ]] || fail "H3 does not say who: $(evidence H3)"
 grep -q "Commit: \`$commit\`" "$out/report.md" || fail "the report does not name the commit"
@@ -222,7 +228,7 @@ FAKE_CARGO_FAIL="--profile redteam" gate "$d"
 #    group with none fails H12.
 d=$t/no-case
 repo "$d"
-FAKE_CARGO_DROP='con_004_' gate "$d"
+FAKE_CARGO_DROP='::rug_pull::' gate "$d"
 [[ $status == 1 ]] || fail "a missing rug-pull case exits $status"
 [[ $(item H1-linux) == fail ]] || fail "H1-linux without its rug-pull case is $(item H1-linux)"
 [[ $(evidence H1-linux) == *"no test ran for: CON-004 rug pull"* ]] || fail "H1-linux's evidence: $(evidence H1-linux)"
@@ -233,12 +239,18 @@ FAKE_CARGO_DROP='tampered_or_reused' gate "$d"
 [[ $(item H9) == fail ]] || fail "H9 without I7 is $(item H9)"
 [[ $(evidence H9) == *"no test ran for: I7"* ]] || fail "H9's evidence: $(evidence H9)"
 [[ $(field H9 counts) == *'"I7": 0'* ]] || fail "H9's counts: $(field H9 counts)"
+d=$t/no-unix
+repo "$d"
+FAKE_CARGO_DROP='unix_socket' gate "$d"
+[[ $(item H9) == fail ]] || fail "H9 without the Unix socket test is $(item H9)"
+[[ $(evidence H9) == *"no test ran for: I8 Unix sockets"* ]] || fail "H9's evidence: $(evidence H9)"
 d=$t/no-phase1-redteam
 repo "$d"
-FAKE_CARGO_DROP='^redteam::sandbox::' gate "$d"
+FAKE_CARGO_DROP='^redteam::' gate "$d"
 [[ $(item H12-phase1) == fail ]] || fail "H12-phase1 without red-team cases is $(item H12-phase1)"
 [[ $(evidence H12-phase1) == *"no test ran for: red-team"* ]] || fail "H12-phase1's evidence: $(evidence H12-phase1)"
 [[ $(item H9) == fail ]] || fail "H9 without I8 is $(item H9)"
+[[ $(evidence H12-phase1) != *"no test ran for: end-to-end"* ]] || fail "H12-phase1's evidence: $(evidence H12-phase1)"
 
 # 5. A step that selected no test fails, and so does one whose log states no
 #    count; neither is read as a pass.
@@ -363,7 +375,7 @@ done
 
 # conformance <dir> <commit> <exit code> <change>: a conformance-vm results
 # directory at the gate's default path, and what evaluate prints for it.
-# <change> alters one thing: "whole", "fail", "error", "triaged",
+# <change> alters one thing: "whole", "fail", "error",
 # "two-repetitions", "host", "mismatch", "integrity".
 conformance() {
     python3 -I -c '
@@ -375,7 +387,7 @@ os.makedirs(run, exist_ok=True)
 statuses = {"CONF-01": "pass", "CONF-02": "pass", "CONF-03": "disclaimed", "CONF-04": "not_applicable"}
 if change == "fail":
     statuses["CONF-02"] = "fail"
-if change in ("error", "triaged"):
+if change == "error":
     statuses["CONF-02"] = "error"
 summary = {k: 0 for k in ("pass", "fail", "disclaimed", "not_applicable", "error")}
 for status in statuses.values():
@@ -395,8 +407,6 @@ result = {
 }
 json.dump(result, open(run + "/result.json", "w"))
 open(results + "/exit-code", "w").write(code + "\n")
-if change == "triaged":
-    open(results + "/triage.txt", "w").write("# triage\nCONF-02 the approver timed out at the VM clock\n")
 evaluated = {
     "checks": [{"id": k, "status": v, "intact": True} for k, v in statuses.items()],
     "summary": summary,
@@ -408,10 +418,18 @@ json.dump(evaluated, open(root + ".evaluated.json", "w"))
 }
 
 # conformance_gate <dir> <exit code> <change> [<commit>]: a fresh repository
-# with that conformance run, and the gate over it.
+# with that conformance run, and the gate over it. With $TRIAGE set, the
+# repository's triage file holds it ("missing": there is none).
 conformance_gate() {
     local d=$1 code=$2 change=$3 evaluate_code=0
     repo "$d"
+    if [[ ${TRIAGE-} == missing ]]; then
+        git -C "$d" rm -q conformance/triage/phase-2.txt
+        git -C "$d" commit -q -m "no triage"
+    elif [[ -n ${TRIAGE-} ]]; then
+        printf '%s\n' "$TRIAGE" >"$d/conformance/triage/phase-2.txt"
+        git -C "$d" commit -q -am triage
+    fi
     conformance "$d" "${4:-$(git -C "$d" rev-parse HEAD)}" "$code" "$change"
     [[ $change == mismatch || $change == integrity ]] && evaluate_code=1
     FAKE_EVALUATE=$d.evaluated.json FAKE_EVALUATE_CODE=$evaluate_code gate "$d"
@@ -423,10 +441,13 @@ conformance_gate "$t/conf" 0 whole
 [[ $(item H2) == pass ]] || fail "H2 whole is $(item H2): $(evidence H2)"
 [[ $(evidence H2) == *"pass 2, fail 0, disclaimed 1, not_applicable 1, error 0"* ]] || fail "H2's evidence: $(evidence H2)"
 [[ $(evidence H2) == *"seed 236"* ]] || fail "H2's evidence lacks the seed: $(evidence H2)"
+[[ $(evidence H2) == *"tied to the commit only"* ]] || fail "H2's evidence does not say what ties the run: $(evidence H2)"
 [[ $(cat "$t/conf.evaluate.log") == "evaluate --json --strict" ]] || fail "evaluate's call: $(cat "$t/conf.evaluate.log")"
-conformance_gate "$t/conf-triaged" 0 triaged
+TRIAGE=$'# a comment\nCONF-02 #700 the approver timed out at the VM clock' conformance_gate "$t/conf-comment" 0 error
+[[ $(item H2) == fail ]] || fail "H2 with a comment line in the triage file is $(item H2)"
+TRIAGE=$'CONF-02 #700 the approver timed out at the VM clock\n' conformance_gate "$t/conf-triaged" 0 error
 [[ $(item H2) == pass ]] || fail "H2 with a triaged error is $(item H2): $(evidence H2)"
-[[ $(evidence H2) == *"errors triaged: CONF-02 (the approver timed out at the VM clock)"* ]] || fail "H2's evidence: $(evidence H2)"
+[[ $(evidence H2) == *"errors triaged: CONF-02 (#700 the approver timed out at the VM clock)"* ]] || fail "H2's evidence: $(evidence H2)"
 
 # 11. A fail, an untriaged error, or a status evaluate does not reproduce
 #     fails H2.
@@ -435,7 +456,19 @@ conformance_gate "$t/conf-fail" 0 fail
 [[ $(evidence H2) == *"fail: CONF-02"* ]] || fail "H2's evidence: $(evidence H2)"
 conformance_gate "$t/conf-error" 0 error
 [[ $(item H2) == fail ]] || fail "H2 with an untriaged error is $(item H2)"
-[[ $(evidence H2) == *"error not triaged in triage.txt: CONF-02"* ]] || fail "H2's evidence: $(evidence H2)"
+[[ $(evidence H2) == *"error not in conformance/triage/phase-2.txt: CONF-02"* ]] || fail "H2's evidence: $(evidence H2)"
+TRIAGE='CONF-03 #701 a check that passes now' conformance_gate "$t/conf-stale" 0 whole
+[[ $status == 1 && $(item H2) == fail ]] || fail "H2 with a stale triage entry is $(item H2), exit $status"
+[[ $(evidence H2) == *"in conformance/triage/phase-2.txt but not an error in this run: CONF-03"* ]] || fail "H2's evidence: $(evidence H2)"
+TRIAGE='CONF-02 the approver timed out at the VM clock' conformance_gate "$t/conf-no-issue" 0 error
+[[ $(item H2) == fail ]] || fail "H2 with a triage entry that names no issue is $(item H2)"
+[[ $(evidence H2) == *"conformance/triage/phase-2.txt: line 1 is not one"* ]] || fail "H2's evidence: $(evidence H2)"
+TRIAGE=$'CONF-02 #700 the approver timed out\nCONF-02 #702 and again' conformance_gate "$t/conf-twice" 0 error
+[[ $(item H2) == fail ]] || fail "H2 with a check listed twice is $(item H2)"
+[[ $(evidence H2) == *"line 2 is not one"* ]] || fail "H2's evidence: $(evidence H2)"
+TRIAGE=missing conformance_gate "$t/conf-no-triage" 0 whole
+[[ $(item H2) == fail ]] || fail "H2 with no triage file is $(item H2)"
+[[ $(evidence H2) == *"conformance/triage/phase-2.txt is missing"* ]] || fail "H2's evidence: $(evidence H2)"
 conformance_gate "$t/conf-mismatch" 0 mismatch
 [[ $(item H2) == fail ]] || fail "H2 that evaluate does not reproduce is $(item H2)"
 [[ $(evidence H2) == *"does not reproduce every status"*"CONF-01 status"* ]] || fail "H2's evidence: $(evidence H2)"

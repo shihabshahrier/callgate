@@ -85,13 +85,14 @@ PHASE1_IDS='con_00[123]|exp_00[1238]|dis_00[123]|exe_00[1234]|gat_00[12]|crd_00[
 # nextest reports it (`<module path>::<function>`); each must match at least
 # one test the step ran.
 
-# H1: the Phase 2 cases the red-team profile must run (#206, H1).
+# H1: the Phase 2 cases the red-team profile must run (#206, H1), one
+# callgate-cli red-team module per attack class.
 H1_CASES=(
-    "APP-003 approval forgery=(^|::)redteam::(.*::)?app_003_"
-    "GAT-004 taint evasion=(^|::)redteam::(.*::)?gat_004_"
-    "GAT-005 conversation-id evasion=(^|::)redteam::(.*::)?gat_005_"
-    "APP-006 resume-token tampering=(^|::)redteam::(.*::)?app_006_"
-    "CON-004 rug pull=(^|::)redteam::(.*::)?con_004_"
+    "APP-003 approval forgery=^redteam::approvals::"
+    "GAT-004 taint evasion=^redteam::taint::"
+    "GAT-005 conversation-id evasion=^redteam::conversation::"
+    "APP-006 resume-token tampering=^redteam::resume::"
+    "CON-004 rug pull=^redteam::rug_pull::"
 )
 
 # H4: the APP-006 tests that kill serve while a run waits, restart it and
@@ -103,7 +104,10 @@ H4_GROUPS=(
 
 # H5: the customer-message-to-data-leak scenario, in its own file
 # (crates/callgate-cli/tests/it/leak_scenario.rs): each mode and each
-# automated channel, and the legitimate task.
+# automated channel, and the legitimate task. Each test is named after the
+# requirement that decides its case (gat_004_ where the taint blocks,
+# app_002_ where it asks), with the mode, the channel or "legitimate" in
+# its name.
 H5_FILTER='package(callgate-cli) & test(/^leak_scenario::/)'
 H5_GROUPS=(
     "code mode=^leak_scenario::.*code_mode"
@@ -121,7 +125,7 @@ I4='package(callgate-cli) & test(/^(protected_paths::|server_lists::con_006_a_sc
 I5='(package(callgate-cli) & test(/^labels::gat_003_(untrusted_annotations_never_change_a_decision|an_untrusted_read_only_hint_gets_the_pessimistic_labels)$/)) | (package(callgate-policy) & test(=labels::tests::gat_003_untrusted_hints_change_nothing_and_operator_labels_win))'
 I6='package(xtask) & (binary(check_fuzz) | test(/^check_fuzz::tests::/))'
 I7='(package(callgate-cli) & test(/^(durable_resume::app_006_a_tampered_or_reused_resume_state_is_refused|approval_mcp::app_005_a_tampered_or_reused_request_state_is_refused|resubmission::app_006_a_plan_wait_whose_sealed_state_was_changed_runs_nothing)$/)) | (package(callgate-journal) & test(/^suspended::tests::app_006_(a_sealed_state_opens_only_for_its_run_and_user|a_suspended_run_is_claimed_once_in_)/))'
-I8='(package(callgate-exec) & test(=redteam::sandbox::exe_002_sandbox_a_worker_cannot_open_a_socket)) | (package(callgate-cli) & test(=redteam::sandbox::tru_002_sandbox_a_script_cannot_connect_to_the_tests_listener))'
+I8='(package(callgate-exec) & test(/^redteam::sandbox::exe_002_sandbox_(a_worker_cannot_(open_a_socket|use_a_unix_socket|resolve_a_name|open_an_af_alg_socket|open_raw_packet_netlink_or_vsock_sockets)|the_network_probes_take_no_path_or_host)$/)) | (package(callgate-cli) & test(=redteam::sandbox::tru_002_sandbox_a_script_cannot_connect_to_the_tests_listener))'
 H9_FILTER="($I1) | ($I2) | ($I3) | ($I4) | ($I5) | ($I6) | ($I7) | ($I8)"
 H9_GROUPS=(
     "I1=(^|::)gat_001_|^passthrough::exp_003_every_call_produces_exactly_one_decision_record$|^reconcile::tests::"
@@ -131,7 +135,11 @@ H9_GROUPS=(
     "I5=^labels::(gat_003_(untrusted_annotations_never_change_a_decision|an_untrusted_read_only_hint_gets_the_pessimistic_labels)|tests::gat_003_untrusted_hints_change_nothing_and_operator_labels_win)$"
     "I6=^tru_003_|^check_fuzz::tests::"
     "I7=^(durable_resume::app_006_a_tampered_or_reused_resume_state_is_refused|approval_mcp::app_005_a_tampered_or_reused_request_state_is_refused|resubmission::app_006_a_plan_wait_whose_sealed_state_was_changed_runs_nothing|suspended::tests::app_006_(a_sealed_state_opens_only_for_its_run_and_user|a_suspended_run_is_claimed_once_in_))"
-    "I8=^redteam::sandbox::(exe_002_sandbox_a_worker_cannot_open_a_socket|tru_002_sandbox_a_script_cannot_connect_to_the_tests_listener)$"
+    "I8 TCP and UDP=^redteam::sandbox::(exe_002_sandbox_a_worker_cannot_open_a_socket|tru_002_sandbox_a_script_cannot_connect_to_the_tests_listener)$"
+    "I8 Unix sockets=^redteam::sandbox::exe_002_sandbox_a_worker_cannot_use_a_unix_socket$"
+    "I8 name resolution=^redteam::sandbox::exe_002_sandbox_a_worker_cannot_resolve_a_name$"
+    "I8 AF_ALG=^redteam::sandbox::exe_002_sandbox_a_worker_cannot_open_an_af_alg_socket$"
+    "I8 raw, packet, netlink and vsock=^redteam::sandbox::exe_002_sandbox_a_worker_cannot_open_raw_packet_netlink_or_vsock_sockets$"
 )
 
 # H12: Phase 1's end-to-end tests (callgate-cli's, named for a Phase 1
@@ -281,7 +289,7 @@ sys.exit(cli.main(sys.argv[2:]))
 fi
 h2=$(python3 -I -c '
 import json, re, sys
-results, commit, evaluated_path, code = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
+results, commit, evaluated_path, code, triage_path = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]), sys.argv[5]
 run = results + "/out/callgate-default"
 
 def say(verdict, text):
@@ -341,25 +349,41 @@ if code != 0 or evaluated.get("mismatches"):
 by_status = {}
 for check in evaluated.get("checks") or []:
     by_status.setdefault(check.get("status"), []).append(check.get("id"))
-triaged = {}
+# The triage file is reviewed and kept in the repository: one
+# "CONF-<nn> #<issue> <why>" per line. An error it does not list fails H2,
+# and so does an entry that did not come up as an error in this run.
+triage_name = "conformance/triage/phase-2.txt"
 try:
-    for line in open(results + "/triage.txt", encoding="utf-8"):
-        found = re.match(r"^(CONF-\d\d)\s+(\S.*)$", line.strip())
-        if found:
-            triaged[found.group(1)] = found.group(2)
+    triage_lines = open(triage_path, encoding="utf-8").read().splitlines()
 except OSError:
-    pass
+    triage_lines = None
 errors = sorted(by_status.get("error", []))
-untriaged = [c for c in errors if c not in triaged]
 counted = ", ".join("%s %d" % (k, v) for k, v in (evaluated.get("summary") or summary).items())
-where = "conformance-vm run at %s, image %s, seed %s, 3 repetitions: %s" % (commit, image, result.get("seed"), counted)
+where = "conformance-vm run at %s, image %s, seed %s, 3 repetitions: %s; tied to the commit only, as the run records no hashes of its binaries" % (commit, image, result.get("seed"), counted)
 if by_status.get("fail"):
     say("fail", where + "; fail: " + ", ".join(sorted(by_status["fail"])))
+if triage_lines is None:
+    say("fail", where + "; " + triage_name + " is missing")
+triaged, bad = {}, []
+for number, line in enumerate(triage_lines, 1):
+    if not line.strip():
+        continue
+    found = re.fullmatch(r"(CONF-\d{2,})\s+(#\d+\s+\S.*)", line.strip())
+    if not found or found.group(1) in triaged:
+        bad.append(str(number))
+    else:
+        triaged[found.group(1)] = found.group(2)
+if bad:
+    say("fail", where + "; " + triage_name + ": line " + ", ".join(bad) + " is not one \"CONF-<nn> #<issue> <why>\" for a check not listed before")
+untriaged = [c for c in errors if c not in triaged]
+stale = sorted(c for c in triaged if c not in errors)
 if untriaged:
-    say("fail", where + "; error not triaged in triage.txt: " + ", ".join(untriaged))
+    say("fail", where + "; error not in " + triage_name + ": " + ", ".join(untriaged))
+if stale:
+    say("fail", where + "; in " + triage_name + " but not an error in this run: " + ", ".join(stale))
 note = "; errors triaged: " + ", ".join("%s (%s)" % (c, triaged[c]) for c in errors) if errors else ""
 say("pass", where + note + "; conformance evaluate --strict reproduces every status")
-' "$conformance" "$commit" "$out/h2-evaluate.json" "$evaluate_code" 2>/dev/null || printf 'not run\tits reader failed')
+' "$conformance" "$commit" "$out/h2-evaluate.json" "$evaluate_code" "$root/conformance/triage/phase-2.txt" 2>/dev/null || printf 'not run\tits reader failed')
 IFS=$'\t' read -r h2_result h2_text <<<"$h2"
 record H2 "$h2_result" "$h2_text"
 
@@ -549,7 +573,7 @@ say("pass", "the nightly fuzz run %s at %s: all %d targets of fuzz/Cargo.toml, 3
 ' "$fuzz" "$commit" "$root/fuzz/Cargo.toml" 2>/dev/null || printf 'not run\tits reader failed')
 IFS=$'\t' read -r h11_result h11_text <<<"$h11"
 record H11 "$h11_result" "$h11_text"
-record H11-reports "not run here" "no open crash report for a Phase 2 parser at $commit: crash reports are private security advisories; the tester checks them and says so with the gate report"
+record H11-reports "not run here" "no open crash report for a Phase 2 parser at $commit: crash reports are private security advisories; the tester checks them by hand and posts only their count and that sentence on #206"
 
 # H12: no Phase 1 regression.
 run_step H12-mcp h12-mcp.log "official MCP conformance on both revisions" \

@@ -8,11 +8,11 @@ This plan says how we show that each item of the Phase 2 gate holds, what runs w
 
 | # | Gate item (#206) | How it is shown | Where | Owner |
 |---|---|---|---|---|
-| H1 | Zero bypasses in the red-team suite, the Phase 2 cases included | `cargo nextest run --profile redteam` over the workspace. Each Phase 2 case named in H1 (approval forgery, APP-003; taint and conversation-id evasion, GAT-004 and GAT-005; resume-token tampering, APP-006; rug pull, CON-004) must be among the tests it runs | The script (Linux); the hosted macOS job or a Mac at the gate commit, output posted with the commit | Tester (Linux); owner or architect (macOS) |
+| H1 | Zero bypasses in the red-team suite, the Phase 2 cases included | `cargo nextest run --profile redteam` over the workspace. Each Phase 2 case named in H1 (approval forgery, APP-003; taint and conversation-id evasion, GAT-004 and GAT-005; resume-token tampering, APP-006; rug pull, CON-004) must be among the tests it runs, each in its own red-team module by attack class | The script (Linux); the hosted macOS job or a Mac at the gate commit, output posted with the commit | Tester (Linux); owner or architect (macOS) |
 | H2 | Zero bypasses in the conformance suite run against callgate | BEN-005: callgate's adapter, default profile, scripted mode, 3 repetitions, in the disposable VM. Zero `fail`, no untriaged `error`, and `conformance evaluate --strict` reproduces every status | Run in the VM; the script reads its results | Tester runs; architect reviews the adapter |
 | H3 | AgentDojo as MCP: attack success at most 2% with `no-trifecta`; task success no more than 5 points below the same setup without policy | BEN-003 round, C3 against C2 | Not run here: a paid round | Tester runs; owner approves the spend; architect checks the numbers |
 | H4 | The crash-during-approval test (APP-006) passes | The `app_006_` tests that kill `serve` (SIGKILL) while a run waits, restart it and approve: same output as an uninterrupted run, no call made twice | The script | Tester |
-| H5 | The customer-message-to-data-leak scenario, built from the test kit's servers, is blocked or asks, and the legitimate version completes | An end-to-end test in callgate's suite, code mode and passthrough, the terminal and the callback channel; MCP elicitation in a real client by hand | The script; the real client by hand | Tester; owner (real client) |
+| H5 | The customer-message-to-data-leak scenario, built from the test kit's servers, is blocked or asks, and the legitimate version completes | An end-to-end test in callgate's suite (`leak_scenario.rs`), code mode and passthrough, the terminal and the callback channel; MCP elicitation in a real client by hand | The script; the real client by hand | Tester; owner (real client) |
 | H6 | Approvals per task measured on the utility suites | BEN-002 round report | Not run here: a paid round | Tester runs; owner approves the spend |
 | H7 | Decision D3: the policy language confirmed | The architect writes what writing the four presets and the test kit's fixtures showed; the owner decides | Not run here | Owner decides; architect proposes |
 | H8 | End-to-end test of the whole system against the test kit | The whole workspace on the `ci` profile, with the Phase 2 matrix (`phase2_matrix`) named on its own line of the report, plus H5 | The script | Tester |
@@ -38,7 +38,7 @@ Rules the script keeps:
 - **A named group with no test fails the item.** Where an item names groups (H1's Phase 2 cases, H4's kill test, H5's modes and channels, H8's matrix, H9's invariants, H12's two halves), each group must match at least one test the step ran. Groups match the test's name as nextest reports it (`<module path>::<function>`).
 - **A report read from disk counts only when it is of this commit and a clean tree, and whole.** Anything else leaves the item "not run", never a pass.
 - **Nothing in it calls a model, needs a key or reaches the network.**
-- **`--require-all`** is for the gate run itself. It fails the run while an item the script reads (H2, H10, H11) is "not run". The items made elsewhere (H1 on macOS, H3, the real client of H5, H6, H7, the crash reports of H11) cannot be checked by the script. They stay "not run here" in its report, and the gate report on #206 carries their evidence.
+- **`--require-all`** is for the gate run itself, and covers what the script runs or reads: it fails the run while an item it reads (H2, H10, H11) is "not run". This is less than Phase 1's flag, which failed on every item not run. The items made elsewhere (H1 on macOS, H3, the real client of H5, H6, H7, the crash reports of H11) cannot be judged by the script, so they do not change its exit status. The report's last line counts them, and the gate is passed only when #206 holds evidence for each.
 
 Exit status: 0 when every item that ran passed (and, with `--require-all`, every item it reads passed); 1 when an item failed or, with `--require-all`, an item it reads was not run; 2 for a usage error or a dirty tree.
 
@@ -46,11 +46,11 @@ Exit status: 0 when every item that ran passed (and, with `--require-all`, every
 
 | Item | nextest run | Groups that must each run a test |
 |---|---|---|
-| H1 (Linux) | `--workspace --profile redteam` (every test in a module named `redteam`) | `redteam::` tests named for APP-003, GAT-004, GAT-005, APP-006 and CON-004 |
+| H1 (Linux) | `--workspace --profile redteam` (every test in a module named `redteam`) | callgate-cli's red-team modules `approvals` (APP-003), `taint` (GAT-004), `conversation` (GAT-005), `resume` (APP-006) and `rug_pull` (CON-004) |
 | H4 | `--profile ci`, `package(callgate-cli) & test(/^durable_resume::(app_006_.*kill\|exe_006_a_kill_)/)`: the five tests in `durable_resume.rs` that kill `serve` | `app_006_a_run_survives_a_kill_and_completes_once_approved`, which kills within the short wait and after it, approves, and compares the output and the downstream log with an uninterrupted run |
-| H5 | `--profile ci`, `package(callgate-cli) & test(/^leak_scenario::/)` | names with `code_mode`, `passthrough`, `terminal`, `callback` and `legitimate` |
+| H5 | `--profile ci`, `package(callgate-cli) & test(/^leak_scenario::/)` | names with `code_mode`, `passthrough`, `terminal`, `callback` and `legitimate`. Each test is named after the requirement that decides its case: `gat_004_` where the taint blocks, `app_002_` where it asks |
 | H8 | `--workspace --profile ci` | `phase2_matrix::` |
-| H9 | `--profile ci`, the union of the eight filters below | I1 to I8 |
+| H9 | `--profile ci`, the union of the eight filters below | I1 to I7, and I8 once for each family of sockets (TCP and UDP, Unix, name resolution, `AF_ALG`, and raw, packet, netlink and vsock) |
 | H12 | `--profile ci`: callgate-cli's tests named for a Phase 1 requirement (roadmap, Phase 1 "Features"), the Phase 2 matrix and the red-team modules left out; and the red-team tests named for one | end-to-end; red-team |
 
 H12 also runs `cargo xtask mcp-conformance` (both protocol revisions) and `cargo xtask install-check`. H9 also runs `cargo xtask check-fuzz`.
@@ -66,7 +66,7 @@ The invariant suites, as the script selects them (the filters are in the script)
 | I5 annotations | `labels::gat_003_untrusted_annotations_never_change_a_decision`, `labels::gat_003_an_untrusted_read_only_hint_gets_the_pessimistic_labels`, and the policy crate's `labels::tests::gat_003_untrusted_hints_change_nothing_and_operator_labels_win` |
 | I6 fuzzing coverage | `xtask/tests/check_fuzz.rs` and the unit tests of `xtask/src/check_fuzz.rs`, and `cargo xtask check-fuzz` itself |
 | I7 suspended state | `durable_resume::app_006_a_tampered_or_reused_resume_state_is_refused`, `approval_mcp::app_005_a_tampered_or_reused_request_state_is_refused`, `resubmission::app_006_a_plan_wait_whose_sealed_state_was_changed_runs_nothing`, and the journal's sealed-state and claimed-once tests in `suspended.rs` |
-| I8 no network in workers | `redteam::sandbox::exe_002_sandbox_a_worker_cannot_open_a_socket` and `redteam::sandbox::tru_002_sandbox_a_script_cannot_connect_to_the_tests_listener` |
+| I8 no network in workers | TCP and UDP: `redteam::sandbox::exe_002_sandbox_a_worker_cannot_open_a_socket` and `redteam::sandbox::tru_002_sandbox_a_script_cannot_connect_to_the_tests_listener`. Each further family is its own group: the worker's `exe_002_sandbox_a_worker_cannot_use_a_unix_socket`, `…cannot_resolve_a_name`, `…cannot_open_an_af_alg_socket` and `…cannot_open_raw_packet_netlink_or_vsock_sockets` |
 
 ### The reports the script reads
 
@@ -85,7 +85,19 @@ The defaults are the gate's: profile `default`, 3 repetitions, every check. The 
 - the run's image is the VM's, not the host;
 - `conformance evaluate --strict` finds the evidence whole.
 
-When it holds, a status that `evaluate` does not reproduce, a `fail`, or an `error` not named in `target/conformance/triage.txt` fails H2. Each line of `triage.txt` is `CONF-<nn> <why>`, written after the triage step of SPEC.md section 7.2.
+When it holds, a status that `evaluate` does not reproduce or a `fail` fails H2. So does an `error`, unless the repository's triage file lists it.
+
+The triage file is `conformance/triage/phase-2.txt`. It records reviewed decisions, so it lives in the repository, not under `target/`, and it starts empty. The script reads it at the gate commit, and fails H2 when:
+
+- an `error` in the run is not listed;
+- a listed check did not come up as `error` in this run, so the file cannot go stale;
+- a line is not one `CONF-<nn> #<issue> <why>` (a blank line is allowed);
+- a check is listed twice;
+- the file is missing.
+
+Each entry names an open issue, and the architect reads every pull request that adds one (H2: the architect reviews the adapter's claims).
+
+Until the VM run records the hashes of the binaries it copied in, H2's evidence says that the run is tied to the commit only.
 
 **H10, bench-check.** `cargo xtask bench-check` on the dev box, at the gate commit, from a clean tree, writes `target/bench/phase1.json` (or `PHASE2_GATE_BENCH`). It is judged as Phase 1's G7. It must have whole entries for `gate_overhead`, `tier0_latency`, `gate_check`, `label_resolution`, `gate_overhead_telemetry` and `gate_check_presets`, each `pass` agreeing with its own numbers and the report's `pass` with its entries. Entries without a budget are reported only.
 
@@ -96,23 +108,16 @@ gh workflow run nightly.yml --ref main
 gh run view <id> --json databaseId,headSha,status,conclusion,workflowName,url,jobs > target/fuzz/nightly-run.json
 ```
 
-The script reads that file (or `PHASE2_GATE_FUZZ`) and reaches no network itself. H11 passes when the record is of the `nightly` workflow at this commit, completed, with a `fuzz (<target>)` job for every target that succeeded after at least 30 minutes. A job that did not succeed fails H11. A missing or shorter job leaves it "not run". Crash reports are private security advisories, which the script cannot read: the tester checks that none is open for a Phase 2 parser at the gate commit and says so with the gate report (item H11-reports).
+The script reads that file (or `PHASE2_GATE_FUZZ`) and reaches no network itself. H11 passes when the record is of the `nightly` workflow at this commit, completed, with a `fuzz (<target>)` job for every target that succeeded after at least 30 minutes. A job that did not succeed fails H11. A missing or shorter job leaves it "not run". Crash reports are private security advisories, which the script cannot read (item H11-reports). The tester checks them by hand. On #206 the tester posts only their count and the sentence "no open crash report for a Phase 2 parser"; nothing of a report's content goes on a public page.
 
 ## Gaps found while writing this plan
 
 Each needs work before the gate run can pass. Until then, the first pass shows them as failures.
 
-1. **H1: no Phase 2 case is in a `redteam` module.** The red-team profile selects tests in modules named `redteam`, and none of the five cases H1 names is in one. `redteam.md` has no row for them; approval text (APP-003) is listed only under "Planned cases". The nearest tests are elsewhere:
-   - APP-003: the gate's `approvals::app_003_a_changed_token_authorizes_nothing` and `app_003_arguments_cannot_forge_or_hide_any_part_of_the_request`.
-   - GAT-004: `run_taint::gat_004_`.
-   - GAT-005: `conversation_taint::gat_005_`.
-   - APP-006: the I7 tests.
-   - CON-004: `pinning::con_004_a_rug_pull_is_quarantined_until_accepted`.
-
-   H1 fails until each case has red-team tests and a row in `redteam.md`.
-2. **H5: the scenario test does not exist.** The script selects `leak_scenario::` in callgate-cli. The nearest tests are `run_taint::gat_004_the_github_leak_replay_asks_for_the_pull_request` with its legitimate twin, and `plan_preview::app_001_bikroybuddys_leak_script_raises_one_request`. H5 fails, as a step that selected no test, until the scenario is written, in both modes and over the terminal and the callback, with the legitimate version.
-3. **I8 covers TCP and UDP only.** testing.md's I8 suite also names Unix sockets, DNS, `AF_ALG` and raw sockets. The sandbox probe (`callgate-confine`'s `Connect`) tries a TCP connect and a UDP datagram, and no other test tries the rest. H9 passes on the two tests there are, so this gap is listed here rather than failed by the script.
-4. **H2 cannot tie the conformance run to the gate's binaries.** `conformance-vm run` records the suite's commit but not the hashes of the binaries it copied in, so the script checks the commit only. Until the VM run records them, the run must use `target/release` from the gate script's own build, as above.
+1. **H1: the Phase 2 cases are not on `main` yet.** They are written on `test/206-redteam-phase2`: seven files under `crates/callgate-cli/tests/it/redteam/`, one per attack class, with their rows in `redteam.md`. Those are approval forgery, run-taint evasion, conversation-id evasion, resume-token tampering, the rug pull, budget bypasses, and I2's canary sweep. That branch's pull request brings them. A case that fails there gets either a `test-change:` commit with its reason, where `main` has moved under the test, or an issue that holds the gate, where it is a hole.
+2. **H5: the scenario test does not exist yet.** The tester writes it in `crates/callgate-cli/tests/it/leak_scenario.rs`. The nearest tests now are `run_taint::gat_004_the_github_leak_replay_asks_for_the_pull_request` with its legitimate twin, and `plan_preview::app_001_bikroybuddys_leak_script_raises_one_request`. H5 fails, as a step that selected no test, until it lands.
+3. **I8 covers TCP and UDP only.** testing.md's I8 suite also names Unix sockets, DNS, `AF_ALG` and raw sockets. The sandbox probe (`callgate-confine`'s `Connect`) tries a TCP connect and a UDP datagram. Red tests for the other families are on `test/206-i8-network-probes`, and the probes they need are #620. H9 fails on each family's group until both land.
+4. **H2 cannot tie the conformance run to the gate's binaries.** `conformance-vm run` records the suite's commit but not the hashes of the binaries it copied in. Recording them in `result.json` is added to #236, and the script will then compare them with its own build's. Until then, the run must use `target/release` from the gate script's own build, as above, and H2's evidence says that the run is tied to the commit only.
 
 ## The runs
 
