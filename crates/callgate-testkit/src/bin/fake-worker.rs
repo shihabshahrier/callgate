@@ -193,10 +193,15 @@ fn script() -> io::Result<Script> {
 }
 
 /// Takes `script`'s steps, waiting for the `result` of each `call`, then
-/// sends `done` with the results as its output.
+/// sends `done` with the results as its output. A step `{"end": true}`
+/// ends the script there, with no `done`: a run the worker ended with the
+/// step before it, a `failed`, as a real worker does.
 fn play(script: &[Value], input: &mut impl Read, out: &mut impl Write) -> io::Result<()> {
     let mut results = Vec::new();
     for message in script {
+        if message.get("end") == Some(&Value::Bool(true)) {
+            return out.flush();
+        }
         take(message, out)?;
         let awaited = match message["type"].as_str() {
             Some("call") => 1,
