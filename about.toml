@@ -630,8 +630,9 @@ sha256 = "5abbdd842310c8f1650fcde3a5a51a3e09412b9e5a6eea87519e0db9e32b339d"
 # xtask reads these, and cargo-about is not given them (it refuses a clarification that names
 # no file). An entry is for one crate at one version, so a version bump fails the generation
 # until it is renewed. The generator allows it only when the crate offers Apache-2.0, its
-# package holds no NOTICE and no Apache-2.0 text, and another crate ships an Apache-2.0 text
-# for THIRD-PARTY-NOTICES to point it to (the architect's answer 8098896493 on #451).
+# package holds no NOTICE, no COPYRIGHT and no Apache-2.0 text, and another crate ships an
+# Apache-2.0 text for THIRD-PARTY-NOTICES to point it to (the architect's answers 8098896493
+# on #451 and 8107511683 on #547).
 #
 # dunce 1.0.5 offers "CC0-1.0 OR MIT-0 OR Apache-2.0" and packages the text of one of them,
 # CC0-1.0's (LICENSE), which we do not take. Neither its package nor its repository at the

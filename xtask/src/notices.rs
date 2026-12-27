@@ -833,11 +833,21 @@ enum Origin {
     /// `about.toml` names it.
     Own { path: String, clarified: bool },
     /// The file at `path` in `repository` at `commit` (an `[[upstream]]`
-    /// entry).
+    /// entry), for a crate whose package holds no license file.
     Upstream {
         repository: String,
         commit: String,
         path: String,
+    },
+    /// The same, for a crate whose package holds license files: files with
+    /// no text only (`texts: false`), or files with texts, which the
+    /// notices list beside this one (the reviewer's read of 2be87cad,
+    /// finding 3, and the architect's ruling 8107511683 on #547).
+    UpstreamBeside {
+        repository: String,
+        commit: String,
+        path: String,
+        texts: bool,
     },
     /// No text of its own: a crate about.toml takes under
     /// [`UNWRITTEN_LICENSE`] by name and version, which `offered` that license among
@@ -931,8 +941,10 @@ const UNWRITTEN_LICENSE: &str = "Apache-2.0";
 /// [`UNWRITTEN_LICENSE`] with no text of its own, cannot be: it does not
 /// offer that license, its package holds a `NOTICE` file (Apache-2.0, 4 (d),
 /// asks for it to go with the work, so its text is the crate's own after
-/// all), or a file of its package holds the license's text (then the
-/// clarification names that file). Each problem names the crate.
+/// all) or a `COPYRIGHT` file (its copyright lines would be lost without a
+/// word: 8107511683 on #547), or a file of its package holds the license's
+/// text (then the clarification names that file). Each problem names the
+/// crate.
 fn unwritten_problems(
     crate_dir: &Path,
     id: &str,
@@ -955,7 +967,10 @@ fn unwritten_problems(
             .flatten()
             .filter(|e| e.path().is_file())
             .map(|e| e.file_name().to_string_lossy().into_owned())
-            .filter(|f| f.to_ascii_lowercase().starts_with("notice"))
+            .filter(|f| {
+                let lower = f.to_ascii_lowercase();
+                lower.starts_with("notice") || lower.starts_with("copyright")
+            })
             .collect();
         notices.sort();
         for notice in notices {
@@ -986,7 +1001,9 @@ fn unwritten_problems(
 /// Apache-2.0 text and is not one.
 fn notice(text: &Text) -> bool {
     let path = match &text.origin {
-        Origin::Own { path, .. } | Origin::Upstream { path, .. } => path,
+        Origin::Own { path, .. }
+        | Origin::Upstream { path, .. }
+        | Origin::UpstreamBeside { path, .. } => path,
         Origin::Unwritten { .. } => return false,
     };
     Path::new(path).file_name().is_some_and(|f| {
@@ -1217,6 +1234,77 @@ fn crate_texts(root: &Path, crate_dir: &Path, about: &About) -> Result<CrateText
                 },
             }
         }
+        // What the package holds is read too: each license file with a
+        // text is listed under every license it holds, and the upstream
+        // texts say whether the package holds license files at all
+        // (8107511683 on #547, finding 3).
+        let mut holds_file = false;
+        let mut holds_text = false;
+        let mut own: Vec<Text> = Vec::new();
+        for file in own_license_files(crate_dir)
+            .iter()
+            .chain(deep_license_files(crate_dir).iter())
+        {
+            holds_file = true;
+            let shown = file
+                .strip_prefix(crate_dir)
+                .unwrap_or(file)
+                .display()
+                .to_string();
+            let Ok(bytes) = fs::read(file) else { continue };
+            if no_license_text(&bytes).is_some() {
+                continue;
+            }
+            holds_text = true;
+            let text = match read_text(file, &shown, &id) {
+                Ok(text) => text,
+                Err(problem) => {
+                    problems.push(problem);
+                    continue;
+                }
+            };
+            if texts.iter().any(|t| t.text == text) {
+                problems.push(format!(
+                    "{id}: its package holds {shown}, the text about.toml takes from its \
+                     repository: take it from the package, and remove the upstream entry"
+                ));
+                continue;
+            }
+            let found = texts_in(&text);
+            if found.is_empty() {
+                problems.push(format!(
+                    "{id}: its package holds {shown}, a text of no license the generator \
+                     knows: name its license in a clarification in about.toml"
+                ));
+                continue;
+            }
+            own.extend(found.into_iter().map(|license| Text {
+                license: license.to_owned(),
+                origin: Origin::Own {
+                    path: shown.clone(),
+                    clarified: false,
+                },
+                text: text.clone(),
+            }));
+        }
+        if holds_file {
+            for text in &mut texts {
+                if let Origin::Upstream {
+                    repository,
+                    commit,
+                    path,
+                } = &text.origin
+                {
+                    text.origin = Origin::UpstreamBeside {
+                        repository: repository.clone(),
+                        commit: commit.clone(),
+                        path: path.clone(),
+                        texts: holds_text,
+                    };
+                }
+            }
+        }
+        texts.extend(own);
     } else {
         // The package's top-level license files first; a license none of
         // them holds is looked for deeper, as cargo-about does.
@@ -1635,6 +1723,24 @@ fn render(crates: &[CrateTexts]) -> String {
                     } => format!(
                         "its package holds no license file; this is {path} of {repository} at \
                          commit {commit}"
+                    ),
+                    Origin::UpstreamBeside {
+                        repository,
+                        commit,
+                        path,
+                        texts: false,
+                    } => format!(
+                        "its package holds no license text; this is {path} of {repository} at \
+                         commit {commit}"
+                    ),
+                    Origin::UpstreamBeside {
+                        repository,
+                        commit,
+                        path,
+                        texts: true,
+                    } => format!(
+                        "this is {path} of {repository} at commit {commit}, which its package \
+                         does not hold"
                     ),
                 };
                 format!("  {} {}: {from}", krate.name, krate.version)

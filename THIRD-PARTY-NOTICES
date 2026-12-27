@@ -6235,8 +6235,9 @@ LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR
 OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR
 PERFORMANCE OF THIS SOFTWARE.
 
-==== text 121 of 205 (Apache-2.0) ====
+==== text 121 of 205 (Apache-2.0, MIT) ====
   monty-typeshed 1.7.0: vendor/typeshed/LICENSE in its package
+  ty_vendored 0.0.21: vendor/typeshed/LICENSE in its package
 ====
 
 The "typeshed" project is licensed under the terms of the Apache license, as
@@ -7771,7 +7772,7 @@ the full license text.
   ty_python_semantic 0.0.21: its package holds no license file; this is LICENSE of https://github.com/astral-sh/ruff at commit 05cdc36a45a29e078c2af9358969d0f576408bef
   ty_site_packages 0.0.21: its package holds no license file; this is LICENSE of https://github.com/astral-sh/ruff at commit 05cdc36a45a29e078c2af9358969d0f576408bef
   ty_static 0.0.21: its package holds no license file; this is LICENSE of https://github.com/astral-sh/ruff at commit 05cdc36a45a29e078c2af9358969d0f576408bef
-  ty_vendored 0.0.21: its package holds no license file; this is LICENSE of https://github.com/astral-sh/ruff at commit 05cdc36a45a29e078c2af9358969d0f576408bef
+  ty_vendored 0.0.21: this is LICENSE of https://github.com/astral-sh/ruff at commit 05cdc36a45a29e078c2af9358969d0f576408bef, which its package does not hold
 ====
 
 MIT License
@@ -8987,8 +8988,8 @@ SOFTWARE.
 
 ==== text 165 of 205 (MIT) ====
   sqlx 0.9.0: LICENSE-MIT in its package
-  sqlx-core 0.9.0: its package holds no license file; this is LICENSE-MIT of https://github.com/launchbadge/sqlx at commit 003b698e99e024f3621b8043a2426fde5b741171
-  sqlx-sqlite 0.9.0: its package holds no license file; this is LICENSE-MIT of https://github.com/launchbadge/sqlx at commit 003b698e99e024f3621b8043a2426fde5b741171
+  sqlx-core 0.9.0: its package holds no license text; this is LICENSE-MIT of https://github.com/launchbadge/sqlx at commit 003b698e99e024f3621b8043a2426fde5b741171
+  sqlx-sqlite 0.9.0: its package holds no license text; this is LICENSE-MIT of https://github.com/launchbadge/sqlx at commit 003b698e99e024f3621b8043a2426fde5b741171
 ====
 
 Copyright (C) SQLx Contributors

@@ -22,7 +22,7 @@ jobs:
   check:
     name: package checks
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     permissions:
       contents: read
     steps:
@@ -35,6 +35,16 @@ jobs:
         with:
           version: "0.13.0"
           enable-cache: false
+      # #451: the root THIRD-PARTY-NOTICES is what Cargo.lock and about.toml
+      # make, before anything is built: every artifact's copy is compared
+      # with it, so a stale one would pass everywhere. cargo-about is
+      # pinned, and the generation is offline once the sources are fetched.
+      - name: Install cargo-about
+        run: cargo install --locked cargo-about --version 0.9.3
+      - name: THIRD-PARTY-NOTICES is what Cargo.lock and about.toml make
+        run: |
+          cargo fetch --locked
+          cargo xtask package notices --check
       # Packages (and verifies) every crate in PUBLISHED_CRATES
       # (xtask/src/package.rs) into target/package-check/cargo/package.
       - name: cargo xtask package --check
@@ -199,7 +209,7 @@ jobs:
         run: |
           $RUN "$PYTHON" -m venv venv
           if [ -d venv/Scripts ]; then bin=venv/Scripts; else bin=venv/bin; fi
-          $RUN "$bin/python" -m pip install --no-index --find-links dist callgate
+          $RUN "$bin/python" -m pip install --no-index --find-links dist callgate-mcp
           $RUN "$bin/callgate" --version
           # The three binaries, side by side (#112, #347).
           for name in callgate-worker callgate-schema-worker; do

@@ -989,12 +989,17 @@ import json, sys, tarfile, zipfile
 path, limit = sys.argv[1], int(sys.argv[2])
 def wanted(name):
     return name.rsplit("/", 1)[-1] == "THIRD-PARTY-NOTICES" or name == "package/package.json"
-names, files = [], {}
+names, files, sizes, heads = [], {}, {}, {}
 if zipfile.is_zipfile(path):
     with zipfile.ZipFile(path) as archive:
         for info in archive.infolist():
             names.append(info.filename)
-            if wanted(info.filename) and not info.is_dir():
+            if info.is_dir():
+                continue
+            sizes[info.filename] = info.file_size
+            with archive.open(info) as member:
+                heads[info.filename] = member.read(4).hex()
+            if wanted(info.filename):
                 if info.file_size > limit:
                     sys.exit(info.filename + " is too large to compare")
                 files[info.filename] = archive.read(info).hex()
@@ -1002,18 +1007,25 @@ else:
     with tarfile.open(path) as archive:
         for member in archive.getmembers():
             names.append(member.name)
-            if wanted(member.name) and member.isfile():
+            if not member.isfile():
+                continue
+            sizes[member.name] = member.size
+            heads[member.name] = archive.extractfile(member).read(4).hex()
+            if wanted(member.name):
                 if member.size > limit:
                     sys.exit(member.name + " is too large to compare")
                 files[member.name] = archive.extractfile(member).read().hex()
-json.dump({"names": names, "files": files}, sys.stdout)
+json.dump({"names": names, "files": files, "sizes": sizes, "heads": heads}, sys.stdout)
 "#;
 
-/// What `verify` reads of an archive: its listing, and the files
-/// [`READ_ARCHIVE`] takes out of it, by their path in the archive.
+/// What `verify` reads of an archive: its listing, the files
+/// [`READ_ARCHIVE`] takes out of it, and each regular file's size and
+/// first four bytes, by their path in the archive.
 struct ArchiveContents {
     names: Vec<String>,
     files: std::collections::BTreeMap<String, Vec<u8>>,
+    sizes: std::collections::BTreeMap<String, u64>,
+    heads: std::collections::BTreeMap<String, Vec<u8>>,
 }
 
 /// `text` as bytes, two hex digits each.
@@ -1072,7 +1084,20 @@ fn read_archive(path: &Path) -> Option<ArchiveContents> {
     for (name, hex) in read["files"].as_object()? {
         files.insert(name.clone(), from_hex(hex.as_str()?)?);
     }
-    Some(ArchiveContents { names, files })
+    let mut sizes = std::collections::BTreeMap::new();
+    for (name, size) in read["sizes"].as_object()? {
+        sizes.insert(name.clone(), size.as_u64()?);
+    }
+    let mut heads = std::collections::BTreeMap::new();
+    for (name, hex) in read["heads"].as_object()? {
+        heads.insert(name.clone(), from_hex(hex.as_str()?)?);
+    }
+    Some(ArchiveContents {
+        names,
+        files,
+        sizes,
+        heads,
+    })
 }
 
 /// Whether `head`, a file's first bytes, starts an executable: ELF,
@@ -1103,12 +1128,16 @@ fn where_kept(kind: Artifact) -> &'static str {
 /// #451, criterion 1: what the artifact at `path` lacks, for
 /// `cargo xtask package verify`, with the predicate `check` uses
 /// ([`missing_files`] by the artifact's kind): each file of
-/// [`required_license_files`] where its kind keeps license files, and in an
-/// artifact that holds a binary (a wheel, an npm platform package) a
-/// `THIRD-PARTY-NOTICES` byte-equal to the root's. The kind comes from the
-/// file name: `.crate`, `.whl`, `.tar.gz` (an sdist) and `.tgz` (an npm
-/// package, a platform package when its `package.json` names an `os` or a
-/// `cpu`). Each failure names the artifact and the file. An artifact it
+/// [`required_license_files`] where its kind keeps license files, none of
+/// them empty, and in an artifact that holds a binary a
+/// `THIRD-PARTY-NOTICES` there. Any copy of `THIRD-PARTY-NOTICES`, wherever
+/// it is and whatever the kind, is byte-equal to the root's. The kind comes
+/// from the file name: `.crate`, `.whl`, `.tar.gz` (an sdist) and `.tgz`
+/// (an npm package). An artifact holds a binary when it is a wheel, an npm
+/// package whose `package.json` names an `os` or a `cpu`, or one with a
+/// member whose first bytes are an executable's ([`is_executable`]): the
+/// reviewer's read of 2be87cad, finding 2, and the architect's ruling
+/// 8107511683 on #547. Each failure names the artifact and the file. An artifact it
 /// cannot read, or one it does not know, is one failure naming it; a bare
 /// executable is one failure saying it is not a publishable artifact.
 /// Empty when nothing is missing.
@@ -1173,34 +1202,47 @@ fn verify_failures(root: &Path, path: &Path) -> Vec<String> {
             };
             manifest.get("os").is_some() || manifest.get("cpu").is_some()
         }
-    };
+    } || contents.heads.values().any(|head| is_executable(head));
     let mut wanted = required_license_files(root);
     if binary {
         wanted.push(THIRD_PARTY_NOTICES.to_owned());
     }
     let mut failures = Vec::new();
     for file in &wanted {
-        if kept_copies(kind, &names, file).is_empty() {
+        let copies = kept_copies(kind, &names, file);
+        if copies.is_empty() {
             failures.push(format!("{shown} has no {file} {}", where_kept(kind)));
         }
+        // A license file of zero bytes is not one (8107511683 on #547). An
+        // empty THIRD-PARTY-NOTICES differs from the root's, below.
+        for copy in copies.into_iter().filter(|_| file != THIRD_PARTY_NOTICES) {
+            let member = format!("{prefix}{copy}");
+            if contents.sizes.get(&member) == Some(&0) {
+                failures.push(format!(
+                    "{shown}: its {member} is empty: a license file holds a text"
+                ));
+            }
+        }
     }
-    if binary {
-        let copies = kept_copies(kind, &names, THIRD_PARTY_NOTICES);
-        if !copies.is_empty() {
-            match fs::read(root.join(THIRD_PARTY_NOTICES)) {
-                Err(error) => failures.push(format!(
-                    "{shown}: cannot read the repository's {THIRD_PARTY_NOTICES} to compare \
-                     its copy with: {error}"
-                )),
-                Ok(original) => {
-                    for copy in copies {
-                        let member = format!("{prefix}{copy}");
-                        if contents.files.get(&member) != Some(&original) {
-                            failures.push(format!(
-                                "{shown}: its {member} differs from the repository's \
-                                 {THIRD_PARTY_NOTICES}: stage the root's file again"
-                            ));
-                        }
+    // Every copy of THIRD-PARTY-NOTICES, wherever it is, is the root's.
+    let copies: Vec<&String> = contents
+        .files
+        .keys()
+        .filter(|member| member.rsplit('/').next() == Some(THIRD_PARTY_NOTICES))
+        .collect();
+    if !copies.is_empty() {
+        match fs::read(root.join(THIRD_PARTY_NOTICES)) {
+            Err(error) => failures.push(format!(
+                "{shown}: cannot read the repository's {THIRD_PARTY_NOTICES} to compare its \
+                 copy with: {error}"
+            )),
+            Ok(original) => {
+                for member in copies {
+                    if contents.files.get(member) != Some(&original) {
+                        failures.push(format!(
+                            "{shown}: its {member} differs from the repository's \
+                             {THIRD_PARTY_NOTICES}: stage the root's file again"
+                        ));
                     }
                 }
             }
