@@ -149,6 +149,7 @@ impl Setup {
             p.join("callgate.lock"),
             p.join("secrets/secrets.toml"),
             own_data_dir(p).join("marker"),
+            own_data_dir(p).join("keychain-names"),
             p.join(".local/share/callgate/marker"),
             p.join(".local/share/callgate/keychain-names"),
         ]

@@ -1336,8 +1336,10 @@ async fn jrn_005_the_replay_runs_under_the_recorded_recursion_limit() {
 #[case::wall_ms("wall_ms = 300", "", "print('start')\nwhile True:\n    pass\n", true)]
 // CPU time is limited on Linux only: elsewhere the live run itself ends on
 // its wall time (EXE-003; #601, ruled in 8119713206; #603 has the limit).
-#[cfg(target_os = "linux")]
-#[case::cpu_ms("cpu_ms = 300", "", "print('start')\nwhile True:\n    pass\n", true)]
+#[cfg_attr(
+    target_os = "linux",
+    case::cpu_ms("cpu_ms = 300", "", "print('start')\nwhile True:\n    pass\n", true)
+)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn jrn_005_the_replay_runs_under_every_recorded_limit(
     #[case] limits: &str,
