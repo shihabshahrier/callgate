@@ -240,7 +240,19 @@ fn exe_003_doctor_leaves_no_worker_directory() {
         .iter()
         .find(|check| check["name"] == "sandbox")
         .expect("a sandbox check");
-    assert_eq!(sandbox["status"], "ok", "{sandbox}");
+    // macOS always warns: Seatbelt does not mediate `KERN_PROCARGS2`
+    // (threat-model.md, #111, #601).
+    if cfg!(target_os = "macos") {
+        assert_eq!(sandbox["status"], "warn", "{sandbox}");
+        assert!(
+            sandbox["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("KERN_PROCARGS2")),
+            "{sandbox}"
+        );
+    } else {
+        assert_eq!(sandbox["status"], "ok", "{sandbox}");
+    }
     assert!(
         sandbox["message"]
             .as_str()

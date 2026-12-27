@@ -937,7 +937,10 @@ mod tests {
     #[tokio::test]
     async fn con_003_stopping_a_group_ends_every_process_in_it() {
         let _serial = SERIAL.lock().await;
-        let id = wrapper("sleep 300 & echo ready; sleep 300");
+        // Ready once every process is started: one that `sh` is still
+        // starting when SIGTERM goes out can miss it, and then lives until
+        // the SIGKILL after the grace (seen on macOS, #601).
+        let id = wrapper("sleep 300 & sleep 300 & echo ready; wait");
         let group = group(id, owner());
         let began = Instant::now();
         group.stop(std::future::ready(())).await;

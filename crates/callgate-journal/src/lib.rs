@@ -36,7 +36,10 @@ mod store;
 mod suspended;
 mod task;
 
-pub use approvals::{ApprovalItem, ApprovalRow, ApprovalState, ApprovalStore, GrantExpiry};
+pub use approvals::{
+    ApprovalItem, ApprovalRow, ApprovalState, ApprovalStore, GrantExpiry, Unreadable,
+    UnreadableRequest,
+};
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
@@ -965,6 +968,24 @@ pub struct ApprovalInvalid {
     pub reason: String,
 }
 
+/// The end of a request whose row cannot be read (#588; data.md, "Phase 2
+/// records"): an `approval_invalid` record in place of the `approval` one,
+/// which would need what the row held.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovalUnreadable {
+    /// The run that asked, as whoever ends the request knows it: never from
+    /// the row.
+    pub run_id: String,
+    /// The request's id.
+    pub approval_id: String,
+    /// Why its row cannot be read, the record's `reason`.
+    pub why: Unreadable,
+    /// The request refused its call, and that denial is counted nowhere:
+    /// only the row knew the tool. Recorded as `denial_counted: false`; else
+    /// the record has no such field, and says nothing of the count.
+    pub denial_uncounted: bool,
+}
+
 /// A request a channel could not deliver (APP-005; data.md, "Phase 2
 /// records"): one `approval_delivery_failed` record per failed attempt.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1746,6 +1767,7 @@ enum Body {
     ReadOutput(OutputRead),
     Approval(Box<ApprovalRecord>),
     ApprovalInvalid(ApprovalInvalid),
+    ApprovalUnreadable(ApprovalUnreadable),
     DeliveryFailed(DeliveryFailed),
     Decision(Box<Decision>, Stored),
     /// A call's outcome, sealed, for `results`: a row, not an entry.
@@ -2191,6 +2213,17 @@ impl Journal {
         let run_id = invalid.run_id.clone();
         self.enqueue_unclaimed(run_id, Body::ApprovalInvalid(invalid))
             .await;
+    }
+
+    /// Records the end of a request whose row cannot be read (#588), as
+    /// `approval_invalid`. It stands where the request's `approval` record
+    /// would, so it is queued as that one is, under the run's claim when
+    /// this process holds one: a claimer that outlived its lease leaves no
+    /// second one. Does not wait for the store; waits only while the queue
+    /// is full.
+    pub async fn approval_unreadable(&self, ended: ApprovalUnreadable) {
+        let run_id = ended.run_id.clone();
+        self.enqueue(run_id, Body::ApprovalUnreadable(ended)).await;
     }
 
     /// Records that run `run_id`'s script runs without its type check
@@ -3654,6 +3687,17 @@ impl Writer {
                 }),
                 None,
             ),
+            Body::ApprovalUnreadable(ended) => {
+                let mut data = json!({
+                    "approval_id": ended.approval_id,
+                    "reason": ended.why.as_str(),
+                    "at_ms": at_ms,
+                });
+                if ended.denial_uncounted {
+                    data["denial_counted"] = json!(false);
+                }
+                (EntryKind::ApprovalInvalid, data, None)
+            }
             Body::DeliveryFailed(failed) => (
                 EntryKind::ApprovalDeliveryFailed,
                 {

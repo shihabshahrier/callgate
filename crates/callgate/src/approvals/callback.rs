@@ -29,7 +29,7 @@ use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
-use callgate_journal::{ApprovalRow, ApprovalState};
+use callgate_journal::ApprovalState;
 use callgate_secrets::{ExposeSecret, SecretString};
 use hmac::{Hmac, KeyInit, Mac};
 use serde_json::{Value, json};
@@ -37,7 +37,7 @@ use sha2::Sha256;
 
 use super::answer::{AnswerForm, MAX_ANSWER_BYTES, Verdict};
 use super::ask::Approver;
-use super::{Answer, AnswerError, decided_how};
+use super::{Answer, AnswerError, Found};
 use crate::clock::Clock;
 
 /// Who answers through the callback, until team mode (ruling 5 on #217):
@@ -317,8 +317,9 @@ async fn answer(
         return invalid("the answer's `id` is not the one in the path");
     }
     let engine = listener.approver.engine();
-    let row = match engine.row(&id).await {
-        Ok(Some(row)) => row,
+    let now = listener.callback.now_ms();
+    let found = match engine.find(&id).await {
+        Ok(Some(found)) => found,
         Ok(None) => {
             return refused(
                 StatusCode::NOT_FOUND,
@@ -335,10 +336,12 @@ async fn answer(
             );
         }
     };
-    let now = listener.callback.now_ms();
-    if row.state != ApprovalState::Pending || row.expires_at_ms <= now {
-        return decided(&row, now);
+    if found.state() != ApprovalState::Pending || found.expires_at_ms() <= now {
+        return decided(&id, &found, now);
     }
+    let Found::Read(row) = found else {
+        return unreadable();
+    };
     if let Err(error) = form.check(&row, engine.grant_cap()) {
         return invalid(error.message());
     }
@@ -366,8 +369,9 @@ async fn answer(
             "unknown_approval",
             "there is no approval with that id",
         ),
-        Err(AnswerError::Decided(_) | AnswerError::Expired) => match engine.row(&id).await {
-            Ok(Some(row)) => decided(&row, listener.callback.now_ms()),
+        Err(AnswerError::Unreadable) => unreadable(),
+        Err(AnswerError::Decided(_) | AnswerError::Expired) => match engine.find(&id).await {
+            Ok(Some(found)) => decided(&id, &found, listener.callback.now_ms()),
             _ => refused(
                 StatusCode::CONFLICT,
                 "approval_decided",
@@ -391,13 +395,23 @@ async fn answer(
 
 /// 409 `approval_decided`, saying how and through which channel at
 /// `now_ms`.
-fn decided(row: &ApprovalRow, now_ms: u64) -> Response {
+fn decided(id: &str, found: &Found, now_ms: u64) -> Response {
     let message = format!(
-        "approval {} is decided already: {}",
-        row.approval_id,
-        decided_how(row, now_ms)
+        "approval {id} is decided already: {}",
+        found.decided_how(now_ms)
     );
     refused(StatusCode::CONFLICT, "approval_decided", &message)
+}
+
+/// 409 `approval_unreadable` (#588): the request is pending, and its row
+/// cannot be read, so it takes no answer.
+fn unreadable() -> Response {
+    refused(
+        StatusCode::CONFLICT,
+        "approval_unreadable",
+        "the approval cannot be read from the store, so it takes no answer; it ends when it \
+         expires",
+    )
 }
 
 /// Whether `host`, a `Host` header, names a loopback address.

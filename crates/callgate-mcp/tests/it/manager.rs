@@ -717,7 +717,12 @@ struct SlowRedactor;
 
 impl callgate_mcp::LineRedactor for SlowRedactor {
     fn redact(&self, line: &str) -> String {
-        std::thread::sleep(Duration::from_millis(20));
+        // Watched, not slept: macOS can stretch a short sleep several times
+        // over, and 50 lines then pass the 2 s that `shutdown` allows (#601).
+        let began = std::time::Instant::now();
+        while began.elapsed() < Duration::from_millis(20) {
+            std::thread::yield_now();
+        }
         line.to_owned()
     }
 }
