@@ -2881,6 +2881,10 @@ async fn app_006_589_a_serve_that_got_no_lock_is_named_by_no_file() {
         !files.contains(&format!("{claimer}.lock")),
         "A's claim names a file: {claimer} in {files:?}"
     );
+    assert_ne!(
+        claimer, "srv_",
+        "A took the bare name, which processes share"
+    );
     assert!(
         after_a.iter().all(|file| before.contains(file)),
         "A left a file of its own behind: {after_a:?}, before {before:?}"
@@ -2923,8 +2927,8 @@ async fn app_006_589_a_sweep_ends_a_dead_holders_refused_run_at_once() {
     // denied, or expires (a timeout of 2 minutes, inside A's bound of its 5
     // minutes' short wait and more). The next `serve`'s start sweep ends
     // the run at once, with no `resume_run`, well inside A's bound: one
-    // end, under a claim, with the refusal's own code, and a denial
-    // counted once. Nothing is sent.
+    // end, under a claim, with the refusal's own code, and one denial
+    // counted, for the expiry as for the denial. Nothing is sent.
     for (how, code) in [("deny", "approval_denied"), ("expire", "approval_expired")] {
         let setup = Setup::new("5m", false, "");
         let config = setup.path().join("callgate.toml");
@@ -2966,9 +2970,13 @@ async fn app_006_589_a_sweep_ends_a_dead_holders_refused_run_at_once() {
             holds_of(setup.path(), &run_id).await.claimer.is_some(),
             "{how}: not ended under a claim"
         );
-        if how == "deny" {
-            assert_eq!(denials_counted(setup.path()).await, 1, "the denial's count");
-        }
+        // Each request a person denied or that expired counts one denial,
+        // exactly once (data.md, APP-008).
+        assert_eq!(
+            denials_counted(setup.path()).await,
+            1,
+            "{how}: the denials counted"
+        );
         assert_eq!(setup.received("refund"), 0, "{how}: sent");
     }
 }

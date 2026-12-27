@@ -3115,22 +3115,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn app_006_589_a_stale_holder_is_not_claimed_by_proof_in_memory() {
-        let store = MemoryStore::new();
-        // The row as an older writer leaves it: the holder that an earlier
-        // store wrote, beside a deadline of its own.
-        store
-            .put_suspended(&SuspendedRow {
-                holder: Some("srv_h".to_owned()),
-                live_until_ms: 60_000,
-                ..row("run_1", "apr_1")
-            })
-            .await
-            .expect("put");
-        a_stale_holder_is_not_claimed_by_proof(&store).await;
-    }
-
-    #[tokio::test]
     async fn app_006_589_a_proven_hold_is_taken_only_as_read_in_memory() {
         takes_a_proven_hold_only_as_read(&MemoryStore::new()).await;
     }

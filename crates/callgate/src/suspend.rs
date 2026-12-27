@@ -3704,6 +3704,68 @@ mod tests {
         }
     }
 
+    /// #589, the question of the architect's read 8116596634, ruled in
+    /// 8117120286: a claim takes nothing when the row, as `proven` reads it,
+    /// has a live hold in force that is neither proved gone nor this
+    /// process's own run. An untaken row whose `live_until_ms` is ahead and
+    /// whose holder is alive (its lock file held here, through another open
+    /// file) is taken neither by `take` nor by `take_seen`, and stays as it
+    /// was. The same row is taken once `live_until_ms` has passed, and by
+    /// the process that runs it itself.
+    #[tokio::test]
+    async fn app_006_589_a_live_hold_not_proved_gone_is_not_taken() {
+        let dir = tempfile::tempdir().expect("dir");
+        let journal = dir.path().join("journal.db");
+        let alive = crate::held::Held::beside(&journal)
+            .expect("a local held/")
+            .own("srv_0000000000000000000000000A", || None)
+            .expect("the holder's file, locked");
+        let clock = Arc::new(SetClock::default());
+        for case in ["alive", "passed", "own run"] {
+            let (store, suspensions) = keyed([6; 32]);
+            let suspensions = suspensions
+                .clocked(clock.clone())
+                .held_beside(Some(&journal));
+            clock.at(1_000);
+            let run_id = format!("run_{}", case.replace(' ', "_"));
+            let row = SuspendedRow {
+                live_until_ms: 50_000,
+                holder: Some(alive.clone()),
+                ..bare_row(&run_id)
+            };
+            store.put_suspended(&row).await.expect("put");
+            match case {
+                "alive" => {
+                    let taken = suspensions.take(&run_id, "apr_1").await.expect("take");
+                    assert!(taken.is_none(), "taken under a live holder");
+                    let seen = suspensions
+                        .take_seen(&run_id, "apr_1")
+                        .await
+                        .expect("take_seen");
+                    assert!(seen.is_none(), "taken under a live holder (take_seen)");
+                    assert_eq!(
+                        store.suspended(&run_id).await.expect("peek"),
+                        Some(row),
+                        "the row changed"
+                    );
+                }
+                "passed" => {
+                    clock.at(50_000);
+                    let taken = suspensions.take(&run_id, "apr_1").await.expect("take");
+                    assert!(taken.is_some(), "not taken past its live_until_ms");
+                }
+                _ => {
+                    let _running = suspensions.running_here(&run_id);
+                    let taken = suspensions
+                        .take_seen(&run_id, "apr_1")
+                        .await
+                        .expect("take_seen");
+                    assert!(taken.is_some(), "its own run not taken by the process");
+                }
+            }
+        }
+    }
+
     /// A stored run's row of `local`, whose state the sweep does not open.
     fn bare_row(run_id: &str) -> SuspendedRow {
         SuspendedRow {
