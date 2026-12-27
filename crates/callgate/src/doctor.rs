@@ -416,10 +416,6 @@ async fn type_check_pause(loaded: &Loaded) -> Option<callgate_journal::PauseSeen
         .filter(|pause| !pause.checked_since)
 }
 
-/// Notes `pause` on `check`, the sandbox check, at `now_ms` by the host's
-/// clock: what the record can support and no more (the ruling
-/// 8043458653). A warning, unless it fails already, with the fix, and the
-/// pause in `details`.
 /// A macOS before 15.4, where nothing bounds what a worker holds outside
 /// its memory limit (#584, the ruling 8128469216): what `doctor`'s sandbox
 /// check and `callgate check` each say once.
@@ -493,6 +489,10 @@ fn warn_unbounded_address_space(check: &mut Check, unbounded: &UnboundedAddressS
     }
 }
 
+/// Notes `pause` on `check`, the sandbox check, at `now_ms` by the host's
+/// clock: what the record can support and no more (the ruling
+/// 8043458653). A warning, unless it fails already, with the fix, and the
+/// pause in `details`.
 fn warn_type_check_pause(check: &mut Check, pause: &callgate_journal::PauseSeen, now_ms: u64) {
     let until = pause
         .until_ms
