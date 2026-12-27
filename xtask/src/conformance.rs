@@ -169,41 +169,36 @@ impl Drop for Serve {
 #[derive(Debug, PartialEq, Eq)]
 struct Built {
     callgate: PathBuf,
-    /// The schema worker `serve` starts (#347): today the one beside
-    /// `callgate`, where `serve` looks for it.
+    /// The schema worker `serve` starts (#347), given to it in
+    /// CALLGATE_SCHEMA_WORKER, so `serve` does not look beside `callgate`,
+    /// where an older build may have left one.
     schema_worker: PathBuf,
 }
 
 /// `callgate` as the suite runs it: in `dir`, with an empty environment
-/// but for `PATH` and `HOME`.
+/// but for `PATH`, `HOME`, and CALLGATE_SCHEMA_WORKER, the worker the
+/// suite's build made (the architect's finding on #639).
 fn callgate(built: &Built, dir: &Path) -> Command {
     let mut command = Command::new(&built.callgate);
     command
         .current_dir(dir)
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-        .env("HOME", dir);
+        .env("HOME", dir)
+        .env("CALLGATE_SCHEMA_WORKER", &built.schema_worker);
     command
 }
 
-/// Builds the binaries the suite runs with `cargo` in `root` (#631).
+/// Builds the binaries the suite runs, `callgate` and the schema worker
+/// `serve` starts, in one call of `cargo` in `root`, and their paths as
+/// cargo reports them (#631): `CARGO_TARGET_DIR` or `build.target-dir` can
+/// put the target directory outside the repository, and a fixed path there
+/// would run a stale build, or none. Either one missing from cargo's
+/// messages is an error. The diagnostics go to stderr as usual; the JSON
+/// messages are read from stdout, as the gate script reads them
+/// (scripts/phase2-gate.sh).
 fn build_binaries(cargo: &Path, root: &Path) -> Result<Built, String> {
-    let callgate = build_callgate(cargo, root)?;
-    let schema_worker = callgate.with_file_name("callgate-schema-worker");
-    Ok(Built {
-        callgate,
-        schema_worker,
-    })
-}
-
-/// Builds `callgate` with `cargo` in `root`, and the path of the binary
-/// it built, as cargo reports it (#631): `CARGO_TARGET_DIR` or
-/// `build.target-dir` can put the target directory outside the
-/// repository, and a fixed path there would run a stale build, or none.
-/// The diagnostics go to stderr as usual; the JSON messages are read from
-/// stdout, as the gate script reads them (scripts/phase2-gate.sh).
-fn build_callgate(cargo: &Path, root: &Path) -> Result<PathBuf, String> {
-    let what = "cargo build -p callgate-cli";
+    let what = "cargo build -p callgate-cli -p callgate-schema";
     let built = Command::new(cargo)
         .args([
             "build",
@@ -212,8 +207,12 @@ fn build_callgate(cargo: &Path, root: &Path) -> Result<PathBuf, String> {
             "--message-format=json-render-diagnostics",
             "-p",
             "callgate-cli",
+            "-p",
+            "callgate-schema",
             "--bin",
             "callgate",
+            "--bin",
+            "callgate-schema-worker",
         ])
         .current_dir(root)
         .stderr(Stdio::inherit())
@@ -222,8 +221,15 @@ fn build_callgate(cargo: &Path, root: &Path) -> Result<PathBuf, String> {
     if !built.status.success() {
         return Err(format!("{what} failed ({})", built.status));
     }
-    built_executable(&String::from_utf8_lossy(&built.stdout), "callgate")
-        .ok_or_else(|| format!("{what} did not say where it built callgate"))
+    let messages = String::from_utf8_lossy(&built.stdout);
+    let reported = |name: &str| {
+        built_executable(&messages, name)
+            .ok_or_else(|| format!("{what} did not say where it built {name}"))
+    };
+    Ok(Built {
+        callgate: reported("callgate")?,
+        schema_worker: reported("callgate-schema-worker")?,
+    })
 }
 
 /// The executable of binary target `name` in cargo's JSON messages (one
