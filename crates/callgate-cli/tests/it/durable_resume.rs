@@ -1835,7 +1835,11 @@ async fn app_006_589_a_killed_serves_script_run_resumes_at_the_first_resume_run(
     // (the reviewer's fifth case: sweep first, then resume, CONF-31's
     // order). Its lock ended with A, so the first `resume_run` after the
     // answer resumes the run, the clock still at `T1`, well before the old
-    // deadline. The refund is sent once.
+    // deadline. The refund is sent once. Before that, with no `serve`
+    // running (criterion 5; finding 3 of the tester's read 8113584578):
+    // `runs list` shows the run waiting for a resume, not `running`,
+    // `doctor` counts no interrupted run, and neither writes anything (the
+    // row's holds and A's file are as they were).
     let (expected, expected_calls) = uninterrupted(SEEDED, false).await;
     let setup = Setup::new("5m", false, "");
     let (approval, run_id) = killed_while_it_waits(&setup, &[]).await;
@@ -1844,6 +1848,23 @@ async fn app_006_589_a_killed_serves_script_run_resumes_at_the_first_resume_run(
         .holder
         .expect("the row names the serve that stored it");
     assert!(lock_file(&setup, &holder).exists(), "A made no lock file");
+    let before = holds_of(setup.path(), &run_id).await;
+    assert_eq!(setup.listed(&run_id)["status"], "waiting");
+    let doctor = setup.callgate(&["doctor", "--json", "--timeout", "10s"]);
+    assert!(
+        !doctor.stdout.contains("interrupted_runs"),
+        "doctor: {}",
+        doctor.stdout
+    );
+    assert_eq!(
+        holds_of(setup.path(), &run_id).await,
+        before,
+        "runs or doctor wrote the row"
+    );
+    assert!(
+        lock_file(&setup, &holder).exists(),
+        "runs or doctor removed A's file"
+    );
 
     let (child, client) = setup.serve(&[]).await;
     assert!(
@@ -2299,15 +2320,19 @@ async fn app_006_589_left_over_lock_files_go_at_start_a_bounded_number_and_never
     // #589, criterion 6 and case 6 of the tester's list: 70 lock files of
     // processes that are gone, named as a process's own are, and the file
     // of a live `serve` A whose run waits live. One start looks at no more
-    // than 64 files: it removes 63 or 64 of the 70, and keeps A's. A's run
-    // still answers `run_resuming` once approved. The next start removes
-    // the rest, and still keeps A's.
+    // than 64 files: it removes 63 or 64 of the 70, and keeps A's. The next
+    // start removes the rest, and still keeps A's. On Unix the file at A's
+    // name keeps its inode across both starts, and A, stopped (SIGSTOP) so
+    // that it cannot take the answer itself, still answers for its run
+    // once approved: another `serve`'s `resume_run` gets `run_resuming`
+    // and nothing is sent (finding 1 of the tester's read 8113584578;
+    // amendment 7 seen from outside).
     let setup = Setup::new("5m", false, "");
     let (a_child, a_client) = setup.serve(&[]).await;
     let peer = a_client.peer().clone();
     let started = tokio::spawn(async move { peer.call_tool(execute(SEEDED)).await });
     setup.approve_plan().await;
-    let (_approval, run_id) = setup.one_pending().await;
+    let (approval, run_id) = setup.one_pending().await;
     let a_file = format!(
         "{}.lock",
         holds_of(setup.path(), &run_id)
@@ -2319,6 +2344,15 @@ async fn app_006_589_left_over_lock_files_go_at_start_a_bounded_number_and_never
     for name in &planted {
         std::fs::write(setup.path().join("held").join(name), b"").expect("plant a file");
     }
+    #[cfg(unix)]
+    let inode = || {
+        use std::os::unix::fs::MetadataExt as _;
+        std::fs::symlink_metadata(setup.path().join("held").join(&a_file))
+            .expect("A's file")
+            .ino()
+    };
+    #[cfg(unix)]
+    let a_inode = inode();
     let left = |setup: &Setup| {
         let files = held_files(setup);
         planted.iter().filter(|name| files.contains(name)).count()
@@ -2337,6 +2371,22 @@ async fn app_006_589_left_over_lock_files_go_at_start_a_bounded_number_and_never
     stop(child, client).await;
     assert_eq!(left(&setup), 0, "the second start left files");
     assert!(held_files(&setup).contains(&a_file), "A's file was removed");
+    #[cfg(unix)]
+    {
+        assert_eq!(inode(), a_inode, "A's file was made again");
+        signal(a_child.id().expect("A's pid"), "STOP");
+        setup.approve(&approval);
+        let (child, client) = setup.serve(&[]).await;
+        let other = resume(&client, &run_id).await;
+        stop(child, client).await;
+        assert_eq!(
+            other["structuredContent"]["code"], "run_resuming",
+            "a live holder's run was taken after the sweeps: {other}"
+        );
+        assert_eq!(setup.received("refund"), 0, "sent beside A");
+    }
+    #[cfg(not(unix))]
+    let _ = approval;
     kill(a_child, a_client).await;
     started.abort();
 }
