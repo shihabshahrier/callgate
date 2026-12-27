@@ -2532,6 +2532,38 @@ mod tests {
         );
     }
 
+    /// `notices --check` also names a crate whose line above a text
+    /// changed while the text did not (the reviewer's finding 3 turned
+    /// sqlx-core's "holds no license file" into "holds no license text";
+    /// `--check` named no crate for it).
+    #[test]
+    fn exe_005_the_check_names_a_crate_whose_line_above_a_text_differs() {
+        let crates = [
+            krate(
+                "one",
+                "1.0.0",
+                "MIT",
+                vec![own("MIT", "LICENSE", "MIT one\n")],
+            ),
+            krate(
+                "two",
+                "1.0.0",
+                "MIT",
+                vec![own("MIT", "LICENSE", "MIT two\n")],
+            ),
+        ];
+        let committed = render(&crates);
+        let mut changed = crates.to_vec();
+        changed[1].texts[0].origin = Origin::Own {
+            path: "LICENSE-MIT".to_owned(),
+            clarified: false,
+        };
+        assert_eq!(
+            differing_crates(&committed, &render(&changed)),
+            ["two 1.0.0: what the file says of its texts differs"]
+        );
+    }
+
     /// #451, `notices --check`: a file that differs names the crates whose
     /// texts differ, not the whole file.
     #[test]
