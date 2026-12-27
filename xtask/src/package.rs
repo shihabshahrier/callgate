@@ -2533,6 +2533,29 @@ else:
     /// #451, ruling 5: a bare executable is never published, so `verify`
     /// refuses one (ELF, Mach-O, PE) and says it is not a publishable
     /// artifact.
+    /// #451, criterion 1: `package verify` fails the job when an artifact
+    /// lacks a file, and passes when every artifact holds its files, so a
+    /// release job's step stops before the upload.
+    #[test]
+    fn exe_005_verify_fails_the_command_when_an_artifact_lacks_a_file() {
+        let root = verify_root();
+        let dir = tempfile::tempdir().expect("an artifact directory");
+        let mut whole = Vec::new();
+        for kind in &KINDS {
+            let path = kind.write(root.path(), dir.path(), kind.at, &kind.required());
+            whole.push(path.display().to_string());
+        }
+        let whole: Vec<&str> = whole.iter().map(String::as_str).collect();
+        assert_eq!(verify(root.path(), &whole), ExitCode::SUCCESS);
+        let bare = dir.path().join("callgate");
+        fs::write(&bare, b"\x7fELF\x02\x01\x01\x00").expect("an executable");
+        let bare = bare.display().to_string();
+        let mut with_bare = whole.clone();
+        with_bare.push(&bare);
+        assert_eq!(verify(root.path(), &with_bare), ExitCode::FAILURE);
+        assert_eq!(verify(root.path(), &[bare.as_str()]), ExitCode::FAILURE);
+    }
+
     #[test]
     fn exe_005_verify_refuses_a_bare_executable() {
         let root = verify_root();
