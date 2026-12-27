@@ -68,6 +68,7 @@ mod protocol_version;
 #[cfg(target_os = "linux")]
 mod readme;
 mod redteam;
+mod refused_sites;
 mod renamed_parameters;
 mod repeated_key_paths;
 mod repeated_keys;
@@ -110,5 +111,6 @@ mod tools;
 mod typecheck;
 mod typecheck_confined;
 mod typecheck_valid;
+mod unreadable_requests;
 mod version;
 mod worker_paths;

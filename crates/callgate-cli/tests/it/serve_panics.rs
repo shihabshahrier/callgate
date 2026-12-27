@@ -668,7 +668,9 @@ async fn dx_001_a_health_check_that_panics_stops_its_server_and_says_so() {
     // server and says only that the task panicked, and the check counts as
     // failed: its server stops, and the next call starts it again. `serve`
     // goes on. The first check panics (`CALLGATE_TEST_PANIC_MEMBER=
-    // health-check`), with checks every 100 ms (`CALLGATE_TEST_HEALTH_MS`).
+    // health-check`), with checks every 1 s (`CALLGATE_TEST_HEALTH_MS`): the
+    // first check comes a second after the lease, which leaves the first
+    // call time to finish on a loaded runner (the tester's nit on #577).
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
     let dir = tempfile::tempdir().expect("dir");
@@ -679,7 +681,7 @@ async fn dx_001_a_health_check_that_panics_stops_its_server_and_says_so() {
     serve(&mut command, dir.path());
     command
         .env("CALLGATE_TEST_PANIC_MEMBER", "health-check")
-        .env("CALLGATE_TEST_HEALTH_MS", "100");
+        .env("CALLGATE_TEST_HEALTH_MS", "1000");
     let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

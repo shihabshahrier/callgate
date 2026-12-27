@@ -24,6 +24,12 @@
 //!
 //! Each for a plan's wait, a single call's and a batch's.
 //!
+//! The windows are met with a live short wait, [`LIVE_WAIT`] (#405): with
+//! one of 0 s, the call hands the client its `input_required` only once it
+//! has ended and its run's row is free, so no retry can come while the
+//! call is held in a window. With a live one, the client is handed its
+//! request at once, and the windows open when the short wait ends.
+//!
 //! #429 (criterion 4, and the architect's ruling there): the retry's wait
 //! for the call it took the answer of is bounded by `suspending_wait`,
 //! `[journal] write_timeout` + 5 s; past it, `run_resuming`. Its stage is
@@ -54,6 +60,14 @@ use crate::approval_flows::Setup as Keys;
 use crate::approval_mcp::{approve, code, input_required, once, retry, texts, the_request};
 
 const LIMIT: Duration = Duration::from_secs(60);
+
+/// The short wait of the tests that meet a call in a window: live, so the
+/// client is handed its request at once (#405; the architect's answer on
+/// #405, 8076976674). 2 s by the rule of #488: what a test needs before
+/// the short wait ends, the client's retry of a later request, comes
+/// within 1 s under a batch's load, and what it needs after it is held at a
+/// stage, not timed.
+const LIVE_WAIT: &str = "2s";
 
 /// A refund under the plan preview (APP-001) that asks again when it runs:
 /// in a loop of one, the approved plan does not bind it.
@@ -531,11 +545,11 @@ async fn stop(mut child: Child, client: RunningService<RoleClient, ClientConfig>
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_005_a_plan_approved_once_its_wait_gave_up_goes_on_and_asks_the_call() {
     // The plan's input request is handed to the first call, which answers
-    // `input_required` at once; its wait gives up past the 0 s short wait
+    // `input_required` at once; its wait gives up past its live short wait
     // and holds there (`past_wait`), the run stored, the call not yet
     // ended. The client's approving retry comes now: it is asked about the
     // run's call, the refund, once the plan's call has ended.
-    let setup = Setup::new("0s");
+    let setup = Setup::new(LIVE_WAIT);
     let (child, client) = setup.serve("past_wait").await;
     let plan = input_required(once(&client, execute(PLANNED)).await);
     let (message, state) = the_request(&plan);
@@ -573,7 +587,7 @@ async fn app_005_a_plan_approved_as_its_wait_found_it_over_is_taken_by_that_wait
     // run's call. (Were the wait to give up, the stored plan's retry would
     // reach the same answers and the same journal: for a plan, the tester
     // found no difference to assert, 7991328303 item 6.)
-    let setup = Setup::new("0s");
+    let setup = Setup::new(LIVE_WAIT);
     let (child, client) = setup.serve("wait_over,answer_taken").await;
     let plan = input_required(once(&client, execute(PLANNED)).await);
     let (_, state) = the_request(&plan);
@@ -608,10 +622,10 @@ async fn app_005_a_plan_approved_as_its_wait_found_it_over_is_taken_by_that_wait
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_005_a_call_approved_once_its_wait_gave_up_resumes_its_run() {
     // A script with no plan: its refund asks when it runs. The call's wait
-    // gives up past the 0 s short wait and holds (`past_wait`), the client
+    // gives up past its live short wait and holds (`past_wait`), the client
     // already asked. Its approving retry gets the run's result, the refund
     // made once, never `approval_pending`.
-    let setup = Setup::new("0s");
+    let setup = Setup::new(LIVE_WAIT);
     let (child, client) = setup.serve("past_wait").await;
     let asked = once(&client, execute(ONE_CALL)).await;
     let state = asked_the_call(asked, "the script's first call");
@@ -643,7 +657,7 @@ async fn app_005_a_call_approved_as_its_wait_found_it_over_is_taken_by_that_wait
     // stored and resumed, so it has no `suspended` record. Without that
     // read, the call stores its run and the retry resumes it, with the
     // same output.
-    let setup = Setup::new("0s");
+    let setup = Setup::new(LIVE_WAIT);
     let (child, client) = setup.serve("wait_over,answer_taken").await;
     let asked = once(&client, execute(ONE_CALL)).await;
     let state = asked_the_call(asked, "the script's first call");
@@ -681,12 +695,12 @@ async fn app_005_a_call_approved_as_its_wait_found_it_over_is_taken_by_that_wait
 async fn app_005_a_batch_answered_once_its_wait_gave_up_asks_its_next_request() {
     // A gather of two refunds asks once for each (K4 of the review of
     // #285); the client is handed the first. Its wait gives up past the
-    // 0 s short wait and holds (`past_wait`); the second's wait, once it
+    // live short wait and holds (`past_wait`); the second's wait, once it
     // is released, gives up at once, and the batch is stored waiting on
     // both. The retry that approved the first meanwhile is asked the
     // second, as a stored batch's retry is; approving that one runs the
     // batch.
-    let setup = Setup::new("0s");
+    let setup = Setup::new(LIVE_WAIT);
     let (child, client) = setup.serve("past_wait").await;
     let asked = once(&client, execute(BATCH)).await;
     let state = asked_the_call(asked, "the batch's first call");
@@ -723,7 +737,7 @@ async fn app_005_a_batch_answered_as_its_wait_found_it_over_is_taken_by_that_wai
     // and the batch goes on: the second request is handed to the retry.
     // (As for a plan, a wait that gave up instead reaches the same answers
     // and journal through the stored batch's retry.)
-    let setup = Setup::new("0s");
+    let setup = Setup::new(LIVE_WAIT);
     let (child, client) = setup.serve("wait_over,answer_taken").await;
     let asked = once(&client, execute(BATCH)).await;
     let state = asked_the_call(asked, "the batch's first call");
@@ -1002,7 +1016,7 @@ async fn app_005_a_refusal_in_the_window_ends_the_run_once_unreplayed(
     #[values("deny", "decline")] verdict: &str,
 ) {
     let what = format!("{verdict} at {window}, {asks:?}");
-    let setup = Setup::new("0s");
+    let setup = Setup::new(LIVE_WAIT);
     let (child, client, state, _) = at_window(&setup, window, asks).await;
     let refusing = sent(
         &client,
@@ -1036,7 +1050,10 @@ async fn app_005_another_channels_verdict_in_the_window_stands_over_the_retrys(
 ) {
     let (terminal, client_verdict) = verdicts;
     let what = format!("terminal {terminal}, retry {client_verdict}, at {window}, {asks:?}");
-    let setup = Setup::with("short_wait = \"0s\"\n", "[\"mcp\", \"terminal\"]");
+    let setup = Setup::with(
+        &format!("short_wait = {LIVE_WAIT:?}\n"),
+        "[\"mcp\", \"terminal\"]",
+    );
     let (child, client, state, _) = at_window(&setup, window, asks).await;
     let id = request_of(&state);
     let decided = setup.callgate(&["approvals", terminal, &id]);
@@ -1090,7 +1107,7 @@ async fn app_005_the_same_state_again_in_the_window_and_after_replays_nothing(
     #[values(Asks::Plan, Asks::Call, Asks::Batch)] asks: Asks,
 ) {
     let what = format!("the same state again at {window}, {asks:?}");
-    let setup = Setup::new("0s");
+    let setup = Setup::new(LIVE_WAIT);
     let (child, client, state, _) = at_window(&setup, window, asks).await;
     let first = sent(&client, retry(execute(asks.code()), &state, approve()));
     setup.decided(1, &what).await;
@@ -1121,8 +1138,10 @@ async fn app_005_the_same_state_again_in_the_window_and_after_replays_nothing(
     let [a, b] = answers;
     let (carried, other) = if carrier == 0 { (a, b) } else { (b, a) };
     // No text names a wait of 0 seconds (the architect on #396,
-    // 8006709357): with a 0 s short wait, a run that still runs answers
-    // `retry_after_ms` 0.
+    // 8006709357): with a 0 s short wait, a run that still ran answered
+    // `retry_after_ms` 0. Since #405 a client with a 0 s short wait is
+    // told only once its run is free, so the window is met with
+    // `LIVE_WAIT`; the check stays.
     if let CallToolResponse::Complete(result) = &other {
         let text = texts(result);
         assert!(!text.contains("in 0 seconds"), "{seen}");
@@ -1149,7 +1168,7 @@ async fn app_005_a_cancel_in_the_window_leaves_the_run_stored_and_pending(
     #[values(Asks::Plan, Asks::Call, Asks::Batch)] asks: Asks,
 ) {
     let what = format!("cancel at {window}, {asks:?}");
-    let setup = Setup::new("0s");
+    let setup = Setup::new(LIVE_WAIT);
     let (child, client, state, _) = at_window(&setup, window, asks).await;
     let cancelling = sent(
         &client,
@@ -1222,10 +1241,14 @@ const ONE_SECOND_WRITES: &str = "write_timeout = \"1s\"\n";
 /// `suspending_wait` with [`ONE_SECOND_WRITES`], in milliseconds.
 const SUSPENDING_WAIT_MS: u64 = 6_000;
 
-/// `svc` in code mode, asking through the MCP channel alone, with a 0 s
-/// short wait and [`ONE_SECOND_WRITES`].
+/// `svc` in code mode, asking through the MCP channel alone, with a live
+/// short wait ([`LIVE_WAIT`]) and [`ONE_SECOND_WRITES`].
 fn bounded() -> Setup {
-    Setup::with_journal("short_wait = \"0s\"\n", "[\"mcp\"]", ONE_SECOND_WRITES)
+    Setup::with_journal(
+        &format!("short_wait = {LIVE_WAIT:?}\n"),
+        "[\"mcp\"]",
+        ONE_SECOND_WRITES,
+    )
 }
 
 /// A complete answer's code, `details` and text.
@@ -1370,7 +1393,7 @@ async fn app_002_a_retry_waits_for_a_call_past_its_wait_at_most_the_suspending_w
     let (write_timeout, wait_ms) = writes;
     let what = format!("{asks:?}, write_timeout {write_timeout}");
     let setup = Setup::with_journal(
-        "short_wait = \"0s\"\n",
+        &format!("short_wait = {LIVE_WAIT:?}\n"),
         "[\"mcp\"]",
         &format!("write_timeout = {write_timeout:?}\n"),
     );
@@ -1551,7 +1574,7 @@ async fn app_002_the_next_retry_after_run_resuming_completes_the_run_once(
     // retry, as every other.
     let what = format!("{asks:?}, then {next:?}");
     let setup = Setup::with_journal(
-        "short_wait = \"0s\"\n",
+        &format!("short_wait = {LIVE_WAIT:?}\n"),
         "[\"mcp\", \"terminal\"]",
         ONE_SECOND_WRITES,
     );
@@ -1621,7 +1644,7 @@ async fn app_002_a_direct_calls_retry_waits_at_most_the_suspending_wait(
         Direct::Passthrough => (
             Setup::exposed_with(
                 "passthrough",
-                "short_wait = \"0s\"\n",
+                &format!("short_wait = {LIVE_WAIT:?}\n"),
                 "[\"mcp\"]",
                 ONE_SECOND_WRITES,
             ),
@@ -1692,7 +1715,7 @@ async fn app_002_a_deny_or_a_request_found_decided_is_bounded_too(
     // was denied.
     let what = format!("{asks:?}, {decides:?}");
     let setup = Setup::with_journal(
-        "short_wait = \"0s\"\n",
+        &format!("short_wait = {LIVE_WAIT:?}\n"),
         "[\"mcp\", \"terminal\"]",
         ONE_SECOND_WRITES,
     );
@@ -2059,7 +2082,7 @@ async fn app_005_a_direct_call_approved_in_each_window_is_sent_once(
     #[values("sent_out", "wait_over", "past_wait")] window: &str,
 ) {
     let what = format!("a direct call approved at {window}");
-    let setup = Setup::passthrough("0s");
+    let setup = Setup::passthrough(LIVE_WAIT);
     let (child, client) = setup.serve(stages(window)).await;
     let state = asked_the_call(once(&client, direct()).await, &what);
     setup.held(window, &what).await;
@@ -2091,7 +2114,7 @@ async fn app_005_a_direct_calls_same_state_again_in_the_window_and_after_sends_o
     #[values("sent_out", "wait_over", "past_wait")] window: &str,
 ) {
     let what = format!("a direct call's state again at {window}");
-    let setup = Setup::passthrough("0s");
+    let setup = Setup::passthrough(LIVE_WAIT);
     let (child, client) = setup.serve(window).await;
     let state = asked_the_call(once(&client, direct()).await, &what);
     setup.held(window, &what).await;

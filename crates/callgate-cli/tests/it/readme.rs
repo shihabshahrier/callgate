@@ -714,7 +714,7 @@ async fn quickstart_runs(mut machine: Machine) -> Machine {
                     }
                     let show = machine.json(&line, "callgate runs show");
                     let call = &show["calls"][0];
-                    if keys(&show) != ["calls", "output", "run"]
+                    if keys(&show) != ["calls", "chain", "output", "run"]
                         || call["tool"] != "github.list_issues"
                         || call["decision"]["verdict"] != "allow"
                         || call["decision"]["rules"] != json!(["read-issues"])
