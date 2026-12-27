@@ -2467,6 +2467,25 @@ async fn exe_003_doctor_warns_once_on_a_macos_that_cannot_bound_a_worker() {
     }
 }
 
+/// #584, the reviewer's finding 2 (8130507018): `doctor` starts its
+/// worker for the config's `memory_mb` and runs its script with that limit.
+/// At 512 MiB, above the default 256, the sandbox check must not fail: a
+/// worker started for the default would refuse the script's run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exe_003_doctor_starts_its_worker_for_the_configs_memory_limit() {
+    let setup = Setup::new().await;
+    setup.config(
+        &format!("{}\n{}", setup.svc(), setup.web()),
+        "[execute.limits]\nmemory_mb = 512\n\n[[rule]]\nid      = \"reads\"\ntools   = [\"svc.ping\", \"web.fetch\"]\nverdict = \"allow\"\n",
+    );
+    setup.wired();
+    let (run, checks) = setup.report(&[]);
+    let sandbox = check(&checks, "sandbox");
+    assert_ne!(sandbox["status"], "fail", "{sandbox}\n{}", run.stderr);
+    let message = sandbox["message"].as_str().unwrap_or_default();
+    assert!(message.contains("ran a script"), "{sandbox}");
+}
+
 /// #584, item 3 of the ruling 8128469216: `callgate check` says it once too,
 /// as a warning with the fix as its hint, on stderr and in `--json`; a
 /// warning alone leaves the config valid. From 15.4 it says nothing of it.

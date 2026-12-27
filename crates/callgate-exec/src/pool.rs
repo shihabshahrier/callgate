@@ -2436,4 +2436,65 @@ mod tests {
         assert_eq!(metrics.busy, 0, "{metrics:?}");
         assert!(metrics.last_start > Duration::ZERO, "{metrics:?}");
     }
+
+    /// #584, the reviewer's finding 2 (8130507018): a pool refuses a run
+    /// whose memory limit is above the one its workers were started for,
+    /// before it takes a worker. Without that, the worker would refuse the
+    /// `start` itself, and the host would count it as a broken worker. A run
+    /// at the limit runs on the same worker.
+    #[tokio::test]
+    async fn exe_003_a_run_above_the_pools_memory_limit_is_refused_before_a_worker_is_taken() {
+        const MIB: u64 = 1024 * 1024;
+        let root = tempfile::tempdir().expect("scratch root");
+        let sandbox = Sandbox::new(worker_path()).scratch_root(root.path());
+        let pool = WorkerPool::start_with(sandbox, PoolOptions::new(1).memory_mb(64))
+            .await
+            .expect("the pool");
+        let host = Host::default();
+        let above = Limits {
+            memory_bytes: 64 * MIB + 1,
+            ..DEFAULT_LIMITS
+        };
+        let refused = pool
+            .run(
+                RunRequest::new("run-1", Language::Python, "print(1)").limits(above),
+                &host,
+            )
+            .await;
+        assert!(
+            matches!(
+                refused,
+                Err(ExecError::MemoryAbovePool {
+                    memory_bytes,
+                    memory_mb: 64,
+                }) if memory_bytes == 64 * MIB + 1
+            ),
+            "{refused:?}"
+        );
+        let metrics = pool.metrics();
+        assert_eq!(
+            (
+                metrics.idle,
+                metrics.busy,
+                metrics.started,
+                metrics.killed_protocol
+            ),
+            (1, 0, 1, 0),
+            "no worker was taken or lost: {metrics:?}"
+        );
+
+        let at = Limits {
+            memory_bytes: 64 * MIB,
+            ..DEFAULT_LIMITS
+        };
+        let outcome = pool
+            .run(
+                RunRequest::new("run-2", Language::Python, "print(1)").limits(at),
+                &host,
+            )
+            .await
+            .expect("ran");
+        assert!(matches!(outcome, RunOutcome::Done { .. }), "{outcome:?}");
+        assert_eq!(pool.metrics().started, 1, "{:?}", pool.metrics());
+    }
 }

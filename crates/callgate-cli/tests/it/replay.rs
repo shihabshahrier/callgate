@@ -1479,6 +1479,21 @@ async fn jrn_005_the_replay_runs_under_every_recorded_limit(
     );
 }
 
+/// #584, the reviewer's finding 2 (8130507018): a replay starts its worker
+/// for the run's recorded `memory_mb`. A run recorded at 512 MiB, above the
+/// default, replays and matches once the config is back at the default: a
+/// worker started for the default would refuse the run.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exe_003_a_replay_starts_its_worker_for_the_runs_recorded_memory_limit() {
+    let setup = Setup::new("code", true, "memory_mb = 512", "");
+    let (run_id, output) = record(&setup, "print('at 512')\n").await;
+    assert_eq!(output, "at 512\n");
+    setup.write_config("code", true, "", "", true);
+    let (exit, document, said) = replay_json(&setup, &[], &run_id);
+    assert_eq!(exit, Some(0), "{said}");
+    assert_eq!(document["matched"], json!(true), "{said}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn jrn_005_a_prefix_of_two_runs_is_ambiguous_and_an_unknown_one_is_not_found() {
     let setup = Setup::new("code", true, "", "");
