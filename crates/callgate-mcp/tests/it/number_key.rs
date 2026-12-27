@@ -11,6 +11,9 @@ const KEY: &str = "$serde_json::private::Number";
 /// What every key serde_json keeps for itself starts with (the architect's
 /// ruling 8128717952): the rule is this prefix.
 const PREFIX: &str = "$serde_json::private::";
+/// How a key under the prefix that serde_json does not have is named: by the
+/// prefix, never by the rest, which is text of whoever wrote the key.
+const UNKNOWN: &str = "$serde_json::private::…";
 const RAW_VALUE: &str = "$serde_json::private::RawValue";
 
 /// `object` in a client's call, in a server's answer, and deep inside one.
@@ -70,10 +73,10 @@ fn tru_003_a_message_with_serde_jsons_number_key_is_refused() {
         (
             "a name serde_json may add",
             format!(r#"{{"a":1,"{PREFIX}Next":0}}"#),
-            PREFIX,
+            UNKNOWN,
         ),
-        ("a longer name", format!(r#"{{"{KEY}s":"12"}}"#), PREFIX),
-        ("the prefix alone", format!(r#"{{"{PREFIX}":0}}"#), PREFIX),
+        ("a longer name", format!(r#"{{"{KEY}s":"12"}}"#), UNKNOWN),
+        ("the prefix alone", format!(r#"{{"{PREFIX}":0}}"#), UNKNOWN),
     ] {
         for message in messages(&object) {
             match refusal(message.as_bytes()) {

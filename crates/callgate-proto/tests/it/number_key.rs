@@ -20,6 +20,9 @@ fn frame(payload: &str) -> Vec<u8> {
 /// What every key serde_json keeps for itself starts with (the architect's
 /// ruling 8128717952): the rule is this prefix.
 const PREFIX: &str = "$serde_json::private::";
+/// How a key under the prefix that serde_json does not have is named: by the
+/// prefix, never by the rest, which is text of whoever wrote the key.
+const UNKNOWN: &str = "$serde_json::private::…";
 const RAW_VALUE: &str = "$serde_json::private::RawValue";
 
 /// Each object that holds such a key, as JSON text, and what the refusal
@@ -63,10 +66,10 @@ fn objects() -> Vec<(&'static str, String, &'static str)> {
         (
             "a name serde_json may add",
             format!(r#"{{"a":1,"{PREFIX}Next":0}}"#),
-            PREFIX,
+            UNKNOWN,
         ),
-        ("a longer name", format!(r#"{{"{KEY}s":"12"}}"#), PREFIX),
-        ("the prefix alone", format!(r#"{{"{PREFIX}":0}}"#), PREFIX),
+        ("a longer name", format!(r#"{{"{KEY}s":"12"}}"#), UNKNOWN),
+        ("the prefix alone", format!(r#"{{"{PREFIX}":0}}"#), UNKNOWN),
     ]
 }
 

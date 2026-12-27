@@ -82,6 +82,7 @@ fn shop() -> Tools {
 #[case::first("shop.refund(note={'$serde_json::private::Number': '12', 'a': 1})")]
 #[case::not_first("shop.refund(note={'a': 1, '$serde_json::private::Number': 'x'})")]
 #[case::in_a_list("shop.refund(note=[1, ({'$serde_json::private::Number': 1},)])")]
+#[case::in_a_dict("shop.refund(note={'a': {'b': 1, '$serde_json::private::Number': '12'}})")]
 #[case::a_position("shop.refund({'$serde_json::private::Number': '12'})")]
 #[case::a_mapping("shop.refund(**{'$serde_json::private::Number': '12'})")]
 #[case::escaped("shop.refund(note={'\\x24serde_json::private::Number': '12'})")]
