@@ -53,6 +53,35 @@ pub(crate) fn patience(timeout: Duration) -> Duration {
     (timeout / 2).min(timeout.saturating_sub(RMCP_DISCOVER + HANDSHAKE))
 }
 
+/// Starts a stdio server's session on `transport`, whose start `timeout`
+/// bounds (the caller holds that limit): callgate's warm-up ([`Probe::warm`],
+/// for the [`patience`] the timeout allows), then rmcp's `Auto` lifecycle on
+/// the transport `wrap` makes of the probe. rmcp's error is boxed: it is
+/// large, and the caller only maps it.
+pub(crate) async fn start<T, W>(
+    transport: T,
+    timeout: Duration,
+    wrap: impl Fn(Probe<T>) -> W,
+) -> Result<
+    rmcp::service::RunningService<RoleClient, ClientConfig>,
+    Box<rmcp::service::ClientInitializeError>,
+>
+where
+    T: Transport<RoleClient>,
+    W: Transport<RoleClient> + 'static,
+    W::Error: std::error::Error + Send + Sync + 'static,
+{
+    use rmcp::ClientServiceExt as _;
+
+    let config = crate::connection::client_config();
+    let mut probe = Probe::new(transport);
+    probe.warm(&config, patience(timeout)).await;
+    config
+        .serve_with_lifecycle(wrap(probe), crate::connection::lifecycle())
+        .await
+        .map_err(Box::new)
+}
+
 /// Whether a response with id `answer` answers request `asked`, as rmcp
 /// pairs them: the same id, or a number given back as its decimal string.
 fn answers(asked: &RequestId, answer: &RequestId) -> bool {

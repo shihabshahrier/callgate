@@ -27,7 +27,7 @@ use crate::dispatcher::invalid_config;
 use crate::error::{DispatchError, bounded, init_error, quoted, unavailable};
 use crate::group::ProcessGroup;
 use crate::line::Oversized;
-use crate::probe::{Probe, patience};
+use crate::probe::Probe;
 use crate::progress::{Routes, Watched};
 use crate::server::{ServerConfig, Transport};
 use crate::stderr::LineRedactor;
@@ -521,19 +521,13 @@ async fn connect(
             // not lost to it. The patience leaves a server that ignores the
             // probe its fallback within the timeout, which bounds the whole
             // start (#300).
-            let config_for_client = client_config();
-            let mut probe = Probe::new(transport);
-            probe
-                .warm(&config_for_client, patience(config.timeout))
-                .await;
-            let transport = Watched {
+            crate::probe::start(transport, config.timeout, |probe| Watched {
                 inner: probe,
-                routes,
-                epoch,
-            };
-            config_for_client
-                .serve_with_lifecycle(transport, lifecycle())
-                .await
+                routes: Arc::clone(&routes),
+                epoch: Arc::clone(&epoch),
+            })
+            .await
+            .map_err(|error| *error)
         }
         Transport::Http { url, auth, headers } => {
             let mut transport_config = StreamableHttpClientTransportConfig::with_uri(url.as_str());
