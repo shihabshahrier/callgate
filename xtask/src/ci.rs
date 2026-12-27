@@ -884,6 +884,9 @@ mod tests {
     ];
 
     const RUNNER_SETUP: &[&str] = &[
+        // Each Linux job's measure of its own disk use (#534, criterion 7).
+        "bash .github/scripts/disk-use.sh start",
+        "bash .github/scripts/disk-use.sh report",
         "rustup toolchain install",
         "rustup toolchain install nightly-2026-10-31 --profile minimal",
         "cargo +nightly-2026-10-31 install --locked cargo-fuzz@0.13.2",
