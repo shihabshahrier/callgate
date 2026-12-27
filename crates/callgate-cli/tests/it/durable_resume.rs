@@ -2603,6 +2603,176 @@ async fn app_006_589_a_request_state_retry_claims_a_dead_holders_run_at_once() {
     sent_at_most_once(&setup, &run_id, "the retry").await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_589_two_finders_of_one_dead_claimer_one_takes_the_run() {
+    // #589, addition 1 of the architect's read 8113742521: the race of two
+    // finders for a claim's lease, where the row stays `taken = 1`, so only
+    // the claim's `claimer` and `lease_until_ms` in the `UPDATE` stop a
+    // second claim. `serve` A is killed under its claim, the refund sent
+    // and not answered. B and C both prove A gone and are held there
+    // (`hold:gone_proven`), then go on together. Exactly one takes the run
+    // (`unknown_outcome`), the other answers `run_resuming`, and the refund
+    // is not sent again.
+    let setup = Setup::with_scenario(&slow_refund(20_000), "0s");
+    let (approval, run_id) = suspended(&setup).await;
+    setup.approve(&approval);
+    let (child, client) = setup.serve(&[]).await;
+    let peer = client.peer().clone();
+    let id = run_id.clone();
+    tokio::spawn(async move {
+        peer.call_tool(
+            CallToolRequestParams::new("resume_run").with_arguments(object(json!({"run_id": id}))),
+        )
+        .await
+    });
+    wait_for("the refund at the server", || setup.received("refund") == 1).await;
+    kill(child, client).await;
+    assert_eq!(holds_of(setup.path(), &run_id).await.taken, 1);
+
+    let (b_hook, b_hold) = hold_hook(&setup, "b-hold", "gone_proven");
+    let (c_hook, c_hold) = hold_hook(&setup, "c-hold", "gone_proven");
+    let (b_child, b_client) = setup.serve(&[("CALLGATE_TEST_STORE", &b_hook)]).await;
+    let (c_child, c_client) = setup.serve(&[("CALLGATE_TEST_STORE", &c_hook)]).await;
+    let by_b = resume_as(&b_client, &run_id);
+    let by_c = resume_as(&c_client, &run_id);
+    let release = async {
+        until_file(&b_hold.join("gone_proven-held")).await;
+        until_file(&c_hold.join("gone_proven-held")).await;
+        std::fs::write(b_hold.join("gone_proven-release"), b"").expect("release B");
+        std::fs::write(c_hold.join("gone_proven-release"), b"").expect("release C");
+    };
+    let (b, c, ()) = tokio::join!(by_b, by_c, release);
+    stop(b_child, b_client).await;
+    stop(c_child, c_client).await;
+    let took = [&b, &c]
+        .into_iter()
+        .filter(|answer| answer.to_string().contains("unknown_outcome"))
+        .count();
+    let resuming = [&b, &c]
+        .into_iter()
+        .filter(|answer| answer["structuredContent"]["code"] == "run_resuming")
+        .count();
+    assert_eq!(
+        (took, resuming),
+        (1, 1),
+        "not one take and one run_resuming:\nB: {b}\nC: {c}"
+    );
+    assert_eq!(setup.received("refund"), 1, "the refund was sent again");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_589_a_serve_with_no_lock_file_says_so_once() {
+    // #589, point 3 of the architect's amendments and addition 4 of the
+    // read 8113742521: a `serve` that makes no lock file (its check says
+    // the file system is not local, or it has no unique name) starts, and
+    // says once in its log that the runs it holds are freed by time alone.
+    for value in ["not-local", "no-random"] {
+        let setup = Setup::new("5m", false, "");
+        let log = setup.path().join("serve.log");
+        let (child, client) = setup
+            .serve_logged(&[("CALLGATE_TEST_HELD", value)], &log)
+            .await;
+        stop(child, client).await;
+        let text = std::fs::read_to_string(&log).expect("serve's log");
+        assert_eq!(
+            text.matches("no lock file for this process").count(),
+            1,
+            "{value}: {text}"
+        );
+        assert!(held_files(&setup).is_empty(), "{value}: a file was made");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_589_a_run_stored_again_by_its_taker_names_its_taker() {
+    // #589, finding 2 of the reviewer's read 8113777294: `serve` A is
+    // killed while [`TWO_APPROVALS`] waits live at its first ask, and the
+    // request is approved. B takes the run over at once, goes on, and waits
+    // live at the second ask: its row is stored again by B (`put_row_on`'s
+    // second branch), with `holder` written beside `live_until_ms`, so it
+    // names B, whose file is there, and no longer A. On Unix, B is then
+    // stopped (SIGSTOP) and the second request approved: a third `serve`
+    // still finds B alive, answers `run_resuming`, and sends nothing more.
+    let setup = Setup::new("5m", false, "");
+    let (child, client) = setup.serve(&[]).await;
+    let peer = client.peer().clone();
+    let started = tokio::spawn(async move { peer.call_tool(execute(TWO_APPROVALS)).await });
+    setup.approve_plan().await;
+    let (first, run_id) = setup.one_pending().await;
+    let a = holds_of(setup.path(), &run_id)
+        .await
+        .holder
+        .expect("A's row names A");
+    kill(child, client).await;
+    started.abort();
+    setup.approve(&first);
+
+    let (b_child, b_client) = setup.serve(&[]).await;
+    let peer = b_client.peer().clone();
+    let id = run_id.clone();
+    let by_b = tokio::spawn(async move {
+        peer.call_tool(
+            CallToolRequestParams::new("resume_run").with_arguments(object(json!({"run_id": id}))),
+        )
+        .await
+    });
+    let (second, again) = setup.one_pending().await;
+    assert_eq!(again, run_id, "the second request is another run's");
+    assert_ne!(second, first, "the second request is the first");
+    let holds = holds_of(setup.path(), &run_id).await;
+    let b = holds.holder.clone().expect("B's row names B");
+    assert_ne!(b, a, "the row stored again still names A: {holds:?}");
+    assert!(lock_file(&setup, &b).exists(), "B has no lock file");
+    #[cfg(unix)]
+    {
+        let pid = b_child.id().expect("B's pid");
+        signal(pid, "STOP");
+        setup.approve(&second);
+        let (child, client) = setup.serve(&[]).await;
+        let other = resume(&client, &run_id).await;
+        stop(child, client).await;
+        assert_eq!(
+            other["structuredContent"]["code"], "run_resuming",
+            "a live taker's run was taken: {other}"
+        );
+        assert_eq!(setup.received("refund"), 1, "the second refund was sent");
+    }
+    #[cfg(not(unix))]
+    let _ = second;
+    by_b.abort();
+    kill(b_child, b_client).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_589_a_serve_that_ends_without_releasing_its_run_leaves_it_free_at_once() {
+    // #589, finding 3 of the reviewer's read 8113777294, ruled in
+    // 8113791937: `serve` A ends in order (SIGTERM) while the run waits
+    // live, and the write that releases the run fails
+    // (`CALLGATE_TEST_STORE=fail:release`), so the row keeps A's deadline.
+    // A process that has ended cannot be running the run, however it
+    // ended: its lock ended with it, and the next `serve` resumes the run
+    // at the first `resume_run` after the answer, the refund once.
+    let setup = Setup::new("5m", false, "");
+    let log = setup.path().join("serve-1.log");
+    let (child, client) = setup
+        .serve_logged(&[("CALLGATE_TEST_STORE", "fail:release")], &log)
+        .await;
+    let peer = client.peer().clone();
+    let started = tokio::spawn(async move { peer.call_tool(execute(SEEDED)).await });
+    setup.approve_plan().await;
+    let (approval, run_id) = setup.one_pending().await;
+    stop_in_order(child, client, Stop::Sigterm).await;
+    started.abort();
+
+    let (child, client) = setup.serve(&[]).await;
+    setup.approve(&approval);
+    deadline_within_the_hour(&setup, &run_id).await;
+    let resumed = resume_after_kill(&client, &run_id).await;
+    stop(child, client).await;
+    assert_ne!(resumed["isError"], json!(true), "{resumed}");
+    assert_eq!(setup.received("refund"), 1, "the refund");
+}
+
 // --- #383: a stored run that its process stopped is free at once ---------------------------
 
 /// How a test stops `serve` in order (#383, criterion 1).
