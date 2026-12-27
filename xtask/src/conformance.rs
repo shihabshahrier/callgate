@@ -174,23 +174,49 @@ impl Drop for Serve {
 }
 
 /// Builds `callgate` with `cargo` in `root`, and the path of the binary
-/// the suite then runs.
+/// it built, as cargo reports it (#631): `CARGO_TARGET_DIR` or
+/// `build.target-dir` can put the target directory outside the
+/// repository, and a fixed path there would run a stale build, or none.
+/// The diagnostics go to stderr as usual; the JSON messages are read from
+/// stdout, as the gate script reads them (scripts/phase2-gate.sh).
 fn build_callgate(cargo: &Path, root: &Path) -> Result<PathBuf, String> {
-    step(
-        Command::new(cargo)
-            .args([
-                "build",
-                "--quiet",
-                "--locked",
-                "-p",
-                "callgate-cli",
-                "--bin",
-                "callgate",
-            ])
-            .current_dir(root),
-        "cargo build -p callgate-cli",
-    )?;
-    Ok(root.join("target/debug/callgate"))
+    let what = "cargo build -p callgate-cli";
+    let built = Command::new(cargo)
+        .args([
+            "build",
+            "--quiet",
+            "--locked",
+            "--message-format=json-render-diagnostics",
+            "-p",
+            "callgate-cli",
+            "--bin",
+            "callgate",
+        ])
+        .current_dir(root)
+        .stderr(Stdio::inherit())
+        .output()
+        .map_err(|e| format!("{what}: {e}"))?;
+    if !built.status.success() {
+        return Err(format!("{what} failed ({})", built.status));
+    }
+    built_executable(&String::from_utf8_lossy(&built.stdout), "callgate")
+        .ok_or_else(|| format!("{what} did not say where it built callgate"))
+}
+
+/// The executable of binary target `name` in cargo's JSON messages (one
+/// object per line, `compiler-artifact` with `executable`).
+fn built_executable(messages: &str, name: &str) -> Option<PathBuf> {
+    messages
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|message| message["reason"] == "compiler-artifact")
+        .filter(|message| message["target"]["name"] == name)
+        .filter(|message| {
+            message["target"]["kind"]
+                .as_array()
+                .is_some_and(|kinds| kinds.iter().any(|kind| kind == "bin"))
+        })
+        .find_map(|message| message["executable"].as_str().map(PathBuf::from))
 }
 
 fn step(command: &mut Command, what: &str) -> Result<(), String> {
