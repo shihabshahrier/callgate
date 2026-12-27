@@ -211,3 +211,81 @@ fn which(program: &str) -> Result<PathBuf, String> {
         .find(|candidate| candidate.is_file())
         .ok_or_else(|| format!("{program} is not on PATH (Node.js 20 or later is needed)"))
 }
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use super::*;
+
+    /// A stand-in for cargo. Asked for JSON messages
+    /// (`--message-format=json…`), it says, as cargo does, that it built
+    /// `callgate` at `built`, and makes that file; asked for none, it prints
+    /// nothing, as a `--quiet` build does. With `says_nothing`, it builds
+    /// `built` and reports no artifact at all.
+    fn fake_cargo(dir: &Path, built: &Path, says_nothing: bool) -> PathBuf {
+        let cargo = dir.join("cargo");
+        let artifact = serde_json::json!({
+            "reason": "compiler-artifact",
+            "package_id": "path+file:///repo/crates/callgate-cli#callgate-cli@0.0.1",
+            "target": {"kind": ["bin"], "crate_types": ["bin"], "name": "callgate"},
+            "executable": built,
+            "fresh": false,
+        });
+        let finished = serde_json::json!({"reason": "build-finished", "success": true});
+        let said = if says_nothing {
+            format!("printf '%s\\n' '{finished}'")
+        } else {
+            format!("printf '%s\\n' '{artifact}' '{finished}'")
+        };
+        let script = format!(
+            "#!/bin/sh\nmkdir -p '{dir}'\nprintf 'built\\n' > '{built}'\n\
+             for arg in \"$@\"; do case \"$arg\" in --message-format=json*) {said} ;; esac; done\n",
+            dir = built.parent().expect("a directory").display(),
+            built = built.display(),
+        );
+        std::fs::write(&cargo, script).expect("write the stand-in");
+        std::fs::set_permissions(&cargo, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        cargo
+    }
+
+    #[test]
+    fn ops_631_a_target_directory_outside_the_repository_is_where_callgate_runs_from() {
+        // #631, row 1: CARGO_TARGET_DIR outside the repository, and no
+        // `target/debug/callgate` in it. The suite runs the binary cargo
+        // says it built.
+        let tmp = tempfile::tempdir().expect("dir");
+        let root = tmp.path().join("repo");
+        std::fs::create_dir_all(&root).expect("the repository");
+        let built = tmp.path().join("elsewhere/debug/callgate");
+        let cargo = fake_cargo(tmp.path(), &built, false);
+        assert_eq!(build_callgate(&cargo, &root), Ok(built));
+    }
+
+    #[test]
+    fn ops_631_a_stale_callgate_in_the_repository_is_not_what_runs() {
+        // #631, row 2: an older build left `target/debug/callgate` in the
+        // repository; the suite still runs the binary this build made.
+        let tmp = tempfile::tempdir().expect("dir");
+        let root = tmp.path().join("repo");
+        std::fs::create_dir_all(root.join("target/debug")).expect("the repository");
+        std::fs::write(root.join("target/debug/callgate"), "stale\n").expect("a stale binary");
+        let built = tmp.path().join("elsewhere/debug/callgate");
+        let cargo = fake_cargo(tmp.path(), &built, false);
+        assert_eq!(build_callgate(&cargo, &root), Ok(built));
+    }
+
+    #[test]
+    fn ops_631_a_build_that_names_no_callgate_runs_nothing() {
+        // A build whose messages name no `callgate` binary is an error, not
+        // a fall back to a fixed path, where a stale one may be.
+        let tmp = tempfile::tempdir().expect("dir");
+        let root = tmp.path().join("repo");
+        std::fs::create_dir_all(root.join("target/debug")).expect("the repository");
+        std::fs::write(root.join("target/debug/callgate"), "stale\n").expect("a stale binary");
+        let built = tmp.path().join("elsewhere/debug/callgate");
+        let cargo = fake_cargo(tmp.path(), &built, true);
+        let error = build_callgate(&cargo, &root).expect_err("no callgate named");
+        assert!(error.contains("callgate"), "{error}");
+    }
+}
