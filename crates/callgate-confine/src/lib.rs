@@ -342,17 +342,20 @@ mod tests {
     /// self-check. An older release gets none, which is today's behaviour
     /// there. A string that does not parse stops the process, so that a
     /// wrong guess never sets the limit where an exec under it can panic
-    /// the kernel. The rule is a plain function, so this runs everywhere.
+    /// the kernel. `24.10.0` and `9.8.0` sort otherwise as text than as
+    /// numbers, so a rule that compared text fails on them (the tester's
+    /// nit on `d9d2189b`). The rule is a plain function, so this runs
+    /// everywhere.
     #[test]
     fn exe_003_the_macos_address_space_limit_goes_by_the_kernel_release() {
-        for release in ["24.4.0", "24.6.0", "25.0.0", "27.0.0"] {
+        for release in ["24.4.0", "24.6.0", "24.10.0", "25.0.0", "27.0.0"] {
             assert_eq!(
                 address_space_rule(release),
                 Some(AddressSpaceRule::Bounded),
                 "{release:?}"
             );
         }
-        for release in ["24.3.0", "23.6.0", "22.1.0", "21.6.0"] {
+        for release in ["24.3.0", "23.6.0", "22.1.0", "21.6.0", "9.8.0"] {
             assert_eq!(
                 address_space_rule(release),
                 Some(AddressSpaceRule::Unbounded),
