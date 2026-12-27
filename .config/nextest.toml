@@ -47,8 +47,9 @@ include = [
 
 [profile.release-depth]
 # The plan's and the worker's depth and token tests (#567, criterion 5), for
-# `cargo nextest run --release --profile release-depth` in the nightly: the
-# stack a parse needs differs by profile, and the test job builds debug only.
+# `cargo nextest run --release --profile release-depth` in ci.yml's
+# release-depth job and in the nightly: the stack a parse needs differs by
+# profile, and the test job builds debug only.
 default-filter = '(package(callgate-catalog) & test(/^plan::(depth_tests|token_tests)::/)) | (package(callgate-worker) & test(/^gather::tests::exe_003_/))'
 slow-timeout = { period = "60s", terminate-after = 10 }
 

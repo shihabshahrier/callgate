@@ -11,9 +11,10 @@
 # Jobs at once (#534, criterion 8): the first stage is the 11 jobs that need
 # nothing. The shards wait for `build` and every first-stage job but `clippy`
 # and `fuzz-build`, so at most those 2 and the 12 shards run together. `pass`
-# waits for all of them, and the platforms (main and dispatch only) wait for
-# `pass`. So a pass never runs more than 14 jobs at once, and two passes fit
-# in the account's 40 (testing.md, "CI on GitHub's runners").
+# waits for all of them, and the platforms and release-depth (main and
+# dispatch only) wait for `pass`. So a pass never runs more than 14 jobs at
+# once, and two passes fit in the account's 40 (testing.md, "CI on GitHub's
+# runners").
 #
 # Who gets a pass: every pull request, drafts too, on each push. A pull request
 # from a fork runs only after a maintainer approves its run (a repository
@@ -701,3 +702,34 @@ jobs:
       - name: The real OS keychain (macOS)
         if: runner.os == 'macOS'
         run: cargo nextest run -p callgate-secrets --run-ignored only -E 'test(real_keychain)'
+
+  # #567, criterion 5: the plan's and the worker's depth and token tests in a
+  # release build, whose stack for a parse differs from debug's (the pass
+  # builds debug only). On pushes to main and on a dispatch, after the pass
+  # like the platforms, so it never adds to a pass's jobs at once. The same
+  # command as the nightly's "release depth" step.
+  release-depth:
+    needs: [pass]
+    if: ${{ !cancelled() && github.event_name != 'pull_request' }}
+    name: release-depth
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Measure the disk use from here (#534)
+        run: bash .github/scripts/disk-use.sh start
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2.91.2
+        with:
+          tool: cargo-nextest@0.9.149
+          fallback: none
+      - name: The depth and token tests in release
+        run: cargo nextest run --release --locked --profile release-depth
+      - name: Peak disk use
+        if: always()
+        run: bash .github/scripts/disk-use.sh report
