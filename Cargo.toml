@@ -136,9 +136,10 @@ monty-type-checking = { version = "=1.7.0", default-features = false }
 salsa = { version = "=0.28.5", default-features = false }
 salsa-macros = "=0.28.5"
 salsa-macro-rules = "=0.28.5"
-# The type checker's own stack, of a named size, on its main thread and
-# allocated before it is confined (ruling 8044945570 on #251). Already in
-# the lockfile, through the parser's `stacker` feature.
+# A stack of a named size on a confined process's main thread, allocated
+# before it is confined: the worker's (#495) and the type checker's (ruling
+# 8044945570 on #251). Already in the lockfile, through the parser's
+# `stacker` feature.
 stacker = "0.1.25"
 # Integers of any size between JSON and the interpreter (the worker).
 num-bigint = "0.4.8"
