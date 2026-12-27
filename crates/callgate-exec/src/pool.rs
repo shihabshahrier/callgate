@@ -2796,4 +2796,109 @@ mod tests {
             "{outcome:?}"
         );
     }
+
+    /// The tester's finding 2 on `30699974` (8131400996), condition 2 of
+    /// the ruling 8130567338: the wait for a place is inside the give-up. A
+    /// pool of one whose worker is checked out and held: a resumed run
+    /// whose give-up comes 200 ms later returns no outcome while the place
+    /// is still held, and starts no worker. A source that checked the
+    /// give-up once and then waited would not end within 10 s.
+    #[tokio::test]
+    async fn exe_003_a_resumed_run_gives_up_while_it_waits_for_a_place() {
+        const MIB: u64 = 1024 * 1024;
+        let root = tempfile::tempdir().expect("scratch root");
+        let sandbox = Sandbox::new(worker_path()).scratch_root(root.path());
+        let pool = WorkerPool::start_with(sandbox, PoolOptions::new(1).memory_mb(64))
+            .await
+            .expect("the pool");
+        let taken = pool.checkout().await.expect("the place");
+        let own = Limits {
+            memory_bytes: 96 * MIB,
+            ..DEFAULT_LIMITS
+        };
+        let began = Instant::now();
+        let given_up = tokio::time::timeout(
+            Duration::from_secs(10),
+            pool.run_resumed_started_by(
+                RunRequest::new("run-1", Language::Python, "print(1)").limits(own),
+                &Host::default(),
+                tokio::time::sleep(Duration::from_millis(200)),
+            ),
+        )
+        .await
+        .expect("it gave up within 10 s");
+        assert!(matches!(given_up, Ok(None)), "{given_up:?}");
+        assert!(began.elapsed() >= Duration::from_millis(200));
+        let metrics = pool.metrics();
+        assert_eq!(
+            (metrics.idle, metrics.busy, metrics.started),
+            (0, 1, 1),
+            "{metrics:?}"
+        );
+        drop(taken);
+        let metrics = pool.metrics();
+        assert_eq!(
+            (metrics.idle, metrics.busy, metrics.started),
+            (1, 0, 1),
+            "{metrics:?}"
+        );
+    }
+
+    /// The tester's finding 2 on `30699974` (8131400996), its second half:
+    /// the worker's start is inside the give-up too. Workers start through
+    /// a wrapper that waits 5 s before it runs the real worker whenever
+    /// the limit is not the pool's 64. A give-up 300 ms in returns no
+    /// outcome well before the 5 s, the half-started worker goes with it
+    /// (`kill_on_drop`), and the place keeps its ordinary worker: no other
+    /// started. Linux, where a worker is started as itself.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn exe_003_a_resumed_run_gives_up_while_its_worker_starts() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        const MIB: u64 = 1024 * 1024;
+        let root = tempfile::tempdir().expect("scratch root");
+        let wrapper = root.path().join("slow-worker");
+        std::fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/sh\nif [ \"$2\" != 64 ]; then /bin/sleep 5; fi\nexec '{}' \"$@\"\n",
+                worker_path().display()
+            ),
+        )
+        .expect("the wrapper");
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755))
+            .expect("its mode");
+        let sandbox = Sandbox::new(wrapper).scratch_root(root.path());
+        let pool = WorkerPool::start_with(sandbox, PoolOptions::new(1).memory_mb(64))
+            .await
+            .expect("the pool");
+        let own = Limits {
+            memory_bytes: 96 * MIB,
+            ..DEFAULT_LIMITS
+        };
+        let began = Instant::now();
+        let given_up = tokio::time::timeout(
+            Duration::from_secs(10),
+            pool.run_resumed_started_by(
+                RunRequest::new("run-1", Language::Python, "print(1)").limits(own),
+                &Host::default(),
+                tokio::time::sleep(Duration::from_millis(300)),
+            ),
+        )
+        .await
+        .expect("it gave up within 10 s");
+        assert!(matches!(given_up, Ok(None)), "{given_up:?}");
+        assert!(
+            began.elapsed() < Duration::from_secs(4),
+            "{:?}",
+            began.elapsed()
+        );
+        let metrics = pool.metrics();
+        assert_eq!(
+            (metrics.idle, metrics.busy, metrics.started),
+            (1, 0, 1),
+            "{metrics:?}"
+        );
+    }
 }
