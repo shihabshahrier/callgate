@@ -934,3 +934,85 @@ async fn dx_001_a_worker_that_ignores_sigterm_ends_with_a_panic_on_main() {
         ended.stderr()
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dx_001_a_worker_mid_run_ends_when_serve_exits_on_a_closed_stderr() {
+    // Point 2 of the architect's read of #610 (8128678772): a write to a
+    // closed stdout or stderr is a third exit that runs no stop
+    // (`output::failed`, exit 141). The client's stderr is closed from the
+    // start, which `serve`'s logs survive (#161); the client's script loops;
+    // once a worker is busy, the sweep's loop panics (it waits for the file
+    // `CALLGATE_TEST_PANIC_AFTER` names), and `serve` writes its line on the
+    // closed stderr and exits 141. The busy worker is not running 2 s later.
+    let dir = tempfile::tempdir().expect("dir");
+    keyed_with(dir.path(), "");
+    let busy = dir.path().join("busy.pid");
+    let (reader, writer) = std::io::pipe().expect("a pipe");
+    drop(reader);
+    let mut command = Command::new(env!("CARGO_BIN_EXE_callgate"));
+    command.args(["serve", "--stdio"]);
+    serve(&mut command, dir.path());
+    command
+        .envs(KEYS)
+        .env("CALLGATE_TEST_STORE", "panic:sweep-loop")
+        .env("CALLGATE_TEST_PANIC_AFTER", &busy);
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::from(writer))
+        .kill_on_drop(true)
+        .spawn()
+        .expect("start serve");
+    let pid = child.id().expect("serve's pid");
+    let mut stdin = child.stdin.take().expect("stdin");
+    for message in calling("execute_code", json!({"code": "while True:\n    pass\n"})) {
+        tokio::io::AsyncWriteExt::write_all(&mut stdin, format!("{message}\n").as_bytes())
+            .await
+            .expect("write a message");
+    }
+    let watching = tokio::spawn(busy_worker(
+        dir.path().canonicalize().expect("the dir's path"),
+        busy.clone(),
+    ));
+    let began = Instant::now();
+    let mut started = BTreeMap::new();
+    let status = loop {
+        started.extend(descendants(pid));
+        match tokio::time::timeout(Duration::from_millis(20), child.wait()).await {
+            Ok(status) => break status.expect("wait"),
+            Err(_) => assert!(
+                began.elapsed() < Duration::from_secs(90),
+                "serve did not end within 90 s"
+            ),
+        }
+    };
+    let worker = watching.await.expect("the watcher");
+    let at = Instant::now();
+    let mut left: Vec<u32> = started.keys().copied().collect();
+    while !left.is_empty() && at.elapsed() < Duration::from_secs(2) {
+        left.retain(|pid| stat(*pid).is_some_and(|(_, since)| since == started[pid]));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    left.retain(|pid| stat(*pid).is_some_and(|(_, since)| since == started[pid]));
+    // A failure leaves nothing behind.
+    for pid in &left {
+        let _ = std::process::Command::new("kill")
+            .args(["-s", "KILL", "--", &pid.to_string()])
+            .status();
+    }
+    drop(stdin);
+    assert_eq!(
+        status.code(),
+        Some(141),
+        "serve did not exit on its closed stderr"
+    );
+    let worker = worker.expect("no worker ran the script for 0.3 s of CPU within 60 s");
+    assert!(
+        started.contains_key(&worker),
+        "the busy worker {worker} was not seen running: {started:?}"
+    );
+    assert!(
+        left.is_empty(),
+        "still running 2 s after serve ended: {left:?} (the busy worker: {worker})"
+    );
+}

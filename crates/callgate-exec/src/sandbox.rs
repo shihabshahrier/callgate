@@ -1338,16 +1338,22 @@ exit 3
     }
 
     // ---- the registry of children (#385, criterion 4) ---------------------------------
+    // On plain commands (`/bin/sh -c`), so they run on every Unix, macOS
+    // too (point 5 of the architect's read of #610, 8128678772): `Owned::spawn`
+    // enters any child, and needs no sandbox for that.
 
-    /// A sandbox whose worker is the shell script `script`, in `dir`.
-    #[cfg(target_os = "linux")]
-    fn scripted(dir: &Path, script: &str) -> Sandbox {
-        use std::os::unix::fs::PermissionsExt;
-
-        let worker = dir.join("callgate-worker");
-        std::fs::write(&worker, format!("#!/bin/sh\n{script}\n")).expect("worker");
-        std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-        Sandbox::new(worker)
+    /// A child of `/bin/sh -c <script>`, its pipes piped, owned as the
+    /// executor owns a worker.
+    #[cfg(unix)]
+    fn owned(script: &str) -> Owned {
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", script])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        Owned::spawn(&mut command).expect("spawn")
     }
 
     /// Whether `pid` is in the registry the exit's kill reads.
@@ -1366,39 +1372,41 @@ exit 3
             .count()
     }
 
-    #[cfg(target_os = "linux")]
+    /// Waits until `done` holds, at most `limit`, and says `what` if not.
+    async fn until(what: &str, limit: Duration, mut done: impl FnMut() -> bool) {
+        let began = std::time::Instant::now();
+        while !done() {
+            assert!(began.elapsed() < limit, "{what} within {limit:?}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
-    async fn dx_001_a_started_child_is_entered_until_it_is_dropped() {
-        // Item 1 of the design note (8109879593): a child enters right after
-        // its spawn. Condition 2 of 8109934029: the owner type's drop leaves,
-        // before tokio's `kill_on_drop` ends and reaps it.
-        let dir = tempfile::tempdir().expect("dir");
-        let started = scripted(dir.path(), "exec sleep 30")
-            .start()
-            .expect("start");
-        let pid = started.child.id().expect("pid");
-        assert!(entered(pid), "a started child is not entered");
-        drop(started);
+    async fn dx_001_a_spawned_child_is_entered_until_it_is_dropped() {
+        // Item 1 of the design note (8109879593): a child enters with its
+        // spawn. Condition 2 of 8109934029: the drop leaves, before tokio's
+        // `kill_on_drop` ends and reaps it.
+        let child = owned("exec sleep 30");
+        let pid = child.id().expect("pid");
+        assert!(entered(pid), "a spawned child is not entered");
+        drop(child);
         assert!(!entered(pid), "a dropped child is still entered");
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     #[tokio::test]
     async fn dx_001_is_alive_keeps_a_running_child_and_leaves_one_that_exited() {
         // Condition 2: `is_alive` leaves, `try_wait`s (which reaps a child
         // that has exited), and enters again only a child that still runs.
-        let dir = tempfile::tempdir().expect("dir");
-        let mut running = scripted(dir.path(), "exec sleep 30")
-            .start()
-            .expect("start");
-        let pid = running.child.id().expect("pid");
-        assert!(running.child.is_alive());
+        let mut running = owned("exec sleep 30");
+        let pid = running.id().expect("pid");
+        assert!(running.is_alive());
         assert!(entered(pid), "a running child left on a probe");
-        let other = tempfile::tempdir().expect("dir");
-        let mut exiting = scripted(other.path(), "exit 0").start().expect("start");
-        let gone = exiting.child.id().expect("pid");
+        let mut exiting = owned("exit 0");
+        let gone = exiting.id().expect("pid");
         let began = std::time::Instant::now();
-        while exiting.child.is_alive() {
+        while exiting.is_alive() {
             assert!(
                 began.elapsed() < Duration::from_secs(10),
                 "the child never exited"
@@ -1409,99 +1417,159 @@ exit 3
         assert!(entered(pid), "the running child left meanwhile");
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     #[tokio::test]
     async fn dx_001_a_killed_child_has_left() {
         // Condition 2: the kill leaves first, then kills and reaps.
-        let dir = tempfile::tempdir().expect("dir");
-        let mut started = scripted(dir.path(), "exec sleep 30")
-            .start()
-            .expect("start");
-        let pid = started.child.id().expect("pid");
-        started.child.kill().await;
+        let mut child = owned("exec sleep 30");
+        let pid = child.id().expect("pid");
+        child.kill().await;
         assert!(!entered(pid), "a killed child is still entered");
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     #[tokio::test]
     async fn dx_001_a_childs_output_is_read_before_it_leaves_and_is_reaped() {
-        // Condition 2, the probe's wait on a running child: its pipes are
-        // read to their end, then it leaves, then it is waited on.
-        let dir = tempfile::tempdir().expect("dir");
-        let sandbox = scripted(dir.path(), "echo probed");
-        let scratch = sandbox.scratch().expect("scratch");
-        let mut command = sandbox.command(scratch.path()).expect("command");
-        command.stdin(Stdio::null());
-        let child = Owned::spawn(&mut command).expect("spawn");
+        // Condition 2, the probe's wait on a running child: while its pipes
+        // are open the child is still entered (point 4 of 8128678772: an
+        // `output` that left on its first line passed the half below
+        // alone); once they are read to their end it leaves, and only then
+        // is it waited on.
+        let child = owned("echo first; sleep 1; echo probed");
         let pid = child.id().expect("pid");
         assert!(entered(pid), "a spawned child is not entered");
-        let output = child.output().await.expect("output");
-        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "probed");
+        let reading = tokio::spawn(child.output());
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            !reading.is_finished(),
+            "the child had ended before the test looked"
+        );
+        assert!(entered(pid), "a child whose pipes are open left");
+        let output = reading.await.expect("the read").expect("its output");
+        assert_eq!(String::from_utf8_lossy(&output.stdout), "first\nprobed\n");
         assert!(
             !entered(pid),
             "a child whose output was read is still entered"
         );
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     #[tokio::test]
     async fn dx_001_a_child_leaves_before_the_wait_that_follows_its_closed_pipes() {
-        // Condition 2, the probe's wait on a running child: once its pipes
-        // are closed it leaves, and only then is it waited on. This child
-        // closes them and runs 2 s more, so it is out of the registry while
-        // the wait goes on, not only once the wait has returned.
-        let dir = tempfile::tempdir().expect("dir");
-        let sandbox = scripted(dir.path(), "exec >&- 2>&-\nexec sleep 2");
-        let scratch = sandbox.scratch().expect("scratch");
-        let mut command = sandbox.command(scratch.path()).expect("command");
-        command.stdin(Stdio::null());
-        let child = Owned::spawn(&mut command).expect("spawn");
+        // Condition 2: once its pipes are closed it leaves, and only then is
+        // it waited on. This child closes them and runs 5 s more, so it is
+        // out of the registry while the wait goes on, not only once it has
+        // returned. Its long life leaves a loaded runner room (the
+        // architect's note on 8128678772).
+        let child = owned("exec >&- 2>&-\nexec sleep 5");
         let pid = child.id().expect("pid");
-        let waiting = tokio::spawn(child.output());
-        let began = std::time::Instant::now();
-        while entered(pid) {
-            assert!(
-                began.elapsed() < Duration::from_secs(1),
-                "still entered 1 s after its pipes closed, while it is waited on"
-            );
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        let reading = tokio::spawn(child.output());
+        until(
+            "the child leaves once its pipes are closed",
+            Duration::from_secs(3),
+            || !entered(pid),
+        )
+        .await;
         assert!(
-            !waiting.is_finished(),
+            !reading.is_finished(),
             "the child had exited before the test looked"
         );
-        waiting.await.expect("the wait").expect("its output");
+        reading.abort();
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dx_001_a_child_is_out_of_the_registry_while_exit_status_waits_on_it() {
+        // Condition 2 for `exit_status` (point 3 of 8128678772): the child
+        // closed its pipes and runs a second more; it is out of the registry
+        // while the wait goes on, and once it has exited.
+        let mut child = owned("exec >&- 2>&-\nexec sleep 1");
+        let pid = child.id().expect("pid");
+        let waiting = tokio::spawn(async move {
+            let status = child.exit_status().await;
+            (child, status)
+        });
+        until(
+            "the child leaves for the wait",
+            Duration::from_millis(800),
+            || !entered(pid),
+        )
+        .await;
+        assert!(
+            !waiting.is_finished(),
+            "the wait had ended before the test looked"
+        );
+        let (_child, status) = waiting.await.expect("the wait");
+        assert!(status.is_some(), "no status from a child that exited");
+        assert!(!entered(pid), "a child that exited is entered again");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dx_001_a_child_is_out_of_the_registry_while_wait_waits_on_it() {
+        // Condition 2 for `wait`, the wait on a child that exited before it
+        // was ready (point 3 of 8128678772): out while the wait goes on.
+        let mut child = owned("exec sleep 1");
+        let pid = child.id().expect("pid");
+        let waiting = tokio::spawn(async move {
+            let status = child.wait().await;
+            (child, status)
+        });
+        until(
+            "the child leaves for the wait",
+            Duration::from_millis(800),
+            || !entered(pid),
+        )
+        .await;
+        assert!(
+            !waiting.is_finished(),
+            "the wait had ended before the test looked"
+        );
+        let (_child, status) = waiting.await.expect("the wait");
+        assert!(status.is_ok(), "{status:?}");
+        assert!(!entered(pid), "a child that exited is entered again");
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn dx_001_a_child_that_still_runs_after_exit_statuss_wait_is_entered_again() {
         // Condition 2: `exit_status` leaves before its wait. A wait that
-        // ends without a status (2 s, and the child still runs) has not
-        // reaped it, so it enters again.
-        let dir = tempfile::tempdir().expect("dir");
-        let mut started = scripted(dir.path(), "exec sleep 30")
-            .start()
-            .expect("start");
-        let pid = started.child.id().expect("pid");
-        assert_eq!(started.child.exit_status().await, None);
+        // ends without a status because the 2 s passed (the child still
+        // runs) has not reaped it, so it enters again.
+        let mut child = owned("exec sleep 30");
+        let pid = child.id().expect("pid");
+        assert_eq!(child.exit_status().await, None);
         assert!(entered(pid), "a child that still runs left for good");
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn dx_001_a_wait_that_failed_does_not_enter_the_child_again() {
+        // Point 1 of 8128678772: a wait that returned an error did not say
+        // the child is still there, so `exit_status` does not enter it
+        // again (the registry's rule: a number there is never another
+        // process's). The error is made by reaping the child behind the
+        // type's back.
+        let mut child = owned("exit 0");
+        let pid = child.id().expect("pid");
+        let raw = rustix::process::Pid::from_raw(i32::try_from(pid).expect("pid")).expect("pid");
+        rustix::process::waitpid(Some(raw), rustix::process::WaitOptions::empty())
+            .expect("reaped behind the type's back");
+        assert_eq!(child.exit_status().await, None);
+        assert!(!entered(pid), "a child whose wait failed is entered again");
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn dx_001_after_a_child_has_left_the_kill_sends_nothing_to_its_number() {
         // Condition 3 of 8109934029: the exit's kill reaches an entered
         // child, and nothing once it has left. In unit tests the kill
         // records what it would send (`SENT`) and signals nothing.
-        let dir = tempfile::tempdir().expect("dir");
-        let started = scripted(dir.path(), "exec sleep 30")
-            .start()
-            .expect("start");
-        let pid = started.child.id().expect("pid");
+        let child = owned("exec sleep 30");
+        let pid = child.id().expect("pid");
         kill_all_now();
         let while_entered = sent(pid);
-        drop(started);
+        drop(child);
         kill_all_now();
         assert_eq!(while_entered, 1, "an entered child was not killed");
         assert_eq!(sent(pid), 1, "a child that left was killed again");
