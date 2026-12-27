@@ -500,9 +500,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4, 5, 6]
+        # #607, this branch only: one job, which runs the stress below.
+        shard: [1]
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 120
     permissions:
       contents: read
     steps:
@@ -527,12 +528,20 @@ jobs:
         run: python3 -I .github/scripts/nextest-shard-config.py .config/nextest.toml "$RUNNER_TEMP/nextest-shard.toml"
       # Extracted where the build job built it, so the paths compiled into
       # the tests (CARGO_MANIFEST_DIR, CARGO_BIN_EXE_*) hold.
-      - name: Tests and snapshots
-        run: cargo-nextest nextest run --archive-file nextest-archive.tar.zst --workspace-remap . --extract-to . --extract-overwrite --config-file "$RUNNER_TEMP/nextest-shard.toml" --profile ci --partition "hash:$SHARD" -E "not ($COMPILE_FAIL_TESTS)"
+      # #607, this branch only (it is not merged): the schema pool's tests,
+      # 50 times. Each iteration runs all of them at once, so the 512 MiB
+      # test runs beside its siblings, as in a shard. The ci profile retries
+      # nothing.
+      - name: "#607: the schema pool's tests, 50 times"
+        run: cargo-nextest nextest run --archive-file nextest-archive.tar.zst --workspace-remap . --extract-to . --extract-overwrite --config-file "$RUNNER_TEMP/nextest-shard.toml" --profile ci -E 'binary_id(callgate-exec::it) & test(/^schema_pool::/)' --stress-count 50
         env:
-          SHARD: ${{ matrix.shard }}/${{ strategy.job-total }}
           INSTA_UPDATE: "no"
           INSTA_SNAPSHOT_REFERENCES_FILE: ${{ runner.temp }}/insta-references
+      # The CPU time the check needs to reach 512 MiB, with no CPU limit:
+      # main's shape and the new one, ten times each.
+      - name: "#607: the check's CPU time, both shapes"
+        if: always()
+        run: python3 -I .github/scripts/607-measure.py target/debug/callgate-schema-worker 10
       - name: Keep the shard's snapshot references
         if: always()
         run: touch "$RUNNER_TEMP/insta-references"
