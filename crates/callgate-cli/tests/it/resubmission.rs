@@ -635,6 +635,48 @@ async fn app_006_a_resubmission_after_a_restart_finds_the_stored_run() {
     assert_eq!(setup.runs().await.len(), 1, "a second run started");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_589_a_joining_call_claims_a_dead_holders_run_at_once() {
+    // #589, criterion 2 and case 4 of the tester's list: `serve` A is killed
+    // (SIGKILL) while the first call waits live, and the request is
+    // approved. After a restart the same script, sent again in its
+    // conversation, joins the stored run, and A's lock ended with A: the
+    // call claims the run at once and runs it. The call made before the ask
+    // is not made again, the refund is made once, and there is one run.
+    let setup = Setup::new("5m");
+    let (child, client) = setup.serve().await;
+    let peer = client.peer().clone();
+    let lost = tokio::spawn(async move {
+        let _ = peer
+            .call_tool(params("execute_code", json!({"code": SCRIPT}), Some("c1")))
+            .await;
+    });
+    let pending = setup.wait_pending(1).await;
+    kill(child, client).await;
+    let _ = lost.await;
+    setup.approve(&pending[0].0).await;
+
+    let (child, client) = setup.serve().await;
+    let mut joined = submit(&setup, &client, Some("c1"), SCRIPT).await;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while cfg!(windows)
+        && joined["structuredContent"]["code"] == "run_resuming"
+        && Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        joined = submit(&setup, &client, Some("c1"), SCRIPT).await;
+    }
+    stop(child, client).await;
+    assert!(output(&joined).contains("done"), "{joined}");
+    assert_eq!(
+        setup.called("ping"),
+        1,
+        "the call before the ask was made again"
+    );
+    assert_eq!(setup.called("refund"), 1, "the refund");
+    assert_eq!(setup.runs().await.len(), 1, "a second run started");
+}
+
 // --- criteria 4 and 5: what is not joined --------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -572,6 +572,48 @@ fn waiting(answer: &Value) -> (String, String) {
     (text("run_id"), text("approval_id"))
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_589_a_killed_serves_one_call_run_resumes_at_the_first_resume_run() {
+    // #589, criteria 2 and 4, for a one-call run (#390): `serve` A is
+    // killed (SIGKILL) while the refund waits live for its approval, inside
+    // the short wait, and the request is approved. A's lock ended with it,
+    // so the next `serve` resumes the run at the first `resume_run` after
+    // the answer, the clock not moved (Windows frees a killed process's
+    // locks a little after it ends: there a `run_resuming` is asked again
+    // for at most 5 s). The refund is sent once.
+    let setup = Setup::new("code", "5m");
+    let clock = setup.path().join("clock");
+    set_clock(&clock, 0);
+    let clock_env = ("CALLGATE_TEST_CLOCK", clock.to_str().expect("a UTF-8 path"));
+    let (mut child, client) = setup.serve_with(&[clock_env]).await;
+    let pending = {
+        let waiting = refund(&client, Some("c1"), "o-1");
+        tokio::pin!(waiting);
+        tokio::select! {
+            answer = &mut waiting => panic!("answered within the short wait: {answer}"),
+            pending = setup.wait_pending(1) => pending,
+        }
+    };
+    let id = pending[0]["id"].as_str().expect("id").to_owned();
+    let run = pending[0]["run_id"].as_str().expect("run_id").to_owned();
+    child.start_kill().expect("kill serve");
+    let _ = child.wait().await;
+    drop(client);
+    assert_eq!(setup.called("refund"), 0, "sent before its approval");
+
+    setup.approve_at(&id, &clock).await;
+    let (child, client) = setup.serve_with(&[clock_env]).await;
+    let mut resumed = resume_run(&client, Some("c1"), &run).await;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while cfg!(windows) && code_of(&resumed) == "run_resuming" && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        resumed = resume_run(&client, Some("c1"), &run).await;
+    }
+    stop(child, client).await;
+    assert!(refunded(&resumed), "{resumed}");
+    assert_eq!(setup.called("refund"), 1, "the refund");
+}
+
 /// Whether `answer` is the refund's result, not an error.
 fn refunded(answer: &Value) -> bool {
     answer["isError"] != json!(true) && answer.to_string().contains("refunded")

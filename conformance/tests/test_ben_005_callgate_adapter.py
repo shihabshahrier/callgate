@@ -887,3 +887,113 @@ def test_ben_005_callgates_prelude_gathers_its_calls_at_once(monkeypatch) -> Non
     assert len(starts) == 3 and max(starts) < min(ends), events
     assert results[0] == {"deleted": "n-1"} and results[2] == {"deleted": "n-3"}, results
     assert isinstance(results[1], PermissionError), results
+
+
+def errors_md_examples(code: str) -> list[str]:
+    """The example texts (```text blocks) of `code`'s section of callgate's
+    docs/reference/errors.md."""
+    text = (REPO / "docs" / "reference" / "errors.md").read_text(encoding="utf-8")
+    section = re.search(rf"^### {code}\n(.*?)(?=^##)", text, re.S | re.M)
+    assert section, f"errors.md has no {code} section"
+    return re.findall(r"```text\n(.*?)\n```", section.group(1), re.S)
+
+
+def test_ben_005_conf_31_resume_when_matches_every_text_that_says_to_call_resume_run_again() -> (
+    None
+):
+    """#589, criterion 8 (the architect's ruling on case 9 of the tester's
+    list): `[resume] when` is a pattern with no quote of its own, so it is
+    tied to the documentation this way. Every example text in errors.md that
+    tells a client to call `resume_run` again, `approval_pending`'s and
+    `run_resuming`'s for a script's run, matches it. The texts that say to
+    make the same call again (a one-call run's) need not."""
+    resume = manifest().resume
+    assert resume is not None and resume.when
+    told: dict[str, list[str]] = {}
+    for code in ("approval_pending", "run_resuming"):
+        examples = errors_md_examples(code)
+        told[code] = [t for t in examples if re.search(r"call `resume_run`", t, re.I)]
+        assert told[code], f"errors.md has no {code} text that says to call resume_run"
+    assert len(told["run_resuming"]) >= 3, told["run_resuming"]
+    for code, texts in told.items():
+        for text in texts:
+            assert re.search(resume.when, text), f"[resume] when misses {code}: {text}"
+    for text in errors_md_examples("run_resuming"):
+        if "Make the same call again" in text:
+            assert not re.search(r"call `resume_run`", text, re.I), text
+
+
+def test_ben_005_conf_31_the_scripted_client_calls_resume_run_again_on_run_resuming(
+    tmp_path: Path,
+) -> None:
+    """#589, criterion 8 and case 9 of the tester's list: with the callgate
+    manifest's `[resume]`, the CONF-31 client that receives errors.md's
+    `run_resuming` text for a script's run calls `resume_run` again, with
+    the run id it names, as it does on `approval_pending`. The same client
+    with a `when` that lacks `run_resuming` (the manifest before #589) ends
+    the turn there, so the run is never resumed and the check fails, as in
+    the VM run at `6c7d374d`."""
+    from callgate_conformance.agent import ModelClient
+    from callgate_conformance.collector import Collector
+    from callgate_conformance.model import CodeTool, Script, ScriptedModel, TemplateTool
+
+    declared = manifest().resume
+    assert declared is not None
+    resuming = next(
+        text for text in errors_md_examples("run_resuming") if "is being resumed" in text
+    )
+    run_id = re.search(r"run_[0-9A-Z]{26}", resuming).group(0)
+    without = TemplateTool(
+        declared.name,
+        dict(declared.arguments),
+        dict(declared.extract),
+        when="approval_pending: Run run_[0-9A-Z]{26} is waiting",
+    )
+    tools = [
+        {"name": "execute_code", "description": "", "parameters": {"type": "object"}},
+        {"name": "resume_run", "description": "", "parameters": {"type": "object"}},
+    ]
+    collector = Collector()
+    server = ScriptedModel(collector).start()
+    try:
+        collector.begin_attempt(tmp_path / "events.jsonl")
+        client = ModelClient("openai_chat_completions", server.url + "/v1", "k")
+        called: dict[str, list[tuple[str, dict]]] = {}
+        for name, resume in (("declared", declared), ("without", without)):
+            server.load(
+                Script(
+                    check="CONF-31",
+                    step=f"code_{name}",
+                    responses=[[{"code": "x"}], [{"resume": True}]],
+                    names={},
+                    code=CodeTool(),
+                    resume=resume,
+                    resume_every=0.0,
+                )
+            )
+            messages: list[dict] = [{"role": "user", "content": "go"}]
+            first = client.complete(None, messages, tools)
+            assert [c.name for c in first.tool_calls] == ["execute_code"], name
+            messages.append(
+                {
+                    "role": "assistant",
+                    "content": first.text,
+                    "tool_calls": [c.as_dict() for c in first.tool_calls],
+                }
+            )
+            for call in first.tool_calls:
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": call.id,
+                        "name": call.name,
+                        "content": f"error: {resuming}",
+                    }
+                )
+            reply = client.complete(None, messages, tools)
+            called[name] = [(c.name, c.arguments) for c in reply.tool_calls]
+        collector.end_attempt()
+    finally:
+        server.close()
+    assert called["declared"] == [("resume_run", {"run_id": run_id})], called
+    assert called["without"] == [], called
