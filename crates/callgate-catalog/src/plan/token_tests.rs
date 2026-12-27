@@ -313,3 +313,80 @@ fn app_001_the_shapes_that_cost_the_most_stack_a_token_are_answered_at_t_tokens(
         }
     }
 }
+
+/// The resident KiB of the stack mapping that holds the address `here`,
+/// from `/proc/self/smaps` (as `callgate-catalog`'s `stack_per_token`
+/// example reads it).
+#[cfg(target_os = "linux")]
+fn resident_kib(here: usize) -> u64 {
+    let smaps = std::fs::read_to_string("/proc/self/smaps").expect("smaps");
+    let mut inside = false;
+    for line in smaps.lines() {
+        if let Some((range, _)) = line.split_once(' ')
+            && let Some((start, end)) = range.split_once('-')
+            && let (Ok(start), Ok(end)) = (
+                usize::from_str_radix(start, 16),
+                usize::from_str_radix(end, 16),
+            )
+        {
+            inside = start <= here && here < end;
+            continue;
+        }
+        if inside && let Some(rest) = line.strip_prefix("Rss:") {
+            return rest
+                .trim()
+                .trim_end_matches(" kB")
+                .trim()
+                .parse()
+                .expect("kB");
+        }
+    }
+    panic!("no mapping holds {here:#x}");
+}
+
+/// Criterion 3 of #567, held by a measure and not by a crash (mutant m2 of
+/// #567's mutant run, `STACK_A_TOKEN` cut to a quarter, survived every
+/// test before this one): the parser grows segments of its own when its
+/// thread's stack runs out (`stacker`), so a stack too small for `T` does
+/// not crash the parse, it leaves the stack. The costliest shape a token,
+/// a bare `(` left open, at `T` tokens, parsed on a thread of
+/// [`STACK_BYTES`] as the plan thread is, touches about half the stack,
+/// since the stack holds `T` tokens at [`STACK_A_TOKEN`] twice over. The
+/// test asks for at most three quarters: a toolchain that makes a token
+/// half as costly again still passes, and a stack under about one and a
+/// third of the need fails, because a parse that runs out touches all of
+/// it. Each profile holds its own figure (the nightly's release-depth
+/// step runs this file in release).
+#[cfg(target_os = "linux")]
+#[test]
+fn app_001_a_parse_of_t_tokens_touches_at_most_three_quarters_of_the_plan_threads_stack() {
+    let extra = counted("(\n") - 1;
+    let code = "(".repeat(T - extra) + "\n";
+    assert_eq!(counted(&code), T);
+    let touched = std::thread::Builder::new()
+        .stack_size(STACK_BYTES)
+        .spawn(move || {
+            let marker = 0u8;
+            let here = std::ptr::addr_of!(marker) as usize;
+            let before = resident_kib(here);
+            let parsed = ruff_python_parser::parse_unchecked_source(
+                &code,
+                ruff_python_ast::PySourceType::Python,
+            );
+            let after = resident_kib(here);
+            callgate_proto::tree::teardown(parsed.into_syntax());
+            after.saturating_sub(before) << 10
+        })
+        .expect("a thread of STACK_BYTES")
+        .join()
+        .expect("the parse ends");
+    assert!(
+        touched as usize <= STACK_BYTES / 4 * 3,
+        "a parse of {T} tokens touched {touched} bytes of a {STACK_BYTES}-byte stack"
+    );
+    assert!(
+        touched as usize >= STACK_BYTES / 4,
+        "a parse of {T} tokens touched only {touched} bytes of a {STACK_BYTES}-byte stack: \
+         the measure does not see the parse"
+    );
+}
