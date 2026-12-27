@@ -125,18 +125,18 @@ pub fn worker_message() -> impl Strategy<Value = WorkerMessage> {
                 }
             }),
         // `too_deep` (#495): its message is a depth past the bound, in
-        // decimal, no deeper than a script of the size limit can be (item 1
-        // of the architect's read of #517), and it has no line, no output
-        // and no limit (the wire rule).
-        ((callgate_proto::tree::MAX_DEPTH + 1)..=(callgate_proto::MAX_SCRIPT_BYTES + 1)).prop_map(
-            |depth| WorkerMessage::Failed {
+        // decimal, no deeper than a script within the limits can be (item 1
+        // of the architect's read of #517; #567, criterion 7), and it has no
+        // line, no output and no limit (the wire rule).
+        ((callgate_proto::tree::MAX_DEPTH + 1)..=callgate_proto::tree::DEEPEST).prop_map(|depth| {
+            WorkerMessage::Failed {
                 kind: FailureKind::TooDeep,
                 message: depth.to_string(),
                 line: None,
                 partial_output: String::new(),
                 limit: None,
             }
-        ),
+        }),
         // `past_bound` (#518): a bound the worker counts and a count past
         // it, no higher than a script of the size limit reaches, and no
         // line, no output and no limit (the wire rule).

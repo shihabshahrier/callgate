@@ -36,19 +36,25 @@ pub(crate) struct FutureCalls {
     /// The script's tree depth, when it is deeper than [`crate::MAX_DEPTH`]
     /// (#495): such a tree is not walked, and the worker refuses the script.
     too_deep: Option<usize>,
-    /// The pre-scan's bound the script is past (#518): such a script is
-    /// never parsed, and the worker refuses it.
+    /// The bound the script is past: its byte bound, or one of the
+    /// pre-scan's (#518). Such a script is never parsed, and the worker
+    /// refuses it.
     past: Option<callgate_proto::prescan::Exceeded>,
 }
 
 impl FutureCalls {
-    /// The future calls of `code`. It is pre-scanned first, at the plan's
-    /// bounds (#518, `callgate_proto::prescan`): a script past one is never
-    /// parsed, and keeps the bound for the worker's answer. Otherwise it is
-    /// [`FutureCalls::read`].
+    /// The future calls of `code`. A script longer than
+    /// `callgate_proto::MAX_SCRIPT_BYTES` is refused first, before any lexer
+    /// runs, whatever the host checked: the worker's stack rests on that
+    /// bound (the architect's ruling 8110750378 on #580). It is then
+    /// pre-scanned at the plan's bounds (#518, `callgate_proto::prescan`),
+    /// an early exit. A script past either is never parsed, and keeps the
+    /// bound for the worker's answer. Otherwise it is [`FutureCalls::read`].
     pub(crate) fn of(code: &str) -> Self {
         let bounds = callgate_proto::prescan::Bounds::PLAN;
-        if let Err(exceeded) = callgate_proto::prescan::prescan(code, &bounds) {
+        if let Err(exceeded) = callgate_proto::prescan::within_bytes(code)
+            .and_then(|()| callgate_proto::prescan::prescan(code, &bounds))
+        {
             return Self {
                 past: Some(exceeded),
                 ..Self::default()
@@ -108,7 +114,8 @@ impl FutureCalls {
         self.too_deep
     }
 
-    /// The pre-scan's bound the script is past, when it is (#518).
+    /// The bound the script is past, when it is: its byte bound, or one of
+    /// the pre-scan's (#518).
     pub(crate) fn past_bound(&self) -> Option<callgate_proto::prescan::Exceeded> {
         self.past
     }
@@ -388,10 +395,11 @@ mod tests {
                 format!("x = a{}\n", ".b".repeat(10_001)),
                 Exceeded::Postfix,
             ),
-            // #517's worst shape at 1 MiB: brackets left open to the end.
+            // #517's worst shape at the largest script, the byte bound
+            // (#580; 1 MiB before it): brackets left open to the end.
             (
-                "open brackets, 1 MiB",
-                format!("x = {}", "(".repeat(1024 * 1024 - 4)),
+                "open brackets, at the byte bound",
+                format!("x = {}", "(".repeat(callgate_proto::MAX_SCRIPT_BYTES - 4)),
                 Exceeded::Nesting,
             ),
         ];
@@ -412,10 +420,12 @@ mod tests {
     /// before it runs it, in a process of its own: its peak RSS over a
     /// plain script's. Without the pre-scan the parse holds about 1 GB in a
     /// release build and 2.2 GB in a debug one (#517's table), outside
-    /// `memory_mb`. With it the script is refused at its 201st bracket.
-    /// The bound, 64 MiB, leaves room both ways (#488's rule): the refusal
-    /// holds about the script's own 1 MiB, and the parse it saves is more
-    /// than fifteen times the bound.
+    /// `memory_mb`. With it the script was refused at its 201st bracket;
+    /// since #580 it is refused by its length, before the scan. The bound,
+    /// 64 MiB, leaves room both ways (#488's rule): the refusal holds about
+    /// the script's own 1 MiB, and the parse it saves is more than fifteen
+    /// times the bound. Within the byte bound, behind a prefix the scan
+    /// reads otherwise, see the test after this one.
     #[cfg(target_os = "linux")]
     #[test]
     fn exe_003_the_worst_shape_at_1_mib_holds_little_memory_in_the_worker() {
@@ -467,6 +477,88 @@ mod tests {
         );
     }
 
+    /// The architect's ruling 8110750378 on #580, point 5: the most the worker
+    /// holds while it reads a script before it runs it, in a process of its
+    /// own: its peak RSS over the same process reading nothing. Behind the
+    /// reviewer's prefix the scan sees nothing, so what the parse holds is set
+    /// by the byte bound alone. The reviewer's repro filling 64 KiB, from
+    /// brackets left open to the end (the costliest) to 7,000 yields, read as
+    /// the worker reads it (`FutureCalls::of` on `STACK_BYTES`). Measured for
+    /// #580, the costliest: 266 MiB in a debug build and 119 MiB in a release
+    /// one (runtime.md, "Memory"). The bound is twice that or more (#488's
+    /// rule): 320 MiB in a release build, 704 MiB in a debug one.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn exe_003_a_script_within_the_byte_bound_holds_its_measured_memory_in_the_worker() {
+        const NAME: &str = "gather::tests::exe_003_a_script_within_the_byte_bound_holds_its_measured_memory_in_the_worker";
+        let room_kb: u64 = if cfg!(debug_assertions) { 704 } else { 320 } * 1024;
+        if let Ok(shape) = std::env::var(PEAK_SHAPE) {
+            if let Some(yields) = shape.strip_prefix("hidden ") {
+                let yields = yields.parse().expect("a count");
+                let code = hidden_repro(BYTES - hidden_repro(0, yields).len(), yields);
+                assert_eq!(code.len(), BYTES);
+                let read = on_stack(crate::STACK_BYTES, move || {
+                    let of = FutureCalls::of(&code);
+                    (of.past_bound().is_some(), of.too_deep())
+                });
+                std::hint::black_box(read);
+            }
+            print_peak();
+            return;
+        }
+        let none = peak_kb(NAME, "none");
+        let mut figures = Vec::new();
+        for yields in [0, 1_000, 5_000, 7_000] {
+            let shape = format!("hidden {yields}");
+            let peak = peak_kb(NAME, &shape);
+            figures.push((shape, peak.saturating_sub(none) / 1024));
+        }
+        println!("over {} MiB at rest, in MiB: {figures:?}", none / 1024);
+        for (shape, mib) in &figures {
+            assert!(
+                mib * 1024 < room_kb,
+                "{shape}: {mib} MiB, past {} MiB",
+                room_kb / 1024
+            );
+        }
+    }
+
+    /// The child process's name for the shape it reads, for the tests of
+    /// peak memory.
+    #[cfg(target_os = "linux")]
+    const PEAK_SHAPE: &str = "CALLGATE_TEST_WORKER_PEAK_SHAPE";
+
+    /// In a child process: its peak RSS, for the parent.
+    #[cfg(target_os = "linux")]
+    fn print_peak() {
+        let status = std::fs::read_to_string("/proc/self/status").expect("status");
+        let peak = status
+            .lines()
+            .find_map(|line| line.strip_prefix("VmHWM:"))
+            .expect("VmHWM")
+            .trim()
+            .trim_end_matches(" kB")
+            .to_owned();
+        println!("\nPEAK_KB {peak}");
+    }
+
+    /// Test `name` run again in a child process reading `shape`: the
+    /// child's peak RSS in kB.
+    #[cfg(target_os = "linux")]
+    fn peak_kb(name: &str, shape: &str) -> u64 {
+        let run = std::process::Command::new(std::env::current_exe().expect("the test binary"))
+            .args(["--exact", name, "--nocapture", "--test-threads", "1"])
+            .env(PEAK_SHAPE, shape)
+            .output()
+            .expect("the child");
+        let out = String::from_utf8_lossy(&run.stdout);
+        assert!(run.status.success(), "{shape}: {}\n{out}", run.status);
+        out.lines()
+            .find_map(|line| line.split_once("PEAK_KB ").map(|(_, kb)| kb))
+            .and_then(|kb| kb.split_whitespace().next()?.parse().ok())
+            .unwrap_or_else(|| panic!("{shape}: no peak in {out}"))
+    }
+
     /// `f` on a thread of exactly `bytes` of stack.
     fn on_stack<T: Send + 'static>(bytes: usize, f: impl FnOnce() -> T + Send + 'static) -> T {
         std::thread::Builder::new()
@@ -492,7 +584,7 @@ mod tests {
         })
     }
 
-    /// The most steps of `name` whose script fits in 1 MiB.
+    /// The most steps of `name` whose script fits in the byte bound.
     fn most_steps(name: &str) -> usize {
         let (mut low, mut high) = (1, callgate_proto::MAX_SCRIPT_BYTES);
         while low < high {
@@ -550,15 +642,24 @@ mod tests {
     #[test]
     fn exe_003_a_tree_past_the_bound_names_its_depth_and_is_not_walked() {
         // #495: one step past the bound, and the most steps that fit in
-        // 1 MiB: the tree's depth is named, and nothing walks or drops it
-        // with recursion, so it is read on 8 MiB, the stack a worker
-        // inherits from a `serve` started with the usual `ulimit -s`.
+        // the byte bound: the tree's depth is named, and nothing walks or
+        // drops it with recursion, so it is read on 8 MiB, the stack a
+        // worker inherits from a `serve` started with the usual `ulimit -s`.
         // Since #518 this reads below the pre-scan (`read`), and `of`
-        // refuses each one way or the other: a pre-scan bound before the
-        // parse, or the depth after it.
+        // refuses each one way or the other: its length or a pre-scan bound
+        // before the parse, or the depth after it. A shape that passes the
+        // depth bound only past the byte bound (`yield`s after commas, two
+        // levels for nine bytes) has no most steps past it: one step past
+        // the bound is refused by its length (#580; 1 MiB held both before).
         for name in DEEP {
             let past = steps_within(name, crate::MAX_DEPTH) + 1;
-            for code in [deep(name, past), deep(name, most_steps(name))] {
+            let most = most_steps(name);
+            let codes = if past <= most {
+                vec![deep(name, past), deep(name, most)]
+            } else {
+                vec![deep(name, past)]
+            };
+            for code in codes {
                 let measured = depth(&code);
                 assert!(measured > crate::MAX_DEPTH, "{name}: {measured}");
                 let read = on_stack(8 * 1024 * 1024, move || {
@@ -572,6 +673,96 @@ mod tests {
                     "{name}: `of` read it: {read:?}"
                 );
             }
+        }
+    }
+
+    /// The reviewer's prefix (8110535021 on #580): the scan reads the second
+    /// `"""` as a string that is never closed, one token to the end of the
+    /// text; the parser re-lexes it as the end of the f-string and parses
+    /// the rest as code. No bound of the scan holds for what follows it.
+    const HIDDEN: &str = "x = f\"\"\"{\"\"\"\n";
+
+    /// The byte bound of the architect's ruling 8110750378 on #580: 64 KiB.
+    const BYTES: usize = 64 * 1024;
+
+    /// The reviewer's repro behind [`HIDDEN`]: `brackets` brackets left
+    /// open, then `f(` takes a list of `yields` yields as its argument,
+    /// which the parser drops at `= 1`.
+    fn hidden_repro(brackets: usize, yields: usize) -> String {
+        format!(
+            "{HIDDEN}y = {}f({}yield 1 = 1)\n",
+            "(".repeat(brackets),
+            "yield 1, ".repeat(yields)
+        )
+    }
+
+    /// [`hidden_repro`] of exactly `bytes` bytes: `yields` yields, and as
+    /// many brackets as fill the rest.
+    fn hidden_repro_of(bytes: usize, yields: usize) -> String {
+        let rest = hidden_repro(0, yields).len();
+        let code = hidden_repro(bytes - rest, yields);
+        assert_eq!(code.len(), bytes);
+        code
+    }
+
+    /// Texts past the byte bound: one byte past it behind the reviewer's
+    /// prefix, with and without yields; brackets the scan refuses for their
+    /// nesting (the byte bound answers first); and the reviewer's two
+    /// scripts that ended the process at `67cb64c9`, in a debug build
+    /// (295,032 bytes) and in a release one (475,032 bytes).
+    fn past_the_byte_bound() -> [(&'static str, String); 5] {
+        [
+            (
+                "one byte past, behind the prefix",
+                hidden_repro_of(BYTES + 1, 0),
+            ),
+            (
+                "one byte past, with yields",
+                hidden_repro_of(BYTES + 1, 5_000),
+            ),
+            ("brackets the scan refuses", "(".repeat(BYTES + 1)),
+            ("the debug build's repro", hidden_repro(250_000, 5_000)),
+            ("the release build's repro", hidden_repro(250_000, 25_000)),
+        ]
+    }
+
+    /// The ruling 8110750378 on #580, finding 1: the worker's stack rests on
+    /// the byte bound, not on the scan. The reviewer's repro, sized to fill
+    /// the bound, from brackets left open to the end to the most yields
+    /// that fit: the scan does not see past the prefix, the worker parses
+    /// all of it on its own stack and answers, in either profile (the
+    /// release run is the nightly's `release-depth`). It does not parse, so
+    /// it has no futures.
+    #[test]
+    fn exe_003_the_reviewers_hidden_text_within_the_byte_bound_is_read_on_the_workers_stack() {
+        for yields in [0, 1_000, 5_000, 7_000] {
+            let code = hidden_repro_of(BYTES, yields);
+            let read = on_stack(crate::STACK_BYTES, move || {
+                let read = FutureCalls::of(&code);
+                (read.past_bound(), read.ranges.len())
+            });
+            assert_eq!(read, (None, 0), "{yields} yields");
+        }
+    }
+
+    /// The ruling 8110750378 on #580, finding 1, point 3: the worker's
+    /// gather refuses a text longer than the byte bound itself, before any
+    /// lexer runs, whatever the host checked: it is never parsed, measured
+    /// or walked, so it has no depth and no futures, and the worker refuses
+    /// it.
+    #[test]
+    fn exe_003_a_text_past_the_byte_bound_is_refused_before_it_is_parsed_in_the_worker() {
+        for (name, code) in past_the_byte_bound() {
+            assert!(code.len() > BYTES, "{name}");
+            let read = on_stack(crate::STACK_BYTES, move || {
+                let read = FutureCalls::of(&code);
+                (
+                    read.past_bound().is_some(),
+                    read.too_deep(),
+                    read.ranges.len(),
+                )
+            });
+            assert_eq!(read, (true, None, 0), "{name}");
         }
     }
 }

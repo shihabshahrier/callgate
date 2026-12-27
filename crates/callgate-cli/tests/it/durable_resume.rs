@@ -6312,6 +6312,155 @@ async fn app_001_a_retry_runs_nothing_when_the_policy_changed_its_plan() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_001_a_plan_retry_whose_read_passes_its_bound_runs_nothing_and_the_next_runs_it() {
+    // #567: serve B reads the retried script's plan again in a slot, which
+    // the test stage `plan_read` holds past the type check's bound (10 s,
+    // the run's `wall_ms` being 30 s). Nothing runs, and the retry is told
+    // to come again at once: `run_resuming` with `retry_after_ms` 0, not
+    // `invalid_answer` (the architect's ruling 8102432248). Released, the
+    // same retry runs the script once, under the plan, in the plan's run,
+    // to its end; the journal holds the plan's answer once, and the run's
+    // end once.
+    let script = "print(svc.ping())\nprint(svc.refund(order='o-1'))\n";
+    let setup = Setup::with_channels(MCP, "5m", false, "");
+    let (child_a, client_a) = setup.serve_as(answering_client(), &[]).await;
+    let plan = input_required(once(&client_a, execute(script)).await);
+    let (_, state) = the_request(&plan);
+    let (_, run_id) = setup.one_pending().await;
+    kill(child_a, client_a).await;
+    let stages = setup.path().join("stages");
+    std::fs::create_dir_all(&stages).expect("the stages' directory");
+    let hold = format!("hold:plan_read:{}", stages.display());
+    let (child_b, client_b) = setup
+        .serve_as(answering_client(), &[("CALLGATE_TEST_STORE", &hold)])
+        .await;
+    let refused = complete(once(&client_b, retry(execute(script), &state, approve())).await);
+    let calls_refused = setup.calls();
+    std::fs::write(stages.join("plan_read-release"), b"").expect("release the read");
+    let ran = complete(once(&client_b, retry(execute(script), &state, approve())).await);
+    stop(child_b, client_b).await;
+    assert_eq!(
+        crate::approval_mcp::code(&refused).as_deref(),
+        Some("run_resuming"),
+        "{refused:?}"
+    );
+    let refused = serde_json::to_value(refused).expect("json");
+    assert_eq!(
+        refused["structuredContent"]["details"]["retry_after_ms"],
+        json!(0),
+        "{refused}"
+    );
+    assert!(
+        refused
+            .to_string()
+            .contains("its script could not be read again in time"),
+        "{refused}"
+    );
+    assert!(
+        calls_refused.is_empty(),
+        "the script ran: {calls_refused:?}"
+    );
+    let ran = serde_json::to_value(ran).expect("json");
+    assert_ne!(ran["isError"], json!(true), "{ran}");
+    assert!(output(&ran).contains("refunded"), "{ran}");
+    assert_eq!(ran["structuredContent"]["run_id"], json!(run_id), "{ran}");
+    assert_eq!(setup.calls(), ["ping", "refund"], "the downstream log");
+    let entries: Vec<callgate_journal::Entry> = journal_entries(setup.path())
+        .await
+        .into_iter()
+        .filter(|e| e.run_id == run_id)
+        .collect();
+    let count =
+        |kind: callgate_journal::EntryKind| entries.iter().filter(|e| e.kind == kind).count();
+    assert_eq!(
+        count(callgate_journal::EntryKind::Approval),
+        1,
+        "the plan's answer"
+    );
+    assert_eq!(
+        count(callgate_journal::EntryKind::RunFinished),
+        1,
+        "the run's end"
+    );
+}
+
+/// #567, the other way of the architect's ruling 8102432248: a plan's
+/// `requestState` retry that reaches `Scripts::run_planned`, which only a
+/// run with no stored row reaches (since #397 a plan's run is stored, so
+/// its stored rows are removed here), whose read passes its bound. Serve A
+/// asks and is killed; serve B holds the read in its slot (the test stage
+/// `plan_read`) past the type check's bound. Nothing runs, and the retry
+/// is told to make the same call again at once: `run_resuming` with
+/// `retry_after_ms` 0, "Make the same call again". Released, the same
+/// retry runs the script once, in the plan's run. Mutant m18 of #567
+/// (this answer as a new script's, `executor_unavailable`) survived every
+/// test before this one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_001_a_plan_retry_with_no_stored_run_whose_read_passes_its_bound_runs_nothing() {
+    let script = "print(svc.ping())\nprint(svc.refund(order='o-1'))\n";
+    let setup = Setup::with_channels(MCP, "5m", false, "");
+    let (child_a, client_a) = setup.serve_as(answering_client(), &[]).await;
+    let plan = input_required(once(&client_a, execute(script)).await);
+    let (_, state) = the_request(&plan);
+    let (_, run_id) = setup.one_pending().await;
+    kill(child_a, client_a).await;
+    let pool = k4_store(setup.path()).await;
+    for table in [
+        "suspended",
+        "suspended_requests",
+        "suspended_scripts",
+        "suspended_joins",
+        "suspended_refusals",
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "DELETE FROM {table} WHERE run_id = ?1"
+        )))
+        .bind(&run_id)
+        .execute(&pool)
+        .await
+        .unwrap_or_else(|e| panic!("{table}: {e}"));
+    }
+    pool.close().await;
+    let stages = setup.path().join("stages");
+    std::fs::create_dir_all(&stages).expect("the stages' directory");
+    let hold = format!("hold:plan_read:{}", stages.display());
+    let (child_b, client_b) = setup
+        .serve_as(answering_client(), &[("CALLGATE_TEST_STORE", &hold)])
+        .await;
+    let refused = complete(once(&client_b, retry(execute(script), &state, approve())).await);
+    let calls_refused = setup.calls();
+    std::fs::write(stages.join("plan_read-release"), b"").expect("release the read");
+    let ran = complete(once(&client_b, retry(execute(script), &state, approve())).await);
+    stop(child_b, client_b).await;
+    assert_eq!(
+        crate::approval_mcp::code(&refused).as_deref(),
+        Some("run_resuming"),
+        "{refused:?}"
+    );
+    let refused = serde_json::to_value(refused).expect("json");
+    assert_eq!(
+        refused["structuredContent"]["details"]["retry_after_ms"],
+        json!(0),
+        "{refused}"
+    );
+    let text = refused.to_string();
+    assert!(
+        text.contains("its script could not be read again in time")
+            && text.contains("Make the same call again"),
+        "{refused}"
+    );
+    assert!(
+        calls_refused.is_empty(),
+        "the script ran: {calls_refused:?}"
+    );
+    let ran = serde_json::to_value(ran).expect("json");
+    assert_ne!(ran["isError"], json!(true), "{ran}");
+    assert!(output(&ran).contains("refunded"), "{ran}");
+    assert_eq!(ran["structuredContent"]["run_id"], json!(run_id), "{ran}");
+    assert_eq!(setup.calls(), ["ping", "refund"], "the downstream log");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_001_a_plan_answers_only_the_run_it_was_asked_for() {
     // The review's sixth mutant (`run_planned` without
     // `row.run_id == run_id`), and the architect's answer of 13 Dec: that

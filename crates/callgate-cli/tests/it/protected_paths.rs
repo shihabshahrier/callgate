@@ -1039,8 +1039,9 @@ async fn refused_on_every_path(name: &str, steps: impl Fn(&str) -> Vec<Step>) {
 /// Rule 7 of the ruling on #309: a call whose strings hold over 1 MiB is
 /// checked off `serve`'s async threads, and is refused like any other when
 /// it names a protected path; one that names none is written. A script is
-/// at most 1 MiB since #486, so the script builds its string, `'x' *
-/// 1100000`, where the other two carry it.
+/// at most `MAX_SCRIPT_BYTES` (1 MiB since #486, 64 KiB since #580), so
+/// the script builds its string, `'x' * 1100000`, where the other two carry
+/// it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn gat_002_a_call_over_1_mib_is_checked_like_any_other() {
     let body = "x".repeat(1_100_000);

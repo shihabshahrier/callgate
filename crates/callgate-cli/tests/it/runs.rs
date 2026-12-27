@@ -1477,10 +1477,11 @@ async fn jrn_002_runs_list_reads_only_what_it_prints() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn jrn_002_the_stored_script_is_capped_at_1_mib() {
-    // Design review on #131, item 4: the journal keeps at most 1 MiB of a
-    // script, with a marker, and `script_hash` stays the hash of the whole
-    // script. Since #486 a script past 1 MiB is refused before it runs
+async fn jrn_002_the_stored_script_is_capped_at_the_byte_bound() {
+    // Design review on #131, item 4: the journal keeps at most
+    // `MAX_SCRIPT_BYTES` of a script (64 KiB since #580, 1 MiB before), with
+    // a marker, and `script_hash` stays the hash of the whole script. Since
+    // #486 a script past the byte bound is refused before it runs
     // (`limit_exceeded`), and its run is recorded with the script cut: a
     // 2 MiB script (a long comment, then a print) is that record.
     let setup = Setup::new();
@@ -1516,7 +1517,7 @@ async fn jrn_002_the_stored_script_is_capped_at_1_mib() {
         &shown.stdout[..300.min(shown.stdout.len())]
     );
     assert!(
-        stored.len() <= 1024 * 1024 + 256,
+        stored.len() <= callgate_proto::MAX_SCRIPT_BYTES + 256,
         "{} bytes of a {}-byte script were kept",
         stored.len(),
         code.len()
@@ -1637,11 +1638,12 @@ async fn jrn_002_runs_show_skips_entry_kinds_it_does_not_know_and_says_so() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn jrn_002_a_script_of_exactly_1_mib_is_kept_whole() {
-    // Re-verification on #131: the cap is "longer than 1 MiB". A script of
-    // exactly 1 MiB is kept whole and not marked; one byte more is cut and
-    // marked, with the whole size.
-    const MIB: usize = 1024 * 1024;
+async fn jrn_002_a_script_of_exactly_the_byte_bound_is_kept_whole() {
+    // Re-verification on #131: the cap is "longer than `MAX_SCRIPT_BYTES`"
+    // (64 KiB since #580, the longest script `execute_code` takes; 1 MiB
+    // before). A script of exactly that many bytes is kept whole and not
+    // marked; one byte more is cut and marked, with the whole size.
+    const MIB: usize = callgate_proto::MAX_SCRIPT_BYTES;
     let setup = Setup::new();
     let exact = format!("#{}\n", "x".repeat(MIB - 2));
     let over = format!("#{}\n", "y".repeat(MIB - 1));
@@ -1664,32 +1666,32 @@ async fn jrn_002_a_script_of_exactly_1_mib_is_kept_whole() {
     .await;
 
     let shown = setup.callgate(&["runs", "show", "run_01SCRIPTEXACT000000000000", "--json"]);
-    let run = &document("runs show (exactly 1 MiB)", &shown)["run"];
+    let run = &document("runs show (exactly the byte bound)", &shown)["run"];
     assert!(
         run["script"].as_str() == Some(exact.as_str()),
-        "a script of exactly 1 MiB was not kept whole ({} bytes kept)",
+        "a script of exactly the byte bound was not kept whole ({} bytes kept)",
         run["script"].as_str().map_or(0, str::len)
     );
     let fields = run.as_object().expect("run");
     assert!(
         !fields.contains_key("script_truncated") && !fields.contains_key("script_bytes"),
-        "a script of exactly 1 MiB is marked cut: {:?} {:?}",
+        "a script of exactly the byte bound is marked cut: {:?} {:?}",
         run["script_truncated"],
         run["script_bytes"]
     );
 
     let shown = setup.callgate(&["runs", "show", "run_01SCRIPTOVER0000000000000", "--json"]);
-    let run = &document("runs show (1 MiB + 1)", &shown)["run"];
+    let run = &document("runs show (the byte bound + 1)", &shown)["run"];
     assert_eq!(
         run["script_truncated"],
         json!(true),
-        "1 MiB + 1 is not marked cut"
+        "the byte bound + 1 is not marked cut"
     );
     assert_eq!(run["script_bytes"], json!(MIB + 1));
     let kept = run["script"].as_str().unwrap_or_default();
     assert!(
         kept.len() < over.len() && kept.starts_with(&over[..1000]),
-        "1 MiB + 1: {} bytes kept, or not the script's start",
+        "the byte bound + 1: {} bytes kept, or not the script's start",
         kept.len()
     );
 }

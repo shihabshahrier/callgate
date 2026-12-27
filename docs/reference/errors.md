@@ -396,6 +396,12 @@ It also answers a script, a `resume_run` or a `requestState` retry's replay that
 executor_unavailable: callgate is stopping, so the script did not start. Nothing ran and nothing was sent. Try again once callgate is running again.
 ```
 
+It also answers a script whose tool calls could not be read before it runs (#567): `serve` reads only a few scripts' plans at once (runtime.md, "Parsing stacks"), and no slot was free, or the read did not end, within the type check's bound, the smaller of 10 s and `wall_ms`. Nothing ran and nothing was sent, and the run ends `failed`; the same script may be run again. A read that waits or reads when `serve` begins to stop gets the text above. `details` holds `run_id`.
+
+```text
+executor_unavailable: callgate is reading as many scripts as it reads at once, so the script did not start. Nothing ran and nothing was sent. Run the script again.
+```
+
 ### type_error
 
 The script was refused before it ran (EXE-005): a call to a tool does not match the tool's stub, the same stub the script would have run with. Only calls to tools are checked: an unknown tool, an unknown, missing or mistyped argument, or a positional argument (tools take keyword arguments only). A bare tool name called as a function names the call to make instead. The text names the first mistake by line, counted from line 1 of the script as sent, and the parameters the tool expects (as many of the first 16 as fit, and how many more); its reason and next step are always whole, and when a mistake's words do not fit in what is left, they are what is cut, naming the argument at fault once (A-4 of the delta read of #251); `details` holds `run_id`, `line`, `column`, `tool`, and `errors`, every mistake as `{"line", "column", "message"}` for as many as fit in 4,096 bytes, with `errors_total`. The checker counts at most 10,000 distinct mistakes, keeping a hash of each: past that, `errors_total` is 10,001 and `errors_total_at_least` is `true` (D-4 of the delta read of #251). No call was made.
@@ -463,10 +469,10 @@ limit_exceeded: The script was stopped: its tool results passed 64 MiB (`run_res
 limit_exceeded: The script was stopped: its tool results passed 64 MiB (`run_results_mb`) at call 3 (`repo.get_file`), whose result did not reach the script; no call was made after it, but calls gathered with it were made already and may have run. It hit one of its run's limits, so callgate stopped it; catching the error does not save a run. Do less in one script: fewer calls, smaller values, or print only what you need.
 ```
 
-A script longer than 1 MiB (1,048,576 bytes of `execute_code`'s `code` as UTF-8, after JSON decoding) gets this code before it runs (#486): before its plan preview and before any worker, so none of its tool calls is made. The limit is `script_bytes`, and it is not a setting. The message names it, its value and the script's size. `details` holds `run_id`, `limit` (`script_bytes`), `limit_bytes` and `script_bytes`, and the answer has no second or third block, since nothing ran. The run is journaled as a script whose plan is refused is: `run_started`, with the script cut at 1 MiB, then `run_finished` `failed` with this code.
+A script longer than 64 KiB (65,536 bytes of `execute_code`'s `code` as UTF-8, after JSON decoding) gets this code before it runs (#486, #580): before its plan preview and before any worker, so none of its tool calls is made. The limit is `script_bytes`, and it is not a setting: the parser's stack and memory are proven at it. The message names it, its value and the script's size, and says that larger data goes to a tool directly. `details` holds `run_id`, `limit` (`script_bytes`), `limit_bytes` and `script_bytes`, and the answer has no second or third block, since nothing ran. The run is journaled as a script whose plan is refused is: `run_started`, with the script cut at 64 KiB, then `run_finished` `failed` with this code.
 
 ```text
-limit_exceeded: The script was not run: it is 1048577 bytes, more than the 1048576 bytes (1 MiB) a script may have (`script_bytes`). callgate refuses a script this long before it reads its tool calls or runs any of it; the limit is not a setting. Send a shorter script: keep large data out of its text, or split the work into several scripts.
+limit_exceeded: The script was not run: it is 65537 bytes, more than the 65536 bytes (64 KiB) a script may have (`script_bytes`). callgate refuses a script this long before it reads its tool calls or runs any of it; the limit is not a setting. Send a shorter script: pass larger data to a tool directly, not in the script's text, or split the work into several scripts.
 ```
 
 ### unknown_handle
@@ -525,6 +531,12 @@ A script's resume that had no worker within 60 seconds of its claim did not star
 
 ```text
 run_resuming: Run run_01JDA8Z0J5V3Q2F6K9M4N7P1R8 was not resumed: no worker was free to run it in time. A resumed run starts only within a bounded time of being claimed, so it never runs past its claim; nothing was run or sent from here. Call `resume_run` with run_id "run_01JDA8Z0J5V3Q2F6K9M4N7P1R8" again to get its result.
+```
+
+A plan taken up again, by a stored run's resume or by a plan's `requestState` retry, has its script's plan read again before it goes on, in one of `serve`'s few plan read slots (#567). When no slot was free, or the read did not end, within the type check's bound, nothing was run or sent, and the answer is the same: a stored run's claim is ended at once, with its records stored first, so `retry_after_ms` is 0 and the next resume may claim it; were that not possible, `retry_after_ms` is the time left on the claim. A plan's retry is told to make the same call again. Once `serve` has begun to stop, the answer is `executor_unavailable` ("callgate is stopping, so the run was not resumed.").
+
+```text
+run_resuming: Run run_01JDA8Z0J5V3Q2F6K9M4N7P1R8 was not resumed: its script could not be read again in time. A run's plan is read again before it goes on, and callgate reads only a few scripts at once; nothing was run or sent from here. Call `resume_run` with run_id "run_01JDA8Z0J5V3Q2F6K9M4N7P1R8" again to get its result.
 ```
 
 ## Downstream servers
