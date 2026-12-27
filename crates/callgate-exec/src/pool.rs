@@ -2497,4 +2497,76 @@ mod tests {
         assert!(matches!(outcome, RunOutcome::Done { .. }), "{outcome:?}");
         assert_eq!(pool.metrics().started, 1, "{:?}", pool.metrics());
     }
+
+    /// #584, condition 3 of the ruling 8130567338: the memory limit a
+    /// resumed run's worker is started for is the run's stored limit in
+    /// whole MiB, rounded up so the worker's room is never below the run's
+    /// own ceiling, and only from 1 to 4096 MiB, as `replay` holds a
+    /// recorded one. Anything else starts no worker.
+    #[test]
+    fn exe_003_a_resumed_runs_worker_limit_is_rounded_up_and_held_to_1_to_4096() {
+        const MIB: u64 = 1024 * 1024;
+        for (bytes, mb) in [
+            (1, Some(1)),
+            (MIB, Some(1)),
+            (MIB + 1, Some(2)),
+            (512 * MIB, Some(512)),
+            (512 * MIB + 1, Some(513)),
+            (4096 * MIB, Some(4096)),
+            (4096 * MIB + 1, None),
+            (0, None),
+            (u64::MAX, None),
+        ] {
+            assert_eq!(resumed_memory_mb(bytes), mb, "{bytes} bytes");
+        }
+    }
+
+    /// #584, conditions 3 and 4 of the ruling 8130567338: a resumed run whose
+    /// stored limit is past 4096 MiB starts no worker and takes none; a new
+    /// run above the pool's limit is still refused as before.
+    #[tokio::test]
+    async fn exe_003_a_resumed_run_past_4096_mib_starts_no_worker() {
+        const MIB: u64 = 1024 * 1024;
+        let root = tempfile::tempdir().expect("scratch root");
+        let sandbox = Sandbox::new(worker_path()).scratch_root(root.path());
+        let pool = WorkerPool::start_with(sandbox, PoolOptions::new(1).memory_mb(64))
+            .await
+            .expect("the pool");
+        let host = Host::default();
+        let past = Limits {
+            memory_bytes: 4096 * MIB + 1,
+            ..DEFAULT_LIMITS
+        };
+        let refused = pool
+            .run_resumed_started_by(
+                RunRequest::new("run-1", Language::Python, "print(1)").limits(past),
+                &host,
+                std::future::pending(),
+            )
+            .await;
+        assert!(
+            matches!(refused, Err(ExecError::MemoryAbovePool { .. })),
+            "{refused:?}"
+        );
+        let above = Limits {
+            memory_bytes: 128 * MIB,
+            ..DEFAULT_LIMITS
+        };
+        let new_run = pool
+            .run(
+                RunRequest::new("run-2", Language::Python, "print(1)").limits(above),
+                &host,
+            )
+            .await;
+        assert!(
+            matches!(new_run, Err(ExecError::MemoryAbovePool { .. })),
+            "{new_run:?}"
+        );
+        let metrics = pool.metrics();
+        assert_eq!(
+            (metrics.idle, metrics.busy, metrics.started),
+            (1, 0, 1),
+            "a worker was started or taken: {metrics:?}"
+        );
+    }
 }

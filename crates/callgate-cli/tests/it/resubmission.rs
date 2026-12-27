@@ -2436,6 +2436,43 @@ async fn app_001_an_approved_plan_wait_runs_its_script_once_by_resume_run() {
     assert_eq!(made(&setup), (1, 1), "the new script ran before its plan");
 }
 
+/// [`PLANNED`], holding 300 MiB before its calls: more than 256 MiB and less
+/// than 512.
+const PLANNED_HOLDING_300_MIB: &str = "x = 'a' * (300 * 1024 * 1024)\n\
+                                       svc.ping()\nsvc.refund(order='o-1')\n\
+                                       print(len(x))\nprint('done')\n";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_resumed_plan_wait_keeps_the_memory_limit_it_started_with() {
+    // #584, the ruling 8130567338 on the reviewer's finding 1: a run stored
+    // while it waits for its plan keeps the memory limit it started with
+    // (data.md). It is stored under `memory_mb = 512`, the config is lowered
+    // to 256, the plan is approved, and `resume_run` runs the script once on
+    // a worker for 512: it holds 300 MiB, so neither a worker started for 256
+    // nor the run under 256 could finish it.
+    tokio::time::timeout(Duration::from_secs(240), async {
+        let setup = Setup::with("0s", "[execute.limits]\nmemory_mb = 512\n");
+        let (child, client) = setup.serve().await;
+        let (run, requests) =
+            pending_run(&send(&client, Some("c1"), PLANNED_HOLDING_300_MIB).await);
+        stop(child, client).await;
+        setup.write_config(
+            "[\"terminal\"]",
+            "0s",
+            "[execute.limits]\nmemory_mb = 256\n",
+        );
+        setup.approve(&requests[0]).await;
+        let (child, client) = setup.serve().await;
+        let resumed = call(&client, Some("c1"), "resume_run", json!({"run_id": run})).await;
+        stop(child, client).await;
+        ran(&resumed, &run);
+        assert!(output(&resumed).contains("314572800"), "{resumed}");
+        assert_eq!(made(&setup), (1, 1), "the script's calls, once each");
+    })
+    .await
+    .expect("the test ran past its limit");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_001_an_approved_plan_wait_whose_read_passes_its_bound_ends_nothing_and_runs_once_later()
  {

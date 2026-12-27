@@ -6246,6 +6246,132 @@ async fn app_006_a_resumed_run_keeps_the_results_limit_it_started_with(
 const HEAVY_TWICE_THEN_ASK: &str =
     "a = svc.fetch()\nb = svc.fetch()\nsvc.refund(order='o-' + '1')\nprint(len(a), len(b))\n";
 
+// --- #584, the ruling 8130567338 on the reviewer's finding 1 ----------------------------------
+//
+// A stored run keeps the memory limit it started with (data.md). Resumed
+// after `memory_mb` was lowered, it runs on a worker started for its own
+// limit, in a place of the pool. Each script holds 300 MiB before it asks:
+// more than the lowered 256 and less than the 512 it started with. A resumed
+// run starts its script again, so neither a worker started for 256 nor the
+// run under 256 could finish it.
+
+/// Holds 300 MiB, makes a refund that asks, then prints its length and what
+/// `svc.hold` answers.
+const HOLDS_300_MIB_THEN_ASKS: &str = "x = 'a' * (300 * 1024 * 1024)\n\
+                                       svc.refund(order='o-' + '1')\n\
+                                       print(len(x), svc.hold())\n";
+
+/// `svc` with `hold`, which holds each call `hold_ms` and answers
+/// `in_flight=<n>`: the most calls of it held at once.
+fn holding(hold_ms: u64) -> Scenario {
+    scenario_of(
+        json!({"ping": {"text": "pong"}, "refund": {"text": "refunded"},
+                       "hold": {"in_flight": {"hold_ms": hold_ms}}}),
+    )
+}
+
+/// The config's `memory_mb`, the pool's size if given, and a rule that
+/// allows `svc.hold`, for `more`.
+fn memory_mb(mb: u32, pool_size: Option<u32>) -> String {
+    let pool = pool_size
+        .map(|size| format!("[execute]\npool_size = {size}\n\n"))
+        .unwrap_or_default();
+    format!(
+        "{pool}[execute.limits]\nmemory_mb = {mb}\n\n\
+         [[rule]]\nid = \"holds\"\ntools = [\"svc.hold\"]\nverdict = \"allow\"\n"
+    )
+}
+
+/// The numbers after each `in_flight=` in `text`.
+fn held_at_once(text: &str) -> Vec<u64> {
+    text.split("in_flight=")
+        .skip(1)
+        .filter_map(|rest| {
+            let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+            digits.parse().ok()
+        })
+        .collect()
+}
+
+/// How long one of these tests may take: each holds 300 MiB in a worker,
+/// and its `serve`s start and stop.
+const HEAVY_LIMIT: Duration = Duration::from_secs(240);
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_resumed_run_keeps_the_memory_limit_it_started_with() {
+    // A runtime ask: the run starts under `memory_mb = 512`, holds 300 MiB
+    // and asks. `memory_mb` is lowered to 256 while it waits; approved and
+    // resumed, it completes, and its refund is sent once.
+    tokio::time::timeout(HEAVY_LIMIT, async {
+        let setup = Setup::with_scenario(&holding(10), "0s");
+        setup.write_config("0s", false, &memory_mb(512, None), "ask");
+        let (resumed, suspensions) = resumed_at_each_ask(&setup, HOLDS_300_MIB_THEN_ASKS, |_| {
+            setup.write_config("0s", false, &memory_mb(256, None), "ask");
+        })
+        .await;
+        assert_eq!(suspensions, 1, "{resumed}");
+        assert_ne!(resumed["isError"], json!(true), "{resumed}");
+        let shown = output(&resumed);
+        assert!(shown.contains("314572800"), "{resumed}");
+        assert_eq!(held_at_once(&shown), [1], "{resumed}");
+        assert_eq!(setup.received("refund"), 1, "{:?}", setup.calls());
+    })
+    .await
+    .expect("the test ran past its limit");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_two_runs_resumed_together_on_a_pool_of_one_never_run_at_once() {
+    // Condition 1 of the ruling: a resumed run with a higher limit takes a
+    // place in the pool like any other run. Two such runs wait under
+    // `memory_mb = 512`; the pool has one place and `memory_mb` is 256 when
+    // both are resumed at once. Each holds `svc.hold` for 3 s after its
+    // refund: had they run at once, one would see `in_flight=2`.
+    tokio::time::timeout(HEAVY_LIMIT, async {
+        let setup = Setup::with_scenario(&holding(3000), "0s");
+        setup.write_config("0s", false, &memory_mb(512, Some(1)), "ask");
+        let (child, client) = setup.serve(&[]).await;
+        let mut waiting = Vec::new();
+        for n in 0..2 {
+            let code = format!("{HOLDS_300_MIB_THEN_ASKS}print({n})\n");
+            let answer = planned(&setup, &client, &code).await;
+            let details =
+                pending_details(&answer).unwrap_or_else(|| panic!("not stored: {answer}"));
+            waiting.push((
+                details["approval_id"]
+                    .as_str()
+                    .expect("approval_id")
+                    .to_owned(),
+                details["run_id"].as_str().expect("run_id").to_owned(),
+            ));
+        }
+        stop(child, client).await;
+        for (approval, _) in &waiting {
+            setup.approve(approval);
+        }
+        setup.write_config("0s", false, &memory_mb(256, Some(1)), "ask");
+        let (child, client) = setup.serve(&[]).await;
+        let (first, second) = tokio::join!(
+            resume(&client, &waiting[0].1),
+            resume(&client, &waiting[1].1)
+        );
+        stop(child, client).await;
+        for answer in [&first, &second] {
+            assert_ne!(answer["isError"], json!(true), "{answer}");
+            let shown = output(answer);
+            assert!(shown.contains("314572800"), "{answer}");
+            assert_eq!(
+                held_at_once(&shown),
+                [1],
+                "the two runs ran at once: {answer}"
+            );
+        }
+        assert_eq!(setup.received("refund"), 2, "{:?}", setup.calls());
+    })
+    .await
+    .expect("the test ran past its limit");
+}
+
 // --- the architect's review of #288 at be940145: the retry's mutants --------------------------
 //
 // A 2026-07-28 client's retry with a plan's `requestState` runs the script
