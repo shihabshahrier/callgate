@@ -18,7 +18,7 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use callgate_testkit::stdio::{Scenario, StdioMock};
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
@@ -128,8 +128,14 @@ impl Ended {
 
 /// `command` run with its stdin held open, as a client's, until it ends or
 /// `limit` passes. Its descendants are read every 20 ms while it runs.
-async fn run(mut command: Command, limit: Duration) -> Ended {
-    use tokio::io::AsyncBufReadExt;
+async fn run(command: Command, limit: Duration) -> Ended {
+    run_with(command, limit, &[]).await
+}
+
+/// [`run`], with the client writing `messages` (JSON-RPC, one per line)
+/// first.
+async fn run_with(mut command: Command, limit: Duration, messages: &[Value]) -> Ended {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
     let mut child = command
         .stdin(Stdio::piped())
@@ -139,8 +145,17 @@ async fn run(mut command: Command, limit: Duration) -> Ended {
         .spawn()
         .expect("start serve");
     let pid = child.id().expect("serve's pid");
+    let mut stdin = child.stdin.take();
+    if let Some(stdin) = stdin.as_mut() {
+        for message in messages {
+            stdin
+                .write_all(format!("{message}\n").as_bytes())
+                .await
+                .expect("write a message");
+        }
+    }
     // The client's side of the stream stays open: nothing here closes it.
-    let _stdin = child.stdin.take();
+    let _stdin = stdin;
     let mut stdout = child.stdout.take().expect("stdout");
     let stderr = child.stderr.take().expect("stderr");
     let reading = tokio::spawn(async move {
