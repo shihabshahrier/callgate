@@ -1999,7 +1999,21 @@ impl Journal {
         &self,
         arguments: &Value,
     ) -> Result<(Value, BoundArgs, std::collections::BTreeMap<String, String>), NoMacKey> {
-        let (shown, redacted, keys) = self.shown_arguments_keyed(arguments);
+        self.bind_arguments_hiding(arguments, &[])
+    }
+
+    /// `arguments` bound as [`bind_arguments_keyed`](Self::bind_arguments_keyed)
+    /// binds them, with each top-level key in `hide` also shown as
+    /// [`REDACTED`]: a plan site's dynamic argument that a path goes below
+    /// and whose expression's text could hold a literal (#571). A hidden
+    /// key counts as redacted, so the arguments bind by MAC, and with no
+    /// MAC key they cannot be bound.
+    pub fn bind_arguments_hiding(
+        &self,
+        arguments: &Value,
+        hide: &[String],
+    ) -> Result<(Value, BoundArgs, std::collections::BTreeMap<String, String>), NoMacKey> {
+        let (shown, redacted, keys) = self.shown_hiding(arguments, hide);
         let (shown, args) = bound_by(&self.config, arguments, shown, redacted)?;
         Ok((shown, args, keys))
     }
@@ -2012,7 +2026,25 @@ impl Journal {
         &self,
         arguments: &Value,
     ) -> (Value, bool, std::collections::BTreeMap<String, String>) {
-        let (by_path, by_paths) = redact(arguments, &self.config.redact);
+        self.shown_hiding(arguments, &[])
+    }
+
+    /// [`shown_arguments_keyed`](Self::shown_arguments_keyed), with each
+    /// top-level key in `hide` shown as [`REDACTED`] beside the paths.
+    fn shown_hiding(
+        &self,
+        arguments: &Value,
+        hide: &[String],
+    ) -> (Value, bool, std::collections::BTreeMap<String, String>) {
+        let (mut by_path, mut by_paths) = redact(arguments, &self.config.redact);
+        if let Value::Object(map) = &mut by_path {
+            for key in hide {
+                if let Some(value) = map.get_mut(key) {
+                    *value = json!(REDACTED);
+                    by_paths = true;
+                }
+            }
+        }
         let (shown, names) = match &self.config.values {
             Some(values) => values.redact_keyed(&by_path),
             None => {
@@ -2037,6 +2069,17 @@ impl Journal {
     /// redacted when there is one (#512, criterion 2).
     pub fn redacts_paths(&self) -> bool {
         !self.config.redact.is_empty()
+    }
+
+    /// Whether a configured `[journal] redact` path starts at the argument
+    /// `name`: one that names it or goes below it (#571). One that names it
+    /// redacts it whole already; one that goes below finds nothing in a
+    /// plan site's dynamic argument, which is its expression's text.
+    pub fn paths_start_at(&self, name: &str) -> bool {
+        self.config
+            .redact
+            .iter()
+            .any(|path| path.first().is_some_and(|first| first == name))
     }
 
     /// Records that a run started. Does not wait for the store; waits only

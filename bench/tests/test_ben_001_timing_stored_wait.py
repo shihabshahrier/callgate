@@ -37,9 +37,11 @@ from callgate_bench.runner import (
 )
 
 # Outside the tool windows: the model's turn before the approval, and
-# after it. 1 s, so the part of the wait outside the windows is 1 s or more
-# from an approval answered inside one (#523, #488).
-AWAY_S = 1.0
+# after it. 2 s, so the part of the wait outside the windows, read from
+# three stamps each cut to whole milliseconds, is about 2,000 ms: 1 s or more
+# above the bound of 1,000 ms below, as an approval answered inside a window
+# (about 0 ms) is 1 s or more under it (#565, #488).
+AWAY_S = 2.0
 SECRET_NAMES = (
     "CALLGATE_APPROVAL_KEY",
     "CALLGATE_JOURNAL_MAC",

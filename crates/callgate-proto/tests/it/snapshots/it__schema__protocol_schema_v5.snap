@@ -105,6 +105,16 @@ expression: schema
           "const": "internal",
           "description": "The worker itself failed.",
           "type": "string"
+        },
+        {
+          "const": "too_deep",
+          "description": "The script's syntax tree is deeper than callgate reads, so it was not\nrun (#495): `message` is the depth, in decimal.",
+          "type": "string"
+        },
+        {
+          "const": "past_bound",
+          "description": "The script is past one of the pre-scan's bounds, the plan's\n([`prescan::Bounds::PLAN`]), so it was neither parsed nor run (#518):\n`message` is the bound's name and one more than the bound it\npassed, `<bound> <count>` ([`prescan::refusal_text`]).",
+          "type": "string"
         }
       ]
     },
@@ -619,5 +629,5 @@ expression: schema
   "title": "callgate sandbox protocol",
   "x-max-message-bytes": 8388608,
   "x-max-nesting-depth": 64,
-  "x-protocol-version": 3
+  "x-protocol-version": 5
 }

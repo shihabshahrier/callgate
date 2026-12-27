@@ -2488,6 +2488,45 @@ impl Scripts {
                     None,
                 )
             }
+            // #495: the worker found the script too deep to read, so it did
+            // not run; #518: or past one of the plan's pre-scan bounds, so
+            // it did not parse it. The answer and the run's end are the
+            // plan's own refusal's (`Calls::refuse_script_kept`): failed,
+            // with the answer's code, and no output or failure (condition 5
+            // of the ruling on #495).
+            Ok(RunOutcome::Failed {
+                kind: kind @ (FailureKind::TooDeep | FailureKind::PastBound),
+                message,
+                ..
+            }) => {
+                if let Some(suspend) = suspend
+                    && !suspend.ending().await
+                {
+                    return lost_claim(calls, suspend.suspensions, &run_id, claim, client).await;
+                }
+                let answer = error_result(&if kind == FailureKind::PastBound {
+                    past_bound(&run_id, &message)
+                } else {
+                    too_deep(&run_id, &message)
+                });
+                let ended = calls
+                    .finish_script(
+                        &run_id,
+                        claim,
+                        RunEnd::Failed,
+                        &answer,
+                        None,
+                        None,
+                        crate::calls::answer_code(&answer),
+                    )
+                    .await;
+                if let Some(suspend) = suspend
+                    && !suspend.answered(&ended.kept).await
+                {
+                    return lost_claim(calls, suspend.suspensions, &run_id, claim, client).await;
+                }
+                return ended.answer;
+            }
             Ok(RunOutcome::Failed {
                 kind: FailureKind::Internal,
                 message,
@@ -2549,8 +2588,8 @@ impl Scripts {
                                 shown: &shown.0,
                                 redacted: shown.1,
                             }),
-                            Some(Failing {
-                                kind: failure_kind(kind),
+                            failure_kind(kind).map(|kind| Failing {
+                                kind,
                                 limit: Some(limit),
                             }),
                             None,
@@ -2564,12 +2603,7 @@ impl Scripts {
                     }
                     return ended.answer;
                 }
-                (
-                    answer,
-                    RunEnd::Failed,
-                    Some(shown),
-                    Some(failure_kind(kind)),
-                )
+                (answer, RunEnd::Failed, Some(shown), failure_kind(kind))
             }
             // APP-008: the host ended the run at its `denials_per_run`th
             // denial. It ends `denied`, with the error's code and no
@@ -7857,10 +7891,8 @@ fn asking_tool(items: &[crate::approvals::PlanItem]) -> String {
 /// The error of a script whose plan a person refused, or nobody answered
 /// (APP-001): no call of it was made.
 fn plan_refused(run_id: &str, answer: &PlanAnswer) -> ModelError {
-    if let PlanAnswer::TooLarge(line) = answer {
-        return plan_too_large(run_id, *line);
-    }
     let (code, message, reason, approval_id) = match answer {
+        PlanAnswer::TooLarge(line) => return plan_too_large(run_id, *line),
         PlanAnswer::Denied { approval_id } => (
             ErrorCode::ApprovalDenied,
             "The script was not run: the person asked to approve its plan refused it.",
@@ -7876,7 +7908,6 @@ fn plan_refused(run_id: &str, answer: &PlanAnswer) -> ModelError {
         PlanAnswer::Approved { .. }
         | PlanAnswer::Elsewhere { .. }
         | PlanAnswer::Unavailable
-        | PlanAnswer::TooLarge(_)
         | PlanAnswer::Stored { .. }
         | PlanAnswer::Failed(_) => (
             ErrorCode::ApprovalUnavailable,
@@ -8302,15 +8333,18 @@ fn done_redacted(
 
 /// `kind` as `run_finished.failure` records it (F1 of the review of
 /// #277): `syntax`, `unsupported_feature`, `runtime`, `limit` or
-/// `internal`.
-pub(crate) fn failure_kind(kind: FailureKind) -> &'static str {
-    match kind {
+/// `internal`. A script too deep to read records none, as the plan's
+/// refusal of one records none (#495), so the two paths read the same.
+pub(crate) fn failure_kind(kind: FailureKind) -> Option<&'static str> {
+    Some(match kind {
         FailureKind::Syntax => "syntax",
         FailureKind::UnsupportedFeature => "unsupported_feature",
         FailureKind::Runtime => "runtime",
         FailureKind::Limit => "limit",
         FailureKind::Internal => "internal",
-    }
+        FailureKind::TooDeep => return None,
+        FailureKind::PastBound => return None,
+    })
 }
 
 /// How a script failed, as the executor reported it.
@@ -8342,6 +8376,42 @@ fn script_too_long(run_id: &str, bytes: usize) -> ModelError {
         "limit_bytes": MAX_SCRIPT_BYTES,
         "script_bytes": bytes,
     }))
+}
+
+/// The answer to a script the worker refused before it parsed it, past one
+/// of the plan's pre-scan bounds (#518): the plan's own refusal for that
+/// bound, so a script reads the same with or without a plan.
+/// `WorkerMessage::check` read the bound when the message arrived, so a
+/// message that names none never comes here; were it to, the plan's
+/// refusal for nesting is the answer.
+fn past_bound(run_id: &str, message: &str) -> ModelError {
+    let exceeded = callgate_proto::prescan::read_refusal(
+        message,
+        &callgate_proto::prescan::Bounds::PLAN,
+        MAX_SCRIPT_BYTES + 1,
+    )
+    .unwrap_or(callgate_proto::prescan::Exceeded::Nesting);
+    crate::plan::script_error(run_id, &callgate_catalog::plan::PlanError::past(exceeded))
+}
+
+/// The answer to a script the worker found too deep to read (#495): the
+/// plan's own refusal of one ([`crate::plan::script_error`]), with the
+/// depth the worker measured and the bound in its first sentence. Nothing
+/// ran, so there is no second or third block, and `details` hold only
+/// `run_id`. `depth` is the worker's message, which the protocol holds to
+/// a depth past the bound in decimal.
+fn too_deep(run_id: &str, depth: &str) -> ModelError {
+    ModelError::new(
+        ErrorCode::ScriptError,
+        format!(
+            "The script was not run: it nests too deep: its syntax tree is {depth} levels deep, \
+             more than {}.",
+            callgate_proto::tree::MAX_DEPTH
+        ),
+        "Every script's tool calls are read before it runs, and this one cannot be read.",
+        "Split the work into smaller, simpler scripts.",
+    )
+    .details(json!({"run_id": run_id}))
 }
 
 /// The answer to a script that failed: a DX-002 error, then what it printed
@@ -8377,6 +8447,8 @@ fn failed(
             },
             "Do less in one script: fewer calls, smaller values, or print only what you need.",
         ),
+        FailureKind::TooDeep => return error_result(&too_deep(run_id, message)),
+        FailureKind::PastBound => return error_result(&past_bound(run_id, message)),
         FailureKind::Syntax => (
             ErrorCode::ScriptError,
             format!("The script does not parse{place}: {}", stop(message)),
@@ -13583,6 +13655,105 @@ mod tests {
         let shown = serde_json::to_string(&internal).expect("json");
         assert!(shown.contains("internal_error"), "{shown}");
         assert!(!shown.contains("/home/"), "{shown}");
+    }
+
+    /// Condition 5 of the ruling on #495 (8072097425): a script the worker
+    /// finds deeper than `MAX_DEPTH` is answered as the plan refuses one,
+    /// in the plan's words with the measured depth and the bound between
+    /// them: `details` hold only `run_id`, there is no second or third text
+    /// block, and `run_finished` records no `failure`, as the plan's own
+    /// refusal does. errors.md shows the answer, after the section's other
+    /// examples.
+    #[test]
+    fn exe_003_a_script_the_worker_finds_too_deep_is_answered_as_the_plan_refuses_one() {
+        let limits = ScriptLimits::default();
+        let answer = failed(
+            "run_1",
+            &failure(FailureKind::TooDeep, "22001", None),
+            &limits,
+            show(String::new(), limits.output_bytes(), never),
+            &summary()[..1],
+        );
+        assert_eq!(answer.is_error, Some(true));
+        let expected = "script_error: The script was not run: it nests too deep: its syntax tree \
+                        is 22001 levels deep, more than 22000. Every script's tool calls are read \
+                        before it runs, and this one cannot be read. Split the work into smaller, \
+                        simpler scripts.";
+        assert_eq!(texts(&answer), vec![expected.to_owned()]);
+        assert_eq!(
+            crate::suspend::errors_md_example("script_error", 2),
+            expected,
+            "errors.md's example"
+        );
+        let mut ours = answer.structured_content.clone().expect("structured");
+        assert_eq!(ours["details"], json!({"run_id": "run_1"}));
+        // The plan's refusal differs in its first sentence only, which names
+        // both of the plan's bounds where this one names the depth found.
+        let plan = error_result(&crate::plan::script_error(
+            "run_1",
+            &callgate_catalog::plan::PlanError::TooDeep,
+        ));
+        let mut theirs = plan.structured_content.clone().expect("structured");
+        assert!(
+            texts(&plan)[0]
+                .starts_with("script_error: The script was not run: it nests too deep: "),
+            "{:?}",
+            texts(&plan)
+        );
+        ours.as_object_mut().expect("an object").remove("message");
+        theirs.as_object_mut().expect("an object").remove("message");
+        assert_eq!(ours, theirs);
+        assert_eq!(failure_kind(FailureKind::TooDeep), None);
+    }
+
+    /// Item 2 of the architect's read of #517 (8099517525), for #518: a
+    /// script the worker refused past one of the plan's pre-scan bounds is
+    /// answered with the plan's own refusal for that bound, word for word:
+    /// nesting and the depth estimate as the plan's "nests too deep",
+    /// operators and postfix chains as its "chains more than", each with
+    /// only `run_id` in `details`, one text block, and no `failure` for its
+    /// `run_finished`. errors.md's two pre-scan examples (3 and 4 of the
+    /// section) are these answers, pinned as example 2 is.
+    #[test]
+    fn exe_003_a_worker_refusal_past_a_pre_scan_bound_is_the_plans_own() {
+        use callgate_catalog::plan::PlanError;
+        use callgate_proto::prescan::{Bounds, Exceeded, refusal_text};
+
+        let limits = ScriptLimits::default();
+        let nests = crate::suspend::errors_md_example("script_error", 3);
+        let chains = crate::suspend::errors_md_example("script_error", 4);
+        for (exceeded, example) in [
+            (Exceeded::Nesting, &nests),
+            (Exceeded::Depth, &nests),
+            (Exceeded::Operators, &chains),
+            (Exceeded::Postfix, &chains),
+        ] {
+            let message = refusal_text(exceeded, &Bounds::PLAN);
+            let answer = failed(
+                "run_1",
+                &failure(FailureKind::PastBound, &message, None),
+                &limits,
+                show(String::new(), limits.output_bytes(), never),
+                &summary()[..1],
+            );
+            assert_eq!(answer.is_error, Some(true), "{message}");
+            assert_eq!(texts(&answer), vec![example.clone()], "{message}");
+            let plan = error_result(&crate::plan::script_error(
+                "run_1",
+                &PlanError::past(exceeded),
+            ));
+            assert_eq!(texts(&plan), texts(&answer), "{message}");
+            assert_eq!(
+                answer.structured_content, plan.structured_content,
+                "{message}"
+            );
+            assert_eq!(
+                answer.structured_content.as_ref().map(|s| &s["details"]),
+                Some(&json!({"run_id": "run_1"})),
+                "{message}"
+            );
+        }
+        assert_eq!(failure_kind(FailureKind::PastBound), None);
     }
 
     /// G1 of the architect's review of #292: a call's outcome is unknown
