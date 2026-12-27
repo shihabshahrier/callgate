@@ -77,7 +77,8 @@ impl Setup {
                                                   "card": {"type": "string"},
                                                   "note": {"type": "string"},
                                                   "path": {"type": "string"},
-                                                  "pin-code": {"type": "string"}}}})
+                                                  "pin-code": {"type": "string"},
+                                                  "user": {"type": "object"}}}})
         };
         let tools: Vec<Value> = [
             "look",
@@ -111,7 +112,8 @@ impl Setup {
         );
         let config = format!(
             "version = 1\n\n[expose]\nmode = \"code\"\n\n\
-             [journal]\nstore = {journal:?}\nredact = [\"args.card\", \"args.pin-code\"]\n\n\
+             [journal]\nstore = {journal:?}\nredact = [\"args.card\", \"args.pin-code\", \
+             \"args.user.password\"]\n\n\
              [secrets]\nbackend = \"file\"\nfile = {secrets:?}\n\n\
              [approvals]\nchannels = [\"terminal\"]\n\n\
              [server.bank]\ncommand = {command:?}\nargs = {args:?}\n{POLICY}",
@@ -706,6 +708,40 @@ async fn jrn_001_a_refused_sites_positions_hold_no_secret() {
     assert_eq!(sites[0]["arguments"]["to"], "mallory", "{text}");
     assert_eq!(sites[0]["literal"], false, "{text}");
     assert_eq!(sites[0]["redacted"], true, "{text}");
+}
+
+/// #571's rule for a refused site: a dynamic argument that a redacted path
+/// starts at is `[redacted]` whole, since its text is an expression that can
+/// hold the literal the path points at. The script escapes the literal's
+/// first character, so no entry of the run holds it. The record would show
+/// the expression as the script has it, escape and all, so the rest of the
+/// literal is looked for there too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_001_a_refused_sites_dynamic_argument_holds_no_literal_a_path_points_at() {
+    let setup = Setup::new();
+    let (first, rest) = ("h", "unter-in-a-dict");
+    let answer = setup
+        .run(&format!(
+            "n = bank.look()\n\
+             bank.pay(user={{'id': n, 'password': '\\x68{rest}'}}, to=n)\n"
+        ))
+        .await;
+    let (_, entries) = the_run(&setup).await;
+    let sites = refused_sites(&entries);
+    assert_eq!(sites.len(), 1, "{sites:?}");
+    assert_eq!(sites[0]["tool"], "bank.pay");
+    // One name is shown as it is: the rule is for what can hold a literal.
+    assert_eq!(
+        sites[0]["arguments"],
+        json!({"to": "dynamic(n)", "user": "[redacted]"})
+    );
+    assert!(!sites[0].to_string().contains(rest), "{}", sites[0]);
+    let literal = format!("{first}{rest}");
+    for (kind, data) in &entries {
+        let data = data.to_string();
+        assert!(!data.contains(&literal), "the literal in {kind}: {data}");
+    }
+    assert!(!answer.to_string().contains(rest), "{answer}");
 }
 
 /// Criterion 4: `callgate replay` says of a run with the record what it says
