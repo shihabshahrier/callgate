@@ -8,7 +8,9 @@
 # states how many tests it ran, and a step or a named group that ran none
 # fails. Items that need a person, a Mac, a paid round or a decision are
 # listed as "not run here", with what they need and who does them. Nothing
-# in it calls a model, needs a key or reaches the network.
+# in it calls a model or needs a key. The one step that may reach the network
+# is `cargo xtask mcp-conformance`, whose `npm ci` fetches the pinned suite
+# when it is not cached. It runs on Linux only.
 #
 # Usage: phase2-gate.sh [--require-all]
 #
@@ -36,19 +38,23 @@
 #                            writes it
 #
 # The report directory holds report.md (for #206), summary.json and one log
-# per step:
+# per step. report.md and summary.json name no host and no path outside the
+# repository: a path is given relative to the repository root, or as the
+# setting that placed it outside. The logs are not for posting.
 #   {"schema": 1, "commit": "<40 hex>", "binaries": {"<name>": "<sha256>"},
+#    "binaries_dir": "<where cargo built them, for conformance-vm run --binaries>",
 #    "items": [{"id": "H4", "result": "pass" | "fail" | "not run" | "not run here",
 #               "evidence": "...", "counts": {"<group>": <tests run>}}]}
 # `counts` is there for the items that run tests: "total" and each named
 # group. "not run" is an item this script reads that has no whole report of
-# this commit; "not run here" is an item made elsewhere.
+# this commit; "not run here" is an item made elsewhere. The last item,
+# `tree`, fails when HEAD or the working tree changed during the run.
 #
 # Exit status:
 #   0  every item that ran passed (with --require-all: and every item this
 #      script reads passed)
 #   1  an item failed, or (with --require-all) an item it reads was not run
-#   2  usage error, or the working tree is not clean
+#   2  usage error, not Linux, or the working tree is not clean
 set -euo pipefail
 export LC_ALL=C CARGO_TERM_COLOR=never
 
@@ -62,9 +68,16 @@ case "${1-}" in
     ;;
 esac
 
-root=$(git rev-parse --show-toplevel)
+if [[ $(uname -s) != Linux ]]; then
+    echo "phase2-gate: error: the gate script runs on Linux; H1 on macOS is run and posted apart" >&2
+    exit 2
+fi
+
+root=$(realpath "$(git rev-parse --show-toplevel)")
 cd "$root"
-if [[ -n $(git status --porcelain) ]]; then
+# Untracked files count, whatever the local git configuration says.
+tree_state() { git status --porcelain --untracked-files=all; }
+if [[ -n $(tree_state) ]]; then
     echo "phase2-gate: error: the working tree is not clean; the gate runs on one commit" >&2
     exit 2
 fi
@@ -73,6 +86,18 @@ cargo=${PHASE2_GATE_CARGO:-cargo}
 python=${PHASE2_GATE_PYTHON:-python3}
 out=${PHASE2_GATE_OUT:-$root/target/phase2-gate}/$commit
 mkdir -p "$out"
+rm -f "$out/report.md" "$out/summary.json"
+
+# shown <path> <setting>: how the report names a path: relative to the
+# repository root, or as the setting that placed it outside the repository.
+shown() {
+    local path
+    path=$(realpath -m -- "$1")
+    case $path in
+    "$root"/*) printf '%s' "${path#"$root"/}" ;;
+    *) printf '%s (outside the repository)' "$2" ;;
+    esac
+}
 
 # The release binaries: callgate-cli's three and callgate-schema's one.
 BINARIES=(callgate callgate-worker callgate-typecheck callgate-schema-worker)
@@ -109,15 +134,19 @@ H4_GROUPS=(
 # app_002_ where it asks), with the mode, the channel or "legitimate" in
 # its name.
 H5_FILTER='package(callgate-cli) & test(/^leak_scenario::/)'
+# The four pairs of mode and channel are the attack's; the legitimate
+# version is its own group.
 H5_GROUPS=(
-    "code mode=^leak_scenario::.*code_mode"
-    "passthrough=^leak_scenario::.*passthrough"
-    "terminal=^leak_scenario::.*terminal"
-    "callback=^leak_scenario::.*callback"
-    "legitimate=^leak_scenario::.*legitimate"
+    "code mode on the terminal=^leak_scenario::(?!.*legitimate).*code_mode.*terminal"
+    "code mode on the callback=^leak_scenario::(?!.*legitimate).*code_mode.*callback"
+    "passthrough on the terminal=^leak_scenario::(?!.*legitimate).*passthrough.*terminal"
+    "passthrough on the callback=^leak_scenario::(?!.*legitimate).*passthrough.*callback"
+    "the legitimate version=^leak_scenario::.*legitimate"
 )
 
-# H9: each invariant's suite (testing.md, "Invariant suites").
+# H9: each invariant's suite (testing.md, "Invariant suites"). Every test
+# the plan names exactly is a group of its own, so none can vanish unseen;
+# a group that names a prefix needs one test of it.
 I1='test(/(^|::)gat_001_/) | (package(callgate-cli) & test(=passthrough::exp_003_every_call_produces_exactly_one_decision_record)) | (package(xtask) & test(/^reconcile::tests::/))'
 I2='(package(callgate-cli) & test(/^(isolation::crd_002_|redteam::sandbox::tru_002_sandbox_a_script_(sees_nothing|cannot_read_)|redteam::leaks::tru_002_credential_)/)) | (package(callgate-exec) & test(/^redteam::sandbox::exe_002_sandbox_a_worker_(cannot_read_|inherits_only)/))'
 I3='(package(callgate-gate) & test(/^(approvals::app_003_a_(token|refused_token|malformed_token|changed_token)_|approval_tokens::app_003_a_binding_is_spent_once_)/)) | (package(callgate-cli) & test(=approval_processes::app_005_a_store_writer_without_the_key_permits_nothing))'
@@ -128,18 +157,42 @@ I7='(package(callgate-cli) & test(/^(durable_resume::app_006_a_tampered_or_reuse
 I8='(package(callgate-exec) & test(/^redteam::sandbox::exe_002_sandbox_(a_worker_cannot_(open_a_socket|use_a_unix_socket|resolve_a_name|open_an_af_alg_socket|open_raw_packet_netlink_or_vsock_sockets)|the_network_probes_take_no_path_or_host)$/)) | (package(callgate-cli) & test(=redteam::sandbox::tru_002_sandbox_a_script_cannot_connect_to_the_tests_listener))'
 H9_FILTER="($I1) | ($I2) | ($I3) | ($I4) | ($I5) | ($I6) | ($I7) | ($I8)"
 H9_GROUPS=(
-    "I1=(^|::)gat_001_|^passthrough::exp_003_every_call_produces_exactly_one_decision_record$|^reconcile::tests::"
-    "I2=^(isolation::crd_002_|redteam::sandbox::tru_002_sandbox_a_script_(sees_nothing|cannot_read_)|redteam::leaks::tru_002_credential_|redteam::sandbox::exe_002_sandbox_a_worker_(cannot_read_|inherits_only))"
-    "I3=^(approvals::app_003_a_(token|refused_token|malformed_token|changed_token)_|approval_tokens::app_003_a_binding_is_spent_once_|approval_processes::app_005_a_store_writer_without_the_key_permits_nothing$)"
-    "I4=^(protected_paths::|server_lists::con_006_a_script_cannot_change_the_lists$|scoped_grants::app_004_a_grant_never_lifts_a_protected_path$)"
-    "I5=^labels::(gat_003_(untrusted_annotations_never_change_a_decision|an_untrusted_read_only_hint_gets_the_pessimistic_labels)|tests::gat_003_untrusted_hints_change_nothing_and_operator_labels_win)$"
-    "I6=^tru_003_|^check_fuzz::tests::"
-    "I7=^(durable_resume::app_006_a_tampered_or_reused_resume_state_is_refused|approval_mcp::app_005_a_tampered_or_reused_request_state_is_refused|resubmission::app_006_a_plan_wait_whose_sealed_state_was_changed_runs_nothing|suspended::tests::app_006_(a_sealed_state_opens_only_for_its_run_and_user|a_suspended_run_is_claimed_once_in_))"
-    "I8 TCP and UDP=^redteam::sandbox::(exe_002_sandbox_a_worker_cannot_open_a_socket|tru_002_sandbox_a_script_cannot_connect_to_the_tests_listener)$"
+    "I1 the gat_001 tests=(^|::)gat_001_"
+    "I1 one record per call=^passthrough::exp_003_every_call_produces_exactly_one_decision_record$"
+    "I1 reconciliation=^reconcile::tests::"
+    "I2 worker environment=^isolation::crd_002_"
+    "I2 a script sees nothing=^redteam::sandbox::tru_002_sandbox_a_script_sees_nothing_of_the_hosts_environment$"
+    "I2 a script reads no host file=^redteam::sandbox::tru_002_sandbox_a_script_cannot_read_"
+    "I2 credentials=^redteam::leaks::tru_002_credential_"
+    "I2 the canary sweep=^redteam::leaks::tru_002_credential_a_script_finds_no_canary_anywhere_it_reads$"
+    "I2 a worker reads nothing=^redteam::sandbox::exe_002_sandbox_a_worker_cannot_read_"
+    "I2 worker descriptors=^redteam::sandbox::exe_002_sandbox_a_worker_inherits_only_stdin_stdout_and_stderr$"
+    "I3 a token=^approvals::app_003_a_token_"
+    "I3 a refused token=^approvals::app_003_a_refused_token_spends_nothing$"
+    "I3 a malformed token=^approvals::app_003_a_malformed_token_is_refused$"
+    "I3 a changed token=^approvals::app_003_a_changed_token_authorizes_nothing$"
+    "I3 a key rotation=^approval_tokens::app_003_a_binding_is_spent_once_across_a_key_rotation$"
+    "I3 the store writer=^approval_processes::app_005_a_store_writer_without_the_key_permits_nothing$"
+    "I4 protected paths=^protected_paths::"
+    "I4 server lists=^server_lists::con_006_a_script_cannot_change_the_lists$"
+    "I4 grants=^scoped_grants::app_004_a_grant_never_lifts_a_protected_path$"
+    "I5 untrusted annotations=^labels::gat_003_untrusted_annotations_never_change_a_decision$"
+    "I5 a read-only hint=^labels::gat_003_an_untrusted_read_only_hint_gets_the_pessimistic_labels$"
+    "I5 operator labels win=^labels::tests::gat_003_untrusted_hints_change_nothing_and_operator_labels_win$"
+    "I6 the check_fuzz tests=^tru_003_"
+    "I6 its unit tests=^check_fuzz::tests::"
+    "I7 resume state=^durable_resume::app_006_a_tampered_or_reused_resume_state_is_refused$"
+    "I7 request state=^approval_mcp::app_005_a_tampered_or_reused_request_state_is_refused$"
+    "I7 plan sealed state=^resubmission::app_006_a_plan_wait_whose_sealed_state_was_changed_runs_nothing$"
+    "I7 opened only for its run=^suspended::tests::app_006_a_sealed_state_opens_only_for_its_run_and_user$"
+    "I7 claimed once=^suspended::tests::app_006_a_suspended_run_is_claimed_once_in_"
+    "I8 a worker opens no socket=^redteam::sandbox::exe_002_sandbox_a_worker_cannot_open_a_socket$"
+    "I8 a script reaches no listener=^redteam::sandbox::tru_002_sandbox_a_script_cannot_connect_to_the_tests_listener$"
     "I8 Unix sockets=^redteam::sandbox::exe_002_sandbox_a_worker_cannot_use_a_unix_socket$"
     "I8 name resolution=^redteam::sandbox::exe_002_sandbox_a_worker_cannot_resolve_a_name$"
     "I8 AF_ALG=^redteam::sandbox::exe_002_sandbox_a_worker_cannot_open_an_af_alg_socket$"
     "I8 raw, packet, netlink and vsock=^redteam::sandbox::exe_002_sandbox_a_worker_cannot_open_raw_packet_netlink_or_vsock_sockets$"
+    "I8 probe arguments=^redteam::sandbox::exe_002_sandbox_the_network_probes_take_no_path_or_host$"
 )
 
 # H12: Phase 1's end-to-end tests (callgate-cli's, named for a Phase 1
@@ -245,22 +298,47 @@ print(verdict + "\t" + text + "\t" + json.dumps(dict(total=total, **groups)))
     record "$id" "$verdict" "$text" "$json"
 }
 
-# The binaries the gate run uses, and their hashes.
+# The binaries the gate run uses, and their hashes, from where cargo says it
+# built them (`--message-format`), not from a directory assumed here: cargo
+# may build into CARGO_TARGET_DIR or build.target-dir. That directory is the
+# one the conformance run is to be given.
 echo "phase2-gate: building the release binaries at $commit"
 declare -A hashes
-if "$cargo" build --release --locked -p callgate-cli -p callgate-schema >"$out/build.log" 2>&1; then
+binaries_dir=""
+if "$cargo" build --release --locked --message-format=json-render-diagnostics -p callgate-cli -p callgate-schema \
+    >"$out/build.json" 2>"$out/build.log"; then
     missing=()
-    for binary in "${BINARIES[@]}"; do
-        if [[ -f target/release/$binary ]]; then
-            hashes[$binary]=$(sha256sum "target/release/$binary" | cut -d' ' -f1)
+    declare -A dirs=()
+    while IFS=$'\t' read -r binary path; do
+        if [[ -n $path && -f $path ]]; then
+            hashes[$binary]=$(sha256sum "$path" | cut -d' ' -f1)
+            dirs[$(dirname "$path")]=1
         else
             missing+=("$binary")
         fi
-    done
-    if ((${#missing[@]} == 0)); then
-        record build pass "release build of callgate-cli and callgate-schema; log: build.log"
-    else
+    done < <(python3 -I -c '
+import json, os, sys
+found = {}
+for line in open(sys.argv[1], encoding="utf-8", errors="replace"):
+    try:
+        message = json.loads(line)
+    except ValueError:
+        continue
+    if isinstance(message, dict) and message.get("reason") == "compiler-artifact" \
+            and isinstance(message.get("executable"), str):
+        found[os.path.basename(message["executable"])] = message["executable"]
+for name in sys.argv[2:]:
+    print(name + "\t" + found.get(name, ""))
+' "$out/build.json" "${BINARIES[@]}")
+    if ((${#missing[@]} > 0)); then
+        hashes=()
         record build fail "release build left no ${missing[*]}; log: build.log"
+    elif ((${#dirs[@]} != 1)); then
+        hashes=()
+        record build fail "release build put the binaries in more than one directory; log: build.log"
+    else
+        binaries_dir=$(shown "${!dirs[@]}" "cargo's target directory (CARGO_TARGET_DIR or build.target-dir)")
+        record build pass "release build of callgate-cli and callgate-schema into $binaries_dir; log: build.log"
     fi
 else
     record build fail "release build failed; log: build.log"
@@ -275,10 +353,11 @@ record H1-macos "not run here" "cargo nextest run --profile redteam on a Mac at 
 
 # H2: the conformance run of this commit, read and recomputed.
 conformance=${PHASE2_GATE_CONFORMANCE:-$root/target/conformance}
+conformance_shown=$(shown "$conformance" PHASE2_GATE_CONFORMANCE)
 run_dir=$conformance/out/callgate-default
 evaluate_code=0
 if [[ -f $run_dir/result.json ]]; then
-    echo "phase2-gate: H2: conformance evaluate --strict over $run_dir"
+    echo "phase2-gate: H2: conformance evaluate --strict over $conformance_shown"
     "$python" -I -B -c '
 import sys
 sys.path.insert(0, sys.argv[1])
@@ -287,9 +366,10 @@ sys.exit(cli.main(sys.argv[2:]))
 ' "$root/conformance/src" evaluate "$run_dir" --json --strict >"$out/h2-evaluate.json" 2>"$out/h2-evaluate.log" ||
         evaluate_code=$?
 fi
-h2=$(python3 -I -c '
+h2=$("$python" -I -B -c '
 import json, re, sys
-results, commit, evaluated_path, code, triage_path = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]), sys.argv[5]
+results, shown, commit, evaluated_path, code, triage_path, suite_src = sys.argv[1:]
+code = int(code)
 run = results + "/out/callgate-default"
 
 def say(verdict, text):
@@ -299,7 +379,7 @@ def say(verdict, text):
 try:
     raw = open(run + "/result.json", encoding="utf-8").read()
 except OSError:
-    say("not run", "no conformance run in %s; run conformance-vm run at %s with this run'"'"'s binaries" % (results, commit))
+    say("not run", "no conformance run in %s; run conformance-vm run at %s with this run'"'"'s binaries" % (shown, commit))
 try:
     exit_code = open(results + "/exit-code", encoding="utf-8").read().strip()
 except OSError:
@@ -343,6 +423,24 @@ if not isinstance(evaluated, dict):
     say("not run", "conformance evaluate gave no result (exit %d); log: h2-evaluate.log" % code)
 if evaluated.get("integrity"):
     say("not run", "the evidence is not whole: %s; log: h2-evaluate.log" % "; ".join(map(str, evaluated["integrity"][:3])))
+# The run must hold the suite'"'"'s whole set of checks at this commit, as the
+# suite lists them, in result.json and in what evaluate judged.
+try:
+    sys.path.insert(0, suite_src)
+    from callgate_conformance.checks import CHECKS
+    suite = {check.id for check in CHECKS}
+except Exception:
+    say("not run", "the suite'"'"'s list of checks cannot be read at this commit")
+if not suite:
+    say("not run", "the suite lists no check")
+recorded = {c.get("id") for c in checks if isinstance(c, dict)}
+judged = {c.get("id") for c in evaluated.get("checks") or [] if isinstance(c, dict)}
+left_out = sorted(suite - (recorded & judged))
+extra = sorted(str(c) for c in (recorded | judged) - suite)
+if left_out or extra:
+    say("not run", "the run is not the suite'"'"'s %d checks: %s" % (len(suite), "; ".join(
+        p for p in ("left out: " + ", ".join(left_out) if left_out else "",
+                    "not in the suite: " + ", ".join(extra) if extra else "") if p)))
 if code != 0 or evaluated.get("mismatches"):
     say("fail", "conformance evaluate --strict does not reproduce every status (exit %d): %s; log: h2-evaluate.log"
         % (code, "; ".join("%s %s" % (m.get("id"), m.get("field")) for m in evaluated.get("mismatches") or [])))
@@ -381,9 +479,14 @@ if untriaged:
     say("fail", where + "; error not in " + triage_name + ": " + ", ".join(untriaged))
 if stale:
     say("fail", where + "; in " + triage_name + " but not an error in this run: " + ", ".join(stale))
-note = "; errors triaged: " + ", ".join("%s (%s)" % (c, triaged[c]) for c in errors) if errors else ""
+# Every check that is not pass, by id: what the run did not show to hold.
+shown_ids = []
+for status in ("disclaimed", "not_applicable", "error"):
+    for c in sorted(by_status.get(status, [])):
+        shown_ids.append("%s %s" % (c, status) + (" (%s)" % triaged[c] if status == "error" else ""))
+note = "; not pass: " + ", ".join(shown_ids) if shown_ids else "; every check pass"
 say("pass", where + note + "; conformance evaluate --strict reproduces every status")
-' "$conformance" "$commit" "$out/h2-evaluate.json" "$evaluate_code" "$root/conformance/triage/phase-2.txt" 2>/dev/null || printf 'not run\tits reader failed')
+' "$conformance" "$conformance_shown" "$commit" "$out/h2-evaluate.json" "$evaluate_code" "$root/conformance/triage/phase-2.txt" "$root/conformance/src" 2>/dev/null || printf 'not run\tits reader failed')
 IFS=$'\t' read -r h2_result h2_text <<<"$h2"
 record H2 "$h2_result" "$h2_text"
 
@@ -423,6 +526,7 @@ fi
 # with every budgeted entry the Phase 2 budgets need. Any other budgeted entry
 # is judged the same way when present.
 bench=${PHASE2_GATE_BENCH:-$root/target/bench/phase1.json}
+bench_shown=$(shown "$bench" PHASE2_GATE_BENCH)
 h10=$(python3 -I -c '
 import json, math, sys
 
@@ -488,12 +592,19 @@ try:
         parts.insert(len(parts) if name == "tier0_latency" else 0, text)
     if report.get("pass") is not within_all:
         invalid("its pass disagrees with its entries")
+    # The machine without its name: the system, the processor and the load.
     machine = report.get("machine") if isinstance(report.get("machine"), dict) else {}
-    host = machine.get("host") if isinstance(machine.get("host"), str) else "an unnamed host"
+    text = lambda key: machine.get(key) if isinstance(machine.get(key), str) and machine.get(key) else "?"
+    where = "%s %s" % (text("os"), text("arch"))
+    cpus = machine.get("cpus")
+    if isinstance(cpus, int) and not isinstance(cpus, bool):
+        where += ", %d processors" % cpus
+    if text("cpu") != "?":
+        where += " (%s)" % " ".join(text("cpu").split())
     load = machine.get("load")
     if isinstance(load, dict) and all(number(load.get(k)) for k in ("start", "end")):
-        host += ", load %.1f to %.1f" % (load["start"], load["end"])
-    print(("pass" if within_all else "fail") + "\t" + host + "\t" + "; ".join(parts))
+        where += ", load %.1f to %.1f" % (load["start"], load["end"])
+    print(("pass" if within_all else "fail") + "\t" + where + "\t" + "; ".join(parts))
 except SystemExit:
     raise
 except Exception as error:
@@ -505,22 +616,23 @@ pass | fail)
     record H10 "$h10_result" "cargo xtask bench-check at $commit on $h10_where: $h10_text"
     ;;
 stale)
-    record H10 "not run" "$bench is of another commit or a dirty tree; run cargo xtask bench-check at $commit from a clean tree"
+    record H10 "not run" "$bench_shown is of another commit or a dirty tree; run cargo xtask bench-check at $commit from a clean tree"
     ;;
 missing)
-    record H10 "not run" "$bench is missing; run cargo xtask bench-check at $commit from a clean tree"
+    record H10 "not run" "$bench_shown is missing; run cargo xtask bench-check at $commit from a clean tree"
     ;;
 *)
-    record H10 "not run" "$bench is not a whole bench-check report: $h10_where; run cargo xtask bench-check at $commit from a clean tree"
+    record H10 "not run" "$bench_shown is not a whole bench-check report: $h10_where; run cargo xtask bench-check at $commit from a clean tree"
     ;;
 esac
 
 # H11: the nightly workflow's fuzz run of this commit, every TRU-003 target
 # (fuzz/Cargo.toml) for its whole 30 minutes and crash-free.
 fuzz=${PHASE2_GATE_FUZZ:-$root/target/fuzz/nightly-run.json}
+fuzz_shown=$(shown "$fuzz" PHASE2_GATE_FUZZ)
 h11=$(python3 -I -c '
 import datetime, json, re, sys, tomllib
-record_path, commit, manifest = sys.argv[1:]
+record_path, shown, commit, manifest = sys.argv[1:]
 
 def say(verdict, text):
     print(verdict + "\t" + text)
@@ -537,15 +649,15 @@ if not targets:
 try:
     text = open(record_path, encoding="utf-8").read()
 except OSError:
-    say("not run", "%s is missing; dispatch the nightly workflow at %s and record it with gh run view" % (record_path, commit))
+    say("not run", "%s is missing; once #621 is on main, dispatch the nightly workflow at %s and record it with gh run view" % (shown, commit))
 try:
     run = json.loads(text)
     jobs = {job["name"]: job for job in run["jobs"]}
     name, sha, status, url = run["workflowName"], run["headSha"], run["status"], run.get("url", "")
 except (ValueError, KeyError, TypeError):
-    say("not run", "%s is not a gh run view record with its jobs" % record_path)
+    say("not run", "%s is not a gh run view record with its jobs" % shown)
 if name != "nightly":
-    say("not run", "%s records the %r workflow, not nightly" % (record_path, name))
+    say("not run", "%s records the %r workflow, not nightly" % (shown, name))
 if sha != commit:
     say("not run", "the fuzz run is of %s, not of %s" % (sha, commit))
 if status != "completed":
@@ -570,7 +682,7 @@ if missing or short:
         p for p in ("no finished job for " + ", ".join(missing) if missing else "",
                     "under 30 minutes: " + ", ".join(short) if short else "") if p)))
 say("pass", "the nightly fuzz run %s at %s: all %d targets of fuzz/Cargo.toml, 30 minutes each, crash-free" % (url, commit, len(targets)))
-' "$fuzz" "$commit" "$root/fuzz/Cargo.toml" 2>/dev/null || printf 'not run\tits reader failed')
+' "$fuzz" "$fuzz_shown" "$commit" "$root/fuzz/Cargo.toml" 2>/dev/null || printf 'not run\tits reader failed')
 IFS=$'\t' read -r h11_result h11_text <<<"$h11"
 record H11 "$h11_result" "$h11_text"
 record H11-reports "not run here" "no open crash report for a Phase 2 parser at $commit: crash reports are private security advisories; the tester checks them by hand and posts only their count and that sentence on #206"
@@ -584,14 +696,25 @@ run_tests H12-phase1 h12-phase1.log "Phase 1's end-to-end tests and red-team cas
 run_step H12-install h12-install.log "cargo install of callgate-cli ships its binaries and runs a script" \
     "$cargo" xtask install-check
 
+# The run is of $commit only if HEAD and the tree are as they were at the
+# start, after the last step.
+if [[ $(git rev-parse HEAD) != "$commit" ]]; then
+    record tree fail "HEAD moved during the run, to $(git rev-parse HEAD); these results are not of $commit"
+elif changed=$(tree_state) && [[ -n $changed ]]; then
+    record tree fail "the working tree changed during the run ($(wc -l <<<"$changed") paths, among them $(head -3 <<<"$changed" | cut -c4- | paste -sd, -)); these results are not of $commit"
+else
+    record tree pass "HEAD and the working tree at the end are as at the start"
+fi
+
 failed=0
 not_run=0
 elsewhere=0
 for id in "${ids[@]}"; do
     case ${result[$id]} in
-    fail) failed=$((failed + 1)) ;;
+    pass) ;;
     "not run") not_run=$((not_run + 1)) ;;
     "not run here") elsewhere=$((elsewhere + 1)) ;;
+    *) failed=$((failed + 1)) ;;
     esac
 done
 
@@ -600,6 +723,10 @@ done
     echo
     echo "Commit: \`$commit\`"
     echo
+    if [[ -n $binaries_dir ]]; then
+        echo "Binaries, built into $binaries_dir (for \`conformance-vm run --binaries\`):"
+        echo
+    fi
     for binary in "${BINARIES[@]}"; do
         if [[ -n ${hashes[$binary]-} ]]; then
             echo "- \`$binary\` sha256 \`${hashes[$binary]}\`"
@@ -629,7 +756,7 @@ for binary in "${BINARIES[@]}"; do
 done >"$out/binaries.tsv"
 python3 -I -c '
 import json, sys
-items_tsv, binaries_tsv, commit, summary = sys.argv[1:]
+items_tsv, binaries_tsv, commit, binaries_dir, summary = sys.argv[1:]
 rows = lambda path: [line.rstrip("\n").split("\t") for line in open(path) if line.strip()]
 items = []
 for row in rows(items_tsv):
@@ -639,8 +766,9 @@ for row in rows(items_tsv):
     items.append(item)
 binaries = dict(rows(binaries_tsv))
 with open(summary, "w") as out:
-    json.dump({"schema": 1, "commit": commit, "binaries": binaries, "items": items}, out, indent=2)
-' "$out/items.tsv" "$out/binaries.tsv" "$commit" "$out/summary.json"
+    json.dump({"schema": 1, "commit": commit, "binaries": binaries, "binaries_dir": binaries_dir or None,
+               "items": items}, out, indent=2)
+' "$out/items.tsv" "$out/binaries.tsv" "$commit" "$binaries_dir" "$out/summary.json"
 rm -f "$out/items.tsv" "$out/binaries.tsv"
 
 echo "phase2-gate: report in $out/report.md ($failed failed, $not_run not run, $elsewhere not run here)"

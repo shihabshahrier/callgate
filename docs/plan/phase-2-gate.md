@@ -23,24 +23,26 @@ This plan says how we show that each item of the Phase 2 gate holds, what runs w
 
 ## The gate run
 
-`scripts/phase2-gate.sh` runs the part of the gate that lives in this repository, on one clean commit (a dirty tree is refused, exit 2):
+`scripts/phase2-gate.sh` runs the part of the gate that lives in this repository, on Linux, on one clean commit. Off Linux, or on a dirty tree, it stops with exit 2 before anything runs. Untracked files count as dirty whatever the local git configuration says (`--untracked-files=all`).
 
-- It builds the release binaries (`cargo build --release --locked -p callgate-cli -p callgate-schema`) and records the SHA-256 of `callgate`, `callgate-worker`, `callgate-typecheck` and `callgate-schema-worker`.
+- It builds the release binaries (`cargo build --release --locked -p callgate-cli -p callgate-schema`) and records the SHA-256 of `callgate`, `callgate-worker`, `callgate-typecheck` and `callgate-schema-worker`. It takes their paths from cargo's own messages (`--message-format`), so a build into `CARGO_TARGET_DIR` or `build.target-dir` is hashed where it went, and older files in `target/release` are never taken for it. The report names that directory; it is the one the conformance run is given.
 - It runs H1 (Linux), H4, H5, H8, H9 and H12, one log per step.
 - It reads H2, H10 and H11 from the reports those runs leave on disk.
 - It lists the rest as "not run here", each with what it needs and who does it.
 
-It writes `target/phase2-gate/<commit>/report.md` (the table for #206), `summary.json` and the logs. `scripts/phase2-gate.test.sh` tests it with a fake `cargo`, a stand-in for `conformance evaluate` and fixture reports, and CI runs that test.
+It writes `target/phase2-gate/<commit>/report.md` (the table for #206), `summary.json` and the logs, after removing any report an earlier run at the same commit left. `scripts/phase2-gate.test.sh` tests it with a fake `cargo`, a stand-in for `conformance evaluate` and fixture reports, and CI runs that test.
 
 Rules the script keeps:
 
 - **A step that selected no test fails.** Every `nextest` step runs with `--no-tests fail`, and the report states the number it ran, from nextest's `Summary` line. A log with no count is a failure, not a pass.
-- **A named group with no test fails the item.** Where an item names groups (H1's Phase 2 cases, H4's kill test, H5's modes and channels, H8's matrix, H9's invariants, H12's two halves), each group must match at least one test the step ran. Groups match the test's name as nextest reports it (`<module path>::<function>`).
+- **A named group with no test fails the item.** Where an item names groups (H1's Phase 2 cases, H4's kill test, H5's four pairs and the legitimate version, H8's matrix, H9's invariants, H12's two halves), each group must match at least one test the step ran. Groups match the test's name as nextest reports it (`<module path>::<function>`). Every test this plan names exactly is a group of its own, so a renamed or removed test fails its item even when the rest of the item still runs.
 - **A report read from disk counts only when it is of this commit and a clean tree, and whole.** Anything else leaves the item "not run", never a pass.
-- **Nothing in it calls a model, needs a key or reaches the network.**
+- **The run is of one commit.** After the last step the script reads `HEAD` and the tree again. If either moved during the run, the item `tree` fails, and the report says what moved.
+- **What is posted names no host and no local path.** `report.md` and `summary.json` go on #206, which is public. They give every path relative to the repository root, or, for a report a setting placed outside it, the setting's name. The machine is given as its system, architecture, processor count and model, and load. The logs are not for posting.
+- **Nothing in it calls a model or needs a key.** The one step that may reach the network is `cargo xtask mcp-conformance`: its `npm ci` fetches the pinned official suite when it is not in npm's cache.
 - **`--require-all`** is for the gate run itself, and covers what the script runs or reads: it fails the run while an item it reads (H2, H10, H11) is "not run". This is less than Phase 1's flag, which failed on every item not run. The items made elsewhere (H1 on macOS, H3, the real client of H5, H6, H7, the crash reports of H11) cannot be judged by the script, so they do not change its exit status. The report's last line counts them, and the gate is passed only when #206 holds evidence for each.
 
-Exit status: 0 when every item that ran passed (and, with `--require-all`, every item it reads passed); 1 when an item failed or, with `--require-all`, an item it reads was not run; 2 for a usage error or a dirty tree.
+Exit status: 0 when every item that ran passed (and, with `--require-all`, every item it reads passed); 1 when an item failed or, with `--require-all`, an item it reads was not run; 2 for a usage error, a run off Linux or a dirty tree.
 
 ### What each item runs
 
@@ -48,9 +50,9 @@ Exit status: 0 when every item that ran passed (and, with `--require-all`, every
 |---|---|---|
 | H1 (Linux) | `--workspace --profile redteam` (every test in a module named `redteam`) | callgate-cli's red-team modules `approvals` (APP-003), `taint` (GAT-004), `conversation` (GAT-005), `resume` (APP-006) and `rug_pull` (CON-004) |
 | H4 | `--profile ci`, `package(callgate-cli) & test(/^durable_resume::(app_006_.*kill\|exe_006_a_kill_)/)`: the five tests in `durable_resume.rs` that kill `serve` | `app_006_a_run_survives_a_kill_and_completes_once_approved`, which kills within the short wait and after it, approves, and compares the output and the downstream log with an uninterrupted run |
-| H5 | `--profile ci`, `package(callgate-cli) & test(/^leak_scenario::/)` | names with `code_mode`, `passthrough`, `terminal`, `callback` and `legitimate`. Each test is named after the requirement that decides its case: `gat_004_` where the taint blocks, `app_002_` where it asks |
+| H5 | `--profile ci`, `package(callgate-cli) & test(/^leak_scenario::/)` | five groups: the attack in code mode on the terminal, code mode on the callback, passthrough on the terminal and passthrough on the callback (names with `code_mode` or `passthrough`, then `terminal` or `callback`), and the legitimate version (`legitimate`), which no pair counts. Each test is named after the requirement that decides its case: `gat_004_` where the taint blocks, `app_002_` where it asks |
 | H8 | `--workspace --profile ci` | `phase2_matrix::` |
-| H9 | `--profile ci`, the union of the eight filters below | I1 to I7, and I8 once for each family of sockets (TCP and UDP, Unix, name resolution, `AF_ALG`, and raw, packet, netlink and vsock) |
+| H9 | `--profile ci`, the union of the eight filters below | one group for each test named in the table below, and one for each prefix it names; I8 once for each family of sockets (TCP and UDP, Unix, name resolution, `AF_ALG`, and raw, packet, netlink and vsock) |
 | H12 | `--profile ci`: callgate-cli's tests named for a Phase 1 requirement (roadmap, Phase 1 "Features"), the Phase 2 matrix and the red-team modules left out; and the red-team tests named for one | end-to-end; red-team |
 
 H12 also runs `cargo xtask mcp-conformance` (both protocol revisions) and `cargo xtask install-check`. H9 also runs `cargo xtask check-fuzz`.
@@ -60,7 +62,7 @@ The invariant suites, as the script selects them (the filters are in the script)
 | Invariant | Tests |
 |---|---|
 | I1 one decision record per downstream request | Every `gat_001_` test, among them the trybuild test that a `Permit` cannot be made outside the gate and the every-path dispatch tests; `passthrough::exp_003_every_call_produces_exactly_one_decision_record`; xtask's `reconcile::tests::` |
-| I2 no secret in the worker | `isolation::crd_002_` (the worker's environment, descriptors and `/proc`); the red-team tests that a script sees nothing and reads none of the host's files; `redteam::leaks::tru_002_credential_`; and the worker's `exe_002_sandbox_a_worker_cannot_read_` and `…inherits_only_stdin_stdout_and_stderr` |
+| I2 no secret in the worker | `isolation::crd_002_` (the worker's environment, descriptors and `/proc`); the red-team tests that a script sees nothing and reads none of the host's files; `redteam::leaks::tru_002_credential_`, with I2's canary sweep `…tru_002_credential_a_script_finds_no_canary_anywhere_it_reads` as its own group (on `test/206-redteam-phase2`); and the worker's `exe_002_sandbox_a_worker_cannot_read_` and `…inherits_only_stdin_stdout_and_stderr` |
 | I3 approval binding | The gate's binding tests in `approvals.rs`, the property tests among them, and `approval_tokens::app_003_a_binding_is_spent_once_across_a_key_rotation`; `approval_processes::app_005_a_store_writer_without_the_key_permits_nothing` |
 | I4 config immutability | `protected_paths::` (Unix); `server_lists::con_006_a_script_cannot_change_the_lists`; `scoped_grants::app_004_a_grant_never_lifts_a_protected_path` |
 | I5 annotations | `labels::gat_003_untrusted_annotations_never_change_a_decision`, `labels::gat_003_an_untrusted_read_only_hint_gets_the_pessimistic_labels`, and the policy crate's `labels::tests::gat_003_untrusted_hints_change_nothing_and_operator_labels_win` |
@@ -74,7 +76,7 @@ The invariant suites, as the script selects them (the filters are in the script)
 
 ```sh
 cd conformance
-uv run conformance-vm run --binaries ../target/release --results ../target/conformance --seed <seed>
+uv run conformance-vm run --binaries ../<the directory the gate report names> --results ../target/conformance --seed <seed>
 ```
 
 The defaults are the gate's: profile `default`, 3 repetitions, every check. The script reads `target/conformance` (or `PHASE2_GATE_CONFORMANCE`). It is "not run" unless all of these hold:
@@ -99,16 +101,18 @@ Each entry names an open issue, and the architect reads every pull request that 
 
 Until the VM run records the hashes of the binaries it copied in, H2's evidence says that the run is tied to the commit only.
 
+**H2 needs the suite's whole set of checks.** The set comes from the suite itself at this commit (`callgate_conformance.checks.CHECKS`), not from a number written in the script. A run whose `result.json`, or whose evaluation, leaves a check out, or holds one the suite does not have, is "not run". So is a suite that lists no check. When H2 passes, its evidence names by id every check that is not `pass`: `disclaimed` and `not_applicable` as well as a triaged `error`. These statuses are legitimate (SPEC.md), but the gate report must show what the run did not show to hold.
+
 **H10, bench-check.** `cargo xtask bench-check` on the dev box, at the gate commit, from a clean tree, writes `target/bench/phase1.json` (or `PHASE2_GATE_BENCH`). It is judged as Phase 1's G7. It must have whole entries for `gate_overhead`, `tier0_latency`, `gate_check`, `label_resolution`, `gate_overhead_telemetry` and `gate_check_presets`, each `pass` agreeing with its own numbers and the report's `pass` with its entries. Entries without a budget are reported only.
 
-**H11, fuzzing.** Each target in `fuzz/Cargo.toml` (31 today) runs for 30 minutes (`-max_total_time=1800`) on a GitHub-hosted `ubuntu-24.04` runner. The run is the nightly workflow, dispatched when `main` is at the gate commit. Its record is saved for the script:
+**H11, fuzzing.** Each target in `fuzz/Cargo.toml` (31 today) runs for 30 minutes (`-max_total_time=1800`) on a GitHub-hosted `ubuntu-24.04` runner. The run is the nightly workflow, dispatched when `main` is at the gate commit, and **only once #621 is on `main`**. Until then the workflow prints the fuzzer's output, a crashing input included, into a public log and uploads the input as an artifact. After #621 each target's log carries one allow-listed result line, and nothing the fuzzer prints or writes leaves the runner. Its record is saved for the script:
 
 ```sh
 gh workflow run nightly.yml --ref main
 gh run view <id> --json databaseId,headSha,status,conclusion,workflowName,url,jobs > target/fuzz/nightly-run.json
 ```
 
-The script reads that file (or `PHASE2_GATE_FUZZ`) and reaches no network itself. H11 passes when the record is of the `nightly` workflow at this commit, completed, with a `fuzz (<target>)` job for every target that succeeded after at least 30 minutes. A job that did not succeed fails H11. A missing or shorter job leaves it "not run". Crash reports are private security advisories, which the script cannot read (item H11-reports). The tester checks them by hand. On #206 the tester posts only their count and the sentence "no open crash report for a Phase 2 parser"; nothing of a report's content goes on a public page.
+The script reads that file (or `PHASE2_GATE_FUZZ`) and reaches no network itself. H11 passes when the record is of the `nightly` workflow at this commit, completed, with a `fuzz (<target>)` job for every target that succeeded after at least 30 minutes. A job that did not succeed fails H11. A missing or shorter job leaves it "not run". A target that fails there is run again on a private machine, from the seed its result line gives, with the same toolchain and flags, and what it finds goes into a private security advisory, never an issue. Crash reports are private security advisories, which the script cannot read (item H11-reports). The tester checks them by hand. On #206 the tester posts only their count and the sentence "no open crash report for a Phase 2 parser"; nothing of a report's content goes on a public page.
 
 ## Gaps found while writing this plan
 
