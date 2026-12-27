@@ -463,12 +463,23 @@ async fn app_005_a_damaged_request_hides_no_other(#[case] damage: &str, #[case] 
 
 /// Criterion 4 for the terminal channel (8115141192): `approvals watch`
 /// beside a damaged row prints the good requests, one made after the damage
-/// too, and nothing of the row on either stream.
+/// too, and nothing of the row's text on either stream. One line on stderr
+/// names the row (8115703459), once and not at every poll: the request made
+/// after the damage comes by a later poll than the row's.
 #[rstest::rstest]
-#[case::not_json("UPDATE approvals SET data = '{FORGED' WHERE approval_id = ?1")]
-#[case::a_blob("UPDATE approvals SET data = CAST('{FORGED' AS BLOB) WHERE approval_id = ?1")]
+#[case::not_json(
+    "UPDATE approvals SET data = '{FORGED' WHERE approval_id = ?1",
+    "undecodable"
+)]
+#[case::a_blob(
+    "UPDATE approvals SET data = CAST('{FORGED' AS BLOB) WHERE approval_id = ?1",
+    "wrong_type"
+)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn app_005_watch_prints_the_requests_beside_a_damaged_one(#[case] damage: &str) {
+async fn app_005_watch_prints_the_requests_beside_a_damaged_one(
+    #[case] damage: &str,
+    #[case] word: &str,
+) {
     let setup = terminal("60s");
     let (child, client) = setup.serve().await;
     let (good, bad, _calls) = one_bad_of_three(&setup, &client, damage).await;
@@ -505,6 +516,16 @@ async fn app_005_watch_prints_the_requests_beside_a_damaged_one(#[case] damage: 
     for said in [lines.join("\n").as_str(), &stderr] {
         assert!(!said.contains("FORGED"), "it shows the row: {said}");
     }
+    let named: Vec<&str> = stderr
+        .lines()
+        .filter(|line| line.contains("approval_unreadable"))
+        .collect();
+    assert_eq!(named.len(), 1, "one line for the row: {stderr}");
+    assert!(
+        named[0].contains(word) && named[0].contains(&bad),
+        "{stderr}"
+    );
+    assert_eq!(stderr.matches(&bad).count(), 1, "its id once: {stderr}");
     stop(child, client).await;
 }
 
