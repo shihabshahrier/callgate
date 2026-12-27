@@ -869,21 +869,17 @@ impl SqliteStore {
             .connect_with(options.clone())
             .await
             .map_err(sql)?;
-        crate::format::stamp(&pool, path).await?;
-        #[cfg(test)]
-        crate::format::between_the_version_and_the_schema().await;
-        for statement in schema() {
-            sqlx::query(statement).execute(&pool).await.map_err(sql)?;
-        }
-        // A table made before a column was added gets it (APP-008).
-        crate::conversations::add_columns(&pool, "conversations", crate::conversations::ADDED)
-            .await?;
-        crate::conversations::add_columns(&pool, "suspended", crate::suspended::ADDED).await?;
-        crate::conversations::add_columns(&pool, "approval_spends", crate::approvals::ADDED)
-            .await?;
-        crate::conversations::add_columns(&pool, "approvals", crate::approvals::APPROVALS_ADDED)
-            .await?;
-        crate::conversations::add_columns(&pool, "wal_restart", crate::checkpoint::ADDED).await?;
+        let schema = crate::format::Schema {
+            create: &schema().collect::<Vec<_>>(),
+            added: &[
+                ("conversations", crate::conversations::ADDED),
+                ("suspended", crate::suspended::ADDED),
+                ("approval_spends", crate::approvals::ADDED),
+                ("approvals", crate::approvals::APPROVALS_ADDED),
+                ("wal_restart", crate::checkpoint::ADDED),
+            ],
+        };
+        crate::format::prepare(&pool, path, &schema).await?;
         let shared = if serving {
             Some(Arc::new(Shared::open(wal_path(path), &options).await?))
         } else {

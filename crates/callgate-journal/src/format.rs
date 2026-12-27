@@ -6,8 +6,8 @@
 //!
 //! A read-write open calls [`check`] first, on a connection that can only
 //! read, so nothing is made or changed in a store it refuses: no pragma, no
-//! table. It then calls [`stamp`] on its own connections, before its
-//! schema.
+//! table. It then calls [`prepare`] on its own connections, which reads the
+//! version again and makes the schema in one transaction.
 
 use std::path::Path;
 use std::time::Duration;
@@ -16,6 +16,7 @@ use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection, SqlitePool};
 use sqlx::{ConnectOptions as _, Connection as _};
 
 use crate::StoreError;
+use crate::checkpoint::is_busy;
 use crate::store::sql;
 
 /// The store format this build writes, and the highest it reads: kept in
@@ -38,13 +39,18 @@ pub(crate) enum Format {
 }
 
 /// `version`, the `user_version` of the store at `path`. An error
-/// ([`StoreError::is_newer`]) for one past [`STORE_FORMAT`], and for a
-/// negative one, which no build so far writes.
+/// ([`StoreError::is_newer`]) for one past [`STORE_FORMAT`], and another for
+/// a negative one, which no callgate writes.
 fn admit(path: &Path, version: i64) -> Result<Format, StoreError> {
     match version {
         0 => Ok(Format::Unstamped),
         1.. if version <= i64::from(STORE_FORMAT) => Ok(Format::Known),
-        _ => Err(StoreError::newer(path, version)),
+        1.. => Err(StoreError::newer(path, version)),
+        _ => Err(StoreError::new(format!(
+            "the store {} has format {version}, which no callgate writes: the file is damaged, \
+             or is not a callgate store",
+            path.display()
+        ))),
     }
 }
 
@@ -61,8 +67,12 @@ async fn version(conn: &mut SqliteConnection) -> Result<i64, sqlx::Error> {
 /// this returns. A store whose last writer was killed in the middle of a
 /// rollback-journal write (one killed as it made the store) cannot be read
 /// so; it is read with a connection that plays the journal back, which any
-/// open does.
+/// open does. A store that does not exist passes, and is not made.
 pub(crate) async fn check(path: &Path, busy: Duration) -> Result<(), StoreError> {
+    // Where `create_private` makes no file, the pool does, after this.
+    if matches!(path.try_exists(), Ok(false)) {
+        return Ok(());
+    }
     let options = SqliteConnectOptions::new()
         .filename(path)
         .busy_timeout(busy);
@@ -83,40 +93,99 @@ async fn read(options: &SqliteConnectOptions) -> Result<i64, sqlx::Error> {
     found
 }
 
-/// Refuses the store at `path`, open on `pool`, as [`check`] does, and says
-/// what its version was. It changes nothing: the reader's check, and the
-/// first step of [`stamp`].
-pub(crate) async fn check_open(pool: &SqlitePool, path: &Path) -> Result<Format, StoreError> {
+/// Refuses the store at `path`, open on `pool`, as [`check`] does. It
+/// changes nothing: the reader's check, and the last step of [`prepare`].
+pub(crate) async fn check_open(pool: &SqlitePool, path: &Path) -> Result<(), StoreError> {
     let mut conn = pool.acquire().await.map_err(sql)?;
-    admit(path, version(&mut conn).await.map_err(sql)?)
+    admit(path, version(&mut conn).await.map_err(sql)?).map(|_| ())
 }
 
-/// Gives a store that says no format this build's, before the open's schema
-/// runs. A store that says one is not written.
-pub(crate) async fn stamp(pool: &SqlitePool, path: &Path) -> Result<(), StoreError> {
-    match check_open(pool, path).await? {
-        Format::Known => Ok(()),
-        Format::Unstamped => claim(pool, path).await,
+/// What a read-write open makes in a store that does not have it.
+pub(crate) struct Schema<'a> {
+    /// Each a `CREATE … IF NOT EXISTS`.
+    pub(crate) create: &'a [&'static str],
+    /// The columns added to a table since it was first made, each with its
+    /// statement.
+    pub(crate) added: &'a [(&'a str, &'a [(&'a str, &'static str)])],
+}
+
+/// Makes the store at `path`, open on `pool`, this build's: its format when
+/// it says none, and what `schema` has and it does not.
+///
+/// The version and the schema are read in one transaction, so a newer build
+/// that raises the format meanwhile is seen whole, and its store refused, or
+/// not at all; then the old tables are there and nothing is made again
+/// beside the new ones. Such a store is refused by the version's last read.
+///
+/// A store that has it all is only read: a `CREATE … IF NOT EXISTS` that
+/// makes nothing takes no write lock. One that does not is made ready under
+/// the write lock from the start, since a transaction that has read cannot
+/// wait for the lock.
+pub(crate) async fn prepare(
+    pool: &SqlitePool,
+    path: &Path,
+    schema: &Schema<'_>,
+) -> Result<(), StoreError> {
+    if !only_read(pool, path, schema).await? {
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.map_err(sql)?;
+        if admit(path, version(&mut tx).await.map_err(sql)?)? == Format::Unstamped {
+            // A pragma takes no bound value; this one is a constant number.
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "PRAGMA user_version = {STORE_FORMAT}"
+            )))
+            .execute(&mut *tx)
+            .await
+            .map_err(sql)?;
+        }
+        make(&mut tx, schema).await.map_err(sql)?;
+        tx.commit().await.map_err(sql)?;
+    }
+    check_open(pool, path).await
+}
+
+/// [`prepare`] for a store that says its format, in a transaction that takes
+/// no write lock before it has something to make. `false` when the store
+/// says no format, or when the lock was needed and another connection held it
+/// or had written since this one's read.
+async fn only_read(
+    pool: &SqlitePool,
+    path: &Path,
+    schema: &Schema<'_>,
+) -> Result<bool, StoreError> {
+    let mut tx = pool.begin().await.map_err(sql)?;
+    let format = admit(path, version(&mut tx).await.map_err(sql)?)?;
+    #[cfg(test)]
+    between_the_version_and_the_schema().await;
+    if format == Format::Unstamped {
+        return Ok(false);
+    }
+    match make(&mut tx, schema).await {
+        Ok(()) => tx.commit().await.map_err(sql).map(|()| true),
+        Err(error) if is_busy(&error) => Ok(false),
+        Err(error) => Err(sql(error)),
     }
 }
 
-/// The stamp, a compare-and-set in one write transaction: the version is
-/// read again under the write lock, and only 0 becomes [`STORE_FORMAT`]. A
-/// newer build that raised it since the first read is not undone: its store
-/// is refused.
-async fn claim(pool: &SqlitePool, path: &Path) -> Result<(), StoreError> {
-    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.map_err(sql)?;
-    let found = version(&mut tx).await.map_err(sql)?;
-    if admit(path, found)? == Format::Unstamped {
-        // A pragma takes no bound value; this one is a constant number.
-        sqlx::query(sqlx::AssertSqlSafe(format!(
-            "PRAGMA user_version = {STORE_FORMAT}"
-        )))
-        .execute(&mut *tx)
-        .await
-        .map_err(sql)?;
+/// Makes what `schema` has and the store on `conn` does not.
+async fn make(conn: &mut SqliteConnection, schema: &Schema<'_>) -> Result<(), sqlx::Error> {
+    for statement in schema.create {
+        sqlx::query(*statement).execute(&mut *conn).await?;
     }
-    tx.commit().await.map_err(sql)
+    // A table made before a column was added gets it (APP-008).
+    for (table, columns) in schema.added {
+        for (column, statement) in *columns {
+            let found: Option<i64> =
+                sqlx::query_scalar("SELECT 1 FROM pragma_table_info(?) WHERE name = ?")
+                    .bind(*table)
+                    .bind(*column)
+                    .fetch_optional(&mut *conn)
+                    .await?;
+            if found.is_none() {
+                sqlx::query(*statement).execute(&mut *conn).await?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// In tests, the point of a read-write open where its version is read and
@@ -261,14 +330,18 @@ mod tests {
     }
 
     /// A newer build raises the version after an older build's first check
-    /// and before its stamp: the stamp's own read, under the write lock,
-    /// refuses the store and leaves the version as it is.
+    /// and before its schema: the read in that transaction refuses the store
+    /// and leaves the version as it is.
     #[tokio::test]
     async fn jrn_001_the_stamp_never_lowers_a_version_raised_since_the_check() {
         let dir = tempfile::tempdir().expect("dir");
         let path = dir.path().join("journal.db");
         let pool = at_version(&path, newer()).await;
-        let error = claim(&pool, &path).await.expect_err("refused");
+        let schema = Schema {
+            create: &["CREATE TABLE IF NOT EXISTS made (x)"],
+            added: &[],
+        };
+        let error = prepare(&pool, &path, &schema).await.expect_err("refused");
         assert!(error.is_newer(), "{error}");
         assert_eq!(version_of(&pool).await, newer());
         // The refused transaction is over: another writer is not held up.

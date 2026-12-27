@@ -68,48 +68,6 @@ pub(crate) const ADDED: &[(&str, &str)] = &[
     ),
 ];
 
-/// Adds `added`'s columns to a `table` made before them, each with its
-/// statement. The check is repeated under the write lock, so two processes
-/// opening the store at once add each column once.
-pub(crate) async fn add_columns(
-    pool: &sqlx::SqlitePool,
-    table: &str,
-    added: &[(&str, &'static str)],
-) -> Result<(), StoreError> {
-    async fn missing<'e>(
-        executor: impl sqlx::SqliteExecutor<'e>,
-        table: &str,
-        column: &str,
-    ) -> Result<bool, StoreError> {
-        let found: Option<i64> =
-            sqlx::query_scalar("SELECT 1 FROM pragma_table_info(?) WHERE name = ?")
-                .bind(table)
-                .bind(column)
-                .fetch_optional(executor)
-                .await
-                .map_err(sql)?;
-        Ok(found.is_none())
-    }
-    let mut any = false;
-    for (column, _) in added {
-        any |= missing(pool, table, column).await?;
-    }
-    if !any {
-        return Ok(());
-    }
-    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.map_err(sql)?;
-    for (column, statement) in added {
-        if missing(&mut *tx, table, column).await? {
-            sqlx::query(*statement)
-                .execute(&mut *tx)
-                .await
-                .map_err(sql)?;
-        }
-    }
-    tx.commit().await.map_err(sql)?;
-    Ok(())
-}
-
 /// The refused tools a conversation keeps (APP-008): ten to name, and one
 /// more to say there were others.
 pub const KEPT_REFUSED: usize = 11;
