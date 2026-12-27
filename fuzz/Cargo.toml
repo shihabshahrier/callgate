@@ -54,8 +54,9 @@ futures-util = "0.3"
 libfuzzer-sys = "0.4.13"
 rmcp = { version = "3.8.0", default-features = false }
 sse-stream = "0.2.6"
-# The repeated_keys target reads JSON with its own serde visitor (#336).
-serde = "1"
+# The repeated_keys target reads JSON with its own serde visitor (#336), and
+# stub_sections reads its servers with derived ones (#580).
+serde = { version = "1", features = ["derive"] }
 serde_json = "1.0.154"
 
 # Its own workspace, so the main workspace does not try to include it.
@@ -177,6 +178,13 @@ bench = false
 [[bin]]
 name = "plan_token_soup"
 path = "fuzz_targets/plan_token_soup.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "stub_sections"
+path = "fuzz_targets/stub_sections.rs"
 test = false
 doc = false
 bench = false
