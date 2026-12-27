@@ -9844,7 +9844,13 @@ async fn all_denials(dir: &Path) -> i64 {
 /// lease is over, the chain holds no end, and no denial is counted. Then
 /// the trigger goes, and the next `resume_run` claims the run: the first
 /// answer, and that claimer's.
-async fn sent_and_its_end_refused(kind: Stored) -> (Setup, String, Value, Value) {
+///
+/// With `same_serve`, the next claimer comes to the `serve` whose end the
+/// store refused, where the run is still marked failed, and the checks
+/// between run while it serves (point 6 of the design note on #468,
+/// 8100597339; the architect's comment on #576). Its hold at `run_ending`
+/// is released already, so the next claimer passes it.
+async fn sent_and_its_end_refused(kind: Stored, same_serve: bool) -> (Setup, String, Value, Value) {
     let setup = Setup::new("code", "0s");
     let (child, client) = setup.serve().await;
     let (run, id) = kind.store(&setup, &client).await;
@@ -9870,7 +9876,12 @@ async fn sent_and_its_end_refused(kind: Stored) -> (Setup, String, Value, Value)
         std::fs::write(holds.join("run_ending-release"), b"").expect("release");
         resume.await
     };
-    stop(child, client).await;
+    let running = if same_serve {
+        Some((child, client))
+    } else {
+        stop(child, client).await;
+        None
+    };
     assert_eq!(
         row_kept(setup.path(), &run).await,
         Some((0, 0)),
@@ -9884,7 +9895,10 @@ async fn sent_and_its_end_refused(kind: Stored) -> (Setup, String, Value, Value)
         "{kind:?}: a denial was counted"
     );
     edit_store(setup.path(), "DROP TRIGGER refuse_ends", &[]).await;
-    let (child, client) = setup.serve().await;
+    let (child, client) = match running {
+        Some(running) => running,
+        None => setup.serve().await,
+    };
     let next = resume_run(&client, Some("c1"), &run).await;
     stop(child, client).await;
     (setup, run, first, next)
@@ -9896,9 +9910,14 @@ async fn sent_and_its_end_refused(kind: Stored) -> (Setup, String, Value, Value)
 /// outcome is not in the journal, so it ends the run `unknown_outcome` and
 /// sends nothing. That is not what the first caller got (said on #468
 /// before this assertion was written).
+#[rstest::rstest]
+#[case::a_new_serve(false)]
+#[case::the_same_serve(true)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn jrn_001_a_one_call_runs_end_after_its_call_the_store_refused_is_not_kept() {
-    let (setup, run, first, next) = sent_and_its_end_refused(Stored::Call).await;
+async fn jrn_001_a_one_call_runs_end_after_its_call_the_store_refused_is_not_kept(
+    #[case] same_serve: bool,
+) {
+    let (setup, run, first, next) = sent_and_its_end_refused(Stored::Call, same_serve).await;
     assert!(refunded(&first), "not the call's answer: {first}");
     assert_eq!(
         code_of(&next),
@@ -9915,9 +9934,12 @@ async fn jrn_001_a_one_call_runs_end_after_its_call_the_store_refused_is_not_kep
 /// end. The caller gets what the script printed. The next claimer replays
 /// the run, serves the refund from its recorded result, and ends it with
 /// the same answer; the refund is not sent again.
+#[rstest::rstest]
+#[case::a_new_serve(false)]
+#[case::the_same_serve(true)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn jrn_001_a_scripts_own_end_the_store_refused_is_not_kept() {
-    let (setup, run, first, next) = sent_and_its_end_refused(Stored::Script).await;
+async fn jrn_001_a_scripts_own_end_the_store_refused_is_not_kept(#[case] same_serve: bool) {
+    let (setup, run, first, next) = sent_and_its_end_refused(Stored::Script, same_serve).await;
     assert!(
         first["isError"] != json!(true) && text_of(&first).contains("done"),
         "not the script's answer: {first}"

@@ -842,8 +842,16 @@ async fn app_008_a_denied_plan_whose_seal_is_broken_counts_nothing() {
 /// holds no end, and no denial is counted. With the trigger gone, the next
 /// `resume_run` gets the same refusal, and the run has one end. Before,
 /// the row kept the first refusal, so the run never ended in the journal.
+///
+/// With `same_serve`, the next `resume_run` comes to the `serve` whose end
+/// the store refused, where the run is still marked failed, and the checks
+/// between run while it serves (point 6 of the design note on #468,
+/// 8100597339; the architect's comment on #576).
+#[rstest::rstest]
+#[case::a_new_serve(false)]
+#[case::the_same_serve(true)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn jrn_001_a_plans_end_the_store_refused_is_not_kept() {
+async fn jrn_001_a_plans_end_the_store_refused_is_not_kept(#[case] same_serve: bool) {
     let setup = Setup::new();
     let (child, client) = setup.serve(None).await;
     let (run, request, _) = setup.stored_plan(&client).await;
@@ -867,7 +875,12 @@ async fn jrn_001_a_plans_end_the_store_refused_is_not_kept() {
         .await;
     let (child, client) = setup.serve(None).await;
     let first = resume_run(&client, &run).await;
-    stop(child, client).await;
+    let running = if same_serve {
+        Some((child, client))
+    } else {
+        stop(child, client).await;
+        None
+    };
     let told = code(&first);
     assert!(
         told.as_deref().is_some_and(|code| code != "run_resuming"),
@@ -896,7 +909,10 @@ async fn jrn_001_a_plans_end_the_store_refused_is_not_kept() {
     assert_eq!(setup.denials().await, 0, "a denial was counted");
 
     setup.edit("DROP TRIGGER refuse_ends", &[]).await;
-    let (child, client) = setup.serve(None).await;
+    let (child, client) = match running {
+        Some(running) => running,
+        None => setup.serve(None).await,
+    };
     let second = resume_run(&client, &run).await;
     stop(child, client).await;
     assert_eq!(
