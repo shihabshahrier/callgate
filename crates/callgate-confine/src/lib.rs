@@ -229,7 +229,7 @@ fn check_address_space(
         Mapping::Failed(errno) => {
             return Err(failed(
                 what,
-                format!("mmap of {smaller} bytes: errno {errno}"),
+                format!("a mapping of {smaller} bytes: mmap or munmap errno {errno}"),
             ));
         }
     }
@@ -242,7 +242,7 @@ fn check_address_space(
         )),
         Mapping::Failed(errno) => Err(failed(
             what,
-            format!("mmap of {larger} bytes: errno {errno}"),
+            format!("a mapping of {larger} bytes: mmap or munmap errno {errno}"),
         )),
     }
 }

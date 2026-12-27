@@ -20,7 +20,10 @@ pub enum Mapping {
     Fits,
     /// The address space refused it (`ENOMEM`).
     Refused,
-    /// It failed otherwise, with this errno.
+    /// It failed otherwise, with this errno: the `mmap`, or the `munmap`
+    /// right after it. A mapping that stayed would take the room a later
+    /// question asks about, and make that answer wrong, so a failed unmap
+    /// is no answer at all (the architect's read of #584).
     Failed(i32),
 }
 
@@ -42,8 +45,10 @@ pub fn try_map(bytes: NonZeroUsize) -> Mapping {
         Ok(address) => {
             // SAFETY: exactly the mapping made above, by its address and
             // length, and nothing holds a reference into it.
-            let _ = unsafe { munmap(address, bytes.get()) };
-            Mapping::Fits
+            match unsafe { munmap(address, bytes.get()) } {
+                Ok(()) => Mapping::Fits,
+                Err(errno) => Mapping::Failed(errno as i32),
+            }
         }
         Err(nix::errno::Errno::ENOMEM) => Mapping::Refused,
         Err(errno) => Mapping::Failed(errno as i32),
