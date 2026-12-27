@@ -654,18 +654,11 @@ async fn app_006_589_a_joining_call_claims_a_dead_holders_run_at_once() {
     let pending = setup.wait_pending(1).await;
     kill(child, client).await;
     let _ = lost.await;
+    crate::support::until_let_go(setup.path(), &pending[0].1).await;
     setup.approve(&pending[0].0).await;
 
     let (child, client) = setup.serve().await;
-    let mut joined = submit(&setup, &client, Some("c1"), SCRIPT).await;
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while cfg!(windows)
-        && joined["structuredContent"]["code"] == "run_resuming"
-        && Instant::now() < deadline
-    {
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        joined = submit(&setup, &client, Some("c1"), SCRIPT).await;
-    }
+    let joined = submit(&setup, &client, Some("c1"), SCRIPT).await;
     stop(child, client).await;
     assert!(output(&joined).contains("done"), "{joined}");
     assert_eq!(

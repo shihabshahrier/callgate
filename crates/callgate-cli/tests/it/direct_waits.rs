@@ -578,9 +578,8 @@ async fn app_006_589_a_killed_serves_one_call_run_resumes_at_the_first_resume_ru
     // killed (SIGKILL) while the refund waits live for its approval, inside
     // the short wait, and the request is approved. A's lock ended with it,
     // so the next `serve` resumes the run at the first `resume_run` after
-    // the answer, the clock not moved (Windows frees a killed process's
-    // locks a little after it ends: there a `run_resuming` is asked again
-    // for at most 5 s). The refund is sent once.
+    // the answer, the clock not moved, once the operating system has let go
+    // of A's lock (`until_let_go`). The refund is sent once.
     let setup = Setup::new("code", "5m");
     let clock = setup.path().join("clock");
     set_clock(&clock, 0);
@@ -600,15 +599,11 @@ async fn app_006_589_a_killed_serves_one_call_run_resumes_at_the_first_resume_ru
     let _ = child.wait().await;
     drop(client);
     assert_eq!(setup.called("refund"), 0, "sent before its approval");
+    crate::support::until_let_go(setup.path(), &run).await;
 
     setup.approve_at(&id, &clock).await;
     let (child, client) = setup.serve_with(&[clock_env]).await;
-    let mut resumed = resume_run(&client, Some("c1"), &run).await;
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while cfg!(windows) && code_of(&resumed) == "run_resuming" && Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        resumed = resume_run(&client, Some("c1"), &run).await;
-    }
+    let resumed = resume_run(&client, Some("c1"), &run).await;
     stop(child, client).await;
     assert!(refunded(&resumed), "{resumed}");
     assert_eq!(setup.called("refund"), 1, "the refund");
@@ -646,14 +641,10 @@ async fn app_006_589_a_one_call_run_killed_under_its_claim_is_taken_over_at_once
     child.start_kill().expect("kill serve");
     let _ = child.wait().await;
     drop(client);
+    crate::support::until_let_go(setup.path(), &run).await;
 
     let (child, client) = setup.serve_with(&env).await;
-    let mut next = resume_run(&client, Some("c1"), &run).await;
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while cfg!(windows) && code_of(&next) == "run_resuming" && Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        next = resume_run(&client, Some("c1"), &run).await;
-    }
+    let next = resume_run(&client, Some("c1"), &run).await;
     stop(child, client).await;
     assert_eq!(code_of(&next), "unknown_outcome", "{next}");
     assert_eq!(setup.called("transfer"), 1, "the transfer was sent again");

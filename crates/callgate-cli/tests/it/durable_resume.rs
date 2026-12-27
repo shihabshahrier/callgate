@@ -1789,28 +1789,8 @@ async fn killed_while_it_waits(setup: &Setup, extra: &[(&str, &str)]) -> (String
     kill(child, client).await;
     started.abort();
     assert_eq!(setup.received("refund"), 0, "sent before its approval");
+    crate::support::until_let_go(setup.path(), &run_id).await;
     (approval, run_id)
-}
-
-/// `resume_run` of `run_id` once the process that held it was killed and
-/// reaped (#589; case 8 of the tester's list): on Linux and macOS the first
-/// answer is the one asserted. Windows frees a killed process's locks a
-/// little after the process ends, so there a `run_resuming` is asked again
-/// for at most 5 s.
-async fn resume_after_kill<H: ClientHandler>(
-    client: &RunningService<RoleClient, H>,
-    run_id: &str,
-) -> Value {
-    let mut answer = resume_as(client, run_id).await;
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while cfg!(windows)
-        && answer["structuredContent"]["code"] == "run_resuming"
-        && Instant::now() < deadline
-    {
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        answer = resume_as(client, run_id).await;
-    }
-    answer
 }
 
 /// Waits until `held` exists: a process reached the hold stage it names.
@@ -1877,7 +1857,7 @@ async fn app_006_589_a_killed_serves_script_run_resumes_at_the_first_resume_run(
     );
     setup.approve(&approval);
     deadline_within_the_hour(&setup, &run_id).await;
-    let resumed = resume_after_kill(&client, &run_id).await;
+    let resumed = resume_as(&client, &run_id).await;
     let resumer = holds_of(setup.path(), &run_id)
         .await
         .claimer
@@ -1924,6 +1904,7 @@ async fn app_006_589_a_serve_killed_under_its_claim_is_taken_over_at_once() {
     });
     wait_for("the refund at the server", || setup.received("refund") == 1).await;
     kill(child, client).await;
+    crate::support::until_let_go(setup.path(), &run_id).await;
     let before = holds_of(setup.path(), &run_id).await;
     let claimer = before.claimer.clone().expect("the row names its claimer");
     assert_eq!(before.taken, 1, "{before:?}");
@@ -1947,7 +1928,7 @@ async fn app_006_589_a_serve_killed_under_its_claim_is_taken_over_at_once() {
     );
 
     let (child, client) = setup.serve(&[]).await;
-    let taken = resume_after_kill(&client, &run_id).await;
+    let taken = resume_as(&client, &run_id).await;
     stop(child, client).await;
     assert!(taken.to_string().contains("unknown_outcome"), "{taken}");
     assert_eq!(setup.received("refund"), 1, "the refund was sent twice");
@@ -2260,7 +2241,7 @@ async fn app_006_589_a_child_that_outlives_a_killed_serve_holds_nothing() {
 
     let (child, client) = setup.serve(&[]).await;
     setup.approve(&approval);
-    let resumed = resume_after_kill(&client, &run_id).await;
+    let resumed = resume_as(&client, &run_id).await;
     stop(child, client).await;
     let still = std::process::Command::new("kill")
         .args(["-0", &pid.to_string()])
@@ -2425,8 +2406,10 @@ async fn app_006_589_a_start_that_races_a_sweep_keeps_its_own_file() {
     );
     kill(c_child, c_client).await;
     started.abort();
+    crate::support::until_let_go(setup.path(), &run_id).await;
+
     setup.approve(&approval);
-    let resumed = resume_after_kill(&b_client, &run_id).await;
+    let resumed = resume_as(&b_client, &run_id).await;
     stop(b_child, b_client).await;
     assert_ne!(resumed["isError"], json!(true), "{resumed}");
     assert_eq!(setup.received("refund"), 1, "the refund");
@@ -2611,24 +2594,14 @@ async fn app_006_589_a_request_state_retry_claims_a_dead_holders_run_at_once() {
     let (_, run_id) = setup.one_pending().await;
     kill(child, client).await;
     assert_eq!(setup.received("refund"), 0, "sent before its approval");
+    crate::support::until_let_go(setup.path(), &run_id).await;
 
     let (child, client) = setup.serve_as(answering_client(), &[]).await;
     deadline_within_the_hour(&setup, &run_id).await;
-    let mut resumed = serde_json::to_value(complete(
+    let resumed = serde_json::to_value(complete(
         once(&client, retry(execute(SEEDED), &state, approve())).await,
     ))
     .expect("json");
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while cfg!(windows)
-        && resumed["structuredContent"]["code"] == "run_resuming"
-        && Instant::now() < deadline
-    {
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        resumed = serde_json::to_value(complete(
-            once(&client, retry(execute(SEEDED), &state, approve())).await,
-        ))
-        .expect("json");
-    }
     stop(child, client).await;
     assert_ne!(resumed["isError"], json!(true), "{resumed}");
     assert_eq!(output(&resumed), expected, "the output");
@@ -2646,8 +2619,9 @@ async fn app_006_589_two_finders_of_one_dead_claimer_one_takes_the_run() {
     // second claim. `serve` A is killed under its claim, the refund sent
     // and not answered. B and C both prove A gone and are held there
     // (`hold:gone_proven`), then go on together. Exactly one takes the run
-    // (`unknown_outcome`), the other answers `run_resuming`, and the refund
-    // is not sent again.
+    // and ends it (`unknown_outcome`, one `run_finished`); the other answers
+    // `run_resuming`, or, when the end came first, that end, kept on the
+    // row. The refund is not sent again.
     let setup = Setup::with_scenario(&slow_refund(20_000), "0s");
     let (approval, run_id) = suspended(&setup).await;
     setup.approve(&approval);
@@ -2662,6 +2636,7 @@ async fn app_006_589_two_finders_of_one_dead_claimer_one_takes_the_run() {
     });
     wait_for("the refund at the server", || setup.received("refund") == 1).await;
     kill(child, client).await;
+    crate::support::until_let_go(setup.path(), &run_id).await;
     assert_eq!(holds_of(setup.path(), &run_id).await.taken, 1);
 
     let (b_hook, b_hold) = hold_hook(&setup, "b-hold", "gone_proven");
@@ -2679,18 +2654,25 @@ async fn app_006_589_two_finders_of_one_dead_claimer_one_takes_the_run() {
     let (b, c, ()) = tokio::join!(by_b, by_c, release);
     stop(b_child, b_client).await;
     stop(c_child, c_client).await;
-    let took = [&b, &c]
-        .into_iter()
-        .filter(|answer| answer.to_string().contains("unknown_outcome"))
-        .count();
-    let resuming = [&b, &c]
-        .into_iter()
-        .filter(|answer| answer["structuredContent"]["code"] == "run_resuming")
-        .count();
-    assert_eq!(
-        (took, resuming),
-        (1, 1),
-        "not one take and one run_resuming:\nB: {b}\nC: {c}"
+    let ends = entries_of(
+        setup.path(),
+        &run_id,
+        callgate_journal::EntryKind::RunFinished,
+    )
+    .await;
+    assert_eq!(ends.len(), 1, "not one end: {ends:?}\nB: {b}\nC: {c}");
+    let (took, other) = if b.to_string().contains("unknown_outcome") {
+        (&b, &c)
+    } else {
+        (&c, &b)
+    };
+    assert!(
+        took.to_string().contains("unknown_outcome"),
+        "neither took the run:\nB: {b}\nC: {c}"
+    );
+    assert!(
+        other["structuredContent"]["code"] == "run_resuming" || text(other) == text(took),
+        "the other is neither run_resuming nor the kept end:\nB: {b}\nC: {c}"
     );
     assert_eq!(setup.received("refund"), 1, "the refund was sent again");
 }
@@ -2740,6 +2722,7 @@ async fn app_006_589_a_run_stored_again_by_its_taker_names_its_taker() {
         .expect("A's row names A");
     kill(child, client).await;
     started.abort();
+    crate::support::until_let_go(setup.path(), &run_id).await;
     setup.approve(&first);
 
     let (b_child, b_client) = setup.serve(&[]).await;
@@ -2798,11 +2781,12 @@ async fn app_006_589_a_serve_that_ends_without_releasing_its_run_leaves_it_free_
     let (approval, run_id) = setup.one_pending().await;
     stop_in_order(child, client, Stop::Sigterm).await;
     started.abort();
+    crate::support::until_let_go(setup.path(), &run_id).await;
 
     let (child, client) = setup.serve(&[]).await;
     setup.approve(&approval);
     deadline_within_the_hour(&setup, &run_id).await;
-    let resumed = resume_after_kill(&client, &run_id).await;
+    let resumed = resume_as(&client, &run_id).await;
     stop(child, client).await;
     assert_ne!(resumed["isError"], json!(true), "{resumed}");
     assert_eq!(setup.received("refund"), 1, "the refund");
