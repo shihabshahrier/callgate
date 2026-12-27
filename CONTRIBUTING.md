@@ -47,7 +47,7 @@ cargo xtask ci                                           # every check CI runs o
 
 ## Review and merge
 
-A maintainer reviews the design and the tests, and merges by squash. The core team is one owner and several Claude Code sessions in fixed roles; their comments start with the role (`[architect]`, `[builder]`, `[tester]`). [workflow.md](docs/engineering/workflow.md) describes how they work, and you do not need it to contribute.
+A maintainer reviews the design and the tests, and merges by squash. The core team is one owner and several Claude Code sessions in fixed roles; their comments start with the role (`[architect]`, `[builder]`, `[tester]`, `[reviewer]`). [workflow.md](docs/engineering/workflow.md) describes how they work, and you do not need it to contribute.
 
 ## Conduct and license
 
