@@ -7654,7 +7654,7 @@ const HOLDS_300_MIB_THEN_ASKS: &str = "x = 'a' * (300 * 1024 * 1024)\n\
 
 /// `svc` with `hold`, which holds each call `hold_ms` and answers
 /// `in_flight=<n>`: the most calls of it held at once.
-fn holding(hold_ms: u64) -> Scenario {
+fn holding_scenario(hold_ms: u64) -> Scenario {
     scenario_of(
         json!({"ping": {"text": "pong"}, "refund": {"text": "refunded"},
                        "hold": {"in_flight": {"hold_ms": hold_ms}}}),
@@ -7694,7 +7694,7 @@ async fn app_006_a_resumed_run_keeps_the_memory_limit_it_started_with() {
     // and asks. `memory_mb` is lowered to 256 while it waits; approved and
     // resumed, it completes, and its refund is sent once.
     tokio::time::timeout(HEAVY_LIMIT, async {
-        let setup = Setup::with_scenario(&holding(10), "0s");
+        let setup = Setup::with_scenario(&holding_scenario(10), "0s");
         setup.write_config("0s", false, &memory_mb(512, None), "ask");
         let (resumed, suspensions) = resumed_at_each_ask(&setup, HOLDS_300_MIB_THEN_ASKS, |_| {
             setup.write_config("0s", false, &memory_mb(256, None), "ask");
@@ -7719,7 +7719,7 @@ async fn app_006_two_runs_resumed_together_on_a_pool_of_one_never_run_at_once() 
     // both are resumed at once. Each holds `svc.hold` for 3 s after its
     // refund: had they run at once, one would see `in_flight=2`.
     tokio::time::timeout(HEAVY_LIMIT, async {
-        let setup = Setup::with_scenario(&holding(3000), "0s");
+        let setup = Setup::with_scenario(&holding_scenario(3000), "0s");
         setup.write_config("0s", false, &memory_mb(512, Some(1)), "ask");
         let (child, client) = setup.serve(&[]).await;
         let mut waiting = Vec::new();
