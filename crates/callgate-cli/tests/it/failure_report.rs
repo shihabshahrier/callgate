@@ -426,6 +426,16 @@ async fn jrn_003_a_worker_that_dies_carries_the_report() {
     insta::assert_snapshot!("jrn_003_golden_internal_error", golden(&answer));
 }
 
+/// A `calls` batch of two pings, `seq` 1 and 2, as a script's
+/// `asyncio.gather` sends it (EXE-006).
+fn calls_batch() -> Value {
+    let ping = |seq: u64| {
+        json!({"seq": seq, "tool": "svc.ping", "arguments": {"n": seq},
+               "position": {"line": 1, "column": 1}})
+    };
+    json!({"type": "calls", "calls": [ping(1), ping(2)]})
+}
+
 #[rstest]
 #[case::after_a_call(
     json!({"type": "call", "seq": 1, "tool": "svc.ping", "arguments": {"n": 1},
@@ -433,6 +443,9 @@ async fn jrn_003_a_worker_that_dies_carries_the_report() {
     &[1]
 )]
 #[case::after_a_log(json!({"type": "log", "stream": "stdout", "chunk": "hello\n"}), &[])]
+// Item 2 of the architect's read of #517 (8099517525): a `calls` batch
+// begins a run as a `call` does.
+#[case::after_a_calls_batch(calls_batch(), &[1, 2])]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn exe_003_a_too_deep_after_a_call_or_a_log_is_a_protocol_violation(
     #[case] first: Value,
@@ -478,6 +491,9 @@ async fn exe_003_a_too_deep_after_a_call_or_a_log_is_a_protocol_violation(
     &[1]
 )]
 #[case::after_a_log(json!({"type": "log", "stream": "stdout", "chunk": "hello\n"}), &[])]
+// Item 2 of the architect's read of #517 (8099517525): a `calls` batch
+// begins a run as a `call` does.
+#[case::after_a_calls_batch(calls_batch(), &[1, 2])]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn exe_003_a_past_bound_after_a_call_or_a_log_is_a_protocol_violation(
     #[case] first: Value,
