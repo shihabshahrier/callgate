@@ -64,8 +64,17 @@ impl Fatal {
 }
 
 /// Runs the worker. Returns when the host closes stdin between runs, or on a
-/// fatal error.
+/// fatal error. Everything runs on a stack of [`crate::STACK_BYTES`],
+/// grown on the main thread before the worker confines itself: a confined
+/// worker can start no thread, and the stack it inherits is whatever
+/// `serve`'s was (#495).
 pub(crate) fn main() -> ExitCode {
+    stacker::grow(crate::STACK_BYTES, confined)
+}
+
+/// [`main`]'s work, on the worker's own stack: its warm-up, its
+/// confinement, then its runs.
+fn confined() -> ExitCode {
     script::warm_up();
     if let Err(error) = callgate_confine::confine(crate::LIMITS) {
         eprintln!("callgate-worker: {error}");
