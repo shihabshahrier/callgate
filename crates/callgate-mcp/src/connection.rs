@@ -351,6 +351,22 @@ impl Server {
         Health::Unhealthy { reason }
     }
 
+    /// A health check that did not end with an answer (it panicked, #385
+    /// row 10b) counts as failed: the current connection stops, and the
+    /// next lease starts the server again.
+    pub(crate) async fn check_failed(&self, reason: &str) {
+        let generation = {
+            let state = self.state.lock().await;
+            state
+                .connection
+                .as_ref()
+                .map(|connection| connection.generation)
+        };
+        if let Some(generation) = generation {
+            self.stop_if(generation, reason).await;
+        }
+    }
+
     /// Closes connection `generation`, if it is still the current one.
     async fn stop_if(&self, generation: u64, reason: &str) {
         let mut state = self.state.lock().await;

@@ -1,0 +1,782 @@
+//! #385 (DX-001): `serve` ends when its main thread panics, instead of
+//! hanging with its client waiting on a stream that never closes.
+//!
+//! A panic on the main thread unwinds it, and the unwinding drops tokio's
+//! runtime, which waits for its threads: the blocking thread that reads
+//! stdin while the client keeps it open, or, when tokio cannot start a
+//! worker thread, workers of a runtime that never finished building. The
+//! criteria (the architect's, on #385): a panic on `main` ends `serve`
+//! within 2 s with exit 101; its stderr has one line that names the cause
+//! and holds no secret; a stdio client sees its stream close; nothing
+//! `serve` started outlives it.
+
+#![cfg(target_os = "linux")]
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::process::Stdio;
+use std::time::{Duration, Instant};
+
+use callgate_testkit::stdio::{Scenario, StdioMock};
+use serde_json::{Value, json};
+use tokio::io::AsyncReadExt;
+use tokio::process::Command;
+
+/// A config with its journal in `dir`, in `mode`, with `servers` (the
+/// `[server.*]` tables) after it.
+fn config(dir: &Path, mode: &str, servers: &str) {
+    let text = format!(
+        "version = 1\n\n[expose]\nmode = {mode:?}\n\n[journal]\nstore = {journal:?}\n\n{servers}",
+        journal = format!("sqlite:{}", dir.join("journal.db").display()),
+    );
+    callgate_testkit::home::write_config(&dir.join("callgate.toml"), &text);
+}
+
+/// A stdio server with one tool, which `serve` starts as its child.
+fn server() -> StdioMock {
+    let ping = json!({
+        "name": "ping",
+        "description": "Answers.",
+        "inputSchema": {"type": "object", "properties": {}}
+    });
+    StdioMock::new(
+        &Scenario::from_json(
+            &json!({"name": "svc", "tools": [ping], "responses": {"ping": "echo"}}).to_string(),
+        )
+        .expect("a valid scenario"),
+    )
+}
+
+/// `serve --stdio` in `dir`, with an empty environment but for the paths.
+fn serve(command: &mut Command, dir: &Path) {
+    command
+        .current_dir(dir)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", dir)
+        .env("TMPDIR", dir)
+        .env("XDG_CONFIG_HOME", dir.join(".config"))
+        .env("XDG_DATA_HOME", dir.join(".local/share"));
+}
+
+/// `pid`'s parent and start time, from `/proc/<pid>/stat`, while it runs
+/// (not a zombie).
+fn stat(pid: u32) -> Option<(u32, u64)> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let after: Vec<&str> = stat[stat.rfind(')')? + 1..].split_whitespace().collect();
+    // After the name: state, parent, ..., start time (field 22, 20th here).
+    if *after.first()? == "Z" {
+        return None;
+    }
+    Some((after.get(1)?.parse().ok()?, after.get(19)?.parse().ok()?))
+}
+
+/// Every running process descended from `pid`, with its start time.
+fn descendants(pid: u32) -> BTreeMap<u32, u64> {
+    let all: Vec<(u32, u32, u64)> = std::fs::read_dir("/proc")
+        .expect("/proc")
+        .filter_map(|entry| {
+            let child: u32 = entry.ok()?.file_name().to_str()?.parse().ok()?;
+            let (parent, started) = stat(child)?;
+            Some((child, parent, started))
+        })
+        .collect();
+    let mut found = BTreeMap::new();
+    let mut parents = vec![pid];
+    while let Some(parent) = parents.pop() {
+        for (child, _, started) in all.iter().filter(|(_, p, _)| *p == parent) {
+            if found.insert(*child, *started).is_none() {
+                parents.push(*child);
+            }
+        }
+    }
+    found
+}
+
+/// What `serve` did: its exit status and when it ended, each stderr line
+/// with when it came, whether its stdout closed (the client's stream),
+/// every process it started while it ran, and those of them still running
+/// 2 s after it ended.
+struct Ended {
+    status: std::process::ExitStatus,
+    at: Instant,
+    lines: Vec<(Instant, String)>,
+    stdout_closed: bool,
+    started: BTreeMap<u32, u64>,
+    left: Vec<u32>,
+}
+
+impl Ended {
+    fn stderr(&self) -> String {
+        self.lines
+            .iter()
+            .map(|(_, line)| format!("{line}\n"))
+            .collect()
+    }
+
+    /// The one stderr line that holds `marker`, and when it came.
+    fn the_line(&self, marker: &str) -> Instant {
+        let found: Vec<&(Instant, String)> = self
+            .lines
+            .iter()
+            .filter(|(_, line)| line.contains(marker))
+            .collect();
+        assert_eq!(found.len(), 1, "{}", self.stderr());
+        found[0].0
+    }
+}
+
+/// `command` run with its stdin held open, as a client's, until it ends or
+/// `limit` passes. Its descendants are read every 20 ms while it runs.
+async fn run(command: Command, limit: Duration) -> Ended {
+    run_with(command, limit, &[]).await
+}
+
+/// [`run`], with the client writing `messages` (JSON-RPC, one per line)
+/// first.
+async fn run_with(mut command: Command, limit: Duration, messages: &[Value]) -> Ended {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("start serve");
+    let pid = child.id().expect("serve's pid");
+    let mut stdin = child.stdin.take();
+    if let Some(stdin) = stdin.as_mut() {
+        for message in messages {
+            stdin
+                .write_all(format!("{message}\n").as_bytes())
+                .await
+                .expect("write a message");
+        }
+    }
+    // The client's side of the stream stays open: nothing here closes it.
+    let _stdin = stdin;
+    let mut stdout = child.stdout.take().expect("stdout");
+    let stderr = child.stderr.take().expect("stderr");
+    let reading = tokio::spawn(async move {
+        let mut lines = Vec::new();
+        let mut reader = tokio::io::BufReader::new(stderr).lines();
+        while let Ok(Some(line)) = reader.next_line().await {
+            lines.push((Instant::now(), line));
+        }
+        lines
+    });
+    let began = Instant::now();
+    let mut started = BTreeMap::new();
+    let status = loop {
+        // Read before the wait, so the last reading is at most 20 ms old
+        // when `serve` ends.
+        started.extend(descendants(pid));
+        match tokio::time::timeout(Duration::from_millis(20), child.wait()).await {
+            Ok(status) => break status.expect("wait"),
+            Err(_) => assert!(
+                began.elapsed() < limit,
+                "serve did not end within {limit:?} of its start"
+            ),
+        }
+    };
+    let at = Instant::now();
+    let mut left: Vec<u32> = started.keys().copied().collect();
+    while !left.is_empty() && at.elapsed() < Duration::from_secs(2) {
+        left.retain(|pid| stat(*pid).is_some_and(|(_, since)| since == started[pid]));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    left.retain(|pid| stat(*pid).is_some_and(|(_, since)| since == started[pid]));
+    let mut out = Vec::new();
+    let stdout_closed = tokio::time::timeout(Duration::from_secs(5), stdout.read_to_end(&mut out))
+        .await
+        .is_ok();
+    let lines = tokio::time::timeout(Duration::from_secs(5), reading)
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default();
+    Ended {
+        status,
+        at,
+        lines,
+        stdout_closed,
+        started,
+        left,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dx_001_serve_ends_within_2_s_of_a_panic_on_its_main_thread() {
+    // The panic comes 1 s after `serve` began to serve, while it reads its
+    // client's stdin (`CALLGATE_TEST_PANIC=serving`, test-hooks builds), so
+    // the unwinding would wait for that read. In code mode with a stdio
+    // server, `serve` has children by then: the server, the schema worker
+    // and the script workers it warms. With nothing else to wait for, the
+    // whole run takes a start and the panic: 30 s is far past it, and the
+    // end is held to 2 s from the panic below.
+    let dir = tempfile::tempdir().expect("dir");
+    let svc = server();
+    config(
+        dir.path(),
+        "code",
+        &format!(
+            "[server.svc]\ncommand = {:?}\nargs = {:?}\n",
+            svc.program().display().to_string(),
+            svc.args()
+        ),
+    );
+    let mut command = Command::new(env!("CARGO_BIN_EXE_callgate"));
+    command.args(["serve", "--stdio"]);
+    serve(&mut command, dir.path());
+    command.env("CALLGATE_TEST_PANIC", "serving");
+    let ended = run(command, Duration::from_secs(30)).await;
+    assert_eq!(ended.status.code(), Some(101), "{}", ended.stderr());
+    assert!(ended.stdout_closed, "the client's stream did not close");
+    // One line names the cause, and the end comes within 2 s of it.
+    let panicked = ended.the_line("CALLGATE_TEST_PANIC serving");
+    let after = ended.at.saturating_duration_since(panicked);
+    assert!(
+        after < Duration::from_secs(2),
+        "serve ended {after:?} after its panic"
+    );
+    // Nothing it started outlives it by 2 s.
+    assert!(
+        ended.started.len() >= 2,
+        "serve started too few processes to test: {:?}\n{}",
+        ended.started,
+        ended.stderr()
+    );
+    assert!(
+        ended.left.is_empty(),
+        "still running 2 s after serve ended: {:?} of {:?}",
+        ended.left,
+        ended.started
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dx_001_serve_ends_when_tokio_cannot_start_its_workers() {
+    // The case #385 was found with: tokio cannot start a worker thread, and
+    // `main` panics while the runtime builds ("OS can't spawn worker
+    // thread"). The workers it had started keep the unwinding's drop of the
+    // runtime waiting, so `serve` hung. Made the same in any layout: one
+    // malloc arena (`MALLOC_ARENA_MAX=1`), stacks of 64 MiB
+    // (`RUST_MIN_STACK`) and 64 workers under 400 MB of address space
+    // (`ulimit -v 400000`): a few workers start, and the next cannot. (Found
+    // with 64 workers' own arenas filling the space; in 1 run of 20 those
+    // fit, and `serve` failed later at the journal's thread.) The panic
+    // comes before anything else of the start, so the whole run is held to
+    // 10 s.
+    let dir = tempfile::tempdir().expect("dir");
+    config(dir.path(), "passthrough", "");
+    let mut command = Command::new("/bin/sh");
+    command.args([
+        "-c",
+        "ulimit -v 400000 && exec \"$0\" serve --stdio",
+        env!("CARGO_BIN_EXE_callgate"),
+    ]);
+    serve(&mut command, dir.path());
+    command
+        .env("MALLOC_ARENA_MAX", "1")
+        .env("RUST_MIN_STACK", "67108864")
+        .env("TOKIO_WORKER_THREADS", "64");
+    let ended = run(command, Duration::from_secs(10)).await;
+    assert_eq!(ended.status.code(), Some(101), "{}", ended.stderr());
+    assert!(ended.stdout_closed, "the client's stream did not close");
+    let panicked = ended.the_line("can't spawn worker thread");
+    let after = ended.at.saturating_duration_since(panicked);
+    assert!(
+        after < Duration::from_secs(2),
+        "serve ended {after:?} after its panic"
+    );
+}
+
+// ---- serve's set (#385, the architect's order 8109693850) -------------------------------
+
+/// The keys a config with an approval channel needs, from the `env` store.
+const KEYS: [(&str, &str); 5] = [
+    (
+        "CALLGATE_SECRET_CALLGATE_APPROVAL_KEY",
+        "YXBwcm92YWwta2V5LWFwcC0wMDUtdGVzdC1rZXktMzI=",
+    ),
+    (
+        "CALLGATE_SECRET_CALLGATE_JOURNAL_MAC",
+        "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=",
+    ),
+    (
+        "CALLGATE_SECRET_CALLGATE_RESULT_KEY",
+        "cmVzdWx0LWtleS1hcHAtMDA1LXRlc3RzLTMyLWJ5dGU=",
+    ),
+    (
+        "CALLGATE_SECRET_CALLGATE_RESUME_KEY",
+        "cmVzdW1lLWtleS1hcHAtMDA1LXRlc3RzLTMyLWJ5dGU=",
+    ),
+    (
+        "CALLGATE_SECRET_APPROVALS_CALLBACK",
+        "cb-secret-441-7f3e9a1c2b4d6e8f",
+    ),
+];
+
+/// A code-mode config whose `serve` keeps every task of its set: the
+/// approval channels `mcp` and `callback` (whose listener is a member, and
+/// with which stored runs are swept), and `[telemetry]`, whose exporter is
+/// one. Nothing listens at the telemetry endpoint; the exporter only runs.
+fn keyed(dir: &Path) {
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|listener| listener.local_addr())
+        .expect("a free port")
+        .port();
+    let text = format!(
+        "version = 1\n\n[expose]\nmode = \"code\"\n\n[journal]\nstore = {journal:?}\n\n\
+         [secrets]\nbackend = \"env\"\n\n[telemetry]\notlp_endpoint = \"http://127.0.0.1:9\"\n\n\
+         [approvals]\nchannels = [\"mcp\", \"callback\"]\n\n[approvals.callback]\n\
+         url = \"http://127.0.0.1:9/approvals\"\nlisten = \"127.0.0.1:{port}\"\n\
+         secret = \"secret:approvals-callback\"\n",
+        journal = format!("sqlite:{}", dir.join("journal.db").display()),
+    );
+    callgate_testkit::home::write_config(&dir.join("callgate.toml"), &text);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dx_001_a_task_serve_keeps_for_its_life_that_panics_ends_serve() {
+    // The sweep's loop panics as it starts (`CALLGATE_TEST_STORE=
+    // panic:sweep-loop`, test-hooks builds), so it ends long before any
+    // stop: `serve` writes its one line, never the `JoinError`'s text,
+    // and ends with exit 1 within 2 s of it (the deadline is 1 s).
+    let dir = tempfile::tempdir().expect("dir");
+    keyed(dir.path());
+    let mut command = Command::new(env!("CARGO_BIN_EXE_callgate"));
+    command.args(["serve", "--stdio"]);
+    serve(&mut command, dir.path());
+    command
+        .envs(KEYS)
+        .env("CALLGATE_TEST_STORE", "panic:sweep-loop");
+    let ended = run(command, Duration::from_secs(30)).await;
+    assert_eq!(ended.status.code(), Some(1), "{}", ended.stderr());
+    assert!(ended.stdout_closed, "the client's stream did not close");
+    let said = "the sweep of the stored runs stopped: the task panicked";
+    let stopped = ended.the_line(said);
+    let after = ended.at.saturating_duration_since(stopped);
+    assert!(
+        after < Duration::from_secs(2),
+        "serve ended {after:?} after its line"
+    );
+    // The task's own message is only in the hook's line, redacted there.
+    let line = ended
+        .lines
+        .iter()
+        .find(|(_, line)| line.contains(said))
+        .map(|(_, line)| line.clone())
+        .unwrap_or_default();
+    assert!(!line.contains("test hook"), "{line}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dx_001_serves_set_holds_every_task_it_keeps_for_its_life() {
+    // The architect's order on #385: a member cannot be dropped quietly.
+    // Each member that joins says so at `debug`; with every one of them
+    // configured, the set is exactly these, in this order. The HTTP
+    // listener joins in `serve --http`. The health checks' loop is a member
+    // from the start, before and after the first server's lease.
+    for (args, http) in [
+        (&["serve", "--stdio"][..], false),
+        (&["serve", "--http", "127.0.0.1:0"][..], true),
+    ] {
+        let dir = tempfile::tempdir().expect("dir");
+        keyed(dir.path());
+        let mut command = Command::new(env!("CARGO_BIN_EXE_callgate"));
+        command.args(args);
+        serve(&mut command, dir.path());
+        command.envs(KEYS).env("CALLGATE_LOG", "callgate=debug");
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("start serve");
+        let mut stderr = child.stderr.take().expect("stderr");
+        let mut said = String::new();
+        let began = Instant::now();
+        let mut buffer = [0u8; 4096];
+        let done = if http {
+            "the HTTP listener"
+        } else {
+            "callgate serve started"
+        };
+        while !said.contains(done) {
+            assert!(began.elapsed() < Duration::from_secs(60), "{said}");
+            if let Ok(Ok(n)) =
+                tokio::time::timeout(Duration::from_secs(1), stderr.read(&mut buffer)).await
+            {
+                assert!(n > 0, "serve ended: {said}");
+                said.push_str(&String::from_utf8_lossy(&buffer[..n]));
+            }
+        }
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+        let joined: Vec<&str> = said
+            .lines()
+            .filter(|line| line.contains("joined its set"))
+            .filter_map(|line| line.split("member=").nth(1))
+            .map(|rest| {
+                rest.trim_start_matches('"')
+                    .split('"')
+                    .next()
+                    .unwrap_or(rest)
+            })
+            .collect();
+        let mut expected = vec![
+            "the approval callback's listener",
+            "the sweep of the stored runs",
+            "the telemetry exporter",
+            "the observed types' writer",
+            "the servers' health checks",
+        ];
+        if http {
+            expected.push("the HTTP listener");
+        }
+        assert_eq!(joined, expected, "{args:?}: {said}");
+    }
+}
+
+// ---- children (#385, criterion 4; the design note 8109879593) --------------------------
+
+/// A stand-in server that outlives its input's end, with its `[server.svc]`
+/// table. It writes its pid to `server.pid` in `dir`, ignores SIGTERM,
+/// leaves a child of its own (`sleep`, whose pid it writes to `child.pid`),
+/// and runs the testkit server `svc` (`"$@"`). When `svc` ends on EOF, it
+/// goes on. The table's `args` hold `svc`'s scenario, so the lock pins its
+/// tool.
+fn lingering(dir: &Path) -> (StdioMock, String) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let svc = server();
+    let script = dir.join("lingering.sh");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\necho $$ > '{dir}/server.pid'\ntrap '' TERM\n\
+             sleep 3600 < /dev/null > /dev/null 2>&1 &\necho $! > '{dir}/child.pid'\n\
+             \"$@\"\nwhile :; do sleep 1; done\n",
+            dir = dir.display()
+        ),
+    )
+    .expect("write the stand-in");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let args: Vec<String> = std::iter::once(svc.program().display().to_string())
+        .chain(svc.args().iter().cloned())
+        .collect();
+    let table = format!(
+        "[server.svc]\ncommand = {:?}\nargs = {args:?}\n",
+        script.display().to_string()
+    );
+    (svc, table)
+}
+
+/// The stand-in's pid and its child's, as it wrote them.
+fn lingering_pids(dir: &Path) -> Vec<u32> {
+    ["server.pid", "child.pid"]
+        .iter()
+        .map(|name| {
+            std::fs::read_to_string(dir.join(name))
+                .unwrap_or_else(|error| panic!("the stand-in wrote no {name}: {error}"))
+                .trim()
+                .parse()
+                .expect("a pid")
+        })
+        .collect()
+}
+
+/// [`keyed`], with `servers` (the `[server.*]` tables) after it.
+fn keyed_with(dir: &Path, servers: &str) {
+    keyed(dir);
+    let path = dir.join("callgate.toml");
+    let text = std::fs::read_to_string(&path).expect("the config") + "\n" + servers;
+    callgate_testkit::home::write_config(&path, &text);
+}
+
+/// The rule that lets `svc.ping` through, for a `[server.svc]` table.
+const PING_ALLOWED: &str = "[[rule]]\nid = \"ping\"\ntools = [\"svc.ping\"]\nverdict = \"allow\"\n";
+
+/// A client's first messages: `initialize`, then a call of `tool` with
+/// `arguments`, which starts the server it reaches.
+fn calling(tool: &str, arguments: Value) -> [Value; 3] {
+    [
+        json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+               "params": {"protocolVersion": "2025-11-25", "capabilities": {},
+                          "clientInfo": {"name": "serve-panics", "version": "1"}}}),
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+               "params": {"name": tool, "arguments": arguments}}),
+    ]
+}
+
+/// The stand-in and its child were seen running, and neither is 2 s after
+/// `serve` ended. A failure leaves nothing behind: what is left is killed
+/// first, the stand-in with its group (it leads one).
+fn lingering_ended(ended: &Ended, dir: &Path) {
+    let pids = lingering_pids(dir);
+    for pid in &ended.left {
+        let target = if *pid == pids[0] {
+            format!("-{pid}")
+        } else {
+            pid.to_string()
+        };
+        let _ = std::process::Command::new("kill")
+            .args(["-s", "KILL", "--", &target])
+            .status();
+    }
+    for pid in &pids {
+        assert!(
+            ended.started.contains_key(pid),
+            "the stand-in's {pid} was not seen running: {:?}\n{}",
+            ended.started,
+            ended.stderr()
+        );
+    }
+    assert!(
+        ended.left.is_empty(),
+        "still running 2 s after serve ended: {:?} (the stand-in and its child: {pids:?})\n{}",
+        ended.left,
+        ended.stderr()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dx_001_a_server_that_outlives_its_input_ends_with_a_panic_on_main() {
+    // Criterion 4 (#385): a panic on `main` exits at once, so no destructor
+    // and no stop ends the servers. A server that goes on after its input
+    // closes, ignoring SIGTERM, with a child of its own, would be left
+    // running. The client's call starts it; the panic waits until it runs
+    // (`CALLGATE_TEST_PANIC_AFTER`). The hook kills every registered server
+    // group before it exits, the child with it.
+    let dir = tempfile::tempdir().expect("dir");
+    let (_svc, table) = lingering(dir.path());
+    config(
+        dir.path(),
+        "passthrough",
+        &format!("{table}\n{PING_ALLOWED}"),
+    );
+    let mut command = Command::new(env!("CARGO_BIN_EXE_callgate"));
+    command.args(["serve", "--stdio"]);
+    serve(&mut command, dir.path());
+    command
+        .env("CALLGATE_TEST_PANIC", "serving")
+        .env("CALLGATE_TEST_PANIC_AFTER", dir.path().join("child.pid"));
+    let messages = calling("svc__ping", json!({}));
+    let ended = run_with(command, Duration::from_secs(30), &messages).await;
+    assert_eq!(ended.status.code(), Some(101), "{}", ended.stderr());
+    lingering_ended(&ended, dir.path());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dx_001_a_server_that_outlives_its_input_ends_with_serves_early_end() {
+    // Criterion 4 for the early end: the client's call starts the
+    // stand-in, then the sweep's loop panics (it waits until the stand-in
+    // runs). `serve` begins its stop, and its deadline exits 1 s after the
+    // line, while the stop still waits out the stand-in's grace. The
+    // deadline kills every registered server group before it exits.
+    let dir = tempfile::tempdir().expect("dir");
+    let (_svc, table) = lingering(dir.path());
+    keyed_with(dir.path(), &format!("{table}\n{PING_ALLOWED}"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_callgate"));
+    command.args(["serve", "--stdio"]);
+    serve(&mut command, dir.path());
+    command
+        .envs(KEYS)
+        .env("CALLGATE_TEST_STORE", "panic:sweep-loop")
+        .env("CALLGATE_TEST_PANIC_AFTER", dir.path().join("child.pid"));
+    let messages = calling("call_tool", json!({"tool": "svc.ping", "arguments": {}}));
+    let ended = run_with(command, Duration::from_secs(30), &messages).await;
+    assert_eq!(ended.status.code(), Some(1), "{}", ended.stderr());
+    ended.the_line("the sweep of the stored runs stopped: the task panicked");
+    lingering_ended(&ended, dir.path());
+}
+
+// ---- each member's own end (#385, the architect's answer on M11) -----------------------
+
+/// The testkit server `svc`'s `[server.svc]` table, and the rule that lets
+/// its tool through.
+fn svc_allowed(svc: &StdioMock) -> String {
+    format!(
+        "[server.svc]\ncommand = {:?}\nargs = {:?}\n\n{PING_ALLOWED}",
+        svc.program().display().to_string(),
+        svc.args()
+    )
+}
+
+#[rstest::rstest]
+#[case::http_listener("http-listener", "the HTTP listener")]
+#[case::callback_listener("callback-listener", "the approval callback's listener")]
+#[case::telemetry_exporter("telemetry-exporter", "the telemetry exporter")]
+#[case::health_checks("health-checks", "the servers' health checks")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dx_001_each_task_serve_keeps_for_its_life_ends_serve_when_it_panics(
+    #[case] hook: &str,
+    #[case] member: &str,
+) {
+    // The architect's answer on #577 (M11): the sweep's test shows the
+    // mechanism, and a member whose own end is never sent would be #385
+    // again for that member. So each other member panics as it starts
+    // (`CALLGATE_TEST_PANIC_MEMBER`, test-hooks builds), and `serve` ends as
+    // in the sweep's test: exit 1, within 2 s of the one line that names
+    // the member, with no text of the panic in it. The HTTP listener is
+    // `serve --http`'s. The health checks' loop starts with the first
+    // lease, so the client's call starts `svc`.
+    let dir = tempfile::tempdir().expect("dir");
+    let svc = server();
+    keyed_with(dir.path(), &svc_allowed(&svc));
+    let http = hook == "http-listener";
+    let mut command = Command::new(env!("CARGO_BIN_EXE_callgate"));
+    if http {
+        command.args(["serve", "--http", "127.0.0.1:0"]);
+    } else {
+        command.args(["serve", "--stdio"]);
+    }
+    serve(&mut command, dir.path());
+    command.envs(KEYS).env("CALLGATE_TEST_PANIC_MEMBER", hook);
+    let messages = if http {
+        Vec::new()
+    } else {
+        calling("call_tool", json!({"tool": "svc.ping", "arguments": {}})).to_vec()
+    };
+    let ended = run_with(command, Duration::from_secs(30), &messages).await;
+    assert_eq!(ended.status.code(), Some(1), "{}", ended.stderr());
+    assert!(ended.stdout_closed, "the client's stream did not close");
+    let said = format!("{member} stopped: the task panicked");
+    let stopped = ended.the_line(&said);
+    let after = ended.at.saturating_duration_since(stopped);
+    assert!(
+        after < Duration::from_secs(2),
+        "serve ended {after:?} after its line"
+    );
+    let line = ended
+        .lines
+        .iter()
+        .find(|(_, line)| line.contains(&said))
+        .map(|(_, line)| line.clone())
+        .unwrap_or_default();
+    assert!(!line.contains("test hook"), "{line}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dx_001_a_health_check_that_panics_stops_its_server_and_says_so() {
+    // Row 10b of #385 (the architect's 8109693850): a health check that
+    // panics is recovered on purpose, but not silently. One line names its
+    // server and says only that the task panicked, and the check counts as
+    // failed: its server stops, and the next call starts it again. `serve`
+    // goes on. The first check panics (`CALLGATE_TEST_PANIC_MEMBER=
+    // health-check`), with checks every 1 s (`CALLGATE_TEST_HEALTH_MS`): the
+    // first check comes a second after the lease, which leaves the first
+    // call time to finish on a loaded runner (the tester's nit on #577).
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+    let dir = tempfile::tempdir().expect("dir");
+    let svc = server();
+    config(dir.path(), "passthrough", &svc_allowed(&svc));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_callgate"));
+    command.args(["serve", "--stdio"]);
+    serve(&mut command, dir.path());
+    command
+        .env("CALLGATE_TEST_PANIC_MEMBER", "health-check")
+        .env("CALLGATE_TEST_HEALTH_MS", "1000");
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("start serve");
+    let mut stdin = child.stdin.take().expect("stdin");
+    let mut answers = tokio::io::BufReader::new(child.stdout.take().expect("stdout")).lines();
+    let said = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let reading = {
+        let said = said.clone();
+        let mut lines = tokio::io::BufReader::new(child.stderr.take().expect("stderr")).lines();
+        tokio::spawn(async move {
+            while let Ok(Some(line)) = lines.next_line().await {
+                said.lock().expect("lines").push(line);
+            }
+        })
+    };
+    let stderr = || said.lock().expect("lines").join("\n");
+    for message in calling("svc__ping", json!({})) {
+        stdin
+            .write_all(format!("{message}\n").as_bytes())
+            .await
+            .expect("write a message");
+    }
+    /// The answer to request `id`, the lines before it skipped.
+    async fn answered(
+        id: u64,
+        answers: &mut tokio::io::Lines<tokio::io::BufReader<tokio::process::ChildStdout>>,
+    ) -> Value {
+        loop {
+            let line = tokio::time::timeout(Duration::from_secs(30), answers.next_line())
+                .await
+                .expect("an answer within 30 s")
+                .expect("read")
+                .expect("serve's output ended");
+            let answer: Value = serde_json::from_str(&line).expect("JSON-RPC");
+            if answer["id"] == id {
+                return answer;
+            }
+        }
+    }
+    let first = answered(2, &mut answers).await;
+    assert_eq!(first["result"]["isError"], false, "{first}");
+    let pids = svc.pids();
+    assert_eq!(pids.len(), 1, "{pids:?}");
+    // The first check panics: one line, its server's name and only that it
+    // panicked.
+    let began = Instant::now();
+    let line = loop {
+        if let Some(line) = said
+            .lock()
+            .expect("lines")
+            .iter()
+            .find(|line| line.contains("a health check ended"))
+        {
+            break line.clone();
+        }
+        assert!(
+            began.elapsed() < Duration::from_secs(30),
+            "no health check ended within 30 s:\n{}",
+            stderr()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert!(line.contains("svc"), "{line}");
+    assert!(line.contains("the task panicked"), "{line}");
+    assert!(!line.contains("test hook"), "{line}");
+    // It counts as failed: the server stops.
+    let began = Instant::now();
+    while stat(pids[0]).is_some() {
+        assert!(
+            began.elapsed() < Duration::from_secs(30),
+            "the server still runs 30 s after its check panicked:\n{}",
+            stderr()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // The next call starts it again, and `serve` goes on.
+    let again = json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                       "params": {"name": "svc__ping", "arguments": {}}});
+    stdin
+        .write_all(format!("{again}\n").as_bytes())
+        .await
+        .expect("write a call");
+    let second = answered(3, &mut answers).await;
+    assert_eq!(second["result"]["isError"], false, "{second}");
+    assert_eq!(svc.pids().len(), 2, "{:?}", svc.pids());
+    assert!(
+        child.try_wait().expect("serve's status").is_none(),
+        "serve ended:\n{}",
+        stderr()
+    );
+    let _ = child.start_kill();
+    let _ = child.wait().await;
+    reading.abort();
+}
