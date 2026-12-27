@@ -28,6 +28,7 @@ pub mod doctor;
 pub mod grants;
 
 pub mod journal_store;
+pub mod lifetime;
 
 pub mod policy_test;
 

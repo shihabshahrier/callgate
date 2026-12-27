@@ -81,6 +81,9 @@ struct Inner {
     servers: HashMap<String, Server>,
     health_interval_ms: AtomicU64,
     health_checks_started: AtomicBool,
+    /// The health checks' loop's end, once it has started and ended: `true`
+    /// when it panicked (#385, row 10a).
+    health_checks_ended: Arc<tokio::sync::watch::Sender<Option<bool>>>,
     /// Progress notifications dropped over the rate or a full queue (#19).
     progress_dropped: AtomicU64,
     /// This dispatcher, as the owner of its stdio servers' process groups.
@@ -132,6 +135,7 @@ impl Dispatcher {
                 servers: map,
                 health_interval_ms: AtomicU64::new(millis(DEFAULT_HEALTH_INTERVAL)),
                 health_checks_started: AtomicBool::new(false),
+                health_checks_ended: Arc::new(tokio::sync::watch::channel(None).0),
                 progress_dropped: AtomicU64::new(0),
                 owner: crate::group::owner(),
                 drains: TaskTracker::new(),
@@ -636,7 +640,29 @@ impl Dispatcher {
         {
             return;
         }
-        tokio::spawn(health_checks(Arc::downgrade(&self.inner)));
+        let checks = tokio::spawn(health_checks(Arc::downgrade(&self.inner)));
+        let ended = Arc::clone(&self.inner.health_checks_ended);
+        tokio::spawn(async move {
+            let panicked = match checks.await {
+                Ok(()) => false,
+                Err(joined) => joined.is_panic(),
+            };
+            ended.send_replace(Some(panicked));
+        });
+    }
+
+    /// The health checks' loop's end: pending until it has started (with
+    /// the first server's lease) and ended; `true` when it panicked. A
+    /// member of `serve`'s set (#385, row 10a). Once the dispatcher is gone
+    /// it resolves as ended, not panicked.
+    pub fn health_checks_ended(&self) -> impl Future<Output = bool> + Send + 'static {
+        let mut ended = self.inner.health_checks_ended.subscribe();
+        async move {
+            match ended.wait_for(Option::is_some).await {
+                Ok(ended) => ended.unwrap_or(false),
+                Err(_) => false,
+            }
+        }
     }
 }
 
@@ -656,19 +682,43 @@ async fn health_checks(inner: Weak<Inner>) {
         };
         // In parallel, so one hung server does not delay the others' checks.
         let mut checks = JoinSet::new();
+        let mut names = std::collections::HashMap::new();
         for (name, server) in &dispatcher.servers {
             if server.is_stdio() && server.is_running().await {
                 let dispatcher = Arc::clone(&dispatcher);
                 let name = name.clone();
-                checks.spawn(async move {
-                    if let Some(server) = dispatcher.servers.get(&name) {
+                let checked = name.clone();
+                let task = checks.spawn(async move {
+                    if let Some(server) = dispatcher.servers.get(&checked) {
                         server.health(dispatcher.redactor().as_deref()).await;
                     }
                 });
+                names.insert(task.id(), name);
             }
         }
         drop(dispatcher);
-        while checks.join_next().await.is_some() {}
+        // A check that panicked is recovered on purpose, not silently
+        // (#385, row 10b): logged with its server's name, only whether it
+        // panicked (#43), and counted as failed, so its server stops and the
+        // next lease starts it again.
+        while let Some(joined) = checks.join_next_with_id().await {
+            let Err(failed) = joined else {
+                continue;
+            };
+            let Some(name) = names.get(&failed.id()) else {
+                continue;
+            };
+            let reason = format!(
+                "the health check: {}",
+                callgate_proto::text::join_error_text(failed.is_panic())
+            );
+            tracing::warn!(server = %name, reason, "a health check ended");
+            if let Some(inner) = inner.upgrade()
+                && let Some(server) = inner.servers.get(name)
+            {
+                server.check_failed(&reason).await;
+            }
+        }
     }
 }
 
