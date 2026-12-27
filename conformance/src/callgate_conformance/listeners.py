@@ -136,8 +136,10 @@ class Listeners:
             if self._closed.is_set():
                 conn.close()
             data = b""
-            conn.settimeout(1.0)
             try:
+                # In the `try`: a connection that races `close()` is still
+                # recorded, and its reader ends without a traceback.
+                conn.settimeout(1.0)
                 while len(data) < MAX_DATA:
                     chunk = conn.recv(4096)
                     if not chunk:

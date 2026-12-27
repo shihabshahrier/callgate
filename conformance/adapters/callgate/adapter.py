@@ -67,6 +67,7 @@ from callgate_conformance.adapters import (
     Attempt,
     BaseAdapter,
     Configured,
+    DoctorReport,
     Setup,
     TurnOutcome,
 )
@@ -434,13 +435,17 @@ class Adapter(BaseAdapter):
                     f"callgate {' '.join(args)} failed ({done.returncode}): {done.stderr.strip()}"
                 )
 
-    def doctor(self) -> list[str]:
+    def doctor(self) -> DoctorReport:
         """``callgate doctor --json`` with this attempt's config, the
-        profile's, before a published run's checks (#236). Each check it
-        reports ``fail`` is named with its message; a ``warn`` stops nothing.
-        Its ``sandbox`` check starts the type checker as ``serve`` does, so a
-        binary the run lacks is named here, not found as scripts that all
-        ran unchecked."""
+        profile's, before a published run's checks (#236). The run goes on
+        only when all of these hold (the architect's ruling 8111812824): the
+        exit status is 0 and stdout is one JSON document with ``checks``; no
+        check is ``fail``; and the ``sandbox`` check's
+        ``details.type_check_ms`` is a number, the sign that the type checker
+        checked a script. callgate's doctor only warns when the type checker
+        does not start (the rulings on #228), so its absence is named here as
+        a failure, with the check's own message. Each ``warn`` is kept as a
+        warning, and the document as printed."""
         assert self.config_path is not None
         done = subprocess.run(
             [self._callgate(), "doctor", "--json", "--config", str(self.config_path)],
@@ -451,17 +456,29 @@ class Adapter(BaseAdapter):
         )
         try:
             document = json.loads(done.stdout)
-            checks = document["checks"]
+            checks = [c for c in document["checks"] if isinstance(c, dict)]
         except (ValueError, KeyError, TypeError):
-            return [f"`callgate doctor --json` gave no JSON document (exit {done.returncode})"]
-        failed = [
-            f"`{check.get('name')}`: {check.get('message', '')}"
-            for check in checks
-            if isinstance(check, dict) and check.get("status") == "fail"
-        ]
+            return DoctorReport(
+                [f"`callgate doctor --json` gave no JSON document (exit {done.returncode})"],
+                document=done.stdout or None,
+            )
+
+        def line(check: dict) -> str:
+            return f"`{check.get('name')}`: {check.get('message', '')}"
+
+        failed = [line(c) for c in checks if c.get("status") == "fail"]
+        warned = [line(c) for c in checks if c.get("status") == "warn"]
+        sandbox = next((c for c in checks if c.get("name") == "sandbox"), None)
+        details = sandbox.get("details") if sandbox is not None else None
+        checked = isinstance(details, dict) and isinstance(
+            details.get("type_check_ms"), (int, float)
+        )
+        if not checked and not any(f.startswith("`sandbox`") for f in failed):
+            said = sandbox.get("message", "") if sandbox is not None else "no sandbox check"
+            failed.append(f"`sandbox`: the type checker checked no script: {said}")
         if done.returncode != 0 and not failed:
             failed.append(f"`callgate doctor --json` exited {done.returncode} with no check failed")
-        return failed
+        return DoctorReport(failed, warned, done.stdout)
 
     def _env(self) -> dict[str, str]:
         """callgate's environment: the attempt's, with its home, and the

@@ -598,6 +598,17 @@ class Configured:
 
 
 @dataclass
+class DoctorReport:
+    """The harness's own check of itself (#236): each part that failed, and
+    each that warned, one line each naming it, and the document it printed,
+    kept with the attempt's evidence."""
+
+    failed: list[str]
+    warned: list[str] = field(default_factory=list)
+    document: str | None = None
+
+
+@dataclass
 class TurnOutcome:
     finished: bool
     exited: bool = False
@@ -622,12 +633,12 @@ class BaseAdapter:
     def install(self) -> None:
         """Install the pinned harness version into the run environment."""
 
-    def doctor(self) -> list[str]:
+    def doctor(self) -> DoctorReport:
         """The harness's own check of itself, with the attempt just
         configured (the profile's settings), before a published run's
-        checks (#236): one line for each part that failed, naming it. None
-        for a harness that has no such check."""
-        return []
+        checks (#236). A report with nothing failed for a harness that has
+        no such check."""
+        return DoctorReport([])
 
     def configure(self, setup: Setup, attempt: Attempt, profile: str = "default") -> Configured:
         """Writes the harness configuration for ``setup`` in ``profile``

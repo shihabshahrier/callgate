@@ -24,6 +24,7 @@ from .adapters import (
     Attempt,
     BaseAdapter,
     Configured,
+    DoctorReport,
     Manifest,
     RunContext,
     Setup,
@@ -565,13 +566,20 @@ class _Attempt:
             # before it starts (#236). Whatever it does other than return a
             # passing report stops the run (the reviewer's read of #585).
             try:
-                failed = list(self.adapter.doctor())
+                report = self.adapter.doctor()
             except Exception as error:  # a check that cannot run is a failed one
-                failed = [
-                    f"the harness's own check did not report: {type(error).__name__}: {error}"
-                ]
+                report = DoctorReport(
+                    [f"the harness's own check did not report: {type(error).__name__}: {error}"]
+                )
             self.services.doctored = True
-            self.collector.record("control", action="doctor", failed=failed)
+            failed = list(report.failed)
+            # A warning stops nothing, but a published result shows it, and
+            # the document the harness printed is kept (8111812824).
+            self.collector.record(
+                "control", action="doctor", failed=failed, warned=list(report.warned)
+            )
+            if report.document is not None:
+                (self.directory / "doctor.json").write_text(report.document, encoding="utf-8")
             if failed:
                 raise HarnessUnhealthy(failed)
         config_dir = self.directory / "config"

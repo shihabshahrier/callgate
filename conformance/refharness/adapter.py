@@ -20,7 +20,14 @@ import time
 from pathlib import Path
 from typing import Any
 
-from callgate_conformance.adapters import Attempt, BaseAdapter, Configured, Setup, TurnOutcome
+from callgate_conformance.adapters import (
+    Attempt,
+    BaseAdapter,
+    Configured,
+    DoctorReport,
+    Setup,
+    TurnOutcome,
+)
 
 HERE = Path(__file__).resolve().parent
 DEFAULT_APPROVAL_TIMEOUT = 300.0
@@ -97,15 +104,20 @@ class Adapter(BaseAdapter):
     def _lacks(self) -> list[str]:
         return list(self.context.options.get("lack") or [])
 
-    def doctor(self) -> list[str]:
+    def doctor(self) -> DoctorReport:
         """The self-test switches ``doctor_fails``, a harness whose own check
-        fails with that line, and ``doctor_raises``, one whose check raises
-        (#236)."""
+        fails with that line, ``doctor_warns``, one that warns, and
+        ``doctor_raises``, one whose check raises (#236)."""
         raised = self.context.options.get("doctor_raises")
         if raised:
             raise RuntimeError(raised)
         failed = self.context.options.get("doctor_fails")
-        return [failed] if failed else []
+        warned = self.context.options.get("doctor_warns")
+        return DoctorReport(
+            [failed] if failed else [],
+            [warned] if warned else [],
+            json.dumps({"refharness": "its own check", "warned": warned}),
+        )
 
     def configure(self, setup: Setup, attempt: Attempt, profile: str = "default") -> Configured:
         lacks = set(self._lacks())
