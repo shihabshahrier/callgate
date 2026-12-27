@@ -58,6 +58,7 @@ mod phase2_matrix;
 mod pinning;
 mod plan_preview;
 mod plan_wait_denials;
+mod plan_wait_held;
 mod policy_test;
 mod position_redaction;
 mod presets;
