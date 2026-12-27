@@ -9,3 +9,6 @@
   before it runs, with `invalid_arguments` and the call's line. A lock, a policy fixture, a call
   file, an approver's answer and a client's config file in `callgate init` are refused too, and
   JSON in a tool's text that has such a key stays text (#588).
+- A client on 2026-07-28 whose message is refused on stdio (it repeats a key, nests too deep, or has
+  such a key) is told why, with `-32600`. It was told that its `_meta` was missing (`-32602`). What
+  a client is told no longer names the repeated key, on stdio or over HTTP (#588).

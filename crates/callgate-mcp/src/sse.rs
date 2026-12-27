@@ -71,10 +71,7 @@ fn refusal_in(bytes: &Bytes, first: bool) -> Option<(crate::keys::Refusal, Optio
             scan.byte(byte);
         }
         if let Some(refusal) = scan.refused().cloned() {
-            let id = (!scan.has_method())
-                .then(|| scan.top_level_id())
-                .flatten()
-                .and_then(|id| serde_json::from_value::<RequestId>(id).ok());
+            let id = (!scan.has_method()).then(|| scan.top_level_id()).flatten();
             return Some((refusal, id));
         }
     }

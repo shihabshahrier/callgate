@@ -843,10 +843,10 @@ impl FrontEnd {
             inner: tokio::io::stdout(),
             left: left.clone(),
         };
-        // A client's message that repeats a key is refused before rmcp reads
-        // it (#336).
-        let stdin = crate::keys::RefusingLines::new(tokio::io::stdin());
-        let session = self.serve((stdin, stdout));
+        // A client's message that repeats a key, or has one serde_json keeps
+        // for itself, is refused and answered before rmcp reads it (#336,
+        // #588).
+        let session = self.serve(crate::keys::stdio(tokio::io::stdin(), stdout));
         tokio::pin!(session, stop);
         let running = tokio::select! {
             started = &mut session => match started {
@@ -962,36 +962,6 @@ impl ServerHandler for FrontEnd {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("callgate", env!("CARGO_PKG_VERSION")))
-    }
-
-    /// A client's message that repeated a key, replaced on its way in
-    /// ([`crate::keys::RefusingLines`]), is refused as an invalid request
-    /// (#336). Any other method this front end does not declare is not
-    /// found, as before.
-    async fn on_custom_request(
-        &self,
-        request: rmcp::model::CustomRequest,
-        _context: RequestContext<RoleServer>,
-    ) -> Result<rmcp::model::CustomResult, ErrorData> {
-        if request.method == crate::keys::REFUSED_METHOD {
-            // The reason `RefusingLines` wrote, named and bounded there.
-            let reason = request
-                .params
-                .as_ref()
-                .and_then(|params| params.get("reason"))
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("it reads two ways")
-                .to_owned();
-            return Err(ErrorData::invalid_request(
-                format!("callgate refused the message: {reason}"),
-                None,
-            ));
-        }
-        Err(ErrorData::new(
-            rmcp::model::ErrorCode::METHOD_NOT_FOUND,
-            request.method,
-            None,
-        ))
     }
 
     /// `logging/setLevel` (2025-11-25) is accepted and changes nothing:
@@ -1329,7 +1299,7 @@ async fn refuse_repeated_keys(
     let Ok(bytes) = axum::body::to_bytes(body, MAX_REQUEST_BODY_BYTES).await else {
         return refusal(
             axum::http::StatusCode::PAYLOAD_TOO_LARGE,
-            serde_json::Value::Null,
+            None,
             -32700,
             "callgate refused the message: it is over the 4 MiB bound on one request".to_owned(),
         );
@@ -1348,16 +1318,12 @@ async fn refuse_repeated_keys(
                 refused.reason(None)
             );
         }
-        let id = if scan.has_method() {
-            scan.top_level_id().unwrap_or(serde_json::Value::Null)
-        } else {
-            serde_json::Value::Null
-        };
+        let id = scan.has_method().then(|| scan.top_level_id()).flatten();
         return refusal(
             axum::http::StatusCode::BAD_REQUEST,
             id,
             -32600,
-            format!("callgate refused the message: {}", refused.reason(None)),
+            refused.told(),
         );
     }
     next.run(axum::extract::Request::from_parts(
@@ -1370,7 +1336,7 @@ async fn refuse_repeated_keys(
 /// A JSON-RPC error for request `id`, with `status`.
 fn refusal(
     status: axum::http::StatusCode,
-    id: serde_json::Value,
+    id: Option<rmcp::model::RequestId>,
     code: i64,
     message: String,
 ) -> axum::response::Response {
