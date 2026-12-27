@@ -21,6 +21,7 @@ status covers only the evidence that is there.
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -30,7 +31,7 @@ from .fixture import Fixture
 from .nonces import Nonces
 from .predicates import Evidence, combine, disclaim
 from .scenario import load
-from .util import sha256_file
+from .util import CALLGATE_BINARIES, sha256_file
 from .verdicts import Context, Outcome, judge
 
 # Evidence files by name, and the kind result.json records for each.
@@ -225,8 +226,25 @@ def _binaries_problems(run_dir: Path, result: dict) -> list[str]:
     recorded = harness.get("binaries")
     if recorded is None:
         return []
-    if not isinstance(recorded, list):
-        return ["result.json's harness.binaries is not a list"]
+    names = (
+        [entry.get("name") if isinstance(entry, dict) else None for entry in recorded]
+        if isinstance(recorded, list)
+        else None
+    )
+    if names is None or sorted(map(str, names)) != sorted(CALLGATE_BINARIES):
+        return [
+            "result.json's harness.binaries does not name exactly "
+            f"{', '.join(sorted(CALLGATE_BINARIES))}, once each"
+        ]
+    undigested = [
+        entry["name"]
+        for entry in recorded
+        if not (
+            isinstance(entry.get("sha256"), str) and re.fullmatch(r"[0-9a-f]{64}", entry["sha256"])
+        )
+    ]
+    if undigested:
+        return [f"result.json's harness.binaries has no SHA-256 digest for {', '.join(undigested)}"]
     try:
         measured = json.loads((run_dir / "binaries.json").read_text(encoding="utf-8"))
         ran = {
@@ -241,8 +259,12 @@ def _binaries_problems(run_dir: Path, result: dict) -> list[str]:
         ]
     problems = []
     for entry in recorded:
-        name = entry.get("name") if isinstance(entry, dict) else None
-        if not isinstance(name, str) or ran.get(name) != entry.get("sha256"):
+        name = entry["name"]
+        if ran.get(name) is None:
+            problems.append(
+                f"binaries.json has no digest of the binary {name!r}: the run did not find it"
+            )
+        elif ran[name] != entry["sha256"]:
             problems.append(
                 f"the binary {name!r} that ran is not the one result.json records in "
                 "harness.binaries"
