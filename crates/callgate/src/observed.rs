@@ -72,6 +72,9 @@ pub(crate) struct Observations {
     done: watch::Sender<u64>,
     /// A read waits: the writer ends its window and merges at once.
     flush: Arc<Notify>,
+    /// The writer's end (#385, row 9): a member of `serve`'s set, and what
+    /// `settle` stops waiting on once it is gone.
+    writer: crate::lifetime::Ended,
 }
 
 impl std::fmt::Debug for Observations {
@@ -89,14 +92,9 @@ impl Observations {
         let (queue, mut samples) = mpsc::channel::<Sample>(QUEUE);
         let (done, _) = watch::channel(0u64);
         let flush = Arc::new(Notify::new());
-        let observations = Arc::new(Self {
-            store: store.clone(),
-            queue,
-            queued: AtomicU64::new(0),
-            done: done.clone(),
-            flush: flush.clone(),
-        });
-        tokio::spawn(async move {
+        let (writing, merged, asked) = (store.clone(), done.clone(), flush.clone());
+        let writer = tokio::spawn(async move {
+            let (store, done, flush) = (writing, merged, asked);
             // The store's salt, read once (or made, by the first process).
             let salt = OnceCell::new();
             let mut batch = Vec::with_capacity(QUEUE);
@@ -136,7 +134,20 @@ impl Observations {
                 }
             }
         });
-        observations
+        let (_, writer) = crate::lifetime::Ended::watch(writer);
+        Arc::new(Self {
+            store: store.clone(),
+            queue,
+            queued: AtomicU64::new(0),
+            done: done.clone(),
+            flush: flush.clone(),
+            writer,
+        })
+    }
+
+    /// The writer's end: `true` when it panicked (#385).
+    pub(crate) fn writer_ended(&self) -> crate::lifetime::Ended {
+        self.writer.clone()
     }
 
     /// Queues `result`, a successful result of `tool` (`server.tool`) pinned
@@ -167,8 +178,13 @@ impl Observations {
             return;
         }
         self.flush.notify_one();
-        // The writer stops only with the last handle, and this is one.
-        let _ = done.wait_for(|count| *count >= target).await;
+        // The writer stops only with the last handle, and this is one,
+        // unless it panicked: then what it held is never merged, and
+        // nothing waits for it (#385, row 9).
+        tokio::select! {
+            _ = done.wait_for(|count| *count >= target) => {}
+            _ = self.writer.clone().wait() => {}
+        }
     }
 
     /// `tool`'s observed type under `pin`, once the samples queued before
@@ -282,6 +298,54 @@ mod tests {
         );
         observations.settle().await;
         assert!(observations.observed("svc.t", "pin").await.is_none());
+    }
+
+    /// A store whose merges panic, so the writer does.
+    struct Panicking(MemoryStore);
+
+    #[async_trait::async_trait]
+    impl ObservedTypes for Panicking {
+        async fn observed_salt(
+            &self,
+            fresh: callgate_journal::ObservedSalt,
+        ) -> Result<callgate_journal::ObservedSalt, callgate_journal::StoreError> {
+            self.0.observed_salt(fresh).await
+        }
+
+        async fn update_observed(
+            &self,
+            _tool: &str,
+            _pin: &str,
+            _update: callgate_journal::ObservedUpdate<'_>,
+        ) -> Result<(), callgate_journal::StoreError> {
+            panic!("the observed types' store panics in a merge");
+        }
+
+        async fn observed(
+            &self,
+            tool: &str,
+            pin: &str,
+        ) -> Result<Option<String>, callgate_journal::StoreError> {
+            self.0.observed(tool, pin).await
+        }
+    }
+
+    /// #385, row 9: once the writer has panicked, nothing waits for it. A
+    /// sample it held is never merged, and `observed` (which settles first)
+    /// returns at once instead of waiting for good.
+    #[tokio::test]
+    async fn typ_004_a_writer_that_panicked_is_not_waited_for() {
+        let observations = Observations::start(
+            Arc::new(Panicking(MemoryStore::new())),
+            LoadedSecrets::shared(),
+        );
+        observations.sample("svc.t", "pin", &result(json!({"n": 1})), 8);
+        let read = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            observations.observed("svc.t", "pin"),
+        )
+        .await;
+        assert!(read.is_ok(), "`observed` waited on a writer that is gone");
     }
 
     /// A store whose merges wait for a permit.

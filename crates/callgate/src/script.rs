@@ -2945,6 +2945,21 @@ fn panic_once_if_asked() {
 #[cfg(not(feature = "test-hooks"))]
 fn panic_once_if_asked() {}
 
+/// `CALLGATE_TEST_STORE=panic:sweep-loop` (test-hooks builds only, #385):
+/// the sweep's loop itself panics as it starts, not one pass, so it ends
+/// and its end ends `serve`. With `CALLGATE_TEST_PANIC_AFTER=<file>`, it
+/// waits for that file first.
+#[cfg(feature = "test-hooks")]
+async fn panic_loop_if_asked() {
+    if std::env::var("CALLGATE_TEST_STORE").as_deref() == Ok("panic:sweep-loop") {
+        crate::redaction::test_panic_after().await;
+        panic!("the sweep loop's test hook panics");
+    }
+}
+
+#[cfg(not(feature = "test-hooks"))]
+async fn panic_loop_if_asked() {}
+
 /// `CALLGATE_TEST_STORE=hold:<stage>[,<stage>…]:<dir>` (test-hooks builds
 /// only; the re-check of #291 at `fc0021d5`, and the review of its race
 /// fixes): each named stage holds when it is reached, so a test can place
@@ -3105,7 +3120,8 @@ pub(crate) struct Sweeper {
     stop: Arc<tokio::sync::Notify>,
     /// Set to stop a pass between two runs.
     stopping: Arc<AtomicBool>,
-    task: tokio::task::JoinHandle<()>,
+    /// The loop's end, watched (#385): a member of `serve`'s set.
+    ended: crate::lifetime::Ended,
 }
 
 impl Sweeper {
@@ -3113,12 +3129,18 @@ impl Sweeper {
     /// one, and waits for it: for the run it is ending, if any, whose
     /// store and journal writes are bounded by the store's own timeouts.
     pub(crate) async fn stop(self) {
+        let early = self.ended.has_ended();
         self.stopping
             .store(true, std::sync::atomic::Ordering::Relaxed);
         self.stop.notify_one();
-        if self.task.await.is_err() {
+        if self.ended.wait().await || early {
             tracing::warn!("the sweep of the stored runs had stopped before `serve` did");
         }
+    }
+
+    /// The loop's end: `true` when it panicked (#385).
+    pub(crate) fn ended(&self) -> crate::lifetime::Ended {
+        self.ended.clone()
     }
 }
 
@@ -3544,6 +3566,7 @@ pub(crate) fn sweep_refused(calls: Arc<Calls>, suspensions: Arc<Suspensions>) ->
         every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         // The first tick is now: `serve` swept as it started.
         every.tick().await;
+        panic_loop_if_asked().await;
         loop {
             tokio::select! {
                 biased;
@@ -3572,10 +3595,13 @@ pub(crate) fn sweep_refused(calls: Arc<Calls>, suspensions: Arc<Suspensions>) ->
             }
         }
     });
+    // Its end is watched, never awaited on the handle: `stop` waits on it,
+    // and so does `serve`'s set (#385, row 5a).
+    let (_, ended) = crate::lifetime::Ended::watch(task);
     Some(Sweeper {
         stop,
         stopping,
-        task,
+        ended,
     })
 }
 
