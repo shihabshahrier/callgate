@@ -35,12 +35,22 @@ RELEASE = REPO / "docs/engineering/release.md"
 MUSL_TARGETS = {"x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl"}
 # The binaries the job builds: `callgate-cli`'s two and `callgate-schema`'s.
 BINARIES = ("callgate", "callgate-worker", "callgate-schema-worker")
-# Where a user reads how to install: the docs, each crate's README (shipped
-# inside its crate), the packages' own text and code, and the changelog.
-INSTALL_TEXT = ("docs", "crates/*/README.md", "packaging", "changelog.d")
+# Where a user reads how to install: the repository's README, the docs, each
+# crate's README (shipped inside its crate), the packages' own text and code,
+# and the changelog.
+INSTALL_TEXT = ("README.md", "docs", "crates/*/README.md", "packaging", "changelog.d")
 # The command with `callgate-cli` alone: not followed by `callgate-schema`
-# (and `callgate-schema-worker`, a binary, is not that crate).
-ONE_CRATE = re.compile(r"cargo install callgate-cli(?![\w-])(?! callgate-schema(?![\w-]))")
+# (and `callgate-schema-worker`, a binary, is not that crate). Options may
+# come between `install` and the crate, each perhaps with a value that is not
+# the crate (the tester's read of e5d668cf on #604, finding 2). An install
+# with `--path crates/callgate-cli` names a directory, not the crate, so the
+# crate's name has a space before it.
+ONE_CRATE = re.compile(
+    r"cargo\s+install"
+    r"(?:\s+-[\w-]+(?:=\S*)?(?:\s+(?!-)(?!callgate-cli(?![\w-]))\S+)?)*"
+    r"\s+callgate-cli(?![\w-])"
+    r"(?!\s+callgate-schema(?![\w-]))"
+)
 
 
 def jobs() -> dict[str, Any]:
@@ -161,8 +171,9 @@ def test_ci_602_no_text_names_the_one_crate_install() -> None:
     # `callgate-schema-worker`.
     files = install_text()
     names = {path.relative_to(REPO).as_posix() for path in files}
-    # Each scope was read, the crates' READMEs and the launcher among them.
+    # Each scope was read, the READMEs and the launcher among them.
     for expected in (
+        "README.md",
         "docs/engineering/release.md",
         "crates/callgate-cli/README.md",
         "crates/callgate/README.md",
@@ -180,3 +191,28 @@ def test_ci_602_no_text_names_the_one_crate_install() -> None:
             if ONE_CRATE.search(line):
                 one_crate.append(f"{path.relative_to(REPO).as_posix()}:{number}: {line.strip()}")
     assert not one_crate, "\n".join(one_crate)
+
+
+def test_ci_602_the_one_crate_pattern_takes_options_before_the_crate() -> None:
+    # The tester's read of e5d668cf on #604, finding 2: options before the
+    # crate do not hide it, and a `--path` install names a directory.
+    for line in (
+        "cargo install callgate-cli",
+        "cargo install callgate-cli --locked",
+        "cargo install --locked callgate-cli",
+        "cargo install -f callgate-cli",
+        "cargo install --root /opt/callgate callgate-cli",
+        "cargo install --version 0.0.1 --locked callgate-cli",
+        "cargo install callgate-cli callgate-schema-worker",
+        "`cargo install --locked callgate-cli`",
+    ):
+        assert ONE_CRATE.search(line), line
+    for line in (
+        "cargo install callgate-cli callgate-schema",
+        "cargo install --locked callgate-cli callgate-schema",
+        "cargo install -f callgate-cli callgate-schema   # from source",
+        "cargo install --locked --path crates/callgate-cli",
+        "cargo install --path crates/callgate-cli --locked",
+        "cargo install callgate-schema",
+    ):
+        assert not ONE_CRATE.search(line), line
