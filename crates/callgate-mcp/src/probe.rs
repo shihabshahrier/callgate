@@ -1021,4 +1021,52 @@ mod tests {
         assert_eq!(count(&methods, "initialize"), 1, "{methods:?}");
         assert_eq!(count(&methods, "server/discover"), 2, "{methods:?}");
     }
+
+    /// #477, the architect's condition 4: after a take-back, exactly one
+    /// answer to id 0 is let through, whichever start's `server/discover`
+    /// it answers, and a later one is dropped. Here the first start's probe
+    /// (id 0) was given up when its `initialize` (id 1) went out, and its
+    /// late answer comes after the take-back, before the second start's.
+    #[tokio::test]
+    async fn con_001_after_a_take_back_one_answer_to_id_0_is_let_through() {
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let (_read, mut write) = tokio::io::split(server);
+        let mut probe = Probe::new(transport(client));
+        let discover = |id: i64| {
+            ClientJsonRpcMessage::request(
+                ClientRequest::DiscoverRequest(DiscoverRequest::new(DiscoverRequestParams {})),
+                RequestId::Number(id),
+            )
+        };
+        let initialize = ClientJsonRpcMessage::request(
+            ClientRequest::InitializeRequest(rmcp::model::InitializeRequest::new(client_config())),
+            RequestId::Number(1),
+        );
+        probe.send(discover(0)).await.expect("send");
+        probe.send(initialize).await.expect("send");
+        probe.restart();
+        probe.send(discover(0)).await.expect("send");
+        let answer = |marker: &str| {
+            let mut answer = discover_ok(&json!(0));
+            answer["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]["name"] = json!(marker);
+            answer
+        };
+        send(&mut write, &answer("late")).await;
+        send(&mut write, &answer("second")).await;
+        send(&mut write, &tools_ok(&json!(5))).await;
+        let shown = |message: Option<RxJsonRpcMessage<RoleClient>>| {
+            serde_json::to_value(message.expect("a message")).expect("JSON")
+        };
+        let first = shown(probe.receive().await);
+        assert_eq!(first["id"], 0, "{first}");
+        assert_eq!(
+            first["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]["name"], "late",
+            "the first answer to id 0 was not let through: {first}"
+        );
+        let next = shown(probe.receive().await);
+        assert_eq!(
+            next["id"], 5,
+            "a second answer to id 0 was let through: {next}"
+        );
+    }
 }
