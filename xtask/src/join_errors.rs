@@ -281,6 +281,40 @@ fn blocking() {
         assert_eq!(lines(&violations(source)), [4, 11, 16, 23]);
     }
 
+    /// #385, row 1: rmcp's `RunningService::waiting()` and `cancel()` give
+    /// a task's `JoinError` too. `front.rs` had one from `waiting()` and
+    /// formatted it through `map_err` some lines later, out of every window
+    /// the guard opened, so the stdio session's panic payload reached
+    /// stderr unredacted.
+    #[test]
+    fn crd_003_a_join_error_from_rmcps_waiting_or_cancel_is_found() {
+        let source = r#"
+fn stdio(running: RunningService<RoleServer, Front>) -> Result<(), FrontEndError> {
+    let waiting = running.waiting();
+    tokio::pin!(waiting);
+    let ended = tokio::select! {
+        ended = &mut waiting => ended,
+        () = &mut stop => {
+            cancel.cancel();
+            waiting.await
+        }
+        () = left.cancelled() => {
+            cancel.cancel();
+            waiting.await
+        }
+    };
+    ended.map_err(|error| FrontEndError(format!("stdio session: {error}")))?;
+    Ok(())
+}
+fn stop(running: RunningService<RoleClient, ()>) {
+    if let Err(why) = running.cancel().await {
+        log(format!("the session's task: {why}"));
+    }
+}
+"#;
+        assert_eq!(lines(&violations(source)), [16, 21]);
+    }
+
     #[test]
     fn crd_003_the_helper_an_ignored_error_and_tests_pass() {
         let source = r#"
