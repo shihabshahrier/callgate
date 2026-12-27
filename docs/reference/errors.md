@@ -408,7 +408,7 @@ type_error: Line 4: repo.create_pull_request() got unexpected argument "reposito
 
 The script did not run to its end: it does not parse, uses a feature callgate's Python (Monty) does not have, or raised an exception it did not catch.
 
-A script whose tool calls cannot be read before it runs (APP-001: the parser refuses it, or it passes one of the plan's bounds: nesting over 200, a chain of over 10,000 operators, over 100,000 tokens, over 10,000 sites or over 1,000,000 syntax nodes) is not run at all. Its `details` hold only `run_id`, and `line` and `column` for a syntax error: no `truncated`, no report, and no second or third text block.
+A script whose tool calls cannot be read before it runs (APP-001: the parser refuses it, or it passes one of the plan's bounds: nesting over 200, a chain of over 10,000 operators, over 10,000 sites or over 1,000,000 syntax nodes) is not run at all. Its `details` hold only `run_id`, and `line` and `column` for a syntax error: no `truncated`, no report, and no second or third text block.
 
 Otherwise `details` holds `run_id`, `line` (or `null`), `truncated` and the partial-failure report (JRN-003; data.md, "Partial-failure report"):
 - `calls`: one entry per call the run made, by `seq`, with its `tool`, `status` and `error_code`; `size`, for a call its server answered: the bytes of what the script got, after normalization and redaction (the result's compact JSON, or the tool error's text), so it never tells a secret's length; and `"outcome": "unknown"` for a call that may have taken effect without an answer (below). No entry quotes a result.
@@ -437,7 +437,7 @@ A script that reaches the worker without a plan (no approval channel, or a store
 script_error: The script was not run: it nests too deep: its syntax tree is 22001 levels deep, more than 22000. Every script's tool calls are read before it runs, and this one cannot be read. Split the work into smaller, simpler scripts.
 ```
 
-Before it parses a script, the worker runs the plan's own token pre-scan, at the plan's bounds (#518). So a script with no plan is refused for what the plan refuses: more than 200 levels of brackets and blocks, a statement that chains more than 10,000 operators or 10,000 attributes, calls and subscripts, more than 100,000 tokens (#567), or a tree the scan finds deeper than 22,000 levels. The answer is the plan's own, word for word, as for the depth above:
+Before it parses a script, the worker runs the plan's own token pre-scan, at the plan's bounds (#518). So a script with no plan is refused for what the plan refuses: more than 200 levels of brackets and blocks, a statement that chains more than 10,000 operators or 10,000 attributes, calls and subscripts, or a tree the scan finds deeper than 22,000 levels. The answer is the plan's own, word for word, as for the depth above:
 
 ```text
 script_error: The script was not run: it nests too deep: more than 200 levels of brackets and blocks, or a syntax tree more than 22000 levels deep. Every script's tool calls are read before it runs, and this one cannot be read. Split the work into smaller, simpler scripts.
@@ -445,10 +445,6 @@ script_error: The script was not run: it nests too deep: more than 200 levels of
 
 ```text
 script_error: The script was not run: one of its statements chains more than 10000 operators. Every script's tool calls are read before it runs, and this one cannot be read. Split the work into smaller, simpler scripts.
-```
-
-```text
-script_error: The script was not run: it has more than 100000 tokens. Every script's tool calls are read before it runs, and this one cannot be read. Split the work into smaller, simpler scripts.
 ```
 
 ### limit_exceeded
@@ -467,10 +463,10 @@ limit_exceeded: The script was stopped: its tool results passed 64 MiB (`run_res
 limit_exceeded: The script was stopped: its tool results passed 64 MiB (`run_results_mb`) at call 3 (`repo.get_file`), whose result did not reach the script; no call was made after it, but calls gathered with it were made already and may have run. It hit one of its run's limits, so callgate stopped it; catching the error does not save a run. Do less in one script: fewer calls, smaller values, or print only what you need.
 ```
 
-A script longer than 1 MiB (1,048,576 bytes of `execute_code`'s `code` as UTF-8, after JSON decoding) gets this code before it runs (#486): before its plan preview and before any worker, so none of its tool calls is made. The limit is `script_bytes`, and it is not a setting. The message names it, its value and the script's size. `details` holds `run_id`, `limit` (`script_bytes`), `limit_bytes` and `script_bytes`, and the answer has no second or third block, since nothing ran. The run is journaled as a script whose plan is refused is: `run_started`, with the script cut at 1 MiB, then `run_finished` `failed` with this code.
+A script longer than 64 KiB (65,536 bytes of `execute_code`'s `code` as UTF-8, after JSON decoding) gets this code before it runs (#486, #580): before its plan preview and before any worker, so none of its tool calls is made. The limit is `script_bytes`, and it is not a setting: the parser's stack and memory are proven at it. The message names it, its value and the script's size, and says that larger data goes to a tool directly. `details` holds `run_id`, `limit` (`script_bytes`), `limit_bytes` and `script_bytes`, and the answer has no second or third block, since nothing ran. The run is journaled as a script whose plan is refused is: `run_started`, with the script cut at 64 KiB, then `run_finished` `failed` with this code.
 
 ```text
-limit_exceeded: The script was not run: it is 1048577 bytes, more than the 1048576 bytes (1 MiB) a script may have (`script_bytes`). callgate refuses a script this long before it reads its tool calls or runs any of it; the limit is not a setting. Send a shorter script: keep large data out of its text, or split the work into several scripts.
+limit_exceeded: The script was not run: it is 65537 bytes, more than the 65536 bytes (64 KiB) a script may have (`script_bytes`). callgate refuses a script this long before it reads its tool calls or runs any of it; the limit is not a setting. Send a shorter script: pass larger data to a tool directly, not in the script's text, or split the work into several scripts.
 ```
 
 ### unknown_handle

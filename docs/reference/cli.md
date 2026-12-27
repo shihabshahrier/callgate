@@ -283,7 +283,7 @@ Re-runs a recorded script against its recorded results and compares its output w
 | Code | Exit | Meaning |
 |---|---|---|
 | `not_a_script_run` | 1 | The run ran no script: it was a direct or passthrough call |
-| `script_truncated` | 1 | The journal kept only the first 1 MiB of the script: a script refused for its size, which never ran (#486), or one stored before that cap, whose script is not there |
+| `script_truncated` | 1 | The journal kept only the first 64 KiB of the script (1 MiB before #580): a script refused for its size, which never ran (#486), or one stored before that cap, whose script is not there |
 | `script_redacted` | 1 | The journal kept the script redacted (it held a loaded secret's value), so the script that ran is not there |
 | `run_not_finished` | 1 | The run has no end in the journal, so there is no output to compare: the message says its state (waiting for an approval, still running, interrupted, abandoned) |
 | `output_missing` | 1 | The run's end kept no output: the host stopped it, or its worker failed |
