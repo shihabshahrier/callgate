@@ -142,12 +142,14 @@ jobs:
       # address-space limit and checks it from both sides, and a size read
       # wrongly stops it before it is ready. `--version` and `check` start
       # neither; doctor's sandbox check starts a script worker and a type
-      # checker, under Rosetta 2 for darwin-x64. With no config the config
-      # check fails, so doctor's exit status is not the test.
+      # checker, under Rosetta 2 for darwin-x64, and must have set the limit.
+      # With no config the config check fails, so doctor's exit status is not
+      # the test.
       - name: Smoke test real workers (doctor's sandbox check)
         if: startsWith(matrix.platform, 'darwin-')
         run: |
           bin="$PWD/target/$TARGET/release/$EXE"
+          echo "kernel release: $(uname -r)"
           mkdir doctor-smoke && cd doctor-smoke
           status=0; "$bin" doctor --json > doctor.json || status=$?
           echo "doctor exit $status"
@@ -157,9 +159,13 @@ jobs:
           checks = {c["name"]: c for c in json.load(open(sys.argv[1]))["checks"]}
           sandbox = checks["sandbox"]
           print("sandbox:", sandbox["status"], "-", sandbox["message"])
-          assert sandbox["status"] != "fail", "a worker did not start: " + sandbox["message"]
+          assert sandbox["status"] in ("ok", "warn"), "a worker did not start: " + sandbox["message"]
           details = sandbox.get("details") or {}
           assert "type_check_ms" in details, "the type checker did not check a script"
+          # These runners are macOS 15.4 or later: the workers set their
+          # limit and check it, so an unbounded address space is a misread
+          # release, and the self-check never ran.
+          assert details.get("address_space") != "unbounded", "no address-space limit was set: " + sandbox["message"]
           EOF
       # The tests fake platforms and signals with Unix tools; Windows runs the smoke step.
       - name: Test the npm launcher
