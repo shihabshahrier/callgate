@@ -76,8 +76,14 @@ fi
 root=$(realpath "$(git rev-parse --show-toplevel)")
 cd "$root"
 # Untracked files count, whatever the local git configuration says.
+# A check that could not look has not passed: a failed `git status` is not
+# a clean tree.
 tree_state() { git status --porcelain --untracked-files=all; }
-if [[ -n $(tree_state) ]]; then
+if ! state=$(tree_state); then
+    echo "phase2-gate: error: the working tree could not be read (git status failed); the gate runs on one clean commit" >&2
+    exit 2
+fi
+if [[ -n $state ]]; then
     echo "phase2-gate: error: the working tree is not clean; the gate runs on one commit" >&2
     exit 2
 fi
@@ -204,11 +210,16 @@ PHASE1_REDTEAM_GROUP="(^|::)redteam::(.*::)?($PHASE1_IDS)_"
 ids=()
 declare -A result evidence counts
 
-# record <id> <result> <evidence> [<counts as JSON>]
+# record <id> <result> <evidence> [<counts as JSON>]: every text of the
+# report passes through here once. A control character becomes a space and
+# `|` is escaped, so a tab or a newline (in a triage reason, or a file name
+# in the tree's evidence) cannot break items.tsv's columns or a row of the
+# report's table.
 record() {
+    local text=${3//[[:cntrl:]]/ }
     ids+=("$1")
     result[$1]=$2
-    evidence[$1]=$3
+    evidence[$1]=${text//|/\\|}
     counts[$1]=${4-}
 }
 
@@ -698,9 +709,13 @@ run_step H12-install h12-install.log "cargo install of callgate-cli ships its bi
 
 # The run is of $commit only if HEAD and the tree are as they were at the
 # start, after the last step.
-if [[ $(git rev-parse HEAD) != "$commit" ]]; then
-    record tree fail "HEAD moved during the run, to $(git rev-parse HEAD); these results are not of $commit"
-elif changed=$(tree_state) && [[ -n $changed ]]; then
+if ! head=$(git rev-parse HEAD); then
+    record tree fail "HEAD could not be read at the end of the run; these results are not shown to be of $commit"
+elif [[ $head != "$commit" ]]; then
+    record tree fail "HEAD moved during the run, to $head; these results are not of $commit"
+elif ! changed=$(tree_state); then
+    record tree fail "the working tree could not be read at the end of the run (git status failed); these results are not shown to be of $commit"
+elif [[ -n $changed ]]; then
     record tree fail "the working tree changed during the run ($(wc -l <<<"$changed") paths, among them $(head -3 <<<"$changed" | cut -c4- | paste -sd, -)); these results are not of $commit"
 else
     record tree pass "HEAD and the working tree at the end are as at the start"

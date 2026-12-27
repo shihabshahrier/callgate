@@ -101,6 +101,12 @@ fi
 if [[ -n ${FAKE_CARGO_NEW_FILE-} && "$*" == *"$FAKE_CARGO_NEW_FILE"* ]]; then
     printf 'new\n' >new-during-the-run.txt
 fi
+if [[ -n ${FAKE_CARGO_BREAK_INDEX-} && "$*" == *"$FAKE_CARGO_BREAK_INDEX"* ]]; then
+    printf 'not an index\n' >.git/index
+fi
+if [[ -n ${FAKE_CARGO_BREAK_HEAD-} && "$*" == *"$FAKE_CARGO_BREAK_HEAD"* ]]; then
+    printf 'ref: refs/heads/no/such\0branch\n' >.git/HEAD
+fi
 if [[ -n ${FAKE_CARGO_COMMIT-} && "$*" == *"$FAKE_CARGO_COMMIT"* ]]; then
     git commit -q --allow-empty -m "moved during the run"
 fi
@@ -447,6 +453,27 @@ for change in "FAKE_CARGO_EDIT=--profile ci" "FAKE_CARGO_COMMIT=xtask install-ch
     grep -q '| tree | fail |' "$out/report.md" || fail "($change) the report does not say the tree moved"
 done
 [[ $(evidence tree) == *"among them new-during-the-run.txt"* ]] || fail "tree's evidence: $(evidence tree)"
+# A tree git cannot read is not clean: the index damaged during the run
+# fails the item, and before the run it stops the gate (the reviewer's
+# finding 2 on 8dd854fa).
+d=$t/broken-index
+repo "$d"
+FAKE_CARGO_BREAK_INDEX="--profile ci" gate "$d"
+[[ $status == 1 ]] || fail "a run whose index broke exits $status"
+[[ $(item tree) == fail ]] || fail "with the index broken, tree is $(item tree): $(evidence tree)"
+[[ $(evidence tree) == *"could not be read"* ]] || fail "tree's evidence: $(evidence tree)"
+d=$t/broken-head
+repo "$d"
+FAKE_CARGO_BREAK_HEAD="--profile ci" gate "$d"
+[[ $status == 1 ]] || fail "a run whose HEAD broke exits $status"
+[[ $(evidence tree) == *"HEAD could not be read"* ]] || fail "with HEAD broken, tree's evidence: $(evidence tree)"
+d=$t/broken-index-before
+repo "$d"
+printf 'not an index\n' >"$d/.git/index"
+gate "$d"
+[[ $status == 2 ]] || fail "a run on a tree git cannot read exits $status"
+grep -q 'could not be read' "$d.gate.out" || fail "the refusal does not say why: $(cat "$d.gate.out")"
+[[ ! -s $d.cargo.log ]] || fail "cargo ran on a tree git cannot read"
 d=$t/stopped
 repo "$d"
 gate "$d"
@@ -605,6 +632,17 @@ TRIAGE=$'# a comment\nCONF-02 #700 the approver timed out at the VM clock' confo
 TRIAGE=$'CONF-02 #700 the approver timed out at the VM clock\n' conformance_gate "$t/conf-triaged" 0 error
 [[ $(item H2) == pass ]] || fail "H2 with a triaged error is $(item H2): $(evidence H2)"
 [[ $(evidence H2) == *"not pass: CONF-03 disclaimed, CONF-04 not_applicable, CONF-02 error (#700 the approver timed out at the VM clock)"* ]] || fail "H2's evidence: $(evidence H2)"
+# A tab and a `|` in a triage reason keep the table's columns, and
+# summary.json is still written (the reviewer's finding 1 on e590d9d3, as
+# ruled in 8130693805): the tab becomes a space, the `|` is escaped.
+TRIAGE=$'CONF-02 #700 the approver\ttimed out | at the VM clock\n' conformance_gate "$t/conf-tab" 0 error
+[[ -f $out/summary.json ]] || fail "a tab in a triage reason left no summary.json: $(tail -3 "$t/conf-tab.gate.out")"
+[[ $(item H2) == pass ]] || fail "H2 with a tab in its triage reason is $(item H2): $(evidence H2)"
+[[ $(evidence H2) == *'CONF-02 error (#700 the approver timed out \| at the VM clock)'* ]] || fail "H2's evidence: $(evidence H2)"
+row=$(grep '^| H2 |' "$out/report.md")
+columns=${row//\\|/}
+columns=${columns//[^|]/}
+[[ ${#columns} == 4 ]] || fail "H2's row has ${#columns} column bars: $row"
 
 # 11. A fail, an untriaged error, or a status evaluate does not reproduce
 #     fails H2.
