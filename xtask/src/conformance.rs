@@ -42,20 +42,7 @@ fn run_suite(root: &Path) -> Result<bool, String> {
             .current_dir(&suite),
         "npm ci in tests/mcp-conformance",
     )?;
-    step(
-        Command::new(env!("CARGO"))
-            .args([
-                "build",
-                "--quiet",
-                "--locked",
-                "-p",
-                "callgate-cli",
-                "--bin",
-                "callgate",
-            ])
-            .current_dir(root),
-        "cargo build -p callgate-cli",
-    )?;
+    let callgate = build_callgate(Path::new(env!("CARGO")), root)?;
 
     let work = root.join("target/mcp-conformance");
     let config_dir = work.join("serve");
@@ -68,9 +55,9 @@ fn run_suite(root: &Path) -> Result<bool, String> {
         config(&node, &everything, &config_dir.join("journal.db")),
     )
     .map_err(|e| format!("write callgate.toml: {e}"))?;
-    pin_every_tool(&root.join("target/debug/callgate"), &config_dir)?;
+    pin_every_tool(&callgate, &config_dir)?;
 
-    let mut serve = Serve::start(&root.join("target/debug/callgate"), &config_dir)?;
+    let mut serve = Serve::start(&callgate, &config_dir)?;
     let url = serve.url.clone();
     println!("mcp-conformance: callgate serves {url} (passthrough, everything server 2.1.0)");
 
@@ -184,6 +171,26 @@ impl Drop for Serve {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+/// Builds `callgate` with `cargo` in `root`, and the path of the binary
+/// the suite then runs.
+fn build_callgate(cargo: &Path, root: &Path) -> Result<PathBuf, String> {
+    step(
+        Command::new(cargo)
+            .args([
+                "build",
+                "--quiet",
+                "--locked",
+                "-p",
+                "callgate-cli",
+                "--bin",
+                "callgate",
+            ])
+            .current_dir(root),
+        "cargo build -p callgate-cli",
+    )?;
+    Ok(root.join("target/debug/callgate"))
 }
 
 fn step(command: &mut Command, what: &str) -> Result<(), String> {
