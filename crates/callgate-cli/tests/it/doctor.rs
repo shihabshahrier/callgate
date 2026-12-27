@@ -2410,3 +2410,108 @@ async fn dx_005_doctor_notes_a_server_listed_on_every_request() {
         }
     }
 }
+
+// --- #584: a macOS that cannot bound a worker ----------------------------------------
+
+/// #584, item 3 of the ruling 8128469216: the warning on a macOS before
+/// 15.4 (a Darwin release below 24.4), for the release `24.3.0`. Its
+/// golden, to the byte: it says that nothing bounds what a worker holds
+/// outside its memory limit there, that macOS 15.4 or later does, and why.
+const UNBOUNDED_MACOS: &str = "this macOS (kernel release 24.3.0) does not bound what a worker \
+                               holds outside its memory limit, such as the stack of code a \
+                               script parses while it runs; macOS 15.4 or later does (before \
+                               it, an exec under an address-space limit can panic the kernel, \
+                               so callgate sets none)";
+/// Its fix, to the byte.
+const UNBOUNDED_MACOS_FIX: &str =
+    "update to macOS 15.4 or later to bound each worker's address space";
+
+/// #584, item 3 of the ruling 8128469216: on a macOS before 15.4,
+/// `doctor`'s sandbox check says once that nothing bounds what a worker
+/// holds outside its memory limit, with why and the fix. A warning alone
+/// does not fail doctor. From 15.4 it says nothing of it. A test-hooks
+/// build takes the release from `CALLGATE_TEST_KERNEL_RELEASE`, on every
+/// platform, so the text is held where the tests run; a normal build reads
+/// only the kernel's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exe_003_doctor_warns_once_on_a_macos_that_cannot_bound_a_worker() {
+    let setup = Setup::new().await;
+    setup.healthy();
+    setup.wired();
+    let (run, checks) = setup.report(&[("CALLGATE_TEST_KERNEL_RELEASE", "24.3.0")]);
+    assert_eq!(
+        run.code,
+        Some(0),
+        "a warning alone is exit 0: {}",
+        run.stderr
+    );
+    let sandbox = check(&checks, "sandbox");
+    assert_eq!(sandbox["status"], "warn", "{sandbox}");
+    let message = sandbox["message"].as_str().unwrap_or_default();
+    assert_eq!(message.matches(UNBOUNDED_MACOS).count(), 1, "{sandbox}");
+    let fix = sandbox["fix"].as_str().unwrap_or_default();
+    assert_eq!(fix.matches(UNBOUNDED_MACOS_FIX).count(), 1, "{sandbox}");
+    for other in checks.iter().filter(|c| c["name"] != "sandbox") {
+        assert!(
+            !other.to_string().contains("15.4"),
+            "only the sandbox check says it: {other}"
+        );
+    }
+
+    let (_, checks) = setup.report(&[("CALLGATE_TEST_KERNEL_RELEASE", "24.4.0")]);
+    for each in &checks {
+        assert!(
+            !each.to_string().contains("15.4"),
+            "a macOS that bounds its workers is not warned of: {each}"
+        );
+    }
+}
+
+/// #584, item 3 of the ruling 8128469216: `callgate check` says it once too,
+/// as a warning with the fix as its hint, on stderr and in `--json`; a
+/// warning alone leaves the config valid. From 15.4 it says nothing of it.
+#[test]
+fn exe_003_check_warns_once_on_a_macos_that_cannot_bound_a_worker() {
+    let project = tempfile::tempdir().expect("project");
+    let home = tempfile::tempdir().expect("home");
+    std::fs::write(project.path().join("callgate.toml"), "version = 1\n").expect("config");
+    let checked = |release: &str| {
+        callgate_with_env(
+            project.path(),
+            home.path(),
+            &[("CALLGATE_TEST_KERNEL_RELEASE", release)],
+            &["check", "--json", "callgate.toml"],
+        )
+    };
+
+    let run = checked("24.3.0");
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    let document: Value = serde_json::from_str(&run.stdout).expect("one JSON document");
+    assert_eq!(document["valid"], true, "{document}");
+    let warnings: Vec<&Value> = document["warnings"]
+        .as_array()
+        .map(|all| {
+            all.iter()
+                .filter(|w| w.to_string().contains("15.4"))
+                .collect()
+        })
+        .unwrap_or_default();
+    assert_eq!(warnings.len(), 1, "{document}");
+    assert_eq!(warnings[0]["message"], UNBOUNDED_MACOS, "{document}");
+    assert_eq!(warnings[0]["hint"], UNBOUNDED_MACOS_FIX, "{document}");
+    assert_eq!(
+        run.stderr.matches(UNBOUNDED_MACOS).count(),
+        1,
+        "{}",
+        run.stderr
+    );
+
+    let run = checked("24.4.0");
+    assert_eq!(run.code, Some(0), "{}", run.stderr);
+    assert!(
+        !run.stdout.contains("15.4") && !run.stderr.contains("15.4"),
+        "{}\n{}",
+        run.stdout,
+        run.stderr
+    );
+}

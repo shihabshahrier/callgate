@@ -331,3 +331,47 @@ mod linux {
         seccompiler::apply_filter(&program).map_err(|e| failed("seccomp", e))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{AddressSpaceRule, address_space_rule};
+
+    /// #584, item 6 of the ruling 8128469216: on macOS the address-space
+    /// limit goes by the kernel's release, three decimal numbers parsed
+    /// strictly. Darwin 24.4 (macOS 15.4) and later get the limit and its
+    /// self-check. An older release gets none, which is today's behaviour
+    /// there. A string that does not parse stops the process, so that a
+    /// wrong guess never sets the limit where an exec under it can panic
+    /// the kernel. The rule is a plain function, so this runs everywhere.
+    #[test]
+    fn exe_003_the_macos_address_space_limit_goes_by_the_kernel_release() {
+        for release in ["24.4.0", "24.6.0", "25.0.0", "27.0.0"] {
+            assert_eq!(
+                address_space_rule(release),
+                Some(AddressSpaceRule::Bounded),
+                "{release:?}"
+            );
+        }
+        for release in ["24.3.0", "23.6.0", "22.1.0", "21.6.0"] {
+            assert_eq!(
+                address_space_rule(release),
+                Some(AddressSpaceRule::Unbounded),
+                "{release:?}"
+            );
+        }
+        for release in [
+            "",
+            "24",
+            "24.x.0",
+            "18446744073709551616.0.0",
+            "24.4.0\n",
+            "24.4",
+            "24.4.0.0",
+            " 24.4.0",
+            "+24.4.0",
+            "024.4.0",
+        ] {
+            assert_eq!(address_space_rule(release), None, "{release:?}");
+        }
+    }
+}

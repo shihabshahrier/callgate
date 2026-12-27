@@ -7,7 +7,10 @@
 //! its address space from it before it is ready, and refuses a `start`
 //! whose memory limit is above it (condition 1 of 8115414003). On Linux the
 //! bound is `RLIMIT_AS`: the allocator's hard ceiling for `M`, the worker's
-//! stack and a measured fixed part (criterion 2).
+//! stack and a measured fixed part (criterion 2). On macOS it is the same
+//! number counted from what the worker has mapped when it confines itself,
+//! from Darwin 24.4 (macOS 15.4) only; an older macOS sets none (the ruling
+//! 8128469216).
 //!
 //! Each test runs the worker binary directly, under [`LIMIT`]. A worker
 //! that parses deep text runs only under an address-space cap set before it
@@ -470,6 +473,62 @@ fn exe_003_a_stack_segment_the_bound_refuses_ends_the_worker_as_out_of_memory() 
         ended.status.code(),
         Some(OOM_EXIT_CODE),
         "{:?} {:?} {}",
+        ended.status,
+        ended.messages,
+        ended.stderr
+    );
+    assert!(
+        ended.messages.is_empty(),
+        "the worker answered past its ready: {:?}",
+        ended.messages
+    );
+}
+
+/// macOS: the kernel's release as `uname -r` gives it, and whether it is
+/// Darwin 24.4 (macOS 15.4) or later, where the worker sets its own
+/// address-space limit (#584, the ruling 8128469216). Read here on its own,
+/// not through the product's rule.
+#[cfg(target_os = "macos")]
+fn macos_release() -> (String, bool) {
+    let output = Command::new("uname").arg("-r").output().expect("uname -r");
+    let release = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    let mut numbers = release
+        .split('.')
+        .map(|n| n.parse::<u32>().expect("a release of numbers"));
+    let major = numbers.next().expect("a major number");
+    let minor = numbers.next().expect("a minor number");
+    let bounded = (major, minor) >= (24, 4);
+    (release, bounded)
+}
+
+/// Criteria 4 and 5 on macOS (the ruling 8128469216, item 1): from Darwin
+/// 24.4 (macOS 15.4) the worker sets its own address-space limit once it
+/// runs, and the million brackets of `eval` take stack segments until the
+/// limit refuses one. The worker then ends with OOM_EXIT_CODE, which the
+/// host answers as the memory limit, and answers nothing past its ready.
+/// No limit is set before the worker starts: before macOS 15.4 an exec
+/// under one can panic the kernel (#601, rule 3), so the worker's own limit
+/// is the cap (#349). Before Darwin 24.4 nothing bounds such a parse, so
+/// the test does not start it there and says why.
+#[cfg(target_os = "macos")]
+#[test]
+fn exe_003_a_macos_worker_bounds_deep_text_from_macos_15_4() {
+    let (release, bounded) = macos_release();
+    if !bounded {
+        eprintln!(
+            "kernel release {release}: before Darwin 24.4 the worker sets no address-space \
+             limit, and a deep parse with no cap is not started (#349)"
+        );
+        return;
+    }
+    let mut started = start(&["--memory-mb", "64"], None);
+    let ready = started.first_message();
+    assert!(is_ready(&ready), "{ready:?}");
+    let ended = started.finish(&start_message(&deep_eval(1_000_000), 64 * MIB));
+    assert_eq!(
+        ended.status.code(),
+        Some(OOM_EXIT_CODE),
+        "kernel release {release}: {:?} {:?} {}",
         ended.status,
         ended.messages,
         ended.stderr
