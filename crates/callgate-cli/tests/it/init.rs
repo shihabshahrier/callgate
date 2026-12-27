@@ -4380,7 +4380,21 @@ fn con_002_codex_profile_files_with_servers_are_warned_about_and_not_read() {
 //   rules on every system but Windows, so `$XDG_CONFIG_HOME/goose` when it is
 //   set and `~/.config/goose` when not. goose's file of secrets, when it
 //   keeps them outside the keyring, is `secrets.yaml` in the same
-//   directory.
+//   directory. `GOOSE_PATH_ROOT`, when it is an absolute path, moves the
+//   directory to `$GOOSE_PATH_ROOT/config`; an empty or relative one is
+//   ignored (`validated_path_root`).
+// - goose reads three layers, in order, and writes only the last: the system
+//   file (`/etc/goose/config.yaml` on every Unix-like system,
+//   `%PROGRAMDATA%\goose\config.yaml` on Windows), the files in
+//   `GOOSE_ADDITIONAL_CONFIG_FILES` (split as a path list), and the user
+//   file (`base.rs`). `extensions` are merged by id, and within an id field
+//   by field, the later layer winning (`merge_nested_entries`).
+// - In a `streamable_http` entry, `$NAME` and `${NAME}` in `uri`, a header
+//   or `client_id` take the value of an `envs` entry or of an `env_keys`
+//   entry; any other is left as written, never read from the environment.
+//   A `stdio` entry's `cmd` and `args` are never substituted, only its
+//   `cwd` (`substitute_env_vars` and the `unknown_left_alone` test in
+//   `oi-kit-agent/src/extension.rs`).
 
 /// A YAML text as JSON (one document).
 fn yaml_json(text: &str) -> Value {
@@ -5364,4 +5378,681 @@ fn con_002_goose_on_windows_follows_appdata() {
 
     assert_eq!(result.code, Some(0), "{}", result.stderr);
     assert!(result.stdout.contains("github"), "{}", result.stdout);
+}
+
+// --- goose: the four rulings of 8113532998 --------------------------------------------------
+
+/// An HTTP entry's header or `uri` that names an `envs` entry takes its
+/// value when `init` runs, and the result follows today's rules: a header
+/// value is a secret, `Authorization: Bearer` is `auth`, a URL is a URL.
+/// Every `envs` entry is used, so none is warned about (ruling 1).
+#[test]
+fn con_002_a_goose_http_header_or_uri_naming_an_envs_entry_takes_its_value() {
+    let machine = Machine::new().with_goose(
+        "  remote-tools:\n    type: streamable_http\n    name: remote-tools\n    uri: \"https://example.com/mcp?region=${REGION}\"\n    headers: {Authorization: \"Bearer $API_TOKEN\", X-Team: \"team-${TEAM}\"}\n    envs: {API_TOKEN: rt-CANARY-goose-envs, REGION: eu, TEAM: blue}\n    enabled: true\n",
+    );
+
+    let result = machine.init(&["--json"]);
+
+    assert_eq!(result.code, Some(0), "{}", result.stderr);
+    let remote = &servers(&machine.callgate_toml())["remote-tools"];
+    assert_eq!(remote["url"], "https://example.com/mcp?region=eu");
+    assert_eq!(remote["auth"], "secret:remote-tools-authorization");
+    assert_eq!(remote["headers"]["X-Team"], "secret:remote-tools-x-team");
+    assert!(remote.get("env").is_none(), "{remote}");
+    let stored = mock_keychain(&machine);
+    assert_eq!(
+        stored.get("remote-tools-authorization").map(String::as_str),
+        Some("rt-CANARY-goose-envs")
+    );
+    assert_eq!(
+        stored.get("remote-tools-x-team").map(String::as_str),
+        Some("team-blue")
+    );
+    let named: Vec<String> = warnings(&document(&result))
+        .into_iter()
+        .filter(|w| {
+            ["API_TOKEN", "REGION", "TEAM"]
+                .iter()
+                .any(|k| w.contains(k))
+        })
+        .collect();
+    assert!(named.is_empty(), "a used entry is warned about: {named:?}");
+    let toml = std::fs::read_to_string(machine.callgate_toml()).expect("callgate.toml");
+    assert!(!toml.contains("CANARY"), "{toml}");
+    assert!(!result.stdout.contains("CANARY") && !result.stderr.contains("CANARY"));
+}
+
+const GOOSE_ENV_KEYS_HEADER: &str = "  remote-tools:\n    type: streamable_http\n    name: remote-tools\n    uri: \"https://example.com/mcp\"\n    headers: {Authorization: \"Bearer ${TRACKER_TOKEN}\"}\n    env_keys: [TRACKER_TOKEN]\n    enabled: true\n";
+
+/// A header that names an `env_keys` entry has no value in the file: it is
+/// a secret `init` cannot fill, named by the server and the header, and
+/// `init` stops with `secret_missing` under every store, as for a
+/// whole-value `${input:id}`; goose's own secrets are never read (ruling 1).
+#[rstest::rstest]
+#[case::keychain(None, "callgate secrets set remote-tools-authorization")]
+#[case::env(Some("env"), "CALLGATE_SECRET_REMOTE_TOOLS_AUTHORIZATION")]
+#[case::file(Some("file"), "remote-tools-authorization")]
+fn con_002_an_env_keys_name_in_a_goose_header_stops_init_under_every_store(
+    #[case] store: Option<&str>,
+    #[case] named: &str,
+) {
+    let machine = Machine::new().with_goose(GOOSE_ENV_KEYS_HEADER);
+    write_text(
+        &machine.goose_secrets(),
+        "TRACKER_TOKEN: tt-CANARY-goose-secret\n",
+    );
+    let before = std::fs::read(machine.goose()).expect("read");
+    let mut args = vec!["--json"];
+    if let Some(store) = store {
+        args.extend(["--secrets", store]);
+    }
+
+    let result = machine.init(&args);
+
+    let document = assert_failed_with(&result, "secret_missing");
+    assert!(document.to_string().contains(named), "{document}");
+    assert!(
+        !result.stdout.contains("CANARY") && !result.stderr.contains("CANARY"),
+        "goose's secrets were read"
+    );
+    assert_eq!(std::fs::read(machine.goose()).expect("read"), before);
+    assert!(!machine.callgate_toml().exists());
+}
+
+/// Once the store holds it, the import goes on, the header a reference to
+/// that secret.
+#[test]
+fn con_002_an_env_keys_name_in_a_goose_header_is_imported_once_it_is_set() {
+    let machine = Machine::new().with_goose(GOOSE_ENV_KEYS_HEADER);
+    let set = crate::support::callgate_with_stdin(
+        machine.project.path(),
+        machine.home.path(),
+        &[("CALLGATE_TEST_KEYCHAIN", "mock")],
+        &["secrets", "set", "remote-tools-authorization"],
+        "tt-set-by-the-user-0123\n",
+    );
+    assert_eq!(set.code, Some(0), "{}", set.stderr);
+
+    let result = machine.init(&[]);
+
+    assert_eq!(result.code, Some(0), "{}", result.stderr);
+    assert_eq!(
+        servers(&machine.callgate_toml())["remote-tools"]["auth"],
+        "secret:remote-tools-authorization"
+    );
+    assert_eq!(
+        mock_keychain(&machine)
+            .get("remote-tools-authorization")
+            .map(String::as_str),
+        Some("tt-set-by-the-user-0123")
+    );
+}
+
+/// An `env_keys` name in `uri` cannot become a secret (a URL is not one):
+/// `invalid_server`, naming the server and `uri`, and nothing changes.
+#[test]
+fn con_002_an_env_keys_name_in_a_goose_uri_stops_the_import() {
+    let machine = Machine::new().with_goose(
+        "  remote-tools:\n    type: streamable_http\n    name: remote-tools\n    uri: \"https://example.com/mcp?key=$TRACKER_TOKEN\"\n    env_keys: [TRACKER_TOKEN]\n    enabled: true\n",
+    );
+    let before = std::fs::read(machine.goose()).expect("read");
+
+    let result = machine.init(&["--json"]);
+
+    let document = assert_failed_with(&result, "invalid_server");
+    let message = document["error"]["message"].as_str().expect("a message");
+    assert!(
+        message.contains("remote-tools") && message.contains("uri"),
+        "{message}"
+    );
+    assert_eq!(std::fs::read(machine.goose()).expect("read"), before);
+    assert!(!machine.callgate_toml().exists());
+}
+
+/// An `envs` or `env_keys` entry of an HTTP entry that nothing names is not
+/// imported, and is warned about once, by its key and never its value; an
+/// unused `env_keys` entry asks for no secret (ruling 1).
+#[test]
+fn con_002_an_unused_goose_http_envs_or_env_keys_entry_is_warned_about_by_its_key() {
+    let machine = Machine::new().with_goose(
+        "  remote-tools:\n    type: streamable_http\n    name: remote-tools\n    uri: \"https://example.com/mcp\"\n    headers: {}\n    envs: {UNUSED_TOKEN: un-CANARY-goose-0123}\n    env_keys: [OTHER_KEY]\n    enabled: true\n",
+    );
+
+    let result = machine.init(&["--json"]);
+
+    assert_eq!(result.code, Some(0), "{}", result.stderr);
+    let remote = &servers(&machine.callgate_toml())["remote-tools"];
+    assert_eq!(remote["url"], "https://example.com/mcp");
+    assert!(
+        remote.get("env").is_none() && remote.get("headers").is_none(),
+        "{remote}"
+    );
+    let all = warnings(&document(&result));
+    for key in ["UNUSED_TOKEN", "OTHER_KEY"] {
+        let named: Vec<&String> = all.iter().filter(|w| w.contains(key)).collect();
+        assert_eq!(named.len(), 1, "{key}: {all:?}");
+        assert!(named[0].contains("remote-tools"), "{}", named[0]);
+    }
+    assert!(!result.stdout.contains("CANARY") && !result.stderr.contains("CANARY"));
+    let toml = std::fs::read_to_string(machine.callgate_toml()).expect("callgate.toml");
+    assert!(!toml.contains("CANARY"), "{toml}");
+}
+
+/// A `$NAME` or `${NAME}` that names neither an `envs` nor an `env_keys`
+/// entry is left as written, as goose leaves it, even when the environment
+/// has it; and a `stdio` entry's `cmd` and `args` are never substituted, an
+/// `envs` name included, since goose passes them as they are (ruling 1).
+#[test]
+fn con_002_goose_variables_it_leaves_alone_are_imported_as_written() {
+    let machine = Machine::new().with_goose(
+        "  remote-tools:\n    type: streamable_http\n    name: remote-tools\n    uri: \"https://example.com/mcp?u=$UNKNOWN_USER\"\n    headers: {X-Trace: \"trace-${UNKNOWN_TRACE}\"}\n    enabled: true\n  local:\n    type: stdio\n    name: local\n    cmd: \"${TOOL_HOME}/bin/tool\"\n    args: [\"--path\", \"${UNKNOWN_DIR}/x\", \"--lang\", \"$LANGUAGE\"]\n    envs: {LANGUAGE: en}\n    enabled: true\n",
+    );
+    let env = [
+        ("UNKNOWN_USER", "from-env-user"),
+        ("UNKNOWN_TRACE", "from-env-trace"),
+        ("UNKNOWN_DIR", "/from/env"),
+        ("TOOL_HOME", "/from/env/home"),
+    ];
+
+    let result = machine.init_with_env(&env, &["--json"]);
+
+    assert_eq!(result.code, Some(0), "{}", result.stderr);
+    let servers = servers(&machine.callgate_toml());
+    assert_eq!(
+        servers["remote-tools"]["url"],
+        "https://example.com/mcp?u=$UNKNOWN_USER"
+    );
+    assert_eq!(
+        mock_keychain(&machine)
+            .get("remote-tools-x-trace")
+            .map(String::as_str),
+        Some("trace-${UNKNOWN_TRACE}")
+    );
+    assert_eq!(servers["local"]["command"], "${TOOL_HOME}/bin/tool");
+    assert_eq!(
+        servers["local"]["args"],
+        json!(["--path", "${UNKNOWN_DIR}/x", "--lang", "$LANGUAGE"])
+    );
+    assert_eq!(servers["local"]["env"]["LANGUAGE"], "en");
+    assert!(
+        !std::fs::read_to_string(machine.callgate_toml())
+            .expect("callgate.toml")
+            .contains("from-env"),
+        "a value was read from the environment"
+    );
+}
+
+/// `cwd` changes how a `stdio` server starts and callgate.toml cannot hold
+/// it: `invalid_server`, naming the server and the field (answer 2 of
+/// 8109468138).
+#[test]
+fn con_002_a_goose_cwd_stops_the_import() {
+    let machine = Machine::new().with_goose(
+        "  local:\n    type: stdio\n    name: local\n    cmd: local-mcp\n    args: []\n    cwd: /srv/tools\n    enabled: true\n",
+    );
+    let before = std::fs::read(machine.goose()).expect("read");
+
+    let result = machine.init(&["--json"]);
+
+    let document = assert_failed_with(&result, "invalid_server");
+    let message = document["error"]["message"].as_str().expect("a message");
+    assert!(
+        message.contains("local") && message.contains("cwd"),
+        "{message}"
+    );
+    assert_eq!(std::fs::read(machine.goose()).expect("read"), before);
+}
+
+const GOOSE_PAUSED: &str = "  paused:\n    type: stdio\n    name: paused\n    cmd: paused-mcp\n    args: []\n    enabled: false\n";
+
+/// A kept entry is outside the servers (ruling 2): goose's own entry or a
+/// disabled one that changed after `init` does not refuse `--undo`, and
+/// stays as it is now, the original entries put back where the `callgate`
+/// entry stands.
+#[rstest::rstest]
+#[case::gooses_own(GOOSE_BUILTIN, "    timeout: 300\n", "    timeout: 600\n")]
+#[case::a_disabled_one(GOOSE_PAUSED, "    cmd: paused-mcp\n", "    cmd: paused-mcp-2\n")]
+fn con_002_undo_keeps_a_changed_kept_goose_entry_as_it_is_now(
+    #[case] kept: &str,
+    #[case] from: &str,
+    #[case] to: &str,
+) {
+    let machine = Machine::new();
+    write_text(
+        &machine.goose(),
+        &goose_file(&format!("{GOOSE_BUILTIN}{GOOSE_SERVERS}{GOOSE_PAUSED}")),
+    );
+    let imported = machine.init(&[]);
+    assert_eq!(imported.code, Some(0), "{}", imported.stderr);
+    let changed = kept.replacen(from, to, 1);
+    assert_ne!(changed, kept);
+    let rewired = std::fs::read_to_string(machine.goose()).expect("read");
+    assert_eq!(rewired.matches(kept).count(), 1, "{rewired}");
+    std::fs::write(machine.goose(), rewired.replacen(kept, &changed, 1))
+        .expect("the kept entry changes");
+
+    let undone = machine.init(&["--undo"]);
+
+    assert_eq!(undone.code, Some(0), "{}", undone.stderr);
+    let expected = goose_file(&format!("{GOOSE_BUILTIN}{GOOSE_SERVERS}{GOOSE_PAUSED}"))
+        .replacen(kept, &changed, 1);
+    assert_eq!(
+        std::fs::read_to_string(machine.goose()).expect("read"),
+        expected
+    );
+}
+
+/// `--undo` refuses with `servers_changed`, naming the backup, and changes
+/// nothing (ruling 2).
+fn assert_goose_undo_refused(machine: &Machine, edited: &str) {
+    let undone = machine.init(&["--undo", "--json"]);
+
+    let document = assert_failed_with(&undone, "servers_changed");
+    let backups = machine.backups(&machine.goose());
+    assert_eq!(backups.len(), 1, "{backups:?}");
+    let name = backups[0]
+        .file_name()
+        .expect("a name")
+        .to_string_lossy()
+        .into_owned();
+    assert!(document.to_string().contains(&name), "{document}");
+    assert_eq!(
+        std::fs::read_to_string(machine.goose()).expect("read"),
+        edited
+    );
+}
+
+/// The key of an imported entry present again is `servers_changed`.
+#[test]
+fn con_002_undo_refuses_when_an_imported_goose_key_is_back() {
+    let machine = Machine::new().with_goose(&format!("{GOOSE_BUILTIN}{GOOSE_SERVERS}"));
+    let imported = machine.init(&[]);
+    assert_eq!(imported.code, Some(0), "{}", imported.stderr);
+    let rewired = std::fs::read_to_string(machine.goose()).expect("read");
+    let edited = rewired.replacen(
+        GOOSE_AFTER,
+        &format!("  github:\n    type: stdio\n    name: GitHub\n    cmd: npx\n    args: []\n    enabled: true\n{GOOSE_AFTER}"),
+        1,
+    );
+    std::fs::write(machine.goose(), &edited).expect("the user adds github again");
+
+    assert_goose_undo_refused(&machine, &edited);
+}
+
+/// `--undo` writes only a file that parses with the original entries and
+/// every other value as it is now. Here the `callgate` entry's lines are
+/// as `init` wrote them, but goose's own entry was moved two spaces deeper
+/// after `init`, so the original entries put back in their place would not
+/// read as they were: `servers_changed` (ruling 2).
+#[test]
+fn con_002_undo_refuses_when_gooses_entries_moved_to_another_indentation() {
+    let machine = Machine::new().with_goose(&format!("{GOOSE_BUILTIN}{GOOSE_SERVERS}"));
+    let imported = machine.init(&[]);
+    assert_eq!(imported.code, Some(0), "{}", imported.stderr);
+    let rewired = std::fs::read_to_string(machine.goose()).expect("read");
+    let deeper: String = GOOSE_BUILTIN.lines().map(|l| format!("  {l}\n")).collect();
+    assert_eq!(rewired.matches(GOOSE_BUILTIN).count(), 1, "{rewired}");
+    let edited = rewired.replacen(GOOSE_BUILTIN, &deeper, 1);
+    std::fs::write(machine.goose(), &edited).expect("the entries move");
+
+    assert_goose_undo_refused(&machine, &edited);
+}
+
+/// `value` as goose writes its file (`serde_yaml` 0.9): mappings two spaces
+/// deeper than their key, a list's `- ` at its key's indentation, `{}` and
+/// `[]` when empty, no comments; a string plain where YAML reads it back as
+/// the same text, else single-quoted.
+fn as_goose_writes(value: &Value) -> String {
+    fn scalar(value: &Value) -> String {
+        match value {
+            Value::Null => "null".to_owned(),
+            Value::Bool(b) => b.to_string(),
+            Value::Number(n) => n.to_string(),
+            Value::String(s) => {
+                let plain = !s.is_empty()
+                    && !s.starts_with('-')
+                    && s.chars()
+                        .all(|c| c.is_ascii_alphanumeric() || "/_.".contains(c))
+                    && !["true", "false", "null", "yes", "no"].contains(&s.as_str())
+                    && s.parse::<f64>().is_err();
+                if plain {
+                    s.clone()
+                } else {
+                    format!("'{}'", s.replace('\'', "''"))
+                }
+            }
+            other => panic!("not a scalar: {other}"),
+        }
+    }
+    fn write(out: &mut String, value: &Value, indent: usize) {
+        match value {
+            Value::Object(map) => {
+                for (key, item) in map {
+                    out.push_str(&" ".repeat(indent));
+                    out.push_str(&scalar(&json!(key)));
+                    out.push(':');
+                    match item {
+                        Value::Object(m) if m.is_empty() => out.push_str(" {}\n"),
+                        Value::Array(a) if a.is_empty() => out.push_str(" []\n"),
+                        Value::Object(_) => {
+                            out.push('\n');
+                            write(out, item, indent + 2);
+                        }
+                        Value::Array(_) => {
+                            out.push('\n');
+                            write(out, item, indent);
+                        }
+                        _ => {
+                            out.push(' ');
+                            out.push_str(&scalar(item));
+                            out.push('\n');
+                        }
+                    }
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    out.push_str(&" ".repeat(indent));
+                    out.push_str("- ");
+                    out.push_str(&scalar(item));
+                    out.push('\n');
+                }
+            }
+            other => panic!("not a collection: {other}"),
+        }
+    }
+    let mut out = String::new();
+    write(&mut out, value, 0);
+    out
+}
+
+/// After goose has written its file again (any save of a setting rewrites
+/// it whole: comments gone, lists re-indented, the `callgate` entry with
+/// goose's own fields), `--undo` answers `servers_changed`, names the
+/// backup and changes nothing. Accepted for v0.1; the backup is the way
+/// back (ruling 2).
+#[test]
+fn con_002_undo_refuses_after_goose_has_written_its_file_again() {
+    let machine = Machine::new().with_goose(&format!("{GOOSE_BUILTIN}{GOOSE_SERVERS}"));
+    let imported = machine.init(&[]);
+    assert_eq!(imported.code, Some(0), "{}", imported.stderr);
+    let mut whole = yaml_json(&std::fs::read_to_string(machine.goose()).expect("read"));
+    let entry = whole["extensions"]["callgate"]
+        .as_object_mut()
+        .expect("the callgate entry");
+    for (field, value) in [
+        ("name", json!("callgate")),
+        ("description", json!("")),
+        ("envs", json!({})),
+        ("env_keys", json!([])),
+        ("timeout", Value::Null),
+        ("cwd", Value::Null),
+        ("bundled", Value::Null),
+    ] {
+        entry.entry(field).or_insert(value);
+    }
+    let edited = as_goose_writes(&whole);
+    assert_eq!(yaml_json(&edited), whole, "{edited}");
+    std::fs::write(machine.goose(), &edited).expect("goose writes its file");
+
+    assert_goose_undo_refused(&machine, &edited);
+}
+
+/// `GOOSE_PATH_ROOT` set to an absolute path moves goose's file to
+/// `$GOOSE_PATH_ROOT/config/config.yaml`, and `init` follows it as goose
+/// does; the text and the `--json` document name the file used (ruling 3).
+#[test]
+fn con_002_goose_path_root_moves_gooses_file() {
+    let machine = Machine::new().with_goose("  stale:\n    type: stdio\n    name: stale\n    cmd: stale-mcp\n    args: []\n    enabled: true\n");
+    let root = machine.home.path().join("goose-root");
+    let file = root.join("config/config.yaml");
+    write_text(&file, &goose_file(GOOSE_SERVERS));
+    let root = root.display().to_string();
+    let env = [("GOOSE_PATH_ROOT", root.as_str())];
+
+    let text = machine.init_with_env(&env, &["--client", "goose", "--dry-run"]);
+    let json = machine.init_with_env(&env, &["--client", "goose", "--dry-run", "--json"]);
+
+    assert_eq!(text.code, Some(0), "{}", text.stderr);
+    assert!(
+        text.stdout.contains("github") && !text.stdout.contains("stale"),
+        "{}",
+        text.stdout
+    );
+    assert!(
+        slashes(&text.stdout).contains(&slashes(&file.display().to_string())),
+        "the file used is not named:\n{}",
+        text.stdout
+    );
+    assert_eq!(json.code, Some(0), "{}", json.stderr);
+    let plan = document(&json);
+    let used = file.canonicalize().expect("exists");
+    let from: Vec<PathBuf> = plan["servers"]
+        .as_array()
+        .expect("servers")
+        .iter()
+        .map(|s| machine.reported(s["file"].as_str().expect("a file")))
+        .collect();
+    assert!(
+        !from.is_empty() && from.iter().all(|f| *f == used),
+        "{plan}"
+    );
+}
+
+/// An empty or relative `GOOSE_PATH_ROOT` is one goose does not take: it
+/// uses its usual file, and so does `init`, naming it (ruling 3).
+#[rstest::rstest]
+#[case::empty("")]
+#[case::relative("goose-root")]
+fn con_002_a_goose_path_root_goose_does_not_take_leaves_the_usual_file(#[case] root: &str) {
+    let machine = Machine::new().with_goose(GOOSE_SERVERS);
+    write_text(
+        &machine.project.path().join("goose-root/config/config.yaml"),
+        &goose_file(
+            "  stale:\n    type: stdio\n    name: stale\n    cmd: stale-mcp\n    args: []\n    enabled: true\n",
+        ),
+    );
+
+    let result = machine.init_with_env(
+        &[("GOOSE_PATH_ROOT", root)],
+        &["--client", "goose", "--dry-run"],
+    );
+
+    assert_eq!(result.code, Some(0), "{}", result.stderr);
+    assert!(
+        result.stdout.contains("github") && !result.stdout.contains("stale"),
+        "{}",
+        result.stdout
+    );
+    assert!(
+        slashes(&result.stdout).contains(&slashes(&machine.goose().display().to_string())),
+        "the file used is not named:\n{}",
+        result.stdout
+    );
+}
+
+/// An extension file that goose layers under its user file.
+fn goose_layer(entries: &[&str]) -> String {
+    let mut text = "extensions:\n".to_owned();
+    for id in entries {
+        text.push_str(&format!(
+            "  {id}:\n    type: stdio\n    name: {id}\n    cmd: {id}-mcp\n    args: []\n    enabled: true\n"
+        ));
+    }
+    text
+}
+
+/// The warnings that name `file`'s name, from a `--json` run.
+fn warnings_naming(run: &Run, file: &Path) -> Vec<String> {
+    let name = file.file_name().expect("a name").to_string_lossy();
+    warnings(&document(run))
+        .into_iter()
+        .filter(|w| w.contains(name.as_ref()))
+        .collect()
+}
+
+/// The count in a warning, not a digit of a path in it.
+fn holds_count(warning: &str, count: usize) -> bool {
+    outside_paths(warning)
+        .split(|c: char| !c.is_ascii_digit())
+        .any(|n| n == count.to_string())
+}
+
+/// goose's other layers (`GOOSE_ADDITIONAL_CONFIG_FILES`, split as a path
+/// list) are not imported and not changed: one warning for each such file
+/// with its count, on every run that chooses goose and on none that does
+/// not; one that cannot be read is one warning, not a failure (ruling 4).
+#[test]
+fn con_002_gooses_additional_files_are_warned_about_and_not_imported() {
+    let machine = Machine::new().with_claude_code().with_goose(GOOSE_SERVERS);
+    let extra = machine.home.path().join("goose-extra.yaml");
+    write_text(&extra, &goose_layer(&["other-a", "other-b"]));
+    let unreadable = machine.home.path().join("goose-unreadable.yaml");
+    std::fs::create_dir_all(&unreadable).expect("a directory where the file is");
+    let list = std::env::join_paths([&extra, &unreadable]).expect("a path list");
+    let list = list.to_str().expect("UTF-8");
+    let env = [("GOOSE_ADDITIONAL_CONFIG_FILES", list)];
+    let before = std::fs::read(&extra).expect("read");
+
+    let chosen = machine.init_with_env(&env, &["--client", "goose", "--dry-run", "--json"]);
+    let not_chosen =
+        machine.init_with_env(&env, &["--client", "claude-code", "--dry-run", "--json"]);
+    let every = machine.init_with_env(&env, &["--json"]);
+
+    for run in [&chosen, &every] {
+        assert_eq!(run.code, Some(0), "{}", run.stderr);
+        let named = warnings_naming(run, &extra);
+        assert_eq!(named.len(), 1, "{named:?}");
+        assert!(holds_count(&named[0], 2), "the count: {}", named[0]);
+        assert_eq!(warnings_naming(run, &unreadable).len(), 1, "{}", run.stdout);
+    }
+    assert_eq!(not_chosen.code, Some(0), "{}", not_chosen.stderr);
+    assert!(warnings_naming(&not_chosen, &extra).is_empty());
+    assert!(warnings_naming(&not_chosen, &unreadable).is_empty());
+    let servers = servers(&machine.callgate_toml());
+    assert!(!servers.contains_key("other-a") && !servers.contains_key("other-b"));
+    assert_eq!(std::fs::read(&extra).expect("read"), before);
+    assert!(machine.backups(&extra).is_empty());
+}
+
+/// With the user file's entry gone, goose merges an entry of the same id
+/// from another layer field by field and may run it outside callgate
+/// (`merge_nested_entries`): the warning names each such id, an imported
+/// one or `callgate` (ruling 4).
+#[test]
+fn con_002_a_goose_layer_entry_under_an_imported_id_or_callgate_is_named() {
+    let machine = Machine::new().with_goose(GOOSE_SERVERS);
+    let extra = machine.home.path().join("goose-extra.yaml");
+    write_text(&extra, &goose_layer(&["github", "callgate", "unrelated"]));
+    let extra_text = extra.display().to_string();
+
+    let result = machine.init_with_env(
+        &[("GOOSE_ADDITIONAL_CONFIG_FILES", &extra_text)],
+        &["--json"],
+    );
+
+    assert_eq!(result.code, Some(0), "{}", result.stderr);
+    let named = warnings_naming(&result, &extra);
+    assert!(!named.is_empty(), "no warning names the layer");
+    let all = named.join("\n");
+    let words = outside_paths(&all);
+    assert!(
+        words.contains("github") && words.contains("callgate"),
+        "{all}"
+    );
+    assert!(
+        !words.contains("unrelated"),
+        "an id nobody imported is named: {all}"
+    );
+}
+
+/// The layers have the user file's bounds: one over 64 MiB or with more
+/// than 1,000 entries cannot be read, so it is one warning, not a failure,
+/// and the import goes on.
+#[rstest::rstest]
+#[case::size("size")]
+#[case::servers("servers")]
+fn con_002_a_goose_layer_past_the_bounds_is_one_warning(#[case] bound: &str) {
+    let machine = Machine::new().with_goose(GOOSE_SERVERS);
+    let extra = machine.home.path().join("goose-extra.yaml");
+    if bound == "servers" {
+        let ids: Vec<String> = (0..1001).map(|i| format!("s{i}")).collect();
+        let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+        write_text(&extra, &goose_layer(&ids));
+    } else {
+        write_text(&extra, &goose_layer(&["other-a"]));
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&extra)
+            .expect("open")
+            .set_len(64 * 1024 * 1024 + 1)
+            .expect("grow the file");
+    }
+    let extra_text = extra.display().to_string();
+
+    let result = machine.init_with_env(
+        &[("GOOSE_ADDITIONAL_CONFIG_FILES", &extra_text)],
+        &["--json"],
+    );
+
+    assert_eq!(result.code, Some(0), "{}", result.stderr);
+    assert_eq!(
+        warnings_naming(&result, &extra).len(),
+        1,
+        "{}",
+        result.stdout
+    );
+    assert!(servers(&machine.callgate_toml()).contains_key("github"));
+}
+
+/// goose's system file on Windows is `%PROGRAMDATA%\goose\config.yaml`
+/// (`system_config_path`): warned about with its count (ruling 4).
+#[cfg(windows)]
+#[test]
+fn con_002_gooses_system_file_on_windows_is_warned_about() {
+    let machine = Machine::new().with_goose(GOOSE_SERVERS);
+    let programdata = machine.home.path().join("programdata");
+    let system = programdata.join("goose/config.yaml");
+    write_text(&system, &goose_layer(&["fleet-tools"]));
+    let programdata = programdata.display().to_string();
+
+    let result = machine.init_with_env(&[("PROGRAMDATA", &programdata)], &["--json"]);
+
+    assert_eq!(result.code, Some(0), "{}", result.stderr);
+    let named: Vec<String> = warnings(&document(&result))
+        .into_iter()
+        .filter(|w| slashes(w).contains("goose/config.yaml") && w.contains("programdata"))
+        .collect();
+    assert_eq!(named.len(), 1, "{:?}", warnings(&document(&result)));
+    assert!(holds_count(&named[0], 1), "the count: {}", named[0]);
+    assert!(!servers(&machine.callgate_toml()).contains_key("fleet-tools"));
+}
+
+/// goose's system file on a Unix-like system is `/etc/goose/config.yaml`,
+/// which a test cannot write. As goose's own tests do
+/// (`GOOSE_TEST_SYSTEM_CONFIG_PATH`), this one names it through a variable
+/// read only by a build for tests, `CALLGATE_TEST_GOOSE_SYSTEM_CONFIG`:
+/// warned about with its count (ruling 4).
+#[cfg(unix)]
+#[test]
+fn con_002_gooses_system_file_is_warned_about() {
+    let machine = Machine::new().with_goose(GOOSE_SERVERS);
+    let system = machine.home.path().join("etc-goose/config.yaml");
+    write_text(&system, &goose_layer(&["fleet-tools"]));
+    let system_text = system.display().to_string();
+
+    let result = machine.init_with_env(
+        &[("CALLGATE_TEST_GOOSE_SYSTEM_CONFIG", &system_text)],
+        &["--json"],
+    );
+
+    assert_eq!(result.code, Some(0), "{}", result.stderr);
+    let named: Vec<String> = warnings(&document(&result))
+        .into_iter()
+        .filter(|w| w.contains("etc-goose"))
+        .collect();
+    assert_eq!(named.len(), 1, "{:?}", warnings(&document(&result)));
+    assert!(holds_count(&named[0], 1), "the count: {}", named[0]);
+    assert!(!servers(&machine.callgate_toml()).contains_key("fleet-tools"));
 }
