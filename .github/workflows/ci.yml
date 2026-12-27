@@ -294,7 +294,7 @@ jobs:
       - run: cargo xtask schema-deps
       # #451: THIRD-PARTY-NOTICES is what Cargo.lock and about.toml make, with
       # the pinned cargo-about, offline, from the downloaded crate sources.
-      - run: cargo install --locked cargo-about --version 0.9.3
+      - run: cargo install --locked cargo-about --version 0.9.3 --features cli
       - run: cargo fetch --locked
       - run: cargo xtask package notices --check
       - name: Peak disk use

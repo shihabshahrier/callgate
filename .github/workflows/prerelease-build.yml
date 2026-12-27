@@ -40,7 +40,7 @@ jobs:
       # with it, so a stale one would pass everywhere. cargo-about is
       # pinned, and the generation is offline once the sources are fetched.
       - name: Install cargo-about
-        run: cargo install --locked cargo-about --version 0.9.3
+        run: cargo install --locked cargo-about --version 0.9.3 --features cli
       - name: THIRD-PARTY-NOTICES is what Cargo.lock and about.toml make
         run: |
           cargo fetch --locked

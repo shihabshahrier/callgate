@@ -1,6 +1,6 @@
 # cargo-about's config for THIRD-PARTY-NOTICES (#451), read by `cargo xtask package
 # notices`, which runs cargo-about 0.9.3 (`cargo install --locked cargo-about --version
-# 0.9.3`) with `--frozen`, and renders the file itself. Never edit THIRD-PARTY-NOTICES by
+# 0.9.3 --features cli`) with `--frozen`, and renders the file itself. Never edit THIRD-PARTY-NOTICES by
 # hand: change this file or Cargo.lock, then run the command again.
 #
 # `accepted` is deny.toml's `allow`, in the order that decides every choice: a crate

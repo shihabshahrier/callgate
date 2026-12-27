@@ -1450,7 +1450,7 @@ pub(crate) fn crate_license_problems(crate_dir: &Path, about: &str) -> Vec<Strin
 // --- the generator ----------------------------------------------------------------------------
 
 /// The cargo-about release the generator runs (ruling 8091232157):
-/// `cargo install --locked cargo-about --version 0.9.3`.
+/// `cargo install --locked cargo-about --version 0.9.3 --features cli`.
 pub(crate) const CARGO_ABOUT_VERSION: &str = "0.9.3";
 
 /// The packages whose binaries ship (ruling 3): `callgate-cli` builds
@@ -1543,14 +1543,15 @@ fn cargo_about(
         .map_err(|e| {
             format!(
                 "cannot run cargo-about ({e}): cargo install --locked cargo-about --version \
-                 {CARGO_ABOUT_VERSION}"
+                 {CARGO_ABOUT_VERSION} --features cli"
             )
         })?;
     let found = String::from_utf8_lossy(&version.stdout).trim().to_owned();
     if found != format!("cargo-about {CARGO_ABOUT_VERSION}") {
         return Err(format!(
             "`cargo-about --version` says `{found}`; the notices are made with \
-             {CARGO_ABOUT_VERSION}: cargo install --locked cargo-about --version {CARGO_ABOUT_VERSION}"
+             {CARGO_ABOUT_VERSION}: cargo install --locked cargo-about --version {CARGO_ABOUT_VERSION} \
+             --features cli"
         ));
     }
     let mut union: BTreeMap<(String, String), Listed> = BTreeMap::new();
