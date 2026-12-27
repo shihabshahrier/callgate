@@ -24,9 +24,9 @@ fail() {
 
 # The fake cargo, for `cargo +<nightly> fuzz run <target> <dirs> -- <flags>`.
 # FAKE_END says how its "fuzzer" ends: ok; crash, oom, timeout or leak (a
-# file of that kind under fuzz/artifacts/<target>/, then exit 1); plain
-# (exit 1, no file). FAKE_SEED and FAKE_RUNS are what it says of its seed
-# and its runs.
+# file of that kind under fuzz/artifacts/<target>/, then exit 1; FAKE_FILE
+# names it otherwise); plain (exit 1, no file). FAKE_SEED and FAKE_RUNS are
+# what it says of its seed and its runs.
 mkdir -p "$t/bin"
 cat > "$t/bin/cargo" << 'FAKE'
 #!/usr/bin/env bash
@@ -42,10 +42,17 @@ case $FAKE_END in
         echo "==1== ERROR: libFuzzer: $FAKE_MARKER" >&2
         exit 1
         ;;
-    *)
+    plain-file)
         mkdir -p "fuzz/artifacts/$target"
-        printf '%s' "$FAKE_MARKER" > "fuzz/artifacts/$target/$FAKE_END-0123abcd"
-        echo "artifact_prefix='./'; Test unit written to ./fuzz/artifacts/$target/$FAKE_END-0123abcd" >&2
+        printf '%s' "$FAKE_MARKER" > "fuzz/artifacts/$target/$FAKE_FILE"
+        echo "Test unit written to ./fuzz/artifacts/$target/$FAKE_FILE" >&2
+        exit 1
+        ;;
+    *)
+        file=${FAKE_FILE:-$FAKE_END-0123abcd}
+        mkdir -p "fuzz/artifacts/$target"
+        printf '%s' "$FAKE_MARKER" > "fuzz/artifacts/$target/$file"
+        echo "artifact_prefix='./'; Test unit written to ./fuzz/artifacts/$target/$file" >&2
         printf '0x%s,\n' "$(printf '%s' "$FAKE_MARKER" | od -An -tx1 | tr -d ' \n')" >&2
         echo "Base64: $(printf '%s' "$FAKE_MARKER" | base64)" >&2
         exit 1
@@ -114,6 +121,23 @@ quiet plain
 [ "$status" -ne 0 ] || fail "plain: exit 0"
 [ "$out" = "fuzz http_body: failed, 1234 runs, seed 4242" ] || fail "plain: printed '$out'"
 
+# 3b. A crash file of another kind (libFuzzer's `slow-unit-…` with
+# -report_slow_units, `minimized-from-…`): `failed`, and nothing of the
+# file's name, here the marker in hex (the tester's finding 1 on #622).
+run slow plain-file "FAKE_FILE=slow-unit-$marker_hex"
+quiet slow
+[ "$status" -ne 0 ] || fail "slow: exit 0"
+[ "$out" = "fuzz http_body: failed, 1234 runs, seed 4242" ] || fail "slow: printed '$out'"
+
+# 3c. A target's own flags (fuzz/flags/<target>) come last, so they win
+# (the tester's finding 2 on #622).
+mkdir -p "$t/flags/checkout/fuzz/flags"
+echo "-timeout=5 -dict=fuzz/dicts/http_body" > "$t/flags/checkout/fuzz/flags/http_body"
+run flags ok
+[ "$status" -eq 0 ] || fail "flags: exit $status"
+[[ "$(cat "$t/flags/args")" == *" -max_total_time=5 -rss_limit_mb=2048 -timeout=5 -dict=fuzz/dicts/http_body" ]] ||
+    fail "flags: cargo was run as '$(cat "$t/flags/args")'"
+
 # 4. A seed or a count of runs that is not all digits is left out, not
 # escaped; the marker in it is not printed.
 run seed crash "FAKE_SEED=42$marker"
@@ -129,6 +153,20 @@ run name ok -- "http_body;$marker"
 quiet name
 [ "$status" -eq 2 ] || fail "name: exit $status"
 [ ! -e "$t/name/args" ] || fail "name: the fuzzer ran"
+
+# 6. The workflow runs the fuzzer only through this script, and nothing
+# else in it reads or ships what the fuzzer leaves (the tester's finding 3
+# on #622; #621, criteria 1 and 2).
+workflow=$scripts/../.github/workflows/nightly.yml
+if grep -n 'upload-artifact' "$workflow"; then
+    fail "nightly.yml uploads an artifact"
+fi
+step=$(awk '/- name: Fuzz for 30 minutes/ { getline; sub(/^ +/, ""); print; exit }' "$workflow")
+# shellcheck disable=SC2016 # $TARGET is workflow text, not shell
+[ "$step" = 'run: scripts/hosted-fuzz.sh "$TARGET"' ] || fail "nightly.yml's fuzz step runs '$step'"
+if grep -nE 'fuzz/artifacts|fuzz/corpus|RUNNER_TEMP' "$workflow"; then
+    fail "nightly.yml names what the fuzzer leaves"
+fi
 
 if [ "$failures" -ne 0 ]; then
     echo "$failures failed"
