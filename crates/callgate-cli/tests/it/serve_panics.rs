@@ -5,35 +5,105 @@
 //! runtime, which waits for its threads: the blocking thread that reads
 //! stdin while the client keeps it open, or, when tokio cannot start a
 //! worker thread, workers of a runtime that never finished building. The
-//! criteria (the architect's, on #385): `serve` ends with a non-zero exit
-//! within 2 s of the panic; its stderr has one line that names the cause and
-//! holds no secret; a stdio client sees its stream close.
+//! criteria (the architect's, on #385): a panic on `main` ends `serve`
+//! within 2 s with exit 101; its stderr has one line that names the cause
+//! and holds no secret; a stdio client sees its stream close; nothing
+//! `serve` started outlives it.
 
 #![cfg(target_os = "linux")]
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
+use callgate_testkit::stdio::{Scenario, StdioMock};
+use serde_json::json;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
-/// A passthrough config with its journal in `dir`.
-fn config(dir: &Path) {
+/// A config with its journal in `dir`, in `mode`, with `servers` (the
+/// `[server.*]` tables) after it.
+fn config(dir: &Path, mode: &str, servers: &str) {
     let text = format!(
-        "version = 1\n\n[expose]\nmode = \"passthrough\"\n\n[journal]\nstore = {journal:?}\n",
+        "version = 1\n\n[expose]\nmode = {mode:?}\n\n[journal]\nstore = {journal:?}\n\n{servers}",
         journal = format!("sqlite:{}", dir.join("journal.db").display()),
     );
     callgate_testkit::home::write_config(&dir.join("callgate.toml"), &text);
 }
 
+/// A stdio server with one tool, which `serve` starts as its child.
+fn server() -> StdioMock {
+    let ping = json!({
+        "name": "ping",
+        "description": "Answers.",
+        "inputSchema": {"type": "object", "properties": {}}
+    });
+    StdioMock::new(
+        &Scenario::from_json(
+            &json!({"name": "svc", "tools": [ping], "responses": {"ping": "echo"}}).to_string(),
+        )
+        .expect("a valid scenario"),
+    )
+}
+
+/// `serve --stdio` in `dir`, with an empty environment but for the paths.
+fn serve(command: &mut Command, dir: &Path) {
+    command
+        .current_dir(dir)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", dir)
+        .env("TMPDIR", dir)
+        .env("XDG_CONFIG_HOME", dir.join(".config"))
+        .env("XDG_DATA_HOME", dir.join(".local/share"));
+}
+
+/// `pid`'s parent and start time, from `/proc/<pid>/stat`, while it runs
+/// (not a zombie).
+fn stat(pid: u32) -> Option<(u32, u64)> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let after: Vec<&str> = stat[stat.rfind(')')? + 1..].split_whitespace().collect();
+    // After the name: state, parent, ..., start time (field 22, 20th here).
+    if *after.first()? == "Z" {
+        return None;
+    }
+    Some((after.get(1)?.parse().ok()?, after.get(19)?.parse().ok()?))
+}
+
+/// Every running process descended from `pid`, with its start time.
+fn descendants(pid: u32) -> BTreeMap<u32, u64> {
+    let all: Vec<(u32, u32, u64)> = std::fs::read_dir("/proc")
+        .expect("/proc")
+        .filter_map(|entry| {
+            let child: u32 = entry.ok()?.file_name().to_str()?.parse().ok()?;
+            let (parent, started) = stat(child)?;
+            Some((child, parent, started))
+        })
+        .collect();
+    let mut found = BTreeMap::new();
+    let mut parents = vec![pid];
+    while let Some(parent) = parents.pop() {
+        for (child, _, started) in all.iter().filter(|(_, p, _)| *p == parent) {
+            if found.insert(*child, *started).is_none() {
+                parents.push(*child);
+            }
+        }
+    }
+    found
+}
+
 /// What `serve` did: its exit status and when it ended, each stderr line
-/// with when it came, and whether its stdout closed (the client's stream).
+/// with when it came, whether its stdout closed (the client's stream),
+/// every process it started while it ran, and those of them still running
+/// 2 s after it ended.
 struct Ended {
     status: std::process::ExitStatus,
     at: Instant,
     lines: Vec<(Instant, String)>,
     stdout_closed: bool,
+    started: BTreeMap<u32, u64>,
+    left: Vec<u32>,
 }
 
 impl Ended {
@@ -57,7 +127,7 @@ impl Ended {
 }
 
 /// `command` run with its stdin held open, as a client's, until it ends or
-/// `limit` passes.
+/// `limit` passes. Its descendants are read every 20 ms while it runs.
 async fn run(mut command: Command, limit: Duration) -> Ended {
     use tokio::io::AsyncBufReadExt;
 
@@ -68,6 +138,7 @@ async fn run(mut command: Command, limit: Duration) -> Ended {
         .kill_on_drop(true)
         .spawn()
         .expect("start serve");
+    let pid = child.id().expect("serve's pid");
     // The client's side of the stream stays open: nothing here closes it.
     let _stdin = child.stdin.take();
     let mut stdout = child.stdout.take().expect("stdout");
@@ -80,11 +151,27 @@ async fn run(mut command: Command, limit: Duration) -> Ended {
         }
         lines
     });
-    let status = tokio::time::timeout(limit, child.wait())
-        .await
-        .unwrap_or_else(|_| panic!("serve did not end within {limit:?} of its start"))
-        .expect("wait");
+    let began = Instant::now();
+    let mut started = BTreeMap::new();
+    let status = loop {
+        // Read before the wait, so the last reading is at most 20 ms old
+        // when `serve` ends.
+        started.extend(descendants(pid));
+        match tokio::time::timeout(Duration::from_millis(20), child.wait()).await {
+            Ok(status) => break status.expect("wait"),
+            Err(_) => assert!(
+                began.elapsed() < limit,
+                "serve did not end within {limit:?} of its start"
+            ),
+        }
+    };
     let at = Instant::now();
+    let mut left: Vec<u32> = started.keys().copied().collect();
+    while !left.is_empty() && at.elapsed() < Duration::from_secs(2) {
+        left.retain(|pid| stat(*pid).is_some_and(|(_, since)| since == started[pid]));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    left.retain(|pid| stat(*pid).is_some_and(|(_, since)| since == started[pid]));
     let mut out = Vec::new();
     let stdout_closed = tokio::time::timeout(Duration::from_secs(5), stdout.read_to_end(&mut out))
         .await
@@ -99,36 +186,37 @@ async fn run(mut command: Command, limit: Duration) -> Ended {
         at,
         lines,
         stdout_closed,
+        started,
+        left,
     }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dx_001_serve_ends_within_2_s_of_a_panic_on_its_main_thread() {
-    // The panic comes once `serve` has started and reads its client's
-    // stdin (`CALLGATE_TEST_PANIC=serving`, test-hooks builds), so the
-    // unwinding would wait for that read. With nothing else to wait for,
-    // the whole run takes a start and the panic: 30 s is far past it, and
-    // the end is held to 2 s from the panic below.
+    // The panic comes 1 s after `serve` began to serve, while it reads its
+    // client's stdin (`CALLGATE_TEST_PANIC=serving`, test-hooks builds), so
+    // the unwinding would wait for that read. In code mode with a stdio
+    // server, `serve` has children by then: the server, the schema worker
+    // and the script workers it warms. With nothing else to wait for, the
+    // whole run takes a start and the panic: 30 s is far past it, and the
+    // end is held to 2 s from the panic below.
     let dir = tempfile::tempdir().expect("dir");
-    config(dir.path());
-    let mut command = Command::new(env!("CARGO_BIN_EXE_callgate"));
-    command
-        .args(["serve", "--stdio"])
-        .current_dir(dir.path())
-        .env_clear()
-        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-        .env("HOME", dir.path())
-        .env("TMPDIR", dir.path())
-        .env("XDG_CONFIG_HOME", dir.path().join(".config"))
-        .env("XDG_DATA_HOME", dir.path().join(".local/share"))
-        .env("CALLGATE_TEST_PANIC", "serving");
-    let ended = run(command, Duration::from_secs(30)).await;
-    assert!(
-        !ended.status.success(),
-        "{}: {}",
-        ended.status,
-        ended.stderr()
+    let svc = server();
+    config(
+        dir.path(),
+        "code",
+        &format!(
+            "[server.svc]\ncommand = {:?}\nargs = {:?}\n",
+            svc.program().display().to_string(),
+            svc.args()
+        ),
     );
+    let mut command = Command::new(env!("CARGO_BIN_EXE_callgate"));
+    command.args(["serve", "--stdio"]);
+    serve(&mut command, dir.path());
+    command.env("CALLGATE_TEST_PANIC", "serving");
+    let ended = run(command, Duration::from_secs(30)).await;
+    assert_eq!(ended.status.code(), Some(101), "{}", ended.stderr());
     assert!(ended.stdout_closed, "the client's stream did not close");
     // One line names the cause, and the end comes within 2 s of it.
     let panicked = ended.the_line("CALLGATE_TEST_PANIC serving");
@@ -137,42 +225,49 @@ async fn dx_001_serve_ends_within_2_s_of_a_panic_on_its_main_thread() {
         after < Duration::from_secs(2),
         "serve ended {after:?} after its panic"
     );
+    // Nothing it started outlives it by 2 s.
+    assert!(
+        ended.started.len() >= 2,
+        "serve started too few processes to test: {:?}\n{}",
+        ended.started,
+        ended.stderr()
+    );
+    assert!(
+        ended.left.is_empty(),
+        "still running 2 s after serve ended: {:?} of {:?}",
+        ended.left,
+        ended.started
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dx_001_serve_ends_when_tokio_cannot_start_its_workers() {
-    // The case #385 was found with: under `ulimit -v 400000`, tokio cannot
-    // map a worker's stack, and `main` panics while the runtime builds
-    // ("OS can't spawn worker thread"). 1,024 workers' stacks alone are
-    // 2 GiB, five times the limit, so the runtime never builds. With 64,
-    // whether the workers' malloc arenas filled the space first depended on
-    // the layout: in 1 run of 20 they fit, and `serve` failed later instead,
-    // at the journal's thread. The panic comes before anything else of the
-    // start, so the whole run is held to 10 s.
+    // The case #385 was found with: tokio cannot start a worker thread, and
+    // `main` panics while the runtime builds ("OS can't spawn worker
+    // thread"). The workers it had started keep the unwinding's drop of the
+    // runtime waiting, so `serve` hung. Made the same in any layout: one
+    // malloc arena (`MALLOC_ARENA_MAX=1`), stacks of 64 MiB
+    // (`RUST_MIN_STACK`) and 64 workers under 400 MB of address space
+    // (`ulimit -v 400000`): a few workers start, and the next cannot. (Found
+    // with 64 workers' own arenas filling the space; in 1 run of 20 those
+    // fit, and `serve` failed later at the journal's thread.) The panic
+    // comes before anything else of the start, so the whole run is held to
+    // 10 s.
     let dir = tempfile::tempdir().expect("dir");
-    config(dir.path());
+    config(dir.path(), "passthrough", "");
     let mut command = Command::new("/bin/sh");
+    command.args([
+        "-c",
+        "ulimit -v 400000 && exec \"$0\" serve --stdio",
+        env!("CARGO_BIN_EXE_callgate"),
+    ]);
+    serve(&mut command, dir.path());
     command
-        .args([
-            "-c",
-            "ulimit -v 400000 && exec \"$0\" serve --stdio",
-            env!("CARGO_BIN_EXE_callgate"),
-        ])
-        .current_dir(dir.path())
-        .env_clear()
-        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-        .env("HOME", dir.path())
-        .env("TMPDIR", dir.path())
-        .env("XDG_CONFIG_HOME", dir.path().join(".config"))
-        .env("XDG_DATA_HOME", dir.path().join(".local/share"))
-        .env("TOKIO_WORKER_THREADS", "1024");
+        .env("MALLOC_ARENA_MAX", "1")
+        .env("RUST_MIN_STACK", "67108864")
+        .env("TOKIO_WORKER_THREADS", "64");
     let ended = run(command, Duration::from_secs(10)).await;
-    assert!(
-        !ended.status.success(),
-        "{}: {}",
-        ended.status,
-        ended.stderr()
-    );
+    assert_eq!(ended.status.code(), Some(101), "{}", ended.stderr());
     assert!(ended.stdout_closed, "the client's stream did not close");
     let panicked = ended.the_line("can't spawn worker thread");
     let after = ended.at.saturating_duration_since(panicked);
