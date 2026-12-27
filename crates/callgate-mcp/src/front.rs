@@ -845,7 +845,14 @@ impl FrontEnd {
                 waiting.await
             }
         };
-        ended.map_err(|error| FrontEndError(format!("stdio session: {error}")))?;
+        // A `JoinError`'s own text carries a panicked task's payload, which
+        // the panic hook never redacts (#43, #385): only whether it panicked.
+        ended.map_err(|error| {
+            FrontEndError(format!(
+                "stdio session: {}",
+                callgate_proto::text::join_error_text(error.is_panic())
+            ))
+        })?;
         Ok(())
     }
 
