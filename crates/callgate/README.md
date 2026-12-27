@@ -20,7 +20,7 @@ match callgate::config::check(Path::new("callgate.toml"), &bytes) {
 }
 ```
 
-The command-line tool is the [`callgate-cli`](https://crates.io/crates/callgate-cli) crate (`cargo install callgate-cli`).
+The command-line tool is the [`callgate-cli`](https://crates.io/crates/callgate-cli) crate, installed with its schema worker's crate, [`callgate-schema`](https://crates.io/crates/callgate-schema), at the same version (`cargo install callgate-cli callgate-schema`).
 
 ## License
 
