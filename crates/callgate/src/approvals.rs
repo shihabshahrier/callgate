@@ -1606,8 +1606,12 @@ impl Approvals {
             engine.prepare_plan(&run_id, items, summary, &script, now_ms, resumable)
         })
         .await
-        .map_err(|error| {
-            tracing::error!(error = %error, "a plan's approval request could not be built");
+        .map_err(|joined| {
+            // Only whether it panicked (#43, #385).
+            tracing::error!(
+                error = callgate_proto::text::join_error_text(joined.is_panic()),
+                "a plan's approval request could not be built"
+            );
             RequestError::Store(StoreError::new(
                 "the plan's approval request could not be built",
             ))
