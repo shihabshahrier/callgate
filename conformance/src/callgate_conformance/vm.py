@@ -61,6 +61,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 from .checks import BY_ID
+from .util import CALLGATE_BINARIES
 
 SUITE = Path(__file__).resolve().parents[2]
 ENV = SUITE / "env"
@@ -91,7 +92,7 @@ MEMORY_MIB = 4096
 BUILD_TIMEOUT_S = 30 * 60
 RUN_TIMEOUT_S = 3 * 60 * 60
 # callgate, its two workers and its type checker: `serve` starts each (#236).
-BINARIES = ("callgate", "callgate-worker", "callgate-schema-worker", "callgate-typecheck")
+BINARIES = CALLGATE_BINARIES
 # What of the suite goes into the VM: what runs, not its tests or results.
 SUITE_PARTS = (
     "src",
@@ -422,7 +423,7 @@ echo "$HOME/suite/src" > "$HOME/venv/lib/python{minor}/site-packages/callgate_co
 cd "$HOME/suite"
 exec "$HOME/venv/bin/python" -m callgate_conformance.cli run \\
     --adapter adapters/callgate --profile {profile} --seed {seed} --repetitions {repetitions} \\
-    --out "$HOME/out/callgate-{profile}" --doctor{checks}
+    --out "$HOME/out/callgate-{profile}" --doctor --binaries /mnt/inputs/binaries.json{checks}
 """
 
 
@@ -459,6 +460,10 @@ def make_inputs(inputs: Path, binaries: Path, script: str, suite: Path = SUITE) 
     (inputs / "binaries").mkdir(parents=True)
     for name in BINARIES:
         shutil.copy2(binaries / name, inputs / "binaries" / name)
+    # The SHA-256 of each copy, which the run records as harness.binaries
+    # (#236), so the run is tied to the binaries it judged.
+    hashes = {name: sha256_of(inputs / "binaries" / name) for name in BINARIES}
+    (inputs / "binaries.json").write_text(json.dumps(hashes, indent=2) + "\n", encoding="utf-8")
     copy = inputs / "conformance"
     copy.mkdir()
     tracked = subprocess.run(
