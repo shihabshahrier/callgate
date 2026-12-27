@@ -1397,12 +1397,34 @@ struct Shared {
     /// ended by another process keeps its mark until this process exits:
     /// a store failure while the run ran here is rare, and the mark stays
     /// rather than let a later resume here write to a run whose records
-    /// were refused.
-    failed_runs: Mutex<HashSet<String>>,
+    /// were refused. The mark says why, for that run alone (#468).
+    failed_runs: Mutex<HashMap<String, FailedRun>>,
+    /// Of the runs whose mark was dropped with no `flush` having reported
+    /// it: the first one's report, and how many more there are. One report,
+    /// so nothing grows with the runs that failed (#468).
+    ended_unreported: Mutex<(Option<String>, u64)>,
     /// The claims this process holds on stored runs' rows.
     claims: Mutex<Claims>,
-    /// A store error not yet reported by `flush`.
-    unreported_error: Mutex<Option<String>>,
+}
+
+/// The failed runs that have not ended which one whole-journal `flush`
+/// names; it counts the others, so its message is bounded (#468).
+const FAILED_RUNS_NAMED: usize = 8;
+
+/// Why a run is not writable.
+struct FailedRun {
+    /// The first failure's message.
+    message: String,
+    /// Whether a whole-journal `flush` reported it: each does so once, and
+    /// the run's own `flush_run` every time (#468).
+    reported: bool,
+}
+
+impl FailedRun {
+    /// What a whole-journal `flush` says of run `run_id`.
+    fn report(&self, run_id: &str) -> String {
+        format!("run {run_id}: {}", self.message)
+    }
 }
 
 /// What every waiter and every run is told once the writer has ended.
@@ -1823,11 +1845,15 @@ async fn hold_approval_storing(records: &[(String, u64, Body, Option<Box<Held>>)
     }
 }
 
-/// Marks run `run_id` not writable, with `message` for the next `flush`:
-/// no audit, no action.
+/// Marks run `run_id` not writable, with `message` for its own `flush_run`
+/// and, once, for the next whole-journal `flush`: no audit, no action.
 fn fail_run(shared: &Shared, run_id: &str, message: &str) {
-    lock(&shared.failed_runs).insert(run_id.to_owned());
-    lock(&shared.unreported_error).get_or_insert_with(|| message.to_owned());
+    lock(&shared.failed_runs)
+        .entry(run_id.to_owned())
+        .or_insert_with(|| FailedRun {
+            message: message.to_owned(),
+            reported: false,
+        });
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -1856,9 +1882,9 @@ impl Journal {
             queue_warning: Mutex::new((None, 0)),
             redacted_without_mac_key: AtomicU64::new(0),
             no_mac_key_error: Mutex::new((None, 0)),
-            failed_runs: Mutex::new(HashSet::new()),
+            failed_runs: Mutex::new(HashMap::new()),
+            ended_unreported: Mutex::new((None, 0)),
             claims: Mutex::new(Claims::default()),
-            unreported_error: Mutex::new(None),
         });
         let writer = Writer {
             shared: shared.clone(),
@@ -2505,32 +2531,68 @@ impl Journal {
         self.shared.redacted_without_mac_key.load(Ordering::Relaxed)
     }
 
-    /// Waits until every record queued before this call is stored. Reports a
-    /// store error that happened since the last flush.
+    /// Waits until every record queued before this call is stored: a
+    /// barrier over the whole journal, for a caller that acts for no one
+    /// run. Reports each run whose records could not be stored since the
+    /// last flush: the first eight by their ids, and how many more; of those
+    /// that have ended since, the first, and how many more. It takes nothing
+    /// from the run: [`flush_run`](Self::flush_run) still tells it, whoever
+    /// flushed in between (#468). A caller that acts for one run uses that.
     pub async fn flush(&self) -> Result<(), JournalError> {
         self.stored_all(|_| true).await?;
-        self.unreported()
+        let mut failed: Vec<String> = Vec::new();
+        {
+            let mut runs = lock(&self.shared.failed_runs);
+            let mut unreported: Vec<(&String, &mut FailedRun)> = runs
+                .iter_mut()
+                .filter(|(_, failure)| !failure.reported)
+                .collect();
+            unreported.sort_unstable_by_key(|(run_id, _)| *run_id);
+            let more = unreported.len().saturating_sub(FAILED_RUNS_NAMED);
+            for (n, (run_id, failure)) in unreported.into_iter().enumerate() {
+                failure.reported = true;
+                if n < FAILED_RUNS_NAMED {
+                    failed.push(failure.report(run_id));
+                }
+            }
+            if more > 0 {
+                failed.push(format!("and {more} more"));
+            }
+        }
+        let (ended, more) = std::mem::take(&mut *lock(&self.shared.ended_unreported));
+        failed.extend(ended);
+        if more > 0 {
+            failed.push(format!("and {more} more ended runs"));
+        }
+        if failed.is_empty() {
+            return Ok(());
+        }
+        Err(JournalError::failed(failed.join("; ")))
     }
 
-    /// [`flush`](Self::flush) for a claimer that lets go of its run
+    /// [`flush_run`](Self::flush_run) for a claimer that lets go of its run
     /// ([`leave_claim`](Self::leave_claim)): it waits for what was queued
     /// before, and not for records held until a claimer, itself among them,
-    /// let go.
-    pub async fn flush_leaving(&self) -> Result<(), JournalError> {
+    /// let go. A lost claim is no error here: the store says so when the
+    /// claimer's row is written.
+    pub async fn flush_leaving(&self, run_id: &str) -> Result<(), JournalError> {
         self.stored_all(|_| false).await?;
-        self.unreported()
+        self.stored_whole(run_id)
     }
 
-    /// [`flush_leaving`](Self::flush_leaving), a store error left for
-    /// [`flush`](Self::flush) to report.
+    /// The wait of [`flush_leaving`](Self::flush_leaving), reporting
+    /// nothing.
     pub async fn wait_leaving(&self) {
         let _ = self.stored_all(|_| false).await;
     }
 
-    /// The store error no `flush` reported yet.
-    fn unreported(&self) -> Result<(), JournalError> {
-        match lock(&self.shared.unreported_error).take() {
-            Some(message) => Err(JournalError::failed(message)),
+    /// Why run `run_id` is not writable, when a record of it was refused.
+    fn stored_whole(&self, run_id: &str) -> Result<(), JournalError> {
+        match lock(&self.shared.failed_runs).get(run_id) {
+            Some(failure) => Err(JournalError::failed(format!(
+                "the journal could not store a record of run {run_id}: {}",
+                failure.message
+            ))),
             None => Ok(()),
         }
     }
@@ -2576,9 +2638,10 @@ impl Journal {
 
     /// Waits until every record queued before this call is stored, as
     /// [`flush`](Self::flush) does, and says whether every record of run
-    /// `run_id` was ([`ensure_writable`](Self::ensure_writable)). A store
-    /// error is left for `flush` to report: a stored run is released only
-    /// once its own records are stored (#383).
+    /// `run_id` was ([`ensure_writable`](Self::ensure_writable)), with the
+    /// store's message, every time it is asked until the run's end is
+    /// stored. Another run's failure is not told here (#468): a stored run
+    /// is released only once its own records are stored (#383).
     pub async fn flush_run(&self, run_id: &str) -> Result<(), JournalError> {
         self.stored_all(|held| held == run_id).await?;
         self.ensure_writable(run_id)
@@ -2620,12 +2683,10 @@ impl Journal {
     /// no action.
     pub fn ensure_writable(&self, run_id: &str) -> Result<(), JournalError> {
         if self.shared.writer_gone() {
-            Err(JournalError::failed(WRITER_STOPPED))
-        } else if lock(&self.shared.failed_runs).contains(run_id) {
-            Err(JournalError::failed(format!(
-                "the journal could not store a record of run {run_id}"
-            )))
-        } else if self.claim_lost(run_id) {
+            return Err(JournalError::failed(WRITER_STOPPED));
+        }
+        self.stored_whole(run_id)?;
+        if self.claim_lost(run_id) {
             Err(JournalError::failed(format!(
                 "another claim took run {run_id}, so nothing more of it is recorded here"
             )))
@@ -3161,7 +3222,15 @@ impl Writer {
             self.finished.remove(&group.run_id);
         }
         if finished {
-            lock(&self.shared.failed_runs).remove(&group.run_id);
+            let failure = lock(&self.shared.failed_runs).remove(&group.run_id);
+            if let Some(failure) = failure.filter(|failure| !failure.reported) {
+                let mut ended = lock(&self.shared.ended_unreported);
+                if ended.0.is_none() {
+                    ended.0 = Some(failure.report(&group.run_id));
+                } else {
+                    ended.1 += 1;
+                }
+            }
             if let Some(held) = &group.held {
                 self.shared.leave(&group.run_id, held);
             }
@@ -6871,6 +6940,133 @@ mod tests {
 
         async fn entries(&self, run_id: &str) -> Result<Vec<Entry>, StoreError> {
             self.0.entries(run_id).await
+        }
+    }
+
+    /// #468, the architect's condition on the journal side (acceptance of
+    /// the site table): a run's store failure is that run's own. Run A's
+    /// records are refused (`refused-` in its id), run B's stored.
+    /// - B's `flush_run`, before and after anything else, is `Ok`: B is
+    ///   never told of A's failure.
+    /// - A whole-journal `flush` reports A's failure, named by its run,
+    ///   and does not use it up: A's own `flush_run` returns A's error,
+    ///   with the store's message, every time it is called after.
+    /// - What a whole-journal `flush` reported, it does not report again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn jrn_001_a_runs_failure_is_reported_to_that_run_every_time_and_to_no_other() {
+        let store = Arc::new(RefusesSome(MemoryStore::new()));
+        let journal = Journal::new(store, JournalConfig::default());
+        let (failed, other) = ("refused-A", "run-B");
+        for run_id in [failed, other] {
+            journal.run_started(RunRecord::new(run_id, "python")).await;
+            journal
+                .call(CallRecord::new(run_id, 1, "svc.fetch", json!({"n": 1})))
+                .await;
+        }
+        journal
+            .flush_run(other)
+            .await
+            .expect("B is not told of A's failure");
+        let whole = journal.flush().await.expect_err("A failed");
+        assert!(
+            whole.to_string().contains(failed),
+            "not named by its run: {whole}"
+        );
+        for time in 1..=2 {
+            let own = journal.flush_run(failed).await.expect_err("A failed");
+            assert!(
+                own.to_string().contains("disk I/O error"),
+                "A's own flush, time {time}, without the store's message: {own}"
+            );
+        }
+        journal
+            .flush_run(other)
+            .await
+            .expect("B is still not told of A's failure");
+        journal
+            .flush()
+            .await
+            .expect("nothing failed since the last whole-journal flush");
+    }
+
+    /// #468, the architect's yes to its design note, point 1: two runs fail,
+    /// each for a reason of its own. The whole-journal flush names both,
+    /// once; each run's own flush gives its own reason, before and after,
+    /// and never the other's; and a failure after that flush is news.
+    #[tokio::test]
+    async fn jrn_001_two_runs_failures_are_each_told_to_their_run_and_once_to_the_whole_flush() {
+        let journal = Journal::new(Arc::new(MemoryStore::new()), JournalConfig::default());
+        fail_run(&journal.shared, "run_a", "reason one");
+        fail_run(&journal.shared, "run_b", "reason two");
+        // A run's first failure is the one it is told.
+        fail_run(&journal.shared, "run_b", "a later reason");
+        let own = async |run: &str, reason: &str, other: &str| {
+            let error = journal.flush_run(run).await.expect_err(run).to_string();
+            assert!(error.contains(run) && error.contains(reason), "{error}");
+            assert!(!error.contains(other), "{run} was told: {error}");
+        };
+        own("run_a", "reason one", "reason two").await;
+        own("run_b", "reason two", "reason one").await;
+        let whole = journal.flush().await.expect_err("both failed").to_string();
+        assert!(
+            whole.contains("run run_a: reason one; run run_b: reason two"),
+            "{whole}"
+        );
+        assert!(!whole.contains("a later reason"), "{whole}");
+        journal.flush().await.expect("each is reported once");
+        own("run_a", "reason one", "reason two").await;
+        own("run_b", "reason two", "reason one").await;
+        fail_run(&journal.shared, "run_c", "reason three");
+        let whole = journal.flush().await.expect_err("run_c").to_string();
+        assert!(whole.contains("run run_c: reason three"), "{whole}");
+        assert!(
+            !whole.contains("run_a") && !whole.contains("run_b"),
+            "{whole}"
+        );
+
+        // A run whose end is stored is no longer held, and the whole flush
+        // still tells of it, once: the first such run, and how many more.
+        for run in ["run_a", "run_d", "run_e", "run_f"] {
+            fail_run(&journal.shared, run, "reason four");
+            journal
+                .run_finished(RunFinished::new(run, RunEnd::Failed))
+                .await;
+            journal.flush_run(run).await.expect("its end is stored");
+        }
+        let whole = journal.flush().await.expect_err("three ended").to_string();
+        assert!(
+            whole.contains("run run_d: reason four; and 2 more ended runs"),
+            "{whole}"
+        );
+        assert!(!whole.contains("run_a"), "reported before: {whole}");
+        journal.flush().await.expect("each is reported once");
+    }
+
+    /// #468, item 2 of the architect's 8109177920: the whole flush names
+    /// eight of the failed runs that have not ended, the first by run id,
+    /// and counts the others. Every one is reported by it, named or not,
+    /// and each run is still told its own reason.
+    #[tokio::test]
+    async fn jrn_001_a_whole_flush_names_eight_failed_runs_and_counts_the_rest() {
+        let journal = Journal::new(Arc::new(MemoryStore::new()), JournalConfig::default());
+        let runs: Vec<String> = (0..10).map(|n| format!("run_{n}")).collect();
+        for run in runs.iter().rev() {
+            fail_run(&journal.shared, run, "one reason");
+        }
+        let whole = journal.flush().await.expect_err("ten failed").to_string();
+        let named = runs[..8].iter().map(|run| format!("run {run}: one reason"));
+        let named = named.collect::<Vec<_>>().join("; ");
+        assert!(whole.contains(&format!("{named}; and 2 more")), "{whole}");
+        for run in &runs[8..] {
+            assert!(!whole.contains(run.as_str()), "{run} is named: {whole}");
+        }
+        journal.flush().await.expect("each is reported once");
+        for run in &runs {
+            let own = journal.flush_run(run).await.expect_err(run).to_string();
+            assert!(
+                own.contains(run.as_str()) && own.contains("one reason"),
+                "{own}"
+            );
         }
     }
 

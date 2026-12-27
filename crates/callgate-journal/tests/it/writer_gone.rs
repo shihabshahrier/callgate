@@ -125,7 +125,7 @@ async fn jrn_001_a_writer_that_panics_leaves_no_waiter_waiting() {
     .await;
     let flush_leaving = waiting({
         let journal = j();
-        async move { journal.flush_leaving().await }
+        async move { journal.flush_leaving("run_2").await }
     })
     .await;
     let wait_stored = waiting({
@@ -198,7 +198,7 @@ async fn jrn_001_a_writer_that_is_gone_is_waited_for_by_nobody() {
     );
     is_the_journals(
         "flush_leaving",
-        within("flush_leaving", journal.flush_leaving()).await,
+        within("flush_leaving", journal.flush_leaving("run_6")).await,
     );
     within("wait_stored", journal.wait_stored()).await;
     is_the_journals("close", within("close", journal.close()).await);
