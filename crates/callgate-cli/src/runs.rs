@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use callgate::config;
 use callgate::runs::{self, Detail, Filter, Listed, Lookup, Reader, Status};
+use callgate::terminal::Unreadable;
 use clap::{Arg, ArgMatches, Command, value_parser};
 use serde_json::{Value, json};
 
@@ -191,7 +192,7 @@ pub(crate) fn run(args: &ArgMatches, output: Output) -> ExitCode {
     let result = runtime.block_on(async {
         let (reader, path) = open(args, output).await?;
         let done = match name {
-            "list" => list(&reader, sub, output).await,
+            "list" => list(&reader, sub, output).await.map(|()| ExitCode::SUCCESS),
             _ => show(&reader, sub, output).await,
         };
         // A store error names no file: say which journal it is.
@@ -208,7 +209,7 @@ pub(crate) fn run(args: &ArgMatches, output: Output) -> ExitCode {
         })
     });
     match result {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(failure) => fail(&what, &failure, output),
     }
 }
@@ -426,7 +427,9 @@ fn indented(text: &str) -> String {
     out
 }
 
-async fn show(reader: &Reader, args: &ArgMatches, output: Output) -> Result<(), Failure> {
+/// `callgate runs show`: prints the run, marked when its journal does not
+/// verify, which is exit 1 (#425).
+async fn show(reader: &Reader, args: &ArgMatches, output: Output) -> Result<ExitCode, Failure> {
     let prefix = args.get_one::<String>("id").expect("clap requires an id");
     let id = match runs::find(reader, prefix)
         .await
@@ -455,37 +458,96 @@ async fn show(reader: &Reader, args: &ArgMatches, output: Output) -> Result<(), 
         .map_err(|error| Failure::new(code::IO_ERROR, error.to_string()))?
     else {
         // A grant's revocation is a chain of its own, keyed by the grant's
-        // id (F9 of the review of #289).
-        let revoked = runs::revocation(reader, &id)
+        // id (F9 of the review of #289). Any other id with entries is a
+        // run's, whatever they now say (#425).
+        let (revoked, chain) = runs::revocation(reader, &id)
             .await
             .map_err(|error| Failure::new(code::IO_ERROR, error.to_string()))?;
-        let Some(revoked) = revoked else {
+        if revoked.is_none() && chain.broken.is_none() {
             return Err(Failure::new(
                 code::RUN_NOT_FOUND,
                 format!("run `{}` has no entries", escape::line(&id)),
             ));
-        };
+        }
         if output.json {
             outln!(
                 "{}",
-                escape::json(&json!({"grant_id": id, "revoked": revoked}).to_string())
+                escape::json(
+                    &json!({"grant_id": id, "revoked": revoked, "chain": chain.json()}).to_string()
+                )
             );
         } else if !output.quiet {
-            outln!(
-                "grant    {}\nrevoked  by {} at {}",
-                escape::line(&id),
-                escape::line(revoked["revoker"].as_str().unwrap_or("-")),
-                escape::line(revoked["at"].as_str().unwrap_or("-")),
-            );
+            out!("{}", marked(&format!("grant {id}"), &chain));
+            outln!("grant    {}", escape::line(&id));
+            match &revoked {
+                Some(revoked) => outln!(
+                    "revoked  by {} at {}",
+                    escape::line(revoked["revoker"].as_str().unwrap_or("-")),
+                    escape::line(revoked["at"].as_str().unwrap_or("-")),
+                ),
+                // Left out, as the line above says (#425).
+                None => outln!("revoked  its record is not shown"),
+            }
         }
-        return Ok(());
+        return Ok(verdict(&[(format!("grant {id}"), &chain)], output));
     };
     if output.json {
         outln!("{}", escape::json(&detail.json().to_string()));
     } else if !output.quiet {
         out!("{}", show_text(&detail));
     }
-    Ok(())
+    let mut chains = vec![(format!("run {id}"), &detail.chain)];
+    let grants = detail.grant_chains.iter();
+    chains.extend(grants.map(|(grant, chain)| (format!("grant {grant}"), chain)));
+    Ok(verdict(&chains, output))
+}
+
+/// What does not verify in the journal of `what`: the first place that
+/// fails and why, and nothing any entry holds.
+fn unverified(what: &str, broken: &runs::ChainPlace) -> String {
+    format!(
+        "the journal of {} does not verify: entry {}: {}",
+        escape::line(what),
+        broken.entry,
+        broken.reason
+    )
+}
+
+/// The text view's lines for a chain that does not verify: the first place
+/// it fails, then each entry left out; empty for one that does.
+fn marked(what: &str, chain: &runs::ChainView) -> String {
+    let mut out = String::new();
+    if let Some(broken) = &chain.broken {
+        let _ = writeln!(out, "{}", unverified(what, broken));
+        for left_out in &chain.left_out {
+            let _ = writeln!(
+                out,
+                "not shown: entry {}: {}",
+                left_out.entry, left_out.reason
+            );
+        }
+    }
+    out
+}
+
+/// The exit status of what was shown, with a line on stderr for the first
+/// of `chains` that does not verify, under the code `callgate replay`
+/// refuses such a run with (#425): whoever takes exit 0 for "these are the
+/// records" must not get it for records that do not verify.
+fn verdict(chains: &[(String, &runs::ChainView)], output: Output) -> ExitCode {
+    let broken = chains
+        .iter()
+        .find_map(|(what, chain)| Some((what, chain.broken.as_ref()?)));
+    let Some((what, broken)) = broken else {
+        return ExitCode::SUCCESS;
+    };
+    errln!(
+        "callgate runs show: {}: {}: {}",
+        output.label("error"),
+        code::RESULTS_UNREADABLE,
+        unverified(what, broken)
+    );
+    ExitCode::FAILURE
 }
 
 /// The text view's line for an ask a later decision answered: its rules,
@@ -518,11 +580,34 @@ fn plan_missed(plan: &callgate::runs::PlanMissView) -> String {
     )
 }
 
+/// An `approval_invalid` record's line: an answer whose token authorized
+/// nothing, and why; or, when the reason is that the store could not read
+/// the request's row (#588), a request that ended unread. The record does
+/// not say how it ended (it expired, or its row was damaged after an
+/// answer): the call's own result does.
+fn invalid_approval(invalid: &Value) -> String {
+    let reason = invalid["reason"].as_str().unwrap_or("-");
+    let id = escape::line(invalid["approval_id"].as_str().unwrap_or("-"));
+    if Unreadable::parse(reason).is_none() {
+        let reason = escape::line(reason);
+        return format!("{id}  an answer's token authorized nothing: {reason}");
+    }
+    let uncounted = if invalid["denial_counted"] == json!(false) {
+        "; its denial was not counted"
+    } else {
+        ""
+    };
+    format!("{id}  the request could not be read and ended: {reason}{uncounted}")
+}
+
 /// The text view of one run: the run, its script, each call with its
 /// decision and result, then its output and status.
 fn show_text(detail: &Detail) -> String {
     let summary = &detail.summary;
-    let mut out = String::new();
+    let mut out = marked(&format!("run {}", summary.id), &detail.chain);
+    for (grant, chain) in &detail.grant_chains {
+        out.push_str(&marked(&format!("grant {grant}"), chain));
+    }
     let _ = writeln!(out, "run      {}", escape::line(&summary.id));
     let _ = writeln!(
         out,
@@ -681,6 +766,22 @@ fn show_text(detail: &Detail) -> String {
     } else if let Some(code) = &detail.code {
         let _ = write!(status, " ({})", escape::line(code));
     }
+    if !detail.refused_sites.is_empty() {
+        let _ = writeln!(out, "\nrefused before it ran:");
+        for refused in &detail.refused_sites {
+            let line = refused["site"]["line"].as_u64().unwrap_or(0);
+            let tool = escape::line(refused["tool"].as_str().unwrap_or("-"));
+            let why = match (refused["code"].as_str(), refused["rule"].as_str()) {
+                (Some("protected_path"), _) => "names a protected path".to_owned(),
+                (_, Some(rule)) => format!("denied by rule {}", escape::line(rule)),
+                (_, None) => "allowed by no rule".to_owned(),
+            };
+            let _ = writeln!(out, "  line {line}  {tool}  {why}");
+            if let Some(more) = refused["more"].as_u64() {
+                let _ = writeln!(out, "  (and {more} more)");
+            }
+        }
+    }
     if !detail.approvals.is_empty() || !detail.approvals_invalid.is_empty() {
         let _ = writeln!(out, "\napprovals:");
         let field = |value: &Value, key: &str| escape::line(value[key].as_str().unwrap_or("-"));
@@ -706,12 +807,7 @@ fn show_text(detail: &Detail) -> String {
             let _ = writeln!(out, "{line}");
         }
         for invalid in &detail.approvals_invalid {
-            let _ = writeln!(
-                out,
-                "  {}  an answer's token authorized nothing: {}",
-                field(invalid, "approval_id"),
-                field(invalid, "reason")
-            );
+            let _ = writeln!(out, "  {}", invalid_approval(invalid));
         }
     }
     if !detail.grants.is_empty() || !detail.grants_invalid.is_empty() {
@@ -836,6 +932,31 @@ mod tests {
     fn jrn_002_text_is_indented_and_escaped() {
         assert_eq!(indented("one\n\u{1b}two"), "  one\n  \\u{1b}two\n");
         assert_eq!(indented("a\u{202e}b"), "  a\\u{202e}b\n");
+    }
+
+    /// Item 4 of the design read of #588: a request that ended unread is not
+    /// told as an answer's token, and a denial nobody counted is told.
+    #[test]
+    fn jrn_002_an_unreadable_requests_line_is_its_own() {
+        let line = |reason: &str, counted: Option<bool>| {
+            let mut record = json!({"approval_id": "apr_1", "reason": reason});
+            if let Some(counted) = counted {
+                record["denial_counted"] = json!(counted);
+            }
+            invalid_approval(&record)
+        };
+        for word in ["undecodable", "wrong_type"] {
+            let said = format!("apr_1  the request could not be read and ended: {word}");
+            assert_eq!(line(word, None), said);
+            assert_eq!(
+                line(word, Some(false)),
+                format!("{said}; its denial was not counted")
+            );
+        }
+        assert_eq!(
+            line("tampered", None),
+            "apr_1  an answer's token authorized nothing: tampered"
+        );
     }
 
     #[test]

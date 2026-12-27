@@ -177,7 +177,7 @@ Each run is a script (`mode: code`) or one call (`direct`, through `call_tool`; 
 - `abandoned`: it has not ended, though its wall-time limit and 60 s have passed. callgate stopped (a crash, a kill) before it could record the end. This is derived when the journal is read and never written (decision on #131); `duration_ms` is `null`.
 - `expired`: a stored run whose approval request expired with nobody answering, or was approved but not resumed before the approval expired (an approval is used only when the run resumes; F3 of the re-check of #285); for a run waiting on several requests, once none is open and no approval can still be used. Until `serve` ends the run (as it starts, or at a `resume_run` of it), this is derived from the request in the same file, judged on the command's clock; `runs` itself stays read-only (Q6 on #280);
 - `closed`: a stored run whose end has begun and is not stored yet (#462): one of its approval requests is missing from the store, another was closed for it, and the `serve` that was ending it stopped. The next `serve` start, sweep or `resume_run` ends it. Derived as `expired` is;
-- `interrupted`: a run that waited for an approval and went on (its answer came, or a `resume_run` resumed it), with no end, though the lease of the claim that holds its row has passed (its time plus the row's `wall_ms` plus 30 s: for a script, 60 s plus its wall-time limit; data.md, "Suspended runs"). callgate stopped mid-way; `resume_run` continues it (APP-006; A2 of the review of #280). Read from the run's row, as `doctor` counts it, and never written; a run whose row is gone is read from the journal: its wall-time limit and 30 s since it went on. `duration_ms` is `null`.
+- `interrupted`: a run that waited for an approval and went on (its answer came, or a `resume_run` resumed it), with no end, though the lease of the claim that holds its row has passed (its time plus the row's `wall_ms` plus 30 s: for a script, 60 s plus its wall-time limit; data.md, "Suspended runs"), or its claimer is proved gone by its lock file beside the journal (#589). `runs` tries each such lock and lets it go at once, and writes and creates nothing. callgate stopped mid-way; `resume_run` continues it (APP-006; A2 of the review of #280). Read from the run's row, as `doctor` counts it, and never written; a run whose row is gone is read from the journal: its wall-time limit and 30 s since it went on. `duration_ms` is `null`.
 
 On Unix, `runs` refuses a journal whose files are not private, as every command that opens the store does (#299; data.md, "Storage"): `journal.db`, `-wal`, `-shm` or `-journal` wider than 600, naming the file and `chmod 600 <file>`, and callgate's own journal directory when group or world can reach it, naming it and `chmod 700 <dir>`. It never tightens a mode itself. With no config, as with `runs --store sqlite:<path>` run from a directory without one, the directory check covers only callgate's default directories (`callgate/` in the user data directory and the user config directory). The file checks still cover the store and its side files wherever they are, so `runs` never reads a wide file.
 
@@ -187,7 +187,7 @@ A run's wall-time limit is what its start recorded: a script's `wall_ms` (`[exec
 
 ### `callgate runs list [--since <WHEN>] [--status <STATUS>] [--limit <N>] [--store <URL>] [--config <FILE>] [--json]`
 
-Lists runs, newest first. `--since` takes a duration back from now (`500ms`, `90s`, `30m`, `1h`, `2d`) or an RFC 3339 time with an offset (`2026-11-02T23:40:00Z`). `--status` is one of the statuses above. Each status is judged at the time `runs` runs. `--limit` is 1 to 10,000, 20 by default.
+Lists runs, newest first. `--since` takes a duration back from now (`500ms`, `90s`, `30m`, `1h`, `2d`) or an RFC 3339 time with an offset (`2026-11-02T23:40:00Z`). `--status` is one of the statuses above. Each status is judged at the time `runs` runs. `--limit` is 1 to 10,000, 20 by default. `runs list` shows what the store holds without checking any run's chain; `runs show` checks the run it shows (#425).
 
 Without `--json`, a header and one line per run: the id's shortest prefix of at least 16 characters (its time, and the start of its random part) that no other run in the journal has, as long for every run listed, the start time (UTC), the client, the mode, the status, the calls and the duration. Control characters in a client's name are escaped.
 
@@ -197,7 +197,7 @@ Without `--json`, a header and one line per run: the id's shortest prefix of at 
 
 - `id` is the whole id; `started_at` is RFC 3339 in UTC, to the millisecond.
 - `client` is the name the MCP client gave (`clientInfo.name`), or `null`.
-- `calls` counts every call, refused ones included; `denials` the calls the gate did not allow.
+- `calls` counts every call, refused ones included; `denials` the calls the gate did not allow. A script refused before it ran made no call, so it adds to neither. One refused for a certain deny still counts once toward its conversation's `[limits] denials_per_conversation`; one refused for a protected path does not. `runs show` lists what refused it (`refused_sites`).
 - No other field appears.
 
 ### `callgate runs show <ID> [--store <URL>] [--config <FILE>] [--json]`
@@ -212,7 +212,8 @@ Without `--json`: the run, its script (redacted), each call in order with its ar
  "calls": [{"seq": 1, "tool": "github.get_issue", "caller": "code", "arguments": {"owner": "acme", "issue_number": 7}, "redacted": false, "args_hash": "5b1e…",
             "decision": {"verdict": "allow", "code": null, "rules": ["github-read"], "labels": [], "policy_hash": "c0de…"},
             "result": {"status": "ok", "size": 180, "result_hash": "77aa…", "duration_ms": 12, "at": "2026-11-02T23:40:01.160Z", "error_code": null}}],
- "output": "Crash on start\n"}
+ "output": "Crash on start\n",
+ "chain": {"verified": true}}
 ```
 
 - `run` has the list's fields, then `language` (`python`; `null` for a direct or passthrough call), `tier`, `script_hash` (the SHA-256 of the whole script, redacted) and `output_size` (bytes of the answer the client got). A script longer than 1 MiB is kept only to its first 1 MiB; `run` then also has `"script_truncated": true` and `script_bytes`, the size in bytes of the whole script after redaction. Since #486 such a script is refused before it runs (`limit_exceeded`), so only a refused run, or one stored before that cap, has these fields.
@@ -226,6 +227,19 @@ Without `--json`: the run, its script (redacted), each call in order with its ar
 - `cause` is why a `server_unavailable` call was not made, from the result entry, or `null` when the entry has none. It takes only the values callgate names for that code (errors.md, `server_unavailable`): `listing_changed`, `listing_too_large`, `message_too_large`, `not_allowed`, `not_sent_in_time` and `stopping`, never a server's text. `stopping` means the call was let out and then refused because callgate was stopping, so nothing was sent (#445).
 - `at` is when the journal recorded the result, RFC 3339 in UTC to the millisecond: the call's end. With `duration_ms` it gives the call's time on the wall, `[at - duration_ms, at]` to about a millisecond at each end, since the two come from different clocks (#445). `null` when the entry has no time.
 - `output` is what the client was shown of the script's output (cut at `output_kb`), or what a failed script printed before it failed; `null` for a direct or passthrough call, or when the worker failed.
+- `chain` says whether the run's stored entries verify as one chain (JRN-001, #425): `{"verified": true}`, or `{"verified": false, "entry", "reason"}`, where `entry` is the first place in the chain, from 0, that fails, and `reason` is one word from the table below. **The exit status is then 1**, and one line on stderr says the same under the code `results_unreadable`, as `callgate replay` refuses such a run. The run is still printed on stdout in full, the changed entry as it now reads. The text view's first line says it: `the journal of run <id> does not verify: entry <n>: <reason>`.
+
+  | `reason` | The entry |
+  |---|---|
+  | `wrong_index` | Is not at its place: an entry was removed, added or moved |
+  | `wrong_link` | Does not link to the entry before it |
+  | `wrong_hash` | Was changed: its hash is not its content's |
+  | `unknown_kind` | Has a kind this build does not know, so the chain cannot be checked |
+  | `wrong_kind` | Has a kind with no place where it is: a run's first entry, and no other, is its start, and only a grant's chain holds revocations. It is also the reason when the store refused a run's start and took what came after |
+  | `undecodable` | Is damaged: its data is not JSON, or a column has the wrong type |
+  | `wrong_text` | Has a text that is not the one callgate writes for what it reads as, such as a repeated key or an added space |
+
+  An entry of the last four reasons has no one reading, or none where it is, so it is left out of everything `runs show` prints, the run's own fields included, and `chain.left_out` names each: `[{"entry", "reason"}]`. The text view lists them as `not shown: entry <n>: <reason>`. One entry of kind `wrong_kind` is shown, and not in `left_out`: the first entry of a run whose start the store refused, such as the end that says why the run failed. callgate wrote it there, and its hash holds; the chain is still marked at entry 0, since the start is missing. Nothing says what a changed entry holds, only its place and the reason. A run whose start is left out or gone is still shown as a run, with the fields a start gives `null` (`-` in the text view). The chain shows a change, an insertion or a removal before its last entry, not entries removed from its end: a run cut short there still verifies.
 - `skipped_entries` appears when the run has entries of kinds this build does not know (a later phase's): it counts them, and the rest of the run is shown. The text view says so too.
 
 **Phase 2 adds** these fields, named as data.md's "Phase 2 records" names them (the provisional ones may still change there):
@@ -239,7 +253,7 @@ Without `--json`: the run, its script (redacted), each call in order with its ar
                          "run_taint": [], "conversation_taint": [], "allowed_by": "rule"},
             "result": {"status": "ok", "size": 180, "result_hash": "77aa…", "duration_ms": 12, "error_code": null,
                        "labels_added": ["untrusted"], "replayed": 0}}],
- "approvals": [], "grants": [], "output": "Crash on start\n"}
+ "approvals": [], "grants": [], "output": "Crash on start\n", "chain": {"verified": true}}
 ```
 
 - `run.state` is the run's current state (runtime.md, "Run lifecycle"): its end's state once it ended, else its last `run_state`, else `running`. `run.states` lists each `run_state` record in order, its `at_ms` shown as `at` in RFC 3339 UTC, as `started_at` is (#213); a run with none has no `states`. `run.plan` is `run_started`'s `plan`, such as `{"state": "skipped", "cause": "no_channel"}`, when it has one; the text view shows it as `plan: skipped (no_channel)`. `run.code` is `run_finished`'s `code`, or `null`; a run that `too_many_denials` ended has status `denied` (#219).
@@ -249,7 +263,8 @@ Without `--json`: the run, its script (redacted), each call in order with its ar
 - A decision has `budgets` when any budget applied, each `resets_at_ms` shown as `resets_at` in RFC 3339 UTC.
 - The text view says the same under each call's `decision` line: `allowed by <allowed_by>`, with the grant's or the request's id (`allowed by rule`, `allowed by approval apr_…`, `allowed by plan apr_…`, `allowed by grant grt_…`); `request <id>` for any other verdict whose record names an approval request (the request that denied it or let it expire, one whose approval did not fit the call, `approval_unavailable`, or one whose approval a spent budget overruled, `budget_exceeded`); and `asked`, the ask's rules, code and decision id. An unanswered plan follows the ask's line as `, plan <approval_id> <state>`.
 - A result has `truncated` when the result was cut, and `replayed`, how many times it was served from the recorded results on a resume. A call found with no result on a resume has `"status": "unknown"` and `"error_code": "unknown_outcome"`. The text view shows such a result as `unknown (unknown_outcome)`, and adds `served <n> times from the record` to a result that was served.
-- `approvals` and `grants` list the run's `approval` and `grant` records, with times in RFC 3339 UTC (`at`, `expires_at`). A revoked grant has `revoked`: `{"revoker", "at"}`, from its `grant_revoked` record, and the text view prints it under the grant. `runs show <grant id>` shows a revocation alone: `grant` and `revoked` lines, or with `--json` `{"grant_id", "revoked"}`. `approvals_invalid` lists its `approval_invalid` records: an answer whose token authorized nothing, with its `reason`. Each of the three appears only when the run has such a record. The text view prints each approval on a line of its own: its id, kind, items, response, approver, channel and latency.
+- `refused_sites` lists the run's `site_refused` records (data.md, "Phase 2 records"): each call site that refused the script at its plan preview, before it ran, by line. Each has its `tool`, its `site` (`line`, `column`), its `arguments` (redacted), its `code` (`denied` or `protected_path`), the `rules` that matched and the `rule` that decided (`null` when no rule allows the call, and for a protected path), the `policy_hash`, and its time as `at`. At most 256 are recorded: when the script had more, the last one's `more` says how many were left out. It appears only when the run has such a record. The text view prints them under `refused before it ran:`, as `line 2  bank.pay  denied by rule no-pay`, `… allowed by no rule` or `… names a protected path`, and then `(and N more)` for the ones left out (#510).
+- `approvals` and `grants` list the run's `approval` and `grant` records, with times in RFC 3339 UTC (`at`, `expires_at`). A revoked grant has `revoked`: `{"revoker", "at"}`, from its `grant_revoked` record, and the text view prints it under the grant. `runs show <grant id>` shows a revocation alone: `grant` and `revoked` lines, or with `--json` `{"grant_id", "revoked", "chain"}`, where a revocation that is left out is `null`, and `its record is not shown` in the text view. The id decides which of the two is shown, a run or a grant (`grt_…`), never what the journal holds under it. A revocation is in the grant's own chain, which is checked in the same way: in a run's `grants`, a grant whose chain does not verify has a `chain`, and the exit status is 1. `approvals_invalid` lists its `approval_invalid` records: an answer whose token authorized nothing, with its `reason`; or, with the reason `undecodable` or `wrong_type`, a request that ended while its row could not be read (#588), which the text view says instead, with "its denial was not counted" when the record holds `denial_counted: false`. Each of the three appears only when the run has such a record. The text view prints each approval on a line of its own: its id, kind, items, response, approver, channel and latency.
 - `joined` lists the resubmissions of the run's script that joined it while it waited (#341): each `{"at_ms", "conversation", "count"}`, `count` 1 but on a run's last row, which counts every join past the first 100 (the text then says `(and N more)`), the conversation as the store keys it (its `mac:<hex>` when redaction changes the client's id). It appears only when the run was joined. The text view prints them on a `joined:` line, each as its time and conversation.
 - `run.type_check` appears only for a script that ran unchecked, or was checked but for the servers whose stub sections the checker left out (EXE-005): `{"state": "unchecked", "cause", "at"}`, where `cause` is `bounds`, `timeout`, `crash`, `error` or `unavailable` (data.md, "Phase 2 records"). For `unavailable`, a script refused a check while checks were paused, it also has the pause as it was then: `failures` (in a row), `reason` (`start_failed`, `budget` or `crash`) and `until`, when the pause was to end (A-7 of the delta read of #251). A partly checked script has `{"state": "partial", "cause": "left_out", "servers", "servers_total", "at"}` (D-3). The text view shows `type check: <state> (<cause>)`, such as `type check: unchecked (timeout)` or `type check: partial (left_out)`. A script the type check refused has `run.code` `type_error`.
 - `runs list` gains no field.
@@ -264,6 +279,7 @@ Without `--json`: the run, its script (redacted), each call in order with its ar
 | `config_invalid` | 1 | The discovered config is not valid; `--store` reads a journal without it |
 | `run_not_found` | 1 | `show`: no run starts with the id |
 | `ambiguous_run` | 1 | `show`: several runs start with the prefix; the message names them |
+| `results_unreadable` | 1 | `show`: the journal of the run, or of one of its grants, does not verify. The run is printed all the same, with `chain`; the code is on stderr alone |
 
 A malformed flag (`--since yesterday`, `--limit 0`, an `ID` under 6 characters) is a usage error, exit 2.
 
@@ -308,6 +324,8 @@ Answers approval requests from a terminal of your own (APP-005; gate.md, "Channe
 
 Lists the pending requests, oldest first: each one's id, kind (`call` or `plan`), run, expiry and tools. With `--json`, a JSON array of `{"id", "kind", "run_id", "expires_at", "items": [{"item", "tool"}]}`, `expires_at` in RFC 3339 UTC.
 
+A pending request whose row the store cannot read (#588) is listed after them, by its id and why it cannot be read: `undecodable` (its text) or `wrong_type` (a column). With `--json` it is `{"id", "unreadable"}` in the same array, or `{"id": null, "rowid", "unreadable"}` when its id is not of an approval id's form; the text view then prints `rowid <n>`. The others are listed all the same, and `list` exits `1` with `approval_unreadable` on stderr, never as a second document on stdout.
+
 ### `callgate approvals approve <ID> [--config <FILE>] [--json]`
 
 Approves the pending request `ID` (`apr_…`), and prints the id. For a call's request, the call is then made once. For a plan's (APP-001), the script runs, and each site the plan binds allows one call with its tool and arguments until the plan's `timeout` from now; every other call is decided when it runs. A run id is refused, with a hint naming that run's pending approval id.
@@ -321,6 +339,8 @@ Denies the pending request `ID`, and prints the id. For a call's request, the ca
 Shows each new request as APP-003 renders it, every character the fail-safe rule does not show raw escaped (`\u{1b}`), with the grant each item offers (gate.md, "Grants"), and asks: approve, deny, grant with the first item's offered constraints, or skip. The grant is for its run, or, where the item does not offer one, as for a direct call, which is a run of its own, for its conversation; an item that offers no grant has no grant choice (F7 of the review of #289). It reads its answers from stdin. When stdin ends it watches on: at the next request it shows, it finds no answer, exits `0` and leaves that request pending. Ctrl-C ends it as it ends any program in a terminal.
 
 With `--json`, each new request is one line on stdout, the local callback's request body (interface.md, "Approval callback"), key for key: each item's `arguments` as a person is shown them, and its `arguments_json`, the arguments as JSON values for a program to decide from (#428). Answers are read from stdin, one per line, in the callback's answer form, and parsed exactly as the callback's are: at most 64 KiB, strictly, and held to the request. A line that is refused is written to stderr as `{"code", "message"}`, the request stays pending, and `watch` reads on.
+
+A pending request whose row the store cannot read (#588) is never shown on stdout: `watch` says it on stderr, once for as long as it runs, with `approval_unreadable`, why, and the id or `rowid <n>` as `list` names it (with `--json`, as `{"code", "message"}`). It changes no exit status.
 
 How `watch --json` ends (#412):
 
@@ -337,6 +357,7 @@ On both failing ends, `io_error` and `interrupted`, the error document `{"error"
 |---|---|---|
 | `unknown_approval` | 1 | `approve`, `deny`: no request has the id; for a run id, the hint names its pending approval |
 | `approval_decided` | 1 | `approve`, `deny`: the request is decided already, or expired; the message says how, and through which channel |
+| `approval_unreadable` | 1 | `approve`, `deny`: the request is pending, and its row cannot be read from the store, so it takes no answer; it ends when it expires. `list`: some requests cannot be read; the others are listed |
 | `invalid_answer` | 1 | The answer is refused: it does not name the request, or the request was changed in the store |
 | `config_invalid` | 1 | The discovered config is not valid |
 | `io_error` | 1 | The store or the approval key cannot be read, or `watch --json`'s stdin |

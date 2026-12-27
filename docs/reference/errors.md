@@ -230,6 +230,12 @@ A plan's answer (APP-001, #397) whose record callgate could not store or read ba
 journal_error: callgate could not store the record of the plan's answer, read it back, or count it, so it did not go on with the run or end it. A plan's answer counts, and its run goes on or ends, only once its record is stored and the answer counted. Try again later; if it keeps failing, tell the user the journal is unavailable.
 ```
 
+A script refused before it ran (a certain deny or a protected path, APP-001) whose `site_refused` records callgate could not store ends with `journal_error`, not `denied` (#510). The script did not run, and the refusal does not count toward `[limits] denials_per_conversation`. `details` is `{"run_id"}`:
+
+```text
+journal_error: callgate could not store the record of the calls that refused the script, so the run stopped before the script ran. A script is refused by the policy only with what refused it in the journal, and none of its calls was sent. Try again later; if it keeps failing, tell the user the journal is unavailable.
+```
+
 A script's stored run that reaches a call whose result is in the journal, and whose payload was not kept, stops there (#493). The call ended, so it gets no second result in the journal, and it is not sent again. The answer does not say why the payload is missing: callgate stopped between the two writes, the payload could not be stored, or the result passed `run_results_mb`. The run ends the same way when its approval request has no row, in place of `request_missing`, unless a call before that one has no known outcome (`unknown_outcome`). `details` is `{"run_id", "seq", "tool", "cause": "result_not_kept"}`, and every later caller gets the same answer once it is kept. Such a run answers [`unknown_outcome`](#unknown_outcome) instead when it is found past its request's expiry, or when its end was stored and its answer was not kept (callgate stopped between the two):
 
 ```text
@@ -294,6 +300,14 @@ An answer named an approval request there is none of: through the MCP channel, a
 unknown_approval: There is no approval request with that id, so this answer was not taken. The request may be from another callgate store. Answer the request through the channel that showed it.
 ```
 
+### approval_unreadable
+
+An answer came for a pending approval request whose row in the store cannot be read: it is damaged, or another build wrote it (#588; data.md, "Approvals"). The answer was not taken, through any channel. The request ends when it expires, and its call is then refused with `approval_expired`; an answer after that gets `approval_decided`. `callgate approvals list` names each such request and exits `1` with this code on stderr. Nothing of the row's text is shown.
+
+```text
+approval_unreadable: The approval request cannot be read from callgate's store, so this answer was not taken. The request's row in the store is damaged. It ends when it expires, and its call is then refused. Do not answer it again; tell the user that `callgate approvals list` names it.
+```
+
 ## Tools
 
 ### invalid_arguments
@@ -310,6 +324,16 @@ invalid_arguments: `svc__find` was not called: its arguments do not match its in
 
 ```text
 invalid_arguments: `svc__ring` was not called: its arguments nest 17 deep, too deep to check against its input schema. callgate checks a call's arguments only while their depth times the schema's objects and arrays (4096) is at most 65536. Pass the arguments with less nesting, as the tool's schema (`get_tool`) shows them, and call it again.
+```
+
+A call that needs a person's approval is also refused, before anyone is asked, when its request could not be stored and read back (#588; data.md, "Approvals"): its arguments nest more than 123 deep, or their text does not read back as the same value. The first message gives the depth and the bound, the second names no cause, and neither holds anything of the arguments. A plan with such a site is refused whole, and its script does not run.
+
+```text
+invalid_arguments: `svc.refund` was not called: the arguments for `svc.refund` nest 124 deep, too deep to ask a person about. A call that needs a person's approval may have arguments that nest at most 123 deep. Pass simpler arguments, with less nesting, or ask the user.
+```
+
+```text
+invalid_arguments: `svc.refund` was not called: the arguments cannot be stored and read back unchanged, so nobody was asked about them. A call that needs a person's approval is stored until it is answered. Pass simpler arguments, with less nesting, or ask the user.
 ```
 
 ### tool_schema_invalid
@@ -515,7 +539,7 @@ run_resuming: Run run_01JDA8Z0J5V3Q2F6K9M4N7P1R8's call was not sent from here: 
 run_resuming: Run run_01JDA8Z0J5V3Q2F6K9M4N7P1R8's call was not sent from here: another resume holds it, or this one ran out of time to send it. A call that waited for approval is sent by one resume at a time, and only within a bounded time of being claimed, so it is never sent twice. Make the same call again to get its result.
 ```
 
-It also answers a run that some process may still run: its own process, between the run's start and its end or suspension, or the process that stored it, until the row's `live_until_ms` (data.md, "Suspended runs"). Such a run is neither resumed nor ended from here, whatever its requests say (F2 of the re-check of #291 at `fc0021d5`). `retry_after_ms` is then the short wait, or the time left before `live_until_ms` when that is sooner. It means that another retry, a resume or the run's own process has the run: never the teardown of the answer the client has just got. `approval_pending`, and `input_required` for a run stored with no live wait, go out only once the run's row is free (#405; interface.md, "The MCP channel"). The exceptions are a teardown past its 10 s limit, which `serve` logs, and a live short wait, whose `input_required` asks while the run still runs. A `requestState` retry gets the same text when its call, in the process that took the retry, gave up its wait for good and has not ended within `suspending_wait`, `[journal] write_timeout` plus 5 seconds, of doing so (#429; interface.md, the `requestState` bullet). A call gives up for good past its short wait, when its run or its plan was claimed elsewhere, or when `serve` stops. The request is decided or has expired by then: by this retry's answer, by an earlier retry's, or on another channel. `retry_after_ms` is that wait, and the same state again goes on with the run once the call has ended.
+It also answers a run that some process may still run: its own process, between the run's start and its end or suspension, or the process that stored it, until the row's `live_until_ms` (data.md, "Suspended runs"). Such a run is neither resumed nor ended from here, whatever its requests say (F2 of the re-check of #291 at `fc0021d5`). A process that has ended cannot run it, however it ended: when the lock file of the process a hold names shows that process gone, the hold ends at once, and the run is claimed as past its bound, a claim's lease as `live_until_ms` (#589; data.md, "Suspended runs"). With no such proof, as on a file system not known to be local or across hosts, this code is answered until the bound. `retry_after_ms` is then the short wait, or the time left before `live_until_ms` when that is sooner. It means that another retry, a resume or the run's own process has the run: never the teardown of the answer the client has just got. `approval_pending`, and `input_required` for a run stored with no live wait, go out only once the run's row is free (#405; interface.md, "The MCP channel"). The exceptions are a teardown past its 10 s limit, which `serve` logs, and a live short wait, whose `input_required` asks while the run still runs. A `requestState` retry gets the same text when its call, in the process that took the retry, gave up its wait for good and has not ended within `suspending_wait`, `[journal] write_timeout` plus 5 seconds, of doing so (#429; interface.md, the `requestState` bullet). A call gives up for good past its short wait, when its run or its plan was claimed elsewhere, or when `serve` stops. The request is decided or has expired by then: by this retry's answer, by an earlier retry's, or on another channel. `retry_after_ms` is that wait, and the same state again goes on with the run once the call has ended.
 
 ```text
 run_resuming: Run run_01JDA8Z0J5V3Q2F6K9M4N7P1R8 is still running in a callgate process. A run that still runs is not resumed or ended from here; nothing more was sent from here. Call `resume_run` with run_id "run_01JDA8Z0J5V3Q2F6K9M4N7P1R8" again in 5 seconds to get its result.

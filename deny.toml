@@ -16,6 +16,12 @@ ignore = [
     { id = "RUSTSEC-2026-0370", reason = "zvariant, merged into zbus 6; via secret-service 5.2 (keychain on Linux)" },
     { id = "RUSTSEC-2026-0371", reason = "zbus_names, merged into zbus 6; via secret-service 5.2 (keychain on Linux)" },
     { id = "RUSTSEC-2026-0372", reason = "zvariant_derive, merged into zbus 6; via secret-service 5.2 (keychain on Linux)" },
+    # zbus 5.19.0, the newest 5.x: a message with an unknown header field can
+    # cut a program off from D-Bus, so a peer on the session bus can end the
+    # connection. zbus 5 arrives only through secret-service 5.2, for the
+    # keychain backend on Linux (CRD-001), so no lock change fixes it.
+    # Removed by #92, which moves that backend to secret-service 6.
+    { id = "RUSTSEC-2026-0724", reason = "zbus 5.19.0, a peer can cut the D-Bus connection; via secret-service 5.2 (keychain on Linux); removed by #92" },
     # The bundled SQLite before 3.54.0 returns uninitialized page-cache memory
     # for a database opened with a crafted `-wal` file. sqlx 0.9.0, the newest,
     # requires libsqlite3-sys 0.37, so no lock change fixes it (ruling (a) on

@@ -821,6 +821,104 @@ async fn app_008_a_denied_plan_whose_seal_is_broken_counts_nothing() {
     assert_eq!(setup.received("refund"), 0);
 }
 
+// --- #468: an end the store did not take is not kept ------------------------------------
+
+/// The criterion added to #468 from item 9 of the architect's read of #519
+/// (8088191475), for `continue_plan`'s end: an end the store did not take
+/// is not kept as the run's answer.
+///
+/// A person approves the stored plan while `serve` is down, and a writer
+/// to the store then changes the request's first item, so its seal does
+/// not hold and the continuation ends the run, refused. A trigger refuses
+/// every `run_finished` the store is given, so the end is not stored, and
+/// no other claim has the row. The `resume_run` that ended it still gets
+/// the refusal. The row keeps no answer and its lease is over, the chain
+/// holds no end, and no denial is counted. With the trigger gone, the next
+/// `resume_run` gets the same refusal, and the run has one end. Before,
+/// the row kept the first refusal, so the run never ended in the journal.
+///
+/// With `same_serve`, the next `resume_run` comes to the `serve` whose end
+/// the store refused, where the run is still marked failed, and the checks
+/// between run while it serves (point 6 of the design note on #468,
+/// 8100597339; the architect's comment on #576).
+#[rstest::rstest]
+#[case::a_new_serve(false)]
+#[case::the_same_serve(true)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn jrn_001_a_plans_end_the_store_refused_is_not_kept(#[case] same_serve: bool) {
+    let setup = Setup::new();
+    let (child, client) = setup.serve(None).await;
+    let (run, request, _) = setup.stored_plan(&client).await;
+    stop(child, client).await;
+    setup.answer("approve", &request);
+    let changed = setup
+        .edit(
+            "UPDATE approvals SET data = json_set(data, '$.items[0].tool', 'svc.ping') \
+             WHERE approval_id = ?1",
+            &[&request],
+        )
+        .await;
+    assert_eq!(changed, 1, "no plan request {request}");
+    setup
+        .edit(
+            "CREATE TRIGGER refuse_ends BEFORE INSERT ON journal_entries \
+             WHEN NEW.kind = 'run_finished' \
+             BEGIN SELECT RAISE(ABORT, 'the test refuses this end'); END",
+            &[],
+        )
+        .await;
+    let (child, client) = setup.serve(None).await;
+    let first = resume_run(&client, &run).await;
+    let running = if same_serve {
+        Some((child, client))
+    } else {
+        stop(child, client).await;
+        None
+    };
+    let told = code(&first);
+    assert!(
+        told.as_deref().is_some_and(|code| code != "run_resuming"),
+        "not the end's answer: {}",
+        texts(&first)
+    );
+    let pool = setup.store(true).await;
+    let row: Option<(i64, i64)> = sqlx::query_as(
+        "SELECT answer IS NOT NULL, lease_until_ms FROM suspended WHERE run_id = ?1",
+    )
+    .bind(&run)
+    .fetch_optional(&pool)
+    .await
+    .expect("read the row");
+    pool.close().await;
+    assert_eq!(
+        row,
+        Some((0, 0)),
+        "(kept an answer, lease) of the row: an end the store refused was kept"
+    );
+    assert_eq!(
+        setup.records(&run, &request).await.2,
+        0,
+        "an end was stored"
+    );
+    assert_eq!(setup.denials().await, 0, "a denial was counted");
+
+    setup.edit("DROP TRIGGER refuse_ends", &[]).await;
+    let (child, client) = match running {
+        Some(running) => running,
+        None => setup.serve(None).await,
+    };
+    let second = resume_run(&client, &run).await;
+    stop(child, client).await;
+    assert_eq!(
+        second.structured_content,
+        first.structured_content,
+        "the next resume_run: {}",
+        texts(&second)
+    );
+    assert_eq!(setup.records(&run, &request).await.2, 1, "not one end");
+    assert_eq!(setup.received("refund"), 0);
+}
+
 // --- the review of #444 at `022c7594`: F1 to F4 and the gaps -----------------------------
 
 /// `tool` with `arguments`, in `conversation`.
@@ -1830,29 +1928,15 @@ async fn app_008_a_plan_denied_between_its_read_and_its_expiry_ends_as_denied() 
     assert_eq!(setup.received("refund"), 0);
 }
 
-/// Request `approval_id`'s stored `data`, the text its row is read from.
-async fn request_data(setup: &Setup, approval_id: &str) -> String {
-    let pool = setup.store(true).await;
-    let data: String = sqlx::query_scalar("SELECT data FROM approvals WHERE approval_id = ?1")
-        .bind(approval_id)
-        .fetch_one(&pool)
-        .await
-        .expect("the request's data");
-    pool.close().await;
-    data
-}
-
-/// Request `approval_id`'s stored `data` set to `data`: text that does not
-/// parse makes every read of the request fail, as a store that cannot read
-/// it does.
-async fn set_request_data(setup: &Setup, approval_id: &str, data: &str) {
-    let changed = setup
-        .edit(
-            "UPDATE approvals SET data = ?2 WHERE approval_id = ?1",
-            &[approval_id, data],
-        )
-        .await;
-    assert_eq!(changed, 1, "no request {approval_id}");
+/// Whether the store can read a request: not, while the column its text is in
+/// goes by another name. Not a damaged row, which ends by its columns (#588).
+async fn requests_readable(setup: &Setup, readable: bool) {
+    let rename = if readable {
+        "ALTER TABLE approvals RENAME COLUMN data_away TO data"
+    } else {
+        "ALTER TABLE approvals RENAME COLUMN data TO data_away"
+    };
+    setup.edit(rename, &[]).await;
 }
 
 #[rstest::rstest]
@@ -1863,8 +1947,8 @@ async fn app_008_a_plans_request_that_cannot_be_read_leaves_the_run_to_a_later_c
     #[case] read: &str,
 ) {
     // Item 1 of the delta read of #444 at `e1aa31fa`: `resume_run`'s end of
-    // a denied stored plan cannot read the plan's request, as a store
-    // that fails the read: the request's text no longer parses
+    // a denied stored plan cannot read the plan's request: the store fails
+    // the read
     // (`first_read`: once the end holds at `end_refused`, before its first
     // read; `read_again`: past its expiry, read pending at `expiry_read`,
     // then denied, so the expiry does not take effect and the end reads
@@ -1904,8 +1988,7 @@ async fn app_008_a_plans_request_that_cannot_be_read_leaves_the_run_to_a_later_c
         setup.answer("deny", &request);
         setup.set_clock(61);
     }
-    let data = request_data(&setup, &request).await;
-    set_request_data(&setup, &request, "{garbled").await;
+    requests_readable(&setup, false).await;
     setup.release(stage);
     let failed = answered(resuming, "resume_run").await;
     let at_failure = (setup.records(&run, &request).await, setup.denials().await);
@@ -1921,7 +2004,7 @@ async fn app_008_a_plans_request_that_cannot_be_read_leaves_the_run_to_a_later_c
         ((0, 0, 0), 0),
         "a request that could not be read, yet journaled, counted or ended"
     );
-    set_request_data(&setup, &request, &data).await;
+    requests_readable(&setup, true).await;
     setup.lease_past(&run).await;
     let (child, client) = setup.serve(Some("sweep_held")).await;
     let ended = resume_run(&client, &run).await;

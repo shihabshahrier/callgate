@@ -576,6 +576,7 @@ dependencies = [
  "prost",
  "reqwest",
  "rmcp",
+ "rustix",
  "serde",
  "serde_json",
  "sha2 0.11.1",
@@ -583,6 +584,7 @@ dependencies = [
  "tokio",
  "toml",
  "tracing",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -634,6 +636,7 @@ dependencies = [
  "callgate",
  "callgate-catalog",
  "callgate-gate",
+ "callgate-journal",
  "callgate-mcp",
  "callgate-policy",
  "callgate-proto",

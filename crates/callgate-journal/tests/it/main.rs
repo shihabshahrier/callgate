@@ -6,6 +6,7 @@
 mod approvals;
 mod chain;
 mod claims;
+mod entry_text;
 mod fail_closed;
 mod hot_path;
 mod idempotency_key;
@@ -16,3 +17,4 @@ mod snapshot;
 mod store_format;
 mod support;
 mod two_writers;
+mod writer_gone;

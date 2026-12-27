@@ -68,9 +68,9 @@ commands:
   package --check                        build and validate the crates.io, PyPI and npm
                                          packages without publishing anything
   package verify <artifact>...           check that each built artifact (.crate, wheel,
-                                         sdist, npm tarball) holds the license files its
-                                         kind keeps, and THIRD-PARTY-NOTICES where a binary
-                                         is (#451)
+                                         release archive, npm tarball) holds the license
+                                         files its kind keeps, and THIRD-PARTY-NOTICES
+                                         where a binary is (#451)
   package notices [--check]              write THIRD-PARTY-NOTICES with cargo-about from
                                          Cargo.lock and about.toml; --check compares it
                                          with the committed file and names the crates

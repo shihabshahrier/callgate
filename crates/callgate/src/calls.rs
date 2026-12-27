@@ -1161,7 +1161,7 @@ impl Calls {
                     at_ms: given,
                 })
                 .await;
-            if let Err(error) = self.journal.flush().await {
+            if let Err(error) = self.journal.flush_run(run_id).await {
                 tracing::warn!(run_id = %run_id, error = %error, "a grant could not be recorded, so it is not made; later calls ask");
                 continue;
             }
@@ -1930,7 +1930,10 @@ impl Calls {
         let logged = |error: &dyn fmt::Display| {
             tracing::warn!(run_id = %run_id, error = %error, "an ended run's journal cannot be read; a retry's result is withheld");
         };
-        self.journal.flush().await.map_err(|error| logged(&error))?;
+        self.journal
+            .flush_run(run_id)
+            .await
+            .map_err(|error| logged(&error))?;
         let entries = self
             .journal
             .entries(run_id)
@@ -2521,8 +2524,8 @@ impl Calls {
             .await;
         // Stored before the model hears of it, as a decision is (GAT-001):
         // a refused call is in the journal by the time its answer is read.
-        if let Err(error) = self.journal.flush().await {
-            tracing::warn!(error = %error, "a rejected call could not be stored");
+        if let Err(error) = self.journal.flush_run(&run_id).await {
+            tracing::warn!(run_id = %run_id, error = %error, "a rejected call could not be stored");
         }
         answer
     }
@@ -3191,6 +3194,32 @@ impl Calls {
                 .await;
         }
         let outcome = self.gate.check(&call, &state).await;
+        // Nobody can be asked about arguments whose request the store could
+        // not keep (#588): the call is refused for them, before a request is
+        // made, and a batch's other calls go on. A resumed call asked
+        // already.
+        if let (Outcome::NeedsApproval(ticket), None, None, Some(_)) =
+            (&outcome, &planned, resume, &self.approver)
+            && let Err(refused) = crate::approvals::askable(&namespaced, call.args())
+        {
+            let error = refused.error(&format!("`{name}` was not called"));
+            let rules = ticket.decision().rules.clone();
+            log_call(
+                run_id,
+                &namespaced,
+                "ask",
+                &rules,
+                begun,
+                error.code().as_str(),
+            );
+            span.end(SpanEnd {
+                verdict: Some("ask"),
+                rules,
+                error_code: Some(error.code().as_str()),
+                ..SpanEnd::default()
+            });
+            return Started::Ended(CallEnd::Rejected(error));
+        }
         // An ask names the call that first added each label of the taint
         // the gate decided with (ruling 5 on #215).
         // An ask names the rules that ask, which a grant answers (APP-004,
