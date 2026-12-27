@@ -560,6 +560,35 @@ pub async fn assert_scripts_ran_unchecked(dir: &Path) {
     }
 }
 
+/// The variables a test's `callgate` finds its user directories by, with
+/// `home` as its home, as [`callgate_with_env`] sets them.
+fn home_env(home: &Path) -> impl Fn(&str) -> Option<std::ffi::OsString> + '_ {
+    |name| {
+        let dir = match name {
+            "HOME" | "USERPROFILE" => home.to_path_buf(),
+            "XDG_CONFIG_HOME" => home.join(".config"),
+            "XDG_DATA_HOME" => home.join(".local/share"),
+            _ => return None,
+        };
+        Some(dir.into_os_string())
+    }
+}
+
+/// callgate's own directory in the user config directory of `home`, by the
+/// function callgate finds it with: Application Support on macOS (#601).
+pub fn own_config_dir(home: &Path) -> std::path::PathBuf {
+    callgate::config::user_config_dir(&home_env(home))
+        .expect("a user config directory")
+        .join("callgate")
+}
+
+/// The same in the user data directory: callgate's state directory.
+pub fn own_data_dir(home: &Path) -> std::path::PathBuf {
+    callgate::config::user_data_dir(&home_env(home))
+        .expect("a user data directory")
+        .join("callgate")
+}
+
 /// Waits until the operating system has let go of the lock of each process
 /// that run `run_id`'s stored row names (`holder`, `claimer`; #589). The
 /// wait is this test's own shared try on that process's lock file beside
