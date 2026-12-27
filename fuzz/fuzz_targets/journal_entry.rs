@@ -1,4 +1,4 @@
-//! fuzzes: callgate_journal::entry_data
+//! fuzzes: callgate_journal::EntryText
 //!
 //! JRN-001 (#425): an entry's stored text comes from a file others may have
 //! written. Invariants, on any bytes:
@@ -17,7 +17,7 @@ use std::collections::HashSet;
 use std::fmt;
 
 use callgate_gate::canonical_json;
-use callgate_journal::entry_data;
+use callgate_journal::EntryText;
 use libfuzzer_sys::fuzz_target;
 use serde::de::{DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 
@@ -86,13 +86,13 @@ fn has_number_key(value: &serde_json::Value) -> bool {
 }
 
 fuzz_target!(|text: &str| {
-    if let Ok(value) = entry_data(text) {
+    if let Ok(value) = EntryText::parse(text).map(EntryText::into_data) {
         assert_eq!(canonical_json(&value), text, "read as another text's value");
         let _ = NoRepeats.deserialize(&mut serde_json::Deserializer::from_str(text));
     }
     if let Ok(value) = serde_json::from_str::<serde_json::Value>(text) {
         let written = canonical_json(&value);
-        match entry_data(&written) {
+        match EntryText::parse(&written).map(EntryText::into_data) {
             Ok(read) => assert_eq!(canonical_json(&read), written),
             Err(fault) => assert!(
                 has_number_key(&value),

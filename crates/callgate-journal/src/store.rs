@@ -996,27 +996,42 @@ fn entry(row: &sqlx::sqlite::SqliteRow) -> Result<Entry, StoreError> {
     )
 }
 
-/// What an entry's stored `text` holds (#425): only the text `append`
-/// writes for a value is read as that value. The entry's hash covers the
-/// value, so a repeated key, another order or another form of a number
-/// would verify, and a reader that takes the first of two keys would find
-/// something else in it.
-///
-/// How deep `text` nests is bounded by serde_json's 128 levels. The
-/// front end, the worker and the approval row refuse arguments that would
-/// pass it, and [`entry_text`] refuses to write an entry this would not
-/// read.
-pub fn entry_data(text: &str) -> Result<serde_json::Value, ChainFault> {
-    let data = serde_json::from_str(text).map_err(|_| ChainFault::Undecodable)?;
-    if canonical_json(&data) == text {
-        Ok(data)
-    } else {
-        Err(ChainFault::WrongText)
+/// An entry's stored text, read (#425). The text comes from a file others
+/// may have written, so this is its only parser, and it is fuzzed (TRU-003;
+/// the `journal_entry` target).
+#[derive(Debug, Clone, PartialEq)]
+pub struct EntryText(serde_json::Value);
+
+impl callgate_proto::UntrustedParser for EntryText {}
+
+impl EntryText {
+    /// What an entry's stored `text` holds: only the text `append`
+    /// writes for a value is read as that value. The entry's hash covers the
+    /// value, so a repeated key, another order or another form of a number
+    /// would verify, and a reader that takes the first of two keys would find
+    /// something else in it.
+    ///
+    /// How deep `text` nests is bounded by serde_json's 128 levels. The
+    /// front end, the worker and the approval row refuse arguments that would
+    /// pass it, and [`entry_text`] refuses to write an entry this would not
+    /// read.
+    pub fn parse(text: &str) -> Result<EntryText, ChainFault> {
+        let data = serde_json::from_str(text).map_err(|_| ChainFault::Undecodable)?;
+        if canonical_json(&data) == text {
+            Ok(EntryText(data))
+        } else {
+            Err(ChainFault::WrongText)
+        }
+    }
+
+    /// The value the text holds.
+    pub fn into_data(self) -> serde_json::Value {
+        self.0
     }
 }
 
 /// The text `entry`'s data is stored as: the one its hash covers, once
-/// [`entry_data`] is seen to read it back (ruling 8111787331 on #587). A
+/// [`EntryText::parse`] is seen to read it back (ruling 8111787331 on #587). A
 /// value it would not read back is refused here, before anything it is
 /// stored with is: one nested too deep, or with an object that holds the
 /// key serde_json writes its own numbers under. So a run fails as for any
@@ -1025,7 +1040,7 @@ pub fn entry_data(text: &str) -> Result<serde_json::Value, ChainFault> {
 /// so of a batch that holds several runs' records only that run is told.
 fn entry_text(entry: &Entry) -> Result<String, StoreError> {
     let text = canonical_json(&entry.data);
-    match entry_data(&text) {
+    match EntryText::parse(&text) {
         Ok(_) => Ok(text),
         // Nothing stored fails to decode, so it is not `undecodable`.
         Err(_) => Err(StoreError::new(format!(
@@ -1036,20 +1051,22 @@ fn entry_text(entry: &Entry) -> Result<String, StoreError> {
 }
 
 /// `row`, whose kind is `kind`, as an [`Entry`]. A negative index, or
-/// `data` that [`entry_data`] does not read, is [`StoreError::undecodable`]
+/// `data` that [`EntryText::parse`] does not read, is [`StoreError::undecodable`]
 /// (#498, #425), which says where the entry is and nothing it holds.
 fn entry_of(row: &sqlx::sqlite::SqliteRow, kind: EntryKind) -> Result<Entry, StoreError> {
     let index: i64 = column(row, "idx")?;
     let index =
         u64::try_from(index).map_err(|_| StoreError::undecodable("negative entry index"))?;
     let text: String = column(row, "data")?;
-    let data = entry_data(&text).map_err(|fault| {
-        let what = match fault {
-            ChainFault::WrongText => "is not the text callgate writes for it",
-            _ => "is not JSON",
-        };
-        StoreError::undecodable_as(fault, format!("the data of entry {index} {what}"))
-    })?;
+    let data = EntryText::parse(&text)
+        .map_err(|fault| {
+            let what = match fault {
+                ChainFault::WrongText => "is not the text callgate writes for it",
+                _ => "is not JSON",
+            };
+            StoreError::undecodable_as(fault, format!("the data of entry {index} {what}"))
+        })?
+        .into_data();
     Ok(Entry {
         run_id: column(row, "run_id")?,
         index,
