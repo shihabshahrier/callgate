@@ -66,7 +66,7 @@ test("a missing platform package is an error that says what to do", { skip: !uni
 
   assert.strictEqual(result.status, 1);
   assert.match(result.stderr, new RegExp(`@shahriar-labs/callgate-${PLATFORM}`));
-  assert.match(result.stderr, /cargo install callgate-cli/);
+  assert.match(result.stderr, /cargo install callgate-cli callgate-schema,/);
   assert.match(result.stderr, /uvx callgate/);
 });
 
