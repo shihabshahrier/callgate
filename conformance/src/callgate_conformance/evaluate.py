@@ -216,6 +216,40 @@ def _adapter_problems(run_dir: Path, result: dict) -> list[str]:
     return problems
 
 
+def _binaries_problems(run_dir: Path, result: dict) -> list[str]:
+    """A run that records the binaries it was given (``harness.binaries``,
+    #236) must have measured what ran (``binaries.json``), and each binary
+    that ran must be the one recorded. A run that records none has nothing
+    to check here."""
+    harness = result.get("harness") if isinstance(result.get("harness"), dict) else {}
+    recorded = harness.get("binaries")
+    if recorded is None:
+        return []
+    if not isinstance(recorded, list):
+        return ["result.json's harness.binaries is not a list"]
+    try:
+        measured = json.loads((run_dir / "binaries.json").read_text(encoding="utf-8"))
+        ran = {
+            entry["name"]: entry.get("sha256")
+            for entry in measured["binaries"]
+            if isinstance(entry, dict) and isinstance(entry.get("name"), str)
+        }
+    except (OSError, ValueError, KeyError, TypeError):
+        return [
+            "result.json records harness.binaries, but binaries.json, what ran, is missing "
+            "or not a list of binaries"
+        ]
+    problems = []
+    for entry in recorded:
+        name = entry.get("name") if isinstance(entry, dict) else None
+        if not isinstance(name, str) or ran.get(name) != entry.get("sha256"):
+            problems.append(
+                f"the binary {name!r} that ran is not the one result.json records in "
+                "harness.binaries"
+            )
+    return problems
+
+
 def _selected(result: dict) -> tuple[list[str] | None, list[str]]:
     """The checks the run selected (``configuration.settings.checks``)."""
     configuration = result.get("configuration")
@@ -370,6 +404,7 @@ def evaluate_run(run_dir: Path) -> dict[str, Any]:
     seed = int(result["seed"])
     expected_repetitions = int(result["repetitions"])
     integrity = _adapter_problems(run_dir, result)
+    integrity.extend(_binaries_problems(run_dir, result))
 
     recorded: dict[str, dict] = {}
     for entry in result["checks"]:
