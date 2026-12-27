@@ -129,6 +129,19 @@ def test_ben_005_conf_31_a_declaration_without_one_of_its_keys_is_refused(
         conf_31(tmp_path, adapter)
 
 
+def test_ben_005_conf_31_an_after_interruption_value_not_allowed_is_refused(
+    tmp_path: Path,
+) -> None:
+    # The tester's case (8112402475): `after_interruption` takes only
+    # "same_call".
+    adapter = standin(
+        tmp_path,
+        'after_interruption = { value = "always", source = "standin.py", quote = "a quote" }',
+    )
+    with pytest.raises(ManifestError, match="not one of"):
+        conf_31(tmp_path, adapter)
+
+
 def test_ben_005_conf_31_the_same_call_with_no_conversation_named_fails(tmp_path: Path) -> None:
     # `after_interruption` without `conversation_meta`: the client repeats
     # the call with no conversation named, the stand-in cannot join and

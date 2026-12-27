@@ -997,6 +997,16 @@ def test_ben_005_the_callgate_adapters_doctor_passes_with_the_type_checker_and_k
     assert report.document is not None and json.loads(report.document)["checks"], report
 
 
+def test_ben_005_the_callgate_adapters_doctor_fails_a_document_with_no_sandbox_check(
+    tmp_path: Path,
+) -> None:
+    # The tester's case (8112402475): with no `sandbox` check there is no
+    # sign that the type checker checked a script, so the failure names it.
+    says = json.dumps({"checks": [{"name": "config", "status": "ok", "message": "ok"}]})
+    report, _, _ = doctor_of(tmp_path, says, 0)
+    assert [line for line in report.failed if line.startswith("`sandbox`")], report
+
+
 def test_ben_005_the_callgate_adapters_doctor_says_when_it_gets_no_document(
     tmp_path: Path,
 ) -> None:
