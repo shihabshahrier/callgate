@@ -544,6 +544,15 @@ static SENT: Mutex<Vec<i32>> = Mutex::new(Vec::new());
 /// [`CHILDREN`] and takes no lock, allocates nothing and awaits nothing, so
 /// it can run in a panic hook whatever lock another thread holds. The
 /// children share callgate's process group, so each is killed by its pid.
+///
+/// Why a pid read here is safe to kill: a child leaves before it can be
+/// reaped ([`Owned`]), and until it is reaped its pid cannot go to another
+/// process. One window is left, and accepted: between the load of a number
+/// and the kill, another thread (the stop on the main thread, against the
+/// deadline's thread) can leave and reap that child. The kill then reaches
+/// that pid only if it was reaped and given to a new process between one
+/// atomic load and one system call; the servers' kill accepts the same
+/// window (`group.rs`).
 pub fn kill_all_now() {
     CHILDREN.each(kill_now);
 }
@@ -553,12 +562,10 @@ fn kill_now(id: i32) {
     SENT.lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .push(id);
-    #[cfg(all(unix, not(test)))]
+    #[cfg(not(test))]
     if let Some(pid) = rustix::process::Pid::from_raw(id) {
         let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
     }
-    #[cfg(all(not(unix), not(test)))]
-    let _ = id;
 }
 
 /// A child the executor started, and the only owner of its [`Child`]
@@ -618,6 +625,16 @@ impl Owned {
         (id, id.and_then(|id| CHILDREN.leave_slot(id)))
     }
 
+    /// Leaves the registry and hands out the child, for a call that may
+    /// reap it (`try_wait`, `wait`, `kill`): every such call reaches the
+    /// child only through here, so none can reap a child still entered
+    /// (condition 2 of 8109934029; point 3 of 8128678772). With the number
+    /// and the slot it left, for a caller that enters it again.
+    fn reaping(&mut self) -> (&mut Child, (Option<i32>, Option<usize>)) {
+        let left = self.leave();
+        (&mut self.child, left)
+    }
+
     /// Its pid, until it has been reaped.
     #[must_use]
     pub fn id(&self) -> Option<u32> {
@@ -643,8 +660,8 @@ impl Owned {
     /// child that has exited, and enters again, into the same slot when it
     /// can, if it still runs.
     pub(crate) fn is_alive(&mut self) -> bool {
-        let (id, slot) = self.leave();
-        let alive = matches!(self.child.try_wait(), Ok(None));
+        let (child, (id, slot)) = self.reaping();
+        let alive = matches!(child.try_wait(), Ok(None));
         if alive {
             self.enter(id, slot);
         }
@@ -652,31 +669,35 @@ impl Owned {
     }
 
     /// How it ended, once it has exited or closed its pipes: it leaves,
-    /// then is waited on for at most 2 s. If that wait ends without its
-    /// status, it was not reaped, and it enters again.
+    /// then is waited on for at most 2 s. If the 2 s pass, it was not
+    /// reaped, and it enters again; a wait that fails leaves it out.
     pub(crate) async fn exit_status(&mut self) -> Option<ExitStatus> {
-        let (id, slot) = self.leave();
-        let status = tokio::time::timeout(Duration::from_secs(2), self.child.wait())
-            .await
-            .ok()
-            .and_then(Result::ok);
-        if status.is_none() {
-            self.enter(id, slot);
+        let (child, (id, slot)) = self.reaping();
+        match tokio::time::timeout(Duration::from_secs(2), child.wait()).await {
+            Ok(Ok(status)) => Some(status),
+            // A wait that failed does not say the child is still there, so
+            // it stays out: a number in the registry is never another
+            // process's (point 1 of 8128678772).
+            Ok(Err(_)) => None,
+            // The 2 s passed: the child was not reaped, and enters again.
+            Err(_) => {
+                self.enter(id, slot);
+                None
+            }
         }
-        status
     }
 
     /// Waits for it to exit, for a child that has exited before it was
     /// ready: it leaves first.
     async fn wait(&mut self) -> std::io::Result<ExitStatus> {
-        let _ = self.leave();
-        self.child.wait().await
+        let (child, _) = self.reaping();
+        child.wait().await
     }
 
     /// Ends it now and reaps it: it leaves first.
     pub async fn kill(&mut self) {
-        let _ = self.leave();
-        let _ = self.child.kill().await;
+        let (child, _) = self.reaping();
+        let _ = child.kill().await;
     }
 
     /// Its stdout and stderr, each read to its end, then its status: it
@@ -694,8 +715,8 @@ impl Owned {
             read_all(self.child.stdout.take()),
             read_all(self.child.stderr.take())
         )?;
-        let _ = self.leave();
-        let status = self.child.wait().await?;
+        let (child, _) = self.reaping();
+        let status = child.wait().await?;
         Ok(Output {
             status,
             stdout,

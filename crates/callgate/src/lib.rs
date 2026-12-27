@@ -59,6 +59,8 @@ pub use redaction::redact_panic_message;
 /// awaits nothing.
 pub fn kill_children() {
     callgate_mcp::kill_all_servers_now();
+    // The executor's registry is Unix only, as its sandbox is (#602).
+    #[cfg(unix)]
     callgate_exec::kill_all_children_now();
 }
 // TRU-003's fuzz target `meta_tool_arguments` parses as code mode does.
