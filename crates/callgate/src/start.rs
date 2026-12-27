@@ -28,8 +28,9 @@ pub const JOURNAL_LIMIT: Duration = Duration::from_secs(30);
 
 /// Starting the first schema worker. Its own ready handshake is held to
 /// 10 s (`READY_LIMIT` in callgate-exec); the start of the process comes
-/// before it.
-pub const SCHEMA_WORKER_LIMIT: Duration = Duration::from_secs(20);
+/// before it. 60 s, not the first 20 s: under load on a CI machine, two
+/// healthy starts took longer than that here (#562).
+pub const SCHEMA_WORKER_LIMIT: Duration = Duration::from_secs(60);
 
 /// The sweep of stored runs refused while `serve` was down (A3 and A8 of
 /// the review of #280): a read and an end per stored run, each through the
