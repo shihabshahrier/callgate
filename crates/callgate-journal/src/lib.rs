@@ -1401,6 +1401,10 @@ struct Shared {
     claims: Mutex<Claims>,
 }
 
+/// The failed runs that have not ended which one whole-journal `flush`
+/// names; it counts the others, so its message is bounded (#468).
+const FAILED_RUNS_NAMED: usize = 8;
+
 /// Why a run is not writable.
 struct FailedRun {
     /// The first failure's message.
@@ -2462,21 +2466,31 @@ impl Journal {
     /// Waits until every record queued before this call is stored: a
     /// barrier over the whole journal, for a caller that acts for no one
     /// run. Reports each run whose records could not be stored since the
-    /// last flush, by its id; of those that have ended since, the first,
-    /// and how many more. It takes nothing from the run:
-    /// [`flush_run`](Self::flush_run) still tells it, whoever flushed in
-    /// between (#468). A caller that acts for one run uses that.
+    /// last flush: the first eight by their ids, and how many more; of those
+    /// that have ended since, the first, and how many more. It takes nothing
+    /// from the run: [`flush_run`](Self::flush_run) still tells it, whoever
+    /// flushed in between (#468). A caller that acts for one run uses that.
     pub async fn flush(&self) -> Result<(), JournalError> {
         self.stored_all(|_| true).await;
-        let mut failed: Vec<String> = lock(&self.shared.failed_runs)
-            .iter_mut()
-            .filter(|(_, failure)| !failure.reported)
-            .map(|(run_id, failure)| {
+        let mut failed: Vec<String> = Vec::new();
+        {
+            let mut runs = lock(&self.shared.failed_runs);
+            let mut unreported: Vec<(&String, &mut FailedRun)> = runs
+                .iter_mut()
+                .filter(|(_, failure)| !failure.reported)
+                .collect();
+            unreported.sort_unstable_by_key(|(run_id, _)| *run_id);
+            let more = unreported.len().saturating_sub(FAILED_RUNS_NAMED);
+            for (n, (run_id, failure)) in unreported.into_iter().enumerate() {
                 failure.reported = true;
-                failure.report(run_id)
-            })
-            .collect();
-        failed.sort_unstable();
+                if n < FAILED_RUNS_NAMED {
+                    failed.push(failure.report(run_id));
+                }
+            }
+            if more > 0 {
+                failed.push(format!("and {more} more"));
+            }
+        }
         let (ended, more) = std::mem::take(&mut *lock(&self.shared.ended_unreported));
         failed.extend(ended);
         if more > 0 {
