@@ -378,6 +378,11 @@ async fn app_005_an_unreadable_request_ends_by_its_columns() {
     for damage in [
         "UPDATE approvals SET data = '{'",
         "UPDATE approvals SET data = X'01'",
+        // Reads, but not once it is written again: serde_json takes this key
+        // for a number when it comes first, and a write sorts the keys (the
+        // reviewer's finding 1 on #605).
+        r#"UPDATE approvals SET data = json_set(data, '$.items[0].detail',
+           json('{"a":1,"$serde_json::private::Number":"x"}'))"#,
     ] {
         let (_dir, store, pool) = changed(damage).await;
         // Reads and lists on a task of their own: one that panics on the

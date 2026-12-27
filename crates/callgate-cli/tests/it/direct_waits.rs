@@ -9888,6 +9888,131 @@ async fn app_005_an_unreadable_request_ended_elsewhere_answers_by_its_column(
     assert_eq!(record["reason"], "undecodable", "{tool}: {record}");
 }
 
+/// The architect's finding 3 on #605 (8125160596): A waits live on a stored
+/// plan whose request is damaged and due, and is held with the request's
+/// column written and no record yet. Whoever ends the run writes the one
+/// record, and only it knows whether the denial is counted.
+/// - `ended_elsewhere`: B's sweep ends the run meanwhile. A then goes on,
+///   and writes nothing after the run's end.
+/// - `claim_fails`: A goes on while the store refuses its claim, so A leaves
+///   the run stored. B's sweep ends it.
+///
+/// Either way B has only the row to know the tool by, and cannot read it:
+/// the denial is counted nowhere, and the record says so.
+#[rstest::rstest]
+#[case::ended_elsewhere(false)]
+#[case::claim_fails(true)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_a_live_plans_unreadable_expiry_is_recorded_by_whoever_ends_its_run(
+    #[case] claim_fails: bool,
+) {
+    let setup = Setup::new("code", "30s");
+    let holds = setup.path().join("holds");
+    std::fs::create_dir(&holds).expect("the holds directory");
+    // A's own sweep ends nothing here: B's does.
+    let hook = format!("hold:expiry_journaling,sweep_held:{}", holds.display());
+    let (a_child, a_client) = setup.serve_with(&[("CALLGATE_TEST_STORE", &hook)]).await;
+    let before = denials_counted(setup.path()).await;
+    let script = json!({"code": PLANNED});
+    let mut answer = Box::pin(call_within(
+        LIMIT,
+        &a_client,
+        Some("c1"),
+        "execute_code",
+        script,
+    ));
+    let damaged = async {
+        let pending = setup.wait_pending(1).await;
+        let id = pending[0]["id"].as_str().expect("id").to_owned();
+        let run = pending[0]["run_id"].as_str().expect("run_id").to_owned();
+        let damage =
+            "UPDATE approvals SET data = '{FORGED', expires_at_ms = 1 WHERE approval_id = ?1";
+        assert_eq!(edit_store(setup.path(), damage, &[&id]).await, 1);
+        (run, id)
+    };
+    let (run, id) = tokio::select! {
+        early = &mut answer => panic!("answered before its request was damaged: {early}"),
+        damaged = damaged => damaged,
+    };
+    until_held(&mut answer.as_mut(), &holds, "expiry_journaling").await;
+    assert_eq!(state_column(setup.path(), &id).await, "expired");
+    let entries = verified_chain(setup.path(), &run).await;
+    assert!(records_of(&entries, &id).is_empty(), "A wrote its record");
+
+    let release = || std::fs::write(holds.join("expiry_journaling-release"), b"").expect("release");
+    if claim_fails {
+        let refuse = "CREATE TRIGGER no_claim BEFORE UPDATE ON suspended \
+                      BEGIN SELECT RAISE(ABORT, 'no claim'); END";
+        edit_store(setup.path(), refuse, &[]).await;
+        release();
+        let left = (&mut answer).await;
+        assert_ne!(code_of(&left), "approval_expired", "A ended it: {left}");
+        edit_store(setup.path(), "DROP TRIGGER no_claim", &[]).await;
+    }
+    let (child, client) = setup.serve().await;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while ends(setup.path(), &run).await.is_empty() {
+        assert!(Instant::now() < deadline, "B did not end the run");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let ended = verified_chain(setup.path(), &run).await;
+    if !claim_fails {
+        release();
+        let _ = (&mut answer).await;
+    }
+    stop(child, client).await;
+    drop(answer);
+    stop(a_child, a_client).await;
+
+    let after = verified_chain(setup.path(), &run).await;
+    assert_eq!(after, ended, "A wrote after the run's end");
+    let of_request = records_of(&after, &id);
+    assert_eq!(of_request.len(), 1, "one record: {of_request:?}");
+    let (kind, record) = of_request[0];
+    let invalid = callgate_journal::EntryKind::ApprovalInvalid;
+    assert_eq!(kind, invalid, "{record}");
+    assert_eq!(record["denial_counted"], json!(false), "{record}");
+    let last = after.last().map(|entry| entry.kind);
+    let end = callgate_journal::EntryKind::RunFinished;
+    assert_eq!(last, Some(end), "{after:#?}");
+    let denials = denials_counted(setup.path()).await;
+    assert_eq!(denials - before, 0, "the denial has no tool to count for");
+    assert_eq!(setup.called("refund"), 0, "it was sent");
+}
+
+/// The reviewer's finding 2 on #605: a plan that someone else decided, its
+/// row damaged before its expiry, and then the client's `requestState`
+/// retry. The state column says how the plan ended, so the retry gets that
+/// end and is not told that the plan still waits.
+#[rstest::rstest]
+#[case::denied("denied", "approval_denied")]
+#[case::approved("approved", "approval_unavailable")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_005_a_retry_of_a_decided_unreadable_plan_gets_its_end(
+    #[case] state: &str,
+    #[case] code: &str,
+) {
+    let setup = Setup::mcp("code", "30s");
+    let (child, client) = setup.serve_answering().await;
+    let asked = input_required(once(&client, execute(PLANNED)).await);
+    let (_, request_state) = the_request(&asked);
+    let pending = setup.wait_pending(1).await;
+    let id = pending[0]["id"].as_str().expect("id").to_owned();
+    let end = "UPDATE approvals SET data = '{FORGED', state = ?2 WHERE approval_id = ?1";
+    assert_eq!(edit_store(setup.path(), end, &[&id, state]).await, 1);
+    let again = retry(execute(PLANNED), &request_state, approve());
+    let answer = complete(once(&client, again).await);
+    stop_answering(child, client).await;
+    let said = texts(&answer);
+    assert_eq!(
+        crate::approval_mcp::code(&answer).as_deref(),
+        Some(code),
+        "{said}"
+    );
+    assert!(!said.contains("FORGED"), "{said}");
+    assert_eq!(setup.called("refund"), 0, "{state}: it was sent");
+}
+
 /// Criterion 8 of #588 (the end of its own run closes a damaged row): of a
 /// batch's two requests one has no row, which ends the run, and the other's
 /// row cannot be read. The run ends once, and the damaged request is closed
