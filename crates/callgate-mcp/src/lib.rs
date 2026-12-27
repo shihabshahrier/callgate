@@ -35,7 +35,9 @@ pub use front::{
     MAX_CLIENT_NAME_CHARS, MAX_CONVERSATION_ID_CHARS, Retry, Session, StoredWaits, Surface,
     error_result, is_conversation_id, random_id,
 };
-pub use group::{GRACE as SERVER_STOP_GRACE, stop_all as stop_all_servers};
+pub use group::{
+    GRACE as SERVER_STOP_GRACE, kill_all_now as kill_all_servers_now, stop_all as stop_all_servers,
+};
 // TRU-003's fuzz target `http_body` reads bodies as the HTTP client does.
 #[doc(hidden)]
 pub use http::{BoundedBody, read_sse_events};

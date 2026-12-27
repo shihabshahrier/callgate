@@ -1,5 +1,94 @@
 //! A fixed registry of process numbers to kill at once on an exit that runs
-//! no destructor (#385). Its tests come first; the registry follows them.
+//! no destructor and no stop (#385, criterion 4): a panic on `main`, or
+//! `serve`'s early-end deadline. Each crate that starts children keeps one
+//! for them (`callgate-mcp` for the stdio servers' process groups), and the
+//! exit's kill reads it.
+//!
+//! - **Entering and leaving** are one compare-and-swap each. A number is
+//!   entered right after its process starts, and leaves before the process
+//!   is reaped: until then it is a zombie's at most, so the number cannot go
+//!   to another process, and a kill sent to it reaches only ours.
+//! - **The read takes no lock,** allocates nothing and awaits nothing. So a
+//!   panic hook or a deadline's thread can run it whatever lock another
+//!   thread holds.
+//! - **Only a number above 1** is entered, and the read skips any other:
+//!   `kill(-1, …)` signals every process the user may signal, and
+//!   `kill(0, …)` our own group.
+//! - **A full registry** refuses the next number. That process still ends
+//!   with the usual stop; only the exits above miss it.
+
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+
+/// How many numbers one registry holds.
+pub const SLOTS: usize = 1024;
+
+/// The registry: [`SLOTS`] slots, 0 meaning empty.
+#[derive(Debug)]
+pub struct Slots {
+    slots: [AtomicI32; SLOTS],
+    /// Whether a registration has found no slot yet.
+    full: AtomicBool,
+}
+
+impl Slots {
+    /// An empty registry, for a `static`.
+    #[must_use]
+    pub const fn new() -> Self {
+        Slots {
+            slots: [const { AtomicI32::new(0) }; SLOTS],
+            full: AtomicBool::new(false),
+        }
+    }
+
+    /// Enters `id` into the first empty slot. False when `id` is 1 or less,
+    /// or every slot is taken.
+    pub fn enter(&self, id: i32) -> bool {
+        id > 1
+            && self.slots.iter().any(|slot| {
+                slot.compare_exchange(0, id, Ordering::SeqCst, Ordering::Relaxed)
+                    .is_ok()
+            })
+    }
+
+    /// `id` leaves its slot: one slot that holds it is emptied, if any does.
+    pub fn leave(&self, id: i32) {
+        if id <= 1 {
+            return;
+        }
+        for slot in &self.slots {
+            if slot.load(Ordering::Relaxed) == id
+                && slot
+                    .compare_exchange(id, 0, Ordering::SeqCst, Ordering::Relaxed)
+                    .is_ok()
+            {
+                return;
+            }
+        }
+    }
+
+    /// Calls `send` with each number entered now that is above 1, whatever
+    /// put it there. It takes no lock and allocates nothing.
+    pub fn each(&self, mut send: impl FnMut(i32)) {
+        for slot in &self.slots {
+            let id = slot.load(Ordering::SeqCst);
+            if id > 1 {
+                send(id);
+            }
+        }
+    }
+
+    /// True for the first registration that found the registry full, so
+    /// that it is logged once.
+    pub fn first_full(&self) -> bool {
+        !self.full.swap(true, Ordering::Relaxed)
+    }
+}
+
+impl Default for Slots {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 #[cfg(test)]
 mod tests {

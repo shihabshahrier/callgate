@@ -37,6 +37,9 @@ fn hook(info: &PanicHookInfo<'_>) {
     // other thread unwinds as before: tokio catches a task's. `main` is
     // known by the id `install` recorded, not by a thread's name.
     if MAIN.get() == Some(&std::thread::current().id()) {
+        // No destructor runs after `exit`: the servers' groups are killed
+        // here, their children with them (#385, criterion 4).
+        callgate::kill_children();
         let _ = std::io::stderr().flush();
         std::process::exit(101);
     }

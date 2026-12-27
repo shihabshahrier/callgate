@@ -800,16 +800,19 @@ const EARLY_END_DEADLINE: std::time::Duration = std::time::Duration::from_secs(1
 /// Ends the process with exit 1 at [`EARLY_END_DEADLINE`], from a plain
 /// thread, so a runtime that is stuck (a stop waiting on a task that is
 /// gone, a server's grace, the pool's close) cannot hold it. If the stop
-/// ends first, `serve` returns exit 1 itself. The children's kill (#385,
-/// criterion 4) goes here, as on the panic exit.
+/// ends first, `serve` returns exit 1 itself. No destructor runs after
+/// `exit`, so the servers' groups are killed first, as on the panic exit
+/// (#385, criterion 4).
 fn end_at_deadline() {
     let deadline = std::thread::Builder::new()
         .name("serve-deadline".to_owned())
         .spawn(|| {
             std::thread::sleep(EARLY_END_DEADLINE);
+            callgate::kill_children();
             std::process::exit(1);
         });
     if deadline.is_err() {
+        callgate::kill_children();
         std::process::exit(1);
     }
 }
