@@ -9537,3 +9537,110 @@ async fn app_006_the_old_state_of_a_run_refused_with_no_call_out_is_answered_as_
     );
     assert_eq!(setup.called("refund"), 0, "{what}: the refund was sent");
 }
+
+// --- #588: a stored run whose request says one thing in its columns, another in its text --------
+
+/// The correction 8113522769, point 1, for a stored run: its request's
+/// expiry column is no integer, so the request is due, whatever its text
+/// says. `serve` expires it, and the run's `resume_run` ends it
+/// `approval_expired`, once; nothing is sent.
+#[rstest::rstest]
+#[case::script(Stored::Script)]
+#[case::plan(Stored::Plan)]
+#[case::call(Stored::Call)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_a_request_that_is_due_by_its_column_ends_its_stored_run(#[case] kind: Stored) {
+    let setup = Setup::new("code", "0s");
+    let (child, client) = setup.serve().await;
+    let (run, id) = kind.store(&setup, &client).await;
+    stop(child, client).await;
+    let damage = "UPDATE approvals SET expires_at_ms = 'soon' WHERE approval_id = ?1";
+    assert_eq!(edit_store(setup.path(), damage, &[&id]).await, 1);
+    let (child, client) = setup.serve().await;
+    let first = resume_run(&client, Some("c1"), &run).await;
+    let second = resume_run(&client, Some("c1"), &run).await;
+    stop(child, client).await;
+    assert_eq!(code_of(&first), "approval_expired", "{kind:?}: {first}");
+    assert_eq!(second, first, "{kind:?}: the second asker");
+    assert_eq!(setup.called("refund"), 0, "{kind:?}: it was sent");
+}
+
+/// The denials counted in every conversation at `dir` (APP-008).
+async fn denials_counted(dir: &Path) -> i64 {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(dir.join("journal.db"))
+                .read_only(true),
+        )
+        .await
+        .expect("open the store");
+    let counted = sqlx::query_scalar("SELECT COALESCE(SUM(denials), 0) FROM conversations")
+        .fetch_one(&pool)
+        .await
+        .expect("read the denials");
+    pool.close().await;
+    counted
+}
+
+/// #588, points 4 and 5 of 8113522769 and the ruling 8113866554: a stored
+/// run whose request's row cannot be read ends `approval_expired` when the
+/// row's expiry passes. One `approval_invalid` record carries the request's
+/// id and the word, and nothing of the row. The denial is counted for the
+/// tool of the call the run waits at, which its journal names; a plan waits
+/// at no call, and only the row knew its tool, so nothing is counted and
+/// the record says so (`denial_counted: false`).
+#[rstest::rstest]
+#[case::script(Stored::Script, true)]
+#[case::call(Stored::Call, true)]
+#[case::plan(Stored::Plan, false)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_an_unreadable_requests_expiry_says_whether_its_denial_counted(
+    #[case] kind: Stored,
+    #[case] counted: bool,
+) {
+    let setup = Setup::new("code", "0s");
+    let (child, client) = setup.serve().await;
+    let (run, id) = kind.store(&setup, &client).await;
+    stop(child, client).await;
+    let before = denials_counted(setup.path()).await;
+    let damage = "UPDATE approvals SET data = '{FORGED', expires_at_ms = 1 WHERE approval_id = ?1";
+    assert_eq!(edit_store(setup.path(), damage, &[&id]).await, 1);
+
+    let (child, client) = setup.serve().await;
+    let answer = resume_run(&client, Some("c1"), &run).await;
+    stop(child, client).await;
+    assert_eq!(code_of(&answer), "approval_expired", "{kind:?}: {answer}");
+    assert_eq!(setup.called("refund"), 0, "{kind:?}: it was sent");
+    let after = denials_counted(setup.path()).await;
+    assert_eq!(after - before, i64::from(counted), "{kind:?}: the denials");
+
+    let entries = verified_chain(setup.path(), &run).await;
+    let of_request: Vec<&Value> = entries
+        .iter()
+        .filter(|entry| {
+            matches!(
+                entry.kind,
+                callgate_journal::EntryKind::Approval
+                    | callgate_journal::EntryKind::ApprovalInvalid
+            ) && entry.data["approval_id"] == json!(id)
+        })
+        .map(|entry| &entry.data)
+        .collect();
+    assert_eq!(of_request.len(), 1, "{kind:?}: one record: {of_request:?}");
+    let record = of_request[0];
+    assert_eq!(record["reason"], "undecodable", "{kind:?}: {record}");
+    let said = record.get("denial_counted");
+    assert_eq!(
+        said,
+        (!counted).then_some(&json!(false)),
+        "{kind:?}: {record}"
+    );
+    for entry in &entries {
+        assert!(
+            !entry.data.to_string().contains("FORGED"),
+            "{kind:?}: {entry:?}"
+        );
+    }
+}
