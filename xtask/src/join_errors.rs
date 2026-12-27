@@ -336,6 +336,54 @@ fn stop(running: RunningService<RoleClient, ()>) {
         assert_eq!(lines(&violations(source)), [16, 21]);
     }
 
+    /// The architect's ruling on #385 (8110856260): a name bound to a
+    /// join's error may appear only as `name.is_panic()` or
+    /// `name.is_cancelled()`. Every other use is found, whatever surrounds
+    /// it: a `tracing` field with `%`, `?` or neither, a call that takes it,
+    /// a `return`. The two on `main` at `7ffa13e6` are the first two here.
+    #[test]
+    fn crd_003_a_join_error_is_used_only_through_is_panic_or_is_cancelled() {
+        let source = r#"
+fn plan(run_id: &str) {
+    match tokio::task::spawn_blocking(extract).await {
+        Ok(plan) => keep(plan),
+        Err(error) => tracing::error!(run_id, error = %error, "a script's plan could not be extracted"),
+    }
+}
+fn request() {
+    let built = tokio::spawn(build);
+    if let Err(error) = built.await {
+        tracing::error!(error = %error, "a plan's approval request could not be built");
+    }
+}
+fn bare(handle: JoinHandle<()>) {
+    if let Err(error) = handle.await {
+        tracing::warn!(error, "a task ended");
+    }
+}
+fn helper(handle: JoinHandle<()>) {
+    if let Err(error) = handle.await {
+        report(&error);
+    }
+}
+fn returned(handle: JoinHandle<()>) -> Result<(), tokio::task::JoinError> {
+    let Err(error) = handle.await else {
+        return Ok(());
+    };
+    return Err(error);
+}
+fn allowed(handle: JoinHandle<()>) {
+    match handle.await {
+        Err(error) if error.is_cancelled() => {}
+        Err(error) => log(join_error_text(error.is_panic())),
+        Err(_) | Ok(()) => {}
+    }
+    let _ = handle.await.map_err(|_unused| ());
+}
+"#;
+        assert_eq!(lines(&violations(source)), [5, 11, 16, 21, 28]);
+    }
+
     #[test]
     fn crd_003_the_helper_an_ignored_error_and_tests_pass() {
         let source = r#"
