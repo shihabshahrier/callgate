@@ -883,6 +883,12 @@ mod tests {
         "jq -e 'to_entries | all(.[]; .value.result == \"success\" or (.key == \"dco\" and .value.result == \"skipped\"))' <<< \"$NEEDS\"",
     ];
 
+    /// Commands of the jobs that run after `pass`, on pushes to main and on
+    /// a dispatch, that `cargo xtask ci` does not run: the release-depth
+    /// tests (#567), a release build that the nightly runs on its own.
+    const AFTER_THE_PASS: &[&str] =
+        &["cargo nextest run --release --locked --profile release-depth"];
+
     const RUNNER_SETUP: &[&str] = &[
         // Each Linux job's measure of its own disk use (#534, criterion 7).
         "bash .github/scripts/disk-use.sh start",
@@ -1147,6 +1153,7 @@ jobs:
         for ci in &commands {
             if RUNNER_SETUP.contains(&ci.command.as_str())
                 || SPLIT_ONLY.contains(&ci.command.as_str())
+                || AFTER_THE_PASS.contains(&ci.command.as_str())
             {
                 continue;
             }

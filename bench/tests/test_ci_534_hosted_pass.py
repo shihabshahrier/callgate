@@ -223,9 +223,12 @@ def test_ci_534_a_pass_never_runs_more_than_14_jobs_at_once() -> None:
         still = [n for n in first if n not in waited]
         total = sum(width(jobs[n]) for n in later) + sum(width(jobs[n]) for n in still)
         assert total <= LIMIT, (name, later, still, total)
-    # The gate needs every job but the platforms, which wait for it.
-    assert set(needs(jobs["pass"])) == set(jobs) - {"pass", "platforms"}
-    assert needs(jobs["platforms"]) == ["pass"]
+    # The gate needs every job but those that run after it on main and a
+    # dispatch, which wait for it: the platforms and release-depth (#567).
+    after = {"platforms", "release-depth"}
+    assert set(needs(jobs["pass"])) == set(jobs) - {"pass"} - after
+    for name in sorted(after):
+        assert needs(jobs[name]) == ["pass"], name
 
 
 def test_ci_534_macos_and_windows_run_on_main_and_on_a_dispatch() -> None:
