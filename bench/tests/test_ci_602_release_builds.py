@@ -13,7 +13,7 @@ The rulings on #602:
    crate's binary (ADR-019). PyPI gets the wheels only, and other platforms
    install with `cargo`. No job runs `maturin sdist`, `cargo xtask package
    --check` builds none, and release.md says wheels only.
-3. An install from crates.io takes two crates at the same version,
+3. An install from the crates registry takes two crates at the same version,
    `cargo install callgate-cli callgate-schema`: `callgate-cli` alone has no
    schema worker, and `serve` does not start without one (the reviewer's
    finding on #604, taken by the architect). No text a user reads names the
