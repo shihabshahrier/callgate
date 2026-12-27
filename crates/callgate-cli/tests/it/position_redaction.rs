@@ -885,3 +885,381 @@ async fn jrn_001_a_journal_item_whose_mapping_key_was_redacted_as_its_property_s
         items[0]
     );
 }
+
+// ---- #571: a redact path below a dynamic argument -----------------------------------------
+//
+// A configured `[journal] redact` path that reaches below a dynamic argument
+// (a keyword the path goes through, or a `**` mapping, which every path
+// reaches below) shows the argument as `[redacted]` unless its text is one
+// name: any other expression can hold a literal (the ruling on #571). The
+// literal here is written plain in the script, as a person would: the site
+// shows the expression's source, so an escaped literal would prove nothing.
+
+/// The literal a path points at in #571's scripts.
+const LITERAL_571: &str = "hunter2-571";
+
+/// The five places one plan request's site is shown: the approval text,
+/// the callback's body, the MCP form, the stored request and the journal's
+/// `approval` record, each as text, all from the one request `code` makes,
+/// with `[journal] redact = redact`, and the item's sealed detail. The
+/// site is `login`'s.
+async fn five_places(redact: &[&str], code: &str) -> (Vec<(&'static str, String)>, Value) {
+    five_places_at("login", redact, code).await
+}
+
+/// [`five_places`] for a site of the tool `tool`, which each place must
+/// name.
+async fn five_places_at(
+    tool: &str,
+    redact: &[&str],
+    code: &str,
+) -> (Vec<(&'static str, String)>, Value) {
+    let receiver = receiver(0).await;
+    let listen = format!("127.0.0.1:{}", free_port());
+    let setup = Setup::new(
+        redact,
+        "channels = [\"terminal\", \"callback\", \"mcp\"]\ntimeout = \"60s\"",
+        &format!(
+            "[approvals.callback]\nurl = {:?}\nlisten = {listen:?}\n\
+             secret = \"secret:approvals-callback\"\n",
+            receiver.url
+        ),
+    );
+    let (child, client) = setup
+        .serve_with(answering_client(), Revision::V2026_07_28)
+        .await;
+    let mut watch = setup
+        .command(&["approvals", "watch", "--json"])
+        .spawn()
+        .expect("start approvals watch");
+    let mut lines = BufReader::new(watch.stdout.take().expect("stdout")).lines();
+    let execute =
+        CallToolRequestParams::new("execute_code").with_arguments(object(json!({"code": code})));
+    let asked = input_required(once(&client, execute).await);
+    let form = serde_json::to_string(&asked).expect("json");
+    let line = tokio::time::timeout(LIMIT, lines.next_line())
+        .await
+        .expect("approvals watch printed in time")
+        .expect("read")
+        .expect("a line");
+    let request: Value = serde_json::from_str(&line).expect("a JSON request");
+    assert_eq!(request["kind"], "plan", "{request}");
+    let text = request["text"]
+        .as_str()
+        .expect("the request's text")
+        .to_owned();
+    let body = String::from_utf8(receiver.delivery(1).await.body).expect("a UTF-8 body");
+    // Denied, so the journal's `approval` record is written.
+    let id = request["id"].as_str().expect("the request's id");
+    let run = setup.callgate(&["approvals", "deny", id]);
+    assert_eq!(run.code, Some(0), "approvals deny: {}", run.stderr);
+    // The running `serve` writes the record once it reads the answer.
+    let deadline = tokio::time::Instant::now() + LIMIT;
+    let records = loop {
+        let records = setup.approval_records().await;
+        if !records.is_empty() || tokio::time::Instant::now() >= deadline {
+            break records;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    let _ = watch.start_kill();
+    let _ = watch.wait().await;
+    stop(child, client).await;
+    let stored = setup.stored_requests().await;
+    assert_eq!(stored.len(), 1, "{stored:?}");
+    assert_eq!(records.len(), 1, "{records:?}");
+    let places = vec![
+        ("the approval text", text),
+        ("the callback's body", body),
+        ("the MCP form", form),
+        ("the stored request", stored[0].clone()),
+        ("the journal's approval record", records[0].to_string()),
+    ];
+    // Each place shows the site: its tool's name, so a place that shows
+    // nothing of it cannot pass.
+    for (place, shown) in &places {
+        assert!(
+            shown.contains(tool),
+            "{place} does not show the site: {shown}"
+        );
+    }
+    let detail: Value = serde_json::from_str(&stored[0]).expect("the stored request's data");
+    (places, detail)
+}
+
+/// The one site's sealed detail in a stored request's data.
+fn sealed_detail(data: &Value) -> &Value {
+    let items = data["items"]
+        .as_array()
+        .expect("the stored request's items");
+    assert_eq!(items.len(), 1, "{data}");
+    &items[0]["detail"]
+}
+
+/// `LITERAL_571` is in none of `places`.
+fn literal_nowhere(places: &[(&str, String)]) {
+    for (place, shown) in places {
+        assert!(
+            !shown.contains(LITERAL_571),
+            "{place} shows the literal a path points at: {shown}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_001_a_literal_inside_a_dynamic_mapping_is_redacted_everywhere() {
+    // Case 1 of #571: a `**` mapping is the arguments' root, so every path
+    // reaches below it; with a dynamic value in it, its text holds the
+    // literal.
+    let code = format!(
+        "name = str(len('ab'))\nauth.login(**{{'user': name, 'password': '{LITERAL_571}'}})\n"
+    );
+    let (places, data) = five_places(&["args.password"], &code).await;
+    literal_nowhere(&places);
+    let detail = sealed_detail(&data);
+    let mapping = detail["mapping"].as_array().expect("the site's mappings");
+    assert_eq!(mapping.len(), 1, "{detail}");
+    assert_eq!(mapping[0]["value"], REDACTED, "{detail}");
+    assert_eq!(detail["unkeyed_redacted"], true, "{detail}");
+    record_says_redacted(&places);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_001_a_literal_inside_a_dynamic_keyword_is_redacted_everywhere() {
+    // Case 2 of #571: `args.user.password` reaches below `user`, whose
+    // value is a dict with a dynamic part.
+    let code = format!(
+        "n = len('ab')\np = str(n)\n\
+         auth.login(user={{'id': n, 'password': '{LITERAL_571}'}}, password=p)\n"
+    );
+    let (places, data) = five_places(&["args.user.password"], &code).await;
+    literal_nowhere(&places);
+    let detail = sealed_detail(&data);
+    assert_eq!(detail["arguments"]["user"], REDACTED, "{detail}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_001_a_dynamic_argument_that_is_one_name_keeps_its_text() {
+    // Criterion 2 of #571: a name holds no literal, so `**m` and `user=u`
+    // keep their text under a path below them.
+    let mapping = five_places(
+        &["args.password"],
+        "m = {'user': str(len('ab'))}\nauth.login(**m)\n",
+    )
+    .await
+    .1;
+    let shown = sealed_detail(&mapping)["mapping"][0]["value"].clone();
+    assert_eq!(shown, "dynamic(m)", "{mapping}");
+    let keyword = five_places(
+        &["args.user.password"],
+        "u = {'id': len('ab')}\nauth.login(user=u, password='x')\n",
+    )
+    .await
+    .1;
+    let shown = sealed_detail(&keyword)["arguments"]["user"].clone();
+    assert_eq!(shown, "dynamic(u)", "{keyword}");
+}
+
+/// Criterion 3 of #571: each shape with a string literal where the path
+/// points and at least one dynamic part (`n`) is shown as `[redacted]`,
+/// and the literal is in none of the five places. A name longer than the
+/// shown cut, then the literal, is not one name: the decision reads the
+/// whole text, and its row fails on the shown value, since the cut alone
+/// hides that literal.
+#[rstest::rstest]
+#[case::a_dict_display("{'password': 'LIT', 'id': n}", "args.user.password")]
+#[case::a_nested_dict("{'id': n, 'auth': {'password': 'LIT'}}", "args.user.auth.password")]
+#[case::a_dict_call("dict(password='LIT', id=n)", "args.user.password")]
+#[case::an_f_string("f'{n}:LIT'", "args.user.password")]
+#[case::a_conditional("{'password': 'LIT'} if n else {}", "args.user.password")]
+#[case::a_concatenation("'LIT' + str(n)", "args.user.password")]
+#[case::a_subscript("[{'password': 'LIT'}][n - 2]", "args.user.password")]
+#[case::a_long_name(LONG_NAME_ROW, "args.user.password")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_001_a_literal_in_any_shape_of_dynamic_argument_is_redacted(
+    #[case] shape: &str,
+    #[case] path: &str,
+) {
+    let long = "n".repeat(300);
+    let user = shape.replace("LONG", &long).replace("LIT", LITERAL_571);
+    let code = format!("n = len('ab')\n{long} = n\nauth.login(user={user}, password=str(n))\n");
+    let (places, data) = five_places(&[path], &code).await;
+    literal_nowhere(&places);
+    let detail = sealed_detail(&data);
+    assert_eq!(detail["arguments"]["user"], REDACTED, "{detail}");
+}
+
+/// The long name's row: a name of 300 characters, past the shown cut of
+/// 256, then the literal.
+const LONG_NAME_ROW: &str = "{'id': LONG, 'password': 'LIT'}";
+
+/// The journal's `approval` record, among `places`, says its one item was
+/// redacted (#512's mark, from the sealed `unkeyed_redacted`).
+fn record_says_redacted(places: &[(&str, String)]) {
+    let (_, record) = places
+        .iter()
+        .find(|(place, _)| *place == "the journal's approval record")
+        .expect("the record among the places");
+    let record: Value = serde_json::from_str(record).expect("the record's JSON");
+    assert_eq!(record["items"][0]["redacted"], true, "{record}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_001_a_literal_inside_a_dynamic_named_position_is_redacted_everywhere() {
+    // Point 6 of the design note on #571: `login`'s first position is
+    // `user` by its stub, so `args.user.password` reaches below it as it
+    // does below the keyword.
+    let code =
+        format!("n = len('ab')\nauth.login({{'id': n, 'password': '{LITERAL_571}'}}, str(n))\n");
+    let (places, data) = five_places(&["args.user.password"], &code).await;
+    literal_nowhere(&places);
+    let detail = sealed_detail(&data);
+    assert_eq!(detail["positional"][0]["value"], REDACTED, "{detail}");
+    assert_eq!(detail["unkeyed_redacted"], true, "{detail}");
+    record_says_redacted(&places);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_001_a_dynamic_keyword_the_stub_renames_is_reached_by_its_property() {
+    // Condition 2 of the design check on #571: the keyword `old_secret` is
+    // `rotate`'s property `old-secret` by its stub (#399), and the site
+    // holds it under the property, so a path below the property reaches it.
+    let code = format!(
+        "n = len('ab')\nauth.rotate(old_secret={{'id': n, 'password': '{LITERAL_571}'}})\n"
+    );
+    let (places, data) = five_places_at("rotate", &["args.old-secret.password"], &code).await;
+    literal_nowhere(&places);
+    let detail = sealed_detail(&data);
+    assert_eq!(detail["arguments"]["old-secret"], REDACTED, "{detail}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_001_a_plan_with_hidden_arguments_is_retried_on_another_serve() {
+    // The architect's test on #574: a plan with a hidden keyword, bound by
+    // MAC, and a hidden `**` mapping asks. Serve A is killed; serve B,
+    // over the same state, takes the retry. A retry whose hidden keyword
+    // holds another literal does not match and runs nothing; the retry of
+    // the same script, approved, runs it to its end, each call approved as
+    // it asks. The literals are f-strings, so `login`'s string properties
+    // accept them when it runs.
+    let script = |literal: &str| {
+        format!(
+            "n = len('ab')\nprint(auth.login(user=str(n), password=f'{{n}}:{literal}'))\n\
+             print(auth.login(**{{'user': str(n), 'password': f'{{n}}:{literal}'}}))\n"
+        )
+    };
+    let code = script(LITERAL_571);
+    let changed = script("another-571");
+    let execute = |code: &str| {
+        CallToolRequestParams::new("execute_code").with_arguments(object(json!({"code": code})))
+    };
+    let setup = Setup::new(
+        &["args.password.key"],
+        "channels = [\"mcp\"]\ntimeout = \"5m\"",
+        "",
+    );
+    let (mut child_a, client_a) = setup
+        .serve_with(answering_client(), Revision::V2026_07_28)
+        .await;
+    let plan = input_required(once(&client_a, execute(&code)).await);
+    let (message, state) = crate::approval_mcp::the_request(&plan);
+    assert!(message.contains("Plan approval needed"), "{message}");
+    assert!(!message.contains(LITERAL_571), "{message}");
+    child_a.start_kill().expect("kill serve A");
+    let _ = child_a.wait().await;
+    drop(client_a);
+
+    let stored = setup.stored_requests().await;
+    assert_eq!(stored.len(), 1, "{stored:?}");
+    let data: Value = serde_json::from_str(&stored[0]).expect("the stored request");
+    let run_id = data["run_id"].as_str().expect("its run").to_owned();
+    let items = data["items"].as_array().expect("its items");
+    assert_eq!(items.len(), 2, "{data}");
+    assert_eq!(
+        items[0]["detail"]["arguments"]["password"], REDACTED,
+        "{data}"
+    );
+    assert!(
+        items[0]["args"]
+            .as_str()
+            .is_some_and(|args| args.starts_with("mac ")),
+        "the hidden keyword is not bound by MAC: {data}"
+    );
+    assert_eq!(
+        items[1]["detail"]["mapping"][0]["value"], REDACTED,
+        "{data}"
+    );
+
+    let (child_b, client_b) = setup
+        .serve_with(answering_client(), Revision::V2026_07_28)
+        .await;
+    let refused = crate::approval_mcp::complete(
+        once(
+            &client_b,
+            crate::approval_mcp::retry(execute(&changed), &state, crate::approval_mcp::approve()),
+        )
+        .await,
+    );
+    assert_eq!(
+        crate::approval_mcp::code(&refused).as_deref(),
+        Some("invalid_answer"),
+        "{refused:?}"
+    );
+    let calls = |entries: &[callgate_journal::Entry]| {
+        entries
+            .iter()
+            .filter(|e| e.run_id == run_id && e.kind == callgate_journal::EntryKind::Call)
+            .count()
+    };
+    assert_eq!(
+        calls(&journal_entries(setup.path()).await),
+        0,
+        "the changed plan ran"
+    );
+
+    // The plan approved, the script runs. Each site's argument is dynamic,
+    // so each call is decided when it runs, and asks again: each is
+    // approved too, by a retry the waiting run takes live.
+    let mut response = once(
+        &client_b,
+        crate::approval_mcp::retry(execute(&code), &state, crate::approval_mcp::approve()),
+    )
+    .await;
+    let mut asks = 0;
+    let ran = loop {
+        match response {
+            rmcp::model::CallToolResponse::InputRequired(asked) => {
+                asks += 1;
+                assert!(asks <= 2, "more asks than the plan's two calls: {asked:?}");
+                let (_, next) = crate::approval_mcp::the_request(&asked);
+                response = once(
+                    &client_b,
+                    crate::approval_mcp::retry(
+                        execute(&code),
+                        &next,
+                        crate::approval_mcp::approve(),
+                    ),
+                )
+                .await;
+            }
+            other => break crate::approval_mcp::complete(other),
+        }
+    };
+    // Each of the plan's two sites is dynamic, so each call asks once.
+    assert_eq!(asks, 2, "the plan's two calls did not each ask once");
+    let ran = serde_json::to_value(ran).expect("json");
+    assert_ne!(ran["isError"], json!(true), "{ran}");
+    assert_eq!(
+        ran["structuredContent"]["run_id"],
+        json!(run_id),
+        "not the plan's run: {ran}"
+    );
+    stop(child_b, client_b).await;
+    let entries = journal_entries(setup.path()).await;
+    assert_eq!(calls(&entries), 2, "the plan's two calls did not both run");
+    let ended = entries
+        .iter()
+        .filter(|e| e.run_id == run_id && e.kind == callgate_journal::EntryKind::RunFinished)
+        .count();
+    assert_eq!(ended, 1, "the run did not end once");
+}

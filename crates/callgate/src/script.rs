@@ -62,7 +62,7 @@ use crate::config::ExecuteLimits;
 use crate::given_once::{Rebuilt, WaitedFor};
 use crate::listing::{Lookup, RunListing, ScriptTools};
 use crate::outputs::{Outputs, Scope, floor_boundary};
-use crate::plan::Decided;
+use crate::plan::{Decided, NoPlan, PlanReads};
 use crate::recorded::{Chain, ChainRead, EndRead, Recorded, Served, read_chain, read_end};
 use crate::redaction::LoadedSecrets;
 use crate::sizes::json_len;
@@ -126,6 +126,9 @@ pub(crate) struct Scripts {
     /// This process's run tasks, which `serve`'s stop waits for (#383,
     /// criterion 7).
     tasks: Arc<RunTasks>,
+    /// The slots a script's plan is read in, one per type checker's slot at
+    /// most (#567).
+    plan_reads: Arc<PlanReads>,
 }
 
 /// The run tasks of this process (#383, criterion 7): each script's call
@@ -307,7 +310,14 @@ impl Scripts {
             type_checks: None,
             suspensions: None,
             tasks: Arc::default(),
+            plan_reads: Arc::new(PlanReads::new(size.max(1))),
         }
+    }
+
+    /// The slots its scripts' plans are read in (#567), which `serve`'s
+    /// stop tells it stops.
+    pub(crate) fn plan_reads(&self) -> Arc<PlanReads> {
+        self.plan_reads.clone()
     }
 
     /// Checks each script with `checks` before a worker runs it (EXE-005).
@@ -785,6 +795,9 @@ impl Scripts {
         let Some(stored) = stored.stored_here() else {
             return;
         };
+        // The test stage `run_teardown`: the run's worker has come back,
+        // and its row is not yet marked as run by no process (#405).
+        hold_if_asked("run_teardown").await;
         match calls.journal().flush_run(run_id).await {
             Ok(()) => suspensions.not_running(run_id, &stored).await,
             Err(error) => tracing::warn!(
@@ -1028,8 +1041,17 @@ impl Scripts {
         let claim = Some(token);
         // The same script, analyzed again with the catalog and policy now,
         // must give the plan the person answered.
-        let same = match crate::plan::analyze(calls, run_id, code).await {
+        let same = match self.analyze(calls, run_id, code).await {
             Ok(Decided::Ask { items, summary }) => engine.plan_matches(&row, &items, &summary),
+            // Not read now (#567): nothing changes, and the same retry can
+            // run the script under its plan at once (the architect's ruling
+            // 8102432248). No row of the run is stored.
+            Err(NoPlan::Unread(unread)) => {
+                calls.release(run_id, claim);
+                let answer =
+                    crate::plan::unread_again(run_id, unread, 0, "Make the same call again");
+                return error_result(&answer);
+            }
             _ => false,
         };
         if !same {
@@ -1168,6 +1190,12 @@ impl Scripts {
         }
     }
 
+    /// The plan of script `code`, run `run_id`, read in one of its slots
+    /// within the type check's bound (#567).
+    async fn analyze(&self, calls: &Calls, run_id: &str, code: &str) -> Result<Decided, NoPlan> {
+        crate::plan::analyze(calls, run_id, code, &self.plan_reads, self.limits.wall_ms).await
+    }
+
     /// `run_id` `analyzing`, before any worker: the run is rejected for a
     /// certain deny or a script with no plan, asks once for its plan, or
     /// goes on `running`. `Ok` with the approved plan's request, when there
@@ -1225,9 +1253,14 @@ impl Scripts {
             Err::<Option<String>, CallToolResult>(ended.answer)
         };
         let mut approved = None;
-        match crate::plan::analyze(calls, run_id, code).await {
-            Err(error) => {
+        match self.analyze(calls, run_id, code).await {
+            Err(NoPlan::Script(error)) => {
                 return refuse(crate::plan::script_error(run_id, &error), RunEnd::Failed).await;
+            }
+            // Not read (#567): nothing ran, and the same script may be run
+            // again (the architect's ruling 8102432248).
+            Err(NoPlan::Unread(unread)) => {
+                return refuse(crate::plan::unread_script(run_id, unread), RunEnd::Failed).await;
             }
             // A certain deny counts once in the run's conversation, before
             // the run ends (APP-008; ruling 2 on the merge of #288).
@@ -2165,8 +2198,13 @@ impl Scripts {
         }
         // The same script, analyzed again with the catalog, policy and
         // taint now, must give the plan the person answered.
-        let same = match crate::plan::analyze(calls, run_id, &snapshot.code).await {
+        let same = match self.analyze(calls, run_id, &snapshot.code).await {
             Ok(Decided::Ask { items, summary }) => engine.plan_matches(&request, &items, &summary),
+            // Not read now (#567): nothing ends, and the next continuation
+            // may claim the run at once (the architect's ruling 8102432248).
+            Err(NoPlan::Unread(unread)) => {
+                return unread_here(calls, suspensions, run_id, &row.held(), claim, unread).await;
+            }
             _ => false,
         };
         if !same {
@@ -2474,6 +2512,45 @@ impl Scripts {
                     None,
                 )
             }
+            // #495: the worker found the script too deep to read, so it did
+            // not run; #518: or past one of the plan's pre-scan bounds, so
+            // it did not parse it. The answer and the run's end are the
+            // plan's own refusal's (`Calls::refuse_script_kept`): failed,
+            // with the answer's code, and no output or failure (condition 5
+            // of the ruling on #495).
+            Ok(RunOutcome::Failed {
+                kind: kind @ (FailureKind::TooDeep | FailureKind::PastBound),
+                message,
+                ..
+            }) => {
+                if let Some(suspend) = suspend
+                    && !suspend.ending().await
+                {
+                    return lost_claim(calls, suspend.suspensions, &run_id, claim, client).await;
+                }
+                let answer = error_result(&if kind == FailureKind::PastBound {
+                    past_bound(&run_id, &message)
+                } else {
+                    too_deep(&run_id, &message)
+                });
+                let ended = calls
+                    .finish_script(
+                        &run_id,
+                        claim,
+                        RunEnd::Failed,
+                        &answer,
+                        None,
+                        None,
+                        crate::calls::answer_code(&answer),
+                    )
+                    .await;
+                if let Some(suspend) = suspend
+                    && !suspend.answered(&ended.kept).await
+                {
+                    return lost_claim(calls, suspend.suspensions, &run_id, claim, client).await;
+                }
+                return ended.answer;
+            }
             Ok(RunOutcome::Failed {
                 kind: FailureKind::Internal,
                 message,
@@ -2535,8 +2612,8 @@ impl Scripts {
                                 shown: &shown.0,
                                 redacted: shown.1,
                             }),
-                            Some(Failing {
-                                kind: failure_kind(kind),
+                            failure_kind(kind).map(|kind| Failing {
+                                kind,
                                 limit: Some(limit),
                             }),
                             None,
@@ -2550,12 +2627,7 @@ impl Scripts {
                     }
                     return ended.answer;
                 }
-                (
-                    answer,
-                    RunEnd::Failed,
-                    Some(shown),
-                    Some(failure_kind(kind)),
-                )
+                (answer, RunEnd::Failed, Some(shown), failure_kind(kind))
             }
             // APP-008: the host ended the run at its `denials_per_run`th
             // denial. It ends `denied`, with the error's code and no
@@ -2685,10 +2757,17 @@ impl Scripts {
                             .await;
                     }
                     let answer = error_result(&error);
-                    let cause = error
-                        .details_value()
+                    let details = error.details_value();
+                    let cause = details
                         .and_then(|details| details["cause"].as_str())
                         .map(str::to_owned);
+                    // An error that names its own call ends the run at that
+                    // call: `seq` is the lowest call of a batch the stop
+                    // halted, which may be one never sent (D1 of the
+                    // architect's read of #566).
+                    let seq = details
+                        .and_then(|details| details["seq"].as_u64())
+                        .unwrap_or(seq);
                     let ended = calls
                         .stop_script(
                             &run_id,
@@ -2903,6 +2982,10 @@ fn panic_once_if_asked() {}
 ///   stored and a wait of this process registered for the request is
 ///   marked as answered here, before the retry goes on (item 6 of the
 ///   tester's list for #431).
+/// - `run_teardown`: a run that stored its row here, once its worker has
+///   come back and it has concluded, before its records are flushed and
+///   its row is marked as run by no process (#405). A one-call run (#390)
+///   holds it at the same point of its own teardown.
 /// - `conclude`: a run's conclude ([`Scripts::conclude`]), before any of
 ///   its writes: its end or its suspension journaled, its conversation's
 ///   taint, its release (#383, criterion 7).
@@ -2921,6 +3004,8 @@ fn panic_once_if_asked() {}
 /// - `expiry_read`: [`end_refused`], a request read pending past its
 ///   expiry, before it expires it, so a test can decide the request in
 ///   between (item 4 of the delta read of #444 at `4d07f52c`).
+/// - `plan_read`: a script's plan read, on its thread, in its slot, before
+///   it parses ([`PlanReads`]; #567), so a test can hold every slot.
 #[cfg(feature = "test-hooks")]
 pub(crate) async fn hold_if_asked(stage: &str) {
     let Ok(named) = std::env::var("CALLGATE_TEST_STORE") else {
@@ -4695,6 +4780,25 @@ async fn outcome_journaled(calls: &Calls, run_id: &str) {
     let _ = (calls, run_id);
 }
 
+/// The test stage `result_entry_stored` (test-hooks builds only; #493): a
+/// script's call whose `result` entry is journaled holds here once that
+/// entry is in the store, before the outcome the script gets is sealed and
+/// recorded, so a test can stop callgate between the two writes. Without
+/// the feature, or when the stage is not named, it waits for no store.
+async fn result_entry_stored(calls: &Calls, run_id: &str) {
+    #[cfg(feature = "test-hooks")]
+    {
+        let stage = "result_entry_stored";
+        if crate::approvals::terminal::asked_to_hold(stage).is_some()
+            && calls.journal().flush_run(run_id).await.is_ok()
+        {
+            crate::approvals::terminal::hold_if_asked(stage).await;
+        }
+    }
+    #[cfg(not(feature = "test-hooks"))]
+    let _ = (calls, run_id);
+}
+
 /// The first request of `waits` with no row in the approvals store
 /// (#462), in the order the stored run's sealed state lists them; else the
 /// first one [closed](callgate_journal::ApprovalState::Closed). A request is
@@ -4785,7 +4889,11 @@ pub(crate) async fn unread_request(
 ///   out and may have taken effect. An `unknown` result is journaled for
 ///   that call unless the chain holds a result for it already. That is
 ///   asked of the entries alone, by the rule a resume reads what was sent
-///   with.
+///   with;
+/// - a script's run with a call whose result the chain holds and whose
+///   payload is not kept ([`crate::recorded::first_not_kept`]; #493), before
+///   any call that is not settled, ends `journal_error`, cause
+///   `result_not_kept`, at that call, as its replay would.
 ///
 /// The end it journals settles the run's other requests
 /// ([`settle_others`]): one still pending is closed, with no `approval` record and no denial counted (item 5
@@ -4801,8 +4909,8 @@ pub(crate) async fn unread_request(
 ///
 /// Its end is stored first (`flush_run`, for this run's records alone) and
 /// kept on its row only then (item 3): `request_missing`, which the
-/// journal can give again, for `kept_for`, and `unknown_outcome` for every
-/// asker (item 1 of the read at `1564b28a`). An end that is not stored keeps
+/// journal can give again, for `kept_for`, and `unknown_outcome` and
+/// `result_not_kept` for every asker (item 1 of the read at `1564b28a`). An end that is not stored keeps
 /// nothing: the row stays claimed, as a claimer that stopped
 /// leaves it, so the next claimer reads it as claimed before; with
 /// `retry_now`, which a caller that took the row itself passes, its lease
@@ -4848,8 +4956,25 @@ pub(crate) async fn end_claimed_missing(
     // Settled, or the first call that is not (item 2 of the delta read at
     // `b757a8dd`): the one rule a resume asks too.
     let unsettled = crate::recorded::first_unsettled(entries);
-    let (error, code, at) = match unsettled {
-        Some((seq, _)) => {
+    // A call with its result in the chain and no payload kept, when it comes
+    // first: a resume stops there (#493).
+    let before = unsettled.map(|(seq, _)| seq);
+    let not_kept = crate::recorded::first_not_kept(calls.journal(), run_id, entries, before).await;
+    let unsettled = unsettled.filter(|_| not_kept.is_none());
+    let (error, code, at) = match (not_kept, unsettled) {
+        (Some(seq), _) => {
+            tracing::warn!(
+                run_id,
+                seq,
+                "a stored run holds a call's result and not its payload, and its approval request is not in the store; the run ends at that call"
+            );
+            (
+                crate::recorded::result_not_kept(run_id, seq, tool_of(entries, seq)),
+                ErrorCode::JournalError,
+                (seq, Some(crate::recorded::RESULT_NOT_KEPT.to_owned())),
+            )
+        }
+        (None, Some((seq, _))) => {
             tracing::warn!(
                 run_id,
                 seq,
@@ -4858,7 +4983,7 @@ pub(crate) async fn end_claimed_missing(
             let error = unsettled_error(run_id, stored.as_ref(), entries, seq);
             (error, ErrorCode::UnknownOutcome, (seq, None))
         }
-        None => {
+        (None, None) => {
             tracing::warn!(
                 run_id,
                 approval_id = %missing.approval_id,
@@ -4890,9 +5015,8 @@ pub(crate) async fn end_claimed_missing(
             refused_tools,
             conversation,
             // `request_missing` is in the journal, which can give it again;
-            // `unknown_outcome` it cannot.
-            again: unsettled
-                .is_none()
+            // `unknown_outcome` and `result_not_kept` it cannot.
+            again: (unsettled.is_none() && not_kept.is_none())
                 .then(|| (Rebuilt::missing(run_id), kept_for)),
         },
         retry_now,
@@ -5881,6 +6005,48 @@ async fn not_started_here(
         lease_until_ms.saturating_sub(suspensions.now_ms())
     };
     error_result(&crate::suspend::not_started(run_id, left))
+}
+
+/// What the claimer of stored run `run_id`, which holds its row as `held`
+/// under `claim`, does when the plan it took up was not read again
+/// (`continue_plan`; #567, the architect's ruling 8102432248), as a
+/// claimer with no worker does ([`not_started_here`]): it has journaled
+/// the plan's answer and counted it, so its records of the run are stored
+/// first, and the next claimer reads them and journals neither again; then
+/// it ends its claim at once, the row still taken
+/// ([`Suspensions::end_lease`]), lets go of what this process keeps for
+/// the run, and answers `run_resuming` with no wait (or, once `serve`
+/// stops, `executor_unavailable`). Records not all stored, or a claim it
+/// no longer holds, leave the row to its lease, and the answer names the
+/// time left on it.
+async fn unread_here(
+    calls: &Calls,
+    suspensions: &Suspensions,
+    run_id: &str,
+    held: &callgate_journal::Held,
+    claim: Option<ClaimToken>,
+    unread: crate::plan::Unread,
+) -> CallToolResult {
+    let stored = match calls.journal().flush_run(run_id).await {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::warn!(
+                run_id,
+                error = %error,
+                "a run whose plan was not read again was not given back, as its records were not all stored: it is free once its claim's lease passed",
+            );
+            false
+        }
+    };
+    let given = stored && suspensions.end_lease(run_id, held).await;
+    let_go(calls, run_id, claim);
+    let left = if given {
+        0
+    } else {
+        held.lease_until_ms.saturating_sub(suspensions.now_ms())
+    };
+    let again = format!("Call `resume_run` with run_id \"{run_id}\" again");
+    error_result(&crate::plan::unread_again(run_id, unread, left, &again))
 }
 
 /// Ends once `serve`'s clock is past `at_ms`. The clock is read again at
@@ -7522,6 +7688,7 @@ impl Host<'_> {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(seq);
         let end = self.calls.send(*ready, out).await;
+        result_entry_stored(self.calls, self.run_id).await;
         let outcome = self.outcome(seq, tool, end);
         self.settled_outcome(seq, outcome, ends.done).await;
     }
@@ -7793,10 +7960,8 @@ fn asking_tool(items: &[crate::approvals::PlanItem]) -> String {
 /// The error of a script whose plan a person refused, or nobody answered
 /// (APP-001): no call of it was made.
 fn plan_refused(run_id: &str, answer: &PlanAnswer) -> ModelError {
-    if let PlanAnswer::TooLarge(line) = answer {
-        return plan_too_large(run_id, *line);
-    }
     let (code, message, reason, approval_id) = match answer {
+        PlanAnswer::TooLarge(line) => return plan_too_large(run_id, *line),
         PlanAnswer::Denied { approval_id } => (
             ErrorCode::ApprovalDenied,
             "The script was not run: the person asked to approve its plan refused it.",
@@ -7812,7 +7977,6 @@ fn plan_refused(run_id: &str, answer: &PlanAnswer) -> ModelError {
         PlanAnswer::Approved { .. }
         | PlanAnswer::Elsewhere { .. }
         | PlanAnswer::Unavailable
-        | PlanAnswer::TooLarge(_)
         | PlanAnswer::Stored { .. }
         | PlanAnswer::Failed(_) => (
             ErrorCode::ApprovalUnavailable,
@@ -8238,15 +8402,18 @@ fn done_redacted(
 
 /// `kind` as `run_finished.failure` records it (F1 of the review of
 /// #277): `syntax`, `unsupported_feature`, `runtime`, `limit` or
-/// `internal`.
-pub(crate) fn failure_kind(kind: FailureKind) -> &'static str {
-    match kind {
+/// `internal`. A script too deep to read records none, as the plan's
+/// refusal of one records none (#495), so the two paths read the same.
+pub(crate) fn failure_kind(kind: FailureKind) -> Option<&'static str> {
+    Some(match kind {
         FailureKind::Syntax => "syntax",
         FailureKind::UnsupportedFeature => "unsupported_feature",
         FailureKind::Runtime => "runtime",
         FailureKind::Limit => "limit",
         FailureKind::Internal => "internal",
-    }
+        FailureKind::TooDeep => return None,
+        FailureKind::PastBound => return None,
+    })
 }
 
 /// How a script failed, as the executor reported it.
@@ -8258,19 +8425,20 @@ pub(crate) struct Failure<'a> {
 }
 
 /// The refusal of a script of `bytes` bytes, more than [`MAX_SCRIPT_BYTES`]
-/// (#486; ruling 8045617870 on #251): `limit_exceeded`, naming the limit,
-/// its value and the script's size.
+/// (#486; ruling 8045617870 on #251, and 8110750378 on #580): `limit_exceeded`,
+/// naming the limit, its value and the script's size, and saying that
+/// larger data goes to a tool directly.
 fn script_too_long(run_id: &str, bytes: usize) -> ModelError {
     ModelError::new(
         ErrorCode::LimitExceeded,
         format!(
             "The script was not run: it is {bytes} bytes, more than the {MAX_SCRIPT_BYTES} bytes \
-             (1 MiB) a script may have (`script_bytes`)."
+             (64 KiB) a script may have (`script_bytes`)."
         ),
         "callgate refuses a script this long before it reads its tool calls or runs any of it; \
          the limit is not a setting.",
-        "Send a shorter script: keep large data out of its text, or split the work into \
-         several scripts.",
+        "Send a shorter script: pass larger data to a tool directly, not in the script's text, \
+         or split the work into several scripts.",
     )
     .details(json!({
         "run_id": run_id,
@@ -8278,6 +8446,42 @@ fn script_too_long(run_id: &str, bytes: usize) -> ModelError {
         "limit_bytes": MAX_SCRIPT_BYTES,
         "script_bytes": bytes,
     }))
+}
+
+/// The answer to a script the worker refused before it parsed it, past one
+/// of the plan's pre-scan bounds (#518): the plan's own refusal for that
+/// bound, so a script reads the same with or without a plan.
+/// `WorkerMessage::check` read the bound when the message arrived, so a
+/// message that names none never comes here; were it to, the plan's
+/// refusal for nesting is the answer.
+fn past_bound(run_id: &str, message: &str) -> ModelError {
+    let exceeded = callgate_proto::prescan::read_refusal(
+        message,
+        &callgate_proto::prescan::Bounds::PLAN,
+        MAX_SCRIPT_BYTES + 1,
+    )
+    .unwrap_or(callgate_proto::prescan::Exceeded::Nesting);
+    crate::plan::script_error(run_id, &callgate_catalog::plan::PlanError::past(exceeded))
+}
+
+/// The answer to a script the worker found too deep to read (#495): the
+/// plan's own refusal of one ([`crate::plan::script_error`]), with the
+/// depth the worker measured and the bound in its first sentence. Nothing
+/// ran, so there is no second or third block, and `details` hold only
+/// `run_id`. `depth` is the worker's message, which the protocol holds to
+/// a depth past the bound in decimal.
+fn too_deep(run_id: &str, depth: &str) -> ModelError {
+    ModelError::new(
+        ErrorCode::ScriptError,
+        format!(
+            "The script was not run: it nests too deep: its syntax tree is {depth} levels deep, \
+             more than {}.",
+            callgate_proto::tree::MAX_DEPTH
+        ),
+        "Every script's tool calls are read before it runs, and this one cannot be read.",
+        "Split the work into smaller, simpler scripts.",
+    )
+    .details(json!({"run_id": run_id}))
 }
 
 /// The answer to a script that failed: a DX-002 error, then what it printed
@@ -8313,6 +8517,8 @@ fn failed(
             },
             "Do less in one script: fewer calls, smaller values, or print only what you need.",
         ),
+        FailureKind::TooDeep => return error_result(&too_deep(run_id, message)),
+        FailureKind::PastBound => return error_result(&past_bound(run_id, message)),
         FailureKind::Syntax => (
             ErrorCode::ScriptError,
             format!("The script does not parse{place}: {}", stop(message)),
@@ -13492,6 +13698,105 @@ mod tests {
         let shown = serde_json::to_string(&internal).expect("json");
         assert!(shown.contains("internal_error"), "{shown}");
         assert!(!shown.contains("/home/"), "{shown}");
+    }
+
+    /// Condition 5 of the ruling on #495 (8072097425): a script the worker
+    /// finds deeper than `MAX_DEPTH` is answered as the plan refuses one,
+    /// in the plan's words with the measured depth and the bound between
+    /// them: `details` hold only `run_id`, there is no second or third text
+    /// block, and `run_finished` records no `failure`, as the plan's own
+    /// refusal does. errors.md shows the answer, after the section's other
+    /// examples.
+    #[test]
+    fn exe_003_a_script_the_worker_finds_too_deep_is_answered_as_the_plan_refuses_one() {
+        let limits = ScriptLimits::default();
+        let answer = failed(
+            "run_1",
+            &failure(FailureKind::TooDeep, "22001", None),
+            &limits,
+            show(String::new(), limits.output_bytes(), never),
+            &summary()[..1],
+        );
+        assert_eq!(answer.is_error, Some(true));
+        let expected = "script_error: The script was not run: it nests too deep: its syntax tree \
+                        is 22001 levels deep, more than 22000. Every script's tool calls are read \
+                        before it runs, and this one cannot be read. Split the work into smaller, \
+                        simpler scripts.";
+        assert_eq!(texts(&answer), vec![expected.to_owned()]);
+        assert_eq!(
+            crate::suspend::errors_md_example("script_error", 2),
+            expected,
+            "errors.md's example"
+        );
+        let mut ours = answer.structured_content.clone().expect("structured");
+        assert_eq!(ours["details"], json!({"run_id": "run_1"}));
+        // The plan's refusal differs in its first sentence only, which names
+        // both of the plan's bounds where this one names the depth found.
+        let plan = error_result(&crate::plan::script_error(
+            "run_1",
+            &callgate_catalog::plan::PlanError::TooDeep,
+        ));
+        let mut theirs = plan.structured_content.clone().expect("structured");
+        assert!(
+            texts(&plan)[0]
+                .starts_with("script_error: The script was not run: it nests too deep: "),
+            "{:?}",
+            texts(&plan)
+        );
+        ours.as_object_mut().expect("an object").remove("message");
+        theirs.as_object_mut().expect("an object").remove("message");
+        assert_eq!(ours, theirs);
+        assert_eq!(failure_kind(FailureKind::TooDeep), None);
+    }
+
+    /// Item 2 of the architect's read of #517 (8099517525), for #518: a
+    /// script the worker refused past one of the plan's pre-scan bounds is
+    /// answered with the plan's own refusal for that bound, word for word:
+    /// nesting and the depth estimate as the plan's "nests too deep",
+    /// operators and postfix chains as its "chains more than", each with
+    /// only `run_id` in `details`, one text block, and no `failure` for its
+    /// `run_finished`. errors.md's two pre-scan examples (3 and 4 of the
+    /// section) are these answers, pinned as example 2 is.
+    #[test]
+    fn exe_003_a_worker_refusal_past_a_pre_scan_bound_is_the_plans_own() {
+        use callgate_catalog::plan::PlanError;
+        use callgate_proto::prescan::{Bounds, Exceeded, refusal_text};
+
+        let limits = ScriptLimits::default();
+        let nests = crate::suspend::errors_md_example("script_error", 3);
+        let chains = crate::suspend::errors_md_example("script_error", 4);
+        for (exceeded, example) in [
+            (Exceeded::Nesting, &nests),
+            (Exceeded::Depth, &nests),
+            (Exceeded::Operators, &chains),
+            (Exceeded::Postfix, &chains),
+        ] {
+            let message = refusal_text(exceeded, &Bounds::PLAN);
+            let answer = failed(
+                "run_1",
+                &failure(FailureKind::PastBound, &message, None),
+                &limits,
+                show(String::new(), limits.output_bytes(), never),
+                &summary()[..1],
+            );
+            assert_eq!(answer.is_error, Some(true), "{message}");
+            assert_eq!(texts(&answer), vec![example.clone()], "{message}");
+            let plan = error_result(&crate::plan::script_error(
+                "run_1",
+                &PlanError::past(exceeded),
+            ));
+            assert_eq!(texts(&plan), texts(&answer), "{message}");
+            assert_eq!(
+                answer.structured_content, plan.structured_content,
+                "{message}"
+            );
+            assert_eq!(
+                answer.structured_content.as_ref().map(|s| &s["details"]),
+                Some(&json!({"run_id": "run_1"})),
+                "{message}"
+            );
+        }
+        assert_eq!(failure_kind(FailureKind::PastBound), None);
     }
 
     /// G1 of the architect's review of #292: a call's outcome is unknown

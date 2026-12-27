@@ -8,7 +8,7 @@ The `callgate` command-line tool. [callgate](https://github.com/shihabshahrier/c
 
 ```sh
 cargo install callgate-cli     # from source
-uvx callgate --version         # Python launcher (binary wheel)
+uvx --from callgate-mcp callgate --version   # Python launcher (binary wheel)
 npx callgate --version         # npm launcher
 ```
 

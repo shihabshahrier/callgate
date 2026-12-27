@@ -37,6 +37,8 @@ serde_json = { workspace = true, features = ["arbitrary_precision", "float_round
 insta.workspace = true
 proptest.workspace = true
 ruff_python_parser.workspace = true
+# Token ranges, to compare the parser's tokens with the lexer's (#567).
+ruff_text_size.workspace = true
 
 [lints]
 workspace = true
