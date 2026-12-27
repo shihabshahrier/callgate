@@ -1439,7 +1439,7 @@ mod tests {
         let mut wrong = Vec::new();
         for source in shapes() {
             let bounded = super::scan(&source, &UNBOUNDED).expect("nothing bounded");
-            let depth = crate::tree::depth_of(&source);
+            let depth = crate::tree::depth_of(&source).expect("within the byte bound");
             let under = bounded < depth;
             if under != listed.contains(&source) {
                 wrong.push(format!(
@@ -1457,11 +1457,14 @@ mod tests {
     fn exe_005_depth_of_counts_every_node() {
         use crate::tree::depth_of;
         // The module, the statement, the attribute and the name.
-        assert_eq!(depth_of("a.b\n"), 4);
+        assert_eq!(depth_of("a.b\n"), Some(4));
         // The module, the assignment, three binary operations, a number.
-        assert_eq!(depth_of("x = 1 + 1 + 1 + 1\n"), 6);
-        assert_eq!(depth_of(""), 1);
-        assert_eq!(depth_of(&format!("x = {}1\n", "-".repeat(5_000))), 5_003);
+        assert_eq!(depth_of("x = 1 + 1 + 1 + 1\n"), Some(6));
+        assert_eq!(depth_of(""), Some(1));
+        assert_eq!(
+            depth_of(&format!("x = {}1\n", "-".repeat(5_000))),
+            Some(5_003)
+        );
     }
 
     /// The architect's ruling 8110750378 on #580: a script's own bound is
@@ -1586,14 +1589,15 @@ mod tests {
         assert_eq!(scan(&statements(B.tokens + 1)), Err(Exceeded::Tokens));
     }
 
-    /// The plan's token bound is the type check's (#567): a script at it
-    /// passes both, one token past it is refused by both, and so is a 1 MiB
-    /// script of short statements.
+    /// The plan's token bound is the type check's (#567): a text at it
+    /// passes both and one token past it is refused by both. A script at
+    /// the byte bound of short statements, the most tokens a byte can give
+    /// a statement, is within both (#580; refused at 1 MiB before it).
     #[test]
     fn exe_005_the_plan_counts_tokens_as_the_type_check_does() {
-        let mib = "a\n".repeat(crate::MAX_SCRIPT_BYTES / 2);
-        assert_eq!(scan(&mib), Err(Exceeded::Tokens));
-        assert_eq!(prescan(&mib, &Bounds::PLAN), Err(Exceeded::Tokens));
+        let at_the_byte_bound = "a\n".repeat(crate::MAX_SCRIPT_BYTES / 2);
+        assert_eq!(scan(&at_the_byte_bound), Ok(()));
+        assert_eq!(prescan(&at_the_byte_bound, &Bounds::PLAN), Ok(()));
         assert_eq!(prescan(&statements(B.tokens), &Bounds::PLAN), Ok(()));
         assert_eq!(
             prescan(&statements(B.tokens + 1), &Bounds::PLAN),

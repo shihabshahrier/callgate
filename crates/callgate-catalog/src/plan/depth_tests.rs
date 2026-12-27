@@ -9,7 +9,9 @@ use ruff_python_ast::PySourceType;
 
 use super::*;
 
-const MIB: usize = callgate_proto::MAX_SCRIPT_BYTES;
+/// The largest script that reaches the extractor: 64 KiB since #580 (the
+/// architect's ruling 8110750378), 1 MiB before.
+const BOUND: usize = callgate_proto::MAX_SCRIPT_BYTES;
 
 fn shop() -> Tools {
     let mut tools = Tools::new();
@@ -471,16 +473,16 @@ fn indented(n: usize, line: Line<'_>, innermost: &str, after: Line<'_>) -> Strin
 /// The most levels of `code` that fit in [`callgate_proto::MAX_SCRIPT_BYTES`].
 /// The search doubles its levels until they no longer fit, then halves the
 /// gap: an indented script grows with the square of its levels, so a search
-/// that started at [`MIB`] levels would build a text of terabytes.
+/// that started at [`BOUND`] levels would build a text of terabytes.
 fn most_that_fit(code: &dyn Fn(usize) -> String) -> usize {
     let mut high = 1;
-    while code(high).len() <= MIB {
+    while code(high).len() <= BOUND {
         high *= 2;
     }
     let mut low = high / 2;
     while high - low > 1 {
         let middle = low + (high - low) / 2;
-        if code(middle).len() <= MIB {
+        if code(middle).len() <= BOUND {
             low = middle;
         } else {
             high = middle;
@@ -627,9 +629,11 @@ fn app_001_text_the_parser_builds_with_an_error_is_never_walked() {
             (Err(PlanError::TooDeep), true) | (Err(PlanError::Syntax { .. }), false)
                 if has_error(&largest) =>
             {
-                eprintln!("{row}: at 1 MiB {deep} deep, answers {answer:?}");
+                eprintln!("{row}: at the byte bound {deep} deep, answers {answer:?}");
             }
-            _ => wrong.push(format!("{row}: at 1 MiB {deep} deep, answers {answer:?}")),
+            _ => wrong.push(format!(
+                "{row}: at the byte bound {deep} deep, answers {answer:?}"
+            )),
         }
         if !expected_too_deep {
             continue;
@@ -729,7 +733,7 @@ fn line_of(head: &str, step: &str, bytes: usize) -> String {
 /// The most `step`s after `head` the scan lets one line have.
 fn most_the_scan_passes(head: &str, step: &str) -> usize {
     let line = |n: usize| format!("{head}{}\n", step.repeat(n));
-    let (mut low, mut high) = (0, MIB / step.len());
+    let (mut low, mut high) = (0, BOUND / step.len());
     while high - low > 1 {
         let middle = low + (high - low) / 2;
         if prescan(&line(middle)).is_ok() {
@@ -741,11 +745,14 @@ fn most_the_scan_passes(head: &str, step: &str) -> usize {
     low
 }
 
-/// What [`extract`] answers `code` by its bounds: the scan's refusal when
-/// the scan refuses it, the depth refusal when its tree is deeper than
-/// [`MAX_DEPTH`], and otherwise the parser's error (every script here is
-/// a syntax error).
+/// What [`extract`] answers `code` by its bounds: the byte bound's refusal
+/// past [`BOUND`] (#580), the scan's refusal when the scan refuses it, the
+/// depth refusal when its tree is deeper than [`MAX_DEPTH`], and otherwise
+/// the parser's error (every script here is a syntax error).
 fn by_its_bounds(code: &str) -> Result<(), PlanError> {
+    if code.len() > BOUND {
+        return Err(PlanError::TooManyBytes);
+    }
     match prescan(code) {
         Err(error) => Err(error),
         Ok(()) if depth(code) > MAX_DEPTH => Err(PlanError::TooDeep),
@@ -758,24 +765,26 @@ fn by_its_bounds(code: &str) -> Result<(), PlanError> {
 /// ([`callgate_proto::MAX_SCRIPT_BYTES`]), as one line and as lines of as
 /// many steps as the scan lets one line have, and one line just past
 /// the depth bound, is answered by its bounds through [`extract`], on the
-/// extractor's own thread ([`STACK_BYTES`]), without an abort. Run in the debug and
-/// the release profile, under `timeout`.
+/// extractor's own thread ([`STACK_BYTES`]), without an abort. A shape
+/// that reaches the depth bound only past the byte bound (`yield`s after
+/// commas, about two levels for nine bytes) is refused by its length
+/// there (#580). Run in the debug and the release profile, under
+/// `timeout`.
 #[test]
 fn app_001_the_four_shapes_are_answered_by_their_bounds_at_the_largest_script() {
     let tools = shop();
     let mut wrong = Vec::new();
     for (shape, head, step) in shapes() {
-        let one_line = line_of(head, step, MIB);
+        let one_line = line_of(head, step, BOUND);
         let short = format!("{head}{}\n", step.repeat(most_the_scan_passes(head, step)));
-        let lines = short.repeat(MIB / short.len());
+        let lines = short.repeat(BOUND / short.len());
         let past = past_the_bound(&|n| format!("{head}{}\n", step.repeat(n)));
         let past = format!("{head}{}\n", step.repeat(past));
         for (size, code) in [
-            ("1 MiB, one line", one_line),
-            ("1 MiB of the longest lines the scan passes", lines),
+            ("the byte bound, one line", one_line),
+            ("the byte bound of the longest lines the scan passes", lines),
             ("past the bound", past),
         ] {
-            assert!(code.len() <= MIB, "{shape}, {size}: {} bytes", code.len());
             let expected = by_its_bounds(&code);
             let answer = extract(&code, &tools).map(|_| ());
             let answer = match answer {

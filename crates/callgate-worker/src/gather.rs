@@ -395,10 +395,11 @@ mod tests {
                 format!("x = a{}\n", ".b".repeat(10_001)),
                 Exceeded::Postfix,
             ),
-            // #517's worst shape at 1 MiB: brackets left open to the end.
+            // #517's worst shape at the largest script, the byte bound
+            // (#580; 1 MiB before it): brackets left open to the end.
             (
-                "open brackets, 1 MiB",
-                format!("x = {}", "(".repeat(1024 * 1024 - 4)),
+                "open brackets, at the byte bound",
+                format!("x = {}", "(".repeat(callgate_proto::MAX_SCRIPT_BYTES - 4)),
                 Exceeded::Nesting,
             ),
         ];
@@ -419,10 +420,12 @@ mod tests {
     /// before it runs it, in a process of its own: its peak RSS over a
     /// plain script's. Without the pre-scan the parse holds about 1 GB in a
     /// release build and 2.2 GB in a debug one (#517's table), outside
-    /// `memory_mb`. With it the script is refused at its 201st bracket.
-    /// The bound, 64 MiB, leaves room both ways (#488's rule): the refusal
-    /// holds about the script's own 1 MiB, and the parse it saves is more
-    /// than fifteen times the bound.
+    /// `memory_mb`. With it the script was refused at its 201st bracket;
+    /// since #580 it is refused by its length, before the scan. The bound,
+    /// 64 MiB, leaves room both ways (#488's rule): the refusal holds about
+    /// the script's own 1 MiB, and the parse it saves is more than fifteen
+    /// times the bound. Within the byte bound, behind a prefix the scan
+    /// reads otherwise, see the test after this one.
     #[cfg(target_os = "linux")]
     #[test]
     fn exe_003_the_worst_shape_at_1_mib_holds_little_memory_in_the_worker() {
@@ -499,7 +502,7 @@ mod tests {
         })
     }
 
-    /// The most steps of `name` whose script fits in 1 MiB.
+    /// The most steps of `name` whose script fits in the byte bound.
     fn most_steps(name: &str) -> usize {
         let (mut low, mut high) = (1, callgate_proto::MAX_SCRIPT_BYTES);
         while low < high {
@@ -557,15 +560,24 @@ mod tests {
     #[test]
     fn exe_003_a_tree_past_the_bound_names_its_depth_and_is_not_walked() {
         // #495: one step past the bound, and the most steps that fit in
-        // 1 MiB: the tree's depth is named, and nothing walks or drops it
-        // with recursion, so it is read on 8 MiB, the stack a worker
-        // inherits from a `serve` started with the usual `ulimit -s`.
+        // the byte bound: the tree's depth is named, and nothing walks or
+        // drops it with recursion, so it is read on 8 MiB, the stack a
+        // worker inherits from a `serve` started with the usual `ulimit -s`.
         // Since #518 this reads below the pre-scan (`read`), and `of`
-        // refuses each one way or the other: a pre-scan bound before the
-        // parse, or the depth after it.
+        // refuses each one way or the other: its length or a pre-scan bound
+        // before the parse, or the depth after it. A shape that passes the
+        // depth bound only past the byte bound (`yield`s after commas, two
+        // levels for nine bytes) has no most steps past it: one step past
+        // the bound is refused by its length (#580; 1 MiB held both before).
         for name in DEEP {
             let past = steps_within(name, crate::MAX_DEPTH) + 1;
-            for code in [deep(name, past), deep(name, most_steps(name))] {
+            let most = most_steps(name);
+            let codes = if past <= most {
+                vec![deep(name, past), deep(name, most)]
+            } else {
+                vec![deep(name, past)]
+            };
+            for code in codes {
                 let measured = depth(&code);
                 assert!(measured > crate::MAX_DEPTH, "{name}: {measured}");
                 let read = on_stack(8 * 1024 * 1024, move || {

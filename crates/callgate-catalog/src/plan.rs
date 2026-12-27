@@ -1468,28 +1468,35 @@ mod tests {
         blocks.push_str(&" ".repeat(201));
         blocks.push_str("pass\n");
         assert_eq!(extract(&blocks, &tools), Err(PlanError::TooDeep));
+        // 10,000 sites of `shop.get_order` are past the byte bound (#580),
+        // which refuses them first; below it, the walk's own count.
         let many: String = (0..=MAX_SITES)
             .map(|i| format!("shop.get_order(order='o-{i}')\n"))
             .collect();
-        assert_eq!(extract(&many, &tools), Err(PlanError::TooManySites));
+        assert_eq!(extract(&many, &tools), Err(PlanError::TooManyBytes));
+        assert_eq!(
+            extract_within(&many, &tools, &Bounds::PLAN),
+            Err(PlanError::TooManySites)
+        );
         let enough: String = (0..MAX_SITES)
             .map(|i| format!("shop.get_order(order='o-{i}')\n"))
             .collect();
         assert_eq!(
-            extract(&enough, &tools).map(|p| p.sites.len()),
+            extract_within(&enough, &tools, &Bounds::PLAN).map(|p| p.sites.len()),
             Ok(MAX_SITES)
         );
     }
 
     /// More than [`MAX_NODES`] syntax nodes is an error (finding 11 of the
     /// review of #288): one tuple of that many names, within every other
-    /// bound of the walk. It is past the token bound too (#567), so through
-    /// [`extract`] the scan refuses it before any parse; with the scan's
-    /// bounds raised ([`RAISED`]), the walk's own count refuses it.
+    /// bound of the walk. It is past the byte bound too (#580), so through
+    /// [`extract`] it is refused by its length before any lexer runs; below
+    /// the byte bound with the scan's bounds raised ([`RAISED`]), the
+    /// walk's own count refuses it.
     #[test]
     fn app_001_more_than_max_nodes_is_an_error() {
         let wide = format!("x = ({})\n", "a,".repeat(MAX_NODES + 1));
-        assert_eq!(extract(&wide, &shop()), Err(PlanError::TooManyTokens));
+        assert_eq!(extract(&wide, &shop()), Err(PlanError::TooManyBytes));
         assert_eq!(
             extract_within(&wide, &shop(), &RAISED),
             Err(PlanError::TooLarge)
@@ -1521,10 +1528,13 @@ mod tests {
 
     /// Hostile shapes that would overflow a walk's or a drop's stack
     /// without the chain bound: each is refused, or extracted, and never
-    /// crashes.
+    /// crashes. Some are past the byte bound (#580), which refuses them by
+    /// their length first, so the scan's chain bound and the walk are read
+    /// below it ([`extract_within`] at the plan's bounds).
     #[test]
     fn app_001_deep_trees_never_overflow_the_stack() {
         let tools = shop();
+        let extract = |code: &str, tools: &Tools| extract_within(code, tools, &Bounds::PLAN);
         let unary = format!("x = {}1\n", "-".repeat(MAX_CHAIN + 1));
         assert_eq!(extract(&unary, &tools), Err(PlanError::TooLong));
         let sum = format!("x = 1{}\n", " + 1".repeat(MAX_CHAIN + 1));
@@ -1606,17 +1616,19 @@ mod tests {
         }
     }
 
-    /// D3 (condition 3 of the ruling): a flat list of 20,000 items is not
-    /// deep, so it is not `TooLong` any more: its plan is extracted, in
-    /// bounded time. Each item is an operator (`a + 1`), four tokens with
-    /// its comma, so the script is within the token bound (#567).
+    /// D3 (condition 3 of the ruling): a flat list is not deep, so it is
+    /// not `TooLong` any more: its plan is extracted, in bounded time. Each
+    /// item is an operator (`a+1`), more of them than the chain bound, and
+    /// the list fills the byte bound (#580; 20,000 items of `a + 1` at
+    /// 1 MiB before it).
     #[test]
-    fn app_001_a_flat_list_of_20000_items_is_extracted() {
+    fn app_001_a_flat_list_filling_the_byte_bound_is_extracted() {
         let tools = shop();
-        let flat = format!(
-            "items = [{}]\nshop.refund(order='o-1', amount=len(items))\n",
-            "a + 1, ".repeat(20_000)
-        );
+        let call = "]\nshop.refund(order='o-1', amount=len(items))\n";
+        let items = (callgate_proto::MAX_SCRIPT_BYTES - "items = [".len() - call.len()) / 4;
+        assert!(items > MAX_CHAIN, "{items} items");
+        let flat = format!("items = [{}{call}", "a+1,".repeat(items));
+        assert!(flat.len() <= callgate_proto::MAX_SCRIPT_BYTES);
         assert_eq!(
             callgate_proto::prescan::prescan(&flat, &Bounds::PLAN),
             Ok(())
@@ -1626,7 +1638,7 @@ mod tests {
         let took = began.elapsed();
         assert_eq!(plan.sites.len(), 1, "{:?}", plan.sites);
         assert!(took < std::time::Duration::from_secs(20), "{took:?}");
-        eprintln!("a flat list of 20,000 items: extracted in {took:?}");
+        eprintln!("a flat list of {items} items: extracted in {took:?}");
     }
 
     /// No scan bound: the test hook that reaches the walk's own bound.

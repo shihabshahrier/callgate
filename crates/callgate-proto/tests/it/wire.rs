@@ -492,7 +492,7 @@ fn exe_003_a_past_bound_failure_is_decoded_strictly() {
         (Exceeded::Operators, "operators"),
         (Exceeded::Postfix, "postfix"),
         (Exceeded::Depth, "depth"),
-        (Exceeded::Tokens, "tokens"),
+        (Exceeded::Bytes, "bytes"),
     ] {
         let bound = Bounds::PLAN.of(exceeded);
         for count in [bound + 1, most] {
@@ -516,6 +516,10 @@ fn exe_003_a_past_bound_failure_is_decoded_strictly() {
     }
     let past_most = format!("nesting {}", most + 1);
     let tokens = format!("tokens {}", Bounds::PLAN.of(Exceeded::Tokens));
+    // No script within the byte bound reaches the token bound (#580: at
+    // most `B + B/3 + 4` tokens), so an honest worker never names it.
+    let past_tokens = format!("tokens {}", Bounds::PLAN.of(Exceeded::Tokens) + 1);
+    let bytes = format!("bytes {}", callgate_proto::MAX_SCRIPT_BYTES);
     let past_usize = format!("nesting {}0", usize::MAX);
     let refused = [
         ("nothing", failed("", None, "", None)),
@@ -526,6 +530,11 @@ fn exe_003_a_past_bound_failure_is_decoded_strictly() {
             failed("brackets 201", None, "", None),
         ),
         ("the token bound itself", failed(&tokens, None, "", None)),
+        (
+            "past the token bound, which no script reaches",
+            failed(&past_tokens, None, "", None),
+        ),
+        ("the byte bound itself", failed(&bytes, None, "", None)),
         ("the bound itself", failed("nesting 200", None, "", None)),
         ("under the bound", failed("operators 1", None, "", None)),
         ("a leading zero", failed("nesting 0201", None, "", None)),
@@ -598,44 +607,32 @@ fn exe_003_a_too_deep_failure_names_no_depth_a_script_cannot_have() {
 
 /// #567, criterion 7: the reason for `tree::DEEPEST`. The deepest trees
 /// #567's probe found a token builds, `-` and `[` repeated (one level a
-/// token, and the module and the statement around them), at exactly the
-/// token bound, are past the depth bound, so a worker names their depth,
+/// token, and the module and the statement around them), filling the byte
+/// bound (#580; the token bound before it, which no script within the byte
+/// bound reaches), are past the depth bound, so a worker names their depth,
 /// and within what the wire takes, with room for a shape that builds two
-/// levels a token. Measured on the stack every parsing thread has, which is
-/// sized for scripts of the token bound.
+/// levels a token. Measured on the stack every parsing thread has.
 #[test]
-fn exe_003_the_deepest_trees_at_the_token_bound_are_within_what_the_wire_takes() {
-    use callgate_proto::prescan::{Bounds, Exceeded, prescan};
-    use callgate_proto::{MAX_TOKENS, STACK_BYTES, tree};
+fn exe_003_the_deepest_trees_at_the_byte_bound_are_within_what_the_wire_takes() {
+    use callgate_proto::{MAX_SCRIPT_BYTES, STACK_BYTES, tree};
 
-    let tokens = |most: usize| Bounds {
-        nesting: usize::MAX,
-        operators: usize::MAX,
-        postfix: usize::MAX,
-        depth: usize::MAX,
-        tokens: most,
-    };
-    // The lexer ends brackets left open with two tokens of its own.
     for code in [
-        format!("{}a\n", "-".repeat(MAX_TOKENS - 2)),
-        format!("{}\n", "[".repeat(MAX_TOKENS - 2)),
+        format!("{}a\n", "-".repeat(MAX_SCRIPT_BYTES - 2)),
+        format!("{}\n", "[".repeat(MAX_SCRIPT_BYTES - 1)),
     ] {
-        assert_eq!(prescan(&code, &tokens(MAX_TOKENS)), Ok(()));
-        assert_eq!(
-            prescan(&code, &tokens(MAX_TOKENS - 1)),
-            Err(Exceeded::Tokens),
-            "exactly the token bound"
-        );
+        assert_eq!(code.len(), MAX_SCRIPT_BYTES);
         let depth = std::thread::scope(|scope| {
             std::thread::Builder::new()
                 .stack_size(STACK_BYTES)
-                .spawn_scoped(scope, || tree::depth_of(&code))
+                .spawn_scoped(scope, || {
+                    tree::depth_of(&code).expect("within the byte bound")
+                })
                 .expect("a thread")
                 .join()
                 .expect("measured")
         });
         assert!(
-            depth > tree::MAX_DEPTH && depth <= MAX_TOKENS + 2 && depth <= tree::DEEPEST,
+            depth > tree::MAX_DEPTH && depth <= MAX_SCRIPT_BYTES + 2 && depth <= tree::DEEPEST,
             "{}: {depth}",
             &code[..1]
         );

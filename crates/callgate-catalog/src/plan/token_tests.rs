@@ -5,15 +5,22 @@
 //! scan's counts), and the parser, past the thread's stack, dropped a deep
 //! argument on one of its own 1 MiB segments and ended `serve`.
 //!
-//! These run [`extract`] as the product does: the scan on the caller's
-//! thread, the parse on the plan thread of [`STACK_BYTES`]. A crash ends the
-//! test's process, which fails the test; each waits at most a minute for
-//! its answer, so a hang fails it too.
+//! These run [`extract`] as the product does: the byte check and the scan
+//! on the caller's thread, the parse on the plan thread of [`STACK_BYTES`].
+//! A crash ends the test's process, which fails the test; each waits at
+//! most a minute for its answer, so a hang fails it too.
+//!
+//! Since #580 (the architect's ruling 8110750378, as amended by 8110955972)
+//! the parse rests on the script's byte bound, not on the scan's token
+//! count: no script within 64 KiB reaches `T` tokens, so the repros of
+//! #567 at the sizes it found are refused by their length, and each is
+//! also read at the byte bound. The stack is still sized for `T` tokens,
+//! and the tests of that read below the byte bound ([`extract_within`]).
 
 use std::sync::mpsc;
 use std::time::Duration;
 
-use callgate_proto::prescan::{Bounds, Exceeded, prescan};
+use callgate_proto::prescan::{Bounds, prescan};
 use ruff_python_ast::token::TokenKind;
 use ruff_python_parser::{Mode, lexer};
 
@@ -39,19 +46,6 @@ fn counted(code: &str) -> usize {
     }
 }
 
-/// A script of exactly `n` tokens (`n` at least 3): `a;` pairs, then a
-/// last statement of two tokens (`a`) or three (`-a`), and its line break.
-fn of_tokens(n: usize) -> String {
-    let (pairs, last) = if n.is_multiple_of(2) {
-        ((n - 2) / 2, "a\n")
-    } else {
-        ((n - 3) / 2, "-a\n")
-    };
-    let code = "a;".repeat(pairs) + last;
-    assert_eq!(counted(&code), n, "the script has {n} tokens");
-    code
-}
-
 /// [`extract`] of `code`, answered within [`WAIT`].
 fn extracted(code: String) -> Result<Plan, PlanError> {
     let (sent, answer) = mpsc::channel();
@@ -63,33 +57,23 @@ fn extracted(code: String) -> Result<Plan, PlanError> {
         .expect("the extractor answered within a minute")
 }
 
-/// The plan's words for a script past `T`.
-fn past_t(error: &PlanError) -> bool {
-    error
-        .to_string()
-        .contains(&format!("it has more than {T} tokens"))
-}
-
-/// Criterion 4 of #567: `T` tokens pass the plan's scan and are read;
-/// `T + 1` are refused before any parse, in words of their own.
-#[test]
-fn app_001_a_script_of_t_tokens_is_read_and_one_more_is_refused() {
-    assert_eq!(prescan(&of_tokens(T), &Bounds::PLAN), Ok(()));
-    assert_eq!(
-        prescan(&of_tokens(T + 1), &Bounds::PLAN),
-        Err(Exceeded::Tokens)
-    );
-    assert!(extracted(of_tokens(T)).is_ok(), "T tokens are read");
-    let refused = extracted(of_tokens(T + 1)).expect_err("T + 1 tokens are refused");
-    assert!(past_t(&refused), "{refused}");
+/// `outer` and `inner` as many as fill the byte bound with `shape`, at
+/// `inner` a quarter of `outer`, as in #567's repros.
+fn filling(shape: impl Fn(usize, usize) -> String) -> (usize, usize) {
+    let mut outer = 1;
+    while shape((outer + 1) * 4, outer + 1).len() <= callgate_proto::MAX_SCRIPT_BYTES {
+        outer += 1;
+    }
+    (outer * 4, outer)
 }
 
 /// Criterion 4 of #567, the repro: a `yield` list nests through its commas
 /// past the plan thread's stack, then `f(` takes a second list as its
 /// argument, which the parser drops at `= 1`. At the sizes the issue found
 /// ending the process, in a debug build (20,000 and 5,000) and in a release
-/// one (60,000 and 25,000), the extractor answers: the first, under `T`, is
-/// read and refused by its depth; the second is past `T`.
+/// one (60,000 and 25,000), the script is past the byte bound and refused
+/// by its length (#580). Filling the byte bound, it is read and answered
+/// as a script: by its depth, or by its syntax.
 #[test]
 fn app_001_a_yield_list_around_an_argument_the_parser_drops_is_answered() {
     let shape = |outer: usize, inner: usize| {
@@ -100,31 +84,24 @@ fn app_001_a_yield_list_around_an_argument_the_parser_drops_is_answered() {
         )
     };
     for (outer, inner) in [(20_000, 5_000), (60_000, 25_000)] {
-        let code = shape(outer, inner);
-        assert!(code.len() <= callgate_proto::MAX_SCRIPT_BYTES);
-        let tokens = counted(&code);
-        let answer = extracted(code);
-        if tokens <= T {
-            assert!(
-                matches!(answer, Err(PlanError::TooDeep)),
-                "{outer} and {inner}: {answer:?}"
-            );
-        } else {
-            assert!(
-                answer.as_ref().is_err_and(past_t),
-                "{outer} and {inner}: {answer:?}"
-            );
-        }
+        let answer = extracted(shape(outer, inner));
+        assert_eq!(answer, Err(PlanError::TooManyBytes), "{outer} and {inner}");
     }
+    let (outer, inner) = filling(shape);
+    let answer = extracted(shape(outer, inner));
+    assert!(
+        matches!(answer, Err(PlanError::TooDeep | PlanError::Syntax { .. })),
+        "{outer} and {inner}: {answer:?}"
+    );
 }
 
 /// Criterion 4 of #567, the rewinds: a parenthesized `with` and a `match`
 /// parse their head once, drop what they parsed and parse it again. Here
 /// the head is the repro's shape, a `yield` list around `f(` with an
 /// argument the parser drops, so the drop and the rewind both come after
-/// the outer chain. At the repro's sizes the extractor answers: under `T`
-/// with a refusal of the script (its depth, or its syntax), past `T` in
-/// the words of the token bound.
+/// the outer chain. At the repro's sizes the script is past the byte bound
+/// and refused by its length (#580); filling the byte bound, it is
+/// answered with a refusal of the script (its depth, or its syntax).
 #[test]
 fn app_001_the_rewinds_of_a_with_and_a_match_after_an_outer_chain_are_answered() {
     let lists = |outer: usize, inner: usize| {
@@ -143,22 +120,19 @@ fn app_001_the_rewinds_of_a_with_and_a_match_after_an_outer_chain_are_answered()
     ];
     for (name, shape) in shapes {
         for (outer, inner) in [(20_000, 5_000), (60_000, 25_000)] {
-            let code = shape(&lists(outer, inner));
-            assert!(code.len() <= callgate_proto::MAX_SCRIPT_BYTES);
-            let tokens = counted(&code);
-            let answer = extracted(code);
-            if tokens <= T {
-                assert!(
-                    matches!(answer, Err(PlanError::TooDeep | PlanError::Syntax { .. })),
-                    "{name}, {outer} and {inner}: {answer:?}"
-                );
-            } else {
-                assert!(
-                    answer.as_ref().is_err_and(past_t),
-                    "{name}, {outer} and {inner}: {answer:?}"
-                );
-            }
+            let answer = extracted(shape(&lists(outer, inner)));
+            assert_eq!(
+                answer,
+                Err(PlanError::TooManyBytes),
+                "{name}, {outer} and {inner}"
+            );
         }
+        let (outer, inner) = filling(|outer, inner| shape(&lists(outer, inner)));
+        let answer = extracted(shape(&lists(outer, inner)));
+        assert!(
+            matches!(answer, Err(PlanError::TooDeep | PlanError::Syntax { .. })),
+            "{name}, {outer} and {inner}: {answer:?}"
+        );
     }
 }
 
@@ -215,13 +189,12 @@ fn app_001_a_tree_just_under_the_depth_bound_is_parsed_walked_and_dropped_on_the
 }
 
 /// Criterion 4 of #567: the repro with a chain of `lambda`s as the outer
-/// chain. At the issue's sizes (20,000 and 5,000; 60,000 and 25,000) the
-/// scan's operator count refuses the chain before any parse. With as many
-/// lambdas as it passes (9,000), the script reaches the parser: under `T`
-/// (5,000 inside) the inner list is dropped where the parser finds `= 1`,
-/// and the answer is its syntax error; past `T` (30,000 inside) the script
-/// is refused before the parse. Each answer is the scan's refusal, or the
-/// parser's, and comes back.
+/// chain. At the issue's sizes (20,000 and 5,000; 60,000 and 25,000), and
+/// with the 9,000 lambdas the scan's operator count passes, the script is
+/// past the byte bound and refused by its length (#580). Filling the byte
+/// bound, the scan passes the chain and the script reaches the parser: the
+/// inner list is dropped where the parser finds `= 1`, and the answer is
+/// its syntax error, which comes back.
 #[test]
 fn app_001_a_lambda_chain_around_an_argument_the_parser_drops_is_answered() {
     let shape = |outer: usize, inner: usize| {
@@ -231,38 +204,27 @@ fn app_001_a_lambda_chain_around_an_argument_the_parser_drops_is_answered() {
             "yield 1, ".repeat(inner)
         )
     };
-    assert_eq!(
-        prescan(&shape(9_000, 5_000), &Bounds::PLAN),
-        Ok(()),
-        "the parser is reached"
-    );
-    assert_eq!(
-        prescan(&shape(9_000, 30_000), &Bounds::PLAN),
-        Err(Exceeded::Tokens),
-        "past T"
-    );
     for (outer, inner) in [
         (20_000, 5_000),
         (60_000, 25_000),
         (9_000, 5_000),
         (9_000, 30_000),
     ] {
-        let code = shape(outer, inner);
-        assert!(code.len() <= callgate_proto::MAX_SCRIPT_BYTES);
-        let scanned = prescan(&code, &Bounds::PLAN);
-        let answer = extracted(code);
-        match scanned {
-            Err(exceeded) => assert_eq!(
-                answer,
-                Err(PlanError::past(exceeded)),
-                "{outer} and {inner}"
-            ),
-            Ok(()) => assert!(
-                matches!(answer, Err(PlanError::Syntax { .. })),
-                "{outer} and {inner}: {answer:?}"
-            ),
-        }
+        let answer = extracted(shape(outer, inner));
+        assert_eq!(answer, Err(PlanError::TooManyBytes), "{outer} and {inner}");
     }
+    let (outer, inner) = filling(shape);
+    let code = shape(outer, inner);
+    assert_eq!(
+        prescan(&code, &Bounds::PLAN),
+        Ok(()),
+        "the parser is reached"
+    );
+    let answer = extracted(code);
+    assert!(
+        matches!(answer, Err(PlanError::Syntax { .. })),
+        "{outer} and {inner}: {answer:?}"
+    );
 }
 
 /// [`extract_within`] of `code` with only the token bound `T`, answered

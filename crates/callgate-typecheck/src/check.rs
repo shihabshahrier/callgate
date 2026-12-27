@@ -1198,9 +1198,8 @@ mod tests {
     /// relative form of #541: the work per diagnostic does not grow with
     /// its column. A line of `a;` yields a diagnostic per statement, none
     /// at a call site; the control is the same statements one to a line.
-    /// Each script is sized to the type check's token bound, just under
-    /// 100 KiB: 99,998 tokens on one line and 99,997 over lines, within two
-    /// statements of the bound.
+    /// Each script fills the byte bound, 64 KiB (#580; before it, the type
+    /// check's token bound, just under 100 KiB), within a statement of it.
     ///
     /// Both are checked in this process, three times each and in turn, by a
     /// new checker each time, so no check is answered from an earlier one.
@@ -1211,14 +1210,14 @@ mod tests {
     /// `callgate`'s `exe_005_a_checker_that_hangs_on_every_script_costs_each_its_budget`.
     #[test]
     fn exe_005_a_diagnostic_on_one_long_line_costs_what_it_costs_on_a_line_of_its_own() {
-        // The head is 15 tokens, and each statement two; the last line's end
-        // is one more on one line, and a blank line counts none over lines.
+        // Each statement is two bytes, `a;` or `a` and its line break.
         let head = "x = repo.list_issues(owner=\"acme\", repo=\"docs\")\n";
         let bound = Bounds::TYPE_CHECK;
-        let script =
-            |statement: &str| format!("{head}{}\n", statement.repeat((bound.tokens - 17) / 2));
+        let statements = (callgate_proto::MAX_SCRIPT_BYTES - head.len() - 1) / 2;
+        let script = |statement: &str| format!("{head}{}\n", statement.repeat(statements));
         let (one_line, lines) = (script("a;"), script("a\n"));
         for script in [&one_line, &lines] {
+            assert!(script.len() <= callgate_proto::MAX_SCRIPT_BYTES);
             assert_eq!(prescan(script, &bound), Ok(()));
         }
         let check = |script: &str| {
@@ -1762,7 +1761,9 @@ mod tests {
     /// argument is found. On the checker's own stack, with no abort.
     #[test]
     fn exe_005_a_stub_section_past_the_bounds_is_left_out_and_the_others_checked() {
-        let mib = callgate_proto::MAX_SCRIPT_BYTES;
+        // A section is no script and has no byte bound (the architect's
+        // amendment 8110955972 on #580): its lines stay at 1 MiB.
+        let mib = 1 << 20;
         let union = (0..4_090)
             .map(|n| format!("Literal[\"v{n}\"]"))
             .collect::<Vec<_>>()
@@ -1973,9 +1974,10 @@ mod tests {
         })
     }
 
-    /// The depth of `source`'s tree, as the checker measures it.
+    /// The depth of `source`'s tree, as the checker measures it: a script
+    /// within the byte bound.
     fn depth(source: &str) -> usize {
-        callgate_proto::tree::depth_of(source)
+        callgate_proto::tree::depth_of(source).expect("within the byte bound")
     }
 
     /// What the checker answers `script` by its bounds: not checked when
@@ -1994,7 +1996,7 @@ mod tests {
     }
 
     /// The most `step`s after `head` the scan lets one line have, up to a
-    /// line of 1 MiB.
+    /// line at the byte bound.
     fn most_the_scan_passes(head: &str, step: &str) -> usize {
         let line = |n: usize| format!("{head}{}\n", step.repeat(n));
         let mut high = (callgate_proto::MAX_SCRIPT_BYTES - head.len() - 1) / step.len();
@@ -2039,23 +2041,23 @@ mod tests {
     /// Run in the debug and the release profile, under `timeout`.
     #[test]
     fn exe_005_the_four_shapes_are_answered_by_their_bounds_at_the_largest_script() {
-        let mib = callgate_proto::MAX_SCRIPT_BYTES;
+        let bound = callgate_proto::MAX_SCRIPT_BYTES;
         let mut wrong = Vec::new();
         for (shape, head, step) in SHAPES {
             let one_line = format!(
                 "{head}{}\n",
-                step.repeat((mib - head.len() - 1) / step.len())
+                step.repeat((bound - head.len() - 1) / step.len())
             );
             let short = format!("{head}{}\n", step.repeat(most_the_scan_passes(head, step)));
-            let lines = short.repeat(mib / short.len());
+            let lines = short.repeat(bound / short.len());
             let past = format!("{head}{}\n", step.repeat(past_the_bound(head, step)));
             for (size, script) in [
-                ("1 MiB, one line", one_line),
-                ("1 MiB of the longest lines the scan passes", lines),
+                ("the byte bound, one line", one_line),
+                ("the byte bound of the longest lines the scan passes", lines),
                 ("just past the depth bound", past),
             ] {
                 assert!(
-                    script.len() <= mib,
+                    script.len() <= bound,
                     "{shape}, {size}: {} bytes",
                     script.len()
                 );
@@ -2159,30 +2161,20 @@ mod tests {
 
     // --- the ruling on the 1 MiB finding: the type check's token bound ----------------------
 
-    /// `head`, of `head_tokens` tokens, then `pass` statements to `n`
-    /// tokens in all, two tokens each; an odd rest ends with `-a`, three.
-    fn filled(head: &str, head_tokens: usize, n: usize) -> String {
-        let rest = n - head_tokens;
-        let tail = if rest.is_multiple_of(2) {
-            "pass\n".repeat(rest / 2)
-        } else {
-            format!("{}-a\n", "pass\n".repeat((rest - 3) / 2))
-        };
-        format!("{head}{tail}")
-    }
-
-    /// A script at the token bound is checked: `repo`'s wrong argument on
-    /// its first line is found. One token more and it is not checked, as
-    /// `bounds`. On the checker's own stack.
+    /// A script at the byte bound is checked: `repo`'s wrong argument on
+    /// its first line is found. One byte more and it is not checked, as
+    /// `bounds`, before any lexer runs (#580; before it, the token bound,
+    /// which a server's stub section still has: a section past it is left
+    /// out, below). On the checker's own stack.
     #[test]
-    fn exe_005_a_script_at_the_token_bound_is_checked_and_one_token_more_is_not() {
-        use callgate_proto::prescan::Exceeded;
-        // `repo`, `.`, `count`, `(`, `limit`, `=`, `'7'`, `)` and the end.
+    fn exe_005_a_script_at_the_byte_bound_is_checked_and_one_byte_more_is_not() {
         let head = "repo.count(limit='7')\n";
-        let bound = Bounds::TYPE_CHECK.tokens;
-        let (at, past) = (filled(head, 9, bound), filled(head, 9, bound + 1));
-        assert_eq!(prescan(&at, &Bounds::TYPE_CHECK), Ok(()));
-        assert_eq!(prescan(&past, &Bounds::TYPE_CHECK), Err(Exceeded::Tokens));
+        let bound = callgate_proto::MAX_SCRIPT_BYTES;
+        let passes = (bound - head.len()) / "pass\n".len();
+        let rest = bound - head.len() - passes * "pass\n".len();
+        let at = format!("{head}{}{}", "pass\n".repeat(passes), "\n".repeat(rest));
+        assert_eq!(at.len(), bound);
+        let past = format!("{at}\n");
         let (at, past) = on_the_checkers_stack(|| {
             let mut checker = Checker::default();
             (
@@ -2244,10 +2236,12 @@ mod tests {
 
     /// The named case of the ruling: 1 MiB of `a` statements, whose check
     /// held about 2.3 GB, past the checker's address space, is not checked, as
-    /// `bounds`, and nothing parses it.
+    /// `bounds`, and nothing parses it. Since #580 it is past the byte bound,
+    /// refused by its length before any lexer runs (the token bound refused
+    /// it before).
     #[test]
     fn exe_005_a_1_mib_script_of_short_statements_is_not_checked() {
-        let script = "a\n".repeat(callgate_proto::MAX_SCRIPT_BYTES / 2);
+        let script = "a\n".repeat(1 << 19);
         let answer = on_the_checkers_stack(|| Checker::default().check(&request(&script, STUBS)));
         assert!(
             matches!(
