@@ -1041,16 +1041,20 @@ async fn app_001_a_script_the_parser_refuses_or_that_passes_a_bound_is_a_script_
     let setup = Setup::new("");
     let (child, client) = setup.serve(&[]).await;
     let mut wrong = Vec::new();
-    for (case, code) in [
+    // 10,001 sites of `shop.get_order` are past the byte bound (#580), so
+    // the host refuses them by their length first; the walk's own bound is
+    // held below it (`callgate-catalog`'s `app_001_bounds_and_refusals_are_errors`).
+    for (case, code, expected) in [
         (
             "unparseable",
             "shop.refund(order='o-1', amount=5\nprint(\n".to_owned(),
+            "script_error",
         ),
-        ("nesting over 200", deep),
-        ("over 10,000 sites", many),
+        ("nesting over 200", deep, "script_error"),
+        ("over 10,000 sites", many, "limit_exceeded"),
     ] {
         let answer = run(&client, &code).await;
-        if answer["structuredContent"]["code"] != "script_error" {
+        if answer["structuredContent"]["code"] != expected {
             wrong.push(format!(
                 "{case}: {}",
                 answer.to_string().chars().take(400).collect::<String>()
@@ -1070,11 +1074,19 @@ async fn app_001_a_script_the_parser_refuses_or_that_passes_a_bound_is_a_script_
 /// worker's names the depth it measured. Both runs end in the journal the
 /// same way, `failed` with code `script_error` and no `failure`, `output`
 /// or `limit`, so `runs show` reads them alike. A script after each runs.
+///
+/// Within the byte bound (#580) the scan's own counts refuse every valid
+/// script that deep first, and the worker then names no depth. Behind the
+/// reviewer's prefix (8110535021) the scan reads one string to the end,
+/// so a chain of unary `-` reaches the parse on both paths and its depth
+/// is measured. Before #580 this was 5,600 steps of `1 or 1 and 1 <
+/// lambda: `, 128,806 bytes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn exe_003_a_script_past_the_depth_bound_ends_alike_with_or_without_a_plan() {
-    // 5,600 steps of four levels each (`or`, `and`, `<` and the lambda):
-    // valid Python about 22,400 levels deep, past `MAX_DEPTH`, 22,000.
-    let code = format!("x = {}1\n", "1 or 1 and 1 < lambda: ".repeat(5_600));
+    // 22,100 levels of unary `-` under the prefix's few: past `MAX_DEPTH`,
+    // 22,000, and within 23,000.
+    let code = format!("x = f\"\"\"{{\"\"\"\ny = {}1\n", "-".repeat(22_100));
+    assert!(code.len() <= callgate_proto::MAX_SCRIPT_BYTES);
     let mut ends = Vec::new();
     for (path, setup) in [
         ("the plan", Setup::new("")),
@@ -1144,20 +1156,23 @@ async fn exe_003_a_script_past_the_depth_bound_ends_alike_with_or_without_a_plan
 }
 
 /// Test b of the architect's comment 8045485017 on #251 (#486): scripts
-/// of at most 1 MiB, the largest `execute_code` takes, whose syntax-error
-/// trees are as deep as the scan lets a line be long, parsed and measured
-/// on `serve`'s own plan thread. The shapes: attributes with no name
-/// (`a.. ..`, `a.().()`, `a.[0].[0]`), yields after commas, closers of
-/// another kind (`f(],f(]`), and `or`, `and` and `<` under lambdas, as
-/// lines of as many steps as the scan passes, and the last as one line
-/// just past the depth bound of 22,000. Each answer is a `script_error`,
-/// `serve` does not abort, and a script after them runs.
+/// filling the byte bound, the largest `execute_code` takes (64 KiB since
+/// #580, 1 MiB before), whose syntax-error trees are as deep as the scan
+/// lets a line be long, parsed and measured on `serve`'s own plan thread.
+/// The shapes: attributes with no name (`a.. ..`, `a.().()`, `a.[0].[0]`),
+/// yields after commas, closers of another kind (`f(],f(]`), and `or`,
+/// `and` and `<` under lambdas, as lines of as many steps as the scan
+/// passes, or as fit in the byte bound, and one line just past the depth
+/// bound of 22,000. Each answer is a `script_error`, `serve` does not
+/// abort, and a script after them runs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_001_a_script_whose_tree_is_too_deep_is_a_script_error_and_serve_lives_on() {
-    const MIB: usize = 1024 * 1024;
+    const BOUND: usize = callgate_proto::MAX_SCRIPT_BYTES;
+    // Lines of `steps` steps, or of as many as fit in the byte bound.
     let lines = |head: &str, step: &str, steps: usize| {
+        let steps = steps.min((BOUND - head.len() - 1) / step.len());
         let line = format!("{head}{}\n", step.repeat(steps));
-        line.repeat(MIB / line.len())
+        line.repeat(BOUND / line.len())
     };
     // The step counts are fixed numbers, and two bounds make each row what
     // its name says (point 3 of the tester's read of #494, 8054744989).
@@ -1169,10 +1184,14 @@ async fn app_001_a_script_whose_tree_is_too_deep_is_a_script_error_and_serve_liv
     //   after the first. `f(],` is one `(`. `1 or 1 and 1 < lambda: ` is
     //   one `lambda`, as `or`, `and` and `<` do not count. If `MAX_CHAIN`
     //   moves, these are no longer the longest lines the scan passes.
-    // - The last row is one line of 5,600 steps, four levels each (`or`,
-    //   `and`, `<` and the lambda), about 22,400 deep: just past
-    //   `MAX_DEPTH`, 22,000. If `MAX_DEPTH` moves past it, the row is no
-    //   longer past the bound.
+    //   At the byte bound, a line of yields or of lambdas at the line
+    //   bound does not fit (90,000 and 230,000 bytes): those rows are one
+    //   line of as many steps as fit.
+    // - The last row is one line of 22,100 unary `-` behind the reviewer's
+    //   prefix (8110535021), which hides it from the scan: just past
+    //   `MAX_DEPTH`, 22,000. Before #580 it was 5,600 steps of four levels
+    //   each (`or`, `and`, `<` and the lambda), 128,806 bytes. If
+    //   `MAX_DEPTH` moves past it, the row is no longer past the bound.
     let shapes = [
         ("attributes with no name", lines("x = a", ".. ", 5_000)),
         (
@@ -1193,15 +1212,19 @@ async fn app_001_a_script_whose_tree_is_too_deep_is_a_script_error_and_serve_liv
             lines("x = ", "1 or 1 and 1 < lambda: ", 10_000),
         ),
         (
-            "or, and and < under lambdas, past the bound",
-            format!("x = {}1\n", "1 or 1 and 1 < lambda: ".repeat(5_600)),
+            "a unary chain behind the reviewer's prefix, past the bound",
+            format!("x = f\"\"\"{{\"\"\"\ny = {}1\n", "-".repeat(22_100)),
         ),
     ];
     let setup = Setup::new("");
     let (mut child, client) = setup.serve(&[]).await;
     let mut wrong = Vec::new();
     for (shape, code) in shapes {
-        assert!(code.len() <= MIB, "{shape}: {} bytes", code.len());
+        assert!(
+            !code.is_empty() && code.len() <= BOUND,
+            "{shape}: {} bytes",
+            code.len()
+        );
         let answer = run(&client, &code).await;
         if answer["structuredContent"]["code"] != "script_error" {
             wrong.push(format!(
@@ -2642,15 +2665,16 @@ fn made_by_callgate(root: &Path) -> Vec<String> {
 }
 
 /// #567, criterion 4, through `callgate serve` and a real worker: a script
-/// under the size limit whose parse ended the process that parsed it. A
-/// `yield` list nests through its commas past the parser's stack, then the
-/// parser drops a deep argument on one of its own segments. With a channel
-/// the plan's extractor parses it in `serve`; with none the worker does.
-/// Both answer `script_error`, and neither dies: the next script is
-/// answered by the same `serve`, on the same worker (one in the pool, and
-/// no scratch directory of a replacement). At the debug build's sizes the
-/// script is under `T` and refused by its depth; at the release build's it
-/// is past `T`.
+/// whose parse ended the process that parsed it. A `yield` list nests
+/// through its commas past the parser's stack, then the parser drops a
+/// deep argument on one of its own segments. With a channel the plan's
+/// extractor parses it in `serve`; with none the worker does. Neither
+/// dies: the next script is answered by the same `serve`, on the same
+/// worker (one in the pool, and no scratch directory of a replacement).
+/// At the sizes #567 found, in a debug build and in a release one, the
+/// script is past the byte bound and refused by its length (#580; refused
+/// by its depth, and past `T`, before it). Filling the byte bound it is
+/// parsed, and answered `script_error`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn app_001_a_script_that_ended_its_parser_is_refused_and_serve_and_its_worker_go_on() {
     let shape = |outer: usize, inner: usize| {
@@ -2660,15 +2684,32 @@ async fn app_001_a_script_that_ended_its_parser_is_refused_and_serve_and_its_wor
             "yield 1, ".repeat(inner)
         )
     };
+    let mut inner = 1;
+    while shape((inner + 1) * 4, inner + 1).len() <= callgate_proto::MAX_SCRIPT_BYTES {
+        inner += 1;
+    }
+    let too_long = format!("more than the {} bytes", callgate_proto::MAX_SCRIPT_BYTES);
     let shapes = [
-        ("under T", shape(20_000, 5_000), "it nests too deep"),
         (
-            "past T",
+            "the debug build's sizes",
+            shape(20_000, 5_000),
+            "limit_exceeded",
+            too_long.as_str(),
+        ),
+        (
+            "the release build's sizes",
             shape(60_000, 25_000),
-            "it has more than 100000 tokens",
+            "limit_exceeded",
+            too_long.as_str(),
+        ),
+        (
+            "filling the byte bound",
+            shape(inner * 4, inner),
+            "script_error",
+            "",
         ),
     ];
-    for (size, code, words) in &shapes {
+    for (size, code, expected, words) in &shapes {
         for (path, approvals) in [
             (
                 "the plan",
@@ -2684,14 +2725,11 @@ async fn app_001_a_script_that_ended_its_parser_is_refused_and_serve_and_its_wor
             let workers = made_by_callgate(setup.path());
             let answer = run(&client, code).await;
             assert_eq!(
-                answer["structuredContent"]["code"], "script_error",
+                answer["structuredContent"]["code"], *expected,
                 "{at}: {answer}"
             );
             let text = answer["content"][0]["text"].as_str().expect("text");
-            assert!(
-                text.starts_with("script_error: The script was not run: ") && text.contains(words),
-                "{at}: {text}"
-            );
+            assert!(text.contains(words), "{at}: {text}");
             let after = run(&client, "print('still here')\n").await;
             assert!(after.to_string().contains("still here"), "{at}: {after}");
             assert!(

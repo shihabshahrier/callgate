@@ -379,8 +379,6 @@ impl Session {
             Refused::TooDeep
         } else if words == TOO_LONG_WORDS {
             Refused::TooLong
-        } else if words == TOO_MANY_TOKENS_WORDS {
-            Refused::TooManyTokens
         } else {
             let depth = words
                 .strip_prefix("it nests too deep: its syntax tree is ")
@@ -1317,17 +1315,12 @@ enum Refused {
     /// The pre-scan refused it before the parse, for a chain: the plan's
     /// `TooLong`.
     TooLong,
-    /// The pre-scan refused it before the parse, for its tokens: the plan's
-    /// `TooManyTokens` (#567).
-    TooManyTokens,
 }
 
-/// The plan's words for `TooDeep`, `TooLong` and `TooManyTokens`
-/// (`PlanError`'s `Display`).
+/// The plan's words for `TooDeep` and `TooLong` (`PlanError`'s `Display`).
 const TOO_DEEP_WORDS: &str = "it nests too deep: more than 200 levels of brackets and blocks, \
                               or a syntax tree more than 22000 levels deep";
 const TOO_LONG_WORDS: &str = "one of its statements chains more than 10000 operators";
-const TOO_MANY_TOKENS_WORDS: &str = "it has more than 100000 tokens";
 
 /// How the pre-scan, at the plan's bounds, refuses shape `name` at `n`
 /// steps, if it does: what the worker answers before it parses (#518).
@@ -1337,12 +1330,17 @@ fn pre_scan(name: &str, n: usize) -> Option<Refused> {
         Ok(()) => None,
         Err(Exceeded::Nesting | Exceeded::Depth) => Some(Refused::TooDeep),
         Err(Exceeded::Operators | Exceeded::Postfix) => Some(Refused::TooLong),
-        Err(Exceeded::Tokens) => Some(Refused::TooManyTokens),
+        // No script within the byte bound has the tokens to reach the
+        // scan's token bound, and the scan never answers the byte bound
+        // (the architect's ruling 8110750378 on #580, as amended).
+        Err(Exceeded::Tokens | Exceeded::Bytes) => {
+            unreachable!("{name} at {n} steps: refused for its tokens or its bytes")
+        }
     }
 }
 
-/// The most steps of `name`, within 1 MiB, that the pre-scan passes: the
-/// most the plan, and now the worker, read (#518).
+/// The most steps of `name`, within the byte bound, that the pre-scan
+/// passes: the most the plan, and now the worker, read (#518).
 fn most_passed(name: &str) -> usize {
     let (mut low, mut high) = (0, most_steps(name));
     while low < high {
@@ -1356,7 +1354,31 @@ fn most_passed(name: &str) -> usize {
     low
 }
 
-/// The most steps of `name` that fit in 1 MiB.
+/// Whether shape `name` reaches a bound within the byte bound: the
+/// pre-scan refuses its most steps, or their tree, measured, is deeper
+/// than `MAX_DEPTH`. Since #580 (64 KiB; 1 MiB before) a shape may not:
+/// `yield`s after commas, which the scan undercounts, build about two
+/// levels for nine bytes, so their most steps run as a script and fail as
+/// one.
+fn reaches_a_bound(name: &str) -> bool {
+    let most = most_steps(name);
+    if pre_scan(name, most).is_some() {
+        return true;
+    }
+    let code = deep_script(name, most);
+    let depth = std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .stack_size(callgate_proto::STACK_BYTES)
+            .spawn_scoped(scope, || callgate_proto::tree::depth_of(&code))
+            .expect("a thread")
+            .join()
+            .expect("measured")
+    });
+    depth.expect("within the byte bound") > callgate_worker::MAX_DEPTH
+}
+
+/// The most steps of `name` that fit in the byte bound (64 KiB since
+/// #580; 1 MiB before).
 fn most_steps(name: &str) -> usize {
     let (mut low, mut high) = (1, callgate_proto::MAX_SCRIPT_BYTES);
     while low < high {
@@ -1373,13 +1395,14 @@ fn most_steps(name: &str) -> usize {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn exe_003_a_deep_script_ends_as_an_error_and_the_worker_pool_lives_on() {
     // #495: each shape of step 1's table through `execute_code`, with no
-    // approval channel, so no plan reads it first and every script up to
-    // 1 MiB reaches the worker:
-    // - the most steps that fit in 1 MiB: refused. Since #518 the worker
+    // approval channel, so no plan reads it first and every script within
+    // the byte bound reaches the worker:
+    // - the most steps that fit in the byte bound: refused. Since #518 the worker
     //   pre-scans first, so a shape the pre-scan refuses is answered in the
     //   plan's words for the bound, and one it passes (the error-recovery
     //   shapes the scan cannot count) names the depth measured after the
-    //   parse;
+    //   parse. A shape that reaches no bound within the byte bound
+    //   ([`reaches_a_bound`]) runs, and fails as a script;
     // - the six valid shapes at the most steps the pre-scan passes
     //   ([`most_passed`]): answered without a kill (in debug, five of them
     //   killed the worker on main at the plan's most);
@@ -1397,9 +1420,13 @@ async fn exe_003_a_deep_script_ends_as_an_error_and_the_worker_pool_lives_on() {
     for name in DEEP_SHAPES {
         let most = most_steps(name);
         let named = session.deep(name, most).await;
+        if !reaches_a_bound(name) {
+            assert_eq!(named, None, "{name} at the byte bound");
+            continue;
+        }
         match pre_scan(name, most) {
-            Some(refused) => assert_eq!(named, Some(refused), "{name} at 1 MiB"),
-            None => assert!(past(named), "{name} at 1 MiB names {named:?}"),
+            Some(refused) => assert_eq!(named, Some(refused), "{name} at the byte bound"),
+            None => assert!(past(named), "{name} at the byte bound names {named:?}"),
         }
         // Each step adds a level at least, so the bound is within
         // `MAX_DEPTH` + 1 steps.
@@ -1466,7 +1493,9 @@ async fn exe_003_a_deep_script_ends_as_an_error_whatever_stack_serve_was_given()
     let session = setup.serve_in(None, Some(1024)).await;
     session.good("print('warm')", "warm").await;
     for name in PLANNED {
-        let near = if name == "calls" { 10_000 } else { 20_000 };
+        // Within the byte bound: since #580 a longer script is refused by
+        // its length, before any worker.
+        let near = (if name == "calls" { 10_000 } else { 20_000 }).min(most_steps(name));
         for steps in [most_passed(name), near] {
             // Since #518, past the pre-scan's bounds the worker refuses
             // before the parse, in the plan's words; within them it runs
@@ -1479,9 +1508,10 @@ async fn exe_003_a_deep_script_ends_as_an_error_whatever_stack_serve_was_given()
         }
     }
     for name in DEEP_SHAPES {
-        assert!(
+        assert_eq!(
             session.deep(name, most_steps(name)).await.is_some(),
-            "{name} at 1 MiB"
+            reaches_a_bound(name),
+            "{name} at the byte bound"
         );
     }
     session.good("print('next')", "next").await;

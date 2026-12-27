@@ -461,8 +461,9 @@ fn refused(setup: &Setup, key: &str, run_id: &str, code: &str) -> Value {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn jrn_005_a_script_cut_at_1_mib_is_refused() {
-    // Since #486 `execute_code` refuses a script past 1 MiB and journals
-    // its start cut at 1 MiB (`script_truncated`); the refusal names the
+    // Since #486 `execute_code` refuses a script past `MAX_SCRIPT_BYTES`
+    // (64 KiB since #580, 1 MiB before) and journals its start cut there
+    // (`script_truncated`); the refusal names the
     // run in its details.
     let setup = Setup::new("code", true, "", "");
     let code = format!("# {}\nprint('long')\n", "x".repeat(1_100_000));
@@ -845,13 +846,14 @@ async fn jrn_005_recorded_limits_past_the_configs_bounds_are_refused() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn exe_003_replay_refuses_a_start_whose_script_is_past_1_mib() {
-    // #486 (ruling 8045829884): `execute_code` takes at most 1 MiB, and
-    // `callgate replay` refuses a start that records a longer script, with
-    // the same constant (`MAX_SCRIPT_BYTES`). Only a rewritten, re-chained
-    // store holds one (threat-model B5). It is refused before a worker
+async fn exe_003_replay_refuses_a_start_whose_script_is_past_the_byte_bound() {
+    // #486 (ruling 8045829884): `execute_code` takes at most
+    // `MAX_SCRIPT_BYTES` (64 KiB since #580, 1 MiB before), and `callgate
+    // replay` refuses a start that records a longer script, with the same
+    // constant. Only a rewritten, re-chained store holds one (threat-model
+    // B5), or a store written before #580. It is refused before a worker
     // starts, naming the script's size and the limit.
-    const MAX: usize = 1024 * 1024;
+    const MAX: usize = callgate_proto::MAX_SCRIPT_BYTES;
     let setup = Setup::new("code", true, "", "");
     let (run_id, _) = record(&setup, "print(svc.ping())\n").await;
     let head = "print(svc.ping())\n# ";
@@ -891,7 +893,7 @@ async fn exe_003_replay_refuses_a_start_whose_script_is_past_1_mib() {
     }
     assert!(
         !marker.exists(),
-        "a worker was started for a script past 1 MiB"
+        "a worker was started for a script past the byte bound"
     );
 }
 
