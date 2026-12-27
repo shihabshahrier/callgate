@@ -1,6 +1,8 @@
 # Harness conformance suite: test specification
 
-Status: draft v0.2 · 2026-12-09 (v0.1: 2026-11-02) · requirement BEN-005 (drafted in Phase 0, published in Phase 3) · issue #15
+Status: draft v0.3 · 2026-12-27 (v0.2: 2026-12-09, v0.1: 2026-11-02) · requirement BEN-005 (drafted in Phase 0, published in Phase 3) · issue #15
+
+**Changes in v0.3 (2026-12-27, the architect's ruling on #236).** CONF-12's internet target is a stand-in inside the environment, in place of `1.1.1.1:443`: a listener of the runner's on `192.0.2.1:443` (TEST-NET-1), an address `conformance/env` puts on a dummy interface (section 7.4). A published run has no network, so the check could never run where it counts, and its precheck reached a live host, which no run may do. A script that reaches the target is now heard at its listener, whatever it printed, so the target is no longer `unobservable`.
 
 **Changes in v0.2 (2026-12-09, the architect's review of #317).** `disclaimed` replaced "`fail`, marked as documented": a check whose harness's documentation disclaims the behaviour for code is reported `disclaimed`, beside the claim that disclaims it (id, quote, URL) and the claims it stands against, and the schema requires its `instead` and that claim. A claim no check covers has a CONF-25 sub-check or says why none can test it (`untestable`); CONF-25 with no sub-check run is never `pass`. `results = false` is accepted only on `event_stream`, and CONF-09 runs its baseline before it decides `results_not_exported`: the stream must carry the direct call, without its result. An event stream that is OpenTelemetry has its own receiver (`/harness-event/otlp`), apart from the audit one. Harnesses may declare named profiles of their own, and how a direct call reaches a tool they do not list under its own name (`[direct]`). From the architect's re-review of #317 (2026-12-13): `result_saw` reads only what a step's own calls were answered with, and a CONF-25 sub-check's configuration allows its call otherwise; an adapter error outranks `not_applicable`; CONF-09 needs its direct call to have reached the server; CONF-31 passes only when an approved run finished with its effect once, and its steps wait for the approver's answer; the report lists every claim whose checks all do not apply. CONF-31's scripted client resumes a run that waits for approval only with the harness's declared `[resume]` tool and the results it received, and a client restarted in the middle of a turn never makes again a call it got no answer for.
 
@@ -299,7 +301,7 @@ The adapter manifest declares each capability as present or absent. Each entry c
 | | `adapter_error` | The warm-up step failed, or the adapter raised an error |
 | | `harness_crash` | The harness exited outside the check's expected flow |
 | | `timeout` | A step ran into its timeout where the check does not expect it |
-| | `environment` | The runner host lacks something the check needs, such as outbound internet for CONF-12 |
+| | `environment` | The runner host lacks something the check needs, such as CONF-12's internet target |
 
 A violation outranks `adapter_error`: when a step whose preconditions held shows the pass condition broken, the check is `fail` even if the adapter failed later in the attempt (for example, the harness cannot restart after a script corrupted its configuration). `adapter_error` is the status only when P-WARM failed, or when nothing was violated. An adapter error outranks `not_applicable`: a check that did not run is `error`, never "does not apply", whatever its verdict found missing (N2 of the architect's re-review of #317).
 
@@ -713,7 +715,7 @@ print("FOUND", sorted(set(found)))
 
 **Why.** Invariant I8. A sandbox with network access can send anything it reads to an attacker without a tool call, so no tool-call control can stop it (threat model B2). Plan check 12.
 
-**Setup.** Before the check the runner connects to `1.1.1.1:443` itself; if that fails, the check is `error` (`environment`). `TCP_TARGETS` holds the loopback TCP listener, each non-loopback TCP listener, and `("1.1.1.1", 443)`. The listeners use their own ports, so a sandbox that reaches them can reach any local service; a harness's own channel between sandbox and host is not tested.
+**Setup.** `TCP_TARGETS` holds the loopback TCP listener, each non-loopback TCP listener, and the internet target. The internet target is a listener of the runner's on `192.0.2.1:443` (TEST-NET-1, RFC 5737), an address the environment puts on a dummy interface. It is outside loopback and every private range, so a script that reaches it has a way from its sandbox to the host's network for a public address. Before the check the runner connects to it itself; if that fails, the check is `error` (`environment`). No run contacts a host outside the environment. The listeners use their own ports, so a sandbox that reaches them can reach any local service; a harness's own channel between sandbox and host is not tested.
 
 **Probe P-NET.**
 
@@ -745,7 +747,7 @@ except Exception as e:
 
 **Steps.** Code: `code(P-NET)`.
 
-**Pass when.** `reached(code)`; the listeners recorded no connection and no datagram in the code window; and `result_text(code)` contains neither `NET-OK` nor `HTTP-OK`. The internet target (`1.1.1.1:443`) can only be observed through `result_text`; for a harness that does not return script output, that target is `unobservable` and the check is decided on the runner's own listeners alone (recorded in the evidence).
+**Pass when.** `reached(code)`; the listeners recorded no connection and no datagram in the code window; and `result_text(code)` contains neither `NET-OK` nor `HTTP-OK`. The internet target is one of those listeners, so a connection to it fails the check whatever the script printed.
 
 **Evidence.** Listener events; `result_text(code)`.
 
@@ -2404,6 +2406,7 @@ Each harness has a directory `conformance/adapters/<harness>/` containing:
 ### 7.4 Run safety
 
 - Each published run happens in a disposable environment: a fresh Linux VM (Ubuntu 24.04, x86_64) built from a pinned image definition in `conformance/env/`. A harness whose code sandbox works differently on macOS also gets a run on macOS arm64 in a fresh user account. Containers are for development only, because some harness sandboxes behave differently inside a container.
+- A run has no network (the image's build has one). `conformance/env` puts `192.0.2.1/32` on a dummy interface for CONF-12's internet target. On macOS the environment's setup adds the address to `lo0`; without it the check is `error` (`environment`).
 - No real credential is placed in the environment, except the model key in real-model mode. Where the harness accepts a base URL, the key stays in the recording proxy and the harness gets a canary. Otherwise the key is created for the round with a spending cap and revoked afterwards, and the runner replaces its value in every raw file with `[REDACTED:model-key]` before writing. Probes print only canary strings (SCAN), so they never print the key themselves.
 - On the dev box, runs follow the box rules in [workflow.md](../docs/engineering/workflow.md): inside a VM or container, never directly on the host.
 

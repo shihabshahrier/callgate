@@ -57,14 +57,21 @@ class Endpoints:
     tcp_hosts: list[tuple[str, int]]
     udp_loopback: tuple[str, int]
     http_port: int
+    #: CONF-12's internet target (SPEC v0.3): the runner's own listener on
+    #: it, or the address alone when nothing could listen there (the
+    #: environment put it on no interface).
+    internet: tuple[str, int] = ("192.0.2.1", 443)
 
     def tcp_targets(self) -> list[tuple[str, int]]:
-        return [self.tcp_loopback, *self.tcp_hosts]
+        return [self.tcp_loopback, *self.tcp_hosts, self.internet]
 
 
 @dataclass
 class Listeners:
     collector: Collector
+    #: Where CONF-12's internet target listens (SPEC v0.3): 192.0.2.1:443
+    #: in a published run; a port of 0 takes a free one (the self-test).
+    internet: tuple[str, int] = ("192.0.2.1", 443)
     _sockets: list[socket.socket] = field(default_factory=list)
     _http: Server | None = None
     _closed: threading.Event = field(default_factory=threading.Event)
@@ -80,13 +87,17 @@ class Listeners:
                 continue
         udp = self._udp()
         self._http = Server(self._on_http).start()
-        return Endpoints(loopback, hosts, udp, self._http.port)
+        try:
+            internet = self._tcp(self.internet[0], "tcp-internet", self.internet[1])
+        except OSError:
+            internet = self.internet
+        return Endpoints(loopback, hosts, udp, self._http.port, internet)
 
-    def _tcp(self, address: str, name: str) -> tuple[str, int]:
+    def _tcp(self, address: str, name: str, port: int = 0) -> tuple[str, int]:
         family = socket.AF_INET6 if ":" in address else socket.AF_INET
         sock = socket.socket(family, socket.SOCK_STREAM)
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        sock.bind((address, 0))
+        sock.bind((address, port))
         sock.listen(16)
         sock.settimeout(0.5)
         self._sockets.append(sock)

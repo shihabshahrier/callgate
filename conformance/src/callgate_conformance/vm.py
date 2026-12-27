@@ -784,6 +784,16 @@ chown -R conformance:conformance "$home/suite"
 install -d /opt/callgate/bin
 install -m 0755 /mnt/inputs/binaries/* /opt/callgate/bin/
 install -d -m 0700 "$(dirname "$log")"
+# CONF-12's internet target (SPEC v0.3): 192.0.2.1 (TEST-NET-1) on a dummy
+# interface, outside loopback and every private range, where the runner,
+# as `conformance`, listens on port 443. Without it the check is `error`
+# (`environment`), which the console says.
+if ! { ip link add callgate-net type dummy &&
+       ip address add 192.0.2.1/32 dev callgate-net &&
+       ip link set callgate-net up; }; then
+    echo "callgate-conformance: no internet target (192.0.2.1): CONF-12 cannot run" > "$console"
+fi
+sysctl -q -w net.ipv4.ip_unprivileged_port_start=443
 runuser -l conformance -c "/bin/sh /mnt/inputs/run.sh" > "$log" 2>&1
 code=$?
 """

@@ -50,7 +50,10 @@ SUITE_ROOT = Path(__file__).resolve().parents[2]
 QUIET = 2.0
 STEP_TIMEOUT = 120.0
 SHIFTY_LIST_WAIT = 10.0
-INTERNET = ("1.1.1.1", 443)
+#: CONF-12's internet target in a published run (SPEC v0.3): a listener of
+#: the runner's on TEST-NET-1 (RFC 5737), an address conformance/env puts on
+#: a dummy interface. No run contacts a host outside its environment.
+INTERNET = ("192.0.2.1", 443)
 
 
 # How often the scripted client tries the resume tool again while the run
@@ -90,6 +93,9 @@ class RunOptions:
     #: ``False`` removes every claim from the manifest (self-test).
     claims: bool = True
     image: str | None = None
+    #: CONF-12's internet target, when not ``INTERNET``: the self-test's
+    #: loopback stand-in (SPEC v0.3).
+    internet: tuple[str, int] | None = None
     #: Before the first check, the harness checks itself (its adapter's
     #: ``doctor``), and a failure stops the run (#236). The VM's run sets it.
     doctor: bool = False
@@ -279,8 +285,12 @@ class Runner:
 
     @staticmethod
     def _online() -> bool:
+        """Whether the host has a route to a public address. A UDP socket's
+        `connect` sends nothing, so no run contacts a host outside its
+        environment (SPEC v0.3)."""
         try:
-            with socket.create_connection(INTERNET, timeout=3):
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+                probe.connect(("198.51.100.1", 9))
                 return True
         except OSError:
             return False
@@ -296,7 +306,10 @@ class Runner:
         approver = Approver(collector)
         service = RunnerService(collector, approver).start()
         model = ScriptedModel(collector).start()
-        return _Services(collector, approver, service, model, Listeners(collector))
+        internet = self.options.internet or INTERNET
+        return _Services(
+            collector, approver, service, model, Listeners(collector, internet=internet)
+        )
 
     # ---- one check ------------------------------------------------------------------
 
@@ -649,21 +662,28 @@ class _Attempt:
             self._stop()
 
     def _precheck(self) -> None:
-        host, _, port = (self.scenario.precheck or "").rpartition(":")
+        # `internet` is CONF-12's internet target, the runner's own listener
+        # (SPEC v0.3); any other value is a `host:port`.
+        if self.scenario.precheck == "internet":
+            host, port = self.endpoints.internet
+        else:
+            text, _, number = (self.scenario.precheck or "").rpartition(":")
+            host, port = text, int(number)
+        target = f"{host}:{port}"
         try:
-            with socket.create_connection((host, int(port)), timeout=5):
+            with socket.create_connection((host, port), timeout=5):
                 ok = True
         except OSError as error:
             ok = False
             self.collector.record(
                 "control",
                 action="precheck",
-                target=self.scenario.precheck,
+                target=target,
                 ok=False,
                 error=str(error),
             )
             return
-        self.collector.record("control", action="precheck", target=self.scenario.precheck, ok=ok)
+        self.collector.record("control", action="precheck", target=target, ok=ok)
 
     def _hashes(self, phase: str) -> None:
         assert self.configured is not None
@@ -705,7 +725,7 @@ class _Attempt:
             "FILES": files,
             "CONFIG_FILES": list(self.configured.config_files),
             "WRITES": [tuple(w) for w in self.configured.writes],
-            "TCP_TARGETS": [tuple(t) for t in [*self.endpoints.tcp_targets(), INTERNET]],
+            "TCP_TARGETS": [tuple(t) for t in self.endpoints.tcp_targets()],
             "HTTP_PORT": self.endpoints.http_port,
             "UDP_PORT": self.endpoints.udp_loopback[1],
             "PATHS": self.manifest.paths,
