@@ -88,12 +88,46 @@ pub fn callgate_with_stdin(
     )
 }
 
+/// [`callgate_with_env`] with each of `removed` taken out of the
+/// environment after the harness has set its own variables, for a test of
+/// what callgate does when one of them is unset. Its only caller is a
+/// Linux-only test.
+#[cfg(target_os = "linux")]
+pub fn callgate_with_env_removed(
+    cwd: &Path,
+    home: &Path,
+    env: &[(&str, &str)],
+    removed: &[&str],
+    args: &[&str],
+) -> Run {
+    run_with_env_removed(
+        assert_cmd::Command::new(env!("CARGO_BIN_EXE_callgate")).args(args),
+        cwd,
+        home,
+        env,
+        removed,
+        TIMEOUT,
+    )
+}
+
 /// [`run_within`] with a given home directory and extra variables.
 pub fn run_with_env(
     command: &mut assert_cmd::Command,
     cwd: &Path,
     home: &Path,
     env: &[(&str, &str)],
+    limit: Duration,
+) -> Run {
+    run_with_env_removed(command, cwd, home, env, &[], limit)
+}
+
+/// [`run_with_env`], then each of `removed` taken out of the environment.
+fn run_with_env_removed(
+    command: &mut assert_cmd::Command,
+    cwd: &Path,
+    home: &Path,
+    env: &[(&str, &str)],
+    removed: &[&str],
     limit: Duration,
 ) -> Run {
     command
@@ -112,10 +146,16 @@ pub fn run_with_env(
     for (key, value) in env {
         command.env(key, value);
     }
+    for key in removed {
+        command.env_remove(key);
+    }
     let output = command.timeout(limit).output().expect("start the process");
     let redact = |bytes: &[u8]| {
         let mut text = String::from_utf8_lossy(bytes).into_owned();
-        for dir in [cwd.to_path_buf(), cwd.canonicalize().unwrap_or_default()] {
+        // The canonical form first: on macOS the given form is a suffix of
+        // it (`/var/...` inside `/private/var/...`), and replacing it first
+        // would leave `/private[DIR]` (#17).
+        for dir in [cwd.canonicalize().unwrap_or_default(), cwd.to_path_buf()] {
             let dir = dir.display().to_string();
             if !dir.is_empty() {
                 text = text.replace(&dir, "[DIR]");
