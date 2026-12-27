@@ -6642,4 +6642,40 @@ mod tests {
             }
         }
     }
+
+    /// Condition 3 of the design check on #571: a hidden keyword binds by a
+    /// MAC over the raw arguments, so a plan whose hidden text holds another
+    /// literal does not match, though both show `[redacted]`; the same plan
+    /// does. A MAC over the shown arguments passed every other #571 test
+    /// (mutant M11).
+    #[tokio::test]
+    async fn app_001_a_plan_whose_hidden_keyword_differs_does_not_match() {
+        let config = JournalConfig::default()
+            .redact(["args.user.password"])
+            .mac_key([5; 32]);
+        let asked = dynamic_user(&a_dict());
+        let other = dynamic_user("{'id': n, 'password': 'another-571'}");
+        for (name, fixture) in fixtures_with(config).await {
+            let pending = fixture
+                .engine
+                .request_plan(
+                    "run_1",
+                    vec![asked.clone()],
+                    SUMMARY,
+                    "auth.login()\n",
+                    NOW_MS,
+                )
+                .await
+                .expect("requested");
+            let engine = &fixture.engine;
+            assert!(
+                engine.plan_matches(&pending.row, std::slice::from_ref(&asked), &SUMMARY),
+                "{name}: the same plan does not match"
+            );
+            assert!(
+                !engine.plan_matches(&pending.row, std::slice::from_ref(&other), &SUMMARY),
+                "{name}: a plan whose hidden text differs matches"
+            );
+        }
+    }
 }
