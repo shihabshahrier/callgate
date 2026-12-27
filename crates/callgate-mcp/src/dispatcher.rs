@@ -56,6 +56,31 @@ pub struct Answer {
     pub listed: Vec<rmcp::model::Tool>,
     /// How long the server says the listing may be kept (CON-005).
     pub ttl: TtlHint,
+    /// What it declares that callgate does not pass on, among
+    /// [`NOT_PASSED_ON`], in that order (#381): `serve` answers no
+    /// resource, prompt or completion method, and drops a server's
+    /// notifications of them.
+    pub not_passed_on: Vec<&'static str>,
+}
+
+/// The capabilities a server can declare that callgate does not pass on to
+/// its clients, in the order `callgate doctor` names them (#381, the
+/// architect's ruling 8110163100): every byte a server sends the model
+/// passes the gate as a tool result, and these would not.
+pub const NOT_PASSED_ON: [&str; 3] = ["resources", "prompts", "completions"];
+
+/// The ones of [`NOT_PASSED_ON`] that `capabilities` declares, in order.
+fn not_passed_on(capabilities: &rmcp::model::ServerCapabilities) -> Vec<&'static str> {
+    let declared = [
+        capabilities.resources.is_some(),
+        capabilities.prompts.is_some(),
+        capabilities.completions.is_some(),
+    ];
+    NOT_PASSED_ON
+        .into_iter()
+        .zip(declared)
+        .filter_map(|(name, declared)| declared.then_some(name))
+        .collect()
 }
 
 /// Sends permitted tool calls to downstream servers, and lists their tools.
@@ -523,16 +548,21 @@ impl Dispatcher {
 
     /// Starts `server` if it is not running and lists its tools, as
     /// `callgate doctor` checks it (DX-005): the protocol revision its
-    /// connection negotiated, how many tools it offers, and how long the
-    /// listing took. Each step is bounded by the server's timeout.
+    /// connection negotiated, how many tools it offers, how long the
+    /// listing took, and what it declares that callgate does not pass on
+    /// (#381). Each step is bounded by the server's timeout.
     pub async fn probe(&self, name: &str) -> Result<Answer, DispatchError> {
         let server = self.server(name)?;
-        let revision = {
+        let (revision, not_passed_on) = {
             let lease = self.lease(server).await?;
-            lease
-                .peer
-                .peer_info()
-                .and_then(|info| Revision::of(&info.protocol_version))
+            let info = lease.peer.peer_info();
+            (
+                info.as_ref()
+                    .and_then(|info| Revision::of(&info.protocol_version)),
+                info.as_ref()
+                    .map(|info| not_passed_on(&info.capabilities))
+                    .unwrap_or_default(),
+            )
         };
         let began = std::time::Instant::now();
         let Listed { tools, ttl, .. } = self.listing(name).await?;
@@ -542,6 +572,7 @@ impl Dispatcher {
             round_trip: began.elapsed(),
             listed: tools,
             ttl,
+            not_passed_on,
         })
     }
 

@@ -1159,6 +1159,49 @@ const SECRET_IN_DEFINITION_FIX: &str = ". A tool whose definition holds a loaded
      definition, so keep the tool quarantined, or deny the server in [servers], and ask its \
      maintainer why";
 
+/// The most servers the `servers` check names as declaring what callgate
+/// does not pass on; past them it gives how many more (#381, the
+/// architect's ruling 8110163100).
+const MOST_NOT_PASSED_ON_NAMED: usize = 5;
+
+/// What the `servers` check says of the servers that declare resources,
+/// prompts or completions, which callgate does not pass on (#381, the
+/// architect's ruling 8110163100): one sentence a server, in `declaring`'s
+/// order, with its name and what it declares; at most
+/// [`MOST_NOT_PASSED_ON_NAMED`] servers named, then how many more. `None`
+/// when no server declares any. The words are callgate's own
+/// ([`callgate_mcp::NOT_PASSED_ON`]), never a server's. The note changes no
+/// status and asks no fix: not passing them on is the design.
+fn not_passed_on_note(declaring: &[(String, Vec<&'static str>)]) -> Option<String> {
+    if declaring.is_empty() {
+        return None;
+    }
+    let listed = |what: &[&str]| match what {
+        [] => String::new(),
+        [one] => (*one).to_owned(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    };
+    let mut sentences: Vec<String> = declaring
+        .iter()
+        .take(MOST_NOT_PASSED_ON_NAMED)
+        .map(|(name, what)| {
+            format!(
+                "`{name}` declares {}, which callgate does not pass on",
+                listed(what)
+            )
+        })
+        .collect();
+    let rest = declaring.len().saturating_sub(MOST_NOT_PASSED_ON_NAMED);
+    if rest > 0 {
+        sentences.push(format!(
+            "{} more {} resources, prompts or completions, which callgate does not pass on",
+            count(rest, "server"),
+            if rest == 1 { "declares" } else { "declare" }
+        ));
+    }
+    Some(sentences.join("; "))
+}
+
 /// `listed` gets each server that answered, with the tools of its listing
 /// that `serve` exposes (`listing::usable`).
 async fn servers_check(
@@ -1233,6 +1276,8 @@ async fn servers_check(
     let mut failed = Vec::new();
     let mut quarantined = Vec::new();
     let mut held_secret = false;
+    // #381: the servers that declare what callgate does not pass on.
+    let mut declaring: Vec<(String, Vec<&'static str>)> = Vec::new();
     for name in &names {
         match answers.remove(name) {
             Some(Ok(Ok(answer))) => {
@@ -1286,10 +1331,14 @@ async fn servers_check(
                     })
                     .unwrap_or_default();
                 listed.insert(name.clone(), usable);
+                if !answer.not_passed_on.is_empty() {
+                    declaring.push((name.clone(), answer.not_passed_on.clone()));
+                }
                 reports.push(json!({
                     "name": name, "status": "ok", "revision": revision,
                     "tools": answer.tools, "round_trip_ms": millis(answer.round_trip),
                     "quarantined": held, "listed_on_every_request": every_request,
+                    "not_passed_on": answer.not_passed_on,
                 }));
             }
             Some(Ok(Err(error))) => {
@@ -1308,6 +1357,9 @@ async fn servers_check(
         reports.push(json!({"name": name, "status": "excluded", "reason": reason}));
     }
     let details = json!({"servers": reports, "timeout_ms": millis(timeout)});
+    let note = not_passed_on_note(&declaring)
+        .map(|note| format!("; {note}"))
+        .unwrap_or_default();
     let excluded_text = excluded
         .iter()
         .map(|(name, reason)| format!("`{name}` ({reason})"))
@@ -1318,7 +1370,7 @@ async fn servers_check(
             "servers",
             Status::Ok,
             format!(
-                "{} answered: {}",
+                "{} answered: {}{note}",
                 count(names.len(), "server"),
                 lines.join(", ")
             ),
@@ -1363,7 +1415,7 @@ async fn servers_check(
         };
         // Both, in one row: the quarantined tools (CON-004) and the
         // excluded servers (CON-006), each with its fix.
-        let mut message = answered;
+        let mut message = format!("{answered}{note}");
         let mut fixes = Vec::new();
         if let Some(held) = &held {
             message.push_str(&format!("; {held}"));
@@ -1378,7 +1430,7 @@ async fn servers_check(
             .details(details);
     }
     let mut message = format!(
-        "{} of {} did not answer: {}",
+        "{} of {} did not answer: {}{note}",
         failed.len(),
         count(names.len(), "server"),
         failed.join("; ")
