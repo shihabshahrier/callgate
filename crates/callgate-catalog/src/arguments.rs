@@ -533,6 +533,34 @@ mod tests {
         }
     }
 
+    /// #601: a schema worker's text can hold what a worker that was taken
+    /// over read elsewhere. A loaded secret in a refusal's reason or in a
+    /// problem's message is redacted before a caller gets it, the first time
+    /// and when the refusal is remembered.
+    #[test]
+    fn gat_002_a_schema_workers_text_is_redacted() {
+        struct Secrets;
+        impl Redact for Secrets {
+            fn redact(&self, text: &str) -> String {
+                text.replace("hunter2-601", "[REDACTED:test]")
+            }
+        }
+        let text = "read hunter2-601 here".to_owned();
+        let refused = InputSchemas::new(fixed(SchemaOutcome::Refused(text.clone())));
+        let invalid = InputSchemas::new(fixed(SchemaOutcome::Invalid(Some(Problem {
+            pointer: "/name".to_owned(),
+            message: text,
+        }))));
+        let arguments = json!({"name": "x"});
+        for schemas in [&refused, &refused, &invalid] {
+            let error = now(schemas.check_redacted(&find(), &arguments, Some(&Secrets)))
+                .expect_err("refused");
+            let said = format!("{error:?}");
+            assert!(!said.contains("hunter2-601"), "{said}");
+            assert!(said.contains("read [REDACTED:test] here"), "{said}");
+        }
+    }
+
     /// F11 of the review of #372: the library's message carries the
     /// server's schema text, so it is escaped as untrusted text is: a
     /// bidirectional control and an invisible character are written as

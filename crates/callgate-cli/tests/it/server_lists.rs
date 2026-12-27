@@ -944,11 +944,12 @@ fn con_006_check_refuses_bad_lists() {
 /// server they exclude.
 #[test]
 fn con_006_check_warns_for_an_excluded_server() {
+    // `/bin/cat`: macOS has no `/bin/true` (#601).
     let dir = tempfile::tempdir().expect("dir");
     std::fs::write(
         dir.path().join("callgate.toml"),
-        "version = 1\n\n[server.a]\ncommand = \"/bin/true\"\n\n[server.b]\ncommand = \"/bin/true\"\n\n\
-         [servers]\nallow = [{ name = \"a\" }, { command = \"/bin/true\" }, { url = \"https://example.test/mcp\" }]\n\
+        "version = 1\n\n[server.a]\ncommand = \"/bin/cat\"\n\n[server.b]\ncommand = \"/bin/cat\"\n\n\
+         [servers]\nallow = [{ name = \"a\" }, { command = \"/bin/cat\" }, { url = \"https://example.test/mcp\" }]\n\
          deny  = [{ name = \"b\" }]\n",
     )
     .expect("write");

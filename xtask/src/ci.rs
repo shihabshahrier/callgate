@@ -401,6 +401,14 @@ fn steps(base: &str, head: &str, xtask: &str, bench: bool, zizmor_online: bool) 
         &[],
     ));
     steps.push(command(
+        "dco: test the hosted nightly's quiet fuzz run",
+        minutes(5),
+        "scripts/hosted-fuzz.test.sh",
+        &[],
+        None,
+        &[],
+    ));
+    steps.push(command(
         "dco: test the box nightly's reporter",
         minutes(5),
         "python3",
