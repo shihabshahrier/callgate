@@ -367,6 +367,33 @@ def test_ben_005_env_the_readme_builds_every_binary_a_run_takes() -> None:
     assert "callgate-typecheck" in vm().BINARIES
 
 
+def test_ben_005_env_a_harness_check_that_raises_stops_the_run(tmp_path: Path) -> None:
+    # Finding 1 of the reviewer's read of #585 (8111115669), as ruled: any
+    # outcome of the harness's own check but a passing report stops the
+    # whole run, a check that raises included. With two repetitions, the
+    # run does not go on after the first.
+    from callgate_conformance.adapters import Timing
+    from callgate_conformance.runner import Refused, Runner, RunOptions
+    from callgate_conformance.selftest import REFHARNESS, SELFTEST_INTERNET
+
+    options = RunOptions(
+        adapter=REFHARNESS,
+        out=tmp_path / "out",
+        seed=7,
+        checks=["CONF-01"],
+        repetitions=2,
+        timing=Timing(0.05),
+        require_vm=False,
+        doctor=True,
+        internet=SELFTEST_INTERNET,
+        selftest={"doctor_raises": "the harness's own check could not run"},
+    )
+    with pytest.raises(Refused) as refused:
+        Runner(options).run()
+    said = str(refused.value)
+    assert "environment" in said and "could not run" in said, said
+
+
 def test_ben_005_env_the_vm_gives_conf_12_its_internet_target() -> None:
     # SPEC v0.3, section 7.4 (#236, item 2): before the suite runs, root
     # puts 192.0.2.1/32 (TEST-NET-1) on a dummy interface and lets the

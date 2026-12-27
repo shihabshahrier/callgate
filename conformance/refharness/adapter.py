@@ -98,8 +98,12 @@ class Adapter(BaseAdapter):
         return list(self.context.options.get("lack") or [])
 
     def doctor(self) -> list[str]:
-        """The self-test switch ``doctor_fails``: a harness whose own check
-        fails with that line (#236)."""
+        """The self-test switches ``doctor_fails``, a harness whose own check
+        fails with that line, and ``doctor_raises``, one whose check raises
+        (#236)."""
+        raised = self.context.options.get("doctor_raises")
+        if raised:
+            raise RuntimeError(raised)
         failed = self.context.options.get("doctor_fails")
         return [failed] if failed else []
 
