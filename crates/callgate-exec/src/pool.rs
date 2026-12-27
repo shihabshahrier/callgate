@@ -2669,7 +2669,7 @@ mod tests {
                 .position(|arg| *arg == b"--memory-mb")
                 .and_then(|at| args.get(at + 1))
                 .and_then(|value| std::str::from_utf8(value).ok())
-                .and_then(|value| value.parse().ok());
+                .and_then(|value| value.parse::<u64>().ok());
             found.extend(memory_mb);
         }
         found.sort_unstable();
