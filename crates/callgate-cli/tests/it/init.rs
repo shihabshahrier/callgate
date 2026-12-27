@@ -2720,6 +2720,7 @@ fn con_002_vscodes_files_get_byte_identical_backups_and_undo_restores_them() {
     }
     let user = read_json(&machine.vscode_user());
     assert_callgate_entry(&user["servers"], &machine.callgate_toml());
+    assert_eq!(user["servers"]["callgate"]["type"], "stdio", "{user}");
     let copilot = read_json(&machine.copilot());
     assert_callgate_entry(&copilot["mcpServers"], &machine.callgate_toml());
 
@@ -3021,13 +3022,14 @@ fn con_002_a_vscode_variable_callgate_cannot_expand_stops_the_import(
 }
 
 /// A whole-value `${input:id}` has no value in the file: it becomes a
-/// secret `init` cannot fill, listed under what to add, and `init` stops
-/// with `secret_missing` until the store holds it (answer 2 of 8109468138).
+/// secret `init` cannot fill, named `<server>-<key>` (not by the input's
+/// id), listed under what to add, and `init` stops with `secret_missing`
+/// until the store holds it (answer 2 of 8109468138).
 #[test]
 fn con_002_a_whole_value_vscode_input_is_a_secret_to_add_before_init_goes_on() {
     let machine = Machine::new().with_vscode_server(
         "shop",
-        json!({"type": "stdio", "command": "shop-mcp", "env": {"API_KEY": "${input:api-key}"}}),
+        json!({"type": "stdio", "command": "shop-mcp", "env": {"API_KEY": "${input:shop-token}"}}),
     );
     let before = std::fs::read(machine.vscode_workspace()).expect("read");
 
@@ -3117,13 +3119,11 @@ fn con_002_vscodes_dev_and_an_unset_sandbox_are_not_imported_silently() {
     assert_eq!(result.code, Some(0), "{}", result.stderr);
     let plain = &servers(&machine.callgate_toml())["plain"];
     assert_eq!(plain["command"], "plain-mcp");
+    // Silently: the server has only silent fields, so no warning at all.
+    assert_eq!(warnings(&document(&result)), Vec::<String>::new());
     for field in ["dev", "sandboxEnabled"] {
         assert!(plain.get(field).is_none(), "{plain}");
-        let named: Vec<String> = warnings(&document(&result))
-            .into_iter()
-            .filter(|w| w.contains(field))
-            .collect();
-        assert!(named.is_empty(), "{field}: {named:?}");
+        assert!(!result.stderr.contains(field), "{field}: {}", result.stderr);
     }
 }
 
@@ -3134,7 +3134,7 @@ fn con_002_vscode_servers_left_in_settings_json_are_warned_about_and_not_importe
     let machine = Machine::new().with_vscode_workspace();
     write_text(
         &machine.vscode_settings(),
-        "// user settings\n{\n\t\"editor.fontSize\": 14,\n\t\"mcp\": {\"servers\": {\n\t\t\"old-a\": {\"command\": \"old-a-mcp\"},\n\t\t\"old-b\": {\"command\": \"old-b-mcp\"},\n\t}},\n}\n",
+        "// user settings\n{\n\t\"editor.fontSize\": 14,\n\t\"mcp\": {\"servers\": {\n\t\t\"old-a\": {\"command\": \"old-a-mcp\"},\n\t\t\"old-b\": {\"command\": \"old-b-mcp\"},\n\t\t\"old-c\": {\"command\": \"old-c-mcp\"},\n\t}},\n}\n",
     );
     let settings_before = std::fs::read(machine.vscode_settings()).expect("read");
 
@@ -3146,16 +3146,21 @@ fn con_002_vscode_servers_left_in_settings_json_are_warned_about_and_not_importe
         .filter(|w| w.contains("settings.json"))
         .collect();
     assert_eq!(named.len(), 1, "{named:?}");
-    // The count, not a `2` in the temporary home's path.
+    // The count of servers (three), not a digit in the temporary home's
+    // path, nor the count of the file's top-level keys (two).
     assert!(
         outside_paths(&named[0])
             .split(|c: char| !c.is_ascii_digit())
-            .any(|n| n == "2"),
+            .any(|n| n == "3"),
         "the count: {}",
         named[0]
     );
     let servers = servers(&machine.callgate_toml());
-    assert!(!servers.contains_key("old-a") && !servers.contains_key("old-b"));
+    assert!(
+        ["old-a", "old-b", "old-c"]
+            .iter()
+            .all(|k| !servers.contains_key(*k))
+    );
     assert_eq!(
         std::fs::read(machine.vscode_settings()).expect("read"),
         settings_before
@@ -3373,14 +3378,17 @@ fn con_002_a_shared_files_warnings_are_given_once() {
     assert_eq!(named.len(), 1, "{named:?}");
 }
 
-/// Ruling 3: the Copilot file's `tools` list. One that is not `["*"]`
-/// limits the model's tools, so it is not imported and gives one warning
-/// naming the server and the field; `["*"]`, or no list, gives none.
-/// Copilot CLI's page agrees: "enable all tools by including `*` in the
-/// array".
+/// Ruling 3 of 8111972963, as 8112692341 restates it from Copilot CLI's
+/// page ("enable all tools by including `*` in the array"): a `tools` list
+/// that holds `"*"` is every tool, whatever stands beside it, so nothing is
+/// dropped or warned; any other list, the empty one included, limits the
+/// model's tools, so it is not imported and gives one warning naming the
+/// server and the field; no list gives none.
 #[rstest::rstest]
 #[case::a_list_of_names(Some(json!(["search", "read"])), true)]
+#[case::an_empty_list(Some(json!([])), true)]
 #[case::every_tool(Some(json!(["*"])), false)]
+#[case::every_tool_beside_names(Some(json!(["search", "*"])), false)]
 #[case::no_list(None, false)]
 fn con_002_the_copilot_files_tool_list_is_warned_about_unless_it_is_every_tool(
     #[case] tools: Option<Value>,
@@ -3530,42 +3538,80 @@ fn con_002_undo_refuses_when_vscodes_servers_changed_since_init() {
     assert_eq!(std::fs::read_to_string(&path).expect("read"), edited);
 }
 
-/// "Anything between entries stays" (8109468138, "Comments"): a comment
-/// between two imported entries of a JSONC file is kept, once, when both
-/// entries go.
-#[test]
-fn con_002_a_comment_between_two_vscode_entries_stays() {
+/// "Anything between entries stays" (8109468138, "Comments"), as
+/// 8112692341 defines an entry for every format: its lines from its key
+/// (JSONC) or header (TOML) through the last line of its last value. A
+/// comment outside those lines stays, with or without a blank line: directly
+/// above the next entry's key, between two entries with blank lines around
+/// it, or after the last entry's value. It is kept once when both entries
+/// go, and `--undo` gives the original back byte for byte, the comment in it
+/// once (a kept comment that is also in the backup's servers part would come
+/// back twice).
+#[rstest::rstest]
+#[case::directly_above_a_key(
+    "{\n\t\"servers\": {\n\t\t\"alpha\": {\"type\": \"stdio\", \"command\": \"alpha-mcp\"},\n\t\t// the comment\n\t\t\"beta\": {\"type\": \"stdio\", \"command\": \"beta-mcp\"}\n\t}\n}\n"
+)]
+#[case::between_blank_lines(
+    "{\n\t\"servers\": {\n\t\t\"alpha\": {\"type\": \"stdio\", \"command\": \"alpha-mcp\"},\n\n\t\t// the comment\n\n\t\t\"beta\": {\"type\": \"stdio\", \"command\": \"beta-mcp\"}\n\t}\n}\n"
+)]
+#[case::after_the_last_value(
+    "{\n\t\"servers\": {\n\t\t\"alpha\": {\"type\": \"stdio\", \"command\": \"alpha-mcp\"},\n\t\t\"beta\": {\"type\": \"stdio\", \"command\": \"beta-mcp\"}\n\t\t// the comment\n\t}\n}\n"
+)]
+fn con_002_a_comment_outside_the_vscode_entries_stays(#[case] original: &str) {
     let machine = Machine::new();
-    write_text(
-        &machine.vscode_workspace(),
-        "{\n\t\"servers\": {\n\t\t\"alpha\": {\"type\": \"stdio\", \"command\": \"alpha-mcp\"},\n\t\t// between the servers\n\t\t\"beta\": {\"type\": \"stdio\", \"command\": \"beta-mcp\"}\n\t}\n}\n",
-    );
+    write_text(&machine.vscode_workspace(), original);
 
     let result = machine.init(&[]);
 
     assert_eq!(result.code, Some(0), "{}", result.stderr);
     let text = std::fs::read_to_string(machine.vscode_workspace()).expect("read");
-    assert_eq!(text.matches("// between the servers").count(), 1, "{text}");
+    assert_eq!(text.matches("// the comment").count(), 1, "{text}");
     assert_callgate_entry(&jsonc_json(&text)["servers"], &machine.callgate_toml());
+
+    let undone = machine.init(&["--undo"]);
+
+    assert_eq!(undone.code, Some(0), "{}", undone.stderr);
+    assert_eq!(
+        std::fs::read_to_string(machine.vscode_workspace()).expect("read"),
+        original
+    );
 }
 
-/// The same in TOML: a comment line with a blank line on each side,
-/// between two imported tables, is kept once when both go.
-#[test]
-fn con_002_a_comment_between_two_codex_entries_stays() {
-    const SERVERS: &str = "[mcp_servers.alpha]\ncommand = \"alpha-mcp\"\n\n# between the servers\n\n[mcp_servers.beta]\ncommand = \"beta-mcp\"\n\n";
+/// The same in TOML: a comment line directly above a table's header,
+/// between two tables with blank lines around it, or after the last table's
+/// last value, stays once when both tables go, and `--undo` gives the
+/// original back (8112692341, note 3). A splice by span, not by
+/// `toml_edit`'s model, which counts a comment above a header as that
+/// table's.
+#[rstest::rstest]
+#[case::directly_above_a_header(
+    "[mcp_servers.alpha]\ncommand = \"alpha-mcp\"\n# the comment\n[mcp_servers.beta]\ncommand = \"beta-mcp\"\n\n"
+)]
+#[case::between_blank_lines(
+    "[mcp_servers.alpha]\ncommand = \"alpha-mcp\"\n\n# the comment\n\n[mcp_servers.beta]\ncommand = \"beta-mcp\"\n\n"
+)]
+#[case::after_the_last_value(
+    "[mcp_servers.alpha]\ncommand = \"alpha-mcp\"\n\n[mcp_servers.beta]\ncommand = \"beta-mcp\"\n# the comment\n\n"
+)]
+fn con_002_a_comment_outside_the_codex_entries_stays(#[case] servers: &str) {
     let machine = Machine::new();
-    write_text(
-        &machine.codex_user(),
-        &format!("{CODEX_BEFORE}{SERVERS}{CODEX_AFTER}"),
-    );
+    let original = format!("{CODEX_BEFORE}{servers}{CODEX_AFTER}");
+    write_text(&machine.codex_user(), &original);
 
     let result = machine.init(&[]);
 
     assert_eq!(result.code, Some(0), "{}", result.stderr);
     let text = std::fs::read_to_string(machine.codex_user()).expect("read");
-    assert_eq!(text.matches("# between the servers").count(), 1, "{text}");
+    assert_eq!(text.matches("# the comment").count(), 1, "{text}");
     assert_codex_entry(&codex_servers_part(&text), &machine.callgate_toml());
+
+    let undone = machine.init(&["--undo"]);
+
+    assert_eq!(undone.code, Some(0), "{}", undone.stderr);
+    assert_eq!(
+        std::fs::read_to_string(machine.codex_user()).expect("read"),
+        original
+    );
 }
 
 /// A servers table in a form the scanner does not cover is
@@ -3724,14 +3770,11 @@ fn con_002_codexs_other_own_fields_are_not_imported_silently() {
     assert_eq!(result.code, Some(0), "{}", result.stderr);
     let plain = &servers(&machine.callgate_toml())["plain"];
     assert_eq!(plain["command"], "plain-mcp");
-    let document = document(&result);
+    // Silently: the server has only silent fields, so no warning at all.
+    assert_eq!(warnings(&document(&result)), Vec::<String>::new());
     for field in FIELDS {
         assert!(plain.get(field).is_none(), "{plain}");
-        let named: Vec<String> = warnings(&document)
-            .into_iter()
-            .filter(|w| w.contains(field))
-            .collect();
-        assert!(named.is_empty(), "{field}: {named:?}");
+        assert!(!result.stderr.contains(field), "{field}: {}", result.stderr);
     }
 }
 
@@ -4013,8 +4056,9 @@ fn con_002_a_settings_json_without_mcp_servers_gives_no_warning(#[case] settings
 }
 
 /// A whole-value `${input:id}` under the `env` and `file` stores: `init`
-/// stops with `secret_missing`, naming what to add and no value, and
-/// changes nothing, as for a literal token (8109468138, answer 2).
+/// stops with `secret_missing`, naming what to add by the server and the
+/// key (`shop-api-key`, not `shop-shop-token`) and no value, and changes
+/// nothing (8109468138, answer 2).
 #[rstest::rstest]
 #[case::env("env", "CALLGATE_SECRET_SHOP_API_KEY")]
 #[case::file("file", "shop-api-key")]
@@ -4024,7 +4068,7 @@ fn con_002_a_whole_value_vscode_input_under_the_env_and_file_stores_stops_init(
 ) {
     let machine = Machine::new().with_vscode_server(
         "shop",
-        json!({"type": "stdio", "command": "shop-mcp", "env": {"API_KEY": "${input:api-key}"}}),
+        json!({"type": "stdio", "command": "shop-mcp", "env": {"API_KEY": "${input:shop-token}"}}),
     );
     let before = machine.vscode_files();
 
@@ -4032,6 +4076,14 @@ fn con_002_a_whole_value_vscode_input_under_the_env_and_file_stores_stops_init(
 
     let document = assert_failed_with(&result, "secret_missing");
     assert!(document.to_string().contains(named), "{document}");
+    assert!(
+        !document
+            .to_string()
+            .to_lowercase()
+            .contains("shop-shop-token")
+            && !document.to_string().contains("SHOP_SHOP_TOKEN"),
+        "named by the input's id: {document}"
+    );
     assert_eq!(machine.vscode_files(), before);
     assert!(!machine.callgate_toml().exists());
 }
@@ -4041,7 +4093,7 @@ fn con_002_a_whole_value_vscode_input_under_the_env_and_file_stores_stops_init(
 fn con_002_a_whole_value_vscode_input_under_the_env_store_is_imported_once_it_is_set() {
     let machine = Machine::new().with_vscode_server(
         "shop",
-        json!({"type": "stdio", "command": "shop-mcp", "env": {"API_KEY": "${input:api-key}"}}),
+        json!({"type": "stdio", "command": "shop-mcp", "env": {"API_KEY": "${input:shop-token}"}}),
     );
     let env = [
         ("CALLGATE_SECRET_SHOP_API_KEY", "key-CANARY-env-0123"),
@@ -4065,6 +4117,235 @@ fn con_002_a_whole_value_vscode_input_under_the_env_store_is_imported_once_it_is
     );
     assert!(!toml.contains("CANARY"), "{toml}");
     assert!(!result.stdout.contains("CANARY") && !result.stderr.contains("CANARY"));
+}
+
+// --- #17: the architect's read of 6a03e6c2 (8112692341) --------------------------------
+
+/// The bounds at the limit as well as over it: exactly 1,000 servers in one
+/// of the new readers' files are imported (1,001 are not, above).
+#[test]
+fn con_002_a_vscode_file_with_exactly_a_thousand_servers_is_imported() {
+    let machine = Machine::new();
+    let entries: serde_json::Map<String, Value> = (0..1000)
+        .map(|i| {
+            (
+                format!("s{i}"),
+                json!({"type": "stdio", "command": "s-mcp"}),
+            )
+        })
+        .collect();
+    write_json(&machine.vscode_workspace(), &json!({"servers": entries}));
+
+    let result = machine.init(&["--client", "vscode"]);
+
+    assert_eq!(result.code, Some(0), "{}", result.stderr);
+    assert_eq!(servers(&machine.callgate_toml()).len(), 1000);
+}
+
+/// A second `init` finds callgate's own entry in Codex's TOML and VS Code's
+/// JSONC, as it does in Claude Desktop's file: it imports nothing and
+/// changes nothing.
+#[rstest::rstest]
+#[case::codex("codex")]
+#[case::vscode("vscode")]
+fn con_002_a_second_init_leaves_codex_and_vscode_as_they_are(#[case] client: &str) {
+    let (machine, path) = if client == "codex" {
+        let machine = Machine::new().with_codex();
+        let path = machine.codex_user();
+        (machine, path)
+    } else {
+        let machine = Machine::new().with_vscode_workspace();
+        let path = machine.vscode_workspace();
+        (machine, path)
+    };
+    let first = machine.init(&[]);
+    assert_eq!(first.code, Some(0), "{}", first.stderr);
+    let after_first = std::fs::read(&path).expect("read");
+
+    let second = machine.init(&["--config", "second.toml", "--json"]);
+
+    assert_failed_with(&second, "nothing_to_import");
+    assert_eq!(std::fs::read(&path).expect("read"), after_first);
+    assert_eq!(machine.backups(&path).len(), 1);
+    assert!(
+        !machine.project.path().join("second.toml").exists(),
+        "callgate's own entry was imported"
+    );
+}
+
+/// Note 1 of 8112692341: in the Copilot file, a bare `$NAME` is a reference
+/// only for names that start `COPILOT_MCP_`, as the fields page Copilot
+/// CLI's page links gives it. It is expanded when `init` runs; any other
+/// bare `$NAME` (a shell's `$HOME`) is kept as written.
+#[test]
+fn con_002_the_copilot_files_bare_copilot_mcp_variables_are_expanded_and_others_kept() {
+    let machine = Machine::new();
+    write_json(
+        &machine.copilot(),
+        &json!({"mcpServers": {"tracker": {
+            "command": "tracker-mcp",
+            "args": ["--cache", "$HOME/.cache/tracker"],
+            "env": {"MODE": "$COPILOT_MCP_MODE"}
+        }}}),
+    );
+
+    let result = machine.init_with_env(&[("COPILOT_MCP_MODE", "ro")], &["--client", "vscode"]);
+
+    assert_eq!(result.code, Some(0), "{}", result.stderr);
+    let tracker = &servers(&machine.callgate_toml())["tracker"];
+    assert_eq!(tracker["env"]["MODE"], "ro");
+    assert_eq!(tracker["args"], json!(["--cache", "$HOME/.cache/tracker"]));
+}
+
+/// An unset bare `$COPILOT_MCP_…` stops the import, like `${…}`.
+#[test]
+fn con_002_an_unset_bare_copilot_mcp_variable_stops_the_import() {
+    let machine = Machine::new();
+    write_json(
+        &machine.copilot(),
+        &json!({"mcpServers": {"tracker": {
+            "command": "tracker-mcp",
+            "env": {"MODE": "$COPILOT_MCP_MODE"}
+        }}}),
+    );
+    let before = std::fs::read(machine.copilot()).expect("read");
+
+    let result = machine.init(&["--client", "vscode", "--json"]);
+
+    let document = assert_failed_with(&result, "invalid_server");
+    let message = document["error"]["message"].as_str().expect("a message");
+    assert!(
+        message.contains("tracker") && message.contains("COPILOT_MCP_MODE"),
+        "{message}"
+    );
+    assert_eq!(std::fs::read(machine.copilot()).expect("read"), before);
+    assert!(!machine.callgate_toml().exists());
+}
+
+/// Note 1 of 8112692341: `.github/mcp.json` is named by Copilot CLI's page
+/// only, not by VS Code's (its two MCP pages, dated 12/15/2026, list
+/// `.vscode/mcp.json`, the profile's `mcp.json`, `.mcp.json` and the
+/// Copilot file). So no client of `init` reads it: it is not imported and
+/// not changed, and when it holds a server `init` warns, naming the file and
+/// the count, on every run that chooses `vscode`, as for `settings.json`.
+#[test]
+fn con_002_a_github_mcp_json_is_warned_about_on_a_vscode_run_and_not_imported() {
+    let machine = Machine::new().with_claude_code();
+    let github = machine.project.path().join(".github/mcp.json");
+    write_json(
+        &github,
+        &json!({"mcpServers": {
+            "gh-a": {"command": "gh-a-mcp"},
+            "gh-b": {"command": "gh-b-mcp"},
+            "gh-c": {"command": "gh-c-mcp"}
+        }}),
+    );
+    let before = std::fs::read(&github).expect("read");
+    let about_it = |run: &Run| -> Vec<String> {
+        warnings(&document(run))
+            .into_iter()
+            .filter(|w| w.contains(".github"))
+            .collect()
+    };
+
+    let claude_code_only = machine.init(&["--client", "claude-code", "--dry-run", "--json"]);
+    let vscode = machine.init(&["--client", "vscode", "--json"]);
+
+    assert_eq!(
+        claude_code_only.code,
+        Some(0),
+        "{}",
+        claude_code_only.stderr
+    );
+    assert!(
+        about_it(&claude_code_only).is_empty(),
+        "vscode is not chosen"
+    );
+    assert_eq!(vscode.code, Some(0), "{}", vscode.stderr);
+    let named = about_it(&vscode);
+    assert_eq!(named.len(), 1, "{named:?}");
+    assert!(
+        outside_paths(&named[0])
+            .split(|c: char| !c.is_ascii_digit())
+            .any(|n| n == "3"),
+        "the count: {}",
+        named[0]
+    );
+    let servers = servers(&machine.callgate_toml());
+    assert!(
+        ["gh-a", "gh-b", "gh-c"]
+            .iter()
+            .all(|k| !servers.contains_key(*k))
+    );
+    assert_eq!(std::fs::read(&github).expect("read"), before);
+    assert!(machine.backups(&github).is_empty());
+}
+
+/// Note 2 of 8112692341: a Codex profile file (`<name>.config.toml` beside
+/// `config.toml`, laid over it by `codex --profile <name>`) is not read and
+/// not changed, but one that holds servers is warned about, naming the file
+/// and the count; one that cannot be read is one warning, not a failure.
+/// The old `[profiles.<name>]` tables, which Codex no longer reads, are
+/// ignored without a word.
+#[test]
+fn con_002_codex_profile_files_with_servers_are_warned_about_and_not_read() {
+    let machine = Machine::new();
+    write_text(
+        &machine.codex_user(),
+        &format!(
+            "{CODEX_BEFORE}{CODEX_SERVERS}[profiles.legacy]\nmodel = \"o3\"\n\n[profiles.legacy.mcp_servers.old-profile]\ncommand = \"old-mcp\"\n\n{CODEX_AFTER}"
+        ),
+    );
+    let review = machine.home.path().join(".codex/review.config.toml");
+    write_text(
+        &review,
+        "model = \"o3\"\n\n[mcp_servers.review-a]\ncommand = \"review-a-mcp\"\n\n[mcp_servers.review-b]\ncommand = \"review-b-mcp\"\n\n[mcp_servers.review-c]\ncommand = \"review-c-mcp\"\n",
+    );
+    let quiet = machine.home.path().join(".codex/fast.config.toml");
+    write_text(&quiet, "model = \"o4-mini\"\n");
+    let broken = machine.home.path().join(".codex/broken.config.toml");
+    std::fs::create_dir_all(&broken).expect("a directory where the file is");
+    let before: Vec<Vec<u8>> = [&review, &quiet]
+        .iter()
+        .map(|p| std::fs::read(p).expect("read"))
+        .collect();
+
+    let result = machine.init(&["--json"]);
+
+    assert_eq!(result.code, Some(0), "{}", result.stderr);
+    let servers = servers(&machine.callgate_toml());
+    assert_eq!(
+        servers.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["docs", "figma"]
+    );
+    let all = warnings(&document(&result));
+    let about = |name: &str| -> Vec<&String> { all.iter().filter(|w| w.contains(name)).collect() };
+    let review_named = about("review.config.toml");
+    assert_eq!(review_named.len(), 1, "{all:?}");
+    assert!(
+        outside_paths(review_named[0])
+            .split(|c: char| !c.is_ascii_digit())
+            .any(|n| n == "3"),
+        "the count: {}",
+        review_named[0]
+    );
+    assert_eq!(about("broken.config.toml").len(), 1, "{all:?}");
+    assert!(about("fast.config.toml").is_empty(), "no servers: {all:?}");
+    assert!(
+        about("legacy").is_empty()
+            && about("old-profile").is_empty()
+            && about("profiles").is_empty(),
+        "the old profile tables are ignored without a word: {all:?}"
+    );
+    for (path, bytes) in [&review, &quiet].iter().zip(&before) {
+        assert_eq!(
+            &std::fs::read(path).expect("read"),
+            bytes,
+            "{}",
+            path.display()
+        );
+        assert!(machine.backups(path).is_empty(), "{}", path.display());
+    }
 }
 
 // --- goose (#17, Phase 3, the second pull request) -------------------------------------
