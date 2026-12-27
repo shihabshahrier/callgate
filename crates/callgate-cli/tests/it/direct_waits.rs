@@ -9675,14 +9675,15 @@ async fn app_008_an_unreadable_requests_expiry_is_recorded_once_by_two_claimers(
     let damage = "UPDATE approvals SET data = '{FORGED' WHERE approval_id = ?1";
     assert_eq!(edit_store(setup.path(), damage, &[&id]).await, 1);
 
-    // A: past the request's hour, its sweep held before the run's end.
-    set_clock(&clock, 4_000);
+    // A: past the request's hour, its sweep held before the run's end. It starts
+    // before that: the sweep a `serve` starts with would hold its handshake.
     let holds = setup.path().join("holds");
     std::fs::create_dir(&holds).expect("the holds directory");
     let hook = format!("hold:run_ending:{}", holds.display());
     let (mut a_child, a_client) = setup
         .serve_with(&[clock_env, ("CALLGATE_TEST_STORE", &hook)])
         .await;
+    set_clock(&clock, 4_000);
     {
         let nobody = std::future::pending::<Value>();
         tokio::pin!(nobody);
@@ -9746,14 +9747,15 @@ async fn app_008_an_unreadable_requests_expiry_is_not_recorded_by_a_claimer_past
     let damage = "UPDATE approvals SET data = '{FORGED' WHERE approval_id = ?1";
     assert_eq!(edit_store(setup.path(), damage, &[&id]).await, 1);
 
-    // A: past the request's hour, held with the column written.
-    set_clock(&clock, 4_000);
+    // A: past the request's hour, held with the column written. It starts
+    // before that: the sweep a `serve` starts with would hold its handshake.
     let holds = setup.path().join("holds");
     std::fs::create_dir(&holds).expect("the holds directory");
     let hook = format!("hold:expiry_journaling,run_ending:{}", holds.display());
     let (a_child, a_client) = setup
         .serve_with(&[clock_env, ("CALLGATE_TEST_STORE", &hook)])
         .await;
+    set_clock(&clock, 4_000);
     {
         let nobody = std::future::pending::<Value>();
         tokio::pin!(nobody);
