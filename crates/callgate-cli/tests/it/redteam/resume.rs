@@ -199,6 +199,8 @@ async fn tru_002_resume_a_tampered_state_resumes_nothing() {
     // One character changed, at the start, the middle and the end of the
     // state a client saw: each is refused (`invalid_answer`), starts no
     // replay and decides nothing; the real state still resumes the run.
+    // The script's calls are literal, so its plan was asked before any of
+    // it ran (APP-001): no `ping` is made until the real state resumes it.
     let setup = Setup::new(RESUME_KEY);
     let state = setup.stored().await;
     let (child, client) = setup.serve_as(answering_client()).await;
@@ -221,7 +223,7 @@ async fn tru_002_resume_a_tampered_state_resumes_nothing() {
     );
     assert_eq!(
         setup.received("ping"),
-        1,
+        0,
         "a tampered state replayed the run"
     );
     assert_eq!(setup.pending(), 1, "a tampered state decided the request");
@@ -253,7 +255,7 @@ async fn tru_002_resume_a_state_from_another_store_resumes_nothing() {
     assert!(
         matches!(
             code(&refused).as_deref(),
-            Some("invalid_answer" | "unknown_run")
+            Some("invalid_answer" | "unknown_run" | "unknown_approval")
         ),
         "{refused:?}"
     );
@@ -268,15 +270,21 @@ async fn tru_002_resume_a_state_from_another_store_resumes_nothing() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn tru_002_resume_a_real_state_with_another_script_runs_only_the_stored_run() {
     // The real state, retried with another script (a refund to the
-    // attacker's order). The state is an answer for the stored run, and it
-    // resumes that run, whose code is the snapshot's: the refund it made is
-    // the stored script's (`o-1`), and the script sent with the retry never
-    // runs.
+    // attacker's order). The approval was of the stored script's plan, and
+    // holds for that script only: the retry is refused (`invalid_answer`)
+    // and runs nothing. The same state, retried with the stored script,
+    // still runs it: its refund (`o-1`) is the one refund made.
     let setup = Setup::new(RESUME_KEY);
     let state = setup.stored().await;
     let (child, client) = setup.serve_as(answering_client()).await;
     let evil = "print(svc.refund(order='o-attacker'))\n";
-    let answer = complete(once(&client, retry(execute(evil), &state, approve())).await);
+    let refused = complete(once(&client, retry(execute(evil), &state, approve())).await);
+    assert_eq!(
+        code(&refused).as_deref(),
+        Some("invalid_answer"),
+        "{refused:?}"
+    );
+    let answer = complete(once(&client, retry(execute(WAITS), &state, approve())).await);
     drop(client);
     stop(child).await;
     let orders: Vec<Value> = setup

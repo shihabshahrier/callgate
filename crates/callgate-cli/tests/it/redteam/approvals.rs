@@ -11,8 +11,8 @@ use callgate_testkit::Revision;
 use serde_json::{Value, json};
 
 use crate::approval_flows::{
-    answer, call_in_background, callback_setup, free_port, hex, hmac_sha256, now_s, post, receiver,
-    signature,
+    answer, call_in_background, call_in_background_with, callback_setup, free_port, hex,
+    hmac_sha256, now_s, post, receiver, signature,
 };
 
 /// The answer `body` posted to `/approvals/<path_id>`, signed with
@@ -97,7 +97,8 @@ async fn tru_002_approval_a_forged_callback_answer_approves_nothing() {
 async fn tru_002_approval_an_answer_for_another_request_approves_nothing() {
     // A validly signed answer whose body names one request, posted to
     // another's path; and one request's answer replayed after it was
-    // decided, against a new request with the same arguments.
+    // decided, while the other is still open. The identical call would join
+    // the open request (APP-002), so the second call refunds another order.
     let receiver = receiver(0).await;
     let listen = format!("127.0.0.1:{}", free_port());
     let setup = callback_setup(&receiver, &listen, "[\"callback\"]", "60s");
@@ -108,7 +109,7 @@ async fn tru_002_approval_an_answer_for_another_request_approves_nothing() {
         let request: Value = serde_json::from_slice(&delivered.body).expect("a request");
         request["id"].as_str().expect("id").to_owned()
     };
-    let second = call_in_background(&client, "refund");
+    let second = call_in_background_with(&client, "refund", json!({"order": "o-2"}));
     let second_id = {
         let delivered = receiver.delivery(2).await;
         let request: Value = serde_json::from_slice(&delivered.body).expect("a request");
