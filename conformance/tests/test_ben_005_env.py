@@ -367,6 +367,18 @@ def test_ben_005_env_the_readme_builds_every_binary_a_run_takes() -> None:
     assert "callgate-typecheck" in vm().BINARIES
 
 
+def test_ben_005_env_the_vm_gives_conf_12_its_internet_target() -> None:
+    # SPEC v0.3, section 7.4 (#236, item 2): before the suite runs, root
+    # puts 192.0.2.1/32 (TEST-NET-1) on a dummy interface and lets the
+    # runner, which runs as `conformance`, listen on its port 443.
+    boot = vm().BOOT_SCRIPT
+    run_at = boot.index("runuser -l conformance")
+    setup = boot[:run_at]
+    assert "type dummy" in setup, setup
+    assert "192.0.2.1/32" in setup, setup
+    assert "ip_unprivileged_port_start=443" in setup, setup
+
+
 def test_ben_005_env_a_run_checks_the_harness_before_its_suite() -> None:
     # The architect's ruling on #236, item 4: before the suite starts, the
     # VM's run has the harness check itself (`callgate doctor --json` with
