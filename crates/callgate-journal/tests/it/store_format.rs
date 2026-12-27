@@ -50,10 +50,12 @@ async fn user_version(path: &Path) -> i64 {
 /// into the file, so the file's bytes are the whole store.
 async fn set_user_version(path: &Path, version: i64) {
     let pool = connect(path).await;
-    sqlx::query(&format!("PRAGMA user_version = {version}"))
-        .execute(&pool)
-        .await
-        .expect("set user_version");
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "PRAGMA user_version = {version}"
+    )))
+    .execute(&pool)
+    .await
+    .expect("set user_version");
     sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
         .execute(&pool)
         .await
@@ -154,7 +156,16 @@ async fn jrn_001_an_unversioned_store_is_read_as_the_first_format_and_only_a_wri
     let reader = JournalReader::open(&path)
         .await
         .expect("the reader opens it");
-    let runs = reader.runs(&RunQuery::default()).await.expect("its runs");
+    let runs = reader
+        .runs(&RunQuery {
+            now_ms: 0,
+            since_ms: None,
+            status: None,
+            run_id: None,
+            limit: 10,
+        })
+        .await
+        .expect("its runs");
     drop(reader);
     let after_reading = std::fs::read(&path).expect("the store's bytes");
     let read_version = user_version(&path).await;

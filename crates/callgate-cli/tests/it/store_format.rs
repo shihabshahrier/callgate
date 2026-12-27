@@ -72,10 +72,10 @@ impl Setup {
             .connect_with(SqliteConnectOptions::new().filename(&store))
             .await
             .expect("connect");
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             "PRAGMA user_version = {}",
             i64::from(STORE_FORMAT) + 1
-        ))
+        )))
         .execute(&pool)
         .await
         .expect("set user_version");
