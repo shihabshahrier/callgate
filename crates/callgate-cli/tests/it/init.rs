@@ -58,6 +58,20 @@ impl Machine {
         self.project.path().join(".cursor/mcp.json")
     }
 
+    /// Claude Desktop's one file (#17, Phase 3), where its documentation
+    /// puts it (modelcontextprotocol.io, "Connect to local MCP servers",
+    /// read on 27 Dec 2026): `~/Library/Application Support/Claude/` on
+    /// macOS, `~/.config/Claude/` on Linux (the harness sets
+    /// `XDG_CONFIG_HOME` to `~/.config`).
+    fn claude_desktop(&self) -> PathBuf {
+        let dir = if cfg!(target_os = "macos") {
+            self.home.path().join("Library/Application Support")
+        } else {
+            self.home.path().join(".config")
+        };
+        dir.join("Claude/claude_desktop_config.json")
+    }
+
     fn callgate_toml(&self) -> PathBuf {
         self.project.path().join("callgate.toml")
     }
@@ -110,6 +124,21 @@ impl Machine {
         self
     }
 
+    /// Claude Desktop: two stdio servers among the app's other settings,
+    /// written by hand in a layout no serializer gives, so that a file
+    /// written back whole shows. The servers part is [`DESKTOP_SERVERS`];
+    /// what is around it is [`DESKTOP_BEFORE`] and [`DESKTOP_AFTER`].
+    fn with_claude_desktop(self) -> Machine {
+        let path = self.claude_desktop();
+        std::fs::create_dir_all(path.parent().expect("a parent")).expect("mkdir");
+        std::fs::write(
+            &path,
+            format!("{DESKTOP_BEFORE}{DESKTOP_SERVERS}{DESKTOP_AFTER}"),
+        )
+        .expect("write");
+        self
+    }
+
     fn init(&self, args: &[&str]) -> Run {
         self.init_with_env(&[], args)
     }
@@ -143,6 +172,7 @@ impl Machine {
             self.claude_project(),
             self.cursor_user(),
             self.cursor_project(),
+            self.claude_desktop(),
         ]
         .into_iter()
         .filter(|p| p.exists())
@@ -172,6 +202,18 @@ impl Machine {
         found
     }
 }
+
+/// Claude Desktop's file before its servers: the app's own settings, in
+/// an order and a spacing of their own.
+const DESKTOP_BEFORE: &str = "{\n\t\"globalShortcut\" : \"Ctrl+Space\",\n\t\"mcpServers\" : ";
+
+/// Claude Desktop's servers, as its documentation shows them (`command`,
+/// `args`, `env`).
+const DESKTOP_SERVERS: &str = "{\n\t\t\"desktop-files\": {\"command\": \"npx\", \"args\": [\"-y\", \"@modelcontextprotocol/server-filesystem\", \"/home/me/Desktop\"]},\n\t\t\"weather\": {\"command\": \"weather-mcp\", \"args\": [], \"env\": {\"UNITS\": \"si\"}}\n\t}";
+
+/// Claude Desktop's file after its servers.
+const DESKTOP_AFTER: &str =
+    ",\n\t\"preferences\" : {\"menuBarEnabled\": true,  \"quickEntryShortcut\": \"off\"}\n}\n";
 
 fn write_json(path: &Path, value: &Value) {
     std::fs::create_dir_all(path.parent().expect("a parent")).expect("mkdir");
@@ -1616,4 +1658,1456 @@ fn con_002_an_unknown_store_is_a_usage_error() {
 
     assert_eq!(result.code, Some(2), "{}", result.stderr);
     assert_eq!(machine.client_files(), before);
+}
+
+// --- Claude Desktop (#17, Phase 3) ----------------------------------------------------
+//
+// Paths, format and fields as Claude Desktop's documentation gives them:
+// modelcontextprotocol.io, "Connect to local MCP servers", read on
+// 27 Dec 2026 (the page names no Claude Desktop version). One file,
+// `claude_desktop_config.json`, servers under `mcpServers` with `command`,
+// `args` and `env`. The ruling on #17: `--client claude-desktop`; everything
+// outside the imported entries kept byte for byte; `--undo` by today's rule.
+
+/// The `--json` document a run printed.
+fn document(run: &Run) -> Value {
+    serde_json::from_str(&run.stdout).unwrap_or_else(|e| {
+        panic!(
+            "not a JSON document ({e}):\n{}\nstderr:\n{}",
+            run.stdout, run.stderr
+        )
+    })
+}
+
+#[test]
+fn con_002_imports_claude_desktop_servers_into_a_valid_callgate_toml() {
+    let machine = Machine::new().with_claude_code().with_claude_desktop();
+    let claude_code_before = [
+        std::fs::read(machine.claude_user()).expect("read"),
+        std::fs::read(machine.claude_project()).expect("read"),
+    ];
+
+    let result = machine.init(&["--client", "claude-desktop"]);
+
+    assert_eq!(result.code, Some(0), "{}", result.stderr);
+    let servers = servers(&machine.callgate_toml());
+    assert_eq!(
+        servers.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["desktop-files", "weather"],
+        "only Claude Desktop's servers"
+    );
+    assert_eq!(servers["desktop-files"]["command"], "npx");
+    assert_eq!(
+        servers["desktop-files"]["args"],
+        json!([
+            "-y",
+            "@modelcontextprotocol/server-filesystem",
+            "/home/me/Desktop"
+        ])
+    );
+    assert_eq!(servers["weather"]["command"], "weather-mcp");
+    assert_eq!(servers["weather"]["env"]["UNITS"], "si");
+    assert_eq!(
+        [
+            std::fs::read(machine.claude_user()).expect("read"),
+            std::fs::read(machine.claude_project()).expect("read"),
+        ],
+        claude_code_before,
+        "--client claude-desktop changed Claude Code's files"
+    );
+    assert_valid(
+        &callgate(machine.project.path(), &["check", "callgate.toml"]),
+        "callgate.toml",
+    );
+}
+
+/// The default is every client that has a config (#17): Claude Desktop's
+/// servers and file are in the plan beside Claude Code's.
+#[test]
+fn con_002_dry_run_lists_claude_desktop_beside_the_other_clients_and_changes_nothing() {
+    let machine = Machine::new().with_claude_code().with_claude_desktop();
+    let before = machine.client_files();
+
+    let result = machine.init(&["--dry-run"]);
+
+    assert_eq!(result.code, Some(0), "{}", result.stderr);
+    for server in ["desktop-files", "weather", "filesystem", "github"] {
+        assert!(
+            result.stdout.contains(server),
+            "{server} not listed:\n{}",
+            result.stdout
+        );
+    }
+    assert!(
+        result.stdout.contains("Claude/claude_desktop_config.json"),
+        "Claude Desktop's file is not named:\n{}",
+        result.stdout
+    );
+    assert_eq!(machine.client_files(), before, "a dry run changed a file");
+    assert!(machine.backups(&machine.claude_desktop()).is_empty());
+    assert!(!machine.callgate_toml().exists());
+}
+
+/// The JSON form of the plan names Claude Desktop's file among the files
+/// to change.
+#[test]
+fn con_002_the_json_plan_names_claude_desktops_file() {
+    let machine = Machine::new().with_claude_desktop();
+
+    let result = machine.init(&["--dry-run", "--json"]);
+
+    assert_eq!(result.code, Some(0), "{}", result.stderr);
+    let files: Vec<PathBuf> = document(&result)["files"]
+        .as_array()
+        .expect("files")
+        .iter()
+        .map(|f| machine.reported(f["file"].as_str().expect("a file")))
+        .collect();
+    let desktop = machine.claude_desktop().canonicalize().expect("canonical");
+    assert!(files.contains(&desktop), "{files:?}");
+}
+
+/// Everything outside `mcpServers` keeps its bytes: the hand-written
+/// spacing, the tabs, the key order and the settings after the servers.
+#[test]
+fn con_002_rewiring_claude_desktop_keeps_everything_outside_its_servers_byte_for_byte() {
+    let machine = Machine::new().with_claude_desktop();
+
+    let result = machine.init(&[]);
+
+    assert_eq!(result.code, Some(0), "{}", result.stderr);
+    let text = std::fs::read_to_string(machine.claude_desktop()).expect("read");
+    let servers = text
+        .strip_prefix(DESKTOP_BEFORE)
+        .and_then(|rest| rest.strip_suffix(DESKTOP_AFTER))
+        .unwrap_or_else(|| panic!("the text around the servers changed:\n{text}"));
+    let servers: Value = serde_json::from_str(servers).expect("the servers part is JSON");
+    assert_callgate_entry(&servers, &machine.callgate_toml());
+    let whole: Value = serde_json::from_str(&text).expect("the file is JSON");
+    assert_eq!(whole["globalShortcut"], "Ctrl+Space");
+}
+
+#[test]
+fn con_002_claude_desktops_file_gets_a_byte_identical_backup_and_undo_restores_it() {
+    let machine = Machine::new().with_claude_desktop();
+    let before = std::fs::read(machine.claude_desktop()).expect("read");
+    let imported = machine.init(&[]);
+    assert_eq!(imported.code, Some(0), "{}", imported.stderr);
+    let backups = machine.backups(&machine.claude_desktop());
+    assert_eq!(backups.len(), 1, "{backups:?}");
+    assert_eq!(std::fs::read(&backups[0]).expect("read"), before);
+
+    let undone = machine.init(&["--undo"]);
+
+    assert_eq!(undone.code, Some(0), "{}", undone.stderr);
+    assert_eq!(
+        std::fs::read(machine.claude_desktop()).expect("read"),
+        before,
+        "undo did not restore every byte"
+    );
+    assert!(
+        undone.stdout.contains("claude_desktop_config.json"),
+        "{}",
+        undone.stdout
+    );
+    assert!(machine.backups(&machine.claude_desktop()).is_empty());
+}
+
+/// The ruling's answer 5: `--undo` puts the servers back and leaves what
+/// the app changed since `init` outside them as it is now.
+#[test]
+fn con_002_undo_keeps_what_claude_desktop_changed_outside_its_servers() {
+    let machine = Machine::new().with_claude_desktop();
+    let imported = machine.init(&[]);
+    assert_eq!(imported.code, Some(0), "{}", imported.stderr);
+    let path = machine.claude_desktop();
+    let rewired = std::fs::read_to_string(&path).expect("read");
+    let changed = rewired.replacen("Ctrl+Space", "Alt+Space", 1);
+    assert_ne!(changed, rewired);
+    std::fs::write(&path, &changed).expect("the app changes a setting");
+
+    let undone = machine.init(&["--undo"]);
+
+    assert_eq!(undone.code, Some(0), "{}", undone.stderr);
+    assert_eq!(
+        std::fs::read_to_string(&path).expect("read"),
+        format!(
+            "{}{DESKTOP_SERVERS}{DESKTOP_AFTER}",
+            DESKTOP_BEFORE.replacen("Ctrl+Space", "Alt+Space", 1)
+        )
+    );
+}
+
+#[test]
+fn con_002_undo_refuses_when_claude_desktops_servers_changed_since_init() {
+    let machine = Machine::new().with_claude_desktop();
+    let imported = machine.init(&[]);
+    assert_eq!(imported.code, Some(0), "{}", imported.stderr);
+    let path = machine.claude_desktop();
+    let edited =
+        std::fs::read_to_string(&path)
+            .expect("read")
+            .replacen("\"callgate\"", "\"mine\"", 1);
+    std::fs::write(&path, &edited).expect("the user edits the servers");
+
+    let undone = machine.init(&["--undo", "--json"]);
+
+    assert_eq!(undone.code, Some(1), "{}", undone.stderr);
+    let document = document(&undone);
+    assert_eq!(document["error"]["code"], "servers_changed", "{document}");
+    let backup = machine.backups(&path);
+    assert_eq!(backup.len(), 1, "the backup is kept: {backup:?}");
+    let name = backup[0]
+        .file_name()
+        .expect("a name")
+        .to_string_lossy()
+        .into_owned();
+    assert!(
+        document.to_string().contains(&name),
+        "the backup is not named: {document}"
+    );
+    assert_eq!(std::fs::read_to_string(&path).expect("read"), edited);
+}
+
+#[test]
+fn con_002_a_second_init_leaves_claude_desktop_as_it_is() {
+    let machine = Machine::new().with_claude_desktop();
+    let first = machine.init(&[]);
+    assert_eq!(first.code, Some(0), "{}", first.stderr);
+    let after_first = std::fs::read(machine.claude_desktop()).expect("read");
+
+    machine.init(&["--config", "second.toml"]);
+
+    assert_eq!(
+        std::fs::read(machine.claude_desktop()).expect("read"),
+        after_first
+    );
+    assert_eq!(machine.backups(&machine.claude_desktop()).len(), 1);
+    assert!(
+        !machine.project.path().join("second.toml").exists(),
+        "callgate's own entry was imported"
+    );
+}
+
+/// `mcpServers` that is not an object is a client file callgate cannot
+/// read: `invalid_client_file`, naming the file, and nothing changes.
+#[test]
+fn con_002_a_claude_desktop_file_whose_servers_are_not_an_object_is_invalid() {
+    let machine = Machine::new();
+    let path = machine.claude_desktop();
+    std::fs::create_dir_all(path.parent().expect("a parent")).expect("mkdir");
+    std::fs::write(&path, "{\"mcpServers\": [\"npx\"]}\n").expect("write");
+
+    let result = machine.init(&["--json"]);
+
+    assert_eq!(result.code, Some(1), "{}", result.stderr);
+    let document = document(&result);
+    assert_eq!(
+        document["error"]["code"], "invalid_client_file",
+        "{document}"
+    );
+    assert!(
+        document.to_string().contains("claude_desktop_config.json"),
+        "{document}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&path).expect("read"),
+        "{\"mcpServers\": [\"npx\"]}\n"
+    );
+    assert!(!machine.callgate_toml().exists());
+}
+
+/// On Linux the app's config directory is `$XDG_CONFIG_HOME/Claude/` when
+/// the variable is set, `~/.config/Claude/` (the page's path) otherwise
+/// (ruled on #17, 8111388586).
+#[cfg(target_os = "linux")]
+#[test]
+fn con_002_claude_desktop_on_linux_follows_xdg_config_home() {
+    let machine = Machine::new();
+    let xdg = machine.home.path().join("elsewhere");
+    let path = xdg.join("Claude/claude_desktop_config.json");
+    std::fs::create_dir_all(path.parent().expect("a parent")).expect("mkdir");
+    std::fs::write(
+        &path,
+        format!("{DESKTOP_BEFORE}{DESKTOP_SERVERS}{DESKTOP_AFTER}"),
+    )
+    .expect("write");
+    let xdg_text = xdg.display().to_string();
+
+    let result = machine.init_with_env(&[("XDG_CONFIG_HOME", &xdg_text)], &["--dry-run"]);
+
+    assert_eq!(result.code, Some(0), "{}", result.stderr);
+    assert!(result.stdout.contains("weather"), "{}", result.stdout);
+}
+
+/// `nothing_to_import` names no client (#17); it lists the files looked
+/// at, Claude Desktop's among them.
+#[test]
+fn con_002_nothing_to_import_names_no_client_and_lists_claude_desktops_file() {
+    let machine = Machine::new();
+
+    let result = machine.init(&["--json"]);
+
+    assert_eq!(result.code, Some(1), "{}", result.stderr);
+    let document = document(&result);
+    assert_eq!(document["error"]["code"], "nothing_to_import", "{document}");
+    let message = document["error"]["message"]
+        .as_str()
+        .expect("a message")
+        .to_owned();
+    for client in ["Claude Code", "Cursor"] {
+        assert!(!message.contains(client), "names {client}: {message}");
+    }
+    assert!(
+        message.contains("claude_desktop_config.json"),
+        "Claude Desktop's file is not among those looked at: {message}"
+    );
+}
+
+/// The `warnings` of a `--json` document.
+fn warnings(document: &Value) -> Vec<String> {
+    document["warnings"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .map(|w| w.as_str().expect("a warning is text").to_owned())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn write_text(path: &Path, text: &str) {
+    std::fs::create_dir_all(path.parent().expect("a parent")).expect("mkdir");
+    std::fs::write(path, text).expect("write");
+}
+
+/// A whole TOML text, as JSON.
+fn toml_json(text: &str) -> Value {
+    let root = DeTable::parse(text).unwrap_or_else(|e| panic!("not TOML ({e}):\n{text}"));
+    Value::Object(
+        root.get_ref()
+            .iter()
+            .map(|(k, v)| (k.get_ref().to_string(), toml_value(v.get_ref())))
+            .collect(),
+    )
+}
+
+/// The run failed with `code`, as a `--json` document.
+fn assert_failed_with(run: &Run, code: &str) -> Value {
+    assert_eq!(run.code, Some(1), "{}\n{}", run.stdout, run.stderr);
+    let document = document(run);
+    assert_eq!(document["error"]["code"], code, "{document}");
+    document
+}
+
+// --- Codex (#17, Phase 3) -------------------------------------------------------------
+//
+// Codex's documentation: learn.chatgpt.com/docs/extend/mcp and
+// learn.chatgpt.com/docs/config-file/config-reference (where
+// developers.openai.com/codex now redirects), read on 27 Dec 2026; the
+// newest release then was 0.181.0-alpha.25 (no stable release was shown).
+// Servers are `[mcp_servers.<name>]` tables in `$CODEX_HOME/config.toml`
+// (default `~/.codex/config.toml`) and in a project's `.codex/config.toml`.
+// Rulings on #17: 8109468138 and 8111388586.
+
+impl Machine {
+    /// A path as the output names it: the harness writes the project
+    /// directory as `[DIR]`.
+    fn reported(&self, text: &str) -> PathBuf {
+        match text.strip_prefix("[DIR]") {
+            Some(rest) => PathBuf::from(format!("{}{rest}", self.project_path().display())),
+            None => PathBuf::from(text),
+        }
+        .canonicalize()
+        .unwrap_or_else(|e| panic!("{text}: {e}"))
+    }
+
+    fn codex_user(&self) -> PathBuf {
+        self.home.path().join(".codex/config.toml")
+    }
+
+    fn codex_project(&self) -> PathBuf {
+        self.project.path().join(".codex/config.toml")
+    }
+
+    /// Codex's user file, hand-written: settings with comments, two
+    /// servers ([`CODEX_SERVERS`]), and a table after them.
+    fn with_codex(self) -> Machine {
+        write_text(
+            &self.codex_user(),
+            &format!("{CODEX_BEFORE}{CODEX_SERVERS}{CODEX_AFTER}"),
+        );
+        self
+    }
+
+    /// Codex's user file with one server, `[mcp_servers.<name>]` followed
+    /// by `body`.
+    fn with_codex_server(self, name: &str, body: &str) -> Machine {
+        write_text(
+            &self.codex_user(),
+            &format!("{CODEX_BEFORE}[mcp_servers.{name}]\n{body}\n{CODEX_AFTER}"),
+        );
+        self
+    }
+}
+
+const CODEX_BEFORE: &str = "# Codex's own settings.\nmodel = \"o4-mini\"   # the default model\napproval_policy = \"on-request\"\n\n";
+
+/// A stdio server with an `env` sub-table and an HTTP server, with fields
+/// about Codex's own handling (timeouts) that are not imported, silently.
+const CODEX_SERVERS: &str = r#"[mcp_servers.docs]
+# pinned to stdio: this comment goes with its entry
+command = "docs-mcp"
+args = ["--stdio"]
+startup_timeout_sec = 20
+
+[mcp_servers.docs.env]
+LANG = "C"
+
+[mcp_servers.figma]
+url = "https://mcp.figma.example/mcp"
+tool_timeout_sec = 90
+
+"#;
+
+const CODEX_AFTER: &str = "[tui]\nnotifications = true   # kept\n";
+
+/// The servers part of a rewired Codex file: the text left once the text
+/// before and after the servers is taken away, which must be intact.
+fn codex_servers_part(text: &str) -> String {
+    let rest = text
+        .strip_prefix(CODEX_BEFORE)
+        .unwrap_or_else(|| panic!("the text before the servers changed:\n{text}"));
+    assert_eq!(
+        rest.matches(CODEX_AFTER).count(),
+        1,
+        "the text after the servers changed:\n{text}"
+    );
+    rest.replacen(CODEX_AFTER, "", 1)
+}
+
+/// The entry `init` puts in a Codex file, `[mcp_servers.callgate]`, as the
+/// only server.
+fn assert_codex_entry(servers_part: &str, config: &Path) {
+    let parsed = toml_json(servers_part);
+    assert_eq!(
+        parsed
+            .as_object()
+            .expect("a table")
+            .keys()
+            .collect::<Vec<_>>(),
+        ["mcp_servers"],
+        "{servers_part}"
+    );
+    assert_callgate_entry(&parsed["mcp_servers"], config);
+}
+
+#[test]
+fn con_002_imports_codex_servers_into_a_valid_callgate_toml() {
+    let machine = Machine::new().with_claude_code().with_codex();
+
+    let result = machine.init(&["--client", "codex", "--json"]);
+
+    assert_eq!(result.code, Some(0), "{}", result.stderr);
+    let servers = servers(&machine.callgate_toml());
+    assert_eq!(
+        servers.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["docs", "figma"],
+        "only Codex's servers"
+    );
+    assert_eq!(servers["docs"]["command"], "docs-mcp");
+    assert_eq!(servers["docs"]["args"], json!(["--stdio"]));
+    assert_eq!(servers["docs"]["env"]["LANG"], "C");
+    assert_eq!(servers["figma"]["url"], "https://mcp.figma.example/mcp");
+    // Codex's own timeouts are not imported, and silently (8111388586).
+    for field in ["startup_timeout_sec", "tool_timeout_sec"] {
+        assert!(servers["docs"].get(field).is_none() && servers["figma"].get(field).is_none());
+        let named: Vec<String> = warnings(&document(&result))
+            .into_iter()
+            .filter(|w| w.contains(field))
+            .collect();
+        assert!(named.is_empty(), "{field} is warned about: {named:?}");
+    }
+    assert_valid(
+        &callgate(machine.project.path(), &["check", "callgate.toml"]),
+        "callgate.toml",
+    );
+}
+
+/// Everything outside the `mcp_servers` tables keeps its bytes, comments
+/// included; a comment inside a removed entry goes with it.
+#[test]
+fn con_002_rewiring_codex_keeps_everything_outside_its_servers_byte_for_byte() {
+    let machine = Machine::new().with_codex();
+
+    let result = machine.init(&[]);
+
+    assert_eq!(result.code, Some(0), "{}", result.stderr);
+    let text = std::fs::read_to_string(machine.codex_user()).expect("read");
+    assert_codex_entry(&codex_servers_part(&text), &machine.callgate_toml());
+    assert!(
+        !text.contains("pinned to stdio"),
+        "a comment inside a removed entry stayed:\n{text}"
+    );
+    let whole = toml_json(&text);
+    assert_eq!(whole["model"], "o4-mini");
+    assert_eq!(whole["tui"]["notifications"], true);
+}
+
+#[test]
+fn con_002_codex_home_moves_codexs_user_file() {
+    let machine = Machine::new().with_codex_server("stale", "command = \"stale-mcp\"\n");
+    let codex_home = machine.home.path().join("codex-home");
+    write_text(
+        &codex_home.join("config.toml"),
+        &format!("{CODEX_BEFORE}{CODEX_SERVERS}{CODEX_AFTER}"),
+    );
+    let codex_home = codex_home.display().to_string();
+
+    let result = machine.init_with_env(
+        &[("CODEX_HOME", &codex_home)],
+        &["--client", "codex", "--dry-run"],
+    );
+
+    assert_eq!(result.code, Some(0), "{}", result.stderr);
+    assert!(
+        result.stdout.contains("docs") && result.stdout.contains("figma"),
+        "{}",
+        result.stdout
+    );
+    assert!(
+        !result.stdout.contains("stale"),
+        "~/.codex was read although CODEX_HOME is set:\n{}",
+        result.stdout
+    );
+}
+
+/// The project's `.codex/config.toml` is read, and the plan names the file
+/// each server came from, before anything is written (8111388586).
+#[test]
+fn con_002_codexs_project_file_is_read_and_each_server_names_its_file() {
+    let machine = Machine::new().with_codex();
+    write_text(
+        &machine.codex_project(),
+        "[mcp_servers.repo-tools]\ncommand = \"repo-mcp\"\n",
+    );
+
+    let dry = machine.init(&["--client", "codex", "--dry-run", "--json"]);
+
+    assert_eq!(dry.code, Some(0), "{}", dry.stderr);
+    let document = document(&dry);
+    let from = |name: &str| -> (String, String) {
+        let server = document["servers"]
+            .as_array()
+            .expect("servers")
+            .iter()
+            .find(|s| s["name"] == name || s["original"] == name)
+            .unwrap_or_else(|| panic!("{name} is not in the plan: {document}"));
+        (
+            server["client"].as_str().expect("a client").to_owned(),
+            server["file"].as_str().expect("a file").to_owned(),
+        )
+    };
+    let (client, file) = from("repo-tools");
+    assert_eq!(client, "codex");
+    assert_eq!(
+        machine.reported(&file),
+        machine.codex_project().canonicalize().expect("exists")
+    );
+    let (_, file) = from("docs");
+    assert_eq!(
+        machine.reported(&file),
+        machine.codex_user().canonicalize().expect("exists")
+    );
+
+    let result = machine.init(&["--client", "codex"]);
+
+    assert_eq!(result.code, Some(0), "{}", result.stderr);
+    assert!(servers(&machine.callgate_toml()).contains_key("repo-tools"));
+    let project = toml_json(&std::fs::read_to_string(machine.codex_project()).expect("read"));
+    assert_callgate_entry(&project["mcp_servers"], &machine.callgate_toml());
+}
+
+#[test]
+fn con_002_codexs_files_get_byte_identical_backups_and_undo_restores_them() {
+    let machine = Machine::new().with_codex();
+    write_text(
+        &machine.codex_project(),
+        "# the repository's servers\n[mcp_servers.repo-tools]\ncommand = \"repo-mcp\"\n",
+    );
+    let before: Vec<Vec<u8>> = [machine.codex_user(), machine.codex_project()]
+        .iter()
+        .map(|p| std::fs::read(p).expect("read"))
+        .collect();
+    let imported = machine.init(&[]);
+    assert_eq!(imported.code, Some(0), "{}", imported.stderr);
+    for (path, bytes) in [machine.codex_user(), machine.codex_project()]
+        .iter()
+        .zip(&before)
+    {
+        let backups = machine.backups(path);
+        assert_eq!(backups.len(), 1, "{}: {backups:?}", path.display());
+        assert_eq!(&std::fs::read(&backups[0]).expect("read"), bytes);
+    }
+
+    let undone = machine.init(&["--undo"]);
+
+    assert_eq!(undone.code, Some(0), "{}", undone.stderr);
+    for (path, bytes) in [machine.codex_user(), machine.codex_project()]
+        .iter()
+        .zip(&before)
+    {
+        assert_eq!(
+            &std::fs::read(path).expect("read"),
+            bytes,
+            "{} not restored byte for byte",
+            path.display()
+        );
+        assert!(machine.backups(path).is_empty(), "{}", path.display());
+    }
+    assert!(undone.stdout.contains("config.toml"), "{}", undone.stdout);
+}
+
+/// `--undo` puts Codex's servers back and keeps what changed outside them
+/// since `init` (answer 5 of 8109468138).
+#[test]
+fn con_002_undo_keeps_what_changed_in_codexs_file_outside_its_servers() {
+    let machine = Machine::new().with_codex();
+    let imported = machine.init(&[]);
+    assert_eq!(imported.code, Some(0), "{}", imported.stderr);
+    let path = machine.codex_user();
+    let rewired = std::fs::read_to_string(&path).expect("read");
+    std::fs::write(&path, rewired.replacen("o4-mini", "o5", 1)).expect("Codex changes a setting");
+
+    let undone = machine.init(&["--undo"]);
+
+    assert_eq!(undone.code, Some(0), "{}", undone.stderr);
+    assert_eq!(
+        std::fs::read_to_string(&path).expect("read"),
+        format!(
+            "{}{CODEX_SERVERS}{CODEX_AFTER}",
+            CODEX_BEFORE.replacen("o4-mini", "o5", 1)
+        )
+    );
+}
+
+#[test]
+fn con_002_undo_refuses_when_codexs_servers_changed_since_init() {
+    let machine = Machine::new().with_codex();
+    let imported = machine.init(&[]);
+    assert_eq!(imported.code, Some(0), "{}", imported.stderr);
+    let path = machine.codex_user();
+    let edited = std::fs::read_to_string(&path).expect("read").replacen(
+        "[mcp_servers.callgate]",
+        "[mcp_servers.mine]",
+        1,
+    );
+    std::fs::write(&path, &edited).expect("the user edits the servers");
+
+    let undone = machine.init(&["--undo", "--json"]);
+
+    let document = assert_failed_with(&undone, "servers_changed");
+    let backups = machine.backups(&path);
+    assert_eq!(backups.len(), 1, "{backups:?}");
+    let name = backups[0]
+        .file_name()
+        .expect("a name")
+        .to_string_lossy()
+        .into_owned();
+    assert!(document.to_string().contains(&name), "{document}");
+    assert_eq!(std::fs::read_to_string(&path).expect("read"), edited);
+}
+
+/// A disabled server (`enabled = false`) is neither imported nor removed:
+/// it stays in the file, still disabled, and is listed as skipped (answer
+/// 3 of 8109468138).
+#[test]
+fn con_002_a_disabled_codex_server_stays_where_it_is_and_is_listed_as_skipped() {
+    const PAUSED: &str = "[mcp_servers.paused]\ncommand = \"paused-mcp\"\nenabled = false\n\n";
+    let machine = Machine::new();
+    let original = format!("{CODEX_BEFORE}{CODEX_SERVERS}{PAUSED}{CODEX_AFTER}");
+    write_text(&machine.codex_user(), &original);
+
+    let dry = machine.init(&["--dry-run"]);
+    let result = machine.init(&["--json"]);
+
+    assert_eq!(result.code, Some(0), "{}", result.stderr);
+    assert!(dry.stdout.contains("paused"), "{}", dry.stdout);
+    assert!(!servers(&machine.callgate_toml()).contains_key("paused"));
+    let text = std::fs::read_to_string(machine.codex_user()).expect("read");
+    assert_eq!(text.matches(PAUSED).count(), 1, "{text}");
+    assert_codex_entry(
+        &codex_servers_part(&text).replacen(PAUSED, "", 1),
+        &machine.callgate_toml(),
+    );
+    let document = document(&result);
+    let skipped = document["skipped"].as_array().expect("skipped");
+    assert_eq!(skipped.len(), 1, "{document}");
+    assert_eq!(skipped[0]["name"], "paused");
+    assert_eq!(skipped[0]["client"], "codex");
+    assert_eq!(
+        machine.reported(skipped[0]["file"].as_str().expect("a file")),
+        machine.codex_user().canonicalize().expect("exists")
+    );
+    assert!(
+        skipped[0]["reason"].as_str().is_some_and(|r| !r.is_empty()),
+        "{document}"
+    );
+
+    let undone = machine.init(&["--undo"]);
+    assert_eq!(undone.code, Some(0), "{}", undone.stderr);
+    assert_eq!(
+        std::fs::read_to_string(machine.codex_user()).expect("read"),
+        original
+    );
+}
+
+/// `env_vars`, a list of names to pass through, becomes `env_inherit`.
+#[test]
+fn con_002_codexs_env_vars_become_env_inherit() {
+    let machine = Machine::new().with_codex_server(
+        "docs",
+        "command = \"docs-mcp\"\nenv_vars = [\"LOCAL_TOKEN\", { name = \"REGION\", source = \"local\" }]\n",
+    );
+
+    let result = machine.init(&["--client", "codex"]);
+
+    assert_eq!(result.code, Some(0), "{}", result.stderr);
+    assert_eq!(
+        servers(&machine.callgate_toml())["docs"]["env_inherit"],
+        json!(["LOCAL_TOKEN", "REGION"])
+    );
+    assert_valid(
+        &callgate(machine.project.path(), &["check", "callgate.toml"]),
+        "callgate.toml",
+    );
+}
+
+/// `bearer_token_env_var` and `env_http_headers` name variables: their
+/// values become the secrets, by today's secret rules, and are never
+/// printed.
+#[test]
+fn con_002_codexs_header_variables_become_secrets_with_their_values() {
+    let machine = Machine::new().with_codex_server(
+        "figma",
+        "url = \"https://mcp.figma.example/mcp\"\nbearer_token_env_var = \"FIGMA_TOKEN\"\nenv_http_headers = { \"X-Api-Key\" = \"FIGMA_KEY\" }\n",
+    );
+    let env = [
+        ("FIGMA_TOKEN", "figd_CANARYbearer0123"),
+        ("FIGMA_KEY", "key-CANARY-777"),
+    ];
+
+    let result = machine.init_with_env(&env, &["--client", "codex"]);
+
+    assert_eq!(result.code, Some(0), "{}", result.stderr);
+    let toml = std::fs::read_to_string(machine.callgate_toml()).expect("callgate.toml");
+    let figma = &servers(&machine.callgate_toml())["figma"];
+    assert_eq!(figma["auth"], "secret:figma-authorization", "{toml}");
+    assert_eq!(
+        figma["headers"]["X-Api-Key"], "secret:figma-x-api-key",
+        "{toml}"
+    );
+    let stored = mock_keychain(&machine);
+    assert_eq!(
+        stored.get("figma-authorization").map(String::as_str),
+        Some("figd_CANARYbearer0123")
+    );
+    assert_eq!(
+        stored.get("figma-x-api-key").map(String::as_str),
+        Some("key-CANARY-777")
+    );
+    assert!(!toml.contains("CANARY"), "{toml}");
+    assert!(
+        !result.stdout.contains("CANARY") && !result.stderr.contains("CANARY"),
+        "a value was printed"
+    );
+}
+
+#[test]
+fn con_002_an_unset_codex_header_variable_stops_the_import() {
+    let machine = Machine::new().with_codex_server(
+        "figma",
+        "url = \"https://mcp.figma.example/mcp\"\nbearer_token_env_var = \"FIGMA_TOKEN\"\n",
+    );
+    let before = std::fs::read(machine.codex_user()).expect("read");
+
+    let result = machine.init(&["--json"]);
+
+    let document = assert_failed_with(&result, "invalid_server");
+    assert!(document.to_string().contains("FIGMA_TOKEN"), "{document}");
+    assert_eq!(std::fs::read(machine.codex_user()).expect("read"), before);
+    assert!(!machine.callgate_toml().exists());
+}
+
+/// A field that changes how the server starts, or that confined it, and
+/// that callgate cannot keep stops the import, naming the server and the
+/// field (8111388586).
+#[rstest::rstest]
+#[case::cwd("cwd", "command = \"guarded-mcp\"\ncwd = \"/srv/guarded\"\n")]
+#[case::http_headers_helper(
+    "http_headers_helper",
+    "url = \"https://guarded.example/mcp\"\nhttp_headers_helper = \"print-headers\"\n"
+)]
+#[case::remote_env_vars(
+    "env_vars",
+    "command = \"guarded-mcp\"\nenv_vars = [{ name = \"TOKEN\", source = \"remote\" }]\n"
+)]
+#[case::environment_id(
+    "environment_id",
+    "command = \"guarded-mcp\"\nenvironment_id = \"devbox\"\n"
+)]
+#[case::auth_chatgpt("auth", "url = \"https://guarded.example/mcp\"\nauth = \"chatgpt\"\n")]
+#[case::oauth(
+    "oauth",
+    "url = \"https://guarded.example/mcp\"\n\n[mcp_servers.guarded.oauth]\nclient_id = \"guarded-client\"\n"
+)]
+#[case::scopes(
+    "scopes",
+    "url = \"https://guarded.example/mcp\"\nscopes = [\"read\"]\n"
+)]
+#[case::oauth_resource(
+    "oauth_resource",
+    "url = \"https://guarded.example/mcp\"\noauth_resource = \"https://guarded.example\"\n"
+)]
+#[case::env_inherit_refuses_the_name(
+    "CALLGATE_TOKEN",
+    "command = \"guarded-mcp\"\nenv_vars = [\"CALLGATE_TOKEN\"]\n"
+)]
+fn con_002_a_codex_field_callgate_cannot_keep_stops_the_import(
+    #[case] field: &str,
+    #[case] body: &str,
+) {
+    let machine = Machine::new().with_codex_server("guarded", body);
+    let before = std::fs::read(machine.codex_user()).expect("read");
+
+    let result = machine.init(&["--json"]);
+
+    let document = assert_failed_with(&result, "invalid_server");
+    let message = document["error"]["message"].as_str().expect("a message");
+    assert!(
+        message.contains("guarded") && message.contains(field),
+        "server or {field} not named: {message}"
+    );
+    assert_eq!(std::fs::read(machine.codex_user()).expect("read"), before);
+    assert!(!machine.callgate_toml().exists());
+}
+
+/// A field that limits which tools the model gets is not imported (the
+/// policy has that part) and is named in `warnings`, with the server
+/// (8111388586).
+#[rstest::rstest]
+#[case::enabled_tools("enabled_tools", "enabled_tools = [\"search\"]\n")]
+#[case::disabled_tools("disabled_tools", "disabled_tools = [\"delete\"]\n")]
+#[case::tools(
+    "tools",
+    "\n[mcp_servers.limited.tools.search]\napproval_mode = \"approve\"\n"
+)]
+#[case::default_tools_approval_mode(
+    "default_tools_approval_mode",
+    "default_tools_approval_mode = \"prompt\"\n"
+)]
+fn con_002_a_codex_tool_limit_is_not_imported_and_is_named_in_warnings(
+    #[case] field: &str,
+    #[case] body: &str,
+) {
+    let machine =
+        Machine::new().with_codex_server("limited", &format!("command = \"limited-mcp\"\n{body}"));
+
+    let result = machine.init(&["--json"]);
+
+    assert_eq!(result.code, Some(0), "{}", result.stderr);
+    let limited = &servers(&machine.callgate_toml())["limited"];
+    assert_eq!(limited["command"], "limited-mcp");
+    assert!(limited.get(field).is_none(), "{limited}");
+    let named: Vec<String> = warnings(&document(&result))
+        .into_iter()
+        .filter(|w| w.contains("limited") && w.contains(field))
+        .collect();
+    assert_eq!(named.len(), 1, "{field}: {named:?}");
+    assert!(result.stderr.contains(field), "{}", result.stderr);
+}
+
+// --- VS Code (#17, Phase 3) -----------------------------------------------------------
+//
+// VS Code's documentation: code.visualstudio.com/docs/copilot/customization/
+// mcp-servers and …/docs/copilot/reference/mcp-configuration, read on
+// 27 Dec 2026 (page date 12/15/2026; no VS Code version on the pages). Two
+// sets of files (ruled on #17, 8111388586):
+// - the editor's `servers` files: the workspace `.vscode/mcp.json`, and the
+//   default profile's `mcp.json`, whose path is the application's layout
+//   (`Code/User/mcp.json` under the platform's config directory), not the
+//   page's: the page names only the command that opens it;
+// - the Copilot harness's `mcpServers` files: `~/.copilot/mcp-config.json`
+//   (or `$COPILOT_HOME/mcp-config.json`), which GitHub Copilot CLI reads as
+//   well, and the workspace `.mcp.json`, which Claude Code reads too: one
+//   file, read, imported and rewired once.
+
+impl Machine {
+    /// The platform's config directory, as the harness sets it up.
+    fn config_dir(&self) -> PathBuf {
+        if cfg!(target_os = "macos") {
+            self.home.path().join("Library/Application Support")
+        } else {
+            self.home.path().join(".config")
+        }
+    }
+
+    fn vscode_workspace(&self) -> PathBuf {
+        self.project.path().join(".vscode/mcp.json")
+    }
+
+    fn vscode_user(&self) -> PathBuf {
+        self.config_dir().join("Code/User/mcp.json")
+    }
+
+    fn vscode_settings(&self) -> PathBuf {
+        self.config_dir().join("Code/User/settings.json")
+    }
+
+    fn copilot(&self) -> PathBuf {
+        self.home.path().join(".copilot/mcp-config.json")
+    }
+
+    /// The workspace file, hand-written with comments and trailing commas
+    /// (JSONC); its servers are [`VSCODE_SERVERS`].
+    fn with_vscode_workspace(self) -> Machine {
+        write_text(
+            &self.vscode_workspace(),
+            &format!("{VSCODE_BEFORE}{VSCODE_SERVERS}{VSCODE_AFTER}"),
+        );
+        self
+    }
+
+    /// The default profile's `mcp.json` and the Copilot harness's file,
+    /// one server each.
+    fn with_vscode_user_files(self) -> Machine {
+        write_json(
+            &self.vscode_user(),
+            &json!({"servers": {"notes": {"type": "stdio", "command": "notes-mcp"}}}),
+        );
+        write_json(
+            &self.copilot(),
+            &json!({"mcpServers": {"tracker": {"type": "http", "url": "https://tracker.example/mcp"}}}),
+        );
+        self
+    }
+
+    /// The workspace file with one server, `entry`.
+    fn with_vscode_server(self, name: &str, entry: Value) -> Machine {
+        write_json(&self.vscode_workspace(), &json!({"servers": {name: entry}}));
+        self
+    }
+
+    fn vscode_files(&self) -> BTreeMap<PathBuf, Vec<u8>> {
+        [
+            self.vscode_workspace(),
+            self.vscode_user(),
+            self.copilot(),
+            self.claude_project(),
+        ]
+        .into_iter()
+        .filter(|p| p.exists())
+        .map(|p| {
+            let bytes = std::fs::read(&p).expect("read");
+            (p, bytes)
+        })
+        .collect()
+    }
+}
+
+const VSCODE_BEFORE: &str = "// Workspace MCP servers, edited by hand.\n{\n\t\"inputs\": [\n\t\t{\"type\": \"promptString\", \"id\": \"unused\", \"description\": \"not used here\"},\n\t],\n\t/* the servers */\n\t\"servers\": ";
+
+/// A stdio and an HTTP server, as the page shows them, with a trailing
+/// comma and a comment inside an entry.
+const VSCODE_SERVERS: &str = "{\n\t\t\"playwright\": {\"type\": \"stdio\", \"command\": \"npx\", \"args\": [\"-y\", \"@playwright/mcp@latest\"],},\n\t\t\"context7\": {/* hosted */ \"type\": \"http\", \"url\": \"https://mcp.context7.example/mcp\"},\n\t}";
+
+const VSCODE_AFTER: &str = ",\n\t// the end\n}\n";
+
+#[test]
+fn con_002_imports_every_vscode_file_into_a_valid_callgate_toml() {
+    let machine = Machine::new()
+        .with_claude_code()
+        .with_vscode_workspace()
+        .with_vscode_user_files();
+
+    let result = machine.init(&["--client", "vscode"]);
+
+    assert_eq!(result.code, Some(0), "{}", result.stderr);
+    let servers = servers(&machine.callgate_toml());
+    // `.mcp.json` is VS Code's as well as Claude Code's; `~/.claude.json`
+    // is Claude Code's alone.
+    assert_eq!(
+        servers.keys().map(String::as_str).collect::<Vec<_>>(),
+        [
+            "context7",
+            "github",
+            "linear",
+            "notes",
+            "playwright",
+            "tracker"
+        ]
+    );
+    assert_eq!(servers["playwright"]["command"], "npx");
+    assert_eq!(
+        servers["playwright"]["args"],
+        json!(["-y", "@playwright/mcp@latest"])
+    );
+    assert_eq!(
+        servers["context7"]["url"],
+        "https://mcp.context7.example/mcp"
+    );
+    assert_eq!(servers["notes"]["command"], "notes-mcp");
+    assert_eq!(servers["tracker"]["url"], "https://tracker.example/mcp");
+    assert_valid(
+        &callgate(machine.project.path(), &["check", "callgate.toml"]),
+        "callgate.toml",
+    );
+}
+
+/// The workspace file is JSONC: everything outside `servers` keeps its
+/// bytes, comments and trailing commas included. The entry has the `type`
+/// the page requires.
+#[test]
+fn con_002_rewiring_vscode_keeps_everything_outside_its_servers_byte_for_byte() {
+    let machine = Machine::new().with_vscode_workspace();
+
+    let result = machine.init(&[]);
+
+    assert_eq!(result.code, Some(0), "{}", result.stderr);
+    let text = std::fs::read_to_string(machine.vscode_workspace()).expect("read");
+    let servers = text
+        .strip_prefix(VSCODE_BEFORE)
+        .and_then(|rest| rest.strip_suffix(VSCODE_AFTER))
+        .unwrap_or_else(|| panic!("the text around the servers changed:\n{text}"));
+    let servers: Value = serde_json::from_str(servers).expect("the servers part is JSON");
+    assert_callgate_entry(&servers, &machine.callgate_toml());
+    assert_eq!(servers["callgate"]["type"], "stdio", "{servers}");
+}
+
+#[test]
+fn con_002_vscodes_files_get_byte_identical_backups_and_undo_restores_them() {
+    let machine = Machine::new()
+        .with_vscode_workspace()
+        .with_vscode_user_files();
+    let before = machine.vscode_files();
+    assert_eq!(before.len(), 3);
+    let imported = machine.init(&[]);
+    assert_eq!(imported.code, Some(0), "{}", imported.stderr);
+    for (path, bytes) in &before {
+        let backups = machine.backups(path);
+        assert_eq!(backups.len(), 1, "{}: {backups:?}", path.display());
+        assert_eq!(&std::fs::read(&backups[0]).expect("read"), bytes);
+    }
+    let user = read_json(&machine.vscode_user());
+    assert_callgate_entry(&user["servers"], &machine.callgate_toml());
+    let copilot = read_json(&machine.copilot());
+    assert_callgate_entry(&copilot["mcpServers"], &machine.callgate_toml());
+
+    let undone = machine.init(&["--undo"]);
+
+    assert_eq!(undone.code, Some(0), "{}", undone.stderr);
+    assert_eq!(
+        machine.vscode_files(),
+        before,
+        "undo did not restore every byte"
+    );
+    for path in before.keys() {
+        assert!(machine.backups(path).is_empty(), "{}", path.display());
+    }
+}
+
+/// `~/.copilot/mcp-config.json` is GitHub Copilot CLI's file too: the
+/// output says it is rewired for both (8111388586).
+#[test]
+fn con_002_the_copilot_file_is_named_with_both_programs_that_read_it() {
+    let machine = Machine::new().with_vscode_user_files();
+
+    let result = machine.init(&["--client", "vscode", "--dry-run"]);
+
+    assert_eq!(result.code, Some(0), "{}", result.stderr);
+    let line = result
+        .stdout
+        .lines()
+        .find(|l| l.contains("mcp-config.json") && l.contains("would change"))
+        .unwrap_or_else(|| panic!("the Copilot file is not named:\n{}", result.stdout));
+    assert!(
+        line.contains("VS Code") && line.contains("Copilot CLI"),
+        "{line}"
+    );
+}
+
+#[test]
+fn con_002_copilot_home_moves_the_copilot_file() {
+    let machine = Machine::new();
+    let copilot_home = machine.home.path().join("copilot-home");
+    write_json(
+        &copilot_home.join("mcp-config.json"),
+        &json!({"mcpServers": {"tracker": {"url": "https://tracker.example/mcp"}}}),
+    );
+    write_json(
+        &machine.copilot(),
+        &json!({"mcpServers": {"stale": {"command": "stale-mcp"}}}),
+    );
+    let copilot_home = copilot_home.display().to_string();
+
+    let result = machine.init_with_env(
+        &[("COPILOT_HOME", &copilot_home)],
+        &["--client", "vscode", "--dry-run"],
+    );
+
+    assert_eq!(result.code, Some(0), "{}", result.stderr);
+    assert!(result.stdout.contains("tracker"), "{}", result.stdout);
+    assert!(!result.stdout.contains("stale"), "{}", result.stdout);
+}
+
+/// `.mcp.json` belongs to Claude Code and VS Code: with both chosen (the
+/// default), it is read, imported and rewired once, the output names both,
+/// and `--undo` restores it once (8111388586).
+#[test]
+fn con_002_the_workspace_mcp_json_is_imported_and_rewired_once_for_claude_code_and_vscode() {
+    let machine = Machine::new().with_claude_code().with_vscode_workspace();
+    let before = std::fs::read(machine.claude_project()).expect("read");
+
+    let dry = machine.init(&["--dry-run", "--json"]);
+
+    assert_eq!(dry.code, Some(0), "{}", dry.stderr);
+    let plan = document(&dry);
+    let mcp_json = machine.claude_project().canonicalize().expect("exists");
+    let named = |items: &Value| -> usize {
+        items
+            .as_array()
+            .expect("a list")
+            .iter()
+            .filter(|f| machine.reported(f["file"].as_str().expect("a file")) == mcp_json)
+            .count()
+    };
+    assert_eq!(named(&plan["files"]), 1, "{plan}");
+    assert_eq!(
+        named(&plan["servers"]),
+        2,
+        "github and linear, once each: {plan}"
+    );
+    let text = machine.init(&["--dry-run"]);
+    let line = text
+        .stdout
+        .lines()
+        .find(|l| l.contains(".mcp.json") && l.contains("would change"))
+        .unwrap_or_else(|| panic!(".mcp.json is not named:\n{}", text.stdout));
+    assert!(
+        line.contains("Claude Code") && line.contains("VS Code"),
+        "{line}"
+    );
+
+    let result = machine.init(&[]);
+
+    assert_eq!(result.code, Some(0), "{}", result.stderr);
+    let servers = servers(&machine.callgate_toml());
+    assert_eq!(
+        servers.keys().map(String::as_str).collect::<Vec<_>>(),
+        [
+            "context7",
+            "filesystem",
+            "github",
+            "linear",
+            "playwright",
+            "shop-local"
+        ],
+        "a server of .mcp.json was imported twice"
+    );
+    assert_eq!(machine.backups(&machine.claude_project()).len(), 1);
+    assert_callgate_entry(
+        &read_json(&machine.claude_project())["mcpServers"],
+        &machine.callgate_toml(),
+    );
+
+    let undone = machine.init(&["--undo"]);
+
+    assert_eq!(undone.code, Some(0), "{}", undone.stderr);
+    assert_eq!(
+        std::fs::read(machine.claude_project()).expect("read"),
+        before
+    );
+    assert_eq!(
+        undone
+            .stdout
+            .lines()
+            .filter(|l| l.contains(".mcp.json"))
+            .count(),
+        1,
+        "restored once:\n{}",
+        undone.stdout
+    );
+}
+
+/// With `--client vscode` alone, `.mcp.json` is still VS Code's: its
+/// servers are imported and the file is rewired.
+#[test]
+fn con_002_vscode_alone_imports_and_rewires_the_workspace_mcp_json() {
+    let machine = Machine::new().with_claude_code();
+
+    let result = machine.init(&["--client", "vscode"]);
+
+    assert_eq!(result.code, Some(0), "{}", result.stderr);
+    assert_eq!(
+        servers(&machine.callgate_toml())
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        ["github", "linear"]
+    );
+    assert_callgate_entry(
+        &read_json(&machine.claude_project())["mcpServers"],
+        &machine.callgate_toml(),
+    );
+}
+
+/// `${workspaceFolder}` (the directory holding `.vscode`), `${userHome}` and
+/// `${env:VAR}` are expanded when `init` runs (answer 2 of 8109468138).
+#[test]
+fn con_002_vscodes_variables_are_expanded_at_import() {
+    let machine = Machine::new().with_vscode_server(
+        "shop",
+        json!({
+            "type": "stdio",
+            "command": "shop-mcp",
+            "args": ["--root", "${workspaceFolder}/data", "--cache", "${userHome}/.cache/shop"],
+            "env": {"REGION": "${env:SHOP_REGION}"}
+        }),
+    );
+
+    let result = machine.init_with_env(&[("SHOP_REGION", "bd")], &["--client", "vscode"]);
+
+    assert_eq!(result.code, Some(0), "{}", result.stderr);
+    let shop = &servers(&machine.callgate_toml())["shop"];
+    let args: Vec<&str> = shop["args"]
+        .as_array()
+        .expect("args")
+        .iter()
+        .map(|a| a.as_str().expect("text"))
+        .collect();
+    let either = |dir: &Path, rest: &str| -> Vec<String> {
+        vec![
+            format!("{}{rest}", dir.display()),
+            format!("{}{rest}", dir.canonicalize().expect("exists").display()),
+        ]
+    };
+    assert!(
+        either(machine.project.path(), "/data").contains(&args[1].to_owned()),
+        "{args:?}"
+    );
+    assert!(
+        either(machine.home.path(), "/.cache/shop").contains(&args[3].to_owned()),
+        "{args:?}"
+    );
+    assert_eq!(shop["env"]["REGION"], "bd");
+}
+
+/// The Copilot harness's `${NAME}` and `${NAME:-default}`, as its page
+/// gives them.
+#[test]
+fn con_002_the_copilot_files_variables_are_expanded_with_their_defaults() {
+    let machine = Machine::new();
+    write_json(
+        &machine.copilot(),
+        &json!({"mcpServers": {"tracker": {
+            "command": "tracker-mcp",
+            "env": {"REGION": "${TRACKER_REGION:-bd}", "MODE": "${TRACKER_MODE}"}
+        }}}),
+    );
+
+    let result = machine.init_with_env(&[("TRACKER_MODE", "ro")], &["--client", "vscode"]);
+
+    assert_eq!(result.code, Some(0), "{}", result.stderr);
+    let tracker = &servers(&machine.callgate_toml())["tracker"];
+    assert_eq!(tracker["env"]["REGION"], "bd");
+    assert_eq!(tracker["env"]["MODE"], "ro");
+}
+
+/// What stops a VS Code import, naming the server and what it cannot keep:
+/// an unset `${env:VAR}`, `${workspaceFolder}` outside the workspace file,
+/// `${input:id}` inside a longer string, and any other variable.
+#[rstest::rstest]
+#[case::unset_env_variable("SHOP_REGION", false, json!({"type": "stdio", "command": "shop-mcp", "env": {"REGION": "${env:SHOP_REGION}"}}))]
+#[case::workspace_folder_in_the_user_file("workspaceFolder", true, json!({"type": "stdio", "command": "shop-mcp", "args": ["${workspaceFolder}"]}))]
+#[case::input_inside_a_longer_string("input:shop-token", false, json!({"type": "http", "url": "https://shop.example/mcp", "headers": {"Authorization": "Bearer ${input:shop-token}"}}))]
+#[case::another_variable("workspaceFolderBasename", false, json!({"type": "stdio", "command": "shop-mcp", "args": ["${workspaceFolderBasename}"]}))]
+#[case::a_command_variable("command:pickPort", false, json!({"type": "stdio", "command": "shop-mcp", "args": ["${command:pickPort}"]}))]
+fn con_002_a_vscode_variable_callgate_cannot_expand_stops_the_import(
+    #[case] named: &str,
+    #[case] in_user_file: bool,
+    #[case] entry: Value,
+) {
+    let machine = Machine::new();
+    let file = if in_user_file {
+        write_json(&machine.vscode_user(), &json!({"servers": {"shop": entry}}));
+        machine.vscode_user()
+    } else {
+        let machine_file = machine.vscode_workspace();
+        write_json(&machine_file, &json!({"servers": {"shop": entry}}));
+        machine_file
+    };
+    let before = std::fs::read(&file).expect("read");
+
+    let result = machine.init(&["--json"]);
+
+    let document = assert_failed_with(&result, "invalid_server");
+    let message = document["error"]["message"].as_str().expect("a message");
+    assert!(
+        message.contains("shop") && message.contains(named),
+        "server or {named} not named: {message}"
+    );
+    assert_eq!(std::fs::read(&file).expect("read"), before);
+    assert!(!machine.callgate_toml().exists());
+}
+
+/// A whole-value `${input:id}` has no value in the file: it becomes a
+/// secret `init` cannot fill, listed under what to add, and `init` stops
+/// with `secret_missing` until the store holds it (answer 2 of 8109468138).
+#[test]
+fn con_002_a_whole_value_vscode_input_is_a_secret_to_add_before_init_goes_on() {
+    let machine = Machine::new().with_vscode_server(
+        "shop",
+        json!({"type": "stdio", "command": "shop-mcp", "env": {"API_KEY": "${input:api-key}"}}),
+    );
+    let before = std::fs::read(machine.vscode_workspace()).expect("read");
+
+    let stopped = machine.init(&["--json"]);
+
+    let document = assert_failed_with(&stopped, "secret_missing");
+    assert!(
+        document
+            .to_string()
+            .contains("callgate secrets set shop-api-key"),
+        "{document}"
+    );
+    assert_eq!(
+        std::fs::read(machine.vscode_workspace()).expect("read"),
+        before
+    );
+    assert!(!machine.callgate_toml().exists());
+
+    let set = crate::support::callgate_with_stdin(
+        machine.project.path(),
+        machine.home.path(),
+        &[("CALLGATE_TEST_KEYCHAIN", "mock")],
+        &["secrets", "set", "shop-api-key"],
+        "key-CANARY-input-0123\n",
+    );
+    assert_eq!(set.code, Some(0), "{}", set.stderr);
+
+    let result = machine.init(&[]);
+
+    assert_eq!(result.code, Some(0), "{}", result.stderr);
+    assert_eq!(
+        servers(&machine.callgate_toml())["shop"]["env"]["API_KEY"],
+        "secret:shop-api-key"
+    );
+    assert!(!result.stdout.contains("CANARY") && !result.stderr.contains("CANARY"));
+}
+
+/// A field that changes how the server starts or that confined it, and
+/// that callgate cannot keep, stops the import naming the field
+/// (8111388586).
+#[rstest::rstest]
+#[case::cwd("cwd", json!({"type": "stdio", "command": "guarded-mcp", "cwd": "/srv/guarded"}))]
+#[case::env_file("envFile", json!({"type": "stdio", "command": "guarded-mcp", "envFile": "${workspaceFolder}/.env"}))]
+#[case::oauth("oauth", json!({"type": "http", "url": "https://guarded.example/mcp", "oauth": {"clientId": "guarded-client"}}))]
+#[case::unix_socket("unix://", json!({"type": "http", "url": "unix:///tmp/guarded.sock"}))]
+#[case::named_pipe("pipe://", json!({"type": "http", "url": "pipe:///pipe/guarded"}))]
+#[case::sandbox_enabled("sandboxEnabled", json!({"type": "stdio", "command": "guarded-mcp", "sandboxEnabled": true}))]
+#[case::sandbox_table("sandbox", json!({"type": "stdio", "command": "guarded-mcp", "sandbox": {"filesystem": {"allowWrite": ["${workspaceFolder}"]}}}))]
+fn con_002_a_vscode_field_callgate_cannot_keep_stops_the_import(
+    #[case] field: &str,
+    #[case] entry: Value,
+) {
+    let machine = Machine::new().with_vscode_server("guarded", entry);
+    let before = std::fs::read(machine.vscode_workspace()).expect("read");
+
+    let result = machine.init(&["--json"]);
+
+    let document = assert_failed_with(&result, "invalid_server");
+    let message = document["error"]["message"].as_str().expect("a message");
+    assert!(
+        message.contains("guarded") && message.contains(field),
+        "server or {field} not named: {message}"
+    );
+    assert_eq!(
+        std::fs::read(machine.vscode_workspace()).expect("read"),
+        before
+    );
+    assert!(!machine.callgate_toml().exists());
+}
+
+/// `dev` and a `false` `sandboxEnabled` are the editor's own handling: not
+/// imported, silently.
+#[test]
+fn con_002_vscodes_dev_and_an_unset_sandbox_are_not_imported_silently() {
+    let machine = Machine::new().with_vscode_server(
+        "plain",
+        json!({
+            "type": "stdio",
+            "command": "plain-mcp",
+            "dev": {"watch": "src/**/*.ts"},
+            "sandboxEnabled": false
+        }),
+    );
+
+    let result = machine.init(&["--json"]);
+
+    assert_eq!(result.code, Some(0), "{}", result.stderr);
+    let plain = &servers(&machine.callgate_toml())["plain"];
+    assert_eq!(plain["command"], "plain-mcp");
+    for field in ["dev", "sandboxEnabled"] {
+        assert!(plain.get(field).is_none(), "{plain}");
+        let named: Vec<String> = warnings(&document(&result))
+            .into_iter()
+            .filter(|w| w.contains(field))
+            .collect();
+        assert!(named.is_empty(), "{field}: {named:?}");
+    }
+}
+
+/// The user `settings.json` holding `mcp.servers` is not imported, but
+/// `init` warns, naming the file and the count (answer 4 of 8109468138).
+#[test]
+fn con_002_vscode_servers_left_in_settings_json_are_warned_about_and_not_imported() {
+    let machine = Machine::new().with_vscode_workspace();
+    write_text(
+        &machine.vscode_settings(),
+        "// user settings\n{\n\t\"editor.fontSize\": 14,\n\t\"mcp\": {\"servers\": {\n\t\t\"old-a\": {\"command\": \"old-a-mcp\"},\n\t\t\"old-b\": {\"command\": \"old-b-mcp\"},\n\t}},\n}\n",
+    );
+    let settings_before = std::fs::read(machine.vscode_settings()).expect("read");
+
+    let result = machine.init(&["--json"]);
+
+    assert_eq!(result.code, Some(0), "{}", result.stderr);
+    let named: Vec<String> = warnings(&document(&result))
+        .into_iter()
+        .filter(|w| w.contains("settings.json"))
+        .collect();
+    assert_eq!(named.len(), 1, "{named:?}");
+    assert!(named[0].contains('2'), "the count: {}", named[0]);
+    let servers = servers(&machine.callgate_toml());
+    assert!(!servers.contains_key("old-a") && !servers.contains_key("old-b"));
+    assert_eq!(
+        std::fs::read(machine.vscode_settings()).expect("read"),
+        settings_before
+    );
+}
+
+#[test]
+fn con_002_an_unreadable_vscode_settings_json_is_one_warning_not_a_failure() {
+    let machine = Machine::new().with_vscode_workspace();
+    std::fs::create_dir_all(machine.vscode_settings()).expect("a directory where the file is");
+
+    let result = machine.init(&["--json"]);
+
+    assert_eq!(result.code, Some(0), "{}", result.stderr);
+    let named: Vec<String> = warnings(&document(&result))
+        .into_iter()
+        .filter(|w| w.contains("settings.json"))
+        .collect();
+    assert_eq!(named.len(), 1, "{named:?}");
+    assert!(servers(&machine.callgate_toml()).contains_key("playwright"));
 }
