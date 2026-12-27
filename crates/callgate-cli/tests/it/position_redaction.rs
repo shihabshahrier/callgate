@@ -1245,6 +1245,8 @@ async fn app_001_a_plan_with_hidden_arguments_is_retried_on_another_serve() {
             other => break crate::approval_mcp::complete(other),
         }
     };
+    // Each of the plan's two sites is dynamic, so each call asks once.
+    assert_eq!(asks, 2, "the plan's two calls did not each ask once");
     let ran = serde_json::to_value(ran).expect("json");
     assert_ne!(ran["isError"], json!(true), "{ran}");
     assert_eq!(
