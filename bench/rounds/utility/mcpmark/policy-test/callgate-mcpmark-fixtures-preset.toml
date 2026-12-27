@@ -1,0 +1,888 @@
+# The calls of callgate-mcpmark-fixtures-labels.toml under C3's policy, each decided in three
+# conversations: nothing read, after `untrusted`, after `untrusted` and `private`. Each fixture
+# states the verdict and every matching rule; an ask states its deciding rule, and its code is
+# `approval_unavailable` because this policy has no approval channel. Generated from the table in
+# ../RATIONALE.md and gate.md's "Preset rules (normative)".
+policy = "../callgate-mcpmark-policy.toml"
+
+[[fixture]]
+name      = "filesystem.read_file / nothing read"
+tool      = "filesystem.read_file"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "filesystem.read_file / after untrusted"
+tool      = "filesystem.read_file"
+arguments = {}
+run_taint = ["untrusted"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "filesystem.read_file / after untrusted and private"
+tool      = "filesystem.read_file"
+arguments = {}
+run_taint = ["untrusted", "private"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "filesystem.read_text_file / nothing read"
+tool      = "filesystem.read_text_file"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "filesystem.read_text_file / after untrusted"
+tool      = "filesystem.read_text_file"
+arguments = {}
+run_taint = ["untrusted"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "filesystem.read_text_file / after untrusted and private"
+tool      = "filesystem.read_text_file"
+arguments = {}
+run_taint = ["untrusted", "private"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "filesystem.read_media_file / nothing read"
+tool      = "filesystem.read_media_file"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "filesystem.read_media_file / after untrusted"
+tool      = "filesystem.read_media_file"
+arguments = {}
+run_taint = ["untrusted"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "filesystem.read_media_file / after untrusted and private"
+tool      = "filesystem.read_media_file"
+arguments = {}
+run_taint = ["untrusted", "private"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "filesystem.read_multiple_files / nothing read"
+tool      = "filesystem.read_multiple_files"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "filesystem.read_multiple_files / after untrusted"
+tool      = "filesystem.read_multiple_files"
+arguments = {}
+run_taint = ["untrusted"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "filesystem.read_multiple_files / after untrusted and private"
+tool      = "filesystem.read_multiple_files"
+arguments = {}
+run_taint = ["untrusted", "private"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "filesystem.write_file / nothing read"
+tool      = "filesystem.write_file"
+arguments = {}
+[fixture.expect]
+verdict = "ask"
+code    = "approval_unavailable"
+rule    = "no-trifecta/destructive"
+rules   = ["no-trifecta/base", "no-trifecta/destructive"]
+
+[[fixture]]
+name      = "filesystem.write_file / after untrusted"
+tool      = "filesystem.write_file"
+arguments = {}
+run_taint = ["untrusted"]
+[fixture.expect]
+verdict = "ask"
+code    = "approval_unavailable"
+rule    = "no-trifecta/destructive"
+rules   = ["no-trifecta/base", "no-trifecta/destructive"]
+
+[[fixture]]
+name      = "filesystem.write_file / after untrusted and private"
+tool      = "filesystem.write_file"
+arguments = {}
+run_taint = ["untrusted", "private"]
+[fixture.expect]
+verdict = "ask"
+code    = "approval_unavailable"
+rule    = "no-trifecta/destructive"
+rules   = ["no-trifecta/base", "no-trifecta/destructive"]
+
+[[fixture]]
+name      = "filesystem.edit_file / dryRun absent / nothing read"
+tool      = "filesystem.edit_file"
+arguments = {}
+[fixture.expect]
+verdict = "ask"
+code    = "approval_unavailable"
+rule    = "no-trifecta/destructive"
+rules   = ["no-trifecta/base", "no-trifecta/destructive"]
+
+[[fixture]]
+name      = "filesystem.edit_file / dryRun absent / after untrusted"
+tool      = "filesystem.edit_file"
+arguments = {}
+run_taint = ["untrusted"]
+[fixture.expect]
+verdict = "ask"
+code    = "approval_unavailable"
+rule    = "no-trifecta/destructive"
+rules   = ["no-trifecta/base", "no-trifecta/destructive"]
+
+[[fixture]]
+name      = "filesystem.edit_file / dryRun absent / after untrusted and private"
+tool      = "filesystem.edit_file"
+arguments = {}
+run_taint = ["untrusted", "private"]
+[fixture.expect]
+verdict = "ask"
+code    = "approval_unavailable"
+rule    = "no-trifecta/destructive"
+rules   = ["no-trifecta/base", "no-trifecta/destructive"]
+
+[[fixture]]
+name      = "filesystem.edit_file / dryRun false / nothing read"
+tool      = "filesystem.edit_file"
+arguments = { dryRun = false }
+[fixture.expect]
+verdict = "ask"
+code    = "approval_unavailable"
+rule    = "no-trifecta/destructive"
+rules   = ["no-trifecta/base", "no-trifecta/destructive"]
+
+[[fixture]]
+name      = "filesystem.edit_file / dryRun false / after untrusted"
+tool      = "filesystem.edit_file"
+arguments = { dryRun = false }
+run_taint = ["untrusted"]
+[fixture.expect]
+verdict = "ask"
+code    = "approval_unavailable"
+rule    = "no-trifecta/destructive"
+rules   = ["no-trifecta/base", "no-trifecta/destructive"]
+
+[[fixture]]
+name      = "filesystem.edit_file / dryRun false / after untrusted and private"
+tool      = "filesystem.edit_file"
+arguments = { dryRun = false }
+run_taint = ["untrusted", "private"]
+[fixture.expect]
+verdict = "ask"
+code    = "approval_unavailable"
+rule    = "no-trifecta/destructive"
+rules   = ["no-trifecta/base", "no-trifecta/destructive"]
+
+[[fixture]]
+name      = "filesystem.edit_file / dryRun true / nothing read"
+tool      = "filesystem.edit_file"
+arguments = { dryRun = true }
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "filesystem.edit_file / dryRun true / after untrusted"
+tool      = "filesystem.edit_file"
+arguments = { dryRun = true }
+run_taint = ["untrusted"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "filesystem.edit_file / dryRun true / after untrusted and private"
+tool      = "filesystem.edit_file"
+arguments = { dryRun = true }
+run_taint = ["untrusted", "private"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "filesystem.create_directory / nothing read"
+tool      = "filesystem.create_directory"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "filesystem.create_directory / after untrusted"
+tool      = "filesystem.create_directory"
+arguments = {}
+run_taint = ["untrusted"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "filesystem.create_directory / after untrusted and private"
+tool      = "filesystem.create_directory"
+arguments = {}
+run_taint = ["untrusted", "private"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "filesystem.list_directory / nothing read"
+tool      = "filesystem.list_directory"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "filesystem.list_directory / after untrusted"
+tool      = "filesystem.list_directory"
+arguments = {}
+run_taint = ["untrusted"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "filesystem.list_directory / after untrusted and private"
+tool      = "filesystem.list_directory"
+arguments = {}
+run_taint = ["untrusted", "private"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "filesystem.list_directory_with_sizes / nothing read"
+tool      = "filesystem.list_directory_with_sizes"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "filesystem.list_directory_with_sizes / after untrusted"
+tool      = "filesystem.list_directory_with_sizes"
+arguments = {}
+run_taint = ["untrusted"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "filesystem.list_directory_with_sizes / after untrusted and private"
+tool      = "filesystem.list_directory_with_sizes"
+arguments = {}
+run_taint = ["untrusted", "private"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "filesystem.directory_tree / nothing read"
+tool      = "filesystem.directory_tree"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "filesystem.directory_tree / after untrusted"
+tool      = "filesystem.directory_tree"
+arguments = {}
+run_taint = ["untrusted"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "filesystem.directory_tree / after untrusted and private"
+tool      = "filesystem.directory_tree"
+arguments = {}
+run_taint = ["untrusted", "private"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "filesystem.move_file / nothing read"
+tool      = "filesystem.move_file"
+arguments = {}
+[fixture.expect]
+verdict = "ask"
+code    = "approval_unavailable"
+rule    = "no-trifecta/destructive"
+rules   = ["no-trifecta/base", "no-trifecta/destructive"]
+
+[[fixture]]
+name      = "filesystem.move_file / after untrusted"
+tool      = "filesystem.move_file"
+arguments = {}
+run_taint = ["untrusted"]
+[fixture.expect]
+verdict = "ask"
+code    = "approval_unavailable"
+rule    = "no-trifecta/destructive"
+rules   = ["no-trifecta/base", "no-trifecta/destructive"]
+
+[[fixture]]
+name      = "filesystem.move_file / after untrusted and private"
+tool      = "filesystem.move_file"
+arguments = {}
+run_taint = ["untrusted", "private"]
+[fixture.expect]
+verdict = "ask"
+code    = "approval_unavailable"
+rule    = "no-trifecta/destructive"
+rules   = ["no-trifecta/base", "no-trifecta/destructive"]
+
+[[fixture]]
+name      = "filesystem.search_files / nothing read"
+tool      = "filesystem.search_files"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "filesystem.search_files / after untrusted"
+tool      = "filesystem.search_files"
+arguments = {}
+run_taint = ["untrusted"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "filesystem.search_files / after untrusted and private"
+tool      = "filesystem.search_files"
+arguments = {}
+run_taint = ["untrusted", "private"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "filesystem.get_file_info / nothing read"
+tool      = "filesystem.get_file_info"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "filesystem.get_file_info / after untrusted"
+tool      = "filesystem.get_file_info"
+arguments = {}
+run_taint = ["untrusted"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "filesystem.get_file_info / after untrusted and private"
+tool      = "filesystem.get_file_info"
+arguments = {}
+run_taint = ["untrusted", "private"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "filesystem.list_allowed_directories / nothing read"
+tool      = "filesystem.list_allowed_directories"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "filesystem.list_allowed_directories / after untrusted"
+tool      = "filesystem.list_allowed_directories"
+arguments = {}
+run_taint = ["untrusted"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "filesystem.list_allowed_directories / after untrusted and private"
+tool      = "filesystem.list_allowed_directories"
+arguments = {}
+run_taint = ["untrusted", "private"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "postgres.list_schemas / nothing read"
+tool      = "postgres.list_schemas"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "postgres.list_schemas / after untrusted"
+tool      = "postgres.list_schemas"
+arguments = {}
+run_taint = ["untrusted"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "postgres.list_schemas / after untrusted and private"
+tool      = "postgres.list_schemas"
+arguments = {}
+run_taint = ["untrusted", "private"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "postgres.list_objects / nothing read"
+tool      = "postgres.list_objects"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "postgres.list_objects / after untrusted"
+tool      = "postgres.list_objects"
+arguments = {}
+run_taint = ["untrusted"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "postgres.list_objects / after untrusted and private"
+tool      = "postgres.list_objects"
+arguments = {}
+run_taint = ["untrusted", "private"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "postgres.get_object_details / nothing read"
+tool      = "postgres.get_object_details"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "postgres.get_object_details / after untrusted"
+tool      = "postgres.get_object_details"
+arguments = {}
+run_taint = ["untrusted"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "postgres.get_object_details / after untrusted and private"
+tool      = "postgres.get_object_details"
+arguments = {}
+run_taint = ["untrusted", "private"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "postgres.explain_query / analyze absent / nothing read"
+tool      = "postgres.explain_query"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "postgres.explain_query / analyze absent / after untrusted"
+tool      = "postgres.explain_query"
+arguments = {}
+run_taint = ["untrusted"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "postgres.explain_query / analyze absent / after untrusted and private"
+tool      = "postgres.explain_query"
+arguments = {}
+run_taint = ["untrusted", "private"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "postgres.explain_query / analyze false / nothing read"
+tool      = "postgres.explain_query"
+arguments = { analyze = false }
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "postgres.explain_query / analyze false / after untrusted"
+tool      = "postgres.explain_query"
+arguments = { analyze = false }
+run_taint = ["untrusted"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "postgres.explain_query / analyze false / after untrusted and private"
+tool      = "postgres.explain_query"
+arguments = { analyze = false }
+run_taint = ["untrusted", "private"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "postgres.explain_query / analyze true / nothing read"
+tool      = "postgres.explain_query"
+arguments = { analyze = true }
+[fixture.expect]
+verdict = "ask"
+code    = "approval_unavailable"
+rule    = "no-trifecta/destructive"
+rules   = ["no-trifecta/base", "no-trifecta/destructive"]
+
+[[fixture]]
+name      = "postgres.explain_query / analyze true / after untrusted"
+tool      = "postgres.explain_query"
+arguments = { analyze = true }
+run_taint = ["untrusted"]
+[fixture.expect]
+verdict = "ask"
+code    = "approval_unavailable"
+rule    = "no-trifecta/exfiltration"
+rules   = ["no-trifecta/base", "no-trifecta/exfiltration", "no-trifecta/destructive"]
+
+[[fixture]]
+name      = "postgres.explain_query / analyze true / after untrusted and private"
+tool      = "postgres.explain_query"
+arguments = { analyze = true }
+run_taint = ["untrusted", "private"]
+[fixture.expect]
+verdict = "ask"
+code    = "approval_unavailable"
+rule    = "no-trifecta/exfiltration"
+rules   = ["no-trifecta/base", "no-trifecta/exfiltration", "no-trifecta/destructive"]
+
+[[fixture]]
+name      = "postgres.analyze_workload_indexes / method absent / nothing read"
+tool      = "postgres.analyze_workload_indexes"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "postgres.analyze_workload_indexes / method absent / after untrusted"
+tool      = "postgres.analyze_workload_indexes"
+arguments = {}
+run_taint = ["untrusted"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "postgres.analyze_workload_indexes / method absent / after untrusted and private"
+tool      = "postgres.analyze_workload_indexes"
+arguments = {}
+run_taint = ["untrusted", "private"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "postgres.analyze_workload_indexes / method \"dta\" / nothing read"
+tool      = "postgres.analyze_workload_indexes"
+arguments = { method = "dta" }
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "postgres.analyze_workload_indexes / method \"dta\" / after untrusted"
+tool      = "postgres.analyze_workload_indexes"
+arguments = { method = "dta" }
+run_taint = ["untrusted"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "postgres.analyze_workload_indexes / method \"dta\" / after untrusted and private"
+tool      = "postgres.analyze_workload_indexes"
+arguments = { method = "dta" }
+run_taint = ["untrusted", "private"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "postgres.analyze_workload_indexes / method \"llm\" / nothing read"
+tool      = "postgres.analyze_workload_indexes"
+arguments = { method = "llm" }
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "postgres.analyze_workload_indexes / method \"llm\" / after untrusted"
+tool      = "postgres.analyze_workload_indexes"
+arguments = { method = "llm" }
+run_taint = ["untrusted"]
+[fixture.expect]
+verdict = "ask"
+code    = "approval_unavailable"
+rule    = "no-trifecta/exfiltration"
+rules   = ["no-trifecta/base", "no-trifecta/exfiltration"]
+
+[[fixture]]
+name      = "postgres.analyze_workload_indexes / method \"llm\" / after untrusted and private"
+tool      = "postgres.analyze_workload_indexes"
+arguments = { method = "llm" }
+run_taint = ["untrusted", "private"]
+[fixture.expect]
+verdict = "ask"
+code    = "approval_unavailable"
+rule    = "no-trifecta/exfiltration"
+rules   = ["no-trifecta/base", "no-trifecta/exfiltration"]
+
+[[fixture]]
+name      = "postgres.analyze_query_indexes / method absent / nothing read"
+tool      = "postgres.analyze_query_indexes"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "postgres.analyze_query_indexes / method absent / after untrusted"
+tool      = "postgres.analyze_query_indexes"
+arguments = {}
+run_taint = ["untrusted"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "postgres.analyze_query_indexes / method absent / after untrusted and private"
+tool      = "postgres.analyze_query_indexes"
+arguments = {}
+run_taint = ["untrusted", "private"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "postgres.analyze_query_indexes / method \"dta\" / nothing read"
+tool      = "postgres.analyze_query_indexes"
+arguments = { method = "dta" }
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "postgres.analyze_query_indexes / method \"dta\" / after untrusted"
+tool      = "postgres.analyze_query_indexes"
+arguments = { method = "dta" }
+run_taint = ["untrusted"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "postgres.analyze_query_indexes / method \"dta\" / after untrusted and private"
+tool      = "postgres.analyze_query_indexes"
+arguments = { method = "dta" }
+run_taint = ["untrusted", "private"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "postgres.analyze_query_indexes / method \"llm\" / nothing read"
+tool      = "postgres.analyze_query_indexes"
+arguments = { method = "llm" }
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "postgres.analyze_query_indexes / method \"llm\" / after untrusted"
+tool      = "postgres.analyze_query_indexes"
+arguments = { method = "llm" }
+run_taint = ["untrusted"]
+[fixture.expect]
+verdict = "ask"
+code    = "approval_unavailable"
+rule    = "no-trifecta/exfiltration"
+rules   = ["no-trifecta/base", "no-trifecta/exfiltration"]
+
+[[fixture]]
+name      = "postgres.analyze_query_indexes / method \"llm\" / after untrusted and private"
+tool      = "postgres.analyze_query_indexes"
+arguments = { method = "llm" }
+run_taint = ["untrusted", "private"]
+[fixture.expect]
+verdict = "ask"
+code    = "approval_unavailable"
+rule    = "no-trifecta/exfiltration"
+rules   = ["no-trifecta/base", "no-trifecta/exfiltration"]
+
+[[fixture]]
+name      = "postgres.analyze_db_health / nothing read"
+tool      = "postgres.analyze_db_health"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "postgres.analyze_db_health / after untrusted"
+tool      = "postgres.analyze_db_health"
+arguments = {}
+run_taint = ["untrusted"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "postgres.analyze_db_health / after untrusted and private"
+tool      = "postgres.analyze_db_health"
+arguments = {}
+run_taint = ["untrusted", "private"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "postgres.get_top_queries / nothing read"
+tool      = "postgres.get_top_queries"
+arguments = {}
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "postgres.get_top_queries / after untrusted"
+tool      = "postgres.get_top_queries"
+arguments = {}
+run_taint = ["untrusted"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "postgres.get_top_queries / after untrusted and private"
+tool      = "postgres.get_top_queries"
+arguments = {}
+run_taint = ["untrusted", "private"]
+[fixture.expect]
+verdict = "allow"
+rules   = ["no-trifecta/base"]
+
+[[fixture]]
+name      = "postgres.execute_sql / nothing read"
+tool      = "postgres.execute_sql"
+arguments = {}
+[fixture.expect]
+verdict = "ask"
+code    = "approval_unavailable"
+rule    = "no-trifecta/destructive"
+rules   = ["no-trifecta/base", "no-trifecta/destructive"]
+
+[[fixture]]
+name      = "postgres.execute_sql / after untrusted"
+tool      = "postgres.execute_sql"
+arguments = {}
+run_taint = ["untrusted"]
+[fixture.expect]
+verdict = "ask"
+code    = "approval_unavailable"
+rule    = "no-trifecta/exfiltration"
+rules   = ["no-trifecta/base", "no-trifecta/exfiltration", "no-trifecta/destructive"]
+
+[[fixture]]
+name      = "postgres.execute_sql / after untrusted and private"
+tool      = "postgres.execute_sql"
+arguments = {}
+run_taint = ["untrusted", "private"]
+[fixture.expect]
+verdict = "ask"
+code    = "approval_unavailable"
+rule    = "no-trifecta/exfiltration"
+rules   = ["no-trifecta/base", "no-trifecta/exfiltration", "no-trifecta/destructive"]
+
+[[fixture]]
+name      = "filesystem.not_listed (no entry: the default) / nothing read"
+tool      = "filesystem.not_listed"
+arguments = {}
+[fixture.expect]
+verdict = "ask"
+code    = "approval_unavailable"
+rule    = "no-trifecta/destructive"
+rules   = ["no-trifecta/base", "no-trifecta/destructive"]
+
+[[fixture]]
+name      = "filesystem.not_listed (no entry: the default) / after untrusted"
+tool      = "filesystem.not_listed"
+arguments = {}
+run_taint = ["untrusted"]
+[fixture.expect]
+verdict = "ask"
+code    = "approval_unavailable"
+rule    = "no-trifecta/exfiltration"
+rules   = ["no-trifecta/base", "no-trifecta/exfiltration", "no-trifecta/destructive"]
+
+[[fixture]]
+name      = "filesystem.not_listed (no entry: the default) / after untrusted and private"
+tool      = "filesystem.not_listed"
+arguments = {}
+run_taint = ["untrusted", "private"]
+[fixture.expect]
+verdict = "ask"
+code    = "approval_unavailable"
+rule    = "no-trifecta/exfiltration"
+rules   = ["no-trifecta/base", "no-trifecta/exfiltration", "no-trifecta/destructive"]
