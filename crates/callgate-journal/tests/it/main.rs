@@ -15,3 +15,4 @@ mod redaction;
 mod snapshot;
 mod support;
 mod two_writers;
+mod writer_gone;
