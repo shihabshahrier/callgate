@@ -300,29 +300,39 @@ fn peak() -> u64 {
     kib * 1_024
 }
 
-/// macOS has no way to start the peak again, so this is what the process
-/// holds now (`ps`, in KiB). The peak since the process began, less this,
-/// counts the building of the input too: it can say the scan took more than
-/// it did, never less (#601).
+/// This process's memory on macOS, now and at its highest: the kernel's
+/// footprint, not the resident size, which still counts pages the allocator
+/// has freed and the kernel has not taken back yet (#601).
 #[cfg(target_os = "macos")]
-fn reset_peak() -> u64 {
-    let out = std::process::Command::new("ps")
-        .args(["-o", "rss=", "-p", &std::process::id().to_string()])
-        .output()
-        .expect("run ps");
-    let kib: u64 = String::from_utf8_lossy(&out.stdout)
-        .trim()
-        .parse()
-        .expect("ps gives the resident size in KiB");
-    kib * 1_024
+#[allow(unsafe_code)]
+fn footprint() -> libc::rusage_info_v4 {
+    let pid = libc::pid_t::try_from(std::process::id()).expect("a pid");
+    // SAFETY: a plain C struct of integers, for which zeroes are valid.
+    let mut info: libc::rusage_info_v4 = unsafe { std::mem::zeroed() };
+    // SAFETY: the flavor names the struct that `info` is, which outlives the
+    // call.
+    let failed = unsafe {
+        libc::proc_pid_rusage(
+            pid,
+            libc::RUSAGE_INFO_V4,
+            std::ptr::from_mut(&mut info).cast(),
+        )
+    };
+    assert_eq!(failed, 0, "{}", std::io::Error::last_os_error());
+    info
 }
 
-/// The process's peak resident memory: `ru_maxrss`, in bytes on macOS.
+/// macOS cannot start the peak again, so this is what the process holds now.
+/// The peak less this counts the building of the input too: it can say the
+/// scan took more than it did, never less.
+#[cfg(target_os = "macos")]
+fn reset_peak() -> u64 {
+    footprint().ri_phys_footprint
+}
+
 #[cfg(target_os = "macos")]
 fn peak() -> u64 {
-    use nix::sys::resource::{UsageWho, getrusage};
-    let usage = getrusage(UsageWho::RUSAGE_SELF).expect("getrusage");
-    u64::try_from(usage.max_rss()).expect("a size")
+    footprint().ri_lifetime_max_phys_footprint
 }
 
 fn memory_of(what: &str) {
