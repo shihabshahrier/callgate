@@ -6942,6 +6942,34 @@ mod tests {
         journal.flush().await.expect("each is reported once");
     }
 
+    /// #468, item 2 of the architect's 8109177920: the whole flush names
+    /// eight of the failed runs that have not ended, the first by run id,
+    /// and counts the others. Every one is reported by it, named or not,
+    /// and each run is still told its own reason.
+    #[tokio::test]
+    async fn jrn_001_a_whole_flush_names_eight_failed_runs_and_counts_the_rest() {
+        let journal = Journal::new(Arc::new(MemoryStore::new()), JournalConfig::default());
+        let runs: Vec<String> = (0..10).map(|n| format!("run_{n}")).collect();
+        for run in runs.iter().rev() {
+            fail_run(&journal.shared, run, "one reason");
+        }
+        let whole = journal.flush().await.expect_err("ten failed").to_string();
+        let named = runs[..8].iter().map(|run| format!("run {run}: one reason"));
+        let named = named.collect::<Vec<_>>().join("; ");
+        assert!(whole.contains(&format!("{named}; and 2 more")), "{whole}");
+        for run in &runs[8..] {
+            assert!(!whole.contains(run.as_str()), "{run} is named: {whole}");
+        }
+        journal.flush().await.expect("each is reported once");
+        for run in &runs {
+            let own = journal.flush_run(run).await.expect_err(run).to_string();
+            assert!(
+                own.contains(run.as_str()) && own.contains("one reason"),
+                "{own}"
+            );
+        }
+    }
+
     /// Item 4 of the architect's read of #519 (8083933200): a lost claim
     /// drops its own claimer's records, and no other's. `approval_invalid`
     /// (the tamper record) and `approval_delivery_failed` are written by
