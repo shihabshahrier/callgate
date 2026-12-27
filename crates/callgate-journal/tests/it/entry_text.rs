@@ -7,8 +7,8 @@ use std::sync::Arc;
 
 use callgate_gate::{Call, Gate, RunState, canonical_json};
 use callgate_journal::{
-    CallRecord, Entry, EntryKind, Journal, JournalConfig, MemoryStore, RunEnd, RunFinished,
-    RunRecord, SqliteStore, Store, entry_data, verify_chain,
+    CallRecord, Entry, EntryKind, EntryText, Journal, JournalConfig, MemoryStore, RunEnd,
+    RunFinished, RunRecord, SqliteStore, Store, verify_chain,
 };
 use callgate_policy::{Policy, Rule, Verdict};
 use proptest::prelude::*;
@@ -243,7 +243,7 @@ proptest! {
         let has_key = text.contains(STAND_IN);
         let value = with_number_key(value);
         let written = canonical_json(&value);
-        let read = entry_data(&written);
+        let read = EntryText::parse(&written).map(EntryText::into_data);
         let read_back = read.as_ref().is_ok_and(|read| canonical_json(read) == written);
         prop_assert!(read_back || has_key, "{read:?}: {written} is refused, of {text}");
         prop_assert_eq!(is_stored(&value), read_back, "{}", written);
