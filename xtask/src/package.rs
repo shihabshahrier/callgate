@@ -388,10 +388,10 @@ pub fn check(root: &Path) -> ExitCode {
         "schema worker staged for the wheel",
         stage_schema_worker(root),
     );
-    // The wheel and the sdist take THIRD-PARTY-NOTICES as a license file
-    // (#451, ruling 4): staged beside pyproject.toml, never committed there.
+    // The wheel takes THIRD-PARTY-NOTICES as a license file (#451, ruling
+    // 4): staged beside pyproject.toml, never committed there.
     step(
-        "THIRD-PARTY-NOTICES staged for the wheel and the sdist",
+        "THIRD-PARTY-NOTICES staged for the wheel",
         fs::copy(
             root.join(THIRD_PARTY_NOTICES),
             root.join("crates/callgate-cli").join(THIRD_PARTY_NOTICES),
@@ -413,18 +413,6 @@ pub fn check(root: &Path) -> ExitCode {
         wheel_built
             && find_artifact(&wheels, ".whl")
                 .is_some_and(|wheel| artifact_holds_license_files(root, Artifact::Wheel, &wheel)),
-    );
-    let sdist_built = run(maturin(root)
-        .args(["sdist", "-m"])
-        .arg(&manifest)
-        .arg("-o")
-        .arg(&wheels));
-    step("maturin sdist", sdist_built);
-    step(
-        &format!("the sdist holds {held}"),
-        sdist_built
-            && find_artifact(&wheels, ".tar.gz")
-                .is_some_and(|sdist| artifact_holds_license_files(root, Artifact::Sdist, &sdist)),
     );
     let build = || {
         run(Command::new("cargo").current_dir(root).args([
@@ -616,9 +604,9 @@ enum Artifact {
     /// A wheel: its license files in `<name>-<version>.dist-info/licenses/`
     /// (PEP 639).
     Wheel,
-    /// An sdist from `maturin sdist`: under its one top directory, either
-    /// there or beside the sdist's `pyproject.toml`.
-    Sdist,
+    /// A `.tar.gz` that is not a crate: #538's release archive, its license
+    /// files under its one top directory. There is no sdist (#602).
+    ReleaseArchive,
     /// An npm package, as `npm pack --dry-run --json` lists it (paths from
     /// the package's root): its license files at that root (answer 2 on
     /// #315).
@@ -681,12 +669,7 @@ fn kept_copies<'a>(kind: Artifact, paths: &[&'a str], file: &str) -> Vec<&'a str
             top(info) && info.ends_with(".dist-info") && rest == "licenses"
         }),
         Artifact::Npm => dir.is_empty(),
-        Artifact::Sdist => {
-            top(dir)
-                || paths
-                    .iter()
-                    .any(|path| path.strip_suffix("/pyproject.toml") == Some(dir))
-        }
+        Artifact::ReleaseArchive => top(dir),
     };
     paths
         .iter()
@@ -749,7 +732,7 @@ fn listing_holds_license_files(root: &Path, kind: Artifact, what: &str, names: &
     failures.is_empty()
 }
 
-/// The file listing of a zip (a wheel) or a tar.gz (a `.crate`, an sdist),
+/// The file listing of a zip (a wheel) or a tar.gz (a `.crate`),
 /// one path per line. Python reads both without another dependency here.
 fn list_archive(path: &Path) -> Option<String> {
     let listing = Command::new("python3")
@@ -1114,7 +1097,7 @@ fn where_kept(kind: Artifact) -> &'static str {
     match kind {
         Artifact::Crate => "under its top directory",
         Artifact::Wheel => "in its .dist-info/licenses/",
-        Artifact::Sdist => "under its top directory or beside its pyproject.toml",
+        Artifact::ReleaseArchive => "under its top directory",
         Artifact::Npm => "at the package's root (package/)",
     }
 }
@@ -1126,7 +1109,7 @@ fn where_kept(kind: Artifact) -> &'static str {
 /// them empty, and in an artifact that holds a binary a
 /// `THIRD-PARTY-NOTICES` there. Any copy of `THIRD-PARTY-NOTICES`, wherever
 /// it is and whatever the kind, is byte-equal to the root's. The kind comes
-/// from the file name: `.crate`, `.whl`, `.tar.gz` (an sdist) and `.tgz`
+/// from the file name: `.crate`, `.whl`, `.tar.gz` (a release archive) and `.tgz`
 /// (an npm package). An artifact holds a binary when it is a wheel, an npm
 /// package whose `package.json` names an `os` or a `cpu`, or one with a
 /// member whose first bytes are an executable's ([`is_executable`]): the
@@ -1159,11 +1142,11 @@ fn verify_failures(root: &Path, path: &Path) -> Vec<String> {
     } else if name.ends_with(".tgz") {
         Artifact::Npm
     } else if name.ends_with(".tar.gz") {
-        Artifact::Sdist
+        Artifact::ReleaseArchive
     } else {
         return vec![format!(
             "{shown}: not an artifact `package verify` knows: a .crate, a wheel (.whl), \
-             an sdist (.tar.gz) or an npm package (.tgz)"
+             a release archive (.tar.gz) or an npm package (.tgz)"
         )];
     };
     let Some(contents) = read_archive(path) else {
@@ -1185,7 +1168,7 @@ fn verify_failures(root: &Path, path: &Path) -> Vec<String> {
         .collect();
     let binary = match kind {
         Artifact::Wheel => true,
-        Artifact::Crate | Artifact::Sdist => false,
+        Artifact::Crate | Artifact::ReleaseArchive => false,
         Artifact::Npm => {
             let manifest = contents
                 .files
@@ -1622,7 +1605,7 @@ mod tests {
 
     // --- #315, criterion 4: every artifact holds LICENSE and NOTICE ----------------------
 
-    /// #315, criterion 4: a crate package, the wheel and the sdist each
+    /// #315, criterion 4: a crate package and the wheel each
     /// hold `LICENSE` and `NOTICE` where their format keeps license files,
     /// and one that lacks either is caught, naming what it lacks.
     #[test]
@@ -1639,12 +1622,6 @@ mod tests {
                 "callgate-0.0.1.dist-info/METADATA\ncallgate-0.0.1.dist-info/RECORD\n\
                  callgate-0.0.1.data/scripts/callgate\n",
                 "callgate-0.0.1.dist-info/licenses/",
-            ),
-            (
-                Artifact::Sdist,
-                "callgate-0.0.1/PKG-INFO\ncallgate-0.0.1/pyproject.toml\n\
-                 callgate-0.0.1/Cargo.toml\ncallgate-0.0.1/crates/callgate-cli/src/main.rs\n",
-                "callgate-0.0.1/",
             ),
         ];
         for (kind, base, at) in cases {
@@ -1676,9 +1653,7 @@ mod tests {
 
     /// A file named `LICENSE` or `NOTICE` elsewhere in an artifact is not
     /// its license file: under a crate's `src/`, in a wheel's package or
-    /// straight in its `.dist-info/`, or in an sdist directory that holds
-    /// no `pyproject.toml`. An sdist's `pyproject.toml` in a member crate's
-    /// directory makes that directory's files count.
+    /// straight in its `.dist-info/`.
     #[test]
     fn exe_005_a_license_file_elsewhere_in_the_artifact_does_not_count() {
         assert_eq!(
@@ -1711,30 +1686,12 @@ mod tests {
             ["LICENSE"],
             "a wheel's license files are in .dist-info/licenses/ (PEP 639)"
         );
-        assert_eq!(
-            missing_license_files(
-                Artifact::Sdist,
-                "callgate-0.0.1/pyproject.toml\ncallgate-0.0.1/LICENSE\n\
-                 callgate-0.0.1/docs/NOTICE\n"
-            ),
-            ["NOTICE"]
-        );
-        assert_eq!(
-            missing_license_files(
-                Artifact::Sdist,
-                "callgate-0.0.1/PKG-INFO\ncallgate-0.0.1/crates/callgate-cli/pyproject.toml\n\
-                 callgate-0.0.1/crates/callgate-cli/LICENSE\n\
-                 callgate-0.0.1/crates/callgate-cli/NOTICE\n"
-            ),
-            Vec::<&str>::new(),
-            "beside the sdist's pyproject.toml"
-        );
     }
 
     // --- #315, criterion 4: what `check` fails on, by the root's LICENSE ---------------------
 
     /// Where each kind of artifact keeps its license files, for the tests below.
-    const KEPT_AT: [(Artifact, &str, &str); 4] = [
+    const KEPT_AT: [(Artifact, &str, &str); 3] = [
         (
             Artifact::Crate,
             "callgate-mcp-0.0.1/Cargo.toml\n",
@@ -1744,11 +1701,6 @@ mod tests {
             Artifact::Wheel,
             "callgate-0.0.1.dist-info/METADATA\n",
             "callgate-0.0.1.dist-info/licenses/",
-        ),
-        (
-            Artifact::Sdist,
-            "callgate-0.0.1/pyproject.toml\n",
-            "callgate-0.0.1/",
         ),
         (Artifact::Npm, "package.json\nbin/callgate.js\n", ""),
     ];
@@ -2511,8 +2463,8 @@ else:
         }
     }
 
-    /// #451, ruling 2: the `.crate`s, the sdist and the root npm package
-    /// ship no compiled dependency, so they pass without
+    /// #451, ruling 2: the `.crate`s, a `.tar.gz` with no binary in it and
+    /// the root npm package ship no compiled dependency, so they pass without
     /// `THIRD-PARTY-NOTICES`; a wheel and a platform package do not.
     #[test]
     fn exe_005_verify_asks_for_the_third_party_notices_only_where_a_binary_is() {
@@ -2685,7 +2637,7 @@ else:
     }
 
     /// #538's release archive: a binary and the license files in one top
-    /// directory; `verify` reads it as an sdist by its name.
+    /// directory; `verify` reads it as a release archive by its name.
     const RELEASE: Kind = Kind {
         name: "callgate-x86_64-unknown-linux-gnu.tar.gz",
         files: &[],
@@ -2823,7 +2775,7 @@ else:
     /// looking. An archive of any kind with a member whose first bytes are
     /// an executable's must carry `THIRD-PARTY-NOTICES` equal to the root's,
     /// whatever its file name or its `package.json` says. The two archives
-    /// the reviewer made: #538's release archive, read as an sdist by its
+    /// the reviewer made: #538's release archive, read as one by its
     /// name, and an npm package with `bin/callgate` and no `os` or `cpu`;
     /// and a crate with a binary in it.
     #[test]
@@ -2934,7 +2886,7 @@ else:
 
     /// The architect's ruling 8107511683 on #547, a note of the reviewer's
     /// read: a copy of `THIRD-PARTY-NOTICES` anywhere in an artifact of any
-    /// kind is equal to the root's, the sdist's and a crate's included, and
+    /// kind is equal to the root's, a `.tar.gz`'s and a crate's included, and
     /// one outside where the kind keeps license files too.
     #[test]
     fn exe_005_verify_compares_every_copy_of_the_third_party_notices() {
@@ -3244,7 +3196,7 @@ else:
                 }
             }
         }
-        for job in ["check", "binary", "wheel", "sdist"] {
+        for job in ["check", "binary", "wheel"] {
             assert!(uploading.contains(job), "no archive upload found in {job}");
         }
         assert_eq!(
@@ -3430,6 +3382,10 @@ else:
             "uv tool run callgate --version",
             "pipx run callgate --version",
             "pip install Callgate",
+            // The npm launcher's help, a full stop after the project (the
+            // reviewer's finding on #604, taken in 8128723537).
+            "callgate: no binary. Other ways to install: cargo install callgate-cli \
+             callgate-schema, uvx callgate.",
         ] {
             assert!(installs_the_old_name(line), "{line}");
         }
@@ -3441,6 +3397,8 @@ else:
             "uv tool install callgate-mcp@0.0.1",
             "cargo install callgate-cli",
             "npx callgate --version",
+            "callgate: no binary. Other ways to install: cargo install callgate-cli \
+             callgate-schema, uvx --from callgate-mcp callgate.",
         ] {
             assert!(!installs_the_old_name(line), "{line}");
         }
@@ -3474,7 +3432,9 @@ else:
     /// Whether `line` installs the PyPI project `callgate` with pip, pipx,
     /// `uv pip` or `uv tool install`, or runs it with `uvx`, `uv tool run`
     /// or `pipx run` without `--from` or `--spec`. PyPI names compare
-    /// without case.
+    /// without case. A word's quotes and commas, and a full stop at its end,
+    /// are not part of it (the reviewer's finding on #604: the npm
+    /// launcher's help ends `uvx callgate.`).
     fn installs_the_old_name(line: &str) -> bool {
         let project = |word: &str| {
             word.split(['=', '<', '>', '[', '~', '!', '@'])
@@ -3486,7 +3446,10 @@ else:
         line.split([';', '|', '&', '`', '(', ')']).any(|command| {
             let words: Vec<&str> = command
                 .split_whitespace()
-                .map(|word| word.trim_matches(|c| matches!(c, '"' | '\'' | ',')))
+                .map(|word| {
+                    word.trim_matches(|c| matches!(c, '"' | '\'' | ','))
+                        .trim_end_matches('.')
+                })
                 .filter(|word| !word.is_empty())
                 .collect();
             words.iter().enumerate().any(|(at, word)| {
