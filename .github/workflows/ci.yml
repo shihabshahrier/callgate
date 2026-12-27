@@ -337,8 +337,8 @@ jobs:
       - name: The merge's first parent is the base
         if: github.event_name == 'pull_request'
         run: echo "BASE_SHA=$(git rev-parse --verify 'HEAD^1')" >> "$GITHUB_ENV"
-      # On a push or a dispatch there is no base: findings are printed, and
-      # fail nothing, as before.
+      # On a push or a dispatch the step above does not run, so there is no
+      # base, and every finding fails the job, as the header says and as before.
       - name: Advisories, failing a pull request only when it changes dependencies
         run: cargo xtask advisories --base "$BASE_SHA"
       - name: Peak disk use
