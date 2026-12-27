@@ -9,10 +9,13 @@
 //! rmcp's `RunningService::waiting()`, `cancel()` or `close_with_timeout(`
 //! awaited, or `.await` on a `JoinHandle` or on one of those calls' futures
 //! held by name, also selected as `&mut name`) opens a window of the next
-//! lines (#385, row 1). In it, an
-//! error bound by name (`Err(error)`, or a closure's `|error|`) must not be
-//! formatted: `{error}`, `{error:?}`, `error.to_string()`, or passed to a
-//! format macro (`, error)`). A line that calls `join_error_text` is fine.
+//! lines (#385, row 1). In it, an error bound by name (`Err(error)`,
+//! `if let Err(error)`, `let Err(error) = … else`, or a closure's
+//! `|error|`) may appear only as `error.is_panic()` or
+//! `error.is_cancelled()` (the architect's ruling on #385, 8110856260):
+//! every other use is found, whatever surrounds it (a format string, a
+//! `tracing` field, a call that takes it, a `return`). A binding never used
+//! (`_`, `_name`) is fine.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -78,37 +81,67 @@ fn collect(dir: &Path, files: &mut Vec<PathBuf>) {
     }
 }
 
-/// Each place in `source` where a task's error is formatted: its line
+/// Each place in `source` where a task's error is used but through
+/// `is_panic()` or `is_cancelled()`: its line
 /// number, from 1, and what was found.
 pub(crate) fn violations(source: &str) -> Vec<(usize, String)> {
     let lines = production(source);
     let handles = handles(&lines);
+    // The names that hold a join's result anywhere in the file, so that a
+    // result given a name on a `select!` arm is known a window later.
+    let joined: Vec<String> = lines
+        .iter()
+        .filter(|line| is_join_site(line, &handles))
+        .flat_map(|line| result_names(line))
+        .collect();
     let mut found = Vec::new();
     for (at, line) in lines.iter().enumerate() {
         if !is_join_site(line, &handles) {
             continue;
         }
         let window = &lines[at..lines.len().min(at + WINDOW)];
-        // Each name with the line it is bound on: a use counts from there.
-        let bound: Vec<(usize, String)> = window
-            .iter()
-            .enumerate()
-            .flat_map(|(offset, line)| {
-                bound_names(line)
-                    .into_iter()
-                    .map(move |name| (offset, name))
-            })
-            .collect();
+        // Only names bound to this join's error count (the ruling on #385,
+        // 8110856260): an `Err(name)` on a line that joins or names the
+        // join's result, an arm of a `match` on one, or a closure in the
+        // join's own statement. Each with the line it is bound on: a use
+        // counts from there.
+        let mut results: Vec<String> = joined.clone();
+        let mut bound: Vec<(usize, String)> = Vec::new();
+        let mut matched_join = false;
+        let mut chain = true;
         for (offset, line) in window.iter().enumerate() {
-            if line.contains("join_error_text(") {
-                continue;
+            let trimmed = line.trim_start();
+            let joins = offset == 0 || is_join_site(line, &handles) || mentions(line, &results);
+            if joins {
+                results.extend(result_names(line));
             }
+            if trimmed.starts_with("match ") || line.contains("= match ") {
+                matched_join = joins;
+            }
+            for name in bound_names(line) {
+                let arm = is_arm(line, &name);
+                if joins || chain || (arm && matched_join) {
+                    bound.push((offset, name));
+                }
+            }
+            // The join's statement goes on, a closure's body and the method
+            // chain after it included, until a line ends it.
+            if line.trim_end().ends_with(';') {
+                chain = false;
+            }
+        }
+        for (offset, line) in window.iter().enumerate() {
             for (from, name) in &bound {
                 if offset < *from {
                     continue;
                 }
-                if let Some(how) = formatted(line, name) {
-                    let entry = (at + offset + 1, format!("`{name}` is shown with {how}"));
+                if used_otherwise(line, name) {
+                    let entry = (
+                        at + offset + 1,
+                        format!(
+                            "`{name}` is used other than as `{name}.is_panic()` or `{name}.is_cancelled()`"
+                        ),
+                    );
                     if !found.contains(&entry) {
                         found.push(entry);
                     }
@@ -223,28 +256,102 @@ fn bound_names(line: &str) -> Vec<String> {
     names
 }
 
-/// How `line` formats `name`, if it does.
-fn formatted(line: &str, name: &str) -> Option<&'static str> {
-    if line.contains(&format!("{{{name}}}")) {
-        return Some("`{…}`");
-    }
-    if line.contains(&format!("{{{name}:")) {
-        return Some("a format spec");
-    }
-    if line.contains(&format!("{name}.to_string()")) {
-        return Some("`to_string()`");
-    }
-    for arg in [
-        format!(", {name})"),
-        format!(", &{name})"),
-        format!(", {name},"),
-        format!(", &{name},"),
+/// Whether `line` uses `name`, a join's error, other than as
+/// `name.is_panic()` or `name.is_cancelled()` (the architect's ruling on
+/// #385, 8110856260): a whitelist, since a list of the ways to print a value
+/// always lacks one. Its binding (`Err(name)` as a pattern, `|name|`) is no
+/// use, and neither is another value's field of that name (`.name`).
+fn used_otherwise(line: &str, name: &str) -> bool {
+    let mut rest = line.to_owned();
+    for allowed in [
+        format!("{name}.is_panic()"),
+        format!("{name}.is_cancelled()"),
+        format!("|{name}|"),
     ] {
-        if line.contains(&arg) && line.contains('"') {
-            return Some("a format argument");
+        rest = rest.replace(&allowed, "");
+    }
+    if is_arm(&rest, name) {
+        rest = rest.replacen(&format!("Err({name})"), "", 1);
+    }
+    word_at(&rest, name)
+}
+
+/// The names `line`, which joins, gives the join's result to: `let name =`,
+/// `Some(name) =`, a `select!` arm's `name = &mut`, and a parameter of a
+/// function that takes a `JoinError` (`name: Result<…, JoinError>`).
+fn result_names(line: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    let trimmed = line.trim_start();
+    if let Some(rest) = trimmed.strip_prefix("let ")
+        && let Some((name, _)) = rest.split_once('=')
+    {
+        names.extend(last_ident(name.trim().trim_start_matches("mut ")));
+    }
+    if let Some(at) = line.find("Some(")
+        && let Some(end) = line[at + 5..].find(')')
+        && line[at + 5 + end..]
+            .trim_start_matches(')')
+            .trim_start()
+            .starts_with('=')
+    {
+        let name = line[at + 5..at + 5 + end].trim();
+        if is_ident(name) {
+            names.push(name.to_owned());
         }
     }
-    None
+    if let Some(at) = trimmed.find(" = &mut ") {
+        names.extend(last_ident(&trimmed[..at]));
+    }
+    if line.contains("JoinError") {
+        let mut rest = line;
+        while let Some(at) = rest.find(':') {
+            if !rest[at..].starts_with("::") {
+                names.extend(last_ident(&rest[..at]));
+            }
+            rest = &rest[at + 1..].trim_start_matches(':');
+        }
+    }
+    names.retain(|name| is_ident(name) && name != "mut");
+    names
+}
+
+/// Whether `line` names any of `names` as a whole word.
+fn mentions(line: &str, names: &[String]) -> bool {
+    names.iter().any(|name| word_at(line, name))
+}
+
+/// Whether `name` stands in `line` as a whole word, not another value's
+/// field (`.name`).
+fn word_at(line: &str, name: &str) -> bool {
+    let bytes = line.as_bytes();
+    let ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let mut from = 0;
+    while let Some(found) = line[from..].find(name) {
+        let start = from + found;
+        let end = start + name.len();
+        let before = start.checked_sub(1).map(|i| bytes[i]);
+        if !before.is_some_and(|b| ident(b) || b == b'.')
+            && !bytes.get(end).is_some_and(|b| ident(*b))
+        {
+            return true;
+        }
+        from = end;
+    }
+    false
+}
+
+/// Whether `Err(name)` in `line` is a pattern: followed by `=>`, `=` (not
+/// `==`), `if` (a guard), `|` (an or-pattern) or `else`.
+fn is_arm(line: &str, name: &str) -> bool {
+    let pattern = format!("Err({name})");
+    line.match_indices(&pattern).any(|(at, _)| {
+        let after = line[at + pattern.len()..].trim_start();
+        after.starts_with("=>")
+            || (after.starts_with('=') && !after.starts_with("=="))
+            || after.starts_with("if ")
+            || after.starts_with('|')
+            || after.starts_with("else")
+    })
 }
 
 fn is_ident(text: &str) -> bool {
