@@ -624,4 +624,210 @@ mod tests {
         // rmcp pairs a string request id with that string only.
         assert!(!answers(&text, &RequestId::Number(7)));
     }
+
+    // --- #477: a 2026-07-28 server that is slow to start --------------------------------------
+
+    /// The start `timeout` of #477's tests: its patience is 30 s.
+    const TIMEOUT: Duration = Duration::from_secs(60);
+    /// Past the patience and rmcp's 10 s: rmcp has sent `initialize` before
+    /// the server reads anything.
+    const LATE: Duration = Duration::from_secs(45);
+
+    /// A 2026-07-28 server that reads nothing for `start`, answers its first
+    /// `answered` `server/discover` requests and rejects the rest, and
+    /// refuses `initialize` with `refusal` as the error's `data` (none when
+    /// it is `Value::Null`). Returns the methods it received.
+    async fn modern_server(
+        server: DuplexStream,
+        start: Duration,
+        answered: usize,
+        refusal: Value,
+    ) -> Vec<String> {
+        tokio::time::sleep(start).await;
+        let (read, mut write) = tokio::io::split(server);
+        let mut lines = BufReader::new(read).lines();
+        let mut methods = Vec::new();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let message: Value = serde_json::from_str(&line).expect("JSON");
+            let method = message["method"].as_str().unwrap_or_default().to_owned();
+            methods.push(method.clone());
+            let discovers = methods.iter().filter(|m| *m == "server/discover").count();
+            let answer = match method.as_str() {
+                "server/discover" if discovers <= answered => discover_ok(&message["id"]),
+                "server/discover" => json!({"jsonrpc": "2.0", "id": message["id"], "error": {
+                    "code": -32603, "message": "not now"}}),
+                "initialize" => {
+                    let mut error = json!({"code": -32022, "message": "connection is serving \
+                        the 2026-07-28 protocol; the initialize handshake is not accepted"});
+                    if !refusal.is_null() {
+                        error["data"] = refusal.clone();
+                    }
+                    json!({"jsonrpc": "2.0", "id": message["id"], "error": error})
+                }
+                _ => continue,
+            };
+            send(&mut write, &answer).await;
+        }
+        methods
+    }
+
+    /// The refusal a 2026-07-28 server gives `initialize` (#477's report).
+    fn names_2026_07_28() -> Value {
+        json!({"requested": "2025-11-25", "supported": ["2026-07-28"]})
+    }
+
+    fn count(methods: &[String], method: &str) -> usize {
+        methods.iter().filter(|m| *m == method).count()
+    }
+
+    /// #477, criteria 1 and 2: a 2026-07-28 server that starts later than
+    /// the patience and rmcp's 10 s refuses rmcp's `initialize`, naming
+    /// 2026-07-28. That is an answer: callgate starts once more with
+    /// `server/discover`, the one extra probe, and the session is a
+    /// 2026-07-28 one, within the start's `timeout`.
+    #[tokio::test(start_paused = true)]
+    async fn con_001_a_modern_server_slower_than_rmcps_probe_starts_within_its_timeout() {
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let server = tokio::spawn(modern_server(server, LATE, usize::MAX, names_2026_07_28()));
+        let began = tokio::time::Instant::now();
+        let running =
+            tokio::time::timeout(TIMEOUT, start(transport(client), TIMEOUT, |inner| inner))
+                .await
+                .expect("the start ends within its timeout")
+                .expect("the session starts");
+        assert!(began.elapsed() < TIMEOUT, "{:?}", began.elapsed());
+        let version = running
+            .peer()
+            .peer_info()
+            .map(|info| info.protocol_version.to_string());
+        assert_eq!(version.as_deref(), Some("2026-07-28"));
+        drop(running);
+        let methods = server.await.expect("the server");
+        assert_eq!(count(&methods, "initialize"), 1, "{methods:?}");
+        // callgate's warm-up, rmcp's probe, and the one more.
+        assert_eq!(count(&methods, "server/discover"), 3, "{methods:?}");
+    }
+
+    /// #477, criterion 1: at most one such step per start, so a server
+    /// cannot make callgate loop. This one names 2026-07-28 in its refusal,
+    /// then rejects the next `server/discover`: the start fails, with no
+    /// further probe.
+    #[tokio::test(start_paused = true)]
+    async fn con_001_a_server_that_names_2026_07_28_is_probed_once_more_at_most() {
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let server = tokio::spawn(modern_server(server, LATE, 2, names_2026_07_28()));
+        let failed =
+            tokio::time::timeout(TIMEOUT, start(transport(client), TIMEOUT, |inner| inner))
+                .await
+                .expect("the start ends within its timeout");
+        assert!(failed.is_err(), "a server that rejects the probe started");
+        drop(failed);
+        let methods = tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("the server's input closed")
+            .expect("the server");
+        assert_eq!(count(&methods, "initialize"), 1, "{methods:?}");
+        assert_eq!(count(&methods, "server/discover"), 3, "{methods:?}");
+    }
+
+    /// #477, criterion 5 and the architect's condition 3: only `supported`
+    /// is read from a refusal, strictly and bounded (an array of at most
+    /// 8 strings, each at most 32 bytes), and 2026-07-28 must be in it as
+    /// it is. Anything else is today's failure, with no further probe.
+    #[tokio::test(start_paused = true)]
+    async fn con_001_a_refusal_past_its_bounds_or_without_2026_07_28_is_a_failure() {
+        let long = "2".repeat(33);
+        let nine: Vec<String> = (0..8)
+            .map(|n| format!("2025-0{n}-01"))
+            .chain(std::iter::once("2026-07-28".to_owned()))
+            .collect();
+        for (case, refusal) in [
+            ("nine entries", json!({"supported": nine})),
+            (
+                "a string of 33 bytes",
+                json!({"supported": ["2026-07-28", long]}),
+            ),
+            (
+                "a member that is not a string",
+                json!({"supported": ["2026-07-28", 20_260_728]}),
+            ),
+            (
+                "a value that is not an array",
+                json!({"supported": "2026-07-28"}),
+            ),
+            ("no `supported`", json!({"requested": "2025-11-25"})),
+            ("no data", Value::Null),
+            (
+                "not 2026-07-28 as it is",
+                json!({"supported": ["2026-07-28 ", "2026-07-28-x"]}),
+            ),
+            (
+                "only older revisions",
+                json!({"supported": ["2025-11-25", "2025-06-18"]}),
+            ),
+        ] {
+            let (client, server) = tokio::io::duplex(64 * 1024);
+            let server = tokio::spawn(modern_server(server, LATE, usize::MAX, refusal));
+            let failed =
+                tokio::time::timeout(TIMEOUT, start(transport(client), TIMEOUT, |inner| inner))
+                    .await
+                    .expect("the start ends within its timeout");
+            assert!(failed.is_err(), "{case}: the session started");
+            drop(failed);
+            let methods = tokio::time::timeout(Duration::from_secs(5), server)
+                .await
+                .expect("the server's input closed")
+                .expect("the server");
+            assert_eq!(count(&methods, "server/discover"), 2, "{case}: {methods:?}");
+        }
+    }
+
+    /// #477, criterion 4 and the architect's condition 2: a server that
+    /// refuses both (it rejects `server/discover`, and refuses `initialize`
+    /// without naming 2026-07-28) fails as it does today, and callgate
+    /// keeps nothing of it: its input closes once the start has failed.
+    #[tokio::test(start_paused = true)]
+    async fn con_001_a_server_that_refuses_both_fails_and_its_input_closes() {
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let server = tokio::spawn(modern_server(
+            server,
+            Duration::ZERO,
+            0,
+            json!({"supported": ["2025-06-18"]}),
+        ));
+        let failed =
+            tokio::time::timeout(TIMEOUT, start(transport(client), TIMEOUT, |inner| inner))
+                .await
+                .expect("the start ends within its timeout");
+        assert!(failed.is_err(), "a server that refuses both started");
+        drop(failed);
+        let methods = tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("the server's input closed")
+            .expect("the server");
+        assert_eq!(count(&methods, "initialize"), 1, "{methods:?}");
+        assert_eq!(count(&methods, "server/discover"), 2, "{methods:?}");
+    }
+
+    /// #477, criterion 4: a 2025-era server is unchanged. It ignores
+    /// `server/discover` and takes `initialize` through `start`.
+    #[tokio::test(start_paused = true)]
+    async fn con_001_a_2025_era_server_still_falls_back_to_initialize() {
+        let (client, server) = tokio::io::duplex(64 * 1024);
+        let server = tokio::spawn(silent_legacy_server(server));
+        let running =
+            tokio::time::timeout(TIMEOUT, start(transport(client), TIMEOUT, |inner| inner))
+                .await
+                .expect("the start ends within its timeout")
+                .expect("the session starts");
+        let version = running
+            .peer()
+            .peer_info()
+            .map(|info| info.protocol_version.to_string());
+        assert_eq!(version.as_deref(), Some("2025-11-25"));
+        drop(running);
+        let methods = server.await.expect("the server");
+        assert_eq!(count(&methods, "initialize"), 1, "{methods:?}");
+        assert_eq!(count(&methods, "server/discover"), 2, "{methods:?}");
+    }
 }
