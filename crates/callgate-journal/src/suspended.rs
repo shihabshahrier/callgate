@@ -3065,6 +3065,71 @@ mod tests {
         );
     }
 
+    /// Finding 3 of the reviewer's read 8116573322, ruled in 8116620532: a
+    /// `holder` counts only together with the `live_until_ms` it was written
+    /// for. A row whose deadline a writer set without writing `holder` (an
+    /// older `serve` on the same store, storing the run again) names no
+    /// holder, so a proof of the holder it still shows claims nothing.
+    async fn a_stale_holder_is_not_claimed_by_proof(store: &dyn SuspendedStore) {
+        let claim = Claim {
+            claimer: "srv_b".to_owned(),
+            now_ms: 10,
+            proven: Proven {
+                claim: None,
+                holder: Some(("srv_h".to_owned(), 60_000)),
+            },
+        };
+        assert_eq!(
+            store
+                .take_suspended("run_1", "apr_1", &claim)
+                .await
+                .expect("take"),
+            None,
+            "a holder beside a deadline it was not written for proved the hold gone"
+        );
+    }
+
+    #[tokio::test]
+    async fn app_006_589_a_stale_holder_is_not_claimed_by_proof_in_sqlite() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = SqliteStore::open(dir.path().join("journal.db"))
+            .await
+            .expect("store");
+        store
+            .put_suspended(&SuspendedRow {
+                holder: Some("srv_h".to_owned()),
+                live_until_ms: 50_000,
+                ..row("run_1", "apr_1")
+            })
+            .await
+            .expect("put");
+        // As `main`'s `put_row_on` stores a run again: it sets
+        // `live_until_ms` and names no `holder`.
+        sqlx::query("UPDATE suspended SET live_until_ms = ?2 WHERE run_id = ?1")
+            .bind("run_1")
+            .bind(60_000_i64)
+            .execute(store.pool())
+            .await
+            .expect("an older writer's update");
+        a_stale_holder_is_not_claimed_by_proof(&store).await;
+    }
+
+    #[tokio::test]
+    async fn app_006_589_a_stale_holder_is_not_claimed_by_proof_in_memory() {
+        let store = MemoryStore::new();
+        // The row as an older writer leaves it: the holder that an earlier
+        // store wrote, beside a deadline of its own.
+        store
+            .put_suspended(&SuspendedRow {
+                holder: Some("srv_h".to_owned()),
+                live_until_ms: 60_000,
+                ..row("run_1", "apr_1")
+            })
+            .await
+            .expect("put");
+        a_stale_holder_is_not_claimed_by_proof(&store).await;
+    }
+
     #[tokio::test]
     async fn app_006_589_a_proven_hold_is_taken_only_as_read_in_memory() {
         takes_a_proven_hold_only_as_read(&MemoryStore::new()).await;

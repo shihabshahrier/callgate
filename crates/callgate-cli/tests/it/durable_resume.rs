@@ -2053,6 +2053,7 @@ async fn app_006_589_without_proof_a_killed_serves_hold_keeps_its_bound() {
             .collect();
         let (approval, run_id) = killed_while_it_waits(&setup, &a_extra).await;
         let holds = holds_of(setup.path(), &run_id).await;
+        let a_name = holds.holder.clone();
         match case {
             "no holder" => {
                 assert!(holds.holder.is_some(), "{case}: {holds:?}");
@@ -2088,6 +2089,14 @@ async fn app_006_589_without_proof_a_killed_serves_hold_keeps_its_bound() {
             .into_iter()
             .collect();
         let (child, client) = setup.serve(&b_extra).await;
+        if case == "holder by another path" {
+            // B's start removed A's file, which no row names any more: put
+            // it back, empty and unlocked, so that only the check of the
+            // name keeps the bound (finding 1 of the tester's read
+            // 8116710420).
+            let a_name = a_name.clone().expect("A's name");
+            std::fs::write(lock_file(&setup, &a_name), b"").expect("A's file back");
+        }
         setup.approve(&approval);
         let deadline = deadline_within_the_hour(&setup, &run_id).await;
         let early = resume(&client, &run_id).await;
@@ -2797,6 +2806,171 @@ async fn app_006_589_a_serve_that_ends_without_releasing_its_run_leaves_it_free_
     stop(child, client).await;
     assert_ne!(resumed["isError"], json!(true), "{resumed}");
     assert_eq!(setup.received("refund"), 1, "the refund");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_589_a_start_sweep_never_makes_a_proof_read_alive() {
+    // Part A of the architect's read 8116596634: `serve` A is killed while
+    // the run waits live, and the request is approved. B is up. C starts,
+    // and is held inside its start's sweep of `held/`, its left-over files
+    // listed (`hold:sweep_in_hand`). B's first resume then claims the run:
+    // a sweep never makes a proof of a dead process read `Alive`.
+    let setup = Setup::new("5m", false, "");
+    let (approval, run_id) = killed_while_it_waits(&setup, &[]).await;
+    crate::support::until_let_go(setup.path(), &run_id).await;
+    setup.approve(&approval);
+    let (b_child, b_client) = setup.serve(&[]).await;
+    let (c_hook, c_hold) = hold_hook(&setup, "c-hold", "sweep_in_hand");
+    let c_env = [("CALLGATE_TEST_STORE", c_hook.as_str())];
+    let c_held = c_hold.join("sweep_in_hand-held");
+    let c_start = setup.serve(&c_env);
+    tokio::pin!(c_start);
+    tokio::select! {
+        _ = &mut c_start => panic!("C started without holding in its sweep"),
+        () = until_file(&c_held) => {}
+    }
+    let resumed = resume_as(&b_client, &run_id).await;
+    std::fs::write(c_hold.join("sweep_in_hand-release"), b"").expect("release C");
+    let (c_child, c_client) = c_start.await;
+    stop(c_child, c_client).await;
+    stop(b_child, b_client).await;
+    assert_ne!(resumed["isError"], json!(true), "{resumed}");
+    assert_eq!(setup.received("refund"), 1, "the refund");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_589_a_serve_that_got_no_lock_is_named_by_no_file() {
+    // Finding 2 of the reviewer's read 8116573322, ruled in 8116620532:
+    // `serve` A gets no lock on its own file (`CALLGATE_TEST_HELD=no-lock`).
+    // A starts and says so once, and leaves no file of its own behind. A
+    // then replays an approved run, the refund sent and not answered: the
+    // name its claim carries is no file's, so another `serve` cannot prove
+    // A gone while A runs the run under that claim, and answers
+    // `run_resuming`.
+    let setup = Setup::with_scenario(&slow_refund(20_000), "0s");
+    let (approval, run_id) = suspended(&setup).await;
+    setup.approve(&approval);
+    let before = held_files(&setup);
+    let log = setup.path().join("a.log");
+    let (a_child, a_client) = setup
+        .serve_logged(&[("CALLGATE_TEST_HELD", "no-lock")], &log)
+        .await;
+    // A's start may remove the stopped `serve`'s file; it adds none.
+    let after_a = held_files(&setup);
+    let (b_child, b_client) = setup.serve(&[]).await;
+    let peer = a_client.peer().clone();
+    let id = run_id.clone();
+    let by_a = tokio::spawn(async move {
+        peer.call_tool(
+            CallToolRequestParams::new("resume_run").with_arguments(object(json!({"run_id": id}))),
+        )
+        .await
+    });
+    wait_for("the refund at the server", || setup.received("refund") == 1).await;
+    let claimer = holds_of(setup.path(), &run_id)
+        .await
+        .claimer
+        .expect("A's claim names A");
+    let files = held_files(&setup);
+    let other = resume_as(&b_client, &run_id).await;
+    stop(b_child, b_client).await;
+    by_a.abort();
+    kill(a_child, a_client).await;
+    let text = std::fs::read_to_string(&log).expect("A's log");
+    assert!(
+        !files.contains(&format!("{claimer}.lock")),
+        "A's claim names a file: {claimer} in {files:?}"
+    );
+    assert!(
+        after_a.iter().all(|file| before.contains(file)),
+        "A left a file of its own behind: {after_a:?}, before {before:?}"
+    );
+    assert_eq!(
+        text.matches("no lock file for this process").count(),
+        1,
+        "{text}"
+    );
+    assert_eq!(
+        other["structuredContent"]["code"], "run_resuming",
+        "A's run was taken while A ran it: {other}"
+    );
+    assert_eq!(setup.received("refund"), 1, "sent beside A");
+}
+
+/// Every denial the store's conversations have counted (APP-008).
+async fn denials_counted(dir: &Path) -> i64 {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(dir.join("journal.db"))
+                .read_only(true),
+        )
+        .await
+        .expect("open the store");
+    let counted: Option<i64> = sqlx::query_scalar("SELECT SUM(denials) FROM conversations")
+        .fetch_one(&pool)
+        .await
+        .expect("the denials counted");
+    pool.close().await;
+    counted.unwrap_or(0)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_589_a_sweep_ends_a_dead_holders_refused_run_at_once() {
+    // Finding 2 of the tester's read 8116710420, ruled in 8116722922:
+    // `serve` A is killed while its run waits live, and its request is then
+    // denied, or expires (a timeout of 2 minutes, inside A's bound of its 5
+    // minutes' short wait and more). The next `serve`'s start sweep ends
+    // the run at once, with no `resume_run`, well inside A's bound: one
+    // end, under a claim, with the refusal's own code, and a denial
+    // counted once. Nothing is sent.
+    for (how, code) in [("deny", "approval_denied"), ("expire", "approval_expired")] {
+        let setup = Setup::new("5m", false, "");
+        let config = setup.path().join("callgate.toml");
+        let text = std::fs::read_to_string(&config).expect("the config");
+        assert!(text.contains("timeout = \"1h\""), "{text}");
+        callgate_testkit::home::write_config(
+            &config,
+            &text.replace("timeout = \"1h\"", "timeout = \"2m\""),
+        );
+        let (approval, run_id) = killed_while_it_waits(&setup, &[]).await;
+        crate::support::until_let_go(setup.path(), &run_id).await;
+        let deadline = deadline_within_the_hour(&setup, &run_id).await;
+        if how == "deny" {
+            let denied = setup.callgate(&["approvals", "deny", &approval]);
+            assert_eq!(denied.code, Some(0), "deny: {}", denied.stderr);
+        } else {
+            setup.set_clock("2031-05-06T07:11:09Z");
+            assert!(T1_MS + 3 * 60 * 1000 < deadline, "{how}: past A's bound");
+        }
+
+        // Its start's sweep ends the run; its records are written a moment
+        // later.
+        let (child, client) = setup.serve(&[]).await;
+        let began = Instant::now();
+        let mut ends = Vec::new();
+        while ends.is_empty() && began.elapsed() < Duration::from_secs(10) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            ends = entries_of(
+                setup.path(),
+                &run_id,
+                callgate_journal::EntryKind::RunFinished,
+            )
+            .await;
+        }
+        stop(child, client).await;
+        assert_eq!(ends.len(), 1, "{how}: not one end: {ends:?}");
+        assert_eq!(ends[0]["code"], code, "{how}: {ends:?}");
+        assert!(
+            holds_of(setup.path(), &run_id).await.claimer.is_some(),
+            "{how}: not ended under a claim"
+        );
+        if how == "deny" {
+            assert_eq!(denials_counted(setup.path()).await, 1, "the denial's count");
+        }
+        assert_eq!(setup.received("refund"), 0, "{how}: sent");
+    }
 }
 
 // --- #383: a stored run that its process stopped is free at once ---------------------------

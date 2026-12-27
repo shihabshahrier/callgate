@@ -409,6 +409,44 @@ mod tests {
     }
 
     #[test]
+    fn app_006_589_a_lock_a_sweep_lets_go_is_let_go_for_a_child_too() {
+        // Finding 1 of the reviewer's read 8116573322: a dead process's file
+        // in a sweep's hand, a copy of the sweep's handle kept as a child
+        // forked meanwhile keeps it (`try_clone`), and the file let go as a
+        // sweep lets go a file it keeps. A proof of that process still says
+        // `Gone`: an unlock ends a lock for every copy, a close does not.
+        let dir = tempfile::tempdir().expect("dir");
+        let held = Held::beside(&dir.path().join("journal.db")).expect("a local held/");
+        std::fs::write(
+            dir.path().join("held").join(format!("{}.lock", name(1))),
+            b"",
+        )
+        .expect("a dead process's file");
+        let (id, file) = held.unheld(None).pop().expect("the file in hand");
+        let child = file.try_clone().expect("a child's copy");
+        drop(file);
+        assert_eq!(held.prove(&id), Proof::Gone);
+        drop(child);
+    }
+
+    #[test]
+    fn app_006_589_a_proof_of_a_file_a_sweep_has_in_hand_says_gone() {
+        // Part A of the architect's read 8116596634: a sweep never makes a
+        // proof read `Alive`, also while it has the file in hand.
+        let dir = tempfile::tempdir().expect("dir");
+        let held = Held::beside(&dir.path().join("journal.db")).expect("a local held/");
+        std::fs::write(
+            dir.path().join("held").join(format!("{}.lock", name(1))),
+            b"",
+        )
+        .expect("a dead process's file");
+        let in_hand = held.unheld(None);
+        assert_eq!(in_hand.len(), 1);
+        assert_eq!(held.prove(&name(1)), Proof::Gone);
+        drop(in_hand);
+    }
+
+    #[test]
     fn app_006_589_a_sweep_takes_at_most_64_files_and_never_a_held_one() {
         let dir = tempfile::tempdir().expect("dir");
         let held = Held::beside(&dir.path().join("journal.db")).expect("a local held/");
