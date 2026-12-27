@@ -55,7 +55,8 @@ impl Bench {
         let resolved = crate::config::resolve(&loaded);
         let limits = resolved.script;
         let outputs = Outputs::from_mb(resolved.output_store_mb);
-        let (calls, parts) = open(loaded, Redaction::default(), schema_worker)
+        let steps = crate::start::Steps::new();
+        let (calls, parts) = open(loaded, Redaction::default(), schema_worker, &steps)
             .await
             .map_err(|error| error.to_string())?;
         // Each call reads a conversation with a row in the store, so the

@@ -108,7 +108,8 @@ fn steps(base: &str, head: &str, xtask: &str, bench: bool, zizmor_online: bool) 
         Step {
             name: "test: no pending snapshots committed",
             display: "git ls-files '*.snap.new' '*.pending-snap'".into(),
-            timeout: minutes(30),
+            // The build job's, where ci.yml runs it (#534).
+            timeout: minutes(60),
             run: Run::NoPendingSnapshots,
             apart: false,
             own_tmpdir: false,
@@ -123,7 +124,7 @@ fn steps(base: &str, head: &str, xtask: &str, bench: bool, zizmor_online: bool) 
         ),
         command(
             "clippy",
-            minutes(30),
+            minutes(40),
             "cargo",
             &[
                 "clippy",
@@ -139,7 +140,7 @@ fn steps(base: &str, head: &str, xtask: &str, bench: bool, zizmor_online: bool) 
         ),
         command(
             "clippy: a JoinError is shown only through join_error_text",
-            minutes(30),
+            minutes(40),
             "cargo",
             &["xtask", "join-errors"],
             None,
@@ -147,7 +148,7 @@ fn steps(base: &str, head: &str, xtask: &str, bench: bool, zizmor_online: bool) 
         ),
         command(
             "clippy: every parser of untrusted input has a fuzz target",
-            minutes(30),
+            minutes(40),
             "cargo",
             &["xtask", "check-fuzz"],
             None,
@@ -157,7 +158,7 @@ fn steps(base: &str, head: &str, xtask: &str, bench: bool, zizmor_online: bool) 
         // longer matches the manifests: a stale lock fails here first.
         command(
             "fuzz build: fuzz/Cargo.lock is current",
-            minutes(30),
+            minutes(40),
             "cargo",
             &[
                 "tree",
@@ -173,7 +174,7 @@ fn steps(base: &str, head: &str, xtask: &str, bench: bool, zizmor_online: bool) 
         // The nightly and cargo-fuzz are the box's (RUNNER_SETUP).
         command(
             "fuzz build: every fuzz target builds",
-            minutes(30),
+            minutes(40),
             "cargo",
             &["+nightly-2026-10-31", "fuzz", "build"],
             None,
@@ -181,11 +182,13 @@ fn steps(base: &str, head: &str, xtask: &str, bench: bool, zizmor_online: bool) 
         ),
         // `CI` makes insta behave as on CI (it never writes snapshot files);
         // `RUST_BACKTRACE` is set as `ci.yml` sets it. Its tests, doctests
-        // among them, start workers (EXE-003, #422).
+        // among them, start workers (EXE-003, #422). On GitHub's runners the
+        // Linux pass runs these in shards (SPLIT_ONLY); this one command is
+        // what the macOS and Windows job runs, under its limit (#534).
         {
             let mut step = command(
                 "test: tests, doctests and snapshots",
-                minutes(30),
+                minutes(60),
                 "cargo",
                 &[
                     "insta",
@@ -254,9 +257,9 @@ fn steps(base: &str, head: &str, xtask: &str, bench: bool, zizmor_online: bool) 
     advisories.apart = true;
     steps.push(advisories);
     if bench {
-        // The bench job's `timeout-minutes` in ci.yml (#364).
+        // The build job's: what the tests and the harness tests start (#534).
         steps.push(command(
-            "bench: build callgate for the real-run tests",
+            "build: the binaries the tests start",
             minutes(60),
             "cargo",
             &[
@@ -266,6 +269,8 @@ fn steps(base: &str, head: &str, xtask: &str, bench: bool, zizmor_online: bool) 
                 "callgate-cli",
                 "-p",
                 "callgate-schema",
+                "-p",
+                "callgate-testkit",
                 "--bin",
                 "callgate",
                 "--bin",
@@ -274,27 +279,43 @@ fn steps(base: &str, head: &str, xtask: &str, bench: bool, zizmor_online: bool) 
                 "callgate-schema-worker",
                 "--bin",
                 "callgate-typecheck",
+                "--bin",
+                "mock-mcp-server",
+                "--bin",
+                "fake-worker",
+                "--bin",
+                "outside-group",
             ],
             None,
             &[],
         ));
         // The real-run tests start `callgate serve` (EXE-003, #422). The
         // script runs the tests not marked `serial` on several workers, then
-        // the `serial` ones on one (#532), as ci.yml's step does.
-        let mut harness = command(
-            "bench: harness tests",
-            minutes(60),
-            "bash",
-            &[".github/scripts/bench-harness-tests.sh"],
-            None,
-            // The callgate the real-run tests drive (#142).
-            &[("CALLGATE_BIN", "<target>/debug/callgate")],
-        );
-        harness.own_tmpdir = true;
-        steps.push(harness);
+        // the `serial` ones on one (#532). ci.yml's bench and bench-serial
+        // jobs each run one part, on shards (#534); here each part runs
+        // whole, in the same order.
+        for (name, part) in [
+            ("bench: harness tests on workers", "workers"),
+            ("bench serial: the serial harness tests", "serial"),
+        ] {
+            let mut harness = command(
+                name,
+                minutes(45),
+                "bash",
+                &[".github/scripts/bench-harness-tests.sh"],
+                None,
+                // The callgate the real-run tests drive (#142).
+                &[
+                    ("CALLGATE_BIN", "<target>/debug/callgate"),
+                    ("CALLGATE_BENCH_PART", part),
+                ],
+            );
+            harness.own_tmpdir = true;
+            steps.push(harness);
+        }
         steps.push(command(
-            "bench: lint the harness",
-            minutes(60),
+            "conformance: lint the harness",
+            minutes(30),
             "uvx",
             &["ruff@0.14.0", "check", "bench"],
             None,
@@ -303,10 +324,10 @@ fn steps(base: &str, head: &str, xtask: &str, bench: bool, zizmor_online: bool) 
         // The protected-path differential (GAT-002, the ruling on #309).
         // The cases and seed are written out, as ci.yml writes them.
         let mut differential = xtask_step(
-            "bench: protected-path differential",
+            "protected-path differential",
             &["protected-diff", "--cases", "100000", "--seed", "309"],
         );
-        differential.timeout = minutes(60);
+        differential.timeout = minutes(30);
         steps.push(differential);
     }
     // The harness conformance suite (BEN-005, #236). Its self-tests can
@@ -846,9 +867,29 @@ mod tests {
 
     /// `ci.yml` commands that only set up a GitHub runner; this machine has
     /// what they install (`rust-toolchain.toml` picks the toolchain).
+    /// Commands of ci.yml that only split the pass over GitHub's runners
+    /// (#534): the build job's archive, its doctests, its run of the
+    /// compile-fail tests and the binaries it hands on, a shard's run of the
+    /// archive, and the gate's checks across shards. `cargo xtask ci` runs the same tests in one process, with
+    /// `cargo insta test` (doctests and the unreferenced check included).
+    const SPLIT_ONLY: &[&str] = &[
+        "cargo nextest archive --workspace --locked --profile ci --archive-file nextest-archive.tar.zst",
+        "cargo test --doc --workspace --locked",
+        "tar -cf callgate-binaries.tar -C target/debug callgate callgate-worker callgate-schema-worker callgate-typecheck",
+        "python3 -I .github/scripts/nextest-shard-config.py .config/nextest.toml \"$RUNNER_TEMP/nextest-shard.toml\"",
+        "cargo-nextest nextest run --archive-file nextest-archive.tar.zst --workspace-remap . --extract-to . --extract-overwrite --config-file \"$RUNNER_TEMP/nextest-shard.toml\" --profile ci --partition \"hash:$SHARD\" -E \"not ($COMPILE_FAIL_TESTS)\"",
+        "cargo nextest run --workspace --locked --config-file \"$RUNNER_TEMP/nextest-shard.toml\" --profile ci -E \"$COMPILE_FAIL_TESTS\"",
+        "touch \"$RUNNER_TEMP/insta-references\"",
+        "mkdir -p target/debug && tar -xf callgate-binaries.tar -C target/debug",
+        "python3 -I .github/scripts/insta-unreferenced.py . insta-references/*/insta-references",
+        "jq -e 'to_entries | all(.[]; .value.result == \"success\" or (.key == \"dco\" and .value.result == \"skipped\"))' <<< \"$NEEDS\"",
+    ];
+
     const RUNNER_SETUP: &[&str] = &[
+        // Each Linux job's measure of its own disk use (#534, criterion 7).
+        "bash .github/scripts/disk-use.sh start",
+        "bash .github/scripts/disk-use.sh report",
         "rustup toolchain install",
-        ".github/scripts/ci-target.sh",
         "rustup toolchain install nightly-2026-10-31 --profile minimal",
         "cargo +nightly-2026-10-31 install --locked cargo-fuzz@0.13.2",
     ];
@@ -995,6 +1036,99 @@ jobs:
         );
     }
 
+    /// #534 on `main` after #251: the harness tests run `callgate` from the
+    /// build job's `callgate-binaries.tar`, and `serve` finds its two workers
+    /// and its type checker beside itself (`beside_this_binary` in serve.rs).
+    /// So the build job builds each of them and `callgate`, and the tar packs
+    /// each, as the self-hosted bench job the shards replace built
+    /// `callgate-typecheck` for the harness too.
+    #[test]
+    fn ci_534_the_harness_binaries_are_every_one_serve_finds_beside_itself() {
+        let serve = std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../crates/callgate/src/serve.rs"),
+        )
+        .expect("read serve.rs");
+        let beside: Vec<&str> = serve
+            .split("beside_this_binary(\"")
+            .skip(1)
+            .filter_map(|rest| rest.split_once('"').map(|(name, _)| name))
+            .collect();
+        assert!(beside.contains(&"callgate-typecheck"), "{beside:?}");
+        let commands: Vec<String> = ci_yml_commands()
+            .into_iter()
+            .filter(|c| c.job == "build")
+            .map(|c| c.command)
+            .collect();
+        let words = |prefix: &str| -> Vec<String> {
+            commands
+                .iter()
+                .find(|c| c.starts_with(prefix))
+                .unwrap_or_else(|| panic!("the build job runs no `{prefix}…`: {commands:?}"))
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect()
+        };
+        // The reviewer's second read of `b73265bc`, finding 2 (the
+        // architect's ruling 8105054694): the tar packs the build without
+        // test hooks, the feature set that ships. The test archive's build
+        // turns `callgate/test-hooks` on (`callgate-cli`'s dev-dependency)
+        // and writes the same paths, so the pack comes directly after
+        // `cargo build` and before the archive.
+        let at = |prefix: &str| {
+            commands
+                .iter()
+                .position(|c| c.starts_with(prefix))
+                .unwrap_or_else(|| panic!("the build job runs no `{prefix}…`: {commands:?}"))
+        };
+        let build = at("cargo build ");
+        assert_eq!(
+            (
+                at("tar -cf callgate-binaries.tar "),
+                at("cargo nextest archive ")
+            ),
+            (build + 1, build + 2),
+            "build, pack, archive, in that order: {commands:?}"
+        );
+        // `cargo xtask ci` keeps that order: its build of the binaries comes
+        // after the tests, which build with the hooks, and directly before
+        // the two parts of the harness tests.
+        let names: Vec<&str> = steps("<base>", "<head>", "xtask", true, true)
+            .iter()
+            .map(|step| step.name)
+            .collect();
+        let position = |name: &str| {
+            names
+                .iter()
+                .position(|n| *n == name)
+                .unwrap_or_else(|| panic!("no step {name}: {names:?}"))
+        };
+        let mirrored = position("build: the binaries the tests start");
+        assert!(
+            position("test: tests, doctests and snapshots") < mirrored,
+            "{names:?}"
+        );
+        assert_eq!(
+            names[mirrored + 1..mirrored + 3],
+            [
+                "bench: harness tests on workers",
+                "bench serial: the serial harness tests"
+            ],
+            "{names:?}"
+        );
+        let built = words("cargo build ");
+        let packed = words("tar -cf callgate-binaries.tar ");
+        for name in std::iter::once("callgate").chain(beside.iter().copied()) {
+            assert!(
+                built.windows(2).any(|w| w[0] == "--bin" && w[1] == name),
+                "the build job does not build {name}: {built:?}"
+            );
+            assert!(
+                packed.iter().any(|w| w == name),
+                "the tar does not pack {name}: {packed:?}"
+            );
+        }
+    }
+
     /// How this machine runs a `ci.yml` command: zizmor through `uvx`, with
     /// the default output instead of GitHub's annotation format.
     fn local_equivalent(command: &str) -> String {
@@ -1013,7 +1147,9 @@ jobs:
         // job's timeout.
         let mut paired = std::collections::BTreeSet::new();
         for ci in &commands {
-            if RUNNER_SETUP.contains(&ci.command.as_str()) {
+            if RUNNER_SETUP.contains(&ci.command.as_str())
+                || SPLIT_ONLY.contains(&ci.command.as_str())
+            {
                 continue;
             }
             let local = local_equivalent(&ci.command);
@@ -1180,7 +1316,8 @@ jobs:
             own,
             [
                 "test: tests, doctests and snapshots",
-                "bench: harness tests",
+                "bench: harness tests on workers",
+                "bench serial: the serial harness tests",
                 "conformance: suite self-tests",
             ]
         );

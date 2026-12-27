@@ -1,0 +1,16 @@
+# The tools the pinned servers list (MCP tools/list), in their order: server, tool, and the first
+# 16 hex digits of the SHA-256 of the tool's JSON (name, description, inputSchema, annotations),
+# keys sorted, no spaces. The labels were written from these descriptions; a pin that changes one
+# changes its digest. Listed on 2026-12-26 from the image `bench images` builds,
+# callgate-bench/mcp-universe-servers (MCP-Universe 0df6c427: its yahoo_finance server with
+# yfinance 0.2.61, and mcp-server-calculator 0.1.1), each run as suites/mcpuniverse.py runs it.
+yfinance	get_historical_stock_prices	2132f18af6c172cc
+yfinance	get_stock_info	21a58918a76ba957
+yfinance	get_yahoo_finance_news	70c2ebd677dd9209
+yfinance	get_stock_actions	dfd4227f2ed419f5
+yfinance	get_financial_statement	e74c25dce5034f0a
+yfinance	get_holder_info	4f8996149756100f
+yfinance	get_option_expiration_dates	0057bd9125ecd57c
+yfinance	get_option_chain	de80177a486c4895
+yfinance	get_recommendations	d513890d3c5c021d
+calculator	calculate	812c06626140454e

@@ -7,3 +7,6 @@
   each test (#206, ruling 4). Phase 1 callgate ignores the file. `home::key` and
   `home::write_secrets_file` give keys and the `file` backend's `secrets.toml`, and
   `MockServer::listed_tools` gives what a mock's `tools/list` returns.
+- Test kit: `connect_http_with` connects to `serve --http` with a given client handler, so a
+  test's client can answer elicitation. The Phase 2 matrix uses it for APP-005's MCP channel
+  over HTTP (#206 H8).

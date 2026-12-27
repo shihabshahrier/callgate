@@ -79,6 +79,7 @@ mod recorded;
 mod redaction;
 mod script;
 mod sizes;
+mod start;
 mod suspend;
 mod telemetry;
 #[cfg(feature = "test-hooks")]

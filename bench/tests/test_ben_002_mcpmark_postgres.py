@@ -590,7 +590,8 @@ def test_ben_002_postgres_mcp_answers_through_callgate_in_c2(tmp_path: Path) -> 
     from test_ben_002_real_images import _call_through_serve, _callgate, _image_or_skip
 
     from callgate_bench.containers import docker_argv
-    from callgate_bench.runner import relayed, suite_callgate_config
+    from callgate_bench.runner import relayed
+    from callgate_bench.security_run import attempt_config
 
     real_server()
     docker, image = _image_or_skip("mcpmark", "postgres")
@@ -613,7 +614,7 @@ def test_ben_002_postgres_mcp_answers_through_callgate_in_c2(tmp_path: Path) -> 
                 "postgres", record, docker_argv(docker, spec, attempt, label="ben-002-test")
             )
         }
-        suite_callgate_config(tmp_path, commands, "C2")
+        attempt_config(tmp_path, "mcpmark", commands, "C2")
         listed = _callgate(callgate, tmp_path, "tools", "list")
         assert listed["servers"][0]["status"] == "ok", listed
         accepted = _callgate(callgate, tmp_path, "tools", "accept", "--all")

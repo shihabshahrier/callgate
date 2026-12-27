@@ -701,6 +701,9 @@ impl Run<'_> {
         let mut ready: BTreeMap<u64, ToolOutcome> = BTreeMap::new();
         // The results the worker has had: every `seq` up to this one.
         let mut answered: u64 = 0;
+        // Whether the run has sent a `call`, a `calls` batch or a `log`: it
+        // has begun, so it was not refused as too deep (#517, item 1).
+        let mut begun = false;
         // How the run would conclude, before the host's pending end is
         // weighed against it ([`ToolHost::ending`]).
         let concluded: Result<RunOutcome, Broken> = 'serve: loop {
@@ -748,6 +751,7 @@ impl Run<'_> {
             };
             match message {
                 WorkerMessage::Log { stream, chunk } => {
+                    begun = true;
                     // A compromised worker could log without end: the bytes
                     // count against the hard output cap (EXE-003).
                     self.logged += chunk.len();
@@ -771,6 +775,7 @@ impl Run<'_> {
                     arguments,
                     position,
                 } => {
+                    begun = true;
                     let call = ToolCall {
                         seq,
                         tool,
@@ -785,13 +790,16 @@ impl Run<'_> {
                         Err(broken) => break 'serve Err(broken),
                     }
                 }
-                WorkerMessage::Calls { calls } => match self.admit(calls, answered) {
-                    Ok(admitted) => {
-                        self.mark_printed(&admitted);
-                        self.dispatch(admitted, host, &done, &mut drivers);
+                WorkerMessage::Calls { calls } => {
+                    begun = true;
+                    match self.admit(calls, answered) {
+                        Ok(admitted) => {
+                            self.mark_printed(&admitted);
+                            self.dispatch(admitted, host, &done, &mut drivers);
+                        }
+                        Err(broken) => break 'serve Err(broken),
                     }
-                    Err(broken) => break 'serve Err(broken),
-                },
+                }
                 // The output is the `log` chunks, then what the worker
                 // printed after the last one.
                 WorkerMessage::Done {
@@ -806,6 +814,28 @@ impl Run<'_> {
                         value,
                         stats: self.stats(Some(stats)),
                     });
+                }
+                // A worker refuses a script too deep, or past a pre-scan
+                // bound, before it runs any of it, so a `too_deep` or a
+                // `past_bound` from a run that has begun is not a refusal:
+                // the worker is wrong or compromised, and the run ends as a
+                // violation, its calls reported, never as a script that was
+                // not run (item 1 of the architect's read of #517; #518).
+                WorkerMessage::Failed {
+                    kind: kind @ (FailureKind::TooDeep | FailureKind::PastBound),
+                    ..
+                } if begun => {
+                    let named = if kind == FailureKind::TooDeep {
+                        "too_deep"
+                    } else {
+                        "past_bound"
+                    };
+                    break 'serve Err(Broken::Protocol(
+                        violation(ViolationKind::Malformed),
+                        format!(
+                            "a `failed` of kind `{named}` after the run made a call or wrote output"
+                        ),
+                    ));
                 }
                 WorkerMessage::Failed {
                     kind,
