@@ -9,11 +9,11 @@ Status: draft v0.1 · 2026-11-01
 | Homebrew | `brew install shahriar-labs/tap/callgate` | Signed release binaries | 3 |
 | Shell installer (macOS, Linux) | `curl -LsSf <release URL>/callgate-installer.sh \| sh` | Signed release binaries | 3 |
 | PowerShell installer (Windows) | `irm <release URL>/callgate-installer.ps1 \| iex` | Signed release binaries | 3 |
-| PyPI launcher | `uvx callgate` / `pip install callgate` (if PyPI refuses the name: `uvx --from callgate-mcp callgate`) | Binary wheels | 3 |
+| PyPI launcher | `uvx --from callgate-mcp callgate` / `pip install callgate-mcp` (PyPI refuses `callgate` beside `call-gate`) | Binary wheels | 3 |
 | npm launcher | `npx callgate` | Root package plus `@shahriar-labs/*` platform packages | 3 |
 | crates.io | `cargo install callgate-cli callgate-schema` (the binaries, both crates at the same version); `callgate` (library crate) | Source | 3 |
 | Docker | `docker run ghcr.io/shahriar-labs/callgate` | Signed image | 3 |
-| Python library | `pip install callgate` (or `callgate-mcp`; import name `callgate` either way) | PyO3 wheels | 4 |
+| Python library | Import name `callgate`. Its PyPI name is decided at Phase 4: PyPI refuses `callgate`, and `callgate-mcp` is the launcher | PyO3 wheels | 4 |
 | npm library | `npm i callgate` (same package, library API) | napi-rs packages | 4 |
 | MCP Registry | listing as a server | — | 3 |
 

@@ -387,7 +387,9 @@ fn exe_003_wire_failed_limit_goes_with_kind_limit_only() {
 /// strictly. The worker is untrusted, and the host words the answer itself
 /// from the depth, so a `too_deep` failure carries exactly a depth past
 /// `tree::MAX_DEPTH`, in canonical decimal, and nothing a run would have
-/// left: no line, no output, no limit.
+/// left: no line, no output, no limit. Since #567 the deepest it takes is
+/// `tree::DEEPEST`, the deepest tree a script within the token bound can
+/// have.
 #[test]
 fn exe_001_a_too_deep_failure_is_decoded_strictly() {
     let bound = callgate_proto::tree::MAX_DEPTH;
@@ -402,7 +404,7 @@ fn exe_001_a_too_deep_failure_is_decoded_strictly() {
         .encode()
         .expect("encode")
     };
-    for depth in [bound + 1, 30_003, 1_048_576] {
+    for depth in [bound + 1, 30_003, callgate_proto::tree::DEEPEST] {
         let frame = failed(&depth.to_string(), None, "");
         let (decoded, used) = callgate_proto::decode_worker_message(&frame)
             .expect("decode")
@@ -490,6 +492,7 @@ fn exe_003_a_past_bound_failure_is_decoded_strictly() {
         (Exceeded::Operators, "operators"),
         (Exceeded::Postfix, "postfix"),
         (Exceeded::Depth, "depth"),
+        (Exceeded::Bytes, "bytes"),
     ] {
         let bound = Bounds::PLAN.of(exceeded);
         for count in [bound + 1, most] {
@@ -512,7 +515,11 @@ fn exe_003_a_past_bound_failure_is_decoded_strictly() {
         }
     }
     let past_most = format!("nesting {}", most + 1);
-    let tokens = format!("tokens {most}");
+    let tokens = format!("tokens {}", Bounds::PLAN.of(Exceeded::Tokens));
+    // No script within the byte bound reaches the token bound (#580: at
+    // most `B + B/3 + 4` tokens), so an honest worker never names it.
+    let past_tokens = format!("tokens {}", Bounds::PLAN.of(Exceeded::Tokens) + 1);
+    let bytes = format!("bytes {}", callgate_proto::MAX_SCRIPT_BYTES);
     let past_usize = format!("nesting {}0", usize::MAX);
     let refused = [
         ("nothing", failed("", None, "", None)),
@@ -522,10 +529,12 @@ fn exe_003_a_past_bound_failure_is_decoded_strictly() {
             "a bound it does not know",
             failed("brackets 201", None, "", None),
         ),
+        ("the token bound itself", failed(&tokens, None, "", None)),
         (
-            "a bound the worker counts none of",
-            failed(&tokens, None, "", None),
+            "past the token bound, which no script reaches",
+            failed(&past_tokens, None, "", None),
         ),
+        ("the byte bound itself", failed(&bytes, None, "", None)),
         ("the bound itself", failed("nesting 200", None, "", None)),
         ("under the bound", failed("operators 1", None, "", None)),
         ("a leading zero", failed("nesting 0201", None, "", None)),
@@ -561,9 +570,11 @@ fn exe_003_a_past_bound_failure_is_decoded_strictly() {
 }
 
 /// Item 1 of the architect's read of #517 (8076147235), with #518's
-/// criterion 4: a `too_deep` names no depth a script of the size limit
-/// cannot have. A tree is at most one level deeper than its script has
-/// bytes, so a depth past `MAX_SCRIPT_BYTES + 1` is refused.
+/// criterion 4 and #567's criterion 7: a `too_deep` names no depth a script
+/// within the limits cannot have. Every path refuses a script past the
+/// token bound before it parses, and a tree is about as deep as its script
+/// has tokens, so a depth past `tree::DEEPEST`, twice the token bound, is
+/// refused.
 #[test]
 fn exe_003_a_too_deep_failure_names_no_depth_a_script_cannot_have() {
     let failed = |depth: usize| {
@@ -577,7 +588,7 @@ fn exe_003_a_too_deep_failure_names_no_depth_a_script_cannot_have() {
         .encode()
         .expect("encode")
     };
-    let most = callgate_proto::MAX_SCRIPT_BYTES + 1;
+    let most = callgate_proto::tree::DEEPEST;
     assert!(
         callgate_proto::decode_worker_message(&failed(most)).is_ok(),
         "the deepest a script can be"
@@ -590,6 +601,40 @@ fn exe_003_a_too_deep_failure_names_no_depth_a_script_cannot_have() {
                 Err(callgate_proto::ProtocolError::Malformed { .. })
             ),
             "{depth}: {decoded:?}"
+        );
+    }
+}
+
+/// #567, criterion 7: the reason for `tree::DEEPEST`. The deepest trees
+/// #567's probe found a token builds, `-` and `[` repeated (one level a
+/// token, and the module and the statement around them), filling the byte
+/// bound (#580; the token bound before it, which no script within the byte
+/// bound reaches), are past the depth bound, so a worker names their depth,
+/// and within what the wire takes, with room for a shape that builds two
+/// levels a token. Measured on the stack every parsing thread has.
+#[test]
+fn exe_003_the_deepest_trees_at_the_byte_bound_are_within_what_the_wire_takes() {
+    use callgate_proto::{MAX_SCRIPT_BYTES, STACK_BYTES, tree};
+
+    for code in [
+        format!("{}a\n", "-".repeat(MAX_SCRIPT_BYTES - 2)),
+        format!("{}\n", "[".repeat(MAX_SCRIPT_BYTES - 1)),
+    ] {
+        assert_eq!(code.len(), MAX_SCRIPT_BYTES);
+        let depth = std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .stack_size(STACK_BYTES)
+                .spawn_scoped(scope, || {
+                    tree::depth_of(&code).expect("within the byte bound")
+                })
+                .expect("a thread")
+                .join()
+                .expect("measured")
+        });
+        assert!(
+            depth > tree::MAX_DEPTH && depth <= MAX_SCRIPT_BYTES + 2 && depth <= tree::DEEPEST,
+            "{}: {depth}",
+            &code[..1]
         );
     }
 }

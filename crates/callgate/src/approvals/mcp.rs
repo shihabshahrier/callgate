@@ -57,6 +57,7 @@ use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -124,13 +125,22 @@ const MAX_FORM_KEY_CHARS: usize = 64;
 /// its result (ruling (a) of the architect's review of #273).
 const KEEP_ENDED: u64 = 60_000;
 
+/// How long a call whose run is stored with no live wait may take to end,
+/// its worker given back and its row free, before its client is told the
+/// run waits all the same (criterion 2 of #405). Past it the client is
+/// answered, the row keeps its lease until the teardown ends, and `serve`
+/// logs it with a count. The teardown takes milliseconds; this bounds a
+/// stuck one, so a client's call is never held without limit.
+const TEARDOWN_LIMIT: Duration = Duration::from_secs(10);
+
 /// A call waiting for a 2026-07-28 client's answer: its task, and where
 /// it hands its next input request.
 pub(crate) struct Waiting {
     task: JoinHandle<Result<CallToolResult, ErrorData>>,
     input: watch::Receiver<Option<InputRequiredResult>>,
     /// When the call ended, in milliseconds since 1970; 0 while it runs.
-    ended_ms: Arc<AtomicU64>,
+    /// Its run, stored, is free to resume once it has ended (#405).
+    ended_ms: watch::Receiver<u64>,
     /// When the request it asked expires, and its `requestState` with it.
     expires_at_ms: u64,
     /// Where the call says it gave up waiting, its run stored (#431).
@@ -140,14 +150,14 @@ pub(crate) struct Waiting {
 impl Waiting {
     /// Whether the call still runs.
     fn running(&self) -> bool {
-        self.ended_ms.load(Ordering::SeqCst) == 0
+        *self.ended_ms.borrow() == 0
     }
 
     /// Whether a retry can still use this call at `now_ms`: it runs, or it
     /// ended and is kept, for `keep_ended` after it ended at least
     /// (ruling (a)).
     fn kept(&self, now_ms: u64, keep_ended: u64) -> bool {
-        match self.ended_ms.load(Ordering::SeqCst) {
+        match *self.ended_ms.borrow() {
             0 => true,
             ended => now_ms < self.expires_at_ms.max(ended.saturating_add(keep_ended)),
         }
@@ -161,6 +171,9 @@ pub(crate) struct McpChannel {
     waiting: Mutex<HashMap<String, Vec<Waiting>>>,
     /// How long a call that has ended is kept at least: [`KEEP_ENDED`].
     keep_ended: u64,
+    /// How many clients were told their run waits before its row was free,
+    /// its teardown past [`TEARDOWN_LIMIT`] (criterion 2 of #405).
+    told_early: AtomicU64,
 }
 
 impl Default for McpChannel {
@@ -168,6 +181,7 @@ impl Default for McpChannel {
         Self {
             waiting: Mutex::default(),
             keep_ended: KEEP_ENDED,
+            told_early: AtomicU64::new(0),
         }
     }
 }
@@ -233,7 +247,7 @@ impl McpChannel {
         lock(&self.waiting)
             .values()
             .flatten()
-            .filter(|waiting| waiting.ended_ms.load(Ordering::SeqCst) != 0)
+            .filter(|waiting| *waiting.ended_ms.borrow() != 0)
             .count()
     }
 }
@@ -507,8 +521,7 @@ impl Approver {
         Fut: Future<Output = Result<CallToolResult, ErrorData>> + Send + 'static,
     {
         let (sender, input) = watch::channel(None);
-        let ended_ms = Arc::new(AtomicU64::new(0));
-        let ended = ended_ms.clone();
+        let (ended, ended_ms) = watch::channel(0);
         let approver = self.clone();
         let stored = StoredWaits::default();
         let call = call(
@@ -520,7 +533,7 @@ impl Approver {
             let result = call.await;
             // Kept for its retry a while yet; calls no longer kept go.
             let now = approver.engine().now_ms();
-            ended.store(now.max(1), Ordering::SeqCst);
+            ended.send_replace(now.max(1));
             if let Some(mcp) = approver.mcp() {
                 mcp.sweep(now);
             }
@@ -926,6 +939,14 @@ impl Approver {
     /// decided or expired meanwhile is skipped, so the client is never asked
     /// about a decided request (finding 1). One whose request cannot be
     /// read is not skipped: the client is asked (criterion 3 of #431).
+    ///
+    /// A request the call hands with no live wait (its run stored at once,
+    /// a short wait of 0 s) tells the client that the run waits, so it is
+    /// returned only once the call has ended: the run's worker is back and
+    /// its row free to resume, and a retry sent at once claims it (#405).
+    /// A newer request the call hands meanwhile replaces it. Past
+    /// [`TEARDOWN_LIMIT`] the client is told all the same, and it is
+    /// logged and counted ([`McpChannel::told_early`]).
     async fn drive(
         self: &Arc<Self>,
         mcp: &McpChannel,
@@ -992,6 +1013,11 @@ impl Approver {
         };
         tokio::pin!(gone);
         let mut asking = true;
+        // A request handed with no live wait, held until the call has ended
+        // (#405): what it asks, its state, and the teardown's limit.
+        let mut held: Option<(InputRequiredResult, RequestState)> = None;
+        let limit = tokio::time::sleep(TEARDOWN_LIMIT);
+        tokio::pin!(limit);
         loop {
             let Some(waiting) = driving.waiting.as_mut() else {
                 unreachable!("the call is driven until it is let go, and then the drive ends");
@@ -1021,10 +1047,15 @@ impl Approver {
                 // call's result comes.
                 changed = waiting.input.changed(), if asking => {
                     if changed.is_err() {
-                        // The call can ask no more; its result comes.
+                        // The call can ask no more; its result comes, or
+                        // the request held for its end goes out.
                         asking = false;
                         continue;
                     }
+                    // A newer request replaces one held for the call's end,
+                    // and so does none: the call took its request back, as
+                    // it goes on with the answer after all (#405).
+                    held = None;
                     let Some(asked) = waiting.input.borrow_and_update().clone() else {
                         continue;
                     };
@@ -1063,16 +1094,46 @@ impl Approver {
                         waiting.input.mark_changed();
                         continue;
                     }
-                    let Some(mut waiting) = driving.take() else {
-                        unreachable!("the call is the retry's until it is let go");
-                    };
-                    waiting.expires_at_ms = state.expires_at_ms;
-                    mcp.keep(state.approval_id, waiting);
-                    // Calls no longer kept go as one is added.
-                    mcp.sweep(now);
-                    return Ok(Driven::Answer(CallToolResponse::InputRequired(asked)));
+                    if waiting.stored.stores_at_once(&state.approval_id)
+                        && *waiting.ended_ms.borrow() == 0
+                    {
+                        limit
+                            .as_mut()
+                            .reset(tokio::time::Instant::now() + TEARDOWN_LIMIT);
+                        held = Some((asked, state));
+                        continue;
+                    }
+                    return Ok(Driven::Answer(self.hand(mcp, &mut driving, asked, &state)));
                 }
-                joined = &mut waiting.task => {
+                // The call has ended, so the run held for it is free: its
+                // client is told it waits (criterion 1 of #405). A call
+                // whose task is gone without saying it ended is over too.
+                () = call_ended(&mut waiting.ended_ms), if held.is_some() => {
+                    let Some((asked, state)) = held.take() else {
+                        unreachable!("the arm runs only with a request held");
+                    };
+                    return Ok(Driven::Answer(self.hand(mcp, &mut driving, asked, &state)));
+                }
+                // Past the limit the client is told all the same: it is not
+                // held by a stuck teardown; the row keeps its lease until
+                // the teardown ends (criterion 2).
+                () = &mut limit, if held.is_some() => {
+                    let Some((asked, state)) = held.take() else {
+                        unreachable!("the arm runs only with a request held");
+                    };
+                    let count = mcp.told_early.fetch_add(1, Ordering::Relaxed) + 1;
+                    tracing::warn!(
+                        run_id = state.run_id.as_deref().unwrap_or_default(),
+                        approval_id = %state.approval_id,
+                        limit_ms = u64::try_from(TEARDOWN_LIMIT.as_millis()).unwrap_or(u64::MAX),
+                        count,
+                        "a client was told that a run waits before its row was free: the run's teardown passed its limit, so a retry may be told `run_resuming` until it ends"
+                    );
+                    return Ok(Driven::Answer(self.hand(mcp, &mut driving, asked, &state)));
+                }
+                // Not while a request is held: the call's result is then the
+                // run's stored wait, which its request tells better.
+                joined = &mut waiting.task, if held.is_none() => {
                     // The call has ended and its result is taken: nothing
                     // is left to put back.
                     drop(driving.take());
@@ -1111,6 +1172,25 @@ impl Approver {
                 }
             }
         }
+    }
+
+    /// Hands the client `asked`, the request of `state`: the call `driving`
+    /// drives is kept under it for the retry that answers it.
+    fn hand(
+        &self,
+        mcp: &McpChannel,
+        driving: &mut Driving<'_>,
+        asked: InputRequiredResult,
+        state: &RequestState,
+    ) -> CallToolResponse {
+        let Some(mut waiting) = driving.take() else {
+            unreachable!("the call is the retry's until it is let go");
+        };
+        waiting.expires_at_ms = state.expires_at_ms;
+        mcp.keep(state.approval_id.clone(), waiting);
+        // Calls no longer kept go as one is added.
+        mcp.sweep(self.engine().now_ms());
+        CallToolResponse::InputRequired(asked)
     }
 
     /// The `input_required` result that asks about `row` (2026-07-28),
@@ -1544,6 +1624,15 @@ impl Drop for Driving<'_> {
     fn drop(&mut self) {
         self.put_back();
     }
+}
+
+/// Waits until a call has ended, or its task is gone without saying so
+/// (#405). It gives nothing back: the `Ref` that `wait_for` gives would
+/// hold the channel's lock, and the call it borrows, over the arm that
+/// hands the request.
+async fn call_ended(ended_ms: &mut watch::Receiver<u64>) {
+    // An error is the sender gone: the call is over all the same.
+    let _ = ended_ms.wait_for(|ended| *ended != 0).await;
 }
 
 /// The answer of a call whose task failed inside callgate.
