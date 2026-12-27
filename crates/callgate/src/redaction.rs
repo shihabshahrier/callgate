@@ -88,6 +88,41 @@ pub fn hold_secret(name: &SecretName, value: &SecretString) {
     HELD.get_or_init(LoadedSecrets::shared).add(name, value);
 }
 
+/// The test hook `CALLGATE_TEST_PANIC=serving` (#385): in builds with test
+/// hooks, a panic 1 s after `serve` began to serve, on the thread that polls
+/// this future (`serve`'s main thread), while it reads its client's stdin.
+/// With [`test_panic_after`]'s file, the panic waits for that file instead.
+/// Elsewhere, and in other builds, it returns at once.
+pub async fn test_panic_serving() {
+    #[cfg(feature = "test-hooks")]
+    if std::env::var_os("CALLGATE_TEST_PANIC").is_some_and(|hook| hook == "serving") {
+        if !test_panic_after().await {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
+        panic!("CALLGATE_TEST_PANIC serving");
+    }
+}
+
+/// The test hook `CALLGATE_TEST_PANIC_AFTER=<file>` (test-hooks builds,
+/// #385): a test hook's panic waits until `<file>` exists, at most 30 s.
+/// A stand-in server writes the file once it runs, so a test of the
+/// servers' kill has one to kill. The server's group is registered right
+/// after its spawn, with no await between, and 100 ms more are given for
+/// it. False, at once, when the variable is not set.
+#[cfg(feature = "test-hooks")]
+pub(crate) async fn test_panic_after() -> bool {
+    let Some(file) = std::env::var_os("CALLGATE_TEST_PANIC_AFTER") else {
+        return false;
+    };
+    let file = std::path::PathBuf::from(file);
+    let began = std::time::Instant::now();
+    while !file.exists() && began.elapsed() < std::time::Duration::from_secs(30) {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    true
+}
+
 /// The test hook `CALLGATE_TEST_PANIC=<point>` (#43): in builds with test
 /// hooks, a panic at `point` whose message holds `value` plain, base64 with
 /// and without padding, and URL-encoded, which the panic hook must redact.

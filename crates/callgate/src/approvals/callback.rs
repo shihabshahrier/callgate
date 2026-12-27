@@ -250,6 +250,7 @@ impl Callback {
             .layer(DefaultBodyLimit::max(MAX_ANSWER_BYTES + 1))
             .with_state(Arc::new(state));
         Ok(Some(tokio::spawn(async move {
+            callgate_mcp::test_hooks::panic_member_if_asked("callback-listener");
             if let Err(error) = axum::serve(listener, app).await {
                 tracing::warn!(error = %error, "the approval answer listener stopped");
             }
