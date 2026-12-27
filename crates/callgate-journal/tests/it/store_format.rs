@@ -525,19 +525,23 @@ async fn jrn_001_an_open_waits_for_another_builds_stamp() {
                 .await
                 .expect(statement);
         }
+        let committing = std::cell::Cell::new(false);
         let open = async {
-            if pending {
+            let refused = if pending {
                 PendingTools::open(&path).await.err()
             } else {
                 SqliteStore::open(&path).await.err()
-            }
+            };
+            (refused, committing.get())
         };
         let commit = async {
             tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            committing.set(true);
             sqlx::query("COMMIT").execute(&other).await.expect("commit");
         };
-        let (refused, ()) = tokio::join!(open, commit);
+        let ((refused, waited), ()) = tokio::join!(open, commit);
         assert_eq!(refused, None, "pending tools: {pending}");
+        assert!(waited, "pending tools: {pending}: it did not wait");
         assert_eq!(user_version(&path).await, 1, "pending tools: {pending}");
     }
 }
