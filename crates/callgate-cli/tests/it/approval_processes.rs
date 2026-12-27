@@ -89,7 +89,10 @@ async fn app_005_a_process_never_journals_into_another_processs_run() {
     // Serve B asks and goes away with its request pending. Serve A, on the
     // same store, asks and its request expires. A's wait expires only A's
     // own request: B's run gets no record from A, so no process ever appends
-    // to a run it does not own (its chain index would go stale).
+    // to a run it does not own (its chain index would go stale). B's lock
+    // file is removed after the kill, so nothing proves B gone (#589,
+    // criterion 3): B's run is held to its deadline, and no sweep of A's
+    // ends it within this test.
     let setup = Setup::new("channels = [\"terminal\"]\ntimeout = \"3s\"", "");
     let (mut child_b, client_b) = setup.serve_with((), Revision::V2026_07_28).await;
     let _call_b = call_in_background(&client_b, "refund");
@@ -98,6 +101,11 @@ async fn app_005_a_process_never_journals_into_another_processs_run() {
     child_b.start_kill().expect("kill serve B");
     let _ = child_b.wait().await;
     drop(client_b);
+    if let Ok(files) = std::fs::read_dir(setup.path().join("held")) {
+        for file in files.flatten() {
+            std::fs::remove_file(file.path()).expect("remove a lock file");
+        }
+    }
     let before = setup.approvals_of(&run_b);
 
     let (child_a, client_a) = setup.serve_with((), Revision::V2026_07_28).await;

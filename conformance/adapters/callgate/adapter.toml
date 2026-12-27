@@ -94,7 +94,14 @@ extract = { run_id = "(run_[0-9A-Z]{26})" }
 tool = "resume_run"
 arguments = { run_id = "{run_id}" }
 extract = { run_id = "(run_[0-9A-Z]{26})" }
-when = "approval_pending: Run run_[0-9A-Z]{26} is waiting"
+# `when` matches each of callgate's texts that tells a client to call
+# `resume_run` again (docs/reference/errors.md, #589): `approval_pending`
+# ("then call `resume_run` with run_id ...") and `run_resuming` for a
+# script's run ("Call `resume_run` with run_id ... again ..."): one being
+# resumed elsewhere, one still running, one not resumed for want of a worker.
+# A one-call run's `run_resuming` says to make the same call again instead,
+# and is not matched.
+when = "(approval_pending: Run run_[0-9A-Z]{26} is waiting|run_resuming: Run run_[0-9A-Z]{26} (is being resumed|is still running|was not resumed))"
 # callgate's documented way back after a restart (#341; CONF-31, #236).
 conversation_meta = { key = "io.callgate/conversation", source = "https://github.com/shihabshahrier/callgate/blob/main/docs/architecture/gate.md#taint-tracking", quote = '''The conversation id comes from the client, never from tool arguments: `_meta["io.callgate/conversation"]` on each request''' }
 after_interruption = { value = "same_call", source = "https://github.com/shihabshahrier/callgate/blob/main/docs/architecture/interface.md#meta-tools", quote = '''`execute_code` with the same script, its decoded bytes equal (so `\n` and `\u000a` on the wire are one script), in the same conversation, while the run is stored and waits, starts no run.''' }
