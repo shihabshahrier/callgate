@@ -2476,5 +2476,13 @@ async fn app_004_runs_show_marks_a_grant_whose_revocation_does_not_verify(
         assert_eq!(text.code, Some(1), "{}", text.stderr);
         let first = text.stdout.lines().next().unwrap_or_default();
         assert!(first.contains(grant) && first.contains(reason), "{first}");
+        // A revocation that is left out is said not to be shown, and nothing
+        // is said of who revoked and when.
+        let line = text.stdout.lines().find(|line| line.starts_with("revoked"));
+        if key == grant {
+            let line = line.unwrap_or_else(|| panic!("no line: {}", text.stdout));
+            assert_eq!(line.contains("not shown"), revoker.is_empty(), "{line}");
+            assert_eq!(line.contains(" by "), !revoker.is_empty(), "{line}");
+        }
     }
 }
