@@ -68,6 +68,12 @@ fn env() -> Vec<(&'static str, &'static str)> {
         ),
         // `svc`'s card number, for the CRD-003 case's `[server.svc.env]`.
         ("CALLGATE_SECRET_CARD", CARD),
+        // The callback channel's key, for the APP-005 callback case: the
+        // one `approval_flows`' signing helpers use.
+        (
+            "CALLGATE_SECRET_APPROVALS_CALLBACK",
+            crate::approval_flows::CALLBACK_SECRET,
+        ),
     ]
 }
 
@@ -158,10 +164,17 @@ impl Matrix {
     }
 
     fn command(&self) -> Command {
+        let mut command = self.cli();
+        command.arg("serve");
+        command
+    }
+
+    /// `callgate` with this matrix's home, directory and keys, and no
+    /// arguments yet.
+    fn cli(&self) -> Command {
         let dir = self.path();
         let mut command = Command::new(env!("CARGO_BIN_EXE_callgate"));
         command
-            .arg("serve")
             .current_dir(dir)
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
@@ -241,6 +254,39 @@ impl Matrix {
 
     fn callgate(&self, args: &[&str]) -> crate::support::Run {
         callgate_with_env(self.path(), self.path(), &env(), args)
+    }
+
+    /// `callgate approvals watch --json`, answering on its stdin: start it
+    /// once `serve` has made the store.
+    fn watch(&self) -> Watch {
+        let mut child = self
+            .cli()
+            .args(["approvals", "watch", "--json"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("start approvals watch");
+        Watch {
+            lines: tokio::io::BufReader::new(child.stdout.take().expect("stdout")).lines(),
+            stdin: child.stdin.take().expect("stdin"),
+            _child: child,
+        }
+    }
+
+    /// The one pending request, once there is one (the terminal channel).
+    async fn one_pending(&self) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let listed = self.callgate(&["approvals", "list", "--json"]);
+            assert_eq!(listed.code, Some(0), "approvals list: {}", listed.stderr);
+            let pending: Value =
+                serde_json::from_str(&listed.stdout).expect("approvals list --json");
+            if let Some(one) = pending.as_array().and_then(|all| all.first()).cloned() {
+                return one;
+            }
+            assert!(Instant::now() < deadline, "no approval request");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
     }
 
     /// The `tools/call` requests `svc` received for `tool`.
@@ -603,24 +649,88 @@ async fn app_003_matrix_an_approved_call_is_made_once(
 
 #[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn jrn_004_matrix_a_scripts_call_is_recorded(
-    // Code mode only: direct and passthrough calls record nothing (config.md,
-    // `record_results`).
+async fn jrn_004_matrix_a_resumed_run_gets_its_recorded_result_and_each_call_carries_its_key(
+    // Code mode only: a direct or passthrough call is a one-call run, with
+    // no call before the one that asks to record.
     #[values(Revision::V2026_07_28, Revision::V2025_11_25)] revision: Revision,
     #[values(Transport::Stdio, Transport::Http)] transport: Transport,
 ) {
+    // The script reads, then its refund asks and the run is stored (a 0 s
+    // short wait). Approved, `resume_run` replays the read's recorded
+    // result and makes the refund; a second `resume_run` gives the same
+    // answer and makes nothing. `svc` gets each call once, each with its
+    // idempotency key in `_meta`, the two keys different. The calls'
+    // results are kept (`record_results`).
     let matrix = Matrix::new(
         Mode::Code,
         &[],
-        "[[rule]]\nid = \"svc\"\ntools = [\"svc.*\"]\nverdict = \"allow\"\n",
+        "[approvals]\nchannels = [\"terminal\"]\nshort_wait = \"0s\"\n\n\
+         [[rule]]\nid = \"svc\"\ntools = [\"svc.*\"]\nverdict = \"allow\"\n\n\
+         [[rule]]\nid = \"refunds\"\ntools = [\"svc.refund\"]\nverdict = \"ask\"\n",
     );
     let config = std::fs::read_to_string(matrix.path().join("callgate.toml")).expect("config");
     let recording = config.replacen("[journal]\n", "[journal]\nrecord_results = true\n", 1);
     std::fs::write(matrix.path().join("callgate.toml"), recording).expect("config");
     let (child, client) = matrix.serve(transport, revision).await;
-    let printed = script(&client, "svc.read").await;
+    let (waiting, run_id) = past_its_plan(
+        &matrix,
+        &client,
+        "print(svc.read())\nfor _ in range(1):\n    print(svc.refund())\n",
+    )
+    .await;
+    assert_eq!(
+        waiting["structuredContent"]["code"], "approval_pending",
+        "{waiting}"
+    );
+    let approval = waiting["structuredContent"]["details"]["approval_id"]
+        .as_str()
+        .expect("approval_id")
+        .to_owned();
+    let read_before = matrix.received("read");
+    let approved = matrix.callgate(&["approvals", "approve", &approval]);
+    assert_eq!(approved.code, Some(0), "{}", approved.stderr);
+    let resumed = raw_call(&client, "resume_run", json!({"run_id": run_id})).await;
+    let again = raw_call(&client, "resume_run", json!({"run_id": run_id})).await;
     stop(child, client).await;
-    assert_eq!(printed, "ok\n");
+    let (Answer::Result(resumed), Answer::Result(again)) = (resumed, again) else {
+        panic!("resume_run answered a JSON-RPC error")
+    };
+    assert_eq!(
+        read_before, 1,
+        "the read was not made before the run stopped"
+    );
+    assert_eq!(
+        resumed["structuredContent"]["output"], "read\nrefunded\n",
+        "{resumed}"
+    );
+    assert_eq!(
+        again["structuredContent"]["output"], resumed["structuredContent"]["output"],
+        "the second resume: {again}"
+    );
+    assert_eq!(
+        (matrix.received("read"), matrix.received("refund")),
+        (1, 1),
+        "a call was made again"
+    );
+    let keys: Vec<String> = matrix
+        .svc
+        .requests()
+        .into_iter()
+        .filter(|r| r.method == "tools/call")
+        .map(|r| {
+            r.params.unwrap_or_default()["_meta"]["io.callgate/idempotency-key"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned()
+        })
+        .collect();
+    assert_eq!(keys.len(), 2, "{keys:?}");
+    assert!(
+        keys.iter()
+            .all(|key| key.len() == 64 && key.chars().all(|c| c.is_ascii_hexdigit())),
+        "a call without its key: {keys:?}"
+    );
+    assert_ne!(keys[0], keys[1], "two calls, one key");
     let pool = sqlx::sqlite::SqlitePoolOptions::new()
         .connect_with(
             sqlx::sqlite::SqliteConnectOptions::new()
@@ -636,7 +746,7 @@ async fn jrn_004_matrix_a_scripts_call_is_recorded(
         .await
         .expect("count");
     pool.close().await;
-    assert_eq!(rows, 1, "the script's call was not recorded");
+    assert_eq!(rows, 2, "the script's calls were not recorded");
 }
 
 // --- APP-005: the MCP channel -----------------------------------------------------------------
@@ -1343,6 +1453,12 @@ async fn con_005_matrix_a_tool_changed_after_list_changed_is_quarantined(
     let _ = offered(&client).await;
     let listed = listings(&matrix);
     assert!(listed >= 1, "svc was never listed");
+    // The cache: offering the catalog again lists nothing again until
+    // `svc` says its list changed. With no cache, each offer would list
+    // `svc`, and the re-listing below would prove nothing.
+    let _ = offered(&client).await;
+    let _ = offered(&client).await;
+    let cached = listings(&matrix);
     let first = direct(&client, mode, "svc.read").await;
     assert_eq!(first.code(), None, "{}", first.text());
     let deadline = Instant::now() + Duration::from_secs(20);
@@ -1354,6 +1470,7 @@ async fn con_005_matrix_a_tool_changed_after_list_changed_is_quarantined(
     let shown = offered(&client).await;
     let again = direct(&client, mode, "svc.read").await;
     stop(child, client).await;
+    assert_eq!(cached, listed, "svc was listed again with nothing changed");
     assert!(relisted > listed, "list_changed did not re-list svc");
     assert!(
         !shown.contains("RUGPULL"),
@@ -1522,6 +1639,24 @@ async fn gat_006_matrix_strict_refuses_a_destructive_call_and_allows_a_read(
 
 // --- EXE-006: parallel calls ----------------------------------------------------------------
 
+/// [`svc`] with a fifth tool, `wait`, which the mock holds 300 ms a call
+/// and answers `in_flight=<n>`: the most calls of it held at once.
+fn svc_with_wait() -> Scenario {
+    let tool = |name: &str| {
+        json!({"name": name, "description": format!("The {name} tool."),
+               "inputSchema": {"type": "object"}})
+    };
+    Scenario::from_json(
+        &json!({"name": "svc",
+                "tools": [tool("read"), tool("send"), tool("refund"), tool("op"), tool("wait")],
+                "responses": {"read": {"text": "read"}, "send": {"text": "sent"},
+                              "refund": {"text": "refunded"}, "op": {"text": "op"},
+                              "wait": {"in_flight": {"hold_ms": 300}}}})
+        .to_string(),
+    )
+    .expect("scenario")
+}
+
 #[rstest]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn exe_006_matrix_gathered_calls_answer_in_order(
@@ -1529,8 +1664,12 @@ async fn exe_006_matrix_gathered_calls_answer_in_order(
     #[values(Revision::V2026_07_28, Revision::V2025_11_25)] revision: Revision,
     #[values(Transport::Stdio, Transport::Http)] transport: Transport,
 ) {
-    let matrix = Matrix::new(
+    // Two gathered calls answer in their order; and three gathered calls
+    // of `svc.wait`, which the mock holds 300 ms each, are in flight at
+    // once: calls made one after another would each see one.
+    let matrix = Matrix::with_svc(
         Mode::Code,
+        &svc_with_wait(),
         &[],
         "[[rule]]\nid = \"svc\"\ntools = [\"svc.*\"]\nverdict = \"allow\"\n",
     );
@@ -1541,7 +1680,31 @@ async fn exe_006_matrix_gathered_calls_answer_in_order(
         json!({"code": "import asyncio\nprint(await asyncio.gather(svc.read(), svc.op()))\n"}),
     )
     .await;
+    let waited = raw_call(
+        &client,
+        "execute_code",
+        json!({"code": "import asyncio\n\
+                        for each in await asyncio.gather(svc.wait(), svc.wait(), svc.wait()):\n\
+                        \x20   print(each)\n"}),
+    )
+    .await;
     stop(child, client).await;
+    let Answer::Result(waited) = waited else {
+        panic!("execute_code: {}", waited.text())
+    };
+    let printed = waited["structuredContent"]["output"]
+        .as_str()
+        .unwrap_or_default();
+    let seen: Vec<usize> = printed
+        .lines()
+        .filter_map(|line| line.strip_prefix("in_flight=")?.parse().ok())
+        .collect();
+    assert_eq!(seen.len(), 3, "{waited}");
+    assert_eq!(
+        seen.iter().max(),
+        Some(&3),
+        "the three calls overlapped: {printed}"
+    );
     let Answer::Result(gathered) = gathered else {
         panic!("execute_code: {}", gathered.text())
     };
@@ -1649,4 +1812,429 @@ async fn app_002_matrix_a_call_its_plan_did_not_bind_is_asked_when_it_runs(
         2,
         "each refund was not made exactly once"
     );
+}
+
+// --- The gate's second set (the architect's list on #206, 27 December) ----------------------
+
+/// `callgate approvals watch --json`: one request a line on stdout, one
+/// answer a line on stdin.
+struct Watch {
+    lines: tokio::io::Lines<tokio::io::BufReader<tokio::process::ChildStdout>>,
+    stdin: tokio::process::ChildStdin,
+    _child: Child,
+}
+
+impl Watch {
+    async fn next(&mut self) -> Value {
+        let line = tokio::time::timeout(LIMIT, self.lines.next_line())
+            .await
+            .expect("a request in time")
+            .expect("read")
+            .expect("watch printed a line");
+        serde_json::from_str(&line).expect("a JSON request")
+    }
+
+    /// The request that comes within `wait`, if one does.
+    async fn another(&mut self, wait: Duration) -> Option<Value> {
+        match tokio::time::timeout(wait, self.lines.next_line()).await {
+            Ok(Ok(Some(line))) => serde_json::from_str(&line).ok(),
+            _ => None,
+        }
+    }
+
+    async fn answer(&mut self, answer: Value) {
+        use tokio::io::AsyncWriteExt as _;
+        self.stdin
+            .write_all(format!("{answer}\n").as_bytes())
+            .await
+            .expect("answer");
+    }
+
+    /// Grants `request`'s first item for `scope`, constrained to `keys` of
+    /// its offer.
+    async fn grant(&mut self, request: &Value, scope: &str, keys: &[&str]) {
+        let offer = &request["items"][0]["offer"];
+        let constraints: serde_json::Map<String, Value> = keys
+            .iter()
+            .map(|key| ((*key).to_owned(), offer[*key].clone()))
+            .collect();
+        self.answer(json!({"id": request["id"], "answer": "grant", "item": 1,
+                           "scope": scope, "constraints": constraints}))
+            .await;
+    }
+
+    async fn deny(&mut self, request: &Value) {
+        self.answer(json!({"id": request["id"], "answer": "deny"}))
+            .await;
+    }
+}
+
+/// `tool` with `arguments` in `conversation` (`_meta`'s
+/// `io.callgate/conversation`), on a task of its own: it may wait for an
+/// answer.
+fn call_in(
+    client: &Client,
+    conversation: &str,
+    tool: &str,
+    arguments: Value,
+) -> tokio::task::JoinHandle<Answer> {
+    let peer = client.peer().clone();
+    let Value::Object(arguments) = arguments else {
+        panic!("arguments must be an object")
+    };
+    let mut params = CallToolRequestParams::new(tool.to_owned()).with_arguments(arguments);
+    let mut meta = serde_json::Map::new();
+    meta.insert("io.callgate/conversation".into(), json!(conversation));
+    params.meta = Some(rmcp::model::RequestMetaObject(
+        rmcp::model::MetaObject::from(meta),
+    ));
+    tokio::spawn(async move {
+        match tokio::time::timeout(LIMIT, peer.call_tool(params))
+            .await
+            .expect("an answer in time")
+        {
+            Ok(result) => Answer::Result(serde_json::to_value(result).expect("json")),
+            Err(error) => Answer::Rpc(error.to_string()),
+        }
+    })
+}
+
+/// A direct call of `server.tool` with `arguments` in `conversation`:
+/// `call_tool` in code mode, `server__tool` in passthrough.
+fn direct_in(
+    client: &Client,
+    mode: Mode,
+    conversation: &str,
+    tool: &str,
+    arguments: Value,
+) -> tokio::task::JoinHandle<Answer> {
+    match mode {
+        Mode::Code => call_in(
+            client,
+            conversation,
+            "call_tool",
+            json!({"tool": tool, "arguments": arguments}),
+        ),
+        Mode::Passthrough => call_in(
+            client,
+            conversation,
+            &tool.replacen('.', "__", 1),
+            arguments,
+        ),
+    }
+}
+
+// --- APP-004: scoped grants -------------------------------------------------------------------
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_004_matrix_a_grant_allows_calls_inside_it_and_asks_for_one_outside(
+    #[values(Mode::Code, Mode::Passthrough)] mode: Mode,
+    #[values(Revision::V2026_07_28, Revision::V2025_11_25)] revision: Revision,
+    #[values(Transport::Stdio, Transport::Http)] transport: Transport,
+) {
+    // A direct call is offered a conversation grant. The person grants
+    // `svc.refund` with `order = "o-1"` for conversation c-1: the same call
+    // again in c-1 is made without a new request, and one with another
+    // order asks again (denied here, so it is never made).
+    let matrix = Matrix::new(
+        mode,
+        &[],
+        "[approvals]\nchannels = [\"terminal\"]\ntimeout = \"60s\"\n\n\
+         [taint]\nconversation_ttl = \"2h\"\n\n\
+         [[rule]]\nid = \"refunds\"\ntools = [\"svc.refund\"]\nverdict = \"ask\"\n",
+    );
+    let (child, client) = matrix.serve(transport, revision).await;
+    let mut watch = matrix.watch();
+    let first = direct_in(&client, mode, "c-1", "svc.refund", json!({"order": "o-1"}));
+    let request = watch.next().await;
+    watch.grant(&request, "conversation", &["order"]).await;
+    let first = first.await.expect("task");
+    let inside = direct_in(&client, mode, "c-1", "svc.refund", json!({"order": "o-1"}))
+        .await
+        .expect("task");
+    let asked_inside = watch.another(Duration::from_secs(1)).await;
+    let outside = direct_in(&client, mode, "c-1", "svc.refund", json!({"order": "o-2"}));
+    let second = watch.next().await;
+    watch.deny(&second).await;
+    let outside = outside.await.expect("task");
+    stop(child, client).await;
+    assert_eq!(first.code(), None, "{}", first.text());
+    assert_eq!(inside.code(), None, "inside the grant: {}", inside.text());
+    assert!(
+        asked_inside.is_none(),
+        "a call inside the grant asked: {asked_inside:?}"
+    );
+    assert_eq!(second["items"][0]["arguments"]["order"], "o-2", "{second}");
+    assert_eq!(
+        outside.code().as_deref(),
+        Some("approval_denied"),
+        "outside the grant: {}",
+        outside.text()
+    );
+    assert_eq!(matrix.received("refund"), 2);
+}
+
+// --- APP-008: denial escalation ---------------------------------------------------------------
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_008_matrix_after_the_nth_denial_a_conversations_calls_are_refused(
+    #[values(Mode::Code, Mode::Passthrough)] mode: Mode,
+    #[values(Revision::V2026_07_28, Revision::V2025_11_25)] revision: Revision,
+    #[values(Transport::Stdio, Transport::Http)] transport: Transport,
+) {
+    // `denials_per_conversation = 2`: two denied calls in c-1 keep their
+    // own code; then a call the policy allows is refused in c-1, with
+    // `too_many_denials`, and so is a new script (code mode); c-2 is not
+    // touched.
+    let matrix = Matrix::new(
+        mode,
+        &[],
+        "[limits]\ndenials_per_conversation = 2\n\n\
+         [[rule]]\nid = \"reads\"\ntools = [\"svc.read\"]\nverdict = \"allow\"\n\n\
+         [[rule]]\nid = \"blocked\"\ntools = [\"svc.op\"]\nverdict = \"deny\"\n\
+         reason = \"Blocked calls are never made.\"\n",
+    );
+    let (child, client) = matrix.serve(transport, revision).await;
+    let mut denied = Vec::new();
+    for n in 0..2 {
+        let answer = direct_in(&client, mode, "c-1", "svc.op", json!({"n": n}))
+            .await
+            .expect("task");
+        denied.push(answer.code());
+    }
+    let refused = direct_in(&client, mode, "c-1", "svc.read", json!({}))
+        .await
+        .expect("task");
+    let scripted = match mode {
+        Mode::Code => Some(
+            call_in(
+                &client,
+                "c-1",
+                "execute_code",
+                json!({"code": "print(svc.read())\n"}),
+            )
+            .await
+            .expect("task"),
+        ),
+        Mode::Passthrough => None, // no scripts in passthrough
+    };
+    let other = direct_in(&client, mode, "c-2", "svc.read", json!({}))
+        .await
+        .expect("task");
+    stop(child, client).await;
+    assert_eq!(
+        denied,
+        vec![Some("denied".to_owned()); 2],
+        "the Nth keeps its code"
+    );
+    assert_eq!(
+        refused.code().as_deref(),
+        Some("too_many_denials"),
+        "{}",
+        refused.text()
+    );
+    assert!(
+        refused.text().contains("svc.op"),
+        "it names the refused tool: {}",
+        refused.text()
+    );
+    if let Some(scripted) = scripted {
+        assert_eq!(
+            scripted.code().as_deref(),
+            Some("too_many_denials"),
+            "{}",
+            scripted.text()
+        );
+    }
+    assert_eq!(other.code(), None, "another conversation: {}", other.text());
+    assert_eq!(
+        matrix.received("read"),
+        1,
+        "only the other conversation's read"
+    );
+    assert_eq!(matrix.received("op"), 0);
+}
+
+// --- EXE-005: the script type check -----------------------------------------------------------
+
+/// [`svc`] whose `refund` takes one argument, `order`, and no other.
+fn svc_typed() -> Scenario {
+    let tool = |name: &str, schema: Value| json!({"name": name, "description": format!("The {name} tool."), "inputSchema": schema});
+    let open = json!({"type": "object"});
+    Scenario::from_json(
+        &json!({"name": "svc",
+                "tools": [tool("read", open.clone()), tool("send", open.clone()),
+                          tool("refund", json!({"type": "object",
+                                                "properties": {"order": {"type": "string"}},
+                                                "required": ["order"],
+                                                "additionalProperties": false})),
+                          tool("op", open)],
+                "responses": {"read": {"text": "read"}, "send": {"text": "sent"},
+                              "refund": {"text": "refunded"}, "op": {"text": "op"}}})
+        .to_string(),
+    )
+    .expect("scenario")
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn exe_005_matrix_a_script_that_fails_its_type_check_runs_nothing(
+    // Code mode only: the check is a script's.
+    #[values(Revision::V2026_07_28, Revision::V2025_11_25)] revision: Revision,
+    #[values(Transport::Stdio, Transport::Http)] transport: Transport,
+) {
+    // Line 2 names an argument `refund` does not take: the script is
+    // refused before it runs, with the line, and its first line's read is
+    // never made.
+    let matrix = Matrix::with_svc(
+        Mode::Code,
+        &svc_typed(),
+        &[],
+        "[[rule]]\nid = \"svc\"\ntools = [\"svc.*\"]\nverdict = \"allow\"\n",
+    );
+    let (child, client) = matrix.serve(transport, revision).await;
+    let checked = raw_call(
+        &client,
+        "execute_code",
+        json!({"code": "print(svc.read())\nprint(svc.refund(ordr='o-1'))\n"}),
+    )
+    .await;
+    stop(child, client).await;
+    assert_eq!(
+        checked.code().as_deref(),
+        Some("type_error"),
+        "{}",
+        checked.text()
+    );
+    let details = checked.details();
+    assert_eq!(details["line"], 2, "{}", checked.text());
+    assert_eq!(details["tool"], "svc.refund", "{}", checked.text());
+    assert!(checked.text().contains("ordr"), "{}", checked.text());
+    assert_eq!((matrix.received("read"), matrix.received("refund")), (0, 0));
+}
+
+// --- APP-005: the signed HTTP callback --------------------------------------------------------
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_005_matrix_the_callback_is_asked_and_its_signed_answer_decides(
+    #[values(Mode::Code, Mode::Passthrough)] mode: Mode,
+    #[values(Revision::V2026_07_28, Revision::V2025_11_25)] revision: Revision,
+    #[values(Transport::Stdio, Transport::Http)] transport: Transport,
+) {
+    // The refund asks through the callback channel alone: callgate POSTs
+    // the signed request to the receiver, the approver POSTs a signed
+    // approval back, and the call is made once.
+    let receiver = crate::approval_flows::receiver(0).await;
+    let listen = format!("127.0.0.1:{}", crate::approval_flows::free_port());
+    let matrix = Matrix::new(
+        mode,
+        &[],
+        &format!(
+            "[approvals]\nchannels = [\"callback\"]\ntimeout = \"60s\"\n\n\
+             [approvals.callback]\nurl = {:?}\nlisten = {listen:?}\n\
+             secret = \"secret:approvals-callback\"\n\n\
+             [[rule]]\nid = \"refunds\"\ntools = [\"svc.refund\"]\nverdict = \"ask\"\n",
+            receiver.url
+        ),
+    );
+    let (child, client) = matrix.serve(transport, revision).await;
+    let call = direct_in(&client, mode, "c-1", "svc.refund", json!({}));
+    let delivered = receiver.delivery(1).await;
+    let request: Value = serde_json::from_slice(&delivered.body).expect("a JSON request");
+    let header = delivered
+        .header("callgate-signature")
+        .unwrap_or_default()
+        .to_owned();
+    let sent_before = matrix.received("refund");
+    let id = request["id"].as_str().expect("id").to_owned();
+    let (status, body) =
+        crate::approval_flows::answer(&listen, &id, &json!({"id": id, "answer": "approve"})).await;
+    let answer = call.await.expect("task");
+    stop(child, client).await;
+    let t: u64 = header
+        .split(',')
+        .find_map(|part| part.strip_prefix("t="))
+        .and_then(|t| t.parse().ok())
+        .unwrap_or_else(|| panic!("no signature: {header:?}"));
+    assert_eq!(
+        header,
+        crate::approval_flows::signature("request", t, &delivered.body),
+        "the request is not signed with the channel's key"
+    );
+    assert_eq!(request["items"][0]["tool"], "svc.refund", "{request}");
+    assert_eq!(sent_before, 0, "the refund went out before it was approved");
+    assert_eq!(status, 204, "{body}");
+    assert_eq!(answer.code(), None, "{}", answer.text());
+    assert!(answer.text().contains("refunded"), "{}", answer.text());
+    assert_eq!(matrix.received("refund"), 1);
+}
+
+// --- APP-005 and APP-003: an approval denied, and one left to expire --------------------------
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_005_matrix_a_denied_approval_is_never_made(
+    #[values(Mode::Code, Mode::Passthrough)] mode: Mode,
+    #[values(Revision::V2026_07_28, Revision::V2025_11_25)] revision: Revision,
+    #[values(Transport::Stdio, Transport::Http)] transport: Transport,
+) {
+    let matrix = Matrix::new(
+        mode,
+        &[],
+        "[approvals]\nchannels = [\"terminal\"]\ntimeout = \"60s\"\n\n\
+         [[rule]]\nid = \"refunds\"\ntools = [\"svc.refund\"]\nverdict = \"ask\"\n",
+    );
+    let (child, client) = matrix.serve(transport, revision).await;
+    let call = direct_in(&client, mode, "c-1", "svc.refund", json!({}));
+    let request = matrix.one_pending().await;
+    let id = request["id"].as_str().expect("id").to_owned();
+    let denied = matrix.callgate(&["approvals", "deny", &id]);
+    let answer = call.await.expect("task");
+    stop(child, client).await;
+    assert_eq!(denied.code, Some(0), "{}", denied.stderr);
+    assert_eq!(
+        answer.code().as_deref(),
+        Some("approval_denied"),
+        "{}",
+        answer.text()
+    );
+    assert_eq!(matrix.received("refund"), 0);
+}
+
+#[rstest]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_003_matrix_an_approval_left_to_expire_is_never_made(
+    #[values(Mode::Code, Mode::Passthrough)] mode: Mode,
+    #[values(Revision::V2026_07_28, Revision::V2025_11_25)] revision: Revision,
+    #[values(Transport::Stdio, Transport::Http)] transport: Transport,
+) {
+    // Nobody answers within the 2 s timeout (inside the 30 s short wait,
+    // so the call waits live): it expires, and nothing is left pending.
+    let matrix = Matrix::new(
+        mode,
+        &[],
+        "[approvals]\nchannels = [\"terminal\"]\ntimeout = \"2s\"\n\n\
+         [[rule]]\nid = \"refunds\"\ntools = [\"svc.refund\"]\nverdict = \"ask\"\n",
+    );
+    let (child, client) = matrix.serve(transport, revision).await;
+    let began = Instant::now();
+    let answer = direct_in(&client, mode, "c-1", "svc.refund", json!({}))
+        .await
+        .expect("task");
+    let waited = began.elapsed();
+    let listed = matrix.callgate(&["approvals", "list", "--json"]);
+    stop(child, client).await;
+    assert_eq!(
+        answer.code().as_deref(),
+        Some("approval_expired"),
+        "{}",
+        answer.text()
+    );
+    assert!(waited >= Duration::from_secs(2), "expired after {waited:?}");
+    let pending: Value = serde_json::from_str(&listed.stdout).expect("approvals list --json");
+    assert_eq!(pending, json!([]), "left pending: {pending}");
+    assert_eq!(matrix.received("refund"), 0);
 }

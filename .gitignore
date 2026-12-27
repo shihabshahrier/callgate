@@ -15,5 +15,5 @@ node_modules/
 /fuzz/target/
 # The schema worker staged for the wheel (#347).
 /crates/callgate-cli/wheel-data/
-# THIRD-PARTY-NOTICES staged for the wheel and the sdist (#451): committed once, at the root.
+# THIRD-PARTY-NOTICES staged for the wheel (#451): committed once, at the root.
 /crates/callgate-cli/THIRD-PARTY-NOTICES
