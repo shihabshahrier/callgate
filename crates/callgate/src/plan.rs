@@ -1085,7 +1085,7 @@ mod read_tests {
     use callgate_proto::errors::ErrorCode;
     use serde_json::json;
 
-    use super::{MOST_PLAN_READS, PlanReads, Unread, bound, unread_again, unread_script};
+    use super::{Ended, MOST_PLAN_READS, PlanReads, Unread, bound, unread_again, unread_script};
 
     /// Longer than any wait here should take.
     const LONG: Duration = Duration::from_secs(30);
@@ -1143,9 +1143,15 @@ mod read_tests {
         let read = reads.read(LONG, || 7_u32).await;
         assert_eq!(read.expect("read").expect("no panic"), 7);
         until_free(&reads, 2).await;
-        // A read that panics gives its slot back too, and says so.
+        // A read that panics gives its slot back too, and says so: by a
+        // flag, never by a `JoinError`, whose text carries the panic's
+        // message (point 3 of the architect's read of #580).
         let read = reads.read(LONG, || -> u32 { panic!("a bug") }).await;
-        assert!(read.expect("not refused").is_err(), "the panic is told");
+        assert_eq!(
+            read.expect("not refused"),
+            Err(Ended { panicked: true }),
+            "the panic is told"
+        );
         until_free(&reads, 2).await;
     }
 

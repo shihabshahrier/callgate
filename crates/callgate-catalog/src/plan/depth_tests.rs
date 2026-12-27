@@ -77,7 +77,11 @@ fn past_the_bound(code: &dyn Fn(usize) -> String) -> usize {
 /// dict, so in a real plan the scan's [`MAX_NESTING`] keeps its values
 /// under 200 levels.
 fn extracted(code: &str, tools: &Tools) -> Result<(), PlanError> {
-    roomy(|| on_plan_thread(code, tools).map(drop))
+    roomy(|| {
+        on_plan_thread(code, tools)
+            .expect("the plan thread starts")
+            .map(drop)
+    })
 }
 
 /// `step` repeated `n` times between `head` and `tail` (each repeated
@@ -695,11 +699,11 @@ fn app_001_each_undercounted_shape_is_decided_by_its_real_depth() {
     for (row, code) in rows {
         let over = past_the_bound(code);
         let (under, over) = (code(over - 1), code(over));
-        let answer = on_plan_thread(&under, &tools);
+        let answer = on_plan_thread(&under, &tools).expect("the plan thread starts");
         if answer == Err(PlanError::TooDeep) {
             wrong.push(format!("{row}: {} deep is refused", depth(&under)));
         }
-        let answer = on_plan_thread(&over, &tools);
+        let answer = on_plan_thread(&over, &tools).expect("the plan thread starts");
         if answer != Err(PlanError::TooDeep) {
             wrong.push(format!("{row}: {} deep answers {answer:?}", depth(&over)));
         }
