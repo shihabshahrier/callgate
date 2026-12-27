@@ -297,12 +297,17 @@ async fn app_005_a_plan_whose_request_would_not_read_back_asks_nobody() {
 /// The reviewer's arguments (8113489163, point 4): the key is not first, so
 /// the request reads back, but the grant the approver is offered would hold
 /// it first, and the row their yes writes would not. It is refused when it
-/// is asked, never at the approver's answer.
+/// is asked, never at the approver's answer. So is a request whose whole
+/// offer reads back, but not the part of it an approver may keep.
+#[rstest::rstest]
+#[case::the_whole_offer(json!({"!": [1], "$serde_json::private::Number": "x"}))]
+#[case::a_part_of_the_offer(json!({"!": 1, "$serde_json::private::Number": "x"}))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn app_005_a_request_whose_yes_could_not_be_stored_is_refused_when_asked() {
+async fn app_005_a_request_whose_yes_could_not_be_stored_is_refused_when_asked(
+    #[case] arguments: Value,
+) {
     let setup = terminal("60s");
     let (child, client) = setup.serve().await;
-    let arguments = json!({"!": [1], "$serde_json::private::Number": "x"});
     let answer = answered(call_in_background_with(&client, "refund", arguments)).await;
     assert_eq!(
         answer.error_code().as_deref(),

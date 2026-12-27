@@ -600,8 +600,9 @@ fn reads_back(value: &Value) -> bool {
 
 /// Whether a person can be asked about a call of `tool` with `arguments`
 /// (#588): they nest at most [`MAX_ASKED_DEPTH`] deep and read back from the
-/// store unchanged, and so does each scalar one alone under its key, as a
-/// grant for it alone would hold it. Checked for a call once its verdict is
+/// store unchanged, and so does each scalar one alone under its key. An offer
+/// holds scalar arguments only and a yes may grant any of them, so no answer
+/// can then write a row that does not read back. Checked for a call once its verdict is
 /// to ask, so a batch's other calls are asked about all the same, and for
 /// every item of a request as it is made, a plan's allowed sites too.
 pub(crate) fn askable(tool: &str, arguments: &Value) -> Result<(), ArgumentsRefused> {
@@ -623,21 +624,6 @@ pub(crate) fn askable(tool: &str, arguments: &Value) -> Result<(), ArgumentsRefu
     } else {
         Err(ArgumentsRefused::Unstorable)
     }
-}
-
-/// `row` as the approver's yes would write it with every grant it offers,
-/// whole: what the store must take too, or the request is refused when it is
-/// asked, never at the approver's answer (#588).
-fn with_offers_granted(row: &ApprovalRow) -> ApprovalRow {
-    let mut granted = row.clone();
-    for item in &mut granted.items {
-        if item.detail["verdict"] == "ask"
-            && let Some(offered) = answer::offer(&item.detail)
-        {
-            item.detail["granted"] = json!({"constraints": offered});
-        }
-    }
-    granted
 }
 
 /// A request as the store gives it (#588): read, or a row that cannot be
@@ -1734,7 +1720,7 @@ impl Approvals {
         }
         let (text, mut row) = written;
         self.seal_row(&mut row, &parts.args);
-        if !row.storable() || !with_offers_granted(&row).storable() {
+        if !row.storable() {
             return Err(RequestError::Arguments(ArgumentsRefused::Unstorable));
         }
         Ok(Pending {
