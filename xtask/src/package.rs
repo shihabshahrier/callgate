@@ -2610,6 +2610,218 @@ else:
         path
     }
 
+    /// Writes the archive `path` from `members`, each `(path in the archive,
+    /// type, data)`: type `file` (data: its text), `symlink` or `hardlink`
+    /// (data: the link's target) or `dir`. A wheel is a zip, which holds no
+    /// hard link; its symbolic link is a member whose mode says so.
+    const WRITE_ODD_ARCHIVE: &str = r#"
+import io, json, sys, tarfile, zipfile
+path, members = sys.argv[1], json.loads(sys.argv[2])
+if path.endswith(".whl"):
+    with zipfile.ZipFile(path, "w") as archive:
+        for name, kind, data in members:
+            if kind == "file":
+                archive.writestr(name, data)
+            elif kind == "symlink":
+                info = zipfile.ZipInfo(name)
+                info.create_system = 3
+                info.external_attr = 0o120777 << 16
+                archive.writestr(info, data)
+            elif kind == "dir":
+                info = zipfile.ZipInfo(name + "/")
+                info.create_system = 3
+                info.external_attr = (0o40755 << 16) | 0x10
+                archive.writestr(info, "")
+            else:
+                sys.exit("a zip holds no " + kind)
+else:
+    with tarfile.open(path, "w:gz") as archive:
+        for name, kind, data in members:
+            info = tarfile.TarInfo(name)
+            if kind == "file":
+                body = data.encode()
+                info.size = len(body)
+                archive.addfile(info, io.BytesIO(body))
+                continue
+            if kind == "symlink":
+                info.type, info.linkname = tarfile.SYMTYPE, data
+            elif kind == "hardlink":
+                info.type, info.linkname = tarfile.LNKTYPE, data
+            elif kind == "dir":
+                info.type, info.mode = tarfile.DIRTYPE, 0o755
+            else:
+                sys.exit("unknown member type " + kind)
+            archive.addfile(info)
+"#;
+
+    /// `kind`'s files, the root's files `copied` (each under `kind.at`) and
+    /// `members` ([`WRITE_ODD_ARCHIVE`]), written as `kind.name` in `dir`.
+    fn write_odd(
+        kind: &Kind,
+        root: &Path,
+        dir: &Path,
+        copied: &[&str],
+        members: &[(&str, &str, &str)],
+    ) -> PathBuf {
+        let path = dir.join(kind.name);
+        let mut all: Vec<(String, String, String)> = kind
+            .files
+            .iter()
+            .map(|(name, text)| ((*name).to_owned(), "file".to_owned(), (*text).to_owned()))
+            .collect();
+        for file in copied {
+            let text = fs::read_to_string(root.join(file)).expect("a root file");
+            all.push((format!("{}{file}", kind.at), "file".to_owned(), text));
+        }
+        all.extend(
+            members
+                .iter()
+                .map(|(n, k, d)| ((*n).to_owned(), (*k).to_owned(), (*d).to_owned())),
+        );
+        let status = Command::new("python3")
+            .args(["-I", "-c", WRITE_ODD_ARCHIVE])
+            .arg(&path)
+            .arg(serde_json::to_string(&all).expect("JSON"))
+            .status()
+            .expect("python3");
+        assert!(status.success(), "cannot write {}", path.display());
+        path
+    }
+
+    /// #538's release archive: a binary and the license files in one top
+    /// directory; `verify` reads it as an sdist by its name.
+    const RELEASE: Kind = Kind {
+        name: "callgate-x86_64-unknown-linux-gnu.tar.gz",
+        files: &[],
+        at: "callgate-x86_64-unknown-linux-gnu/",
+        binary: true,
+    };
+
+    /// The archives that hold a binary, each with its binary's path in it:
+    /// the release archive, the wheel and the platform npm package.
+    fn binary_archives() -> [(Kind, &'static str); 3] {
+        [
+            (
+                Kind { ..RELEASE },
+                "callgate-x86_64-unknown-linux-gnu/callgate",
+            ),
+            (Kind { ..KINDS[1] }, "callgate-0.0.1.data/scripts/callgate"),
+            (Kind { ..KINDS[4] }, "package/bin/callgate"),
+        ]
+    }
+
+    /// `verify` fails `path` once, as an artifact that has no `file`.
+    fn assert_has_no(root: &Path, path: &Path, file: &str) {
+        let failures = verify_failures(root, path);
+        assert!(
+            failures.len() == 1
+                && failures[0].starts_with(&format!("{} has no {file} ", path.display())),
+            "{}: {failures:?}",
+            path.display()
+        );
+    }
+
+    /// The architect's ruling 8107898561 on #547 (the reviewer's read of
+    /// 02fd526a): a wanted file is held only when the archive has it as a
+    /// regular file. A symbolic link named `THIRD-PARTY-NOTICES`, here to
+    /// nowhere, in an archive that holds a binary is no copy of it.
+    #[test]
+    fn exe_005_verify_refuses_a_symbolic_link_in_place_of_the_third_party_notices() {
+        let root = verify_root();
+        let dir = tempfile::tempdir().expect("an artifact directory");
+        for (kind, binary) in binary_archives() {
+            let notices = format!("{}THIRD-PARTY-NOTICES", kind.at);
+            let path = write_odd(
+                &kind,
+                root.path(),
+                dir.path(),
+                &["LICENSE", "NOTICE", "licenses/MPL-2.0.txt"],
+                &[
+                    (binary, "file", ELF_MEMBER),
+                    (&notices, "symlink", "../nowhere/THIRD-PARTY-NOTICES"),
+                ],
+            );
+            assert_has_no(root.path(), &path, "THIRD-PARTY-NOTICES");
+        }
+    }
+
+    /// Ruling 8107898561 on #547: a directory named `THIRD-PARTY-NOTICES`
+    /// is no copy of it.
+    #[test]
+    fn exe_005_verify_refuses_a_directory_in_place_of_the_third_party_notices() {
+        let root = verify_root();
+        let dir = tempfile::tempdir().expect("an artifact directory");
+        for (kind, binary) in binary_archives() {
+            let notices = format!("{}THIRD-PARTY-NOTICES", kind.at);
+            let path = write_odd(
+                &kind,
+                root.path(),
+                dir.path(),
+                &["LICENSE", "NOTICE", "licenses/MPL-2.0.txt"],
+                &[(binary, "file", ELF_MEMBER), (&notices, "dir", "")],
+            );
+            assert_has_no(root.path(), &path, "THIRD-PARTY-NOTICES");
+        }
+    }
+
+    /// Ruling 8107898561 on #547: a hard link named `THIRD-PARTY-NOTICES`
+    /// to an older list elsewhere in the archive is no copy of it. Staging
+    /// copies the file, so no build makes one. A zip holds no hard link, so
+    /// the wheel is not tried.
+    #[test]
+    fn exe_005_verify_refuses_a_hard_link_in_place_of_the_third_party_notices() {
+        let root = verify_root();
+        let dir = tempfile::tempdir().expect("an artifact directory");
+        let older = ROOT_NOTICES.replace("1.0.228", "1.0.227");
+        for (kind, binary) in binary_archives()
+            .into_iter()
+            .filter(|(kind, _)| !kind.name.ends_with(".whl"))
+        {
+            let notices = format!("{}THIRD-PARTY-NOTICES", kind.at);
+            let kept = format!("{}docs/notices-0.0.0.txt", kind.at);
+            let path = write_odd(
+                &kind,
+                root.path(),
+                dir.path(),
+                &["LICENSE", "NOTICE", "licenses/MPL-2.0.txt"],
+                &[
+                    (binary, "file", ELF_MEMBER),
+                    (&kept, "file", &older),
+                    (&notices, "hardlink", &kept),
+                ],
+            );
+            assert_has_no(root.path(), &path, "THIRD-PARTY-NOTICES");
+        }
+    }
+
+    /// Ruling 8107898561 on #547: a symbolic link named `LICENSE` is no
+    /// license file, in every kind of artifact.
+    #[test]
+    fn exe_005_verify_refuses_a_symbolic_link_in_place_of_a_license_file() {
+        let root = verify_root();
+        let dir = tempfile::tempdir().expect("an artifact directory");
+        let binaries = binary_archives();
+        let kinds = KINDS
+            .iter()
+            .map(|kind| (Kind { ..*kind }, None))
+            .chain(std::iter::once((Kind { ..RELEASE }, Some(binaries[0].1))));
+        for (kind, binary) in kinds {
+            let license = format!("{}LICENSE", kind.at);
+            let mut members = vec![(license.as_str(), "symlink", "../LICENSE")];
+            if let Some(binary) = binary {
+                members.push((binary, "file", ELF_MEMBER));
+            }
+            let path = write_odd(
+                &kind,
+                root.path(),
+                dir.path(),
+                &["NOTICE", "licenses/MPL-2.0.txt", "THIRD-PARTY-NOTICES"],
+                &members,
+            );
+            assert_has_no(root.path(), &path, "LICENSE");
+        }
+    }
+
     /// The reviewer's read of 2be87cad, finding 2 (the architect's ruling
     /// 8107511683 on #547): whether an artifact holds a binary is decided by
     /// looking. An archive of any kind with a member whose first bytes are
