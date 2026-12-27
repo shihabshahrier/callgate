@@ -338,7 +338,9 @@ fn steps(base: &str, head: &str, xtask: &str, bench: bool, zizmor_online: bool) 
         "uv",
         &["run", "--locked", "pytest", "-q"],
         Some("conformance"),
-        &[],
+        // The callgate its real-binary tests drive, as the bench step's
+        // (the architect's read of #585): without it they skip.
+        &[("CALLGATE_BIN", "<target>/debug/callgate")],
     );
     conformance.own_tmpdir = true;
     steps.push(conformance);
@@ -1278,6 +1280,26 @@ jobs:
             "{expanded:?}"
         );
         assert_eq!(expanded.last().map(String::as_str), Some("-x"));
+    }
+
+    /// The architect's read of #585 (8112157516, item 1): the suite's
+    /// real-binary tests ran in no automatic path, since the conformance step
+    /// had no `CALLGATE_BIN`. It gets the callgate `xtask ci` built, as the
+    /// bench step does.
+    #[test]
+    fn ben_005_the_conformance_step_gets_the_callgate_it_built() {
+        let steps = steps("<base>", "<head>", "xtask", true, true);
+        let step = steps
+            .iter()
+            .find(|step| step.name == "conformance: suite self-tests")
+            .expect("the conformance step");
+        let Run::Command { env, .. } = &step.run else {
+            panic!("the conformance step is a command");
+        };
+        assert!(
+            env.contains(&("CALLGATE_BIN", "<target>/debug/callgate")),
+            "{env:?}"
+        );
     }
 
     /// EXE-003, #422 as ruled: the steps that can start a worker run with

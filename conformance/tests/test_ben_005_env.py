@@ -80,7 +80,7 @@ def inputs(tmp_path: Path) -> tuple[Path, Path, Path]:
     image a run takes."""
     binaries = tmp_path / "binaries"
     binaries.mkdir()
-    for name in ("callgate", "callgate-worker", "callgate-schema-worker"):
+    for name in ("callgate", "callgate-worker", "callgate-schema-worker", "callgate-typecheck"):
         (binaries / name).write_bytes(b"\x7fELF stand-in")
         (binaries / name).chmod(0o755)
     results = tmp_path / "results"
@@ -266,7 +266,12 @@ def test_ben_005_env_nothing_of_the_host_enters_the_vm(tmp_path: Path) -> None:
     subprocess.run(run_command(tmp_path), env=env, cwd=ROOT, timeout=120, capture_output=True)
     assert seen.is_dir(), "the stand-in saw no inputs"
     names = {p.name for p in seen.rglob("*")}
-    assert {"callgate", "callgate-worker", "callgate-schema-worker"} <= names, names
+    assert {
+        "callgate",
+        "callgate-worker",
+        "callgate-schema-worker",
+        "callgate-typecheck",
+    } <= names, names
     # B of the architect's read of PR #543: the suite, a subdirectory of the
     # repository, goes in at its own paths, and nothing named `.env` does.
     for path in (
@@ -334,6 +339,136 @@ def test_ben_005_env_the_overlay_is_deleted_after_a_signal(tmp_path: Path) -> No
             process.wait()
     assert process.returncode != 0
     assert not scratch_left(tmp_path), f"left behind: {scratch_left(tmp_path)}"
+
+
+# ---- the binaries (#236, item 4) ---------------------------------------------------------
+
+
+def test_ben_005_env_a_run_without_the_type_checker_is_refused(tmp_path: Path) -> None:
+    # The gate run at 7ffa13e6 ran every script unchecked: the VM had no
+    # `callgate-typecheck`. A run whose binaries lack it is refused before
+    # anything starts, and the refusal names it.
+    import argparse
+
+    binaries, results, image = inputs(tmp_path)
+    (binaries / "callgate-typecheck").unlink()
+    args = argparse.Namespace(binaries=str(binaries), results=str(results), image=str(image))
+    with pytest.raises(vm().Refused) as refused:
+        vm().run(args)
+    assert "callgate-typecheck" in str(refused.value), refused.value
+
+
+def test_ben_005_env_the_readme_builds_every_binary_a_run_takes() -> None:
+    # The README's build command is the one a person runs before a gate
+    # run: it builds exactly the binaries `run` takes, the type checker
+    # among them.
+    built = set(re.findall(r"--bin (\S+)", (ENV / "README.md").read_text()))
+    assert built == set(vm().BINARIES), built
+    assert "callgate-typecheck" in vm().BINARIES
+
+
+def test_ben_005_env_a_harness_check_that_raises_stops_the_run(tmp_path: Path) -> None:
+    # Finding 1 of the reviewer's read of #585 (8111115669), as ruled: any
+    # outcome of the harness's own check but a passing report stops the
+    # whole run, a check that raises included. With two repetitions, the
+    # run does not go on after the first.
+    from callgate_conformance.adapters import Timing
+    from callgate_conformance.runner import Refused, Runner, RunOptions
+    from callgate_conformance.selftest import REFHARNESS, SELFTEST_INTERNET
+
+    options = RunOptions(
+        adapter=REFHARNESS,
+        out=tmp_path / "out",
+        seed=7,
+        checks=["CONF-01"],
+        repetitions=2,
+        timing=Timing(0.05),
+        require_vm=False,
+        doctor=True,
+        internet=SELFTEST_INTERNET,
+        selftest={"doctor_raises": "the harness's own check could not run"},
+    )
+    with pytest.raises(Refused) as refused:
+        Runner(options).run()
+    said = str(refused.value)
+    assert "environment" in said and "could not run" in said, said
+
+
+def test_ben_005_env_a_harness_checks_warnings_are_kept_in_the_evidence(tmp_path: Path) -> None:
+    # The architect's ruling on the tester's finding (8111812824): a `warn`
+    # stops nothing, but a published result shows it. The `doctor` control
+    # event lists each warned check, and the document the harness printed is
+    # kept with the first check's attempt.
+    import json as _json
+
+    from callgate_conformance.adapters import Timing
+    from callgate_conformance.runner import Runner, RunOptions
+    from callgate_conformance.selftest import REFHARNESS, SELFTEST_INTERNET
+
+    options = RunOptions(
+        adapter=REFHARNESS,
+        out=tmp_path / "out",
+        seed=7,
+        checks=["CONF-01"],
+        repetitions=1,
+        timing=Timing(0.05),
+        require_vm=False,
+        doctor=True,
+        internet=SELFTEST_INTERNET,
+        selftest={"doctor_warns": "`secrets`: a short secret"},
+    )
+    out = Runner(options).run()
+    attempt = out / "raw/CONF-01/r0/a0"
+    events = [
+        _json.loads(line) for line in (attempt / "events.jsonl").read_text().splitlines() if line
+    ]
+    doctor = [e for e in events if e.get("action") == "doctor"]
+    assert doctor and doctor[0].get("warned") == ["`secrets`: a short secret"], doctor
+    assert (attempt / "doctor.json").is_file()
+
+
+def test_ben_005_env_the_vm_gives_conf_12_its_internet_target() -> None:
+    # SPEC v0.3, section 7.4 (#236, item 2): before the suite runs, root
+    # puts 192.0.2.1/32 (TEST-NET-1) on a dummy interface and lets the
+    # runner, which runs as `conformance`, listen on its port 443.
+    boot = vm().BOOT_SCRIPT
+    run_at = boot.index("runuser -l conformance")
+    setup = boot[:run_at]
+    assert "type dummy" in setup, setup
+    assert "192.0.2.1/32" in setup, setup
+    assert "ip_unprivileged_port_start=443" in setup, setup
+
+
+def test_ben_005_env_a_run_checks_the_harness_before_its_suite() -> None:
+    # The architect's ruling on #236, item 4: before the suite starts, the
+    # VM's run has the harness check itself (`callgate doctor --json` with
+    # the profile's config), and a check that fails stops the run.
+    assert "--doctor" in vm().RUN_SCRIPT, vm().RUN_SCRIPT
+
+
+def test_ben_005_env_a_failed_harness_check_stops_the_run_as_environment(tmp_path: Path) -> None:
+    # With `doctor`, the first check's configured harness is asked to check
+    # itself; one that fails stops the whole run as an environment error,
+    # naming the check, before any check's harness starts.
+    from callgate_conformance.adapters import Timing
+    from callgate_conformance.runner import Refused, Runner, RunOptions
+    from callgate_conformance.selftest import REFHARNESS
+
+    options = RunOptions(
+        adapter=REFHARNESS,
+        out=tmp_path / "out",
+        seed=7,
+        checks=["CONF-01"],
+        repetitions=1,
+        timing=Timing(0.05),
+        require_vm=False,
+        doctor=True,
+        selftest={"doctor_fails": "`sandbox`: the type checker did not start"},
+    )
+    with pytest.raises(Refused) as refused:
+        Runner(options).run()
+    said = str(refused.value)
+    assert "environment" in said and "`sandbox`" in said, said
 
 
 # ---- the disk rule -----------------------------------------------------------------------
