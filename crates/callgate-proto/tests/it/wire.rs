@@ -140,15 +140,17 @@ fn exe_001_wire_failure_kinds() {
         (FailureKind::Limit, "limit"),
         (FailureKind::Internal, "internal"),
         (FailureKind::TooDeep, "too_deep"),
+        (FailureKind::PastBound, "past_bound"),
     ];
     for (kind, name) in kinds {
         let message = WorkerMessage::Failed {
             kind,
-            // `too_deep`'s message is the depth (#495).
-            message: if kind == FailureKind::TooDeep {
-                "22001".into()
-            } else {
-                String::new()
+            // `too_deep`'s message is the depth (#495); `past_bound`'s the
+            // bound and the count past it (#518).
+            message: match kind {
+                FailureKind::TooDeep => "22001".into(),
+                FailureKind::PastBound => "nesting 201".into(),
+                _ => String::new(),
             },
             line: None,
             partial_output: String::new(),
