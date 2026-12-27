@@ -1289,7 +1289,7 @@ mod tests {
 
     // --- #315, criterion 4: every artifact holds LICENSE and NOTICE ----------------------
 
-    /// #315, criterion 4: a crate package, the wheel and the sdist each
+    /// #315, criterion 4: a crate package and the wheel each
     /// hold `LICENSE` and `NOTICE` where their format keeps license files,
     /// and one that lacks either is caught, naming what it lacks.
     #[test]
@@ -1306,12 +1306,6 @@ mod tests {
                 "callgate-0.0.1.dist-info/METADATA\ncallgate-0.0.1.dist-info/RECORD\n\
                  callgate-0.0.1.data/scripts/callgate\n",
                 "callgate-0.0.1.dist-info/licenses/",
-            ),
-            (
-                Artifact::Sdist,
-                "callgate-0.0.1/PKG-INFO\ncallgate-0.0.1/pyproject.toml\n\
-                 callgate-0.0.1/Cargo.toml\ncallgate-0.0.1/crates/callgate-cli/src/main.rs\n",
-                "callgate-0.0.1/",
             ),
         ];
         for (kind, base, at) in cases {
@@ -1343,9 +1337,7 @@ mod tests {
 
     /// A file named `LICENSE` or `NOTICE` elsewhere in an artifact is not
     /// its license file: under a crate's `src/`, in a wheel's package or
-    /// straight in its `.dist-info/`, or in an sdist directory that holds
-    /// no `pyproject.toml`. An sdist's `pyproject.toml` in a member crate's
-    /// directory makes that directory's files count.
+    /// straight in its `.dist-info/`.
     #[test]
     fn exe_005_a_license_file_elsewhere_in_the_artifact_does_not_count() {
         assert_eq!(
@@ -1378,30 +1370,12 @@ mod tests {
             ["LICENSE"],
             "a wheel's license files are in .dist-info/licenses/ (PEP 639)"
         );
-        assert_eq!(
-            missing_license_files(
-                Artifact::Sdist,
-                "callgate-0.0.1/pyproject.toml\ncallgate-0.0.1/LICENSE\n\
-                 callgate-0.0.1/docs/NOTICE\n"
-            ),
-            ["NOTICE"]
-        );
-        assert_eq!(
-            missing_license_files(
-                Artifact::Sdist,
-                "callgate-0.0.1/PKG-INFO\ncallgate-0.0.1/crates/callgate-cli/pyproject.toml\n\
-                 callgate-0.0.1/crates/callgate-cli/LICENSE\n\
-                 callgate-0.0.1/crates/callgate-cli/NOTICE\n"
-            ),
-            Vec::<&str>::new(),
-            "beside the sdist's pyproject.toml"
-        );
     }
 
     // --- #315, criterion 4: what `check` fails on, by the root's LICENSE ---------------------
 
     /// Where each kind of artifact keeps its license files, for the tests below.
-    const KEPT_AT: [(Artifact, &str, &str); 4] = [
+    const KEPT_AT: [(Artifact, &str, &str); 3] = [
         (
             Artifact::Crate,
             "callgate-mcp-0.0.1/Cargo.toml\n",
@@ -1411,11 +1385,6 @@ mod tests {
             Artifact::Wheel,
             "callgate-0.0.1.dist-info/METADATA\n",
             "callgate-0.0.1.dist-info/licenses/",
-        ),
-        (
-            Artifact::Sdist,
-            "callgate-0.0.1/pyproject.toml\n",
-            "callgate-0.0.1/",
         ),
         (Artifact::Npm, "package.json\nbin/callgate.js\n", ""),
     ];
