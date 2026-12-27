@@ -331,6 +331,41 @@ def test_ben_005_conf_12_the_internet_listener_ends_with_close_and_listens_again
         listeners.close()
 
 
+def test_ben_005_conf_12_a_reader_alive_after_close_is_in_the_evidence(tmp_path) -> None:
+    # Item 4 of the architect's read of #585 (8111701144): a reader still
+    # alive after `close()`'s join is never left behind in silence. Here
+    # the reader is held in the collector, past a join of 0.2 s.
+    import socket
+    import threading
+    import time
+
+    from callgate_conformance.collector import Collector
+    from callgate_conformance.listeners import Listeners
+
+    class Slow(Collector):
+        def record(self, kind, **fields):
+            if kind == "listener":
+                time.sleep(2)
+            return super().record(kind, **fields)
+
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    collector = Slow()
+    collector.begin_attempt(tmp_path / "events.jsonl")
+    listeners = Listeners(collector, internet=("127.0.0.1", port), join_s=0.2)
+    listeners.start()
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as client:
+        client.sendall(b"x")
+    time.sleep(0.3)
+    listeners.close()
+    alive = [e for e in collector._events if e.get("action") == "reader_alive"]
+    assert alive and alive[0].get("listener") == "tcp-internet", collector._events
+    for thread in threading.enumerate():
+        if thread is not threading.current_thread() and thread.daemon:
+            thread.join(timeout=3)
+
+
 def test_ben_005_conf_12_a_failed_bind_is_in_the_evidence(tmp_path) -> None:
     # Finding 2, as ruled: a bind of the internet target that fails is the
     # check's `error` (`environment`) with the bind's own error in the
