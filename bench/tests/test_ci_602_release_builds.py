@@ -13,6 +13,11 @@ The rulings on #602:
    crate's binary (ADR-019). PyPI gets the wheels only, and other platforms
    install with `cargo`. No job runs `maturin sdist`, `cargo xtask package
    --check` builds none, and release.md says wheels only.
+3. An install from crates.io takes two crates at the same version,
+   `cargo install callgate-cli callgate-schema`: `callgate-cli` alone has no
+   schema worker, and `serve` does not start without one (the reviewer's
+   finding on #604, taken by the architect). No text a user reads names the
+   one-crate command.
 """
 
 from __future__ import annotations
@@ -30,6 +35,12 @@ RELEASE = REPO / "docs/engineering/release.md"
 MUSL_TARGETS = {"x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl"}
 # The binaries the job builds: `callgate-cli`'s two and `callgate-schema`'s.
 BINARIES = ("callgate", "callgate-worker", "callgate-schema-worker")
+# Where a user reads how to install: the docs, each crate's README (shipped
+# inside its crate), the packages' own text and code, and the changelog.
+INSTALL_TEXT = ("docs", "crates/*/README.md", "packaging", "changelog.d")
+# The command with `callgate-cli` alone: not followed by `callgate-schema`
+# (and `callgate-schema-worker`, a binary, is not that crate).
+ONE_CRATE = re.compile(r"cargo install callgate-cli(?![\w-])(?! callgate-schema(?![\w-]))")
 
 
 def jobs() -> dict[str, Any]:
@@ -126,3 +137,46 @@ def test_ci_602_the_changelog_says_the_sdist_is_dropped() -> None:
     fragments = sorted((REPO / "changelog.d").glob("602-*.md"))
     assert len(fragments) == 1, fragments
     assert "sdist" in fragments[0].read_text()
+
+
+def install_text() -> list[Path]:
+    """Every text file in `INSTALL_TEXT`, dependencies left out."""
+    files: list[Path] = []
+    for scope in INSTALL_TEXT:
+        found = REPO.glob(scope) if "*" in scope else [REPO / scope]
+        for root in found:
+            paths = [root] if root.is_file() else sorted(root.rglob("*"))
+            files += [
+                path
+                for path in paths
+                if path.is_file() and "node_modules" not in path.relative_to(REPO).parts
+            ]
+    return files
+
+
+def test_ci_602_no_text_names_the_one_crate_install() -> None:
+    # Ruling 3: `cargo install callgate-cli` is always followed by
+    # `callgate-schema`. Stricter than "a line that names it names
+    # `callgate-schema`": the lines of the finding name
+    # `callgate-schema-worker`.
+    files = install_text()
+    names = {path.relative_to(REPO).as_posix() for path in files}
+    # Each scope was read, the crates' READMEs and the launcher among them.
+    for expected in (
+        "docs/engineering/release.md",
+        "crates/callgate-cli/README.md",
+        "crates/callgate/README.md",
+        "packaging/npm/callgate/bin/callgate.js",
+        "changelog.d/602-no-sdist.md",
+    ):
+        assert expected in names, expected
+    one_crate = []
+    for path in files:
+        try:
+            text = path.read_text()
+        except UnicodeDecodeError:
+            continue
+        for number, line in enumerate(text.splitlines(), start=1):
+            if ONE_CRATE.search(line):
+                one_crate.append(f"{path.relative_to(REPO).as_posix()}:{number}: {line.strip()}")
+    assert not one_crate, "\n".join(one_crate)
