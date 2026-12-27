@@ -124,7 +124,10 @@ fuzz_target!(|data: &[u8]| {
     }
     // Within T the oracle parses too, on the plan thread's own stack, which
     // is sized for T tokens.
-    let depth = stacker::grow(STACK_BYTES, || callgate_proto::tree::depth_of(&source));
+    let Some(depth) = stacker::grow(STACK_BYTES, || callgate_proto::tree::depth_of(&source)) else {
+        assert_eq!(answer, Err(PlanError::TooManyBytes), "past the byte bound");
+        return;
+    };
     if depth > MAX_DEPTH {
         assert!(
             matches!(answer, Err(PlanError::TooDeep | PlanError::TooLong)),
