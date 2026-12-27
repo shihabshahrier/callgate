@@ -79,9 +79,42 @@ jobs:
       - name: Install Rosetta 2 (x86_64 binaries on Apple silicon)
         if: matrix.platform == 'darwin-x64'
         run: arch -x86_64 /usr/bin/true 2> /dev/null || sudo softwareupdate --install-rosetta --agree-to-license
+      # #602: the crates that compile C (psm, aws-lc-sys, ring, libsqlite3-sys,
+      # zstd-sys) need a C compiler for musl. The distribution's musl-tools gives
+      # one for this runner's own architecture; Rust's own musl target and
+      # linker stay as they are (the ruling on #575).
+      - name: Install the musl C compiler
+        if: endsWith(matrix.target, '-linux-musl')
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
       - name: Build
         # The schema worker is callgate-schema's binary (#347), built beside the others.
+        # The cc crate reads CC_<target>; each name is read only for its own target.
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CC_aarch64_unknown_linux_musl: musl-gcc
         run: cargo build --release --locked -p callgate-cli -p callgate-schema --target "$TARGET"
+      # #602, criterion 2: a musl binary that names an interpreter or a shared
+      # library would not run on a machine without them.
+      - name: Each musl binary is static
+        if: endsWith(matrix.target, '-linux-musl')
+        run: |
+          for name in callgate callgate-worker callgate-schema-worker; do
+            bin="target/$TARGET/release/$name"
+            kind=$(file -b "$bin")
+            echo "$name: $kind"
+            case "$kind" in
+              *interpreter* | *"dynamically linked"*)
+                echo "$name is not static" >&2
+                exit 1
+                ;;
+            esac
+            libs=$(ldd "$bin" 2>&1 || true)
+            echo "$libs"
+            if printf '%s\n' "$libs" | grep -q '=>'; then
+              echo "$name links a shared library" >&2
+              exit 1
+            fi
+          done
       - name: Smoke test the binary
         run: |
           bin="target/$TARGET/release/$EXE"
@@ -199,32 +232,4 @@ jobs:
         with:
           name: wheel-${{ matrix.platform }}
           path: dist/*.whl
-          if-no-files-found: error
-
-  sdist:
-    name: sdist
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
-        with:
-          maturin-version: "1.16.0"
-          command: sdist
-          args: --out dist -m crates/callgate-cli/Cargo.toml
-      - name: Install toolchain from rust-toolchain.toml
-        run: rustup toolchain install
-      - name: Smoke test a build from the sdist
-        run: |
-          python3 -m venv venv
-          venv/bin/python -m pip install dist/*.tar.gz
-          venv/bin/callgate --version
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: sdist
-          path: dist/*.tar.gz
           if-no-files-found: error

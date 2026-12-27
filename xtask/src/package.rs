@@ -400,18 +400,6 @@ pub fn check(root: &Path) -> ExitCode {
             && find_artifact(&wheels, ".whl")
                 .is_some_and(|wheel| artifact_holds_license_files(root, Artifact::Wheel, &wheel)),
     );
-    let sdist_built = run(maturin(root)
-        .args(["sdist", "-m"])
-        .arg(&manifest)
-        .arg("-o")
-        .arg(&wheels));
-    step("maturin sdist", sdist_built);
-    step(
-        &format!("the sdist holds {held}"),
-        sdist_built
-            && find_artifact(&wheels, ".tar.gz")
-                .is_some_and(|sdist| artifact_holds_license_files(root, Artifact::Sdist, &sdist)),
-    );
     let build = || {
         run(Command::new("cargo").current_dir(root).args([
             "build",
@@ -602,9 +590,6 @@ enum Artifact {
     /// A wheel: its license files in `<name>-<version>.dist-info/licenses/`
     /// (PEP 639).
     Wheel,
-    /// An sdist from `maturin sdist`: under its one top directory, either
-    /// there or beside the sdist's `pyproject.toml`.
-    Sdist,
     /// An npm package, as `npm pack --dry-run --json` lists it (paths from
     /// the package's root): its license files at that root (answer 2 on
     /// #315).
@@ -652,12 +637,6 @@ fn missing_files(kind: Artifact, names: &str, wanted: &[String]) -> Vec<String> 
             top(info) && info.ends_with(".dist-info") && rest == "licenses"
         }),
         Artifact::Npm => dir.is_empty(),
-        Artifact::Sdist => {
-            top(dir)
-                || paths
-                    .iter()
-                    .any(|path| path.strip_suffix("/pyproject.toml") == Some(dir))
-        }
     };
     wanted
         .iter()
@@ -724,7 +703,7 @@ fn listing_holds_license_files(root: &Path, kind: Artifact, what: &str, names: &
     failures.is_empty()
 }
 
-/// The file listing of a zip (a wheel) or a tar.gz (a `.crate`, an sdist),
+/// The file listing of a zip (a wheel) or a tar.gz (a `.crate`),
 /// one path per line. Python reads both without another dependency here.
 fn list_archive(path: &Path) -> Option<String> {
     let listing = Command::new("python3")

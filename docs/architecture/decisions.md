@@ -178,7 +178,7 @@ Each decision records the context, the choice, the alternatives considered, and 
 - **How it stays true:**
   - `cargo deny check` fails on any license beyond these.
   - `exe_005_notice_names_each_crate_at_its_locked_version` (`xtask`) fails when `NOTICE` names a crate at another version than `Cargo.lock`, or leaves out `monty` or `colored` when the lock has them.
-  - `cargo xtask package --check` fails on a crate package, the wheel, the sdist or an npm package (the root one and this machine's platform one, as `npm pack --dry-run --json` lists them) that lacks `NOTICE` or a license text `NOTICE` names. It also fails on one without `LICENSE` once the repository root has that file (O1). Phase 3's archives and images take the same check when they are built.
+  - `cargo xtask package --check` fails on a crate package, the wheel or an npm package (the root one and this machine's platform one, as `npm pack --dry-run --json` lists them) that lacks `NOTICE` or a license text `NOTICE` names. It also fails on one without `LICENSE` once the repository root has that file (O1). Phase 3's archives and images take the same check when they are built.
   - `exe_005_each_published_crate_holds_the_root_license_files` keeps the copies in each published crate and in the root npm package equal to the root's files; `cargo xtask npm-platform` copies them into a platform package.
 - **Not allowed without the owner:** a fourth license, or MPL-2.0 for another crate. Either is a new owner item, not an entry in `deny.toml`.
 

@@ -10,7 +10,7 @@ callgate holds credentials for every connected service, so a compromised release
 |---|---|---|---|
 | `callgate` binary | macOS arm64, macOS x86_64, Linux x86_64 and arm64 (glibc and musl), Windows x86_64 | cargo, `dist` 0.33 | GitHub Release (immutable) |
 | Installers | shell, PowerShell, Homebrew formula | `dist` | GitHub Release, `Shahriar-Labs/homebrew-tap` |
-| Python package | abi3 wheels (CPython 3.10+) for the same targets, plus sdist | maturin 1.16, PyO3 0.30 | PyPI (`callgate`, or `callgate-mcp` if the name is refused) |
+| Python package | abi3 wheels (CPython 3.10+) for the same targets | maturin 1.16, PyO3 0.30 | PyPI (`callgate`, or `callgate-mcp` if the name is refused) |
 | npm package | `callgate` (root, with a `bin` shim) and one package per platform under `@shahriar-labs/` | napi-rs 3.16, @napi-rs/cli 3.10 | npm |
 | Rust crates | `callgate-cli` (the binary, installed with `cargo install callgate-cli`), `callgate` (library facade) and the crates they depend on | cargo | crates.io |
 | Container image | linux/amd64, linux/arm64 | Docker Buildx | `ghcr.io/shahriar-labs/callgate` |
@@ -64,17 +64,17 @@ What ships:
 | Registry | Packages |
 |---|---|
 | crates.io | `callgate` (the library), `callgate-cli` (the binaries `callgate` and `callgate-worker`) and `callgate-schema` (the binary `callgate-schema-worker`, #347), with the workspace crates they depend on: today `callgate-proto`, `callgate-confine`, `callgate-policy`, `callgate-gate`, `callgate-journal`, `callgate-catalog`, `callgate-exec`, `callgate-mcp`, `callgate-secrets` and `callgate-worker` (decisions.md: each release publishes the dependency closure). A crates.io install takes two crates, `cargo install callgate-cli callgate-schema`, at the same version: `callgate-cli` must not link `jsonschema` (`cargo xtask schema-deps`, ADR-019), so the schema worker cannot be its binary, and `serve` refuses a schema worker of another version. The npm packages and the wheel carry all three binaries side by side (decision on #112). The others have `publish = false` until the facade depends on them. `cargo xtask package --check` packages exactly this set (`PUBLISHED_CRATES` in `xtask/src/package.rs`). |
-| PyPI | `callgate`: maturin `bin` wheels for five targets, each with both binaries, plus the sdist. Fallback name `callgate-mcp` (change `[project].name` in `crates/callgate-cli/pyproject.toml`). |
+| PyPI | `callgate`: maturin `bin` wheels for five targets, each with both binaries. No sdist: one built from a maturin `bin` package cannot build `callgate-schema-worker`, another crate's binary (ADR-019), so other platforms install with `cargo install callgate-cli` (#602). Fallback name `callgate-mcp` (change `[project].name` in `crates/callgate-cli/pyproject.toml`). |
 | npm | `callgate`, a launcher in `packaging/npm/callgate`, plus one `@shahriar-labs/callgate-<platform>` package per target with both binaries in its `bin/`. The targets are `linux-x64`, `linux-arm64` (static musl), `darwin-arm64`, `darwin-x64` and `win32-x64`. |
 
 Steps:
 
-1. Locally, run `cargo xtask package --check`. It validates versions, READMEs, `cargo package`, the wheel and sdist builds (the wheel must hold `callgate`, `callgate-worker` and `callgate-schema-worker`; the last is built first and staged in `crates/callgate-cli/wheel-data/scripts/`, which maturin's `data` directory installs beside the others, as `.github/scripts/stage-schema-worker.sh` does on the release runners), and `npm pack --dry-run`. Every crate package, the wheel, the sdist and each npm package must hold `LICENSE`, `NOTICE` and each license text `NOTICE` names under `licenses/` (ADR-020): each published crate and `packaging/npm/callgate/` keep copies of them, which `check` holds equal to the root's (refresh them with a copy when `LICENSE`, `NOTICE` or a text changes), and `cargo xtask npm-platform` copies them into a platform package. A wheel built from the sdist has no schema worker: the sdist cannot build another crate's binary. `cargo xtask install-check` installs `callgate-cli` and `callgate-schema` into a temporary root, checks the three binaries, and runs `execute_code` from it. It warns if the `LICENSE` file is missing; the repository has it since 2026-12-26 (O1).
+1. Locally, run `cargo xtask package --check`. It validates versions, READMEs, `cargo package`, the wheel build (the wheel must hold `callgate`, `callgate-worker` and `callgate-schema-worker`; the last is built first and staged in `crates/callgate-cli/wheel-data/scripts/`, which maturin's `data` directory installs beside the others, as `.github/scripts/stage-schema-worker.sh` does on the release runners), and `npm pack --dry-run`. Every crate package, the wheel and each npm package must hold `LICENSE`, `NOTICE` and each license text `NOTICE` names under `licenses/` (ADR-020): each published crate and `packaging/npm/callgate/` keep copies of them, which `check` holds equal to the root's (refresh them with a copy when `LICENSE`, `NOTICE` or a text changes), and `cargo xtask npm-platform` copies them into a platform package. `cargo xtask install-check` installs `callgate-cli` and `callgate-schema` into a temporary root, checks the three binaries, and runs `execute_code` from it. It warns if the `LICENSE` file is missing; the repository has it since 2026-12-26 (O1).
 2. Dispatch the `prerelease-build` workflow. It builds every artifact on its own runner, smoke-tests it there, and uploads it. It cannot publish: its token is read-only and it has no secrets.
-3. Download the artifacts: `crates`, `wheel-*`, `sdist`, `binary-*` (platform `.tgz` files) and `npm-callgate`.
+3. Download the artifacts: `crates`, `wheel-*`, `binary-*` (platform `.tgz` files) and `npm-callgate`.
 4. Publish, in this order:
    1. `cargo publish` with a `-p` for each crate in `PUBLISHED_CRATES` (cargo publishes them in dependency order), with a one-day token scoped to those crates. Each crate's first publish creates its name on crates.io.
-   2. Upload the wheels and the sdist to PyPI (`uv publish` or `twine upload`).
+   2. Upload the wheels to PyPI (`uv publish` or `twine upload`).
    3. `npm publish` for each platform `.tgz`.
    4. `npm publish` for `callgate-0.0.1.tgz` last, because it depends on the platform packages.
 5. Then set up trusted publishing for later releases, as described above.
@@ -117,7 +117,7 @@ Steps:
 | Linux arm64 | `ubuntu-24.04-arm` | $0.005/min |
 | macOS arm64 | `macos-15` | $0.062/min |
 | Windows x86_64 | `windows-2025` | $0.010/min |
-| musl targets | cargo-zigbuild or musllinux containers on Linux runners | — |
+| musl targets | the Linux runner of each architecture, with the distribution's `musl-tools` as the C compiler (`CC_<target>=musl-gcc`) and Rust's own static musl target; no cargo-zigbuild (#575, #602) | — |
 
 Standard runners are free for public repositories. While the repository is private, macOS and Windows run only when the `ci` workflow is dispatched by hand with `platforms: all` ([testing.md](testing.md#ci-pipelines)); the dev box runs the heavy suites for free (beyond its hourly cost).
 
