@@ -577,6 +577,84 @@ fn waiting(answer: &Value) -> (String, String) {
     (text("run_id"), text("approval_id"))
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_589_a_killed_serves_one_call_run_resumes_at_the_first_resume_run() {
+    // #589, criteria 2 and 4, for a one-call run (#390): `serve` A is
+    // killed (SIGKILL) while the refund waits live for its approval, inside
+    // the short wait, and the request is approved. A's lock ended with it,
+    // so the next `serve` resumes the run at the first `resume_run` after
+    // the answer, the clock not moved, once the operating system has let go
+    // of A's lock (`until_let_go`). The refund is sent once.
+    let setup = Setup::new("code", "5m");
+    let clock = setup.path().join("clock");
+    set_clock(&clock, 0);
+    let clock_env = ("CALLGATE_TEST_CLOCK", clock.to_str().expect("a UTF-8 path"));
+    let (mut child, client) = setup.serve_with(&[clock_env]).await;
+    let pending = {
+        let waiting = refund(&client, Some("c1"), "o-1");
+        tokio::pin!(waiting);
+        tokio::select! {
+            answer = &mut waiting => panic!("answered within the short wait: {answer}"),
+            pending = setup.wait_pending(1) => pending,
+        }
+    };
+    let id = pending[0]["id"].as_str().expect("id").to_owned();
+    let run = pending[0]["run_id"].as_str().expect("run_id").to_owned();
+    child.start_kill().expect("kill serve");
+    let _ = child.wait().await;
+    drop(client);
+    assert_eq!(setup.called("refund"), 0, "sent before its approval");
+    crate::support::until_let_go(setup.path(), &run).await;
+
+    setup.approve_at(&id, &clock).await;
+    let (child, client) = setup.serve_with(&[clock_env]).await;
+    let resumed = resume_run(&client, Some("c1"), &run).await;
+    stop(child, client).await;
+    assert!(refunded(&resumed), "{resumed}");
+    assert_eq!(setup.called("refund"), 1, "the refund");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn app_006_589_a_one_call_run_killed_under_its_claim_is_taken_over_at_once() {
+    // #589, criterion 4's second bullet for a one-call run (finding 2 of the
+    // tester's read 8113584578): a one-call run, stored past its short wait
+    // and approved, is resumed by `serve` A, which is killed (SIGKILL) while
+    // the transfer is sent and not answered (it answers after 5 s). A's
+    // claim's lease is in force. The next `resume_run`, the clock not moved,
+    // takes the run at once: `unknown_outcome`, the transfer sent once.
+    let setup = Setup::with("code", "0s", TRANSFERS_ASK);
+    let clock = setup.path().join("clock");
+    set_clock(&clock, 0);
+    let env = [("CALLGATE_TEST_CLOCK", clock.to_str().expect("a UTF-8 path"))];
+    let (child, client) = setup.serve_with(&env).await;
+    let (run, id) = waiting(&call_tool(&client, Some("c1"), "svc.transfer", json!({})).await);
+    stop(child, client).await;
+    setup.approve_at(&id, &clock).await;
+    let (mut child, client) = setup.serve_with(&env).await;
+    {
+        let resumed = resume_run(&client, Some("c1"), &run);
+        tokio::pin!(resumed);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while setup.called("transfer") == 0 {
+            tokio::select! {
+                answer = resumed.as_mut() => panic!("the resume answered before its transfer was out: {answer}"),
+                () = tokio::time::sleep(Duration::from_millis(20)) => {}
+            }
+            assert!(Instant::now() < deadline, "the transfer was never sent");
+        }
+    }
+    child.start_kill().expect("kill serve");
+    let _ = child.wait().await;
+    drop(client);
+    crate::support::until_let_go(setup.path(), &run).await;
+
+    let (child, client) = setup.serve_with(&env).await;
+    let next = resume_run(&client, Some("c1"), &run).await;
+    stop(child, client).await;
+    assert_eq!(code_of(&next), "unknown_outcome", "{next}");
+    assert_eq!(setup.called("transfer"), 1, "the transfer was sent again");
+}
+
 /// Whether `answer` is the refund's result, not an error.
 fn refunded(answer: &Value) -> bool {
     answer["isError"] != json!(true) && answer.to_string().contains("refunded")

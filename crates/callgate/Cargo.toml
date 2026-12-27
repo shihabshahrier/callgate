@@ -65,6 +65,15 @@ tempfile.workspace = true
 tracing.workspace = true
 toml.workspace = true
 
+# The journal's file system type, so a lock file proves a stored run's
+# process gone only on a local one (#589, APP-006).
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+rustix = { workspace = true, features = ["fs"] }
+
+# The journal's drive type, for the same (#589, APP-006).
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
+
 [dev-dependencies]
 # The benches (`benches/`, G7) use the facade's `bench` entry points.
 callgate = { path = ".", features = ["bench"] }

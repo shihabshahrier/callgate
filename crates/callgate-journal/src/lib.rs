@@ -87,7 +87,7 @@ pub use store::{
 };
 pub use suspended::{
     AlsoWaits, Claim, ConversationRun, Held, LEASE_GRACE_MS, MAX_JOIN_CANDIDATES, MAX_JOINS_SHOWN,
-    MAX_STATE_BYTES, SuspendedJoin, SuspendedRow, SuspendedScript, SuspendedStore,
+    MAX_STATE_BYTES, Proven, SuspendedJoin, SuspendedRow, SuspendedScript, SuspendedStore,
 };
 pub use task::TaskEnd;
 
@@ -6119,6 +6119,7 @@ mod tests {
                     claimer: None,
                     lease_until_ms: 0,
                     live_until_ms: 0,
+                    holder: None,
                     sealed: vec![1],
                     answer: None,
                     also: Vec::new(),
@@ -6171,6 +6172,7 @@ mod tests {
         let claim = Claim {
             claimer: "srv_a".to_owned(),
             now_ms: NOW_MS,
+            ..Default::default()
         };
         assert!(store.claim_to_end("run_E", &claim).await.expect("claimed"));
         let held = Held {
@@ -6257,6 +6259,7 @@ mod tests {
                     claimer: None,
                     lease_until_ms: 0,
                     live_until_ms: 0,
+                    holder: None,
                     sealed: vec![1],
                     answer: None,
                     also: (1..requests.len())
@@ -6377,6 +6380,7 @@ mod tests {
                     claimer: None,
                     lease_until_ms: 0,
                     live_until_ms: 0,
+                    holder: None,
                     sealed: vec![1],
                     answer: None,
                     also: Vec::new(),
@@ -6404,6 +6408,7 @@ mod tests {
                 &Claim {
                     claimer: "srv_a".to_owned(),
                     now_ms: NOW_MS,
+                    ..Default::default()
                 },
             )
             .await
@@ -6563,6 +6568,7 @@ mod tests {
                     claimer: None,
                     lease_until_ms: 0,
                     live_until_ms: 0,
+                    holder: None,
                     sealed: vec![1],
                     answer: None,
                     also: Vec::new(),
@@ -6581,6 +6587,7 @@ mod tests {
             let claim = |now_ms: u64| Claim {
                 claimer: "srv_a".to_owned(),
                 now_ms,
+                ..Default::default()
             };
             if case != Row::NeverClaimed {
                 let taken = store
@@ -6716,6 +6723,7 @@ mod tests {
                     claimer: None,
                     lease_until_ms: 0,
                     live_until_ms: 0,
+                    holder: None,
                     sealed: vec![1],
                     answer: None,
                     also: other
@@ -6876,6 +6884,7 @@ mod tests {
                     claimer: None,
                     lease_until_ms: 0,
                     live_until_ms: 0,
+                    holder: None,
                     sealed: vec![1],
                     answer: None,
                     also: (1..requests.len())
@@ -7323,6 +7332,7 @@ mod tests {
                 claimer: None,
                 lease_until_ms: 0,
                 live_until_ms: 0,
+                holder: None,
                 sealed: vec![1],
                 answer: None,
                 also: Vec::new(),
@@ -7331,6 +7341,7 @@ mod tests {
             let claim = Claim {
                 claimer: "srv_a".to_owned(),
                 now_ms: 0,
+                ..Default::default()
             };
             row = store
                 .take_suspended(run, "apr_1", &claim)
@@ -7514,6 +7525,7 @@ mod tests {
             let claim = Claim {
                 claimer: "srv_a".to_owned(),
                 now_ms: 0,
+                ..Default::default()
             };
             let taken = store.take_suspended(run, "apr_1", &claim).await;
             let newer = taken.expect("claim").expect("the row").held();
@@ -7582,6 +7594,7 @@ mod tests {
         let claim = Claim {
             claimer: "srv_a".to_owned(),
             now_ms: 0,
+            ..Default::default()
         };
         let taken = store.take_suspended(run, "apr_1", &claim).await;
         let claimer = a.claimer(run);
@@ -7616,6 +7629,7 @@ mod tests {
             claimer: None,
             lease_until_ms: 0,
             live_until_ms: 0,
+            holder: None,
             sealed: vec![1],
             answer: None,
             also: Vec::new(),

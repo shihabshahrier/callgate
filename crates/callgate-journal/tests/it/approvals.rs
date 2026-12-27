@@ -331,6 +331,7 @@ async fn a_run_is_stored_with_all_its_requests_or_not(
         claimer: None,
         lease_until_ms: 0,
         live_until_ms: 0,
+        holder: None,
         sealed: b"sealed".to_vec(),
         answer: None,
         also: Vec::new(),
